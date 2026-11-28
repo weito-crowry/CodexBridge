@@ -1,0 +1,58 @@
+{
+  "contract_version": 1,
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "topic": {
+        "type": "string",
+        "minLength": 1
+      },
+      "model": {
+        "type": "string",
+        "minLength": 1
+      },
+      "reasoning_effort": {
+        "type": "string",
+        "minLength": 1
+      },
+      "continue_thread_id": {
+        "type": "string",
+        "minLength": 8
+      }
+    },
+    "required": [
+      "topic",
+      "model",
+      "reasoning_effort",
+      "continue_thread_id"
+    ],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "accepted": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "accepted"
+    ],
+    "additionalProperties": false
+  },
+  "variables": [
+    {
+      "declaration_id": "topic",
+      "name": "topic",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "string",
+        "minLength": 1
+      },
+      "sensitivity": "public"
+    }
+  ]
+}
