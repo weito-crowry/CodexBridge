@@ -12,9 +12,9 @@
 | Run | 実行内容 | 結果 |
 | --- | --- | --- |
 | Baseline full pytest（I6-A追加前） | `uv run --locked --extra dev --extra workflows --extra console pytest -o "cache_dir=<外部Temp>"` | 4,277 passed / 24 skipped / 0 failed、56m15s。Windows native、全test path対象。 |
-| I6-A focused | `uv run --locked --extra dev --extra workflows --extra console pytest -o "cache_dir=<外部Temp>" -q tests/test_workflow_d2_i6a_integration.py` | 4 passed、193.52秒。process kill/recoveryを含む。 |
+| I6-A focused（最後のassertion追加前） | `uv run --locked --extra dev --extra workflows --extra console pytest -o "cache_dir=<外部Temp>" -q tests/test_workflow_d2_i6a_integration.py` | 4 passed、193.52秒。process kill/recoveryを含む。この後、正常系testにprompt binding/workspace no-change assertionを追加した。 |
 | Final full pytest（I6-A変更後） | `uv run --locked --extra dev --extra workflows --extra console pytest -rs -o "cache_dir=<外部Temp>"` | **FAIL**。4,280 passed / 24 skipped / 1 failed、1:17:07。失敗内容は下記。全体pytestは1回のみ実施。 |
-| Focused diagnosis after full suite | 同じ正常系process integration testを2回、外部Tempのpytest cacheで実行 | 2回とも1 passed（73.03秒、71.29秒）。full-suite failureの原因特定や解消を意味しない。 |
+| Final assertion追加後の正常系focused確認 | 同じ正常系process integration testを3回、外部Tempのpytest cacheで実行（うち2回はfull suite後） | 3回とも1 passed（73.65秒、73.03秒、71.29秒）。full-suite failureの原因特定や解消を意味しない。 |
 | Ruff | PowerShellで`git ls-files -- '*.py'`を列挙し`scripts/phase_c5*`を除外、I6-A testを追加して`uv run --locked --extra dev --extra workflows --extra console ruff check @pythonFiles` | PASS。413 files。repoのuntracked pathはlint対象として読まない。 |
 | Ruff format | 同じ413 filesへ`uv run --locked --extra dev --extra workflows --extra console ruff format --check @pythonFiles` | PASS。413 files already formatted。 |
 | mypy | `uv run --locked --extra dev --extra workflows --extra console mypy --cache-dir <外部Temp> src` | PASS。164 source files。 |
@@ -62,7 +62,7 @@ Operator手順は[D2-I6B-operator-acceptance.md](D2-I6B-operator-acceptance.md)�
 - `usage_supported=false` / `usage=null`は受入済み。再調査しない。
 - D3以降、GUI編集/MCP管理拡張、Issue専用機能、固定回数/予算/期限、自動再試行は追加していない。
 - 実機interrupt/timeout-after-observeはNOT_RUN。短い安定した実機手順の主経路に入れず、必要時はI6-Bで独立タイミングシナリオとして扱う。
-- 初回追加testではAPI fixtureへ低level Storeを渡したためvalidate APIが500となり、D1と同じRepository wrapperへ直して解消。追加testでdefinitionの`.`が直前task出力へ変わることを検出し、元入力を必要とするAgent nodeに`input.from: ${ $context }`を明記した。修正後はfocused 4件PASS。
+- 初回追加testではAPI fixtureへlow-level Storeを渡したためvalidate APIが500となり、D1と同じRepository wrapperへ直して解消。追加testでdefinitionの`.`が直前task出力へ変わることを検出し、元入力を必要とするAgent nodeに`input.from: ${ $context }`を明記した。その後、最後のprompt binding/workspace assertionを加える前にfocused 4件PASS。最終assertion後は正常系testを3回focused実行してPASSし、全体suiteでは1回FAILした。
 - 初回focused実行のfailureはAPI repository wiring、definition input context、test expectationのstrict result表示に限定され、production codeの不具合ではない。上記修正後に再検証した。
 - 保護対象`.codexbridge-staging/`, `docs/.phase_c5_attempt_budgets/`, 既存C5証跡、repo `tmp/`, `tmp/mcp-inbox`は内容を読み込まず、変更・削除・移動していない。pytest/mypy/compileall cacheは外部Tempに置いた。
 
