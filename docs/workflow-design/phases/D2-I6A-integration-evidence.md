@@ -68,7 +68,7 @@ Operator手順は[D2-I6B-operator-acceptance.md](D2-I6B-operator-acceptance.md)�
 
 ## Commit / push
 
-- **実装commit:** commit後に記入する。
-- **最終branch HEAD:** commit後に記入する。
-- **push:** commit後に`origin/codex/workflow-d2-i6a-integration-validation`への通常push結果を記入する。
+- **実装commit:** `c03f1cded79cd3b0a072bdb95601e03ec1182024`。I6-Aのtestと受入資材を含む。
+- **最終branch HEAD:** 証跡更新commit後のSHAは最終作業報告に記録する。
+- **push:** `origin/codex/workflow-d2-i6a-integration-validation`へ通常pushし、結果は最終作業報告に記録する。
 - PR作成、merge、force push、公開rebase、tag/release、本番反映は行わない。

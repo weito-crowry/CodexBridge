@@ -1,6 +1,6 @@
 # D2-I6-B 実機Agent受入手順
 
-この手順はI6-Aの隔離検証後、I6-Bとして明示opt-inを行う人向けです。対象はbranch `codex/workflow-d2-i6a-integration-validation` のI6-A実装commitです。SHAは[D2-I6A統合検証証跡](D2-I6A-integration-evidence.md)と最終作業報告に記録します。D2正式設計はDRAFTのままで、production全体の受入を意味しません。
+この手順はI6-Aの隔離検証後、I6-Bとして明示opt-inを行う人向けです。対象コードはbranch `codex/workflow-d2-i6a-integration-validation` の実装commit `c03f1cded79cd3b0a072bdb95601e03ec1182024` です。Bridgeを更新するoperatorはこのbranch/commitを指定します。[D2-I6A統合検証証跡](D2-I6A-integration-evidence.md)に検証結果を記録しています。D2正式設計はDRAFTのままで、production全体の受入を意味しません。
 
 ## 変更・設定
 
