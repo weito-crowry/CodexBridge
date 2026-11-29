@@ -199,3 +199,33 @@ D1 contract/variable、D2 Agent wire、D3 I1/I2の必要最小限の回帰を順
 | compileall | PASS | 新規D4 testとfixture Python files。bytecode cacheはsystem tempへredirect |
 
 再利用する既存記録: [D3-I1 pure/saved recipe](../d3-i1-judgment-recipes/README.md)、[D3-I2 Agent/review/DBOS replay](../d3-i2-agent-review-recipes/README.md)、[D3-I3既知FAILと受入境界](../D3-I3-acceptance-evidence.md)、[D2-I6B operator手順/証跡](../D2-I6B-operator-acceptance.md)。D3-I3に記載された81 PASS / 1 FAIL、I2 regressionの459 PASS / 2 SKIP / 1 FAIL、D2 full suiteの4,280 PASS / 24 SKIP / 1 FAILは継承値であり、このD4-I1 test結果ではありません。再発・起動失敗はFAIL/UNKNOWNのまま記録し、無限再試行やskipで隠しません。
+
+## Issue #206: strict startup内部原因の限定診断
+
+### D4-I2 live evidence
+
+Operatorが記録した対象はworkflow `925bfbec-9a15-4f84-8b49-067bbb6b347f`、run `run-5d01578559cd499885d63b1fd3362388`、request `121fa16b-3f04-4f3b-b98a-92df8290b8a9`、definition `bfbbaee9-7564-458b-90b3-ac66b0dfea2d` revision 1です。strict run POSTはHTTP 409 `strict_execution_uncertain`、validate/register/runは各一度で、再送はありません。Bridgeはspawn `09:52:06`、readiness timeout後の`needs_reconciliation` `09:52:16`、worker exit 1 `09:52:18`でした。
+
+既存worker診断は`MAIN_STRICT_MANIFEST_REVALIDATION`、外側例外`StrictVariableRuntimeError`、reason `strict_variable_run_invalid`、stack `worker.py::_strict_worker_adapter:1177` → `strict_variable_runtime.py::from_manifest_claim:178` → `_from_reserved_manifest_bytes:238`でした。entryの先行manifest/Agent ledger検証は通過し、process identityとDBOS起動には到達せず、Agent invocation 0件・variable mutation 0件でした。この診断に例外chainがなかったため、HTTP 409のreadiness timeoutとworker検証失敗のどちらが先か/因果関係はlive証跡だけでは確定できません。既存run、実DB/config、Bridgeには今回追加アクセスしていません。
+
+### 追加したrun-local診断
+
+`worker-startup-diagnostic-<launch_id>.json`（launch idを得られない場合は`worker-startup-diagnostic.json`）のversion 1に、`failure.exception_chain`と`failure.exception_chain_truncated`/`exception_chain_cycle_detected`を追加しました。明示causeを優先し、なければ`__context__`をたどります。`from None`でsuppressedになったcontextも対象です。chainは最大8件で深い側を残し、各例外には安全な型、固定allowlist reason、package相対stack、限定整数のerrno/winerror/SQLite codeとSQLite error-nameを記録します。exception text、repr、locals、絶対path、argv/env/config、SQL、token、prompt/answerは記録しません。総frame数は8、file path長は180文字以下、診断全体は4 KiB、stage履歴は最大64 eventです。
+
+`stages`はouter stageごとのgroupです。各`events`要素は`[substage|null, elapsed_ms, outcome]`で、outcomeは`ok`または`failed`です。elapsedはmonotonic clockによる整数msです。substageは固定名のみで、Entry/Mainの重複strict検証、snapshot file/normalized input、request binding、variable ledger、initial store、Agent ledger各境界を記録します。例外時は最後の完了/失敗substage時間が残ります。履歴は64 eventまでで、上限時は古いeventから切り詰めて`stage_history_truncated`を立てます。診断書込みはbest effortで、本来の例外/statusを変えず、成功時にstartup failure fileは作りません。`worker-entry-status.json`の3 keyは変更していません。
+
+### 隔離preflightと競合再現
+
+保存recipeを使いsystem-tempに新規state/workspaceを作り、Agent runtimeはfake providerに置換、process identityを`None`にしてDBOSより前で停止しました。実Bridge、実Agent dispatch、既存run、実DBは使っていません。診断historyの上限/圧縮テストを調整する過程でpreflight testを5回実行し、初回2回は診断出力の期待値assertionでtestが失敗、後続3回はPASSしました。5回とも隔離runはidentity境界でのみexit 1になり、Agent invocation/variable mutationは0件でした。request stateを事前に`starting`へ遷移させた安定preflightでは、entryの2回とworker mainの1回のstrict検証が通りました。
+
+後続3回のPASS診断では、entryのmanifest read経路が2.845–3.186秒、明示strict再検証が2.972–3.227秒、worker mainのvariable adapter再検証が3.120–4.449秒、3検証合計は9.156–10.266秒でした。snapshot file検証は各0.882–1.460秒、normalized input binding検証は1.829–2.740秒でした。request identity/classificationは各9–11ms、request reservation readは2–3ms、variable ledger inspectは79–123ms、Agent ledger inspectは5–8msでした。SQLite busy/errorの兆候はありませんでした。遅延の大半は重複したsnapshot fileとnormalized input検証です。readiness pollによる追加検証や実機負荷はこの測定に含まれず、数値は性能保証ではありません。
+
+別の隔離fault injectionでは、3回目の`StrictWorkflowBindingVerifier._confirm_stable`直前にtemp requests DBのstateを`starting`から`needs_reconciliation`へ変更しました。検証失敗は外側`StrictVariableRuntimeError`のまま、診断chainに`StrictReaderGateError` → `StrictWorkflowSnapshotError` → `StrictWorkflowBindingError`と`strict_binding.py::_confirm_stable`の相対stackを残しました。DBOS/identity/Agent dispatch/variable mutationは発生しませんでした。stateが事前に`starting`で安定している場合は同じ前段を通過しています。
+
+### 原因の評価と運用上の残件
+
+`StrictWorkflowRequestReservation`はmutable `state`を含むdataclassで、`StrictWorkflowBindingVerifier._confirm_stable`は再読込したrequest全体を`current_request != request`で比較します。service readinessは10秒で、各pollの`_inspect_run`もstrict reserved verificationを行います。隔離測定の約10.08秒と、注入試験の再現は、readiness timeoutでserviceが`needs_reconciliation`へ遷移する最中にworker mainが安定性再確認を行うと`StrictWorkflowBindingError`を起こし得ることを示します。これはlive runの外側例外・stage・所要時間と整合する有力仮説ですが、旧runの内側causeは取得されていないため、liveの確定原因とは扱いません。
+
+診断目的の次の最小修正案は`_confirm_stable`の比較を不変request/binding fieldsに限定し、lifecycle `state`変化だけでbindingを不一致扱いしないことです。これは今回実装していません。別原因の可能性と、timeout後にworkerが起動を続ける場合の`strict_execution_uncertain`/再送禁止 semanticsをChatGPT判断に戻します。readiness timeout延長、認可・整合性ゲート緩和、retry、recovery/state transition変更は行っていません。
+
+`needs_reconciliation`はadmissionのactive stateに含まれ、global active workflow上限は2です。今回の失敗2件が残っていれば両枠または同workspace制約を占め、新規runを拒否し得ます。実DB状態は照会していないため実 occupancyは未確認です。既存runをrecover/retry/updateせず、原因修正とmerge後にoperator再起動を経て、新規fixture/runを一度だけ使う方針です。以前のmode=ro接続後にSHM timestampが変化した観測は因果不明として維持し、今回SQLite connectionは開いていません。

@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import uuid
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -70,6 +71,12 @@ _MANIFEST_FIELDS = frozenset(
         "variable_store_schema_version",
     }
 )
+
+
+def _startup_measure(name: str) -> AbstractContextManager[None]:
+    from .worker_startup_diagnostics import WorkerStartupSubstage, worker_startup_measure
+
+    return worker_startup_measure(WorkerStartupSubstage(name))
 
 
 class StrictWorkflowSnapshotError(RuntimeError):
@@ -435,19 +442,24 @@ class StrictWorkflowSnapshotVerifier:
         try:
             root = _resolve_state_root(self._state_root)
             _validate_run_id(run_id)
-            reservation = StrictWorkflowRequestStore(root).read_binding(run_id)
+            with _startup_measure("strict_snapshot_reservation_read"):
+                reservation = StrictWorkflowRequestStore(root).read_binding(run_id)
             if reservation is None:
                 _raise_snapshot_error()
-            checked = _verify_snapshot_files(root, self._allowed_roots, run_id)
+            with _startup_measure("strict_snapshot_files_verify"):
+                checked = _verify_snapshot_files(root, self._allowed_roots, run_id)
             manifest = checked.manifest
-            _check_reservation_matches_manifest(reservation, manifest)
-            binding = StrictWorkflowBindingVerifier(root).verify_normalized_input(
-                run_id,
-                checked.input_value,
-                expected_workflow_id=manifest.workflow_id,
-                expected_request_digest=manifest.request_digest,
-            )
-            _check_binding_metadata_matches_manifest(binding, manifest)
+            with _startup_measure("strict_snapshot_reservation_metadata_check"):
+                _check_reservation_matches_manifest(reservation, manifest)
+            with _startup_measure("strict_snapshot_normalized_input_verify"):
+                binding = StrictWorkflowBindingVerifier(root).verify_normalized_input(
+                    run_id,
+                    checked.input_value,
+                    expected_workflow_id=manifest.workflow_id,
+                    expected_request_digest=manifest.request_digest,
+                )
+            with _startup_measure("strict_snapshot_binding_metadata_check"):
+                _check_binding_metadata_matches_manifest(binding, manifest)
 
             definition = checked.definition
             if not _is_strict_definition(definition):
@@ -457,22 +469,24 @@ class StrictWorkflowSnapshotVerifier:
                 _raise_snapshot_error()
             _ensure_variable_store_boundary(checked.run_directory)
             run_binding = _run_binding_input(manifest)
-            ledger = StrictWorkflowVariableMutationStore(
-                checked.run_directory,
-                run_binding,
-                contract,
-            ).inspect_ledger()
+            with _startup_measure("strict_snapshot_variable_ledger_inspect"):
+                ledger = StrictWorkflowVariableMutationStore(
+                    checked.run_directory,
+                    run_binding,
+                    contract,
+                ).inspect_ledger()
             if ledger.run_id != run_id:
                 _raise_snapshot_error()
             if ledger.mutation_count == 0:
                 if ledger.state_count != 0 or ledger.frame_count < 1:
                     _raise_snapshot_error()
                 if ledger.frame_count == 1:
-                    info = _inspect_initial_variable_store(
-                        checked.run_directory,
-                        manifest,
-                        _parse_manifest_timestamp(manifest.created_at),
-                    )
+                    with _startup_measure("strict_snapshot_initial_store_inspect"):
+                        info = _inspect_initial_variable_store(
+                            checked.run_directory,
+                            manifest,
+                            _parse_manifest_timestamp(manifest.created_at),
+                        )
                     if info.frame_count != 1 or info.variable_state_count != 0:
                         _raise_snapshot_error()
             elif ledger.state_count < 1:

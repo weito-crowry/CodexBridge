@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,12 @@ _OPERATIONS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "object_delete": (frozenset({"path"}), frozenset()),
     "variable_delete": (frozenset(), frozenset()),
 }
+
+
+def _startup_measure(name: str) -> AbstractContextManager[None]:
+    from .worker_startup_diagnostics import WorkerStartupSubstage, worker_startup_measure
+
+    return worker_startup_measure(WorkerStartupSubstage(name))
 
 
 class StrictVariableRuntimeError(RuntimeError):
@@ -173,8 +180,10 @@ class StrictWorkflowVariableRuntimeAdapter:
     ) -> StrictWorkflowVariableRuntimeAdapter:
         """Use only identity claims read from the reserved manifest itself."""
         try:
-            manifest_bytes = _read_manifest_bytes(Path(state_root), run_id)
-            claim = parse_strict_manifest_v2(manifest_bytes)
+            with _startup_measure("strict_variable_manifest_read"):
+                manifest_bytes = _read_manifest_bytes(Path(state_root), run_id)
+            with _startup_measure("strict_variable_manifest_parse"):
+                claim = parse_strict_manifest_v2(manifest_bytes)
             return cls._from_reserved_manifest_bytes(
                 Path(state_root),
                 run_id,
@@ -202,36 +211,42 @@ class StrictWorkflowVariableRuntimeAdapter:
     ) -> StrictWorkflowVariableRuntimeAdapter:
         try:
             run_directory = Path(state_root) / run_id
-            verified = verify_strict_reserved_readonly(
-                state_root,
-                run_id,
-                manifest_bytes,
-                expected_workflow_id=expected_workflow_id,
-                expected_request_digest=expected_request_digest,
-                allowed_roots=allowed_roots,
-            )
-            if verified is None or verified.reservation_verified is not True:
-                raise StrictVariableRuntimeError("strict_variable_run_invalid")
-            definition = verified._definition
-            if definition is None or definition.contract is None:
-                raise StrictVariableRuntimeError("strict_variable_run_invalid")
-            normalized_input = verified._normalized_input
-            if type(normalized_input) is not dict:
-                raise StrictVariableRuntimeError("strict_variable_run_invalid")
-            store = StrictWorkflowVariableMutationStore(
-                run_directory,
-                _run_binding_input(verified.manifest),
-                definition.contract,
-            )
-            return cls(
-                run_directory,
-                definition.contract,
-                store,
-                projection_provider=projection_provider,
-                normalized_input=normalized_input,
-                verified_manifest=verified.manifest,
-                pinned_definition=definition.definition,
-            )
+            with _startup_measure("strict_variable_reserved_verify"):
+                verified = verify_strict_reserved_readonly(
+                    state_root,
+                    run_id,
+                    manifest_bytes,
+                    expected_workflow_id=expected_workflow_id,
+                    expected_request_digest=expected_request_digest,
+                    allowed_roots=allowed_roots,
+                )
+            with _startup_measure("strict_variable_metadata_check"):
+                if verified is None or verified.reservation_verified is not True:
+                    raise StrictVariableRuntimeError("strict_variable_run_invalid")
+                definition = verified._definition
+                if definition is None or definition.contract is None:
+                    raise StrictVariableRuntimeError("strict_variable_run_invalid")
+                normalized_input = verified._normalized_input
+                if type(normalized_input) is not dict:
+                    raise StrictVariableRuntimeError("strict_variable_run_invalid")
+                run_binding = _run_binding_input(verified.manifest)
+            with _startup_measure("strict_variable_mutation_store_construct"):
+                store = StrictWorkflowVariableMutationStore(
+                    run_directory,
+                    run_binding,
+                    definition.contract,
+                )
+            with _startup_measure("strict_variable_adapter_construct"):
+                adapter = cls(
+                    run_directory,
+                    definition.contract,
+                    store,
+                    projection_provider=projection_provider,
+                    normalized_input=normalized_input,
+                    verified_manifest=verified.manifest,
+                    pinned_definition=definition.definition,
+                )
+            return adapter
         except StrictVariableRuntimeError:
             raise
         except Exception:

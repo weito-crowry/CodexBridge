@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
+import time
 import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -19,6 +21,9 @@ from .strict_manifest import _is_symlink_or_junction
 _MAX_DIAGNOSTIC_BYTES = 4096
 _MAX_FRAMES = 8
 _MAX_TRACEBACK_DEPTH = 64
+_MAX_EXCEPTION_CHAIN_DEPTH = 8
+_MAX_EXCEPTION_CHAIN_WALK = 64
+_MAX_STAGE_HISTORY = 64
 _SAFE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z", re.ASCII)
 _LAUNCH_ID = re.compile(r"[0-9a-f]{32}\Z", re.ASCII)
 _SHUTDOWN_FILE = re.compile(r"worker-shutdown-([0-9a-f]{32})\.request\Z", re.ASCII)
@@ -40,6 +45,42 @@ _ALLOWED_REASON_CODES = frozenset(
         "strict_variable_invalid",
         "strict_variable_storage_unavailable",
         "strict_variable_resource_limit",
+        "NEEDS_RECONCILIATION",
+    }
+)
+_ALLOWED_SQLITE_ERROR_NAMES = frozenset(
+    {
+        "SQLITE_ABORT",
+        "SQLITE_AUTH",
+        "SQLITE_BUSY",
+        "SQLITE_CANTOPEN",
+        "SQLITE_CONSTRAINT",
+        "SQLITE_CORRUPT",
+        "SQLITE_ERROR",
+        "SQLITE_FULL",
+        "SQLITE_IOERR",
+        "SQLITE_LOCKED",
+        "SQLITE_MISMATCH",
+        "SQLITE_MISUSE",
+        "SQLITE_NOMEM",
+        "SQLITE_NOTADB",
+        "SQLITE_PERM",
+        "SQLITE_PROTOCOL",
+        "SQLITE_READONLY",
+        "SQLITE_SCHEMA",
+        "SQLITE_TOOBIG",
+        "SQLITE_WARNING",
+        "SQLITE_BUSY_RECOVERY",
+        "SQLITE_BUSY_SNAPSHOT",
+        "SQLITE_LOCKED_SHAREDCACHE",
+        "SQLITE_IOERR_READ",
+        "SQLITE_IOERR_SHORT_READ",
+        "SQLITE_IOERR_WRITE",
+        "SQLITE_IOERR_FSYNC",
+        "SQLITE_IOERR_SHMOPEN",
+        "SQLITE_IOERR_SHMSIZE",
+        "SQLITE_IOERR_SHMLOCK",
+        "SQLITE_IOERR_SHMMAP",
     }
 )
 
@@ -80,6 +121,28 @@ class WorkerStartupStage(StrEnum):
     MAIN_DBOS_DESTROY = "worker_main_dbos_destroy"
 
 
+class WorkerStartupSubstage(StrEnum):
+    """Fixed names for bounded strict-startup measurements."""
+
+    VARIABLE_MANIFEST_READ = "strict_variable_manifest_read"
+    VARIABLE_MANIFEST_PARSE = "strict_variable_manifest_parse"
+    VARIABLE_RESERVED_VERIFY = "strict_variable_reserved_verify"
+    VARIABLE_METADATA_CHECK = "strict_variable_metadata_check"
+    VARIABLE_MUTATION_STORE = "strict_variable_mutation_store_construct"
+    VARIABLE_ADAPTER = "strict_variable_adapter_construct"
+    READER_CLASSIFY = "strict_reader_classify_readonly"
+    READER_REQUEST_IDENTITY = "strict_reader_request_identity_check"
+    READER_RESERVED_VERIFY = "strict_reader_reserved_verify"
+    READER_AGENT_LEDGER = "strict_reader_agent_ledger_inspect"
+    SNAPSHOT_RESERVATION_READ = "strict_snapshot_reservation_read"
+    SNAPSHOT_FILES = "strict_snapshot_files_verify"
+    SNAPSHOT_NORMALIZED_INPUT = "strict_snapshot_normalized_input_verify"
+    SNAPSHOT_RESERVATION_METADATA = "strict_snapshot_reservation_metadata_check"
+    SNAPSHOT_BINDING_METADATA = "strict_snapshot_binding_metadata_check"
+    SNAPSHOT_VARIABLE_LEDGER = "strict_snapshot_variable_ledger_inspect"
+    SNAPSHOT_INITIAL_STORE = "strict_snapshot_initial_store_inspect"
+
+
 class WorkerStartupDiagnostic:
     """Write one exclusive run-local diagnostic for a startup failure."""
 
@@ -91,6 +154,9 @@ class WorkerStartupDiagnostic:
         self._stage = WorkerStartupStage.ENTRY_CONFIG_READ
         self._failed = False
         self._completed = False
+        self._stage_started_ns = time.perf_counter_ns()
+        self._stages: list[dict[str, object]] = []
+        self._stage_history_truncated = False
 
     @property
     def stage(self) -> WorkerStartupStage:
@@ -98,7 +164,31 @@ class WorkerStartupDiagnostic:
 
     def begin(self, stage: WorkerStartupStage) -> None:
         if not self._completed and not self._failed:
+            if stage is not self._stage:
+                self._append_stage(
+                    stage=self._stage,
+                    substage=None,
+                    elapsed_ns=time.perf_counter_ns() - self._stage_started_ns,
+                    outcome="completed",
+                )
             self._stage = stage
+            self._stage_started_ns = time.perf_counter_ns()
+
+    def record_substage(
+        self,
+        substage: WorkerStartupSubstage,
+        *,
+        elapsed_ns: int,
+        outcome: str,
+    ) -> None:
+        if self._completed or self._failed:
+            return
+        self._append_stage(
+            stage=self._stage,
+            substage=substage,
+            elapsed_ns=elapsed_ns,
+            outcome=outcome,
+        )
 
     def set_launch_id_from_config(self, shutdown_file: object) -> None:
         if not isinstance(shutdown_file, str):
@@ -115,6 +205,12 @@ class WorkerStartupDiagnostic:
             return
         self._failed = True
         try:
+            self._append_stage(
+                stage=self._stage,
+                substage=None,
+                elapsed_ns=time.perf_counter_ns() - self._stage_started_ns,
+                outcome="failed",
+            )
             failure: dict[str, object] = {
                 "stage": self._stage.value,
                 "exception_class": _safe_exception_class(error),
@@ -123,18 +219,60 @@ class WorkerStartupDiagnostic:
             safe_reason = _safe_reason_code(error, reason_code)
             if safe_reason is not None:
                 failure["reason_code"] = safe_reason
-            if isinstance(error, OSError):
-                for name in ("errno", "winerror"):
-                    value = getattr(error, name, None)
-                    if type(value) is int and abs(value) <= 65535:
-                        failure[name] = value
-            frames = _safe_frames(error)
-            if frames:
-                failure["frames"] = frames
+            _add_safe_exception_codes(error, failure)
+            chain, chain_errors, chain_cycle, chain_truncated = _safe_exception_chain(error)
+            failure["exception_chain"] = chain
+            failure["exception_chain_cycle_detected"] = chain_cycle
+            failure["exception_chain_truncated"] = chain_truncated
+            remaining_frames = self._add_chain_frames(
+                chain,
+                chain_errors,
+                remaining=_MAX_FRAMES,
+            )
+            outer_frames = _safe_frames(error)
+            emitted_outer_frames = outer_frames[-remaining_frames:] if remaining_frames else []
+            if emitted_outer_frames:
+                failure["frames"] = emitted_outer_frames
             self._persist(failure)
         except BaseException:
             # Never let diagnostic extraction replace the startup exception.
             return
+
+    def _append_stage(
+        self,
+        *,
+        stage: WorkerStartupStage,
+        substage: WorkerStartupSubstage | None,
+        elapsed_ns: int,
+        outcome: str,
+    ) -> None:
+        entry: dict[str, object] = {
+            "stage": stage.value,
+            "elapsed_ms": min(max(int(elapsed_ns // 1_000_000), 0), 3_600_000),
+            "outcome": outcome,
+        }
+        if substage is not None:
+            entry["substage"] = substage.value
+        self._stages.append(entry)
+        if len(self._stages) > _MAX_STAGE_HISTORY:
+            del self._stages[0]
+            self._stage_history_truncated = True
+
+    def _add_chain_frames(
+        self,
+        chain: list[dict[str, object]],
+        errors: list[BaseException],
+        *,
+        remaining: int,
+    ) -> int:
+        for entry, error in reversed(list(zip(chain, errors, strict=True))):
+            if remaining <= 0:
+                break
+            frames = _safe_frames(error)[-remaining:]
+            if frames:
+                entry["frames"] = frames
+                remaining -= len(frames)
+        return remaining
 
     def _persist(self, failure: dict[str, object]) -> None:
         if self._run_id is None or self._mode is None:
@@ -156,15 +294,11 @@ class WorkerStartupDiagnostic:
                 "mode": self._mode,
                 "launch_id": self._launch_id,
                 "failure": failure,
+                "stages": _compact_stage_history(self._stages),
+                "stage_history_truncated": self._stage_history_truncated,
             }
-            payload = json.dumps(
-                document,
-                ensure_ascii=True,
-                allow_nan=False,
-                separators=(",", ":"),
-                sort_keys=True,
-            ).encode("utf-8")
-            if len(payload) <= _MAX_DIAGNOSTIC_BYTES:
+            payload = _bounded_payload(document)
+            if payload is not None:
                 _write_diagnostic_exclusive(self._run_dir, payload, filename=filename)
         except BaseException:
             # Diagnostic persistence is observational and cannot replace startup behavior.
@@ -185,6 +319,37 @@ def worker_startup_diagnostic_scope(
         yield
     finally:
         _ACTIVE_DIAGNOSTIC.reset(token)
+
+
+@contextmanager
+def worker_startup_measure(substage: WorkerStartupSubstage) -> Iterator[None]:
+    """Record a fixed-name elapsed time only inside a startup diagnostic scope."""
+    diagnostic = current_worker_startup_diagnostic()
+    if diagnostic is None:
+        yield
+        return
+    started_ns = time.perf_counter_ns()
+    try:
+        yield
+    except BaseException:
+        try:
+            diagnostic.record_substage(
+                substage,
+                elapsed_ns=time.perf_counter_ns() - started_ns,
+                outcome="failed",
+            )
+        except BaseException:
+            pass
+        raise
+    else:
+        try:
+            diagnostic.record_substage(
+                substage,
+                elapsed_ns=time.perf_counter_ns() - started_ns,
+                outcome="completed",
+            )
+        except BaseException:
+            pass
 
 
 def current_worker_startup_diagnostic() -> WorkerStartupDiagnostic | None:
@@ -222,11 +387,155 @@ def _safe_reason_code(error: BaseException, reason_code: str | None) -> str | No
     candidate = reason_code
     if candidate is None and type(error).__name__ == "StrictVariableRuntimeError":
         candidate = getattr(error, "reason_code", None)
+    elif candidate is None and type(error).__name__ in {
+        "StrictReaderGateError",
+        "StrictWorkflowSnapshotError",
+    }:
+        candidate = "NEEDS_RECONCILIATION"
     elif candidate is None and type(error).__name__ == "AgentRuntimeBindingError":
         args = getattr(error, "args", ())
         if isinstance(args, tuple) and args and type(args[0]) is str:
             candidate = args[0]
     return candidate if type(candidate) is str and candidate in _ALLOWED_REASON_CODES else None
+
+
+def _add_safe_exception_codes(error: BaseException, target: dict[str, object]) -> None:
+    if isinstance(error, OSError):
+        for name in ("errno", "winerror"):
+            value = getattr(error, name, None)
+            if type(value) is int and abs(value) <= 65535:
+                target[name] = value
+    if isinstance(error, sqlite3.Error):
+        code = getattr(error, "sqlite_errorcode", None)
+        if type(code) is int and 0 < code <= 2_147_483_647:
+            target["sqlite_errorcode"] = code
+        sqlite_name = getattr(error, "sqlite_errorname", None)
+        if type(sqlite_name) is str and sqlite_name in _ALLOWED_SQLITE_ERROR_NAMES:
+            target["sqlite_errorname"] = sqlite_name
+
+
+def _safe_exception_chain(
+    error: BaseException,
+) -> tuple[list[dict[str, object]], list[BaseException], bool, bool]:
+    errors: list[BaseException] = []
+    seen = {id(error)}
+    current = error
+    cycle_detected = False
+    walk_truncated = False
+    try:
+        for _ in range(_MAX_EXCEPTION_CHAIN_WALK):
+            explicit_cause = current.__cause__
+            nested = explicit_cause if explicit_cause is not None else current.__context__
+            if nested is None:
+                break
+            if id(nested) in seen:
+                cycle_detected = True
+                break
+            seen.add(id(nested))
+            errors.append(nested)
+            current = nested
+        else:
+            walk_truncated = current.__cause__ is not None or current.__context__ is not None
+    except BaseException:
+        # Exception chain access is observational and best effort.
+        return [], [], False, False
+
+    truncated = walk_truncated or len(errors) > _MAX_EXCEPTION_CHAIN_DEPTH
+    selected_errors = errors[-_MAX_EXCEPTION_CHAIN_DEPTH:]
+    entries: list[dict[str, object]] = []
+    for nested in selected_errors:
+        entry: dict[str, object] = {"exception_class": _safe_exception_class(nested)}
+        reason_code = _safe_reason_code(nested, None)
+        if reason_code is not None:
+            entry["reason_code"] = reason_code
+        _add_safe_exception_codes(nested, entry)
+        entries.append(entry)
+    return entries, selected_errors, cycle_detected, truncated
+
+
+def _bounded_payload(document: dict[str, object]) -> bytes | None:
+    def encode() -> bytes:
+        return json.dumps(
+            document,
+            ensure_ascii=True,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+
+    while True:
+        payload = encode()
+        if len(payload) <= _MAX_DIAGNOSTIC_BYTES:
+            return payload
+
+        stages = document.get("stages")
+        if isinstance(stages, list) and stages:
+            first_group = stages[0]
+            if isinstance(first_group, dict):
+                events = first_group.get("events")
+                if isinstance(events, list):
+                    if events:
+                        del events[0]
+                    else:
+                        del stages[0]
+                    document["stage_history_truncated"] = True
+                    continue
+            if len(stages) > 1:
+                del stages[0]
+                document["stage_history_truncated"] = True
+                continue
+
+        failure = document.get("failure")
+        if not isinstance(failure, dict):
+            return None
+        outer_frames = failure.get("frames")
+        if isinstance(outer_frames, list) and outer_frames:
+            del outer_frames[0]
+            continue
+
+        chain = failure.get("exception_chain")
+        if isinstance(chain, list):
+            entry_with_frames = next(
+                (
+                    entry
+                    for entry in chain
+                    if isinstance(entry, dict)
+                    and isinstance(entry.get("frames"), list)
+                    and entry["frames"]
+                ),
+                None,
+            )
+            if entry_with_frames is not None:
+                del entry_with_frames["frames"][0]
+                continue
+            if len(chain) > 1:
+                del chain[0]
+                failure["exception_chain_truncated"] = True
+                continue
+        return None
+
+
+def _compact_stage_history(
+    stages: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    groups: list[dict[str, object]] = []
+    for stage in stages:
+        stage_name = stage["stage"]
+        if groups and groups[-1]["stage"] == stage_name:
+            events = groups[-1]["events"]
+        else:
+            group: dict[str, object] = {"stage": stage_name, "events": []}
+            groups.append(group)
+            events = group["events"]
+        assert isinstance(events, list)
+        events.append(
+            [
+                stage.get("substage"),
+                stage["elapsed_ms"],
+                "ok" if stage["outcome"] == "completed" else "failed",
+            ]
+        )
+    return groups
 
 
 def _safe_frames(error: BaseException) -> list[dict[str, object]]:
@@ -241,6 +550,8 @@ def _safe_frames(error: BaseException) -> list[dict[str, object]]:
             except (OSError, TypeError, ValueError):
                 continue
             if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+                continue
+            if len(relative) > 180:
                 continue
             function = frame.f_code.co_name
             if not _SAFE_NAME.fullmatch(function):
