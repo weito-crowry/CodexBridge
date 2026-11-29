@@ -1,0 +1,353 @@
+document:
+  dsl: "1.0.3"
+  namespace: codexbridge
+  name: d3-i2-agent-review
+  version: "1.0.0"
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - initialize_input_snapshot:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: input_snapshot
+        scope: workflow
+        value: "${ . }"
+  - restore_machine_input:
+      set: '${ $cbvars.workflow.input_snapshot }'
+  - evaluate_machine:
+      set: |-
+        ${
+          def unknown(code; reason; evidence_ref):
+            {version: 1, verdict: "UNKNOWN", reason: reason,
+             findings: [{code: code, message: reason, evidence_ref: evidence_ref}]};
+          def known(verdict; reason):
+            {version: 1, verdict: verdict, reason: reason, findings: []};
+          if type != "object" then
+            unknown("INVALID_INPUT"; "input is not an object"; "input")
+          elif (has("record") | not) then
+            unknown("RECORD_MISSING"; "record is missing"; "input:record")
+          elif .record == null then
+            unknown("RECORD_NULL"; "record is null"; "input:record")
+          elif (.record | type) != "object" then
+            unknown("RECORD_INVALID_TYPE"; "record is not an object"; "input:record")
+          elif (.record | has("quality_ok") | not) then
+            unknown("QUALITY_FLAG_MISSING"; "record.quality_ok is missing"; "input:record.quality_ok")
+          elif .record.quality_ok == null then
+            unknown("QUALITY_FLAG_NULL"; "record.quality_ok is null"; "input:record.quality_ok")
+          elif (.record.quality_ok | type) != "boolean" then
+            unknown("QUALITY_FLAG_INVALID_TYPE"; "record.quality_ok is not boolean"; "input:record.quality_ok")
+          else
+            (try {ok: true, values: [limit(2; (.record.quality_ok))]} catch {ok: false}) as $evaluation
+            | if ($evaluation.ok | not) then
+                unknown("PREDICATE_EVALUATION_FAILED"; "predicate evaluation failed"; "predicate:record.quality_ok")
+              elif ($evaluation.values | length) == 0 then
+                unknown("PREDICATE_NO_VALUE"; "predicate produced no values"; "predicate:record.quality_ok")
+              elif ($evaluation.values | length) > 1 then
+                unknown("PREDICATE_MULTIPLE_VALUES"; "predicate produced multiple values"; "predicate:record.quality_ok")
+              elif ($evaluation.values[0] | type) != "boolean" then
+                unknown("PREDICATE_NON_BOOLEAN"; "predicate result is not boolean"; "predicate:record.quality_ok")
+              elif $evaluation.values[0] then
+                known("OK"; "predicate is true")
+              else
+                {version: 1, verdict: "NG", reason: "predicate is false",
+                 findings: [{code: "QUALITY_FLAG_FALSE", message: "record.quality_ok is false",
+                             evidence_ref: "input:record.quality_ok"}]}
+              end
+          end
+        }
+  - save_machine_result:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: machine_result
+        scope: workflow
+        value: "${ . }"
+  - judge_record:
+      call: codexbridge-agent
+      input:
+        from: '${ $cbvars.workflow.input_snapshot }'
+      with:
+        operation: invoke
+        provider: codex
+        target: default
+        session:
+          mode: new
+        prompt: |
+          Judge the non-Issue data quality record in the input JSON.
+          Return exactly one JSON object with the keys version, verdict, reason, findings.
+          The verdict must be exactly one of OK, NG, UNKNOWN.
+          Every finding must contain exactly the keys code, message, evidence_ref, each a string.
+          Return JSON only, with no Markdown fence, heading, or preceding text.
+          Input JSON: {{input_json}}
+        bindings:
+          input_json:
+            from: "${ . }"
+            format: json
+        response:
+          format: json
+          schema:
+            type: object
+            properties:
+              version:
+                type: integer
+                enum: [1]
+              verdict:
+                type: string
+                enum: [OK, NG, UNKNOWN]
+              reason:
+                type: string
+              findings:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    code:
+                      type: string
+                    message:
+                      type: string
+                    evidence_ref:
+                      type: string
+                  required: [code, message, evidence_ref]
+                  additionalProperties: false
+            required: [version, verdict, reason, findings]
+            additionalProperties: false
+        wait: true
+  - normalize_agent_result:
+      set: |-
+        ${
+          {
+            status: .status,
+            error_code: (
+              if (.error | type) == "object"
+                 and (.error | has("code"))
+                 and (.error.code | type) == "string"
+              then .error.code
+              else null
+              end
+            ),
+            judgment:
+              if .status == "SUCCEEDED"
+                 and (.data | type) == "object"
+                 and .data.version == 1
+                 and (.data.verdict == "OK" or .data.verdict == "NG" or .data.verdict == "UNKNOWN")
+                 and (.data.reason | type) == "string"
+                 and (.data.findings | type) == "array"
+              then .data
+              else
+                {
+                  version: 1,
+                  verdict: "UNKNOWN",
+                  reason:
+                    if .status == "FAILED" and .error.code == "output_invalid" then
+                      "Agent response did not satisfy its JSON schema"
+                    else
+                      "Agent status " + (.status // "UNKNOWN") + " has no accepted judgment"
+                    end,
+                  findings: [
+                    {
+                      code:
+                        if (.error | type) == "object"
+                           and (.error | has("code"))
+                           and (.error.code | type) == "string"
+                        then .error.code
+                        else "AGENT_RESULT_UNAVAILABLE"
+                        end,
+                      message: "No schema-valid successful judgment was available.",
+                      evidence_ref: "agent:judgment"
+                    }
+                  ]
+                }
+              end
+          }
+        }
+  - save_agent_state:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: agent_state
+        scope: workflow
+        value: "${ . }"
+  - prepare_combined_input:
+      set: '${ {judgments: [$cbvars.workflow.machine_result, $cbvars.workflow.agent_state.judgment]} }'
+  - evaluate_combined:
+      set: |-
+        ${
+          def unknown(code; reason):
+            {version: 1, verdict: "UNKNOWN", reason: reason,
+             findings: [{code: code, message: reason, evidence_ref: "input:judgments"}]};
+          def conclusion(verdict; reason; code):
+            {version: 1, verdict: verdict, reason: reason,
+             findings: (if code == null then [] else
+               [{code: code, message: reason, evidence_ref: "input:judgments"}]
+             end)};
+          def valid_finding:
+            if type != "object" then false
+            else
+              ((keys - ["code", "message", "evidence_ref"]) | length) == 0
+              and has("code")
+              and (.code | type) == "string"
+              and has("message")
+              and (.message | type) == "string"
+              and (if has("evidence_ref") then (.evidence_ref | type) == "string" else true end)
+            end;
+          def valid_judgment:
+            if type != "object" then false
+            else
+              keys == ["findings", "reason", "verdict", "version"]
+              and .version == 1
+              and (.verdict | type) == "string"
+              and (.verdict == "OK" or .verdict == "NG" or .verdict == "UNKNOWN")
+              and (.reason | type) == "string"
+              and (.findings | type) == "array"
+              and all(.findings[]; valid_finding)
+            end;
+          if type != "object" then
+            unknown("INVALID_INPUT"; "input is not an object")
+          elif (has("judgments") | not) then
+            unknown("JUDGMENTS_MISSING"; "judgments is missing")
+          elif (.judgments | type) != "array" then
+            unknown("JUDGMENTS_INVALID_TYPE"; "judgments is not an array")
+          elif (.judgments | length) == 0 then
+            unknown("JUDGMENTS_EMPTY"; "judgments is empty")
+          elif any(.judgments[]; (valid_judgment | not)) then
+            unknown("JUDGMENT_INVALID"; "judgments contains a malformed judgment")
+          elif any(.judgments[]; .verdict == "NG") then
+            conclusion("NG"; "one or more judgments are NG"; "NG_PRESENT")
+          elif all(.judgments[]; .verdict == "OK") then
+            conclusion("OK"; "all judgments are OK"; null)
+          else
+            conclusion("UNKNOWN"; "one or more judgments are UNKNOWN"; "UNKNOWN_PRESENT")
+          end
+        }
+  - save_combined_result:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: combined_result
+        scope: workflow
+        value: "${ . }"
+  - review_judgments:
+      call: codexbridge-agent
+      input:
+        from: '${ $context }'
+      with:
+        operation: invoke
+        provider: codex
+        target: default
+        session:
+          mode: new
+        prompt: |
+          Review the independent Machine and Agent judgments and their Combined result.
+          Return exactly one JSON object with the keys version, verdict, reason, findings.
+          The verdict must be exactly one of OK, NG, UNKNOWN.
+          Every finding must contain exactly the keys code, message, evidence_ref, each a string.
+          Return JSON only, with no Markdown fence, heading, or preceding text.
+          Machine judgment JSON: {{machine_json}}
+          Agent judgment JSON: {{agent_json}}
+          Agent status JSON: {{agent_status}}
+          Agent error code JSON: {{agent_error_code}}
+          Combined judgment JSON: {{combined_json}}
+        bindings:
+          machine_json:
+            from: "${ $cbvars.workflow.machine_result }"
+            format: json
+          agent_json:
+            from: "${ $cbvars.workflow.agent_state.judgment }"
+            format: json
+          agent_status:
+            from: "${ $cbvars.workflow.agent_state.status }"
+            format: json
+          agent_error_code:
+            from: "${ $cbvars.workflow.agent_state.error_code }"
+            format: json
+          combined_json:
+            from: "${ $cbvars.workflow.combined_result }"
+            format: json
+        response:
+          format: json
+          schema:
+            type: object
+            properties:
+              version:
+                type: integer
+                enum: [1]
+              verdict:
+                type: string
+                enum: [OK, NG, UNKNOWN]
+              reason:
+                type: string
+              findings:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    code:
+                      type: string
+                    message:
+                      type: string
+                    evidence_ref:
+                      type: string
+                  required: [code, message, evidence_ref]
+                  additionalProperties: false
+            required: [version, verdict, reason, findings]
+            additionalProperties: false
+        wait: true
+  - normalize_review_result:
+      set: |-
+        ${
+          {
+            status: .status,
+            error_code: (
+              if (.error | type) == "object"
+                 and (.error | has("code"))
+                 and (.error.code | type) == "string"
+              then .error.code
+              else null
+              end
+            ),
+            judgment:
+              if .status == "SUCCEEDED"
+                 and (.data | type) == "object"
+                 and .data.version == 1
+                 and (.data.verdict == "OK" or .data.verdict == "NG" or .data.verdict == "UNKNOWN")
+                 and (.data.reason | type) == "string"
+                 and (.data.findings | type) == "array"
+              then .data
+              else
+                {
+                  version: 1,
+                  verdict: "UNKNOWN",
+                  reason:
+                    if .status == "FAILED" and .error.code == "output_invalid" then
+                      "Agent response did not satisfy its JSON schema"
+                    else
+                      "Agent status " + (.status // "UNKNOWN") + " has no accepted judgment"
+                    end,
+                  findings: [
+                    {
+                      code:
+                        if (.error | type) == "object"
+                           and (.error | has("code"))
+                           and (.error.code | type) == "string"
+                        then .error.code
+                        else "AGENT_RESULT_UNAVAILABLE"
+                        end,
+                      message: "No schema-valid successful judgment was available.",
+                      evidence_ref: "agent:judgment"
+                    }
+                  ]
+                }
+              end
+          }
+        }
+  - save_review_state:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: review_state
+        scope: workflow
+        value: "${ . }"
+output:
+  as: '${ {machine_result: $cbvars.workflow.machine_result, agent_result: $cbvars.workflow.agent_state.judgment, agent_status: $cbvars.workflow.agent_state.status, agent_error_code: $cbvars.workflow.agent_state.error_code, combined_result: $cbvars.workflow.combined_result, review_result: $cbvars.workflow.review_state.judgment, review_status: $cbvars.workflow.review_state.status, review_error_code: $cbvars.workflow.review_state.error_code} }'

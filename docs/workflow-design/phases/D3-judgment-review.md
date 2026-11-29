@@ -1,6 +1,6 @@
 # D3: 判定・レビューの合成
 
-- **文書状態:** DRAFT（I1 recipeと隔離検証を記録。D3全体は未完了）
+- **文書状態:** DRAFT（I1/I2 recipeと隔離検証を記録。D3全体は未完了）
 - **設計基準:** [基本仕様 v0.2](../requirements.md) の2026-11-26最上位原則
 - **前提:** D2 closeout PR #208 はmerge済み。設計基準commitは `2e54b41aaa77843c0dbfc337951e3e947d56f9cd`。
 - **関連:** [Workflow設計README](../README.md)、[D1契約・変数設計](D1-input-output-variables.md)、[D2 Agentノード設計](D2-agent-nodes.md)、[D2-I0 Agent runtime契約](D2-I0-agent-runtime-contract.md)、[D2-I6B実機受入証跡](D2-I6B-live-acceptance-evidence.md)。
@@ -267,7 +267,20 @@ I0で参照した実装と関連テスト:
 - **範囲:** D2 invokeのJSON判定、status/error→参照`UNKNOWN`写像、判定保存、後続review Agent binding、DBOS replayと変数mutation ledgerを隔離環境で統合する。
 - **完了条件:** schema-valid `SUCCEEDED` dataだけを判定として採用し、他statusと`output_invalid`をUNKNOWNへ写像し、status/error/raw responseの既存契約を保つ。review結果と元判定が別値であり、checkpoint後のreplayが同じ値を返しmutationを二重適用しない。
 - **検証境界:** Fake Agent/providerと隔離DBOS/runtimeを用いる。実Agent、実DB、実config、稼働Bridgeは使わない。
-- **必要成果物候補:** Agent判定/次Agent review用保存Workflow fixture、D1 contract、isolated DBOS integration tests。D2 Agent runtimeを再実装しない。
+- **成果物:** [保存Workflow、strict contract、非Issue入力例、実行手順](d3-i2-agent-review-recipes/README.md)と[保存定義を読むfixture](../../../tests/test_workflow_d3_i2_agent_review.py)。製品コードの変更はありません。
+- **実施結果:** 実際の保存YAMLをstrict repositoryでvalidate/registerし、contract compile、input normalizeを確認しました。Machine→D2 Agent判定→Combined→独立D2 review→outputを隔離strict DBOS上で実行し、Agent/reviewの成功結果と invalid JSON/schemaによる`FAILED/output_invalid`を確認しました。成功かつschema-valid dataだけを採用し、両`FAILED/output_invalid`をUNKNOWNへ写像しstatus/errorを保持しました。Machine/Agent/Combined/reviewを別変数として読み戻し、review bindingに各canonical JSON値を渡しました。D2 ledgerのraw `final_text`保持を変えず、通常outputと判定変数にraw prompt/answerを含めませんでした。
+- **status fixture境界:** 実行fixtureで観測したD2 statusは`SUCCEEDED`と`FAILED`です。純粋写像fixtureでは`FAILED`、`UNKNOWN`、`BLOCKED`、`TIMED_OUT`、`INTERRUPTED`、`ACCEPTED`、`RUNNING`をUNKNOWNにし、各元status/error codeを保持することを確認しました。schema-valid `SUCCEEDED` dataの`OK`/`NG`/`UNKNOWN`と、Combinedの全`OK`、`NG+UNKNOWN`、`UNKNOWNのみ`も純粋式fixtureで確認しました。
+- **DBOS replay:** 同一workflow IDでAgent最終result保存後の既存fault-injection seamを使い、D2 poll checkpointから`DBOS.rewind_workflow`しました。Agent dispatch/observeはreplayで増えず、receipt/resultと判定・review/outputが一致しました。replay対象runではpure-task body 6件、variable mutation apply 5件が各1回、5つのmutation execution keyに重複がないことを確認しました。2 run合計でAgent dispatch 4件、observe 4件です。新runや同一request IDのHTTP重複確認をDBOS replayとして扱っていません。
+- **検証記録（2026-11-29、Windows native / uv）:**
+  - `uv run --no-sync pytest -q tests/test_workflow_d3_i2_agent_review.py -k 'not runs_fake_agent'` — 14 passed、1 deselected。
+  - `uv run --no-sync pytest -q tests/test_workflow_d3_i2_agent_review.py::test_saved_i2_recipe_runs_fake_agent_and_review_in_isolated_dbos_with_replay` — 1 passed、298.21秒。
+  - `uv run --no-sync pytest -q tests/test_workflow_d3_i1_judgment_recipes.py -k 'saved_recipes_validate_compile_and_normalize_as_strict_definitions or combined_saved_expression_implements_all_two_result_pairs or combined_handles_single_and_three_or_more_judgments'` — 18 passed、49 deselected。
+  - D1 contract/variable/mutation/strict-runtimeとD2 prompt/schema/Agent executor/ledger/runtimeの14対象test fileを一括実行 — 459 passed、2 skipped、1 failed、1206.24秒。skipはWindows symlink作成権限（`SeCreateSymbolicLinkPrivilege`）による2件。失敗は既存`test_opted_in_service_runs_reserved_v2_replays_and_worker_recovers`のstartup `WorkflowReconciliationRequired`。
+  - `uv run --no-sync pytest -vv -s tests/test_workflow_d1_i7c2_isolated_runtime.py::test_opted_in_service_runs_reserved_v2_replays_and_worker_recovers` — 上記失敗を単独再実行し、1 passed、83.93秒。初回失敗はI2 DBOS testとの並行実行時に発生し、単独再実行では再現しませんでした。並行負荷との因果は未確定です。
+  - `uv run --no-sync ruff check src/codex_bridge/workflows tests/test_workflow_d3_i1_judgment_recipes.py tests/test_workflow_d3_i2_agent_review.py` — passed。`uv run --no-sync ruff format --check` の同じ対象は49 files already formatted。
+  - `uv run --no-sync mypy src/codex_bridge/workflows tests/test_workflow_d3_i1_judgment_recipes.py tests/test_workflow_d3_i2_agent_review.py` — 49 source files、issuesなし。`uv run --no-sync python -m compileall -q` の同じPython対象はexit 0。
+- **未実施:** 実OSプロセスのkill/recover、production/実機接続、全pytest suite、I3 closeout/実機受入。I1全matrixの再実行と#206再調査も行っていません。replayはWindows上のisolated DBOS test runtimeで既存seamを使って実施しました。
+- **実装ギャップ:** 対象のstrict OWS、D1 variable checkpoint、D2 Agent ledger/runtimeに、このI2参照Workflowを表せない再現ギャップは確認されませんでした。専用runtime/adapter/DB/API/flagは追加していません。
 
 ### I3: D3受入とcloseout
 
@@ -290,7 +303,7 @@ I0で参照した実装と関連テスト:
 | DBOS replay | 同じpure task/Agent result/variable mutationのreplayで判定値が一致し、mutation重複なし。個別結果は集約結果により書換えられない |
 | 互換回帰 | 対象D1 variable/contract回帰とD2 prompt/Agent schema/runtime回帰。必要範囲で旧revision/legacy意味を確認 |
 
-I1ではMachine/Combined/UNKNOWN優先式、NG混在時の不正入力優先、保存definition validation/contract compile/normalize、隔離strict DBOS runを実施しました。Agent JSON応答/status、Review binding、D3 recipeのDBOS replay、I1/I2全体の組合せ、実機受入はI2/I3の範囲としてNOT_RUNです。関連D1-I7C1の既存DBOS replay回帰は上記コマンドで実施済みです。isolated checksをlive acceptanceの代用とはしません。
+I1ではMachine/Combinedの関連matrixと隔離strict DBOS runを実施し、I2では上記のAgent判定/review合成と同一execution DBOS replayを隔離環境で実施しました。I1/I2全体の全組合せ、OS kill/recover、実機受入、I3 closeoutはNOT_RUNです。isolated checksをlive acceptanceの代用とはしません。
 
 ## 12. 後続Phaseへの引継ぎ
 
