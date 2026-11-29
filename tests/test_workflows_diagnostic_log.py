@@ -56,6 +56,64 @@ def test_lifecycle_events_are_bounded_allowlisted_and_append_in_order(tmp_path: 
     assert not (tmp_path / "worker-lifecycle.jsonl").exists()
 
 
+def test_lifecycle_reader_returns_only_complete_validated_events(tmp_path: Path) -> None:
+    assert (
+        diagnostic_log.read_lifecycle_events(tmp_path, source="bridge", expected_run_id=RUN_ID)
+        is None
+    )
+
+    assert diagnostic_log.append_lifecycle_event(
+        tmp_path,
+        source="bridge",
+        event="worker_launch_requested",
+        run_id=RUN_ID,
+        workflow_id=WORKFLOW_ID,
+        launch_id=LAUNCH_ID,
+        mode="start",
+    )
+    events = diagnostic_log.read_lifecycle_events(tmp_path, source="bridge", expected_run_id=RUN_ID)
+    assert events is not None
+    assert len(events) == 1
+    assert events[0]["event"] == "worker_launch_requested"
+    assert events[0]["launch_id"] == LAUNCH_ID
+
+    path = tmp_path / "bridge-lifecycle.jsonl"
+    with path.open("ab") as stream:
+        stream.write(b'{"version":1,"token":"secret"}\n')
+    with pytest.raises(ValueError):
+        diagnostic_log.read_lifecycle_events(tmp_path, source="bridge", expected_run_id=RUN_ID)
+
+
+def test_lifecycle_reader_rejects_oversized_and_reparse_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert diagnostic_log.append_lifecycle_event(
+        tmp_path,
+        source="bridge",
+        event="worker_launch_requested",
+        run_id=RUN_ID,
+        workflow_id=WORKFLOW_ID,
+        launch_id=LAUNCH_ID,
+        mode="start",
+    )
+    monkeypatch.setattr(diagnostic_log, "_MAX_FILE_BYTES", 8)
+    with pytest.raises(ValueError):
+        diagnostic_log.read_lifecycle_events(tmp_path, source="bridge", expected_run_id=RUN_ID)
+
+    monkeypatch.undo()
+    path = tmp_path / "bridge-lifecycle.jsonl"
+    target = tmp_path / "target.jsonl"
+    target.write_bytes(path.read_bytes())
+    path.unlink()
+    try:
+        path.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"Windows symlink privilege unavailable: {type(error).__name__}")
+    with pytest.raises(ValueError):
+        diagnostic_log.read_lifecycle_events(tmp_path, source="bridge", expected_run_id=RUN_ID)
+
+
 def test_lifecycle_event_rejects_secret_like_identifiers_and_exception_text(
     tmp_path: Path,
 ) -> None:

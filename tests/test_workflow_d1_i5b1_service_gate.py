@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 
 from codex_bridge.workflows.contracts import DRAFT_2020_12
+from codex_bridge.workflows.diagnostic_log import append_lifecycle_event
+from codex_bridge.workflows.manager import WorkflowWorkerStatus
 from codex_bridge.workflows.service import (
     WorkflowConcurrencyConflict,
     WorkflowService,
@@ -609,3 +611,138 @@ def test_strict_identity_mismatch_and_error_redaction(tmp_path: Path) -> None:
     assert str(redacted.value) == "NEEDS_RECONCILIATION"
     assert "private-input-sentinel" not in str(redacted.value)
     assert "private-prompt-sentinel" not in str(redacted.value)
+
+
+@pytest.mark.parametrize(
+    "invalid_evidence",
+    [
+        None,
+        "unknown_spawn",
+        "exit_mismatch",
+        "dbos_sidecar",
+        "extra_config",
+        "worker_lifecycle",
+        "identity_file",
+        "invalid_error_code",
+    ],
+)
+def test_strict_prestart_failure_requires_and_accepts_positive_exit_evidence(
+    tmp_path: Path,
+    invalid_evidence: str | None,
+) -> None:
+    fixture = _strict_fixture(tmp_path)
+    launch_id = "b" * 32
+    pid = 24568
+    manifest = fixture.manifest
+    run_dir = fixture.run_directory
+    (run_dir / "worker-entry-status.json").write_text(
+        '{"state":"failed","exit_code":1,"error_code":"OwsError"}',
+        encoding="utf-8",
+    )
+    (run_dir / f"worker-config-{launch_id}.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "mode": "start",
+                "workspace_root": manifest.workspace_root,
+                "allowed_roots": [str(fixture.workspace.resolve())],
+                "shutdown_file": f"worker-shutdown-{launch_id}.request",
+                "strict_runtime": True,
+                "execution_mode": "authorized_codex",
+                "codex_bridge_port": 18001,
+            }
+        ),
+        encoding="utf-8",
+    )
+    events = (
+        ("worker_launch_requested", {"mode": "start"}),
+        ("worker_spawn_succeeded", {"mode": "start", "pid": pid}),
+        (
+            "worker_exited",
+            {
+                "mode": "start",
+                "pid": pid,
+                "returncode": 1,
+                "shutdown_requested": False,
+                "state": "failed",
+            },
+        ),
+    )
+    for event, extra in events:
+        assert append_lifecycle_event(
+            run_dir,
+            source="bridge",
+            event=event,
+            run_id=manifest.run_id,
+            workflow_id=manifest.workflow_id,
+            launch_id=launch_id,
+            **extra,
+        )
+    if invalid_evidence == "unknown_spawn":
+        assert append_lifecycle_event(
+            run_dir,
+            source="bridge",
+            event="worker_spawn_outcome_unknown",
+            run_id=manifest.run_id,
+            workflow_id=manifest.workflow_id,
+            launch_id=launch_id,
+            mode="start",
+            reason_code="spawn_exception_outcome_unknown",
+            exception_class="RuntimeError",
+        )
+    elif invalid_evidence == "exit_mismatch":
+        (run_dir / "worker-entry-status.json").write_text(
+            '{"state":"failed","exit_code":2,"error_code":"OwsError"}',
+            encoding="utf-8",
+        )
+    elif invalid_evidence == "dbos_sidecar":
+        (run_dir / "dbos.sqlite-wal").write_bytes(b"pending")
+    elif invalid_evidence == "extra_config":
+        (run_dir / f"worker-config-{'c' * 32}.json").write_text("{}", encoding="utf-8")
+    elif invalid_evidence == "worker_lifecycle":
+        (run_dir / "worker-lifecycle.jsonl").write_text("", encoding="utf-8")
+    elif invalid_evidence == "identity_file":
+        (run_dir / "start-worker-identity.json").write_text("{}", encoding="utf-8")
+    elif invalid_evidence == "invalid_error_code":
+        (run_dir / "worker-entry-status.json").write_text(
+            '{"state":"failed","exit_code":1,"error_code":"private error"}',
+            encoding="utf-8",
+        )
+    StrictWorkflowRequestStore(fixture.state_root).update_state(
+        manifest.run_id, "needs_reconciliation"
+    )
+    row = replace(_strict_row(fixture), state="needs_reconciliation")
+
+    inspection = _inspect_run(fixture.state_root, row, allowed_roots=(str(fixture.workspace),))
+
+    if invalid_evidence is None:
+        assert inspection.status == "failed_to_start"
+        assert inspection.worker_state == "failed"
+        assert inspection._strict_metadata is not None
+        assert inspection._strict_metadata.reason_code == "strict_execution_invalid"
+    else:
+        assert inspection.status == "needs_reconciliation"
+
+
+def test_live_manager_does_not_promote_reconciliation_row_to_starting(tmp_path: Path) -> None:
+    fixture = _strict_fixture(tmp_path)
+    (fixture.run_directory / "worker-entry-status.json").write_text(
+        '{"state":"running","exit_code":null,"error_code":null}',
+        encoding="utf-8",
+    )
+    row = replace(_strict_row(fixture), state="needs_reconciliation")
+    live_status = WorkflowWorkerStatus(
+        run_id=row.run_id,
+        state="running",
+        pid=24568,
+        returncode=None,
+    )
+
+    inspection = _inspect_run(
+        fixture.state_root,
+        row,
+        allowed_roots=(str(fixture.workspace),),
+        worker_status=live_status,
+    )
+
+    assert inspection.status == "needs_reconciliation"

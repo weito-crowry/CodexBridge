@@ -222,6 +222,115 @@ def append_lifecycle_event(
         return False
 
 
+def read_lifecycle_events(
+    run_dir: Path,
+    *,
+    source: Literal["bridge", "worker"],
+    expected_run_id: str,
+) -> tuple[dict[str, object], ...] | None:
+    """Read one complete, bounded, allowlisted lifecycle log without following links."""
+    if source not in {"bridge", "worker"} or _RUN_ID.fullmatch(expected_run_id) is None:
+        raise ValueError("workflow lifecycle identity is invalid")
+    file_name = _BRIDGE_FILE if source == "bridge" else _WORKER_FILE
+    log_path = Path(run_dir) / file_name
+    try:
+        directory_info = os.lstat(run_dir)
+        if _is_reparse_point(directory_info) or not stat.S_ISDIR(directory_info.st_mode):
+            raise ValueError("workflow lifecycle directory is invalid")
+        try:
+            file_info = os.lstat(log_path)
+        except FileNotFoundError:
+            return None
+        if _is_reparse_point(file_info) or not stat.S_ISREG(file_info.st_mode):
+            raise ValueError("workflow lifecycle file is invalid")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(log_path, flags)
+        try:
+            opened_info = os.fstat(descriptor)
+            if _is_reparse_point(opened_info) or not stat.S_ISREG(opened_info.st_mode):
+                raise ValueError("workflow lifecycle file is invalid")
+            if opened_info.st_size > _MAX_FILE_BYTES:
+                raise ValueError("workflow lifecycle file exceeds its size limit")
+            chunks: list[bytes] = []
+            remaining = _MAX_FILE_BYTES + 1
+            while remaining:
+                chunk = os.read(descriptor, min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+        finally:
+            os.close(descriptor)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise ValueError("workflow lifecycle file is unavailable") from error
+
+    if len(raw) > _MAX_FILE_BYTES or (raw and not raw.endswith(b"\n")):
+        raise ValueError("workflow lifecycle file is invalid")
+    if not raw:
+        return ()
+
+    def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("workflow lifecycle record is invalid")
+            result[key] = value
+        return result
+
+    events: list[dict[str, object]] = []
+    field_map = _BRIDGE_FIELDS if source == "bridge" else _WORKER_FIELDS
+    required_map = _REQUIRED_FIELDS[source]
+    for line in raw.splitlines(keepends=True):
+        if len(line) > _MAX_RECORD_BYTES or not line.endswith(b"\n"):
+            raise ValueError("workflow lifecycle record is invalid")
+        try:
+            payload = json.loads(line, object_pairs_hook=reject_duplicate_keys)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            raise ValueError("workflow lifecycle record is invalid") from error
+        if not isinstance(payload, dict):
+            raise ValueError("workflow lifecycle record is invalid")
+        event = payload.get("event")
+        if not isinstance(event, str):
+            raise ValueError("workflow lifecycle record is invalid")
+        event_fields = field_map.get(event)
+        base_fields = {"version", "timestamp_utc", "source", "event", "run_id"}
+        if event_fields is None:
+            raise ValueError("workflow lifecycle record is invalid")
+        allowed_fields = base_fields | event_fields | {"workflow_id", "mode"}
+        required_fields = base_fields | required_map.get(event, frozenset())
+        if (
+            not required_fields.issubset(payload)
+            or not set(payload).issubset(allowed_fields)
+            or type(payload.get("version")) is not int
+            or payload.get("version") != 1
+            or payload.get("source") != source
+            or payload.get("run_id") != expected_run_id
+        ):
+            raise ValueError("workflow lifecycle record is invalid")
+        timestamp = payload.get("timestamp_utc")
+        if not isinstance(timestamp, str) or not timestamp.endswith("Z"):
+            raise ValueError("workflow lifecycle record is invalid")
+        try:
+            parsed_timestamp = datetime.fromisoformat(timestamp[:-1] + "+00:00")
+        except ValueError as error:
+            raise ValueError("workflow lifecycle record is invalid") from error
+        timestamp_offset = parsed_timestamp.utcoffset()
+        if timestamp_offset is None or timestamp_offset.total_seconds() != 0:
+            raise ValueError("workflow lifecycle record is invalid")
+        for name, value in payload.items():
+            if name in base_fields:
+                continue
+            if _safe_value(name, value) is None:
+                raise ValueError("workflow lifecycle record is invalid")
+        events.append(payload)
+    return tuple(events)
+
+
 def _event_payload(
     *,
     source: str,

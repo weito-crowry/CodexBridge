@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -20,6 +21,7 @@ from .agent_ledger import AgentInvocationLedger, AgentLedgerIntegrityError
 from .agent_runtime import (
     build_codex_agent_runtime,
     inspect_agent_ledger_binding,
+    open_agent_ledger_for_manifest,
     validate_pinned_agent_definition,
 )
 from .contracts import (
@@ -34,8 +36,8 @@ from .contracts import (
     validate_output,
 )
 from .definitions import DefinitionRepositoryUnavailable, WorkflowDefinitionRepository
-from .diagnostic_log import append_lifecycle_event
-from .manager import WorkflowManagerError, missing_workflow_dependencies
+from .diagnostic_log import append_lifecycle_event, read_lifecycle_events
+from .manager import WorkflowManagerError, WorkflowWorkerStatus, missing_workflow_dependencies
 from .startup_diagnostics import (
     WorkflowStartupDiagnostic,
     WorkflowStartupFailureReason,
@@ -48,6 +50,7 @@ from .strict_manifest import (
     StrictWorkflowSnapshotError,
     StrictWorkflowSnapshotVerifier,
     StrictWorkflowSnapshotWriter,
+    _is_symlink_or_junction,
     strict_request_digest_v2,
 )
 from .strict_reader_gate import (
@@ -542,6 +545,7 @@ class WorkflowService:
                         self._state_root,
                         existing,
                         allowed_roots=self._allowed_roots,
+                        worker_status=self._worker_status_for_run(existing.run_id),
                     )
                     snapshot = _snapshot_from_inspection(existing, inspection)
                     if inspection.status == "needs_reconciliation":
@@ -841,6 +845,7 @@ class WorkflowService:
                     self._state_root,
                     existing,
                     allowed_roots=self._allowed_roots,
+                    worker_status=self._worker_status_for_run(existing.run_id),
                 )
                 existing_snapshot = _snapshot_from_inspection(existing, existing_inspection)
                 if existing_snapshot.status == "needs_reconciliation":
@@ -894,6 +899,7 @@ class WorkflowService:
                     "starting",
                     verification=reserved.verification,
                 )
+                row = replace(row, state="starting")
                 diagnostic.complete_if_active(WorkflowStartupStage.STARTING_STATE_PERSISTED)
                 diagnostic.begin(WorkflowStartupStage.MANAGER_VALIDATION)
                 await self._worker_manager.start_worker(
@@ -911,10 +917,17 @@ class WorkflowService:
                 )
                 diagnostic.begin(WorkflowStartupStage.WORKER_READINESS_WAIT)
                 try:
-                    startup_state = await self._wait_for_worker_start(row)
+                    inspection = await self._wait_for_worker_start(
+                        row,
+                        accept_starting_timeout=True,
+                    )
                 except BaseException as error:
                     diagnostic.fail(error)
                     raise
+                startup_state = inspection.status
+                if startup_state == "starting":
+                    diagnostic.complete_if_active(WorkflowStartupStage.WORKER_READINESS_WAIT)
+                    return _snapshot_from_inspection(row, inspection)
                 if startup_state in {"running", "succeeded", "failed", "failed_to_start"}:
                     if startup_state == "failed_to_start":
                         diagnostic.fail(None, reason=WorkflowStartupFailureReason.WORKER_FAILED)
@@ -1095,7 +1108,8 @@ class WorkflowService:
 
         diagnostic.begin(WorkflowStartupStage.WORKER_READINESS_WAIT)
         try:
-            startup_state = await self._wait_for_worker_start(row)
+            inspection = await self._wait_for_worker_start(row)
+            startup_state = inspection.status
         except BaseException as error:
             diagnostic.fail(error)
             append_lifecycle_event(
@@ -1174,7 +1188,11 @@ class WorkflowService:
             raise WorkflowRequestError("workflow list limit must be between 1 and 100")
         try:
             return await asyncio.to_thread(
-                _list_workflows, self._state_root, limit, allowed_roots=self._allowed_roots
+                _list_workflows,
+                self._state_root,
+                limit,
+                allowed_roots=self._allowed_roots,
+                worker_manager=self._worker_manager,
             )
         except WorkflowServiceUnavailable:
             raise
@@ -1188,7 +1206,11 @@ class WorkflowService:
             if row is None:
                 raise WorkflowNotFoundError("workflow was not found")
             return await asyncio.to_thread(
-                _snapshot, self._state_root, row, allowed_roots=self._allowed_roots
+                _snapshot,
+                self._state_root,
+                row,
+                allowed_roots=self._allowed_roots,
+                worker_status=self._worker_status_for_run(row.run_id),
             )
         except WorkflowNotFoundError:
             raise
@@ -1204,7 +1226,11 @@ class WorkflowService:
             if row is None:
                 raise WorkflowNotFoundError("workflow was not found")
             inspection = await asyncio.to_thread(
-                _inspect_run, self._state_root, row, allowed_roots=self._allowed_roots
+                _inspect_run,
+                self._state_root,
+                row,
+                allowed_roots=self._allowed_roots,
+                worker_status=self._worker_status_for_run(row.run_id),
             )
             snapshot = _snapshot_from_inspection(row, inspection)
             return WorkflowResultSnapshot(snapshot, inspection.result)
@@ -1222,7 +1248,11 @@ class WorkflowService:
             if row is None:
                 raise WorkflowNotFoundError("workflow was not found")
             inspection = await asyncio.to_thread(
-                _inspect_run, self._state_root, row, allowed_roots=self._allowed_roots
+                _inspect_run,
+                self._state_root,
+                row,
+                allowed_roots=self._allowed_roots,
+                worker_status=self._worker_status_for_run(row.run_id),
             )
             from .task_projection import project_workflow_tasks
 
@@ -1255,7 +1285,11 @@ class WorkflowService:
             if row is None:
                 raise WorkflowNotFoundError("workflow was not found")
             inspection = await asyncio.to_thread(
-                _inspect_run, self._state_root, row, allowed_roots=self._allowed_roots
+                _inspect_run,
+                self._state_root,
+                row,
+                allowed_roots=self._allowed_roots,
+                worker_status=self._worker_status_for_run(row.run_id),
             )
             from .task_projection import project_workflow_task_events
 
@@ -1291,7 +1325,11 @@ class WorkflowService:
                 normalized,
             )
             inspection = await asyncio.to_thread(
-                _inspect_run, self._state_root, row, allowed_roots=self._allowed_roots
+                _inspect_run,
+                self._state_root,
+                row,
+                allowed_roots=self._allowed_roots,
+                worker_status=self._worker_status_for_run(row.run_id),
             )
             snapshot = _snapshot_from_inspection(row, inspection)
             if inspection.status == "needs_reconciliation":
@@ -1323,7 +1361,11 @@ class WorkflowService:
                 normalized,
             )
             inspection = await asyncio.to_thread(
-                _inspect_run, self._state_root, row, allowed_roots=self._allowed_roots
+                _inspect_run,
+                self._state_root,
+                row,
+                allowed_roots=self._allowed_roots,
+                worker_status=self._worker_status_for_run(row.run_id),
             )
             snapshot = _snapshot_from_inspection(row, inspection)
             if inspection.status == "needs_reconciliation":
@@ -1368,13 +1410,23 @@ class WorkflowService:
             return await self._snapshot_for_row(row, forced_state="failed_to_start")
         return await self._snapshot_for_row(row)
 
-    async def _wait_for_worker_start(self, row: _RequestRow) -> str:
+    async def _wait_for_worker_start(
+        self,
+        row: _RequestRow,
+        *,
+        accept_starting_timeout: bool = False,
+    ) -> _RunInspection:
         diagnostic = current_startup_diagnostic()
         deadline = time.monotonic() + _WORKER_START_TIMEOUT_SECONDS
         while True:
+            worker_status = self._worker_status_for_run(row.run_id)
             try:
                 inspection = await asyncio.to_thread(
-                    _inspect_run, self._state_root, row, allowed_roots=self._allowed_roots
+                    _inspect_run,
+                    self._state_root,
+                    row,
+                    allowed_roots=self._allowed_roots,
+                    worker_status=worker_status,
                 )
             except (OSError, sqlite3.Error, ValueError) as error:
                 if diagnostic is not None:
@@ -1382,17 +1434,32 @@ class WorkflowService:
                         error,
                         reason=WorkflowStartupFailureReason.READINESS_INSPECTION_FAILED,
                     )
-                return "needs_reconciliation"
+                return _RunInspection(
+                    "needs_reconciliation", "unknown", None, None, None, row.updated_at
+                )
             if inspection.status in {"running", "succeeded", "failed", "failed_to_start"}:
-                return inspection.status
+                return inspection
             if inspection.status == "needs_reconciliation" and inspection.worker_state == "failed":
                 if diagnostic is not None:
                     diagnostic.fail(None, reason=WorkflowStartupFailureReason.WORKER_FAILED)
-                return "needs_reconciliation"
+                return inspection
             if time.monotonic() >= deadline:
+                final_worker_status = self._worker_status_for_run(row.run_id)
+                if (
+                    accept_starting_timeout
+                    and inspection.status == "starting"
+                    and inspection._strict_verified
+                    and _is_live_worker_status(final_worker_status, row.run_id)
+                    and worker_status is not None
+                    and final_worker_status is not None
+                    and final_worker_status.pid == worker_status.pid
+                ):
+                    if diagnostic is not None:
+                        diagnostic.complete_if_active(WorkflowStartupStage.WORKER_READINESS_WAIT)
+                    return inspection
                 if diagnostic is not None:
                     diagnostic.fail(None, reason=WorkflowStartupFailureReason.READINESS_TIMEOUT)
-                return "needs_reconciliation"
+                return replace(inspection, status="needs_reconciliation")
             await asyncio.sleep(0.05)
 
     async def _snapshot_for_row(
@@ -1403,7 +1470,11 @@ class WorkflowService:
     ) -> WorkflowSnapshot:
         try:
             inspection = await asyncio.to_thread(
-                _inspect_run, self._state_root, row, allowed_roots=self._allowed_roots
+                _inspect_run,
+                self._state_root,
+                row,
+                allowed_roots=self._allowed_roots,
+                worker_status=self._worker_status_for_run(row.run_id),
             )
         except (OSError, sqlite3.Error, ValueError):
             inspection = _RunInspection(
@@ -1424,6 +1495,18 @@ class WorkflowService:
                 inspection._strict_metadata,
             )
         return _snapshot_from_inspection(row, inspection)
+
+    def _worker_status_for_run(self, run_id: str) -> WorkflowWorkerStatus | None:
+        getter = getattr(self._worker_manager, "get_status", None)
+        if not callable(getter):
+            return None
+        try:
+            status = getter(run_id)
+        except Exception:
+            return None
+        if not isinstance(status, WorkflowWorkerStatus) or status.run_id != run_id:
+            return None
+        return status
 
     async def _set_state(self, run_id: str, state: str) -> None:
         try:
@@ -1906,6 +1989,7 @@ def _list_workflows(
     limit: int,
     *,
     allowed_roots: tuple[str, ...] = (),
+    worker_manager: WorkflowWorkerStarter | None = None,
 ) -> list[WorkflowSnapshot]:
     root = _ensure_state_root(state_root, create=False)
     if root is None:
@@ -1928,7 +2012,14 @@ def _list_workflows(
     snapshots: list[WorkflowSnapshot] = []
     for raw in rows:
         row = _row_from_sql(raw)
-        snapshots.append(_snapshot(state_root, row, allowed_roots=allowed_roots))
+        snapshots.append(
+            _snapshot(
+                state_root,
+                row,
+                allowed_roots=allowed_roots,
+                worker_status=_manager_worker_status(worker_manager, row.run_id),
+            )
+        )
     return snapshots
 
 
@@ -2277,11 +2368,44 @@ def _strict_json(payload: bytes) -> Any:
     return json.loads(payload, parse_constant=reject_constant, object_pairs_hook=unique_object)
 
 
+def _manager_worker_status(
+    worker_manager: WorkflowWorkerStarter | None,
+    run_id: str,
+) -> WorkflowWorkerStatus | None:
+    if worker_manager is None:
+        return None
+    getter = getattr(worker_manager, "get_status", None)
+    if not callable(getter):
+        return None
+    try:
+        status = getter(run_id)
+    except Exception:
+        return None
+    if not isinstance(status, WorkflowWorkerStatus) or status.run_id != run_id:
+        return None
+    return status
+
+
+def _is_live_worker_status(
+    status: WorkflowWorkerStatus | None,
+    run_id: str,
+) -> bool:
+    return (
+        isinstance(status, WorkflowWorkerStatus)
+        and status.run_id == run_id
+        and status.state == "running"
+        and type(status.pid) is int
+        and status.pid > 0
+        and status.returncode is None
+    )
+
+
 def _inspect_run(
     state_root: Path,
     row: _RequestRow,
     *,
     allowed_roots: tuple[str, ...] = (),
+    worker_status: WorkflowWorkerStatus | None = None,
 ) -> _RunInspection:
     base_updated = row.updated_at
     strict_candidate = False
@@ -2309,6 +2433,8 @@ def _inspect_run(
                 row,
                 strict_verification,
                 updated_at=base_updated,
+                allowed_roots=allowed_roots,
+                worker_status=worker_status,
             )
         manifest_value = _strict_json(manifest_bytes)
         if not isinstance(manifest_value, dict):
@@ -2629,6 +2755,8 @@ def _inspect_strict_reserved_run(
     verification: Any,
     *,
     updated_at: str,
+    allowed_roots: tuple[str, ...],
+    worker_status: WorkflowWorkerStatus | None,
 ) -> _RunInspection:
     """Project only reserved strict evidence and the worker's bound terminal file."""
     manifest = verification.manifest
@@ -2946,13 +3074,46 @@ def _inspect_strict_reserved_run(
                 _strict_candidate=True,
                 _strict_metadata=replace(metadata, reason_code="strict_execution_invalid"),
             )
+        try:
+            prestart_proven = _verified_prestart_failure(
+                run_dir,
+                row,
+                verification,
+                task_classification,
+                entry_status,
+                dbos_status=dbos_status,
+                jobs_path=jobs_path,
+                jobs=records,
+                job_reconciliation=job_reconciliation,
+                agent_records=agent_records,
+                allowed_roots=allowed_roots,
+            )
+        except Exception:
+            prestart_proven = False
+        if prestart_proven:
+            return _RunInspection(
+                "failed_to_start",
+                "failed",
+                None,
+                None,
+                None,
+                timestamp,
+                max_live_codex_jobs=max_jobs,
+                _strict_verified=True,
+                _strict_candidate=True,
+                _strict_metadata=replace(metadata, reason_code="strict_execution_invalid"),
+            )
         return reconciliation(worker_state, timestamp=timestamp)
 
     if dbos_status in {"ERROR", "CANCELLED", "FAILED", "RETRIES_EXCEEDED"}:
         return reconciliation(worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id)
     if dbos_status in {"PENDING", "ENQUEUED", "RUNNING"}:
+        if row.state not in {"starting", "running"} or not _is_live_worker_status(
+            worker_status, row.run_id
+        ):
+            return reconciliation(worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id)
         return _RunInspection(
-            "running" if startup_seen else "starting",
+            "running" if startup_seen or row.state == "running" else "starting",
             worker_state,
             job_id,
             thread_id,
@@ -2964,7 +3125,12 @@ def _inspect_strict_reserved_run(
             _strict_candidate=True,
             _strict_metadata=replace(metadata, reason_code=None),
         )
-    if startup_seen and worker_state == "running":
+    if (
+        row.state == "starting"
+        and startup_seen
+        and worker_state == "running"
+        and _is_live_worker_status(worker_status, row.run_id)
+    ):
         return _RunInspection(
             "starting",
             worker_state,
@@ -2978,7 +3144,11 @@ def _inspect_strict_reserved_run(
             _strict_candidate=True,
             _strict_metadata=replace(metadata, reason_code=None),
         )
-    if row.state == "starting" and worker_state == "not_started":
+    if (
+        row.state == "starting"
+        and worker_state in {"not_started", "running"}
+        and _is_live_worker_status(worker_status, row.run_id)
+    ):
         return _RunInspection(
             "starting",
             worker_state,
@@ -3010,6 +3180,227 @@ def _inspect_strict_reserved_run(
         job_id=job_id,
         thread_id=thread_id,
     )
+
+
+_WORKER_ERROR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z", re.ASCII)
+_PRESTART_ABSENT_FILES = (
+    "dbos.sqlite",
+    "dbos.sqlite-wal",
+    "dbos.sqlite-shm",
+    "dbos.sqlite-journal",
+    "strict-terminal.json",
+    "result.json",
+    "start-worker.json",
+    "recovery-worker.json",
+    "worker-lifecycle.jsonl",
+    "initial-worker-heartbeat.jsonl",
+    "task-events.jsonl",
+    "jobs.sqlite",
+    "jobs.sqlite-wal",
+    "jobs.sqlite-shm",
+    "worker-entry-status.json.tmp",
+)
+
+
+def _verified_prestart_failure(
+    run_dir: Path,
+    row: _RequestRow,
+    verification: Any,
+    task_classification: Any,
+    entry_status: dict[str, Any],
+    *,
+    dbos_status: str | None,
+    jobs_path: Path,
+    jobs: tuple[dict[str, Any], ...],
+    job_reconciliation: bool,
+    agent_records: tuple[Any, ...],
+    allowed_roots: tuple[str, ...],
+) -> bool:
+    """Prove a strict entry failure occurred before any workflow execution."""
+    exit_code = entry_status.get("exit_code")
+    error_code = entry_status.get("error_code")
+    manifest = verification.manifest
+    if (
+        dbos_status is not None
+        or entry_status.get("state") != "failed"
+        or type(exit_code) is not int
+        or exit_code == 0
+        or type(error_code) is not str
+        or _WORKER_ERROR_CODE.fullmatch(error_code) is None
+        or verification.reservation_verified is not True
+        or verification.mutation_count != 0
+        or verification.frame_count != 1
+        or verification.state_count != 0
+        or agent_records
+        or jobs
+        or job_reconciliation
+        or _has_any_path(run_dir, _PRESTART_ABSENT_FILES)
+        or _has_any_matching_path(run_dir, ("*-worker-identity.json", "*.identity.json"))
+        or _has_any_matching_path(run_dir, ("start-worker*", "recovery-worker*"))
+    ):
+        return False
+
+    has_agents = task_classification.kind is StrictTaskTreeKind.STRICT_AGENT
+    has_codex_jobs = task_classification.kind is StrictTaskTreeKind.STRICT_CODEX_JOB
+    agent_database = run_dir / "agent_invocations.sqlite"
+    if has_agents:
+        try:
+            ledger = open_agent_ledger_for_manifest(run_dir, manifest)
+            if ledger.list_owned_handles(limit=1):
+                return False
+        except Exception:
+            return False
+    elif _path_exists(agent_database):
+        return False
+
+    if has_codex_jobs:
+        if _path_exists(jobs_path) and (jobs or job_reconciliation):
+            return False
+    elif _path_exists(jobs_path):
+        return False
+
+    if (
+        read_lifecycle_events(
+            run_dir,
+            source="worker",
+            expected_run_id=row.run_id,
+        )
+        is not None
+    ):
+        return False
+    bridge_events = read_lifecycle_events(
+        run_dir,
+        source="bridge",
+        expected_run_id=row.run_id,
+    )
+    if not bridge_events:
+        return False
+    if any(event.get("workflow_id") != row.workflow_id for event in bridge_events):
+        return False
+    if any(
+        event.get("event") == "workflow_state_changed"
+        and event.get("state") in {"running", "succeeded", "failed"}
+        for event in bridge_events
+    ):
+        return False
+    for event in bridge_events:
+        event_name = event.get("event")
+        if isinstance(event_name, str) and event_name.startswith(
+            ("shutdown_", "worker_shutdown_", "worker_terminate_", "worker_kill_")
+        ):
+            return False
+
+    launch_events = [
+        event
+        for event in bridge_events
+        if event.get("event")
+        in {
+            "worker_launch_requested",
+            "worker_spawn_succeeded",
+            "worker_spawn_failed",
+            "worker_spawn_outcome_unknown",
+            "worker_exited",
+        }
+    ]
+    if [event.get("event") for event in launch_events] != [
+        "worker_launch_requested",
+        "worker_spawn_succeeded",
+        "worker_exited",
+    ]:
+        return False
+    requested, spawned, exited = launch_events
+    launch_id = requested.get("launch_id")
+    pid = spawned.get("pid")
+    if (
+        type(launch_id) is not str
+        or requested.get("mode") != "start"
+        or spawned.get("mode") != "start"
+        or exited.get("mode") != "start"
+        or spawned.get("launch_id") != launch_id
+        or exited.get("launch_id") != launch_id
+        or type(pid) is not int
+        or pid <= 0
+        or exited.get("pid") != pid
+        or exited.get("state") != "failed"
+        or exited.get("shutdown_requested") is not False
+        or type(exited.get("returncode")) is not int
+        or exited.get("returncode") == 0
+        or exited.get("returncode") != exit_code
+    ):
+        return False
+
+    config_paths = tuple(run_dir.glob("worker-config-*.json"))
+    if len(config_paths) != 1 or config_paths[0].name != f"worker-config-{launch_id}.json":
+        return False
+    config_path = config_paths[0]
+    if _is_symlink_or_junction(config_path):
+        return False
+    try:
+        config_info = os.lstat(config_path)
+        if not stat.S_ISREG(config_info.st_mode) or config_info.st_size > 32 * 1024:
+            return False
+        config = _strict_json(config_path.read_bytes())
+    except (OSError, TypeError, ValueError):
+        return False
+
+    expected_mode = (
+        "authorized_agent" if has_agents else "authorized_codex" if has_codex_jobs else "isolated"
+    )
+    expected_config_keys = {
+        "version",
+        "mode",
+        "workspace_root",
+        "allowed_roots",
+        "shutdown_file",
+        "strict_runtime",
+        "execution_mode",
+        "codex_bridge_port",
+    }
+    if has_agents:
+        expected_config_keys.add("strict_agent_enabled")
+    expected_port = config.get("codex_bridge_port") if isinstance(config, dict) else None
+    if (
+        not isinstance(config, dict)
+        or set(config) != expected_config_keys
+        or type(config.get("version")) is not int
+        or config.get("version") != 2
+        or config.get("mode") != "start"
+        or config.get("workspace_root") != manifest.workspace_root
+        or config.get("allowed_roots") != list(allowed_roots)
+        or config.get("shutdown_file") != f"worker-shutdown-{launch_id}.request"
+        or config.get("strict_runtime") is not True
+        or config.get("execution_mode") != expected_mode
+        or (has_agents and config.get("strict_agent_enabled") is not True)
+        or (expected_mode == "isolated" and expected_port is not None)
+        or (
+            expected_mode != "isolated"
+            and (type(expected_port) is not int or not 1 <= expected_port <= 65535)
+        )
+        or _path_exists(run_dir / f"worker-shutdown-{launch_id}.request")
+    ):
+        return False
+    return True
+
+
+def _path_exists(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _has_any_path(run_dir: Path, names: tuple[str, ...]) -> bool:
+    return any(_path_exists(run_dir / name) for name in names)
+
+
+def _has_any_matching_path(run_dir: Path, patterns: tuple[str, ...]) -> bool:
+    try:
+        return any(path for pattern in patterns for path in run_dir.glob(pattern))
+    except OSError:
+        return True
 
 
 def _read_verified_agent_invocations(
@@ -3694,9 +4085,16 @@ def _snapshot(
     row: _RequestRow,
     *,
     allowed_roots: tuple[str, ...] = (),
+    worker_status: WorkflowWorkerStatus | None = None,
 ) -> WorkflowSnapshot:
     return _snapshot_from_inspection(
-        row, _inspect_run(state_root, row, allowed_roots=allowed_roots)
+        row,
+        _inspect_run(
+            state_root,
+            row,
+            allowed_roots=allowed_roots,
+            worker_status=worker_status,
+        ),
     )
 
 

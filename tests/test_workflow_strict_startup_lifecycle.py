@@ -1,0 +1,603 @@
+from __future__ import annotations
+
+import copy
+import json
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import anyio
+import httpx2 as httpx
+import pytest
+from mcp import ClientSession
+
+from codex_bridge.activity import ActivityStore
+from codex_bridge.config import BridgeConfig
+from codex_bridge.server import create_app
+from codex_bridge.ui_api import create_ui_app
+from codex_bridge.workflows.diagnostic_log import append_lifecycle_event
+from codex_bridge.workflows.manager import WorkflowWorkerStatus
+from codex_bridge.workflows.service import (
+    WorkflowService,
+    _assert_strict_admission_capacity,
+    _inspect_run,
+    _RequestRow,
+    _RunInspection,
+)
+from codex_bridge.workflows.strict_definition_repository import (
+    StrictWorkflowDefinitionRepository,
+)
+from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
+from codex_bridge.workflows.strict_requests import StrictWorkflowRequestStore
+from tests.test_workflow_d4_i1_recipe import _prepare_saved_run, _read_recipe
+
+_TOKEN = "issue206-startup-test-token"
+_WORKFLOW_RUN_START = "workflow_run_start"
+
+
+class _FakeBridge:
+    app_server_ready = True
+
+
+class _ControlledWorkerManager:
+    def __init__(self, state_root: Path, workspace: Path) -> None:
+        self.state_root = state_root
+        self.allowed_roots = (str(workspace.resolve()),)
+        self.enable_strict_agent = True
+        self.enable_isolated_strict_runtime = True
+        self._enable_isolated_strict_codex_jobs = False
+        self.start_calls: list[Path] = []
+        self._statuses: dict[str, WorkflowWorkerStatus] = {}
+
+    def create_run_directory(self) -> Path:
+        self.state_root.mkdir(parents=True, exist_ok=True)
+        run_dir = self.state_root / f"run-{uuid4().hex}"
+        run_dir.mkdir()
+        return run_dir
+
+    async def start_worker(
+        self,
+        run_dir: Path,
+        *,
+        mode: str,
+        workspace_root: Path | None = None,
+        max_live_codex_jobs: int = 1,
+        strict_runtime: bool = False,
+        codex_bridge_port: int | None = None,
+    ) -> object:
+        assert mode == "start"
+        assert strict_runtime is True
+        assert workspace_root is not None
+        assert max_live_codex_jobs == 1
+        self.start_calls.append(run_dir)
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        launch_id = uuid4().hex
+        config = {
+            "version": 2,
+            "mode": "start",
+            "workspace_root": str(workspace_root),
+            "allowed_roots": list(self.allowed_roots),
+            "shutdown_file": f"worker-shutdown-{launch_id}.request",
+            "strict_runtime": True,
+            "execution_mode": "authorized_agent",
+            "codex_bridge_port": codex_bridge_port,
+            "strict_agent_enabled": True,
+        }
+        (run_dir / f"worker-config-{launch_id}.json").write_text(
+            json.dumps(config), encoding="utf-8"
+        )
+        assert append_lifecycle_event(
+            run_dir,
+            source="bridge",
+            event="worker_launch_requested",
+            run_id=run_dir.name,
+            workflow_id=manifest["workflow_id"],
+            launch_id=launch_id,
+            mode="start",
+        )
+        assert append_lifecycle_event(
+            run_dir,
+            source="bridge",
+            event="worker_spawn_succeeded",
+            run_id=run_dir.name,
+            workflow_id=manifest["workflow_id"],
+            launch_id=launch_id,
+            mode="start",
+            pid=25371,
+        )
+        (run_dir / "worker-entry-status.json").write_text(
+            '{"state":"running","exit_code":null,"error_code":null}',
+            encoding="utf-8",
+        )
+        self._statuses[run_dir.name] = WorkflowWorkerStatus(
+            run_id=run_dir.name, state="running", pid=25371, returncode=None
+        )
+        return SimpleNamespace(pid=25371)
+
+    def get_status(self, run_id: str) -> WorkflowWorkerStatus | None:
+        return self._statuses.get(run_id)
+
+    def write_running_evidence(self, run_dir: Path, workflow_id: str) -> None:
+        status = self._statuses[run_dir.name]
+        assert status.pid is not None
+        (run_dir / "start-worker.json").write_text(
+            json.dumps(
+                {
+                    "workflow_id": workflow_id,
+                    "run_dir": str(run_dir),
+                    "mode": "start",
+                    "pid": status.pid,
+                    "creation_time_100ns": 123456,
+                    "image_path": "isolated-worker.exe",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with sqlite3.connect(run_dir / "dbos.sqlite") as connection:
+            connection.execute(
+                "CREATE TABLE workflow_status "
+                "(workflow_uuid TEXT PRIMARY KEY, status TEXT NOT NULL)"
+            )
+            connection.execute("INSERT INTO workflow_status VALUES (?, 'PENDING')", (workflow_id,))
+
+    def write_failed_terminal(self, run_dir: Path, workflow_id: str) -> None:
+        status = self._statuses[run_dir.name]
+        self._statuses[run_dir.name] = replace(status, state="failed", returncode=1)
+        (run_dir / "worker-entry-status.json").write_text(
+            '{"state":"failed","exit_code":1,"error_code":"OwsError"}',
+            encoding="utf-8",
+        )
+        with sqlite3.connect(run_dir / "dbos.sqlite") as connection:
+            connection.execute(
+                "UPDATE workflow_status SET status='ERROR' WHERE workflow_uuid=?",
+                (workflow_id,),
+            )
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        terminal = {
+            "format_version": 1,
+            "status": "failed",
+            "reason_code": "strict_operation_invalid",
+            "run_id": run_dir.name,
+            "workflow_id": workflow_id,
+            "binding_identity": {
+                name: manifest[name]
+                for name in (
+                    "run_id",
+                    "workflow_id",
+                    "definition_id",
+                    "definition_revision",
+                    "request_digest",
+                    "source_sha256",
+                    "contract_sha256",
+                    "binding_digest",
+                    "normalized_input_sha256",
+                )
+            },
+        }
+        (run_dir / "strict-terminal.json").write_text(json.dumps(terminal), encoding="utf-8")
+
+
+class _McpRuntime:
+    def __init__(self, repository, service) -> None:
+        self.bridge = _FakeBridge()
+        self.workflow_definitions = repository
+        self.workflow_service = service
+
+    async def start(self) -> None:
+        return None
+
+    async def shutdown(self) -> None:
+        return None
+
+
+@asynccontextmanager
+async def _mcp_client(app) -> AsyncIterator[ClientSession]:
+    async with app.router.lifespan_context(app):
+        lowlevel = app.state.mcp_lowlevel_server
+        client_send, client_receive = anyio.create_memory_object_stream(0)
+        server_send, server_receive = anyio.create_memory_object_stream(0)
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(
+                lowlevel.run,
+                client_receive,
+                server_send,
+                lowlevel.create_initialization_options(),
+            )
+            try:
+                async with ClientSession(server_receive, client_send) as client:
+                    await client.initialize()
+                    yield client
+            finally:
+                task_group.cancel_scope.cancel()
+
+
+def _strict_state(tmp_path: Path):
+    source, _definition, contract, input_example = _read_recipe()
+    state_root = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    state_root.mkdir(parents=True)
+    workspace.mkdir()
+    requests = StrictWorkflowRequestStore(state_root)
+    requests.initialize_new_database()
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    repository.validate(source, 1, contract=contract)
+    revision = repository.create(
+        mutation_request_id="issue206-strict-definition-0001",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+        contract=contract,
+    )
+    return state_root, workspace, repository, revision, copy.deepcopy(input_example)
+
+
+def _service_settings(tmp_path: Path, *, mcp: bool = False) -> BridgeConfig:
+    return replace(
+        BridgeConfig.from_sources(
+            explicit_allowed_roots=(str(tmp_path),), environ={}, config_data={}
+        ),
+        workflow_mcp_permissions=("read", "execute") if mcp else (),
+        ui_port=18001,
+        control_token=_TOKEN,
+    )
+
+
+def _input_for_saved_run(input_example: dict[str, object]) -> dict[str, object]:
+    input_example["fixture"]["operator_workspace_id"] = "issue206-startup-lifecycle"
+    input_example["agents"] = {
+        "repair": {"model": "repair-model", "reasoning_effort": "high", "timeout_seconds": None},
+        "verification": {
+            "model": "verification-model",
+            "reasoning_effort": "medium",
+            "timeout_seconds": None,
+        },
+        "review": {"model": "review-model", "reasoning_effort": "low", "timeout_seconds": None},
+    }
+    return input_example
+
+
+def _service_args(revision, workspace: Path, input_example: dict[str, object]):
+    return {
+        "definition_id": revision.definition_id,
+        "revision": revision.revision,
+        "client_request_id": "issue206-startup-request-0001",
+        "workspace_root": str(workspace),
+        "input_data": _input_for_saved_run(copy.deepcopy(input_example)),
+    }
+
+
+@pytest.mark.asyncio
+async def test_strict_http_start_accepts_pending_and_get_tracks_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "missing_workflow_dependencies", lambda: [])
+    monkeypatch.setattr(service_module, "_WORKER_START_TIMEOUT_SECONDS", 0.0)
+    state_root, workspace, repository, revision, input_example = _strict_state(tmp_path)
+    manager = _ControlledWorkerManager(state_root, workspace)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+    )
+    app = create_ui_app(
+        _FakeBridge(),
+        ActivityStore(),
+        _service_settings(tmp_path),
+        workflow_service=service,
+        workflow_definitions=repository,
+    )
+    body = _service_args(revision, workspace, input_example)
+    body["input"] = body.pop("input_data")
+    body.pop("definition_id")
+    headers = {"authorization": f"Bearer {_TOKEN}"}
+    run_dir: Path
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 1234)),
+        base_url="http://localhost",
+    ) as client:
+        started = await client.post(
+            f"/ui-api/control/workflow-definitions/{revision.definition_id}/runs",
+            headers=headers,
+            json=body,
+        )
+        assert started.status_code == 202, started.text
+        assert started.json()["status"] == "starting"
+        workflow_id = started.json()["workflow_id"]
+        run_dir = manager.start_calls[0]
+
+        pending = await client.get(
+            f"/ui-api/control/workflows/{workflow_id}/result", headers=headers
+        )
+        assert pending.status_code == 202
+        assert pending.json()["status"] == "starting"
+
+        replay = await client.post(
+            f"/ui-api/control/workflow-definitions/{revision.definition_id}/runs",
+            headers=headers,
+            json=body,
+        )
+        assert replay.status_code == 202
+        assert replay.json()["run_id"] == started.json()["run_id"]
+        assert len(manager.start_calls) == 1
+        assert not (run_dir / "startup-diagnostic.json").exists()
+
+        manager.write_running_evidence(run_dir, workflow_id)
+        running = await client.get(
+            f"/ui-api/control/workflows/{workflow_id}/result", headers=headers
+        )
+        assert running.status_code == 202
+        assert running.json()["status"] == "running"
+
+        manager.write_failed_terminal(run_dir, workflow_id)
+        terminal = await client.get(
+            f"/ui-api/control/workflows/{workflow_id}/result", headers=headers
+        )
+        assert terminal.status_code == 409, terminal.text
+        assert terminal.json()["error"] == "workflow_failed"
+        assert terminal.json()["status"] == "failed"
+
+    reservation = StrictWorkflowRequestStore(state_root).read_binding(run_dir.name)
+    assert reservation is not None
+    assert reservation.state == "starting"
+    assert len(manager.start_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_saved_start_returns_accepted_starting_without_respawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "missing_workflow_dependencies", lambda: [])
+    monkeypatch.setattr(service_module, "_WORKER_START_TIMEOUT_SECONDS", 0.0)
+    state_root, workspace, repository, revision, input_example = _strict_state(tmp_path)
+    manager = _ControlledWorkerManager(state_root, workspace)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+    )
+    runtime = _McpRuntime(repository, service)
+    app = create_app(
+        _service_settings(tmp_path, mcp=True),
+        runtime_factory=lambda _settings: runtime,
+    )
+    arguments = _service_args(revision, workspace, input_example)
+    arguments["input"] = arguments.pop("input_data")
+
+    async with _mcp_client(app) as client:
+        accepted = await client.call_tool(_WORKFLOW_RUN_START, arguments)
+        replayed = await client.call_tool(_WORKFLOW_RUN_START, arguments)
+
+    assert accepted.structured_content["status"] == "starting"
+    assert replayed.structured_content["run_id"] == accepted.structured_content["run_id"]
+    assert len(manager.start_calls) == 1
+    assert not (manager.start_calls[0] / "startup-diagnostic.json").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "worker_state", "strict_verified", "inspection_error"),
+    [
+        ("needs_reconciliation", "failed", True, False),
+        ("needs_reconciliation", "running", True, False),
+        ("starting", "running", False, False),
+        ("starting", "running", True, True),
+    ],
+)
+async def test_startup_wait_never_promotes_failure_or_uncertain_inspection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    worker_state: str,
+    strict_verified: bool,
+    inspection_error: bool,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "_WORKER_START_TIMEOUT_SECONDS", 0.0)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    manager = _ControlledWorkerManager(tmp_path / "state", workspace)
+    manager._statuses["run-" + "a" * 32] = WorkflowWorkerStatus(
+        run_id="run-" + "a" * 32,
+        state="failed" if worker_state == "failed" else "running",
+        pid=25371,
+        returncode=1 if worker_state == "failed" else None,
+    )
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    row = _RequestRow(
+        client_request_id="issue206-wait-request-0001",
+        workflow_id="11111111-2222-4333-8444-555555555555",
+        run_id="run-" + "a" * 32,
+        request_digest="a" * 64,
+        state="starting",
+        created_at="2026-11-29T00:00:00Z",
+        updated_at="2026-11-29T00:00:00Z",
+    )
+
+    def inspect(*_args, **_kwargs) -> _RunInspection:
+        if inspection_error:
+            raise ValueError("inspection failure sentinel")
+        return _RunInspection(
+            status,
+            worker_state,
+            None,
+            None,
+            None,
+            row.updated_at,
+            _strict_verified=strict_verified,
+        )
+
+    monkeypatch.setattr(service_module, "_inspect_run", inspect)
+
+    result = await service._wait_for_worker_start(row, accept_starting_timeout=True)
+
+    assert result.status != "starting"
+
+
+def _prepare_prestart_failure(
+    *,
+    state_root: Path,
+    workspace: Path,
+    revision,
+    input_data: dict[str, object],
+    ordinal: int,
+    include_exit_evidence: bool = True,
+) -> tuple[Path, _RequestRow]:
+    adapter, run_dir, workflow_id, _context = _prepare_saved_run(
+        state_root=state_root,
+        workspace=workspace,
+        allowed_roots=(str(workspace.resolve()),),
+        revision=revision,
+        input_data=input_data,
+        port=18001,
+        ordinal=ordinal,
+    )
+    manifest = adapter._verified_manifest
+    assert manifest is not None
+    launch_id = f"{ordinal:032x}"
+    pid = 26000 + ordinal
+    (run_dir / "worker-entry-status.json").write_text(
+        '{"state":"failed","exit_code":1,"error_code":"OwsError"}',
+        encoding="utf-8",
+    )
+    (run_dir / f"worker-config-{launch_id}.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "mode": "start",
+                "workspace_root": manifest.workspace_root,
+                "allowed_roots": [str(workspace.resolve())],
+                "shutdown_file": f"worker-shutdown-{launch_id}.request",
+                "strict_runtime": True,
+                "execution_mode": "authorized_agent",
+                "codex_bridge_port": 18001,
+                "strict_agent_enabled": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    if include_exit_evidence:
+        events = (
+            ("worker_launch_requested", {"mode": "start"}),
+            ("worker_spawn_succeeded", {"mode": "start", "pid": pid}),
+            (
+                "worker_exited",
+                {
+                    "mode": "start",
+                    "pid": pid,
+                    "returncode": 1,
+                    "shutdown_requested": False,
+                    "state": "failed",
+                },
+            ),
+        )
+        for event, extra in events:
+            assert append_lifecycle_event(
+                run_dir,
+                source="bridge",
+                event=event,
+                run_id=run_dir.name,
+                workflow_id=workflow_id,
+                launch_id=launch_id,
+                **extra,
+            )
+    store = StrictWorkflowRequestStore(state_root)
+    reservation = store.read_binding(run_dir.name)
+    assert reservation is not None
+    store.update_state(run_dir.name, "needs_reconciliation")
+    row = _RequestRow(
+        client_request_id=reservation.client_request_id,
+        workflow_id=reservation.workflow_id,
+        run_id=reservation.run_id,
+        request_digest=reservation.request_digest,
+        state="needs_reconciliation",
+        created_at=reservation.created_at,
+        updated_at=reservation.created_at,
+    )
+    return run_dir, row
+
+
+def _agent_input(input_example: dict[str, object], ordinal: int) -> dict[str, object]:
+    value = copy.deepcopy(input_example)
+    value["fixture"]["operator_workspace_id"] = f"issue206-prestart-{ordinal}"
+    value["agents"] = {
+        "repair": {"model": "repair-model", "reasoning_effort": "high", "timeout_seconds": None},
+        "verification": {
+            "model": "verification-model",
+            "reasoning_effort": "medium",
+            "timeout_seconds": None,
+        },
+        "review": {"model": "review-model", "reasoning_effort": "low", "timeout_seconds": None},
+    }
+    return value
+
+
+def test_two_verified_strict_agent_prestart_failures_release_capacity_read_only(
+    tmp_path: Path,
+) -> None:
+    state_root, workspace, _repository, revision, input_example = _strict_state(tmp_path)
+    failures = [
+        _prepare_prestart_failure(
+            state_root=state_root,
+            workspace=workspace,
+            revision=revision,
+            input_data=_agent_input(input_example, ordinal),
+            ordinal=ordinal,
+        )
+        for ordinal in (1, 2)
+    ]
+
+    for _run_dir, row in failures:
+        inspection = _inspect_run(
+            state_root,
+            row,
+            allowed_roots=(str(workspace.resolve()),),
+        )
+        assert inspection.status == "failed_to_start"
+        assert inspection._strict_metadata is not None
+        assert inspection._strict_metadata.reason_code == "strict_execution_invalid"
+    _assert_strict_admission_capacity(
+        state_root,
+        str(workspace.resolve()),
+        (str(workspace.resolve()),),
+    )
+
+    with sqlite3.connect(state_root / "requests.sqlite") as connection:
+        states = tuple(
+            state
+            for (state,) in connection.execute(
+                "SELECT state FROM workflow_requests ORDER BY client_request_id"
+            )
+        )
+    assert states == ("needs_reconciliation", "needs_reconciliation")
+    assert all(run_dir.exists() for run_dir, _row in failures)
+
+
+def test_missing_strict_exit_evidence_keeps_reconciliation(tmp_path: Path) -> None:
+    state_root, workspace, _repository, revision, input_example = _strict_state(tmp_path)
+    _run_dir, row = _prepare_prestart_failure(
+        state_root=state_root,
+        workspace=workspace,
+        revision=revision,
+        input_data=_agent_input(input_example, 1),
+        ordinal=1,
+        include_exit_evidence=False,
+    )
+
+    inspection = _inspect_run(state_root, row, allowed_roots=(str(workspace.resolve()),))
+
+    assert inspection.status == "needs_reconciliation"
