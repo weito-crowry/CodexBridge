@@ -160,3 +160,15 @@ D4-I0の非目標:
 - 任意shell、command、HTTP、MCP汎用実行node
 - D5反復、D6 subflow、D7 GitHub/Git操作・複数Issue、D8 GUI/MCP
 - #206や既存startup FAILの原因調査・再試験
+
+## 10. Issue #206: D4-I2 startup diagnostic follow-up
+
+2026-11-29の限定診断で、D4-I2 workflow `bc84ce28-a7f7-4450-a293-044fed71217a`、run `run-0e070815d73a487abef1f0df6f088f52` はworker entryで `OwsError` / exit 1となり、DBOS databaseとworker identityは確認されず、Agent invocation 0件・variable mutation 0件だった。これらは失敗runについて前回取得済みの証跡であり、この実装作業では実runを再読せず状態も変更しない。root causeは未確定のまま扱う。
+
+前回のSQLite `mode=ro` 診断後にSHM timestampが変化した可能性があるが、変更の因果関係は確認できない。実DB、WAL/SHM、失敗runを復元・checkpoint・recoverしない。次の実機試行は、この診断修正のmergeとoperatorによるBridge再起動後、別の新規fixture/runで行う。今回その試行は行わない。
+
+今回、既存のD4-I1保存definition/contract/inputを使い、新しいsystem-temp stateと空の隔離workspaceでworker-entry preflightを一度実行した。strict Agent binding/ledger検証を通過し、故障注入したprocess identity `None` でDBOS前に停止した。記録stageは `worker_main_process_identity`、DBOS/identity fileなし、Agent invocation 0件、variable mutation 0件。この制御済み停止はD4 liveの未特定OwsError再現ではなく、実Provider dispatch/Workflow実行も行っていない。
+
+startup調査では、Bridge側のrun-local `startup-diagnostic.json` を最初に確認し、stage/exception class/reasonとworker config write/spawn状態を読む。workerが起動した後の失敗は、既存の厳密3-key契約を持つ `worker-entry-status.json` に加え、run-local `worker-startup-diagnostic-<launch-id>.json` を確認する。launch IDは検証済みworker configの `worker-shutdown-<32-hex>.request` 名から対応付ける。launch IDが使えない場合の診断名は `worker-startup-diagnostic.json`。
+
+worker診断JSON version 1は `run_id`、`mode`、`launch_id`、failureの `stage`、`exception_class`、許可list内の `reason_code`、必要な場合の `errno` / `winerror`、最大8件のpackage相対 `file/function/line` を含み、最大4 KiBで排他的に作成する。例外message、locals、argv/config/env、token、prompt/answer、絶対pathは保存しない。worker entry config/manifest/strict binding/classification/workspace・environment/Agent binding、worker main arguments/run-directory/startup/shutdown path、strict adapter/Agent ledger/process identity/identity write/bootstrap/DBOS configure・launch/workflow startまでの起動段階を示す。workflow started後の実行時失敗はstartup診断へ混ぜない。診断write失敗はworkerの元の結果や `worker-entry-status.json` 契約を変えず、成功起動ではworker診断を作らない。

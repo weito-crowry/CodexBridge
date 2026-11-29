@@ -10,6 +10,8 @@ from typing import Any
 import pytest
 
 import codex_bridge.workflows.service as service_module
+from codex_bridge.workflows import manager as manager_module
+from codex_bridge.workflows import startup_diagnostics as diagnostics_module
 from codex_bridge.workflows.codex_job_adapter import CodexJobAdapter
 from codex_bridge.workflows.interpreter import SAFE_CODEX_JOB_PROMPT
 from codex_bridge.workflows.manager import WorkflowManagerError, WorkflowWorkerManager
@@ -374,6 +376,245 @@ async def test_worker_launch_failure_returns_verified_reservation_ids_without_re
 
 
 @pytest.mark.asyncio
+async def test_strict_saved_start_failure_uses_startup_diagnostic_without_changing_reconciliation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _definitions, revision, _contract_value = _prepared_definition(state_root)
+    manager = _manager(state_root, workspace, enabled=True)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+    )
+    calls: list[str] = []
+
+    async def fail_worker_start(*_args: Any, **_kwargs: Any) -> Any:
+        calls.append("start")
+        raise WorkflowManagerError("diagnostic secret marker")
+
+    monkeypatch.setattr(manager, "start_worker", fail_worker_start)
+    arguments = {
+        "repository": StrictWorkflowDefinitionRepository(state_root),
+        "definition_id": revision.definition_id,
+        "revision": revision.revision,
+        "client_request_id": "i206-strict-start-failure-001",
+        "input_data": {"value": 1},
+        "workspace_root": str(workspace.resolve()),
+    }
+    try:
+        with pytest.raises(WorkflowReconciliationRequired) as caught:
+            await service.start_saved_workflow(**arguments)
+
+        snapshot = caught.value.snapshot
+        assert snapshot.status == "needs_reconciliation"
+        run_dir = state_root / snapshot.run_id
+        diagnostic_path = run_dir / "startup-diagnostic.json"
+        document = json.loads(diagnostic_path.read_text(encoding="utf-8"))
+        assert [(event["stage"], event["phase"]) for event in document["stages"]] == [
+            ("request_reserved", "started"),
+            ("request_reserved", "completed"),
+            ("starting_state_persisted", "started"),
+            ("starting_state_persisted", "completed"),
+            ("manager_validation", "started"),
+        ]
+        assert document["failure"] == {
+            "stage": "manager_validation",
+            "exception_class": "WorkflowManagerError",
+            "reason": "exception",
+            "at_utc": document["failure"]["at_utc"],
+            "worker_config_write_completed": False,
+            "worker_spawned": False,
+        }
+        assert "diagnostic secret marker" not in diagnostic_path.read_text(encoding="utf-8")
+        with sqlite3.connect(state_root / "requests.sqlite") as connection:
+            state = connection.execute(
+                "SELECT state FROM workflow_requests WHERE client_request_id = ?",
+                ("i206-strict-start-failure-001",),
+            ).fetchone()[0]
+        assert state == "needs_reconciliation"
+
+        with pytest.raises(WorkflowReconciliationRequired) as replay:
+            await service.start_saved_workflow(**arguments)
+        assert replay.value.snapshot.run_id == snapshot.run_id
+        assert replay.value.snapshot.status == "needs_reconciliation"
+        assert calls == ["start"]
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_strict_saved_diagnostic_write_failure_keeps_original_start_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _definitions, revision, _contract_value = _prepared_definition(state_root)
+    manager = _manager(state_root, workspace, enabled=True)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+    )
+
+    async def fail_worker_start(*_args: Any, **_kwargs: Any) -> Any:
+        raise WorkflowManagerError("expected launch failure")
+
+    def fail_diagnostic_write(*_args: Any, **_kwargs: Any) -> bool:
+        raise OSError("diagnostic persistence failure")
+
+    monkeypatch.setattr(manager, "start_worker", fail_worker_start)
+    monkeypatch.setattr(diagnostics_module, "_write_diagnostic_exclusive", fail_diagnostic_write)
+    try:
+        with pytest.raises(WorkflowReconciliationRequired) as caught:
+            await service.start_saved_workflow(
+                repository=StrictWorkflowDefinitionRepository(state_root),
+                definition_id=revision.definition_id,
+                revision=revision.revision,
+                client_request_id="i206-strict-diagnostic-write-failure-001",
+                input_data={"value": 1},
+                workspace_root=str(workspace.resolve()),
+            )
+
+        assert caught.value.snapshot.status == "needs_reconciliation"
+        assert not (state_root / caught.value.snapshot.run_id / "startup-diagnostic.json").exists()
+        with sqlite3.connect(state_root / "requests.sqlite") as connection:
+            state = connection.execute(
+                "SELECT state FROM workflow_requests WHERE client_request_id = ?",
+                ("i206-strict-diagnostic-write-failure-001",),
+            ).fetchone()[0]
+        assert state == "needs_reconciliation"
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure_point", "expected_stage", "config_written"),
+    [
+        ("config", "worker_config_write", False),
+        ("spawn", "worker_spawn", True),
+    ],
+)
+async def test_strict_saved_manager_failures_record_config_and_spawn_stages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_point: str,
+    expected_stage: str,
+    config_written: bool,
+) -> None:
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _definitions, revision, _contract_value = _prepared_definition(state_root)
+    manager = _manager(state_root, workspace, enabled=True)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+    )
+
+    if failure_point == "config":
+
+        def fail_config_write(*_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("config secret marker")
+
+        monkeypatch.setattr(manager_module, "_write_private_json", fail_config_write)
+    else:
+
+        async def fail_spawn(*_args: Any, **_kwargs: Any) -> Any:
+            raise OSError("spawn secret marker")
+
+        monkeypatch.setattr(manager_module.asyncio, "create_subprocess_exec", fail_spawn)
+
+    try:
+        with pytest.raises(WorkflowReconciliationRequired) as caught:
+            await service.start_saved_workflow(
+                repository=StrictWorkflowDefinitionRepository(state_root),
+                definition_id=revision.definition_id,
+                revision=revision.revision,
+                client_request_id=f"i206-strict-{failure_point}-failure-001",
+                input_data={"value": 1},
+                workspace_root=str(workspace.resolve()),
+            )
+        run_dir = state_root / caught.value.snapshot.run_id
+        diagnostic_path = run_dir / "startup-diagnostic.json"
+        document = json.loads(diagnostic_path.read_text(encoding="utf-8"))
+        assert document["failure"]["stage"] == expected_stage
+        assert document["failure"]["worker_config_write_completed"] is config_written
+        assert document["failure"]["worker_spawned"] is False
+        assert "secret marker" not in diagnostic_path.read_text(encoding="utf-8")
+        assert caught.value.snapshot.status == "needs_reconciliation"
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_strict_saved_readiness_failure_records_spawned_worker_without_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _definitions, revision, _contract_value = _prepared_definition(state_root)
+    manager = _manager(state_root, workspace, enabled=True)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+    )
+    calls: list[str] = []
+
+    async def record_spawn(*_args: Any, **_kwargs: Any) -> object:
+        diagnostic = diagnostics_module.current_startup_diagnostic()
+        assert diagnostic is not None
+        diagnostic.begin(diagnostics_module.WorkflowStartupStage.WORKER_CONFIG_WRITE)
+        diagnostic.complete_if_active(diagnostics_module.WorkflowStartupStage.WORKER_CONFIG_WRITE)
+        diagnostic.begin(diagnostics_module.WorkflowStartupStage.WORKER_SPAWN)
+        diagnostic.mark_worker_spawned(True)
+        diagnostic.complete_if_active(diagnostics_module.WorkflowStartupStage.WORKER_SPAWN)
+        calls.append("spawn")
+        return object()
+
+    async def fail_readiness(_row: Any) -> str:
+        raise RuntimeError("readiness secret marker")
+
+    monkeypatch.setattr(manager, "start_worker", record_spawn)
+    monkeypatch.setattr(service, "_wait_for_worker_start", fail_readiness)
+    try:
+        with pytest.raises(WorkflowReconciliationRequired) as caught:
+            await service.start_saved_workflow(
+                repository=StrictWorkflowDefinitionRepository(state_root),
+                definition_id=revision.definition_id,
+                revision=revision.revision,
+                client_request_id="i206-strict-readiness-failure-001",
+                input_data={"value": 1},
+                workspace_root=str(workspace.resolve()),
+            )
+        diagnostic_path = state_root / caught.value.snapshot.run_id / "startup-diagnostic.json"
+        document = json.loads(diagnostic_path.read_text(encoding="utf-8"))
+        assert document["failure"]["stage"] == "worker_readiness_wait"
+        assert document["failure"]["exception_class"] == "RuntimeError"
+        assert document["failure"]["worker_config_write_completed"] is True
+        assert document["failure"]["worker_spawned"] is True
+        assert "readiness secret marker" not in diagnostic_path.read_text(encoding="utf-8")
+        assert caught.value.snapshot.status == "needs_reconciliation"
+        assert calls == ["spawn"]
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_opted_in_service_runs_reserved_v2_replays_and_worker_recovers(
     tmp_path: Path,
 ) -> None:
@@ -399,6 +640,7 @@ async def test_opted_in_service_runs_reserved_v2_replays_and_worker_recovers(
     try:
         started = await service.start_saved_workflow(**arguments)
         assert started.status in {"running", "succeeded"}
+        assert not (state_root / started.run_id / "startup-diagnostic.json").exists()
         for _ in range(100):
             current = await service.get_workflow(started.workflow_id)
             if current.terminal:

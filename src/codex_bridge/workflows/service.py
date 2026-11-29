@@ -879,57 +879,80 @@ class WorkflowService:
             workflow_id=row.workflow_id,
             request_digest=row.request_digest,
         )
-        try:
-            await self._transition_strict_state(
-                row,
-                "starting",
-                verification=reserved.verification,
-            )
-            await self._worker_manager.start_worker(
-                canonical_run_dir,
-                mode="start",
-                workspace_root=Path(prepared.workspace_root),
-                max_live_codex_jobs=prepared.max_live_codex_jobs,
-                strict_runtime=True,
-                codex_bridge_port=(
-                    self._codex_bridge_port
-                    if _definition_contains_codex_job(prepared.definition)
-                    or _definition_contains_agent(prepared.definition)
-                    else None
-                ),
-            )
-            startup_state = await self._wait_for_worker_start(row)
-            if startup_state in {"running", "succeeded", "failed", "failed_to_start"}:
+        diagnostic = WorkflowStartupDiagnostic(
+            row.workflow_id,
+            row.run_id,
+            canonical_run_dir,
+        )
+        with startup_diagnostic_scope(diagnostic):
+            diagnostic.begin(WorkflowStartupStage.REQUEST_RESERVED)
+            diagnostic.complete_if_active(WorkflowStartupStage.REQUEST_RESERVED)
+            try:
+                diagnostic.begin(WorkflowStartupStage.STARTING_STATE_PERSISTED)
                 await self._transition_strict_state(
                     row,
-                    startup_state,
+                    "starting",
                     verification=reserved.verification,
                 )
-                return await self._snapshot_for_row(row)
-            await self._transition_strict_state(
-                row,
-                "needs_reconciliation",
-                verification=reserved.verification,
-            )
-            raise WorkflowReconciliationRequired(await self._snapshot_for_row(row))
-        except WorkflowReconciliationRequired:
-            raise
-        except BaseException as error:
-            try:
-                await asyncio.shield(
-                    self._transition_strict_state(
+                diagnostic.complete_if_active(WorkflowStartupStage.STARTING_STATE_PERSISTED)
+                diagnostic.begin(WorkflowStartupStage.MANAGER_VALIDATION)
+                await self._worker_manager.start_worker(
+                    canonical_run_dir,
+                    mode="start",
+                    workspace_root=Path(prepared.workspace_root),
+                    max_live_codex_jobs=prepared.max_live_codex_jobs,
+                    strict_runtime=True,
+                    codex_bridge_port=(
+                        self._codex_bridge_port
+                        if _definition_contains_codex_job(prepared.definition)
+                        or _definition_contains_agent(prepared.definition)
+                        else None
+                    ),
+                )
+                diagnostic.begin(WorkflowStartupStage.WORKER_READINESS_WAIT)
+                try:
+                    startup_state = await self._wait_for_worker_start(row)
+                except BaseException as error:
+                    diagnostic.fail(error)
+                    raise
+                if startup_state in {"running", "succeeded", "failed", "failed_to_start"}:
+                    if startup_state == "failed_to_start":
+                        diagnostic.fail(None, reason=WorkflowStartupFailureReason.WORKER_FAILED)
+                    else:
+                        diagnostic.complete_if_active(WorkflowStartupStage.WORKER_READINESS_WAIT)
+                    await self._transition_strict_state(
                         row,
-                        "needs_reconciliation",
+                        startup_state,
                         verification=reserved.verification,
                     )
+                    return await self._snapshot_for_row(row)
+                diagnostic.fail(None, reason=WorkflowStartupFailureReason.READINESS_UNCONFIRMED)
+                await self._transition_strict_state(
+                    row,
+                    "needs_reconciliation",
+                    verification=reserved.verification,
                 )
-            except Exception:
-                pass
-            if isinstance(error, asyncio.CancelledError):
+                raise WorkflowReconciliationRequired(await self._snapshot_for_row(row))
+            except WorkflowReconciliationRequired as error:
+                diagnostic.fail(error)
                 raise
-            raise WorkflowReconciliationRequired(
-                _strict_reconciliation_snapshot(row, reserved.verification)
-            ) from None
+            except BaseException as error:
+                diagnostic.fail(error)
+                try:
+                    await asyncio.shield(
+                        self._transition_strict_state(
+                            row,
+                            "needs_reconciliation",
+                            verification=reserved.verification,
+                        )
+                    )
+                except Exception:
+                    pass
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                raise WorkflowReconciliationRequired(
+                    _strict_reconciliation_snapshot(row, reserved.verification)
+                ) from None
 
     async def _transition_strict_state(
         self,

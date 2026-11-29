@@ -31,6 +31,15 @@ from .task_tree import (
     classify_task_tree,
     definition_has_call_target,
 )
+from .worker_startup_diagnostics import (
+    WorkerStartupDiagnostic,
+    WorkerStartupStage,
+    complete_worker_startup,
+    current_worker_startup_diagnostic,
+    record_worker_startup_failure,
+    worker_startup_diagnostic_scope,
+    worker_startup_stage,
+)
 
 _RUN_ID_RE = re.compile(r"^run-[0-9a-f]{32}$")
 _SHUTDOWN_FILE_RE = re.compile(r"^worker-shutdown-[0-9a-f]{32}\.request$")
@@ -61,23 +70,43 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         run_dir = _validate_run_directory(args.run_dir)
+    except WorkflowWorkerEntryError as error:
+        _write_status(args.run_dir, state="failed", exit_code=2, error_code="invalid_config")
+        print(str(error), file=sys.stderr, flush=True)
+        return 2
+
+    diagnostic = WorkerStartupDiagnostic(run_dir, mode=args.mode)
+    with worker_startup_diagnostic_scope(diagnostic):
+        return _run_validated_worker_entry(args, run_dir)
+
+
+def _run_validated_worker_entry(args: argparse.Namespace, run_dir: Path) -> int:
+    try:
+        worker_startup_stage(WorkerStartupStage.ENTRY_CONFIG_READ)
         config = _read_config(args.config, run_dir, args.mode)
+        # The launch identifier is derived only from the already validated config filename.
+        active_diagnostic = current_worker_startup_diagnostic()
+        if active_diagnostic is not None:
+            active_diagnostic.set_launch_id_from_config(config.get("shutdown_file"))
         raw_roots = config.get("allowed_roots")
         allowed_roots = (
             tuple(root for root in raw_roots if type(root) is str)
             if isinstance(raw_roots, list) and all(type(root) is str for root in raw_roots)
             else ()
         )
+        worker_startup_stage(WorkerStartupStage.ENTRY_MANIFEST_READ)
         manifest = _read_manifest(run_dir, allowed_roots=allowed_roots)
         strict_execution_mode: str | None = None
         codex_bridge_port: int | None = None
         if manifest.get("run_format_version") == 2:
+            worker_startup_stage(WorkerStartupStage.ENTRY_STRICT_MANIFEST_REVALIDATION)
             if config.get("version") != 2 or config.get("strict_runtime") is not True:
                 raise WorkflowWorkerEntryError("strict workflow runtime is not supported")
             verification = _verify_strict_reserved(run_dir, allowed_roots)
             definition_revision = verification._definition
             if definition_revision is None:
                 raise WorkflowWorkerEntryError("workflow request binding is invalid")
+            worker_startup_stage(WorkerStartupStage.ENTRY_DEFINITION_CLASSIFICATION)
             try:
                 classification = classify_task_tree(
                     definition_revision.definition, strict_contract=True
@@ -91,6 +120,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             }.get(classification.kind)
             if strict_execution_mode is None:
                 raise WorkflowWorkerEntryError("strict execution mode is invalid")
+            worker_startup_stage(WorkerStartupStage.ENTRY_WORKSPACE_FLAG_VALIDATION)
             if config.get("execution_mode") != strict_execution_mode:
                 raise WorkflowWorkerEntryError("strict execution mode is invalid")
             raw_workspace = config.get("workspace_root")
@@ -107,6 +137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise WorkflowWorkerEntryError("strict codex-job configuration is invalid")
                 codex_bridge_port = raw_codex_bridge_port
             if strict_execution_mode == "authorized_agent":
+                worker_startup_stage(WorkerStartupStage.ENTRY_ENVIRONMENT_FLAG_VALIDATION)
                 if (
                     config.get("strict_agent_enabled") is not True
                     or os.environ.get("CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED") != "1"
@@ -116,18 +147,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if type(raw_workspace) is not str or codex_bridge_port is None:
                     raise WorkflowWorkerEntryError("strict Agent configuration is invalid")
                 try:
+                    worker_startup_stage(WorkerStartupStage.ENTRY_AGENT_RUNTIME_BINDING)
                     _provider, registry, _context = build_codex_agent_runtime(
                         port=codex_bridge_port,
                         allowed_roots=allowed_roots,
                         workspace_root=verification.manifest.workspace_root,
                     )
+                    worker_startup_stage(WorkerStartupStage.ENTRY_AGENT_DEFINITION_VALIDATION)
                     validate_pinned_agent_definition(definition_revision.definition, registry)
+                    worker_startup_stage(WorkerStartupStage.ENTRY_AGENT_LEDGER_OPEN)
                     open_agent_ledger_for_manifest(
                         run_dir,
                         verification.manifest,
                         expected_port=codex_bridge_port,
                     )
-                except Exception:
+                except Exception as error:
+                    record_worker_startup_failure(error)
                     raise WorkflowWorkerEntryError(
                         "strict Agent ledger or target binding is invalid"
                     ) from None
@@ -160,37 +195,61 @@ def main(argv: Sequence[str] | None = None) -> int:
             }:
                 raise WorkflowWorkerEntryError("strict codex-job limit is invalid")
             max_live_codex_jobs = raw_max_live_codex_jobs
+        worker_startup_stage(WorkerStartupStage.ENTRY_WORKER_ARGUMENTS_VALIDATION)
         worker_args = _validate_worker_configuration(run_dir, args.mode, config, live)
         if strict_execution_mode is not None:
             worker_args.extend(("--strict-runtime-mode", strict_execution_mode))
             if codex_bridge_port is not None:
                 worker_args.extend(("--codex-bridge-port", str(codex_bridge_port)))
     except WorkflowWorkerEntryError as error:
-        _write_status(args.run_dir, state="failed", exit_code=2, error_code="invalid_config")
+        record_worker_startup_failure(error)
+        _write_status(run_dir, state="failed", exit_code=2, error_code="invalid_config")
         print(str(error), file=sys.stderr, flush=True)
         return 2
+    except Exception as error:
+        record_worker_startup_failure(error)
+        raise
 
-    missing = missing_workflow_dependencies()
+    worker_startup_stage(WorkerStartupStage.ENTRY_DEPENDENCIES)
+    try:
+        missing = missing_workflow_dependencies()
+    except Exception as error:
+        record_worker_startup_failure(error)
+        raise
     if missing:
         message = (
             "Workflow worker requires the optional dependencies; install with: "
             "uv sync --extra workflows"
         )
+        record_worker_startup_failure(
+            WorkflowWorkerEntryError(message), reason_code="missing_workflows_extra"
+        )
         _write_status(run_dir, state="failed", exit_code=2, error_code="missing_workflows_extra")
         print(message, file=sys.stderr, flush=True)
         return 2
-    if live and not _control_token_configured():
+    worker_startup_stage(WorkerStartupStage.ENTRY_TOKEN_VALIDATION)
+    try:
+        token_configured = _control_token_configured() if live else True
+    except Exception as error:
+        record_worker_startup_failure(error)
+        raise
+    if live and not token_configured:
         message = "Live codex-job requires the Bridge control token in the worker environment"
+        record_worker_startup_failure(
+            WorkflowWorkerEntryError(message), reason_code="missing_control_token"
+        )
         _write_status(run_dir, state="failed", exit_code=2, error_code="missing_control_token")
         print(message, file=sys.stderr, flush=True)
         return 2
 
     _write_status(run_dir, state="running", exit_code=None, error_code=None)
     try:
+        worker_startup_stage(WorkerStartupStage.ENTRY_WORKER_IMPORT)
         from .worker import main as worker_main
 
         exit_code = int(worker_main(worker_args))
     except Exception as error:
+        record_worker_startup_failure(error)
         exit_code = 1
         _write_status(
             run_dir,
@@ -204,6 +263,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             flush=True,
         )
         return exit_code
+    complete_worker_startup()
     _write_status(
         run_dir,
         state="completed" if exit_code == 0 else "failed",
