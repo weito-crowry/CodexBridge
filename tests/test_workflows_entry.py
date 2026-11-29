@@ -518,6 +518,58 @@ def test_worker_diagnostic_never_overwrites_existing_evidence(tmp_path: Path) ->
     assert path.read_text(encoding="utf-8") == "preserve prior evidence"
 
 
+def test_safe_frames_skips_other_windows_drive_without_discarding_package_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    package_root = worker_diagnostics_module._PACKAGE_ROOT
+    frames = (
+        (
+            SimpleNamespace(
+                f_code=SimpleNamespace(
+                    co_filename=str(package_root / "workflows" / "worker.py"),
+                    co_name="first_package_frame",
+                )
+            ),
+            17,
+        ),
+        (
+            SimpleNamespace(
+                f_code=SimpleNamespace(
+                    co_filename=r"C:\Python\Lib\external_module.py",
+                    co_name="external_frame",
+                )
+            ),
+            23,
+        ),
+        (
+            SimpleNamespace(
+                f_code=SimpleNamespace(
+                    co_filename=str(package_root / "workflows" / "worker_entry.py"),
+                    co_name="last_package_frame",
+                )
+            ),
+            31,
+        ),
+    )
+    monkeypatch.setattr(
+        worker_diagnostics_module.traceback,
+        "walk_tb",
+        lambda _traceback: iter(frames),
+    )
+    secret = "frame-secret-sentinel"
+
+    captured = worker_diagnostics_module._safe_frames(RuntimeError(secret))
+
+    assert captured == [
+        {"file": "workflows/worker.py", "function": "first_package_frame", "line": 17},
+        {"file": "workflows/worker_entry.py", "function": "last_package_frame", "line": 31},
+    ]
+    serialized = json.dumps(captured)
+    assert "C:" not in serialized
+    assert str(package_root) not in serialized
+    assert secret not in serialized
+
+
 def test_worker_failure_log_keeps_exception_class_and_omits_exception_text(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

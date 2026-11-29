@@ -235,8 +235,11 @@ def _safe_frames(error: BaseException) -> list[dict[str, object]]:
         for index, (frame, line_number) in enumerate(traceback.walk_tb(error.__traceback__)):
             if index >= _MAX_TRACEBACK_DEPTH:
                 break
-            filename = os.path.abspath(os.path.normpath(frame.f_code.co_filename))
-            relative = os.path.relpath(filename, _PACKAGE_ROOT)
+            try:
+                filename = os.path.abspath(os.path.normpath(frame.f_code.co_filename))
+                relative = os.path.relpath(filename, _PACKAGE_ROOT)
+            except (OSError, TypeError, ValueError):
+                continue
             if relative == os.pardir or relative.startswith(os.pardir + os.sep):
                 continue
             function = frame.f_code.co_name
