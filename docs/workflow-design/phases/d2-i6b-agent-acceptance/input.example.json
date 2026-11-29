@@ -1,0 +1,6 @@
+{
+  "topic": "A short, harmless classification example",
+  "model": "REPLACE_WITH_CURRENT_CATALOG_MODEL_ID",
+  "reasoning_effort": "REPLACE_WITH_EFFORT_FOR_SELECTED_MODEL",
+  "continue_thread_id": "REPLACE_WITH_ACCEPTANCE_THREAD_ID"
+}

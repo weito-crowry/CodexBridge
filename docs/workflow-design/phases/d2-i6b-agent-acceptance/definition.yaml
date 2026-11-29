@@ -1,0 +1,107 @@
+document:
+  dsl: "1.0.3"
+  namespace: codexbridge
+  name: d2-i6b-agent-acceptance
+  version: "1.0.0"
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - initialize_topic:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: topic
+        scope: workflow
+        value: '${ .topic }'
+  - classify_json:
+      call: codexbridge-agent
+      input:
+        from: '${ $context }'
+      with:
+        provider: codex
+        target: default
+        session:
+          mode: new
+        options:
+          model: '${ .model }'
+          reasoning_effort: '${ .reasoning_effort }'
+        prompt: |
+          Classify the short text as one JSON object. Do not read or change files,
+          run commands, use the network, or make other changes.
+          Text: {{topic}}
+        bindings:
+          topic:
+            from: '${ $cbvars.workflow.topic }'
+            format: text
+        response:
+          format: json
+          schema:
+            type: object
+            properties:
+              category:
+                type: string
+            required:
+              - category
+            additionalProperties: false
+        wait: true
+  - start_async:
+      call: codexbridge-agent
+      input:
+        from: '${ $context }'
+      with:
+        provider: codex
+        target: default
+        session:
+          mode: new
+        options:
+          model: '${ .model }'
+          reasoning_effort: '${ .reasoning_effort }'
+        prompt: |
+          Reply with the single word done. Do not read or change files, run
+          commands, use the network, or make other changes.
+          Context: {{topic}}
+        bindings:
+          topic:
+            from: '${ $cbvars.workflow.topic }'
+            format: text
+        response:
+          format: text
+        wait: false
+  - observe_async:
+      call: codexbridge-agent
+      with:
+        operation: observe
+        provider: codex
+        target: default
+        handle: '${ .handle }'
+  - wait_async:
+      call: codexbridge-agent
+      with:
+        operation: wait
+        provider: codex
+        target: default
+        handle: '${ .handle }'
+  - continue_acceptance_thread:
+      call: codexbridge-agent
+      input:
+        from: '${ $context }'
+      with:
+        provider: codex
+        target: default
+        session:
+          mode: continue
+          thread_id: '${ .continue_thread_id }'
+        prompt: |
+          Reply with the single word continued. Do not read or change files,
+          run commands, use the network, or make other changes.
+          Context: {{topic}}
+        bindings:
+          topic:
+            from: '${ $cbvars.workflow.topic }'
+            format: text
+        response:
+          format: text
+        wait: true
+output:
+  as: '${ {"accepted": true} }'
