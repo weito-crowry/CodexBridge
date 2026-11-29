@@ -1,6 +1,6 @@
 # D3: 判定・レビューの合成
 
-- **文書状態:** DRAFT（I0設計案。D3実装は未着手）
+- **文書状態:** DRAFT（I1 recipeと隔離検証を記録。D3全体は未完了）
 - **設計基準:** [基本仕様 v0.2](../requirements.md) の2026-11-26最上位原則
 - **前提:** D2 closeout PR #208 はmerge済み。設計基準commitは `2e54b41aaa77843c0dbfc337951e3e947d56f9cd`。
 - **関連:** [Workflow設計README](../README.md)、[D1契約・変数設計](D1-input-output-variables.md)、[D2 Agentノード設計](D2-agent-nodes.md)、[D2-I0 Agent runtime契約](D2-I0-agent-runtime-contract.md)、[D2-I6B実機受入証跡](D2-I6B-live-acceptance-evidence.md)。
@@ -143,7 +143,7 @@ else
 end
 ```
 
-この式は、既存interpreterのjq評価が1個のJSON objectを返す形にします。現行コードでは`limit(2; ...)`を使うstrict-single-result実装と回帰テストを確認済みです。jq `try/catch`はD3の既存テストでまだ検証されていないため、I1の隔離fixtureで構文と対象error境界を確認します。採用する場合、catchで空配列に変換するのはこのpredicate評価だけです。Python側の変数解決・contract検証・DBOS/ledger整合性検査を包みません。catchを省けばjq runtime errorはWorkflow runtime errorとして残り、`OK`/`NG`には変換されません。追加でpredicateが読むすべての必須propertyにも存在・型確認を加えます。
+この式は、既存interpreterのjq評価が1個のJSON objectを返す形にします。現行コードでは`limit(2; ...)`を使うstrict-single-result実装と回帰テストを確認済みです。I1隔離fixtureでは保存Machine式のpredicate出力0件、1件、複数件、単一null、単一array、`error("predicate failure")`を評価し、前者からUNKNOWN、booleanだけからOK/NG、局所jq errorから`predicate evaluation failed`のUNKNOWNを得ました。jq構文不正はstrict definition validationで失敗しました。catch範囲は保存式内のpredicateを包む`try {ok: true, values: [limit(2; ...)]} catch {ok: false}`に限り、Python側の変数解決・contract検証・DBOS/ledger整合性検査を包みません。既存strict variable/ledger guardは関連D1回帰テストでも維持を確認しました。predicateが読む必須propertyには式内の存在・型確認を加えます。詳細な保存成果物は[D3-I1 recipe](d3-i1-judgment-recipes/README.md)を参照してください。
 
 ## 5. Agent判定とreview
 
@@ -218,7 +218,7 @@ I0で参照した実装と関連テスト:
 - strict cbvarsの未初期化/不正scope guardは既存errorとして維持します。jq `try/catch`はそのPython側errorを捕捉する目的に使いません。
 - D2 JSON schema validationはAgent最終回答全体を検証し、provider-native JSON modeを前提にしません。promptのkey名とenumをschemaに合わせます。
 - 現行strict task mapには必要なgeneric variable callとAgent callが存在します。I0調査範囲では専用node、DB、flagを必要とする実装ギャップは特定されませんでした。
-- `limit(2; ...)`のcardinality wrapperは現行interpreterとD2 testで確認済みです。D3固有のjq `try/catch` recipeは現在の対象テストでは未検証であり、I1で隔離fixtureを検証します。これは現時点でRuntime変更を要するギャップではありません。
+- `limit(2; ...)`のcardinality wrapperとD3固有の局所jq `try/catch`は、[I1保存fixture](d3-i1-judgment-recipes/README.md)で検証しました。現行bindingで表現でき、Runtime変更を要する具体的ギャップは見つかりませんでした。
 
 ## 9. 非Issue参照Workflow
 
@@ -233,9 +233,9 @@ I0で参照した実装と関連テスト:
 
 これは固定必須順序ではなく、既存部品の合成を示す一つの例です。Agentなし、Machineなし、異なる順序・役割・集約規則もWorkflowが記述できます。
 
-## 10. 暫定実装slice
+## 10. 実装sliceと進捗
 
-実装が必要な場合のslice案です。現時点では実装しません。各sliceは単一agent・Windows nativeの通常checkoutで行い、ユーザー変更と既存証跡を保護します。
+各sliceは単一agent・Windows nativeの通常checkoutで進め、ユーザー変更と既存証跡を保護します。D3全体の文書状態はDRAFTを維持します。
 
 ### I0: 判定・レビュー設計
 
@@ -248,7 +248,18 @@ I0で参照した実装と関連テスト:
 
 - **範囲:** 非Issue品質fixture、Workflow contract、Machine jq recipe、Combined参照規則と少なくとも一つの異なるWorkflow固有集約規則を保存・検証する。
 - **完了条件:** property missing/null/wrong type/required data不足、true/false、jq 0/1/複数結果、意図したjq runtime errorを区別し、NG/UNKNOWNの優先規則がfixture上で明示される。jq `try/catch`を採用する場合は現行bindingで構文と局所error境界を検証する。
-- **必要成果物候補:** 保存Workflow YAML、対応D1 contract JSON、再利用可能なjq recipe、隔離pure-task tests。既存interpreter/helper全体の変更は行わない。
+- **成果物:** [Machine/Combined YAML、contract、入力例、使用方法](d3-i1-judgment-recipes/README.md)、および[保存定義を読むfixture](../../../tests/test_workflow_d3_i1_judgment_recipes.py)。既存interpreter/helper全体の変更はありません。
+- **実施結果:** MachineのOK/NG/UNKNOWN、predicate 0/1/複数・null・array・局所error、Combined全9組合せとmalformed precedence、UNKNOWN優先例、saved definition validation/contract compile/normalize、isolated strict DBOS runtimeを確認しました。DBOS `operation_outputs`、型付きvariable readback、switch、output contractがfixtureで通りました。
+- **検証記録（2026-11-29、Windows native / uv）:**
+  - `uv run --no-sync pytest -q tests/test_workflow_d3_i1_judgment_recipes.py -k 'not saved_machine_and_combined_definitions_run_in_isolated_strict_dbos'` — 66 passed、1 deselected、38.49秒。
+  - `uv run --no-sync pytest -vv -s tests/test_workflow_d3_i1_judgment_recipes.py::test_saved_machine_and_combined_definitions_run_in_isolated_strict_dbos` — 1 passed、276.78秒。5つのMachine/Combined runでDBOS `operation_outputs`、strict variable readback、switch、schema-valid resultを確認。
+  - `uv run --no-sync pytest -q tests/test_workflow_d1_i1_contract_core.py tests/test_workflow_d1_i4a_variable_schema.py tests/test_workflow_d1_i7b_variable_runtime.py tests/test_workflow_d1_i7c1_durable_execution.py tests/test_workflow_d1_i7c2_isolated_runtime.py tests/test_workflow_d2_i1_prompt.py tests/test_workflow_d2_i2_contracts.py` — 266 passed、2 skipped、410.02秒。skipはWindowsのsymlink作成権限（`SeCreateSymbolicLinkPrivilege`）による2件。
+  - `uv run --no-sync ruff check src/codex_bridge/workflows tests/test_workflow_d3_i1_judgment_recipes.py` — passed。
+  - `uv run --no-sync ruff format --check src/codex_bridge/workflows tests/test_workflow_d3_i1_judgment_recipes.py` — 48 files already formatted。
+  - `uv run --no-sync mypy src/codex_bridge/workflows tests/test_workflow_d3_i1_judgment_recipes.py` — 48 source files、issuesなし。
+  - `uv run --no-sync python -m compileall -q src/codex_bridge/workflows tests/test_workflow_d3_i1_judgment_recipes.py` — exit 0。
+  - `git diff --check`、`git diff --cached --check` — exit 0。
+- **未実施:** 全pytest suite、D3-I2 Agent/review/replay統合、D3 recipeのcheckpoint replay確認、I3実機受入。D1-I6-A残Issue #206の再調査は行っていません。
 - **実装ギャップ時:** 新機能を足す前に、純粋OWS/型付き変数で表せない個別fixtureとその理由を記録する。
 
 ### I2: Agent判定 / review合成と隔離DBOS統合
@@ -279,7 +290,7 @@ I0で参照した実装と関連テスト:
 | DBOS replay | 同じpure task/Agent result/variable mutationのreplayで判定値が一致し、mutation重複なし。個別結果は集約結果により書換えられない |
 | 互換回帰 | 対象D1 variable/contract回帰とD2 prompt/Agent schema/runtime回帰。必要範囲で旧revision/legacy意味を確認 |
 
-本D3作業では上記シナリオを実行しません。I1〜I3の実装・受入で実施し、isolated checksとlive acceptanceを混同しません。
+I1ではMachine/Combined/UNKNOWN優先式、NG混在時の不正入力優先、保存definition validation/contract compile/normalize、隔離strict DBOS runを実施しました。Agent JSON応答/status、Review binding、D3 recipeのDBOS replay、I1/I2全体の組合せ、実機受入はI2/I3の範囲としてNOT_RUNです。関連D1-I7C1の既存DBOS replay回帰は上記コマンドで実施済みです。isolated checksをlive acceptanceの代用とはしません。
 
 ## 12. 後続Phaseへの引継ぎ
 

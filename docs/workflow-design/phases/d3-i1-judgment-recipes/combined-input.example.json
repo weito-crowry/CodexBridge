@@ -1,0 +1,22 @@
+{
+  "judgments": [
+    {
+      "version": 1,
+      "verdict": "OK",
+      "reason": "record quality flag is true",
+      "findings": []
+    },
+    {
+      "version": 1,
+      "verdict": "NG",
+      "reason": "a required field is invalid",
+      "findings": [
+        {
+          "code": "FIELD_INVALID",
+          "message": "The record contains an invalid field.",
+          "evidence_ref": "input:record.field"
+        }
+      ]
+    }
+  ]
+}

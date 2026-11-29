@@ -1,0 +1,79 @@
+document:
+  dsl: "1.0.3"
+  namespace: codexbridge
+  name: d3-i1-machine-quality
+  version: "1.0.0"
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - evaluate_machine:
+      set: |-
+        ${
+          def unknown(code; reason; evidence_ref):
+            {version: 1, verdict: "UNKNOWN", reason: reason,
+             findings: [{code: code, message: reason, evidence_ref: evidence_ref}]};
+          def known(verdict; reason):
+            {version: 1, verdict: verdict, reason: reason, findings: []};
+          if type != "object" then
+            unknown("INVALID_INPUT"; "input is not an object"; "input")
+          elif (has("record") | not) then
+            unknown("RECORD_MISSING"; "record is missing"; "input:record")
+          elif .record == null then
+            unknown("RECORD_NULL"; "record is null"; "input:record")
+          elif (.record | type) != "object" then
+            unknown("RECORD_INVALID_TYPE"; "record is not an object"; "input:record")
+          elif (.record | has("quality_ok") | not) then
+            unknown("QUALITY_FLAG_MISSING"; "record.quality_ok is missing"; "input:record.quality_ok")
+          elif .record.quality_ok == null then
+            unknown("QUALITY_FLAG_NULL"; "record.quality_ok is null"; "input:record.quality_ok")
+          elif (.record.quality_ok | type) != "boolean" then
+            unknown("QUALITY_FLAG_INVALID_TYPE"; "record.quality_ok is not boolean"; "input:record.quality_ok")
+          else
+            (try {ok: true, values: [limit(2; (.record.quality_ok))]} catch {ok: false}) as $evaluation
+            | if ($evaluation.ok | not) then
+                unknown("PREDICATE_EVALUATION_FAILED"; "predicate evaluation failed"; "predicate:record.quality_ok")
+              elif ($evaluation.values | length) == 0 then
+                unknown("PREDICATE_NO_VALUE"; "predicate produced no values"; "predicate:record.quality_ok")
+              elif ($evaluation.values | length) > 1 then
+                unknown("PREDICATE_MULTIPLE_VALUES"; "predicate produced multiple values"; "predicate:record.quality_ok")
+              elif ($evaluation.values[0] | type) != "boolean" then
+                unknown("PREDICATE_NON_BOOLEAN"; "predicate result is not boolean"; "predicate:record.quality_ok")
+              elif $evaluation.values[0] then
+                known("OK"; "predicate is true")
+              else
+                {version: 1, verdict: "NG", reason: "predicate is false",
+                 findings: [{code: "QUALITY_FLAG_FALSE", message: "record.quality_ok is false",
+                             evidence_ref: "input:record.quality_ok"}]}
+              end
+          end
+        }
+  - save_machine_result:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: machine_result
+        scope: workflow
+        value: "${ . }"
+  - route_by_verdict:
+      switch:
+        - accepted:
+            when: '${ $cbvars.workflow.machine_result.verdict == "OK" }'
+            then: return_ok
+        - rejected:
+            when: '${ $cbvars.workflow.machine_result.verdict == "NG" }'
+            then: return_ng
+        - unresolved:
+            when: '${ $cbvars.workflow.machine_result.verdict == "UNKNOWN" }'
+            then: return_unknown
+  - return_ok:
+      set: '${ $cbvars.workflow.machine_result }'
+      then: exit
+  - return_ng:
+      set: '${ $cbvars.workflow.machine_result }'
+      then: exit
+  - return_unknown:
+      set: '${ $cbvars.workflow.machine_result }'
+      then: exit
+output:
+  as: '${ $cbvars.workflow.machine_result }'

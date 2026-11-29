@@ -1,0 +1,88 @@
+document:
+  dsl: "1.0.3"
+  namespace: codexbridge
+  name: d3-i1-combined-ng-first
+  version: "1.0.0"
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - evaluate_combined:
+      set: |-
+        ${
+          def unknown(code; reason):
+            {version: 1, verdict: "UNKNOWN", reason: reason,
+             findings: [{code: code, message: reason, evidence_ref: "input:judgments"}]};
+          def conclusion(verdict; reason; code):
+            {version: 1, verdict: verdict, reason: reason,
+             findings: (if code == null then [] else
+               [{code: code, message: reason, evidence_ref: "input:judgments"}]
+             end)};
+          def valid_finding:
+            if type != "object" then false
+            else
+              ((keys - ["code", "message", "evidence_ref"]) | length) == 0
+              and has("code")
+              and (.code | type) == "string"
+              and has("message")
+              and (.message | type) == "string"
+              and (if has("evidence_ref") then (.evidence_ref | type) == "string" else true end)
+            end;
+          def valid_judgment:
+            if type != "object" then false
+            else
+              keys == ["findings", "reason", "verdict", "version"]
+              and .version == 1
+              and (.verdict | type) == "string"
+              and (.verdict == "OK" or .verdict == "NG" or .verdict == "UNKNOWN")
+              and (.reason | type) == "string"
+              and (.findings | type) == "array"
+              and all(.findings[]; valid_finding)
+            end;
+          if type != "object" then
+            unknown("INVALID_INPUT"; "input is not an object")
+          elif (has("judgments") | not) then
+            unknown("JUDGMENTS_MISSING"; "judgments is missing")
+          elif (.judgments | type) != "array" then
+            unknown("JUDGMENTS_INVALID_TYPE"; "judgments is not an array")
+          elif (.judgments | length) == 0 then
+            unknown("JUDGMENTS_EMPTY"; "judgments is empty")
+          elif any(.judgments[]; (valid_judgment | not)) then
+            unknown("JUDGMENT_INVALID"; "judgments contains a malformed judgment")
+          elif any(.judgments[]; .verdict == "NG") then
+            conclusion("NG"; "one or more judgments are NG"; "NG_PRESENT")
+          elif all(.judgments[]; .verdict == "OK") then
+            conclusion("OK"; "all judgments are OK"; null)
+          else
+            conclusion("UNKNOWN"; "one or more judgments are UNKNOWN"; "UNKNOWN_PRESENT")
+          end
+        }
+  - save_combined_result:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: combined_result
+        scope: workflow
+        value: "${ . }"
+  - route_by_verdict:
+      switch:
+        - accepted:
+            when: '${ $cbvars.workflow.combined_result.verdict == "OK" }'
+            then: return_ok
+        - rejected:
+            when: '${ $cbvars.workflow.combined_result.verdict == "NG" }'
+            then: return_ng
+        - unresolved:
+            when: '${ $cbvars.workflow.combined_result.verdict == "UNKNOWN" }'
+            then: return_unknown
+  - return_ok:
+      set: '${ $cbvars.workflow.combined_result }'
+      then: exit
+  - return_ng:
+      set: '${ $cbvars.workflow.combined_result }'
+      then: exit
+  - return_unknown:
+      set: '${ $cbvars.workflow.combined_result }'
+      then: exit
+output:
+  as: '${ {individual_results: (if ($context | has("judgments")) then $context.judgments else null end), combined_result: $cbvars.workflow.combined_result} }'
