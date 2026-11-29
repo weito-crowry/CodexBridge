@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from contextlib import closing
+from contextlib import AbstractContextManager, closing
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -51,6 +51,12 @@ _LEGACY_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("source_sha256", "TEXT"),
     ),
 }
+
+
+def _startup_measure(name: str) -> AbstractContextManager[None]:
+    from .worker_startup_diagnostics import WorkerStartupSubstage, worker_startup_measure
+
+    return worker_startup_measure(WorkerStartupSubstage(name))
 
 
 class RunFormatVersion(Enum):
@@ -152,14 +158,15 @@ def classify_readonly(
             reservation = store.read_binding(run_id)
             if reservation is None:
                 _fail()
-            _check_strict_identity(
-                parsed_strict,
-                request,
-                reservation,
-                run_id=run_id,
-                workflow_id=expected_workflow_id,
-                request_digest=expected_request_digest,
-            )
+            with _startup_measure("strict_reader_request_identity_check"):
+                _check_strict_identity(
+                    parsed_strict,
+                    request,
+                    reservation,
+                    run_id=run_id,
+                    workflow_id=expected_workflow_id,
+                    request_digest=expected_request_digest,
+                )
             return RunFormatVersion.STRICT_V2
     except StrictReaderGateError:
         raise
@@ -185,22 +192,24 @@ def verify_strict_reserved_readonly(
     try:
         if type(manifest_bytes) is not bytes:
             _fail()
-        run_format = classify_readonly(
-            state_root,
-            run_id,
-            manifest_bytes,
-            expected_workflow_id=expected_workflow_id,
-            expected_request_digest=expected_request_digest,
-        )
+        with _startup_measure("strict_reader_classify_readonly"):
+            run_format = classify_readonly(
+                state_root,
+                run_id,
+                manifest_bytes,
+                expected_workflow_id=expected_workflow_id,
+                expected_request_digest=expected_request_digest,
+            )
         if run_format is RunFormatVersion.LEGACY_V1:
             return None
         if run_format is not RunFormatVersion.STRICT_V2:
             _fail()
 
         original_manifest = parse_strict_manifest_v2(manifest_bytes)
-        verification = StrictWorkflowSnapshotVerifier(state_root, allowed_roots).verify_reserved(
-            run_id
-        )
+        with _startup_measure("strict_reader_reserved_verify"):
+            verification = StrictWorkflowSnapshotVerifier(
+                state_root, allowed_roots
+            ).verify_reserved(run_id)
         if (
             verification.reservation_verified is not True
             or verification.manifest != original_manifest
@@ -215,10 +224,11 @@ def verify_strict_reserved_readonly(
             if classification.kind is StrictTaskTreeKind.STRICT_AGENT:
                 from .agent_runtime import inspect_agent_ledger_binding
 
-                inspect_agent_ledger_binding(
-                    Path(state_root) / run_id,
-                    verification.manifest,
-                )
+                with _startup_measure("strict_reader_agent_ledger_inspect"):
+                    inspect_agent_ledger_binding(
+                        Path(state_root) / run_id,
+                        verification.manifest,
+                    )
         return verification
     except Exception:
         raise StrictReaderGateError() from None

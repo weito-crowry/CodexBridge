@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -211,6 +212,7 @@ def test_d4_saved_recipe_worker_startup_preflight_stops_before_dbos_or_agent_dis
     from codex_bridge.workflows import worker as worker_module
     from codex_bridge.workflows import worker_entry
     from codex_bridge.workflows.agent_ledger import AgentInvocationLedger
+    from codex_bridge.workflows.http_client import CONTROL_TOKEN_ENV
 
     source, _definition, contract, input_example = _read_recipe()
     state_root = tmp_path / "state"
@@ -238,6 +240,7 @@ def test_d4_saved_recipe_worker_startup_preflight_stops_before_dbos_or_agent_dis
         port=18001,
         ordinal=9901,
     )
+    StrictWorkflowRequestStore(state_root).update_state(run_dir.name, "starting")
     launch_id = "d4" * 16
     config_path = run_dir / f"worker-config-{launch_id}.json"
     config_path.write_text(
@@ -257,9 +260,17 @@ def test_d4_saved_recipe_worker_startup_preflight_stops_before_dbos_or_agent_dis
         encoding="utf-8",
     )
     monkeypatch.setattr(worker_entry, "missing_workflow_dependencies", lambda: ())
-    monkeypatch.setenv(worker_module.CONTROL_TOKEN_ENV, "isolated-preflight-token")
+    monkeypatch.setenv(CONTROL_TOKEN_ENV, "isolated-preflight-token")
     monkeypatch.setenv("CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED", "1")
     monkeypatch.setattr(worker_module, "get_process_identity", lambda _pid: None)
+
+    def fake_runtime(**_kwargs: object) -> tuple[object, object, object]:
+        return object(), object(), target_context
+
+    monkeypatch.setattr(worker_entry, "build_codex_agent_runtime", fake_runtime)
+    monkeypatch.setattr(worker_module, "build_codex_agent_runtime", fake_runtime)
+    monkeypatch.setattr(worker_entry, "validate_pinned_agent_definition", lambda *_args: None)
+    monkeypatch.setattr(worker_module, "validate_pinned_agent_definition", lambda *_args: None)
 
     result = worker_entry.main(
         ["--mode", "start", "--run-dir", str(run_dir), "--config", str(config_path)]
@@ -275,6 +286,27 @@ def test_d4_saved_recipe_worker_startup_preflight_stops_before_dbos_or_agent_dis
     assert diagnostic["run_id"] == run_dir.name
     assert diagnostic["failure"]["stage"] == "worker_main_process_identity"
     assert diagnostic["failure"]["exception_class"] == "OwsError"
+    assert diagnostic["failure"]["exception_chain"] == []
+    stage_events = [
+        (group["stage"], event) for group in diagnostic["stages"] for event in group["events"]
+    ]
+    measured_substages = {event[0] for _stage, event in stage_events if event[0] is not None}
+    assert {
+        "strict_reader_classify_readonly",
+        "strict_reader_reserved_verify",
+        "strict_variable_manifest_read",
+        "strict_variable_manifest_parse",
+        "strict_variable_reserved_verify",
+        "strict_snapshot_normalized_input_verify",
+        "strict_snapshot_variable_ledger_inspect",
+    } <= measured_substages
+    measured_outer_stages = {stage for stage, _event in stage_events}
+    assert "worker_entry_strict_manifest_revalidation" in measured_outer_stages
+    assert "worker_main_strict_manifest_revalidation" in measured_outer_stages
+    assert all(type(event[1]) is int for _stage, event in stage_events)
+    reservation = StrictWorkflowRequestStore(state_root).read_binding(run_dir.name)
+    assert reservation is not None
+    assert reservation.state == "starting"
     assert not (run_dir / "dbos.sqlite").exists()
     assert not (run_dir / "start-worker-identity.json").exists()
     assert adapter._store.inspect_ledger().mutation_count == 0
@@ -285,6 +317,160 @@ def test_d4_saved_recipe_worker_startup_preflight_stops_before_dbos_or_agent_dis
     )
     assert agent_ledger.list_invocations() == ()
     assert workflow_id == adapter.checkpoint_identity["workflow_id"]
+
+
+@pytest.mark.parametrize("change_kind", ["state_transition", "immutable_request_field"])
+def test_d4_worker_diagnostic_tolerates_lifecycle_change_and_reports_binding_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    change_kind: str,
+) -> None:
+    from codex_bridge.workflows import worker as worker_module
+    from codex_bridge.workflows import worker_entry
+    from codex_bridge.workflows.agent_ledger import AgentInvocationLedger
+    from codex_bridge.workflows.http_client import CONTROL_TOKEN_ENV
+    from codex_bridge.workflows.strict_binding import StrictWorkflowBindingVerifier
+
+    source, _definition, contract, input_example = _read_recipe()
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    workspace = tmp_path / "isolated-workspace"
+    workspace.mkdir()
+    allowed_roots = (str(workspace.resolve()),)
+    StrictWorkflowRequestStore(state_root).initialize_new_database()
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    repository.validate(source, 1, contract=contract)
+    revision = repository.create(
+        mutation_request_id="d4-i206-transition-race-0001",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+        contract=contract,
+    )
+    adapter, run_dir, _workflow_id, target_context = _prepare_saved_run(
+        state_root=state_root,
+        workspace=workspace,
+        allowed_roots=allowed_roots,
+        revision=revision,
+        input_data=input_example,
+        port=18001,
+        ordinal=9902,
+    )
+    requests = StrictWorkflowRequestStore(state_root)
+    requests.update_state(run_dir.name, "starting")
+    launch_id = "e4" * 16
+    config_path = run_dir / f"worker-config-{launch_id}.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "mode": "start",
+                "workspace_root": str(workspace.resolve()),
+                "allowed_roots": list(allowed_roots),
+                "shutdown_file": f"worker-shutdown-{launch_id}.request",
+                "strict_runtime": True,
+                "execution_mode": "authorized_agent",
+                "codex_bridge_port": 18001,
+                "strict_agent_enabled": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(worker_entry, "missing_workflow_dependencies", lambda: ())
+    monkeypatch.setenv(CONTROL_TOKEN_ENV, "isolated-race-token")
+    monkeypatch.setenv("CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED", "1")
+    monkeypatch.setattr(worker_module, "get_process_identity", lambda _pid: None)
+
+    def fake_runtime(**_kwargs: object) -> tuple[object, object, object]:
+        return object(), object(), target_context
+
+    monkeypatch.setattr(worker_entry, "build_codex_agent_runtime", fake_runtime)
+    monkeypatch.setattr(worker_module, "build_codex_agent_runtime", fake_runtime)
+    monkeypatch.setattr(worker_entry, "validate_pinned_agent_definition", lambda *_args: None)
+    monkeypatch.setattr(worker_module, "validate_pinned_agent_definition", lambda *_args: None)
+
+    original_confirm = StrictWorkflowBindingVerifier._confirm_stable
+    confirmation_count = 0
+
+    def transition_before_stability_check(
+        verifier: StrictWorkflowBindingVerifier,
+        run_id: str,
+        request: Any,
+        definition: Any,
+    ) -> None:
+        nonlocal confirmation_count
+        confirmation_count += 1
+        if confirmation_count == 3:
+            if change_kind == "state_transition":
+                requests.update_state(run_id, "needs_reconciliation")
+            else:
+                with sqlite3.connect(state_root / "requests.sqlite") as connection:
+                    connection.execute(
+                        "UPDATE workflow_requests SET client_request_id = ? WHERE run_id = ?",
+                        ("d4-i206-mutated-client-request-0001", run_id),
+                    )
+        original_confirm(verifier, run_id, request, definition)
+
+    monkeypatch.setattr(
+        StrictWorkflowBindingVerifier,
+        "_confirm_stable",
+        transition_before_stability_check,
+    )
+    result = worker_entry.main(
+        ["--mode", "start", "--run-dir", str(run_dir), "--config", str(config_path)]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert "OwsError" in captured.err
+    status = json.loads((run_dir / "worker-entry-status.json").read_text(encoding="utf-8"))
+    assert status == {"state": "failed", "exit_code": 1, "error_code": "OwsError"}
+    diagnostic_path = run_dir / f"worker-startup-diagnostic-{launch_id}.json"
+    raw = diagnostic_path.read_text(encoding="utf-8")
+    diagnostic = json.loads(raw)
+    failure = diagnostic["failure"]
+    assert confirmation_count == 3
+    if change_kind == "state_transition":
+        assert failure["stage"] == "worker_main_process_identity"
+        assert failure["exception_class"] == "OwsError"
+        assert failure["exception_chain"] == []
+    else:
+        assert failure["stage"] == "worker_main_strict_manifest_revalidation"
+        assert failure["exception_class"] == "StrictVariableRuntimeError"
+        assert failure["reason_code"] == "strict_variable_run_invalid"
+        assert [entry["exception_class"] for entry in failure["exception_chain"]] == [
+            "StrictReaderGateError",
+            "StrictWorkflowSnapshotError",
+            "StrictWorkflowBindingError",
+        ]
+        binding_frames = [
+            frame for entry in failure["exception_chain"] for frame in entry.get("frames", [])
+        ]
+        assert any(
+            frame["file"] == "workflows/strict_binding.py"
+            and frame["function"] == "_confirm_stable"
+            for frame in binding_frames
+        )
+    assert all("secret" not in key.lower() for key in failure)
+    assert str(tmp_path) not in raw
+    assert "isolated-race-token" not in raw
+    assert len(raw.encode("utf-8")) <= 4096
+    reservation = requests.read_binding(run_dir.name)
+    assert reservation is not None
+    assert reservation.state == (
+        "needs_reconciliation" if change_kind == "state_transition" else "starting"
+    )
+    assert not (run_dir / "dbos.sqlite").exists()
+    assert not (run_dir / "start-worker-identity.json").exists()
+    assert adapter._store.inspect_ledger().mutation_count == 0
+    agent_ledger = AgentInvocationLedger.open_existing(
+        run_dir,
+        adapter.checkpoint_identity,
+        target_context,
+    )
+    assert agent_ledger.list_invocations() == ()
 
 
 def test_repair_admission_preserves_report_and_rejects_out_of_scope_self_reports() -> None:

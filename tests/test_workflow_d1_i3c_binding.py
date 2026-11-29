@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -172,6 +173,121 @@ def test_cross_database_happy_path_and_normalized_input_snapshot(tmp_path: Path)
 
     checked = verifier.verify_normalized_input(request.run_id, {"mode": "safe"})
     assert checked.normalized_input_snapshot_verified is True
+
+
+@pytest.mark.parametrize(
+    ("verification_method", "target_state"),
+    [
+        ("verify", "needs_reconciliation"),
+        ("verify", "running"),
+        ("verify_normalized_input", "needs_reconciliation"),
+        ("verify_normalized_input", "running"),
+    ],
+)
+def test_binding_verification_tolerates_state_transition_between_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    verification_method: str,
+    target_state: str,
+) -> None:
+    _state_root, requests, _definitions, _definition, request, verifier = _prepared(tmp_path)
+    requests.update_state(request.run_id, "starting")
+    original_confirm = verifier._confirm_stable
+    confirm_count = 0
+
+    def transition_before_confirm(
+        run_id: str,
+        initial_request: Any,
+        initial_definition: Any,
+    ) -> None:
+        nonlocal confirm_count
+        confirm_count += 1
+        assert confirm_count == 1
+        changed = requests.update_state(run_id, target_state)
+        assert changed.state == target_state
+        original_confirm(run_id, initial_request, initial_definition)
+
+    monkeypatch.setattr(verifier, "_confirm_stable", transition_before_confirm)
+    if verification_method == "verify":
+        metadata = verifier.verify(request.run_id)
+        expected_snapshot_verified = False
+    else:
+        metadata = verifier.verify_normalized_input(request.run_id, {"mode": "safe"})
+        expected_snapshot_verified = True
+
+    assert confirm_count == 1
+    assert metadata.request_digest == request.request_digest
+    assert metadata.normalized_input_snapshot_verified is expected_snapshot_verified
+    current = requests.read_binding(request.run_id)
+    assert current is not None
+    assert current.state == target_state
+
+
+@pytest.mark.parametrize(
+    ("field_name", "replacement"),
+    [
+        ("client_request_id", "i3c-request-changed-0001"),
+        ("workflow_id", "33333333-3333-4333-8333-333333333333"),
+        ("run_id", "run-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        ("request_digest", "b" * 64),
+        ("created_at", "2026-11-20T00:00:00+00:00"),
+        ("definition_id", "33333333-3333-4333-8333-333333333333"),
+        ("definition_revision", 2),
+        ("source_sha256", "e" * 64),
+        ("run_format_version", 1),
+        ("contract_version", 2),
+        ("contract_sha256", "f" * 64),
+        ("binding_digest", "9" * 64),
+        ("normalized_input_sha256", "8" * 64),
+        ("replayed", True),
+    ],
+)
+def test_confirm_stable_rejects_every_non_state_request_field_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+    replacement: object,
+) -> None:
+    _state_root, _requests, _definitions, _definition, request, verifier = _prepared(tmp_path)
+    original_read_pair = verifier._read_pair
+    read_count = 0
+
+    def changed_confirm_read(
+        run_id: str,
+    ) -> tuple[Any, Any]:
+        nonlocal read_count
+        current_request, current_definition = original_read_pair(run_id)
+        read_count += 1
+        if read_count == 2:
+            current_request = replace(current_request, **{field_name: replacement})
+        return current_request, current_definition
+
+    monkeypatch.setattr(verifier, "_read_pair", changed_confirm_read)
+    with pytest.raises(StrictWorkflowBindingError):
+        verifier.verify(request.run_id)
+    assert read_count == 2
+
+
+def test_confirm_stable_rejects_definition_change_between_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _state_root, _requests, _definitions, _definition, request, verifier = _prepared(tmp_path)
+    original_read_pair = verifier._read_pair
+    read_count = 0
+
+    def changed_confirm_read(run_id: str) -> tuple[Any, Any]:
+        nonlocal read_count
+        current_request, current_definition = original_read_pair(run_id)
+        read_count += 1
+        if read_count == 2:
+            current_definition = replace(current_definition, source_sha256="f" * 64)
+        return current_request, current_definition
+
+    monkeypatch.setattr(verifier, "_read_pair", changed_confirm_read)
+    with pytest.raises(StrictWorkflowBindingError):
+        verifier.verify(request.run_id)
+    assert read_count == 2
 
 
 def test_pinned_revision_survives_latest_revision_update(tmp_path: Path) -> None:
