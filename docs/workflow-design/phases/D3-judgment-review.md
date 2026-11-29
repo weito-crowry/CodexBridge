@@ -1,11 +1,11 @@
 # D3: 判定・レビューの合成
 
-- **文書状態:** DRAFT（I1/I2 recipeと隔離検証を記録。D3全体は未完了）
+- **文書状態:** DRAFT（formal design。I1/I2 recipeのisolated composition scopeは留保付きで受入。I3 closeoutは[D3-I3受入証跡](D3-I3-acceptance-evidence.md)、D4以降は未着手）
 - **設計基準:** [基本仕様 v0.2](../requirements.md) の2026-11-26最上位原則
 - **前提:** D2 closeout PR #208 はmerge済み。設計基準commitは `2e54b41aaa77843c0dbfc337951e3e947d56f9cd`。
 - **関連:** [Workflow設計README](../README.md)、[D1契約・変数設計](D1-input-output-variables.md)、[D2 Agentノード設計](D2-agent-nodes.md)、[D2-I0 Agent runtime契約](D2-I0-agent-runtime-contract.md)、[D2-I6B実機受入証跡](D2-I6B-live-acceptance-evidence.md)。
 
-本書は、提示済みのD3設計方針をChatGPT決定済みの設計として記録します。形式上の文書状態はDRAFTです。Codexはこの設計の実装前再承認を求めません。D3は判定・レビューのWorkflow合成を定め、実装開始時には本書とその時点のコードを照合します。
+本書は、提示済みのD3設計方針をChatGPT決定済みの設計として記録します。形式上の文書状態はDRAFTです。Codexはこの設計の実装前再承認を求めません。D3は判定・レビューのWorkflow合成を定めます。I3では既存recipeと隔離検証の範囲を留保付きで受け入れましたが、実機D3合成、production rollout、D4以降の完了は主張しません。
 
 ## 1. 目的と境界
 
@@ -279,35 +279,40 @@ I0で参照した実装と関連テスト:
   - `uv run --no-sync pytest -vv -s tests/test_workflow_d1_i7c2_isolated_runtime.py::test_opted_in_service_runs_reserved_v2_replays_and_worker_recovers` — 上記失敗を単独再実行し、1 passed、83.93秒。初回失敗はI2 DBOS testとの並行実行時に発生し、単独再実行では再現しませんでした。並行負荷との因果は未確定です。
   - `uv run --no-sync ruff check src/codex_bridge/workflows tests/test_workflow_d3_i1_judgment_recipes.py tests/test_workflow_d3_i2_agent_review.py` — passed。`uv run --no-sync ruff format --check` の同じ対象は49 files already formatted。
   - `uv run --no-sync mypy src/codex_bridge/workflows tests/test_workflow_d3_i1_judgment_recipes.py tests/test_workflow_d3_i2_agent_review.py` — 49 source files、issuesなし。`uv run --no-sync python -m compileall -q` の同じPython対象はexit 0。
-- **未実施:** 実OSプロセスのkill/recover、production/実機接続、全pytest suite、I3 closeout/実機受入。I1全matrixの再実行と#206再調査も行っていません。replayはWindows上のisolated DBOS test runtimeで既存seamを使って実施しました。
+- **I2時点の未実施:** 実OSプロセスのkill/recover、production/実機接続、全pytest suite、I3 closeout/実機受入。I1全matrixの再実行と#206再調査も行っていません。replayはWindows上のisolated DBOS test runtimeで既存seamを使って実施しました。I3 closeoutの現在の判定は本節と[D3-I3受入証跡](D3-I3-acceptance-evidence.md)を参照してください。
 - **実装ギャップ:** 対象のstrict OWS、D1 variable checkpoint、D2 Agent ledger/runtimeに、このI2参照Workflowを表せない再現ギャップは確認されませんでした。専用runtime/adapter/DB/API/flagは追加していません。
 
 ### I3: D3受入とcloseout
 
 - **範囲:** 非Issue例でI1/I2の合成、回帰、証跡、残件をまとめる。
-- **完了条件:** 下記acceptance matrixの対象項目を実行結果で分類し、保存Workflow/contract/recipe/integration testを参照してcloseoutを書く。未実施はNOT_RUN、環境依存はBLOCKEDとし、推測でPASSにしない。
-- **D4 handoff:** Issue修正1回・テスト実行・受入の縦断実証はD4へ渡す。D3完了をIssue loop、full production acceptance、全suite PASSの主張にしない。
+- **実施結果:** [D3-I3受入証跡](D3-I3-acceptance-evidence.md)に §11 matrix、過去のI1/I2測定、今回の逐次一括pytest結果、既知のFAILと残件を記録しました。今回の一括実行では81 passed / 1 failed / 0 skipped。I1の隔離DBOS統合テストで`WorkflowReconciliationRequired`を観測し、原因未確定のFAILとして保持します。
+- **判定:** Machine/Agent/Combined/reviewのisolated composition scopeを留保付きで受入。I1/I2のpure recipe testと過去のisolated DBOS成功、およびI2の今回のisolated DBOS/replay成功を根拠とし、今回のI1 DBOS再実行FAIL、I2回帰FAIL、SKIP、未実施範囲を受入条件から隠しません。形式上のD3設計状態はDRAFTです。
+- **D4 handoff:** Issue修正1回・必要なテスト実行・受入の縦断実証をD4へ渡します。D3は参照recipeと検証証跡を提供しますが、Issue loop、full production acceptance、実機D3合成、全suite PASSを意味しません。引継ぎ条件は[D3-I3受入証跡](D3-I3-acceptance-evidence.md#d4-handoff)を参照してください。
 
 ## 11. D3受入シナリオ
 
-| 領域 | 確認するfixture |
-| --- | --- |
-| Machine positive/negative | boolean true→OK、false→NG |
-| Machine unknown | property missing、明示null、不正型、必須評価データ不足・empty |
-| jq出力境界 | zero/one/multiple result、評価runtime error。各ケースが明示UNKNOWNまたはruntime errorとなり、暗黙OK/NGにならない |
-| Agent positive/negative | JSON Schema適合の判定結果と各verdict |
-| Agent unknown | 非SUCCEEDED status、missing data、invalid verdict、required key/enum mismatchと`output_invalid`。Agent error codeを保持し、NGへ誤変換しない |
-| Combined参照集約 | 2件の判定値についてOK/NG/UNKNOWNの全9組合せ、空・missing・malformed input。NGとUNKNOWN混在時は参照規則のNG優先を確認 |
-| Workflow独自集約 | 少なくとも一つ異なる規則（例: UNKNOWN優先）をWorkflow式で表現でき、固定runtime規則に依存しないこと |
-| Review保存とbinding | 判定/reason/findings/evidenceを変数に保存し、後続AgentのJSON bindingから同じ値を読める |
-| DBOS replay | 同じpure task/Agent result/variable mutationのreplayで判定値が一致し、mutation重複なし。個別結果は集約結果により書換えられない |
-| 互換回帰 | 対象D1 variable/contract回帰とD2 prompt/Agent schema/runtime回帰。必要範囲で旧revision/legacy意味を確認 |
+| 領域 | 確認するfixture | I3判定 |
+| --- | --- | --- |
+| Machine positive/negative | boolean true→OK、false→NG | PASS — pure recipe tests |
+| Machine unknown | property missing、明示null、不正型、必須評価データ不足・empty | PASS — pure recipe tests |
+| jq出力境界 | zero/one/multiple result、評価runtime error。各ケースが明示UNKNOWNまたはruntime errorとなり、暗黙OK/NGにならない | PASS — pure recipe tests |
+| Agent positive/negative | JSON Schema適合の判定結果と各verdict | PASS — pure mapping/contract tests |
+| Agent unknown | 非SUCCEEDED status、missing data、invalid verdict、required key/enum mismatchと`output_invalid`。Agent error codeを保持し、NGへ誤変換しない | PASS — pure mapping/contract tests |
+| Combined参照集約 | 2件の判定値についてOK/NG/UNKNOWNの全9組合せ、空・missing・malformed input。NGとUNKNOWN混在時は参照規則のNG優先を確認 | PASS — pure recipe tests |
+| Workflow独自集約 | 少なくとも一つ異なる規則（例: UNKNOWN優先）をWorkflow式で表現でき、固定runtime規則に依存しないこと | PASS — pure recipe tests |
+| Review保存とbinding | 判定/reason/findings/evidenceを変数に保存し、後続AgentのJSON bindingから同じ値を読める | PASS — I2 isolated DBOS |
+| DBOS replay | 同じpure task/Agent result/variable mutationのreplayで判定値が一致し、mutation重複なし。個別結果は集約結果により書換えられない | PASS — I2 isolated DBOS replay |
+| I1 saved recipe isolated DBOS run | Machine/Combinedの5代表run、保存変数、switch、output contract | FAIL — I3一括再実行で`WorkflowReconciliationRequired`。過去の5 run PASSは履歴証跡として保持 |
+| 互換回帰 | 対象D1 variable/contract回帰とD2 prompt/Agent schema/runtime回帰 | FAIL — I1関連回帰266 PASS / 2 SKIP。I2の14対象file回帰459 PASS / 2 SKIP / 1 FAIL。失敗の単独83.93秒PASSは記録するが解消扱いしない |
+| D2-I6-A inherited full suite | D2全体suiteの既存証跡 | FAIL — 4,280 PASS / 24 SKIP / 1 FAIL、原因未確定。D3-I3では再実行せず、既存受入証跡を継承 |
+| I1/I2実機合成、production/live接続 | 実機でのD3合成とproduction運用 | NOT_RUN — D4縦断実証へ |
+| OS process kill/recover、I1/I2全体の全組合せ、全pytest suite | 明示した隔離外検証・全組合せ | NOT_RUN |
 
-I1ではMachine/Combinedの関連matrixと隔離strict DBOS runを実施し、I2では上記のAgent判定/review合成と同一execution DBOS replayを隔離環境で実施しました。I1/I2全体の全組合せ、OS kill/recover、実機受入、I3 closeoutはNOT_RUNです。isolated checksをlive acceptanceの代用とはしません。
+pure expression、isolated DBOS、実機の結果は別々に判定します。I1の過去の5代表run成功、I2のisolated Agent/review/replay成功、pure recipe testを根拠にisolated composition scopeを留保付きで受け入れました。I3のI1 DBOS再実行FAIL、I2互換回帰FAIL、継承したD2-I6-A full-suite FAIL、SKIP、未実施をPASSに混ぜていません。実機D3合成はD4で確認します。詳細なコマンド・計測時間・失敗範囲は[D3-I3受入証跡](D3-I3-acceptance-evidence.md)を参照してください。
 
 ## 12. 後続Phaseへの引継ぎ
 
-- **D4:** 1 Issue・1回修正・必要なテスト実行・受入を縦断する。D3の汎用判定・review recipeを参照例として使用する。
+- **D4:** 1 Issue・1回修正・必要なテスト実行・受入を縦断する。D3の汎用判定・review recipeを参照例として使用し、prompt/schema/binding、Workflow上でのmodel/effort選択、test execution mechanismの要否を[D3-I3 handoff](D3-I3-acceptance-evidence.md#d4-handoff)に沿って確認する。
 - **D5:** while / repeat-until / break / continue、有界反復、Workflow固有停止規則を設計する。D3は判定値から反復を自動生成しない。
 - **D6:** subWorkflowのrevision固定、親子引数・戻り値、durable call contextを設計する。D3はsubflow用DB/APIを追加しない。
 - **D7:** 複数Issue For、Git操作、結果集計を設計する。D3の証拠参照にGit/Issue識別子を要求しない。
