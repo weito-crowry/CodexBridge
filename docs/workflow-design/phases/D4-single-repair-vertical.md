@@ -1,11 +1,11 @@
 # D4-I0: 単一修正・検証・受入の縦断実証
 
-- **文書状態:** DRAFT（D4-I0設計。実装・隔離検証・実機実証は未実施）
-- **基準:** dev / 855802db894db0bf3baeb4f2fd61308bffe6b43c（D3 closeout PR #212 merge後）
-- **対象:** D4-I0のみ。提示済みのChatGPT決定方針を既存wireと照合して記録する。
+- **文書状態:** DRAFT（D4-I0設計。D4-I1 recipe/fixtureの隔離実装・検証記録を含む。I2実機実証とI3 closeoutは未実施）
+- **基準:** D4-I0設計時 dev / 855802db894db0bf3baeb4f2fd61308bffe6b43c。D4-I1実装branchのbaseはdev / 9bf68b53e806e8578a0cb77ede3136e0963d42c9。
+- **対象:** D4-I0設計と承認済みD4-I1の保存recipe・専用fixture・隔離検証。提示済みChatGPT方針の再承認は求めない。
 - **前提:** [基本仕様](../requirements.md)の最上位設計原則。PolicyはWorkflow、MechanismはCodexBridge。
 
-本書は確定済みの方針を正式DRAFTとして記録する。承認済み仕様の再承認を求めない。Codexの作業は既存設計・wireの照合と文書化に限り、実装、試験、fixture作成、実環境config/DB/Bridge/実Codexの操作は含まない。
+本書は確定済みの方針をformal DRAFTとして記録する。D4-I1は承認済み実装仕様に従う。brainstorming/planning由来の再承認待ちで停止しない。I1のrecipe、contract、example、fixture seed、隔離検証と資材記録は [D4-I1 README](d4-i1-single-repair-recipe/README.md) に記録する。I1でも実環境config/DB/Bridge/実Codexの操作は行わない。
 
 ## 1. 目的と境界
 
@@ -47,7 +47,7 @@ D1 strict contractの入力には、少なくとも次を明示する。
 - test command識別子と実行するcommand文字列
 - 修正・検証・review各Agentのprovider/target、model/effort、session/thread、timeoutとWorkflowの分岐・停止条件
 
-実際のAgent作業rootは保存runのmanifestで検証されたworkspace_rootとする。これは許可root内の新規fixture workspaceに限定し、D2の既存allowed-root検証を通す。入力中のroot識別とmanifest上のrootを一致させる。token、auth情報、不要な秘密をpromptや保存結果へ入れない。
+実際のAgent作業rootは保存runのmanifestにあるworkspace_rootで決まり、許可root内の新規fixture workspaceに限定してD2の既存allowed-root検証を通す。入力上のoperator_workspace_idと選択したworkspaceの対応はoperatorが照合する。Runtimeがその識別子をmanifest.workspace_rootと比較済みとは扱わない。token、auth情報、不要な秘密をpromptや保存結果へ入れない。
 
 各AgentはD2の通常のcodexbridge-agent invokeとする。例えば、それぞれにsession.mode=new、modelとreasoning_effort、timeout_secondsを明示し、独立した新threadを使う。値は実機実行時のProvider catalogとwire制約に合わせる。現行D2 wireではcontinue sessionにmodel/effortを指定できないため、その組合せを暗黙に指定しない。固定モデルをこの文書やRuntime既定にしない。
 
@@ -142,6 +142,10 @@ CodexBridgeがWorkflow内でtest commandを機械実行し、そのOS exit code�
 | I1 | 保存Workflow/contract/fixture準備、隔離Fake Provider + 実DBOS検証 | 正常、test NG、不確定、repair失敗時の後段skip、JSON違反、元結果保持、Machine/review/Combined、明示model/effortを検証。fixture schemaと実test baseline/postを別々に確認。必要最小限の既存runtime回帰を行い、既知の失敗を成功扱いしない。 |
 | I2 | operatorによる許可root内fixture作成、baseline、saved run一回、独立post-test/diff、metadata readback | 実機でD3合成を初確認する。Workflow/Agent IDsと終了状態を記録。必要な場合は既存Console tokenをPowerShellのsecure promptへ手入力し、tokenをAIや証跡へ渡さない。 |
 | I3 | closeoutとD5 handoff | PASS/FAIL/SKIP/UNKNOWN/NOT_RUNを区別し、実証範囲・未達・証跡・次phase依存を記録する。D5反復を先取りしない。 |
+
+### 8.1 D4-I1 artifacts and evidence
+
+D4-I1の保存資材、隔離fixtureのbaseline/post手順、テスト証跡、I2 operator手順、未確認事項は [d4-i1-single-repair-recipe/README.md](d4-i1-single-repair-recipe/README.md) を参照する。D4-I1は既存D1/D2/D3 wireを合成する保存recipeと隔離検証であり、formal design statusは引き続きDRAFT。I2の実Bridge/実Codex runとI3 closeoutの状態を先取りしない。
 
 I0ではI1〜I3を実行しない。実機実行は後続I2のみとする。D4-I2でstartupが不確定になった場合はWorkflow/Agent IDsと既存診断を保全し、同じrunの再送、新しいIDでの再送、成功扱いをしない。
 

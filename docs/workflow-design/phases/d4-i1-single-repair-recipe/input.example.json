@@ -1,0 +1,35 @@
+{
+  "repair_request": "Correct the accepted boundary so a value equal to the limit is accepted.",
+  "repair_design": "Change src/bounds.py so is_within_limit returns value <= limit. Do not edit tests or other files.",
+  "acceptance_criteria": [
+    "A value below the limit is accepted.",
+    "A value equal to the limit is accepted.",
+    "A value above the limit is rejected."
+  ],
+  "expected_change": "Only the comparison in src/bounds.py changes from < to <=; tests/test_bounds.py stays byte-for-byte unchanged.",
+  "fixture": {
+    "fixture_id": "bounds-inclusive-limit",
+    "operator_workspace_id": "REPLACE_WITH_OPERATOR_MATCHED_WORKSPACE_ID",
+    "seed_path": "docs/workflow-design/phases/d4-i1-single-repair-recipe/fixture-seed"
+  },
+  "allowed_changed_files": ["src/bounds.py"],
+  "command_id": "python-unittest-bounds",
+  "command": "python -m unittest discover -s tests -v",
+  "agents": {
+    "repair": {
+      "model": "REPLACE_WITH_CURRENT_CATALOG_MODEL_ID",
+      "reasoning_effort": "REPLACE_WITH_SUPPORTED_REASONING_EFFORT",
+      "timeout_seconds": null
+    },
+    "verification": {
+      "model": "REPLACE_WITH_CURRENT_CATALOG_MODEL_ID",
+      "reasoning_effort": "REPLACE_WITH_SUPPORTED_REASONING_EFFORT",
+      "timeout_seconds": null
+    },
+    "review": {
+      "model": "REPLACE_WITH_CURRENT_CATALOG_MODEL_ID",
+      "reasoning_effort": "REPLACE_WITH_SUPPORTED_REASONING_EFFORT",
+      "timeout_seconds": null
+    }
+  }
+}
