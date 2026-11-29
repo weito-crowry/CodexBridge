@@ -1,0 +1,89 @@
+{
+  "contract_version": 1,
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "judgments": {
+        "type": ["object", "array", "string", "integer", "number", "boolean", "null"],
+        "additionalProperties": true,
+        "items": {}
+      }
+    },
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "individual_results": {
+        "type": ["object", "array", "string", "integer", "number", "boolean", "null"],
+        "additionalProperties": true,
+        "items": {}
+      },
+      "combined_result": {
+        "type": "object",
+        "properties": {
+          "version": {"type": "integer", "enum": [1]},
+          "verdict": {"type": "string", "enum": ["OK", "NG", "UNKNOWN"]},
+          "reason": {"type": "string"},
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {"type": "string"},
+                "message": {"type": "string"},
+                "evidence_ref": {"type": "string"}
+              },
+              "required": ["code", "message", "evidence_ref"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["version", "verdict", "reason", "findings"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["individual_results", "combined_result"],
+    "additionalProperties": false
+  },
+  "variables": [
+    {
+      "declaration_id": "combined_result",
+      "name": "combined_result",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "version": {"type": "integer", "enum": [1]},
+          "verdict": {"type": "string", "enum": ["OK", "NG", "UNKNOWN"]},
+          "reason": {"type": "string"},
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {"type": "string"},
+                "message": {"type": "string"},
+                "evidence_ref": {"type": "string"}
+              },
+              "required": ["code", "message", "evidence_ref"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["version", "verdict", "reason", "findings"],
+        "additionalProperties": false
+      },
+      "sensitivity": "public",
+      "initial": {
+        "version": 1,
+        "verdict": "UNKNOWN",
+        "reason": "not evaluated",
+        "findings": []
+      }
+    }
+  ]
+}

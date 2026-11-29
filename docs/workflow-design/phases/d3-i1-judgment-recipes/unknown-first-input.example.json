@@ -1,0 +1,22 @@
+{
+  "judgments": [
+    {
+      "version": 1,
+      "verdict": "NG",
+      "reason": "one source reported a failed check",
+      "findings": []
+    },
+    {
+      "version": 1,
+      "verdict": "UNKNOWN",
+      "reason": "another source lacks enough data",
+      "findings": [
+        {
+          "code": "DATA_INSUFFICIENT",
+          "message": "The source did not include the required evidence.",
+          "evidence_ref": "input:source-b"
+        }
+      ]
+    }
+  ]
+}
