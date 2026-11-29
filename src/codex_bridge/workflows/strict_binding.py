@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -217,7 +217,10 @@ class StrictWorkflowBindingVerifier:
         definition: StrictDefinitionRevision,
     ) -> None:
         current_request, current_definition = self._read_pair(run_id)
-        if current_request != request or current_definition != definition:
+        # Lifecycle state can advance while this read-only binding check runs;
+        # it is not part of the immutable request/definition binding identity.
+        stable_request = replace(current_request, state=request.state)
+        if stable_request != request or current_definition != definition:
             raise StrictWorkflowBindingError()
 
     def _confirm_definition_stable(self, definition: StrictDefinitionRevision) -> None:

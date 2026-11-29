@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -318,10 +319,12 @@ def test_d4_saved_recipe_worker_startup_preflight_stops_before_dbos_or_agent_dis
     assert workflow_id == adapter.checkpoint_identity["workflow_id"]
 
 
-def test_d4_worker_diagnostic_captures_transition_race_root_cause_in_isolation(
+@pytest.mark.parametrize("change_kind", ["state_transition", "immutable_request_field"])
+def test_d4_worker_diagnostic_tolerates_lifecycle_change_and_reports_binding_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    change_kind: str,
 ) -> None:
     from codex_bridge.workflows import worker as worker_module
     from codex_bridge.workflows import worker_entry
@@ -400,7 +403,14 @@ def test_d4_worker_diagnostic_captures_transition_race_root_cause_in_isolation(
         nonlocal confirmation_count
         confirmation_count += 1
         if confirmation_count == 3:
-            requests.update_state(run_id, "needs_reconciliation")
+            if change_kind == "state_transition":
+                requests.update_state(run_id, "needs_reconciliation")
+            else:
+                with sqlite3.connect(state_root / "requests.sqlite") as connection:
+                    connection.execute(
+                        "UPDATE workflow_requests SET client_request_id = ? WHERE run_id = ?",
+                        ("d4-i206-mutated-client-request-0001", run_id),
+                    )
         original_confirm(verifier, run_id, request, definition)
 
     monkeypatch.setattr(
@@ -422,28 +432,36 @@ def test_d4_worker_diagnostic_captures_transition_race_root_cause_in_isolation(
     diagnostic = json.loads(raw)
     failure = diagnostic["failure"]
     assert confirmation_count == 3
-    assert failure["stage"] == "worker_main_strict_manifest_revalidation"
-    assert failure["exception_class"] == "StrictVariableRuntimeError"
-    assert failure["reason_code"] == "strict_variable_run_invalid"
-    assert [entry["exception_class"] for entry in failure["exception_chain"]] == [
-        "StrictReaderGateError",
-        "StrictWorkflowSnapshotError",
-        "StrictWorkflowBindingError",
-    ]
-    binding_frames = [
-        frame for entry in failure["exception_chain"] for frame in entry.get("frames", [])
-    ]
-    assert any(
-        frame["file"] == "workflows/strict_binding.py" and frame["function"] == "_confirm_stable"
-        for frame in binding_frames
-    )
+    if change_kind == "state_transition":
+        assert failure["stage"] == "worker_main_process_identity"
+        assert failure["exception_class"] == "OwsError"
+        assert failure["exception_chain"] == []
+    else:
+        assert failure["stage"] == "worker_main_strict_manifest_revalidation"
+        assert failure["exception_class"] == "StrictVariableRuntimeError"
+        assert failure["reason_code"] == "strict_variable_run_invalid"
+        assert [entry["exception_class"] for entry in failure["exception_chain"]] == [
+            "StrictReaderGateError",
+            "StrictWorkflowSnapshotError",
+            "StrictWorkflowBindingError",
+        ]
+        binding_frames = [
+            frame for entry in failure["exception_chain"] for frame in entry.get("frames", [])
+        ]
+        assert any(
+            frame["file"] == "workflows/strict_binding.py"
+            and frame["function"] == "_confirm_stable"
+            for frame in binding_frames
+        )
     assert all("secret" not in key.lower() for key in failure)
     assert str(tmp_path) not in raw
     assert "isolated-race-token" not in raw
     assert len(raw.encode("utf-8")) <= 4096
     reservation = requests.read_binding(run_dir.name)
     assert reservation is not None
-    assert reservation.state == "needs_reconciliation"
+    assert reservation.state == (
+        "needs_reconciliation" if change_kind == "state_transition" else "starting"
+    )
     assert not (run_dir / "dbos.sqlite").exists()
     assert not (run_dir / "start-worker-identity.json").exists()
     assert adapter._store.inspect_ledger().mutation_count == 0

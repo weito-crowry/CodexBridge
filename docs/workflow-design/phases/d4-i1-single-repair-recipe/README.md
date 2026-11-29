@@ -220,12 +220,24 @@ Operatorが記録した対象はworkflow `925bfbec-9a15-4f84-8b49-067bbb6b347f`�
 
 後続3回のPASS診断では、entryのmanifest read経路が2.845–3.186秒、明示strict再検証が2.972–3.227秒、worker mainのvariable adapter再検証が3.120–4.449秒、3検証合計は9.156–10.266秒でした。snapshot file検証は各0.882–1.460秒、normalized input binding検証は1.829–2.740秒でした。request identity/classificationは各9–11ms、request reservation readは2–3ms、variable ledger inspectは79–123ms、Agent ledger inspectは5–8msでした。SQLite busy/errorの兆候はありませんでした。遅延の大半は重複したsnapshot fileとnormalized input検証です。readiness pollによる追加検証や実機負荷はこの測定に含まれず、数値は性能保証ではありません。
 
-別の隔離fault injectionでは、3回目の`StrictWorkflowBindingVerifier._confirm_stable`直前にtemp requests DBのstateを`starting`から`needs_reconciliation`へ変更しました。検証失敗は外側`StrictVariableRuntimeError`のまま、診断chainに`StrictReaderGateError` → `StrictWorkflowSnapshotError` → `StrictWorkflowBindingError`と`strict_binding.py::_confirm_stable`の相対stackを残しました。DBOS/identity/Agent dispatch/variable mutationは発生しませんでした。stateが事前に`starting`で安定している場合は同じ前段を通過しています。
+旧実装時の隔離fault injectionでは、3回目の`StrictWorkflowBindingVerifier._confirm_stable`直前にtemp requests DBのstateを`starting`から`needs_reconciliation`へ変更しました。検証失敗は外側`StrictVariableRuntimeError`のまま、診断chainに`StrictReaderGateError` → `StrictWorkflowSnapshotError` → `StrictWorkflowBindingError`と`strict_binding.py::_confirm_stable`の相対stackを残しました。DBOS/identity/Agent dispatch/variable mutationは発生しませんでした。stateが事前に`starting`で安定している場合は同じ前段を通過していました。
+
+### 2026-11-29 binding state競合の局所修正
+
+`StrictWorkflowBindingVerifier._confirm_stable`は、再読込したreservationを`dataclasses.replace(current_request, state=request.state)`相当で比較するよう変更しました。lifecycle `state`だけをbinding identityから除き、requestの他fieldとdefinition全体は従来どおり比較します。`read_binding`のstate検証、認可、予約、契約、遷移、replay/dispatchの挙動は変更していません。
+
+隔離SQLiteで`starting`から`needs_reconciliation`または`running`への遷移をread/confirm間に入れる回帰は、旧実装で`verify`/`verify_normalized_input`の4通りすべてが失敗し、修正後は成功しました。requestのstate以外14 fieldとdefinitionの変更をconfirm時に注入するテストは引き続き拒否します。保存recipeを用いたworker preflightでも、lifecycle遷移後はmanifest再検証を通過してprocess identity境界で意図的に停止し、DBOS/identity/Agent invocation/variable mutationは0件でした。別caseではtemp requests DBの`client_request_id`変更を診断chainが`StrictWorkflowBindingError`として保持しました。
+
+検証はbinding 45件PASS、D4 worker fault injection 2件PASS、関連reader/worker-gate/reserved-reader/manifest/variable-runtime/entry/startup-diagnostics 223件PASS・4件SKIPでした。4 skipはいずれもWindowsのsymlink作成権限不足です。Ruff check/format、`strict_binding.py`対象mypy、対象compileall、`git diff --check`もPASSです。隔離再現したstate比較欠陥は確定して修正しましたが、live runの直接原因が同一だったとは断定しません。
 
 ### 原因の評価と運用上の残件
 
-`StrictWorkflowRequestReservation`はmutable `state`を含むdataclassで、`StrictWorkflowBindingVerifier._confirm_stable`は再読込したrequest全体を`current_request != request`で比較します。service readinessは10秒で、各pollの`_inspect_run`もstrict reserved verificationを行います。隔離測定の約10.08秒と、注入試験の再現は、readiness timeoutでserviceが`needs_reconciliation`へ遷移する最中にworker mainが安定性再確認を行うと`StrictWorkflowBindingError`を起こし得ることを示します。これはlive runの外側例外・stage・所要時間と整合する有力仮説ですが、旧runの内側causeは取得されていないため、liveの確定原因とは扱いません。
+service readinessは10秒で、各pollの`_inspect_run`もstrict reserved verificationを行います。既存の隔離preflight測定はentry/main前段で9.156–10.266秒でしたが、serviceのreadiness poll負荷は含みません。今回state比較欠陥は除去した一方、重複検証の所要時間とreadiness timeoutが競合する可能性、worker mainの他の起動失敗は未解決です。この原因調査中にtimeout延長、retry、recovery、認可・整合性ゲート変更は行っていません。
 
-診断目的の次の最小修正案は`_confirm_stable`の比較を不変request/binding fieldsに限定し、lifecycle `state`変化だけでbindingを不一致扱いしないことです。これは今回実装していません。別原因の可能性と、timeout後にworkerが起動を続ける場合の`strict_execution_uncertain`/再送禁止 semanticsをChatGPT判断に戻します。readiness timeout延長、認可・整合性ゲート緩和、retry、recovery/state transition変更は行っていません。
+既存API契約では、workflow start POSTはserviceのreadiness wait後、受理時に202、reconciliation時に409、worker-not-ready/service unavailable時に503を返します。GET workflow resultは`queued`/`starting`/`running`を202で返します。MCP startも同じserviceをawaitし、`workflow_run_get`/`workflow_run_result`で状態を読み取れます。これらhandlerにworkflow start専用のHTTP/MCP request deadlineは定義されていません。`CodexHTTPClient`のdefault 5秒/max 30秒は`/ui-api/control/threads`用で、Workflow start clientではありません。外部operator client timeoutはsourceから確認できません。
 
-`needs_reconciliation`はadmissionのactive stateに含まれ、global active workflow上限は2です。今回の失敗2件が残っていれば両枠または同workspace制約を占め、新規runを拒否し得ます。実DB状態は照会していないため実 occupancyは未確認です。既存runをrecover/retry/updateせず、原因修正とmerge後にoperator再起動を経て、新規fixture/runを一度だけ使う方針です。以前のmode=ro接続後にSHM timestampが変化した観測は因果不明として維持し、今回SQLite connectionは開いていません。
+次の最小検討案は、workerがspawn済みでrequestが`starting`のまま、read-only inspectionがまだ起動結果を確定できないtimeoutでは、`needs_reconciliation`へ移さず`starting` snapshotを202で返し、既存GET/MCP readで追跡することです。worker failureや実行不確実性までpending扱いにしないよう、timeout outcomeの区別は必要です。timeout値そのものを延長する案より既存pending/read契約に合いますが、今回は実装していません。
+
+`needs_reconciliation`はadmissionのactive stateに含まれ、global active workflow上限は2です。2件の失敗runがinspectionでも`needs_reconciliation`なら、両枠を占有して新規runを拒否し得ます。実DB状態/occupancyは照会していません。source上、run向けのreconcile/abandon endpointや一般的terminal化処理はありません。`_inspect_strict_reserved_run`が`failed_to_start`へ分類する起動前error codeは`invalid_config`、`missing_workflows_extra`、`missing_control_token`に限られ、今回のような`OwsError`は自動terminal化されずreconciliationに残ります。
+
+もし2枠が占有されているなら、次の設計案は、対象runのbindingを検証した上でworkerが終了済み、DBOS未開始、dispatch/Agent claimなし、変数mutationなしを確認できた場合に、Bridge所有の正規service処理で一度だけ`failed_to_start`へ終端化することです。一般的な手動DB書換えや`needs_reconciliation`の無条件capacity除外は使いません。既存runをrecover/retry/updateせず、修正merge後にoperator再起動を経て、新規fixture/runを一度だけ使う方針です。以前のmode=ro接続後にSHM timestampが変化した観測は因果不明として維持し、今回SQLite connectionは開いていません。
