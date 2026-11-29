@@ -1,6 +1,6 @@
 # D2: 汎用Agent呼び出し・埋め込みプロンプト
 
-Status: DRAFT — 2026-11-26。実装未着手。
+Status: DRAFT — formal design status。D2-I0〜I6の実装と今回のoperational main pathは留保付きで受入済みです。対象範囲、未解決事項、未実施項目は[D2-I6-C closeout / I6-B live acceptance evidence](D2-I6B-live-acceptance-evidence.md)を参照してください。全設計ケース・全実機シナリオ・full suiteのPASSを意味せず、D3は未着手です。
 Baseline: dev a51203ab4022d212ff62c06b529f17827a2e44fd。
 最上位設計原則は [基本仕様](../requirements.md) の2026-11-26合意を適用する。以下の具体的なwire形式・永続化方式・工程はレビュー対象であり、合意済み原則と区別する。
 
