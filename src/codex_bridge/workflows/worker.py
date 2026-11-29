@@ -69,6 +69,12 @@ from .task_tree import (
     classify_task_tree,
     definition_has_call_target,
 )
+from .worker_startup_diagnostics import (
+    WorkerStartupStage,
+    complete_worker_startup,
+    record_worker_startup_failure,
+    worker_startup_stage,
+)
 
 APPLICATION_NAME = "codexbridge-ows-phase3-poc"
 APPLICATION_VERSION = "1.0.3-subset"
@@ -1161,9 +1167,12 @@ _STRICT_REASON_CODES = frozenset(
 def _strict_worker_adapter(
     args: argparse.Namespace, run_dir: Path
 ) -> StrictWorkflowVariableRuntimeAdapter:
+    worker_startup_stage(WorkerStartupStage.MAIN_STRICT_MANIFEST_REVALIDATION)
     mode = args.strict_runtime_mode
     if mode not in {"isolated", "authorized_codex", "authorized_agent"}:
-        raise OwsError("strict workflow runtime is not supported")
+        error = OwsError("strict workflow runtime is not supported")
+        record_worker_startup_failure(error)
+        raise error
     try:
         adapter = StrictWorkflowVariableRuntimeAdapter.from_manifest_claim(
             run_dir.parent,
@@ -1174,6 +1183,7 @@ def _strict_worker_adapter(
         definition = adapter.pinned_definition
         if manifest is None or definition is None:
             raise ValueError
+        worker_startup_stage(WorkerStartupStage.MAIN_DEFINITION_CLASSIFICATION)
         try:
             classification = classify_task_tree(definition, strict_contract=True)
         except TaskTreeClassificationError:
@@ -1185,6 +1195,7 @@ def _strict_worker_adapter(
         }.get(classification.kind)
         if mode != expected_mode:
             raise ValueError
+        worker_startup_stage(WorkerStartupStage.MAIN_WORKSPACE_VALIDATION)
         if args.workspace_root is None:
             raise ValueError
         workspace_text = AllowedPathPolicy(tuple(args.allowed_root)).validate_cwd(
@@ -1200,6 +1211,7 @@ def _strict_worker_adapter(
             or state_root.is_relative_to(workspace)
         ):
             raise ValueError
+        worker_startup_stage(WorkerStartupStage.MAIN_ENVIRONMENT_VALIDATION)
         if mode in {"authorized_codex", "authorized_agent"} and (
             type(args.codex_bridge_port) is not int
             or not 1 <= args.codex_bridge_port <= 65535
@@ -1209,12 +1221,15 @@ def _strict_worker_adapter(
         if mode == "authorized_agent":
             if os.environ.get("CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED") != "1":
                 raise ValueError
+            worker_startup_stage(WorkerStartupStage.MAIN_AGENT_RUNTIME_BINDING)
             _provider, registry, _context = build_codex_agent_runtime(
                 port=args.codex_bridge_port,
                 allowed_roots=tuple(args.allowed_root),
                 workspace_root=manifest.workspace_root,
             )
+            worker_startup_stage(WorkerStartupStage.MAIN_AGENT_DEFINITION_VALIDATION)
             validate_pinned_agent_definition(definition, registry)
+            worker_startup_stage(WorkerStartupStage.MAIN_AGENT_LEDGER_OPEN)
             open_agent_ledger_for_manifest(
                 run_dir,
                 manifest,
@@ -1223,9 +1238,12 @@ def _strict_worker_adapter(
         if mode == "isolated" and args.codex_bridge_port is not None:
             raise ValueError
         return adapter
-    except OwsError:
+    except OwsError as error:
+        record_worker_startup_failure(error)
         raise
-    except Exception:
+    except Exception as error:
+        # Capture the original before the external from-None exception contract is applied.
+        record_worker_startup_failure(error)
         raise OwsError("strict workflow request binding is invalid") from None
 
 
@@ -1318,7 +1336,9 @@ def _wait_for_strict_result(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    worker_startup_stage(WorkerStartupStage.MAIN_ARGUMENTS_VALIDATION)
     args = _parse_args(argv)
+    worker_startup_stage(WorkerStartupStage.MAIN_RUN_DIRECTORY_VERIFICATION)
     run_dir = args.run_dir.resolve()
     strict_adapter: StrictWorkflowVariableRuntimeAdapter | None = None
     strict_execution_mode = args.strict_runtime_mode
@@ -1342,6 +1362,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if manifest.get("run_format_version") == 2:
             raise OwsError("strict workflow runtime is not supported")
+    worker_startup_stage(WorkerStartupStage.MAIN_STARTUP_SHUTDOWN_PATH_VALIDATION)
     startup_override = args.startup_file.resolve() if args.startup_file is not None else None
     if startup_override is not None:
         try:
@@ -1409,6 +1430,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if launch_match is not None:
             launch_id = launch_match.group(1)
 
+    worker_startup_stage(WorkerStartupStage.MAIN_PROCESS_IDENTITY)
     worker_identity = get_process_identity(os.getpid())
     if worker_identity is None or not worker_identity["active"]:
         raise OwsError("DBOS worker could not confirm its Windows process identity")
@@ -1427,8 +1449,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if startup_override is not None
         else run_dir / f"{args.mode}-worker-identity.json"
     )
+    worker_startup_stage(WorkerStartupStage.MAIN_IDENTITY_WRITE)
     _write_json(identity_path, identity_record)
 
+    worker_startup_stage(WorkerStartupStage.MAIN_BOOTSTRAP)
     append_lifecycle_event(
         run_dir,
         source="worker",
@@ -1444,10 +1468,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     heartbeat_thread: threading.Thread | None = None
     dbos_configured = False
     stage = "dbos_configure"
+    worker_startup_stage(WorkerStartupStage.MAIN_DBOS_CONFIGURE)
     try:
         DBOS(config=_dbos_config(database_path))
         dbos_configured = True
         stage = "dbos_launch"
+        worker_startup_stage(WorkerStartupStage.MAIN_DBOS_LAUNCH)
         DBOS.launch()
         append_lifecycle_event(
             run_dir,
@@ -1460,6 +1486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             pid=worker_identity["pid"],
         )
         stage = "worker_setup"
+        worker_startup_stage(WorkerStartupStage.MAIN_WORKER_SETUP)
         if args.mode == "start":
             handle: Any
             heartbeat_stop = threading.Event()
@@ -1471,6 +1498,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             heartbeat_thread.start()
             stage = "workflow_start"
+            worker_startup_stage(WorkerStartupStage.MAIN_WORKFLOW_START)
             if strict_adapter is not None:
                 requested_workflow_id = str(workflow_id)
                 with SetWorkflowID(requested_workflow_id):
@@ -1509,11 +1537,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     handle = DBOS.start_workflow(execute_ows_workflow, *workflow_arguments)
             workflow_id = handle.workflow_id
             stage = "workflow_metadata_persist"
+            worker_startup_stage(WorkerStartupStage.MAIN_WORKFLOW_METADATA_PERSIST)
             if strict_adapter is None:
                 _persist_workflow_id(run_dir, manifest, workflow_id)
             startup_path = run_dir / "start-worker.json"
         else:
             stage = "workflow_recovery"
+            worker_startup_stage(WorkerStartupStage.MAIN_WORKFLOW_START)
             recovered_workflow_id = manifest.get("workflow_id")
             if not isinstance(recovered_workflow_id, str) or not recovered_workflow_id:
                 raise OwsError("recover mode requires the persisted workflow_id")
@@ -1527,6 +1557,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             {**identity_record, "workflow_id": workflow_id},
         )
 
+        worker_startup_stage(WorkerStartupStage.MAIN_WORKFLOW_STARTED)
         append_lifecycle_event(
             run_dir,
             source="worker",
@@ -1537,6 +1568,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode=args.mode,
             pid=worker_identity["pid"],
         )
+        complete_worker_startup()
 
         stage = "workflow_wait"
         try:
@@ -1649,9 +1681,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         stage = "result_output"
         print(json.dumps({"workflow_id": workflow_id, "result": result}, ensure_ascii=False))
         return 0
-    except WorkerShutdownRequested:
+    except WorkerShutdownRequested as error:
+        record_worker_startup_failure(error)
         raise
     except Exception as error:
+        record_worker_startup_failure(error)
         append_lifecycle_event(
             run_dir,
             source="worker",
@@ -1672,8 +1706,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             heartbeat_thread.join(timeout=1.0)
         if dbos_configured:
             try:
+                worker_startup_stage(WorkerStartupStage.MAIN_DBOS_DESTROY)
                 DBOS.destroy()
             except Exception as error:
+                record_worker_startup_failure(error)
                 append_lifecycle_event(
                     run_dir,
                     source="worker",

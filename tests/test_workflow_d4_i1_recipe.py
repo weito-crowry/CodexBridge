@@ -203,6 +203,90 @@ def test_saved_recipe_validates_registers_and_binds_three_d2_agents(tmp_path: Pa
     assert _task_spec(definition, "route_after_repair")["switch"]
 
 
+def test_d4_saved_recipe_worker_startup_preflight_stops_before_dbos_or_agent_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from codex_bridge.workflows import worker as worker_module
+    from codex_bridge.workflows import worker_entry
+    from codex_bridge.workflows.agent_ledger import AgentInvocationLedger
+
+    source, _definition, contract, input_example = _read_recipe()
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    workspace = tmp_path / "isolated-workspace"
+    workspace.mkdir()
+    allowed_roots = (str(workspace.resolve()),)
+    StrictWorkflowRequestStore(state_root).initialize_new_database()
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    repository.validate(source, 1, contract=contract)
+    revision = repository.create(
+        mutation_request_id="d4-i206-startup-preflight-0001",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+        contract=contract,
+    )
+    adapter, run_dir, workflow_id, target_context = _prepare_saved_run(
+        state_root=state_root,
+        workspace=workspace,
+        allowed_roots=allowed_roots,
+        revision=revision,
+        input_data=input_example,
+        port=18001,
+        ordinal=9901,
+    )
+    launch_id = "d4" * 16
+    config_path = run_dir / f"worker-config-{launch_id}.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "mode": "start",
+                "workspace_root": str(workspace.resolve()),
+                "allowed_roots": list(allowed_roots),
+                "shutdown_file": f"worker-shutdown-{launch_id}.request",
+                "strict_runtime": True,
+                "execution_mode": "authorized_agent",
+                "codex_bridge_port": 18001,
+                "strict_agent_enabled": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(worker_entry, "missing_workflow_dependencies", lambda: ())
+    monkeypatch.setenv(worker_module.CONTROL_TOKEN_ENV, "isolated-preflight-token")
+    monkeypatch.setenv("CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED", "1")
+    monkeypatch.setattr(worker_module, "get_process_identity", lambda _pid: None)
+
+    result = worker_entry.main(
+        ["--mode", "start", "--run-dir", str(run_dir), "--config", str(config_path)]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert "OwsError" in captured.err
+    status = json.loads((run_dir / "worker-entry-status.json").read_text(encoding="utf-8"))
+    assert status == {"state": "failed", "exit_code": 1, "error_code": "OwsError"}
+    diagnostic_path = run_dir / f"worker-startup-diagnostic-{launch_id}.json"
+    diagnostic = json.loads(diagnostic_path.read_text(encoding="utf-8"))
+    assert diagnostic["run_id"] == run_dir.name
+    assert diagnostic["failure"]["stage"] == "worker_main_process_identity"
+    assert diagnostic["failure"]["exception_class"] == "OwsError"
+    assert not (run_dir / "dbos.sqlite").exists()
+    assert not (run_dir / "start-worker-identity.json").exists()
+    assert adapter._store.inspect_ledger().mutation_count == 0
+    agent_ledger = AgentInvocationLedger.open_existing(
+        run_dir,
+        adapter.checkpoint_identity,
+        target_context,
+    )
+    assert agent_ledger.list_invocations() == ()
+    assert workflow_id == adapter.checkpoint_identity["workflow_id"]
+
+
 def test_repair_admission_preserves_report_and_rejects_out_of_scope_self_reports() -> None:
     _source, definition, contract, _input_example = _read_recipe()
     normalize = _task_expression(definition, "normalize_repair_result")

@@ -15,6 +15,9 @@ from pathlib import Path
 _DIAGNOSTIC_FILENAME = "startup-diagnostic.json"
 _MAX_DIAGNOSTIC_BYTES = 4096
 _RUN_ID = re.compile(r"run-[0-9a-f]{32}\Z", re.ASCII)
+_WORKER_DIAGNOSTIC_FILENAME = re.compile(
+    r"worker-startup-diagnostic(?:-[0-9a-f]{32})?\.json\Z", re.ASCII
+)
 _SAFE_EXCEPTION_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z", re.ASCII)
 
 
@@ -180,13 +183,20 @@ def current_startup_diagnostic() -> WorkflowStartupDiagnostic | None:
     return _ACTIVE_DIAGNOSTIC.get()
 
 
-def _write_diagnostic_exclusive(run_dir: Path, payload: bytes) -> bool:
+def _write_diagnostic_exclusive(
+    run_dir: Path,
+    payload: bytes,
+    *,
+    filename: str = _DIAGNOSTIC_FILENAME,
+) -> bool:
+    if filename != _DIAGNOSTIC_FILENAME and not _WORKER_DIAGNOSTIC_FILENAME.fullmatch(filename):
+        return False
     if run_dir.is_symlink():
         return False
     resolved_run_dir = run_dir.resolve(strict=True)
     if resolved_run_dir != run_dir.absolute() or not resolved_run_dir.is_dir():
         return False
-    diagnostic_path = resolved_run_dir / _DIAGNOSTIC_FILENAME
+    diagnostic_path = resolved_run_dir / filename
     if diagnostic_path.is_symlink() or diagnostic_path.exists():
         return False
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL

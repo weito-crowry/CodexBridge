@@ -13,7 +13,10 @@ from codex_bridge import console_entry
 from codex_bridge.runtime_mode import WORKFLOW_WORKER_FLAG
 from codex_bridge.workflows import worker as worker_module
 from codex_bridge.workflows import worker_entry
+from codex_bridge.workflows import worker_startup_diagnostics as worker_diagnostics_module
+from codex_bridge.workflows.strict_variable_runtime import StrictVariableRuntimeError
 from codex_bridge.workflows.worker import canonical_json, sha256_json, sha256_text
+from tests.test_workflow_d1_i7b_variable_runtime import _reserved_adapter
 
 ROOT = Path(__file__).resolve().parents[1]
 POC_FIXTURE = ROOT / "poc" / "ows" / "fixtures" / "workflow.yaml"
@@ -72,6 +75,16 @@ def test_worker_entry_reports_missing_workflows_extra_without_loading_worker(
     assert "Traceback" not in captured.err
     status = json.loads((run_dir / "worker-entry-status.json").read_text(encoding="utf-8"))
     assert status["state"] == "failed"
+    assert set(status) == {"state", "exit_code", "error_code"}
+    diagnostic_path = run_dir / f"worker-startup-diagnostic-{'a' * 32}.json"
+    diagnostic = json.loads(diagnostic_path.read_text(encoding="utf-8"))
+    assert diagnostic["version"] == 1
+    assert diagnostic["run_id"] == run_dir.name
+    assert diagnostic["mode"] == "start"
+    assert diagnostic["launch_id"] == "a" * 32
+    assert diagnostic["failure"]["stage"] == "worker_entry_dependencies"
+    assert diagnostic["failure"]["reason_code"] == "missing_workflows_extra"
+    assert "uv sync" not in diagnostic_path.read_text(encoding="utf-8")
 
 
 def test_console_entry_routes_frozen_worker_flag_before_gui(monkeypatch) -> None:
@@ -138,6 +151,371 @@ async def test_source_worker_entry_runs_an_offline_fixed_workflow(tmp_path: Path
     assert all("workflow_id" not in event for event in lifecycle_events[:2])
     assert all(event["workflow_id"] == result["workflow_id"] for event in lifecycle_events[2:])
     assert all(event["launch_id"] == "a" * 32 for event in lifecycle_events)
+    assert not tuple(run_dir.glob("worker-startup-diagnostic-*.json"))
+
+
+def test_source_worker_process_persists_startup_failure_diagnostic(
+    tmp_path: Path,
+) -> None:
+    run_dir, config_path = _make_run(tmp_path)
+    isolated_failure_script = "\n".join(
+        (
+            "import sys",
+            "from codex_bridge.workflows import worker, worker_entry",
+            "worker_entry.missing_workflow_dependencies = lambda: ()",
+            "worker.get_process_identity = lambda _pid: None",
+            "raise SystemExit(worker_entry.main(sys.argv[1:]))",
+        )
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            isolated_failure_script,
+            "--mode",
+            "start",
+            "--run-dir",
+            str(run_dir),
+            "--config",
+            str(config_path),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 1, completed.stderr
+    assert "OwsError" in completed.stderr
+    status = json.loads((run_dir / "worker-entry-status.json").read_text(encoding="utf-8"))
+    assert status == {"state": "failed", "exit_code": 1, "error_code": "OwsError"}
+    diagnostic = json.loads(
+        (run_dir / f"worker-startup-diagnostic-{'a' * 32}.json").read_text(encoding="utf-8")
+    )
+    assert diagnostic["failure"]["stage"] == "worker_main_process_identity"
+    assert diagnostic["failure"]["exception_class"] == "OwsError"
+    assert not (run_dir / "dbos.sqlite").exists()
+
+
+def test_worker_entry_failure_diagnostic_is_bounded_and_does_not_change_status_schema(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    run_dir, config_path = _make_run(tmp_path)
+    secret = "token-prompt-answer-diagnostic-sentinel"
+
+    monkeypatch.setattr(worker_entry, "missing_workflow_dependencies", lambda: ())
+
+    def fail_identity(_pid: int) -> object:
+        raise OSError(5, secret, None, 1234)
+
+    monkeypatch.setattr(worker_module, "get_process_identity", fail_identity)
+    result = worker_entry.main(
+        ["--mode", "start", "--run-dir", str(run_dir), "--config", str(config_path)]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert secret not in captured.err
+    status = json.loads((run_dir / "worker-entry-status.json").read_text(encoding="utf-8"))
+    assert status == {"state": "failed", "exit_code": 1, "error_code": "OSError"}
+    diagnostic_path = run_dir / f"worker-startup-diagnostic-{'a' * 32}.json"
+    raw = diagnostic_path.read_text(encoding="utf-8")
+    diagnostic = json.loads(raw)
+    assert len(raw.encode("utf-8")) <= 4096
+    assert diagnostic["failure"]["stage"] == "worker_main_process_identity"
+    assert diagnostic["failure"]["exception_class"] == "OSError"
+    assert diagnostic["failure"]["errno"] == 22
+    assert diagnostic["failure"]["winerror"] == 1234
+    assert diagnostic["failure"]["frames"]
+    assert any(frame["file"] == "workflows/worker.py" for frame in diagnostic["failure"]["frames"])
+    assert secret not in raw
+    assert str(tmp_path) not in raw
+
+
+@pytest.mark.parametrize("identity", [None, {"active": False}])
+def test_worker_entry_records_missing_or_inactive_process_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    identity: object,
+) -> None:
+    run_dir, config_path = _make_run(tmp_path)
+    monkeypatch.setattr(worker_entry, "missing_workflow_dependencies", lambda: ())
+    monkeypatch.setattr(worker_module, "get_process_identity", lambda _pid: identity)
+
+    result = worker_entry.main(
+        ["--mode", "start", "--run-dir", str(run_dir), "--config", str(config_path)]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert "OwsError" in captured.err
+    status = json.loads((run_dir / "worker-entry-status.json").read_text(encoding="utf-8"))
+    assert status == {"state": "failed", "exit_code": 1, "error_code": "OwsError"}
+    diagnostic = json.loads(
+        (run_dir / f"worker-startup-diagnostic-{'a' * 32}.json").read_text(encoding="utf-8")
+    )
+    assert diagnostic["failure"]["stage"] == "worker_main_process_identity"
+    assert diagnostic["failure"]["exception_class"] == "OwsError"
+
+
+@pytest.mark.parametrize(
+    ("failure_point", "expected_stage"),
+    [
+        ("configure", "worker_main_dbos_configure"),
+        ("launch", "worker_main_dbos_launch"),
+    ],
+)
+def test_worker_entry_diagnoses_dbos_startup_stages_without_message_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure_point: str,
+    expected_stage: str,
+) -> None:
+    run_dir, config_path = _make_run(tmp_path)
+    secret = "dbos-token-prompt-secret"
+    monkeypatch.setattr(worker_entry, "missing_workflow_dependencies", lambda: ())
+    monkeypatch.setattr(
+        worker_module,
+        "get_process_identity",
+        lambda _pid: {
+            "active": True,
+            "pid": 1234,
+            "parent_pid": 100,
+            "creation_time_100ns": 1,
+            "image_path": "python.exe",
+        },
+    )
+    monkeypatch.setattr(worker_module, "_dbos_config", lambda _path: object())
+
+    class FailingDBOS:
+        def __init__(self, *, config: object) -> None:
+            del config
+            if failure_point == "configure":
+                raise RuntimeError(secret)
+
+        @staticmethod
+        def launch() -> None:
+            if failure_point == "launch":
+                raise RuntimeError(secret)
+
+        @staticmethod
+        def destroy() -> None:
+            return None
+
+    monkeypatch.setattr(worker_module, "DBOS", FailingDBOS)
+    result = worker_entry.main(
+        ["--mode", "start", "--run-dir", str(run_dir), "--config", str(config_path)]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert secret not in captured.err
+    status = json.loads((run_dir / "worker-entry-status.json").read_text(encoding="utf-8"))
+    assert status == {"state": "failed", "exit_code": 1, "error_code": "RuntimeError"}
+    raw = (run_dir / f"worker-startup-diagnostic-{'a' * 32}.json").read_text(encoding="utf-8")
+    diagnostic = json.loads(raw)
+    assert diagnostic["failure"]["stage"] == expected_stage
+    assert diagnostic["failure"]["exception_class"] == "RuntimeError"
+    assert secret not in raw
+
+
+def test_strict_adapter_diagnostic_preserves_opaque_inner_type_before_from_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    adapter, run_dir = _reserved_adapter(tmp_path)
+    manifest = adapter._verified_manifest
+    assert manifest is not None
+    launch_id = "b" * 32
+    config_path = run_dir / f"worker-config-{launch_id}.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "mode": "start",
+                "workspace_root": manifest.workspace_root,
+                "allowed_roots": [manifest.workspace_root],
+                "shutdown_file": f"worker-shutdown-{launch_id}.request",
+                "strict_runtime": True,
+                "execution_mode": "isolated",
+                "codex_bridge_port": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    secret = "token-prompt-answer-inner-sentinel"
+    monkeypatch.setattr(worker_entry, "missing_workflow_dependencies", lambda: ())
+
+    def fail_strict_adapter(_cls: type[object], *_args: object, **_kwargs: object) -> object:
+        error = StrictVariableRuntimeError("strict_variable_invalid")
+        error.args = (secret,)
+        raise error
+
+    monkeypatch.setattr(
+        worker_module.StrictWorkflowVariableRuntimeAdapter,
+        "from_manifest_claim",
+        classmethod(fail_strict_adapter),
+    )
+    result = worker_entry.main(
+        ["--mode", "start", "--run-dir", str(run_dir), "--config", str(config_path)]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert "OwsError" in captured.err
+    assert secret not in captured.err
+    status = json.loads((run_dir / "worker-entry-status.json").read_text(encoding="utf-8"))
+    assert status == {"state": "failed", "exit_code": 1, "error_code": "OwsError"}
+    diagnostic_path = run_dir / f"worker-startup-diagnostic-{launch_id}.json"
+    raw = diagnostic_path.read_text(encoding="utf-8")
+    diagnostic = json.loads(raw)
+    assert diagnostic["failure"]["stage"] == "worker_main_strict_manifest_revalidation"
+    assert diagnostic["failure"]["exception_class"] == "StrictVariableRuntimeError"
+    assert diagnostic["failure"]["reason_code"] == "strict_variable_invalid"
+    assert any(
+        frame["file"] == "workflows/worker.py" and frame["function"] == "_strict_worker_adapter"
+        for frame in diagnostic["failure"]["frames"]
+    )
+    assert secret not in raw
+    assert str(tmp_path) not in raw
+
+
+def test_agent_ledger_binding_failure_is_diagnosed_before_opaque_wrap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from codex_bridge.workflows.agent_runtime import AgentRuntimeBindingError
+    from tests.test_workflow_d2_i4b_runtime import _agent_task, _reserved_agent_run
+
+    _adapter, run_dir, allowed_roots, context = _reserved_agent_run(
+        tmp_path,
+        [_agent_task("invoke")],
+    )
+    launch_id = "c" * 32
+    config_path = run_dir / f"worker-config-{launch_id}.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "mode": "start",
+                "workspace_root": context.workspace,
+                "allowed_roots": list(allowed_roots),
+                "shutdown_file": f"worker-shutdown-{launch_id}.request",
+                "strict_runtime": True,
+                "execution_mode": "authorized_agent",
+                "codex_bridge_port": int(context.endpoint.rsplit(":", 1)[1]),
+                "strict_agent_enabled": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(worker_entry, "missing_workflow_dependencies", lambda: ())
+    monkeypatch.setenv(worker_module.CONTROL_TOKEN_ENV, "isolated-test-token")
+    monkeypatch.setenv("CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED", "1")
+
+    def fake_runtime(**_kwargs: object) -> tuple[object, object, object]:
+        return object(), object(), context
+
+    monkeypatch.setattr(worker_entry, "build_codex_agent_runtime", fake_runtime)
+    monkeypatch.setattr(worker_module, "build_codex_agent_runtime", fake_runtime)
+    monkeypatch.setattr(worker_entry, "validate_pinned_agent_definition", lambda *_args: None)
+    monkeypatch.setattr(worker_module, "validate_pinned_agent_definition", lambda *_args: None)
+    monkeypatch.setattr(
+        worker_entry,
+        "open_agent_ledger_for_manifest",
+        lambda *_args, **_kwargs: object(),
+    )
+
+    def fail_agent_ledger(*_args: object, **_kwargs: object) -> object:
+        raise AgentRuntimeBindingError("strict_execution_target_unavailable")
+
+    monkeypatch.setattr(worker_module, "open_agent_ledger_for_manifest", fail_agent_ledger)
+    result = worker_entry.main(
+        ["--mode", "start", "--run-dir", str(run_dir), "--config", str(config_path)]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert "OwsError" in captured.err
+    raw = (run_dir / f"worker-startup-diagnostic-{launch_id}.json").read_text(encoding="utf-8")
+    diagnostic = json.loads(raw)
+    assert diagnostic["failure"]["stage"] == "worker_main_agent_ledger_open"
+    assert diagnostic["failure"]["exception_class"] == "AgentRuntimeBindingError"
+    assert diagnostic["failure"]["reason_code"] == "strict_execution_target_unavailable"
+    assert str(tmp_path) not in raw
+
+
+def test_worker_diagnostic_write_failure_does_not_mask_worker_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    run_dir, config_path = _make_run(tmp_path)
+    monkeypatch.setattr(worker_entry, "missing_workflow_dependencies", lambda: ())
+    monkeypatch.setattr(
+        worker_module,
+        "get_process_identity",
+        lambda _pid: (_ for _ in ()).throw(RuntimeError("worker original failure")),
+    )
+
+    def fail_diagnostic_write(*_args: object, **_kwargs: object) -> bool:
+        raise OSError("diagnostic write failure")
+
+    monkeypatch.setattr(
+        worker_diagnostics_module,
+        "_write_diagnostic_exclusive",
+        fail_diagnostic_write,
+    )
+    result = worker_entry.main(
+        ["--mode", "start", "--run-dir", str(run_dir), "--config", str(config_path)]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert "OwsError" not in captured.err
+    assert "RuntimeError" in captured.err
+    status = json.loads((run_dir / "worker-entry-status.json").read_text(encoding="utf-8"))
+    assert status == {"state": "failed", "exit_code": 1, "error_code": "RuntimeError"}
+    assert not tuple(run_dir.glob("worker-startup-diagnostic-*.json"))
+
+
+def test_worker_diagnostic_rejects_reparse_path_and_oversize_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_dir, _config_path = _make_run(tmp_path)
+    monkeypatch.setattr(worker_diagnostics_module, "_is_symlink_or_junction", lambda _path: True)
+    reparse_diagnostic = worker_diagnostics_module.WorkerStartupDiagnostic(run_dir, mode="start")
+    reparse_diagnostic.set_launch_id_from_config(f"worker-shutdown-{'d' * 32}.request")
+    reparse_diagnostic.fail(RuntimeError("unsafe path secret"))
+    assert not tuple(run_dir.glob("worker-startup-diagnostic-*.json"))
+
+    monkeypatch.setattr(worker_diagnostics_module, "_is_symlink_or_junction", lambda _path: False)
+    monkeypatch.setattr(worker_diagnostics_module, "_MAX_DIAGNOSTIC_BYTES", 1)
+    oversized_diagnostic = worker_diagnostics_module.WorkerStartupDiagnostic(run_dir, mode="start")
+    oversized_diagnostic.set_launch_id_from_config(f"worker-shutdown-{'e' * 32}.request")
+    oversized_diagnostic.fail(RuntimeError("oversized payload secret"))
+    assert not tuple(run_dir.glob("worker-startup-diagnostic-*.json"))
+
+
+def test_worker_diagnostic_never_overwrites_existing_evidence(tmp_path: Path) -> None:
+    run_dir, _config_path = _make_run(tmp_path)
+    launch_id = "f" * 32
+    path = run_dir / f"worker-startup-diagnostic-{launch_id}.json"
+    path.write_text("preserve prior evidence", encoding="utf-8")
+    diagnostic = worker_diagnostics_module.WorkerStartupDiagnostic(run_dir, mode="start")
+    diagnostic.set_launch_id_from_config(f"worker-shutdown-{launch_id}.request")
+
+    diagnostic.fail(RuntimeError("new failure"))
+
+    assert path.read_text(encoding="utf-8") == "preserve prior evidence"
 
 
 def test_worker_failure_log_keeps_exception_class_and_omits_exception_text(
