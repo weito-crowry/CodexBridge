@@ -6,7 +6,7 @@
 
 - **基本仕様 v0.2** はユーザー合意済みの方針です。正式な要件一覧は [requirements.md](requirements.md) に記録します。
 - **D1の詳細設計** はformal design statusとして **DRAFT** を維持します。現行D1 implementationと、今回の明示migration・default-OFF設定のoperator opt-in・実機pure-variable/single Codex-job smokeを含むtested operational scopeは、documented caveats付きで受入済みです。現在のdeploymentでは両strict flagが明示設定で有効ですが、config/codeのdefaultはOFFです。全設計ケースや一般的なproduction rolloutの承認を意味しません。最終証跡は[I8-B evidence](phases/D1-I8B-final-acceptance-evidence.md)を参照してください。
-- **D2** のformal design statusは **DRAFT** のままです。D2-I0〜I6の実装と今回のoperational main pathは留保付きで受入済みです。対象範囲、未解決事項、未実施項目は[D2-I6-C closeout / I6-B live acceptance evidence](phases/D2-I6B-live-acceptance-evidence.md)を参照してください。これは全設計ケース、全実機シナリオ、full suiteのPASSを意味しません。D3以降は未着手です。
+- **D2** のformal design statusは **DRAFT** のままです。D2-I0〜I6の実装と今回のoperational main pathは留保付きで受入済みです。対象範囲、未解決事項、未実施項目は[D2-I6-C closeout / I6-B live acceptance evidence](phases/D2-I6B-live-acceptance-evidence.md)を参照してください。これは全設計ケース、全実機シナリオ、full suiteのPASSを意味しません。D3以降の実装は未着手です。D3 I0の設計案は[D3詳細設計DRAFT](phases/D3-judgment-review.md)を参照してください。
 - 現行実装と将来案の差分は [architecture.md](architecture.md) に記載します。
 
 ## 文書目次
@@ -25,6 +25,7 @@
 | [D1: 共通入出力契約・変数・スコープ](phases/D1-input-output-variables.md) | DRAFT（formal design status。実装と今回tested operational scopeは受入済み） | contract、変数スコープ、永続化、DBOS回復、検証と受入条件の詳細設計案 |
 | [D1実装スライス計画](phases/D1-implementation-plan.md) | I0-I8 implementationとcurrent tested operational scope ACCEPTED with documented caveats。D1詳細設計はDRAFT | 実装証跡、運用受入、D1 traceabilityと残件 |
 | [D2: 汎用Agent呼び出し・埋め込みプロンプト](phases/D2-agent-nodes.md) | DRAFT（formal design。I0-I6実装とoperational main pathは留保付き受入済み） | 汎用実行方針、Provider契約、永続実行、互換境界、実装工程案 |
+| [D3: 判定・レビューの合成](phases/D3-judgment-review.md) | DRAFT（I0設計案。D3実装未着手） | Machine/Agent/Combined判定、review合成と受入slice |
 
 ## Phase一覧
 
@@ -34,7 +35,7 @@
 | --- | --- | --- |
 | D1 | Workflow共通入出力契約、変数宣言、Workflow・Issue・Attempt相当のスコープ | **DRAFT（formal design status。current implementationと今回tested operational scopeはdocumented caveats付き受入済み）** |
 | D2 | 汎用エージェント呼び出し・埋め込みプロンプト | **DRAFT（formal design。I0-I6実装とoperational main pathは留保付き受入済み）** |
-| D3 | 機械判定・エージェント判定・レビュー | **PLANNED** |
+| D3 | 機械判定・エージェント判定・レビュー | **DRAFT（I0設計案。I1-I3実装未着手）** |
 | D4 | 1 Issue・1回修正・受入の縦断実証（必要なテスト・検証を含む） | **PLANNED** |
 | D5 | While / Repeat-Until / Break / Continue、有界反復 | **PLANNED** |
 | D6 | サブWorkflow呼び出し・親子永続化・引数戻り値 | **PLANNED** |
