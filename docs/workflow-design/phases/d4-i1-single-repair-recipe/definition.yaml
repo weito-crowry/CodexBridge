@@ -1,0 +1,649 @@
+document:
+  dsl: "1.0.3"
+  namespace: codexbridge
+  name: d4-i1-single-repair-recipe
+  version: "1.0.0"
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - initialize_input_snapshot:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: input_snapshot
+        scope: workflow
+        value: "${ . }"
+  - repair_fixture:
+      call: codexbridge-agent
+      input:
+        from: '${ $cbvars.workflow.input_snapshot }'
+      with:
+        operation: invoke
+        provider: codex
+        target: default
+        session:
+          mode: new
+        options:
+          model: '${ .agents.repair.model }'
+          reasoning_effort: '${ .agents.repair.reasoning_effort }'
+        timeout_seconds: '${ .agents.repair.timeout_seconds }'
+        prompt: |
+          Make one repair to the isolated fixture described below.
+          Return exactly one JSON object with version, summary, changed_files,
+          and test_files_changed. version must be integer 1. summary must be a
+          string, changed_files an array of strings, and test_files_changed a
+          boolean. Return JSON only, with no Markdown fence or extra keys.
+          Change only the files in allowed_changed_files. Do not edit, delete,
+          or weaken tests. Do not commit, push, or merge. Do not use a network
+          or include secrets, tokens, or authentication data in prompts or files.
+          Repair request: {{repair_request}}
+          Repair design: {{repair_design}}
+          Acceptance criteria JSON: {{acceptance_criteria_json}}
+          Fixture JSON: {{fixture_json}}
+          Operator workspace identifier (operator compares this to the chosen
+          workspace; the Runtime does not verify that identifier): {{operator_workspace_id}}
+          Allowed changed files JSON: {{allowed_changed_files_json}}
+          Expected change summary: {{expected_change}}
+        bindings:
+          repair_request:
+            from: '${ .repair_request }'
+            format: text
+          repair_design:
+            from: '${ .repair_design }'
+            format: text
+          acceptance_criteria_json:
+            from: '${ .acceptance_criteria }'
+            format: json
+          fixture_json:
+            from: '${ .fixture }'
+            format: json
+          operator_workspace_id:
+            from: '${ .fixture.operator_workspace_id }'
+            format: text
+          allowed_changed_files_json:
+            from: '${ .allowed_changed_files }'
+            format: json
+          expected_change:
+            from: '${ .expected_change }'
+            format: text
+        response:
+          format: json
+          schema:
+            type: object
+            properties:
+              version:
+                type: integer
+                enum: [1]
+              summary:
+                type: string
+                minLength: 1
+              changed_files:
+                type: array
+                items:
+                  type: string
+                  minLength: 1
+              test_files_changed:
+                type: boolean
+            required: [version, summary, changed_files, test_files_changed]
+            additionalProperties: false
+        wait: true
+  - normalize_repair_result:
+      set: |-
+        ${
+          {
+            status: .status,
+            error: .error,
+            report: .data
+          }
+        }
+  - save_repair_state:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: repair_state
+        scope: workflow
+        value: "${ . }"
+  - prepare_repair_admission_input:
+      set: '${ {status: $cbvars.workflow.repair_state.status, error: $cbvars.workflow.repair_state.error, report: $cbvars.workflow.repair_state.report, allowed_changed_files: $cbvars.workflow.input_snapshot.allowed_changed_files} }'
+  - evaluate_repair_admission:
+      set: |-
+        ${
+          def rejected(reason; report):
+            {accepted: false, reason: reason, report: report};
+          def outside_scope($allowed):
+            . as $path | ($allowed | index($path)) == null;
+          (.allowed_changed_files) as $allowed
+          | if type != "object" then
+            rejected("repair result is malformed"; null)
+          elif (.allowed_changed_files | type) != "array"
+             or (all(.allowed_changed_files[]; type == "string") | not) then
+            rejected("allowed changed-file list is malformed"; .report)
+          elif .status != "SUCCEEDED" then
+            rejected("repair Agent status was not SUCCEEDED"; .report)
+          elif .error != null then
+            rejected("repair Agent returned an error"; .report)
+          elif (.report | type) != "object"
+             or (.report | keys) != ["changed_files", "summary", "test_files_changed", "version"]
+             or .report.version != 1
+             or (.report.version | type) != "number"
+             or .report.version != (.report.version | floor)
+             or .report.summary == null
+             or (.report.summary | type) != "string"
+             or (.report.changed_files | type) != "array"
+             or (all(.report.changed_files[]; type == "string" and length > 0) | not)
+             or (.report.test_files_changed | type) != "boolean" then
+            rejected("repair report does not match version 1"; .report)
+          elif .report.test_files_changed then
+            rejected("test files were reported as changed"; .report)
+          elif any(.report.changed_files[]; outside_scope($allowed)) then
+            rejected("changed_files contains a path outside the allowed scope"; .report)
+          else
+            {accepted: true, reason: "repair report accepted for follow-up", report: .report}
+          end
+        }
+  - save_repair_gate:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: repair_gate
+        scope: workflow
+        value: "${ . }"
+  - route_after_repair:
+      switch:
+        - accepted:
+            when: '${ $cbvars.workflow.repair_gate.accepted == true }'
+            then: verify_fixture
+        - not_accepted:
+            then: mark_verification_skipped
+  - verify_fixture:
+      call: codexbridge-agent
+      input:
+        from: '${ $cbvars.workflow.input_snapshot }'
+      with:
+        operation: invoke
+        provider: codex
+        target: default
+        session:
+          mode: new
+        options:
+          model: '${ .agents.verification.model }'
+          reasoning_effort: '${ .agents.verification.reasoning_effort }'
+        timeout_seconds: '${ .agents.verification.timeout_seconds }'
+        prompt: |
+          Verify the repaired fixture by running only the specified test command.
+          Do not change source or test files. Return exactly one JSON object with
+          version, executed, command_id, command, exit_code, summary, evidence_ref,
+          and unverifiable_reason. version must be integer 1; executed boolean;
+          command_id, command, summary, and evidence_ref strings; exit_code an
+          integer or null; unverifiable_reason a string or null. If you did not
+          run the exact command or cannot verify the outcome, use executed=false
+          or a non-null unverifiable_reason and exit_code=null. Return JSON only,
+          with no Markdown fence or extra keys. Do not access the network or put
+          secrets, tokens, or authentication data in prompts or files.
+          Repair request: {{repair_request}}
+          Repair design: {{repair_design}}
+          Acceptance criteria JSON: {{acceptance_criteria_json}}
+          Fixture JSON: {{fixture_json}}
+          Operator workspace identifier (operator compares this to the chosen
+          workspace; the Runtime does not verify that identifier): {{operator_workspace_id}}
+          Allowed changed files JSON: {{allowed_changed_files_json}}
+          Command ID: {{command_id}}
+          Exact command: {{command}}
+        bindings:
+          repair_request:
+            from: '${ .repair_request }'
+            format: text
+          repair_design:
+            from: '${ .repair_design }'
+            format: text
+          acceptance_criteria_json:
+            from: '${ .acceptance_criteria }'
+            format: json
+          fixture_json:
+            from: '${ .fixture }'
+            format: json
+          operator_workspace_id:
+            from: '${ .fixture.operator_workspace_id }'
+            format: text
+          allowed_changed_files_json:
+            from: '${ .allowed_changed_files }'
+            format: json
+          command_id:
+            from: '${ .command_id }'
+            format: text
+          command:
+            from: '${ .command }'
+            format: text
+        response:
+          format: json
+          schema:
+            type: object
+            properties:
+              version:
+                type: integer
+                enum: [1]
+              executed:
+                type: boolean
+              command_id:
+                type: string
+              command:
+                type: string
+              exit_code:
+                type: [integer, "null"]
+              summary:
+                type: string
+              evidence_ref:
+                type: string
+                minLength: 1
+              unverifiable_reason:
+                type: [string, "null"]
+            required:
+              - version
+              - executed
+              - command_id
+              - command
+              - exit_code
+              - summary
+              - evidence_ref
+              - unverifiable_reason
+            additionalProperties: false
+        wait: true
+  - normalize_verification_result:
+      set: |-
+        ${
+          {
+            status: .status,
+            error: .error,
+            report: .data,
+            skipped: false,
+            skip_reason: null
+          }
+        }
+  - save_verification_state:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: verification_state
+        scope: workflow
+        value: "${ . }"
+  - prepare_machine_input:
+      set: '${ {verification_state: $cbvars.workflow.verification_state, expected_command_id: $cbvars.workflow.input_snapshot.command_id, expected_command: $cbvars.workflow.input_snapshot.command} }'
+  - evaluate_machine:
+      set: |-
+        ${
+          def unknown(code; reason; evidence_ref):
+            {version: 1, verdict: "UNKNOWN", reason: reason,
+             findings: [{code: code, message: reason, evidence_ref: evidence_ref}]};
+          def known(verdict; reason; code; message; evidence_ref):
+            {version: 1, verdict: verdict, reason: reason,
+             findings: (if code == null then [] else
+               [{code: code, message: message, evidence_ref: evidence_ref}]
+             end)};
+          def valid_report:
+            if type != "object" then false
+            else
+              keys == ["command", "command_id", "evidence_ref", "executed",
+                       "exit_code", "summary", "unverifiable_reason", "version"]
+              and .version == 1
+              and (.version | type) == "number"
+              and .version == (.version | floor)
+              and .executed == true
+              and (.executed | type) == "boolean"
+              and (.command_id | type) == "string"
+              and (.command | type) == "string"
+              and (.exit_code | type) == "number"
+              and .exit_code == (.exit_code | floor)
+              and (.summary | type) == "string"
+              and (.evidence_ref | type) == "string"
+              and (.evidence_ref | length) > 0
+              and .unverifiable_reason == null
+            end;
+          if type != "object" then
+            unknown("INVALID_INPUT"; "input is not an object"; "input")
+          elif (.verification_state | type) != "object" then
+            unknown("VERIFICATION_STATE_INVALID"; "verification state is malformed";
+                    "workflow:verification_state")
+          elif (.verification_state.status | type) != "string"
+             or .verification_state.status != "SUCCEEDED" then
+            unknown("VERIFICATION_NOT_SUCCEEDED"; "verification Agent status was not SUCCEEDED";
+                    "agent:verification.status")
+          elif .verification_state.error != null then
+            unknown("VERIFICATION_ERROR"; "verification Agent returned an error";
+                    "agent:verification.error")
+          elif .verification_state.skipped != false then
+            unknown("VERIFICATION_SKIPPED"; "verification was not executed";
+                    "workflow:verification_state.skipped")
+          elif (.verification_state.report | valid_report | not) then
+            unknown("VERIFICATION_REPORT_INVALID"; "verification report is malformed or incomplete";
+                    "agent:verification.report")
+          elif .verification_state.report.command_id != .expected_command_id then
+            unknown("COMMAND_ID_MISMATCH"; "verification command_id does not match the requested command";
+                    "agent:verification.report.command_id")
+          elif .verification_state.report.command != .expected_command then
+            unknown("COMMAND_MISMATCH"; "verification command does not match the requested command";
+                    "agent:verification.report.command")
+          elif .verification_state.report.unverifiable_reason != null then
+            unknown("VERIFICATION_UNCERTAIN"; "verification report says the result is unverifiable";
+                    "agent:verification.report.unverifiable_reason")
+          elif .verification_state.report.exit_code == 0 then
+            known("OK"; "Agent reported the exact test command exited with code 0";
+                  null; null; null)
+          else
+            known("NG"; "Agent reported the exact test command exited with a non-zero code";
+                  "TEST_EXIT_NONZERO"; "Agent reported a non-zero test exit code";
+                  .verification_state.report.evidence_ref)
+          end
+        }
+  - save_machine_result:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: machine_result
+        scope: workflow
+        value: "${ . }"
+  - review_fixture:
+      call: codexbridge-agent
+      input:
+        from: '${ {repair_request: $cbvars.workflow.input_snapshot.repair_request, repair_design: $cbvars.workflow.input_snapshot.repair_design, acceptance_criteria: $cbvars.workflow.input_snapshot.acceptance_criteria, fixture: $cbvars.workflow.input_snapshot.fixture, allowed_changed_files: $cbvars.workflow.input_snapshot.allowed_changed_files, agents: $cbvars.workflow.input_snapshot.agents, repair_state: $cbvars.workflow.repair_state, repair_gate: $cbvars.workflow.repair_gate, verification_state: $cbvars.workflow.verification_state, machine_result: $cbvars.workflow.machine_result} }'
+      with:
+        operation: invoke
+        provider: codex
+        target: default
+        session:
+          mode: new
+        options:
+          model: '${ .agents.review.model }'
+          reasoning_effort: '${ .agents.review.reasoning_effort }'
+        timeout_seconds: '${ .agents.review.timeout_seconds }'
+        prompt: |
+          Independently review the single repair against its design and acceptance
+          criteria. Read only the target fixture Git diff and files needed to assess
+          the repair. You may use only the read-only command
+          `git diff -- src/bounds.py tests/test_bounds.py` for the diff. Do not
+          modify files, run tests, stage, commit, push, merge, or access a network.
+          These are prompt instructions; the current D2 wire does not enforce a
+          review-only filesystem permission. Return exactly one JSON object with
+          version, verdict, reason, findings. version must be integer 1; verdict
+          exactly OK, NG, or UNKNOWN; reason a string; each finding exactly code,
+          message, evidence_ref, all strings. Return JSON only, no Markdown fence
+          or extra keys. Do not include secrets, tokens, or authentication data.
+          Repair request: {{repair_request}}
+          Repair design: {{repair_design}}
+          Acceptance criteria JSON: {{acceptance_criteria_json}}
+          Fixture JSON: {{fixture_json}}
+          Operator workspace identifier (operator compares this to the chosen
+          workspace; the Runtime does not verify that identifier): {{operator_workspace_id}}
+          Allowed changed files JSON: {{allowed_changed_files_json}}
+          Repair status JSON: {{repair_status_json}}
+          Repair error JSON: {{repair_error_json}}
+          Repair report JSON: {{repair_report_json}}
+          Repair admission JSON: {{repair_gate_json}}
+          Verification status JSON: {{verification_status_json}}
+          Verification error JSON: {{verification_error_json}}
+          Verification report JSON: {{verification_report_json}}
+          Machine judgment JSON: {{machine_result_json}}
+        bindings:
+          repair_request:
+            from: '${ $cbvars.workflow.input_snapshot.repair_request }'
+            format: text
+          repair_design:
+            from: '${ $cbvars.workflow.input_snapshot.repair_design }'
+            format: text
+          acceptance_criteria_json:
+            from: '${ $cbvars.workflow.input_snapshot.acceptance_criteria }'
+            format: json
+          fixture_json:
+            from: '${ $cbvars.workflow.input_snapshot.fixture }'
+            format: json
+          operator_workspace_id:
+            from: '${ $cbvars.workflow.input_snapshot.fixture.operator_workspace_id }'
+            format: text
+          allowed_changed_files_json:
+            from: '${ $cbvars.workflow.input_snapshot.allowed_changed_files }'
+            format: json
+          repair_status_json:
+            from: '${ $cbvars.workflow.repair_state.status }'
+            format: json
+          repair_error_json:
+            from: '${ $cbvars.workflow.repair_state.error }'
+            format: json
+          repair_report_json:
+            from: '${ $cbvars.workflow.repair_state.report }'
+            format: json
+          repair_gate_json:
+            from: '${ $cbvars.workflow.repair_gate }'
+            format: json
+          verification_status_json:
+            from: '${ $cbvars.workflow.verification_state.status }'
+            format: json
+          verification_error_json:
+            from: '${ $cbvars.workflow.verification_state.error }'
+            format: json
+          verification_report_json:
+            from: '${ $cbvars.workflow.verification_state.report }'
+            format: json
+          machine_result_json:
+            from: '${ $cbvars.workflow.machine_result }'
+            format: json
+        response:
+          format: json
+          schema:
+            type: object
+            properties:
+              version:
+                type: integer
+                enum: [1]
+              verdict:
+                type: string
+                enum: [OK, NG, UNKNOWN]
+              reason:
+                type: string
+              findings:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    code:
+                      type: string
+                    message:
+                      type: string
+                    evidence_ref:
+                      type: string
+                  required: [code, message, evidence_ref]
+                  additionalProperties: false
+            required: [version, verdict, reason, findings]
+            additionalProperties: false
+        wait: true
+  - normalize_review_result:
+      set: |-
+        ${
+          def valid_finding:
+            if type != "object" then false
+            else
+              keys == ["code", "evidence_ref", "message"]
+              and (.code | type) == "string"
+              and (.message | type) == "string"
+              and (.evidence_ref | type) == "string"
+            end;
+          def valid_judgment:
+            if type != "object" then false
+            else
+              keys == ["findings", "reason", "verdict", "version"]
+              and .version == 1
+              and (.version | type) == "number"
+              and .version == (.version | floor)
+              and (.verdict == "OK" or .verdict == "NG" or .verdict == "UNKNOWN")
+              and (.reason | type) == "string"
+              and (.findings | type) == "array"
+              and all(.findings[]; valid_finding)
+            end;
+          def unknown_judgment(code; message):
+            {version: 1, verdict: "UNKNOWN", reason: message,
+             findings: [{code: code, message: message, evidence_ref: "agent:review"}]};
+          {
+            status: .status,
+            error: .error,
+            report: .data,
+            judgment:
+              if .status == "SUCCEEDED" and .error == null
+                 and (.data | valid_judgment)
+              then .data
+              else unknown_judgment(
+                if (.error | type) == "object" and (.error.code | type) == "string"
+                then .error.code else "AGENT_RESULT_UNAVAILABLE" end;
+                if .status == "FAILED" and .error.code == "output_invalid"
+                then "Review Agent response did not satisfy its JSON schema"
+                else "Review Agent status " + (.status // "UNKNOWN")
+                     + " has no accepted judgment"
+                end
+              )
+              end,
+            skipped: false,
+            skip_reason: null
+          }
+        }
+  - save_review_state:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: review_state
+        scope: workflow
+        value: "${ . }"
+  - prepare_combined_input:
+      set: '${ {judgments: [$cbvars.workflow.machine_result, $cbvars.workflow.review_state.judgment]} }'
+  - evaluate_combined:
+      set: |-
+        ${
+          def unknown(code; reason):
+            {version: 1, verdict: "UNKNOWN", reason: reason,
+             findings: [{code: code, message: reason, evidence_ref: "input:judgments"}]};
+          def conclusion(verdict; reason; code):
+            {version: 1, verdict: verdict, reason: reason,
+             findings: (if code == null then [] else
+               [{code: code, message: reason, evidence_ref: "input:judgments"}]
+             end)};
+          def valid_finding:
+            if type != "object" then false
+            else
+              keys == ["code", "evidence_ref", "message"]
+              and (.code | type) == "string"
+              and (.message | type) == "string"
+              and (.evidence_ref | type) == "string"
+            end;
+          def valid_judgment:
+            if type != "object" then false
+            else
+              keys == ["findings", "reason", "verdict", "version"]
+              and .version == 1
+              and (.verdict | type) == "string"
+              and (.verdict == "OK" or .verdict == "NG" or .verdict == "UNKNOWN")
+              and (.reason | type) == "string"
+              and (.findings | type) == "array"
+              and all(.findings[]; valid_finding)
+            end;
+          if type != "object" then
+            unknown("INVALID_INPUT"; "input is not an object")
+          elif (has("judgments") | not) then
+            unknown("JUDGMENTS_MISSING"; "judgments is missing")
+          elif (.judgments | type) != "array" then
+            unknown("JUDGMENTS_INVALID_TYPE"; "judgments is not an array")
+          elif (.judgments | length) == 0 then
+            unknown("JUDGMENTS_EMPTY"; "judgments is empty")
+          elif any(.judgments[]; (valid_judgment | not)) then
+            unknown("JUDGMENT_INVALID"; "judgments contains a malformed judgment")
+          elif any(.judgments[]; .verdict == "NG") then
+            conclusion("NG"; "one or more judgments are NG"; "NG_PRESENT")
+          elif all(.judgments[]; .verdict == "OK") then
+            conclusion("OK"; "all judgments are OK"; null)
+          else
+            conclusion("UNKNOWN"; "one or more judgments are UNKNOWN"; "UNKNOWN_PRESENT")
+          end
+        }
+  - save_combined_result:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: combined_result
+        scope: workflow
+        value: "${ . }"
+  - route_combined_result:
+      switch:
+        - accepted:
+            when: '${ $cbvars.workflow.combined_result.verdict == "OK" }'
+            then: return_ok
+        - rejected:
+            when: '${ $cbvars.workflow.combined_result.verdict == "NG" }'
+            then: return_ng
+        - unresolved:
+            when: '${ $cbvars.workflow.combined_result.verdict == "UNKNOWN" }'
+            then: return_unknown
+  - return_ok:
+      set: '${ $cbvars.workflow.combined_result }'
+      then: exit
+  - return_ng:
+      set: '${ $cbvars.workflow.combined_result }'
+      then: exit
+  - return_unknown:
+      set: '${ $cbvars.workflow.combined_result }'
+      then: exit
+  - mark_verification_skipped:
+      set:
+        status: null
+        error: null
+        report: null
+        skipped: true
+        skip_reason: repair report was not accepted
+      then: save_skipped_verification_state
+  - save_skipped_verification_state:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: verification_state
+        scope: workflow
+        value: "${ . }"
+      then: mark_machine_unknown
+  - mark_machine_unknown:
+      set:
+        version: 1
+        verdict: UNKNOWN
+        reason: verification and review were skipped because repair report was not accepted
+        findings:
+          - code: REPAIR_NOT_ACCEPTED
+            message: No follow-up Agent call was made after repair was rejected.
+            evidence_ref: workflow:repair_gate
+      then: save_skipped_machine_result
+  - save_skipped_machine_result:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: machine_result
+        scope: workflow
+        value: "${ . }"
+      then: mark_review_skipped
+  - mark_review_skipped:
+      set:
+        status: null
+        error: null
+        report: null
+        judgment:
+          version: 1
+          verdict: UNKNOWN
+          reason: review was skipped because repair report was not accepted
+          findings:
+            - code: REPAIR_NOT_ACCEPTED
+              message: No review Agent call was made after repair was rejected.
+              evidence_ref: workflow:repair_gate
+        skipped: true
+        skip_reason: repair report was not accepted
+      then: save_skipped_review_state
+  - save_skipped_review_state:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: review_state
+        scope: workflow
+        value: "${ . }"
+      then: prepare_combined_input
+output:
+  as: '${ {repair_state: $cbvars.workflow.repair_state, repair_gate: $cbvars.workflow.repair_gate, verification_state: $cbvars.workflow.verification_state, machine_result: $cbvars.workflow.machine_result, review_state: $cbvars.workflow.review_state, combined_result: $cbvars.workflow.combined_result} }'
