@@ -223,6 +223,125 @@ def test_d5_agent_validation_is_pointer_scoped_and_public_validator_stays_closed
         )
 
 
+@pytest.mark.parametrize("operation", ["break", "continue"])
+def test_d5_agent_validation_allows_only_planned_loop_control_calls(operation: str) -> None:
+    from codex_bridge.workflows.interpreter import _validate_d5_agent_validation_view
+
+    definition = _definition()
+    definition["do"][0]["issues"]["do"][0]["agent"]["with"] = _agent_wire()
+    definition["do"][0]["issues"]["do"].append(
+        {
+            "control": {
+                "call": "codexbridge-loop-control",
+                "with": {"operation": operation},
+            }
+        }
+    )
+    contract = _contract()
+    plan = compile_structured_loop_plan(definition, strict_contract=contract)
+    validation_view, validation_contract = normalize_structured_loop_validation_view(
+        definition,
+        plan,
+        contract,
+    )
+
+    _validate_d5_agent_validation_view(
+        definition,
+        plan,
+        validation_view,
+        contract,
+        validation_contract,
+    )
+
+    residual_control = deepcopy(validation_view)
+    residual_control["do"][0]["issues"]["do"][1]["control"] = {
+        "call": "codexbridge-loop-control",
+        "with": {"operation": operation},
+    }
+    with pytest.raises(OwsError, match="D5 Agent validation view mismatch"):
+        _validate_d5_agent_validation_view(
+            definition,
+            plan,
+            residual_control,
+            contract,
+            validation_contract,
+        )
+
+    unknown_call = deepcopy(validation_view)
+    unknown_call["do"][0]["issues"]["do"][1]["control"] = {
+        "call": "unknown-task-target",
+        "with": {},
+    }
+    with pytest.raises(OwsError, match="D5 Agent validation view mismatch"):
+        _validate_d5_agent_validation_view(
+            definition,
+            plan,
+            unknown_call,
+            contract,
+            validation_contract,
+        )
+
+
+@pytest.mark.parametrize("agent_mode", [False, True])
+def test_d5_strict_task_map_allows_only_controls_in_verified_plan(agent_mode: bool) -> None:
+    from codex_bridge.workflows.strict_executor import (
+        StrictWorkflowExecutionError,
+        _strict_task_map,
+    )
+
+    definition = _definition()
+    loop_body = definition["do"][0]["issues"]["do"]
+    if agent_mode:
+        loop_body[0]["agent"]["with"] = _agent_wire()
+    else:
+        loop_body[0] = {"collect": {"set": "${ $issue.id }"}}
+    loop_body.append(
+        {
+            "control": {
+                "call": "codexbridge-loop-control",
+                "with": {"operation": "continue"},
+            }
+        }
+    )
+    contract = _contract()
+    plan = compile_structured_loop_plan(definition, strict_contract=contract)
+    execution_mode = "authorized_agent" if agent_mode else "isolated"
+
+    task_map = _strict_task_map(
+        definition,
+        execution_mode=execution_mode,
+        d5_plan=plan,
+        d5_contract=contract,
+    )
+    control_pointer = "/do/0/issues/do/1/control"
+    assert task_map[control_pointer] == (
+        "control",
+        "call",
+        {
+            "call": "codexbridge-loop-control",
+            "with": {"operation": "continue"},
+        },
+    )
+
+    with pytest.raises(StrictWorkflowExecutionError) as error:
+        _strict_task_map(definition, execution_mode=execution_mode)
+    assert error.value.reason_code == "strict_execution_target_unavailable"
+
+    unpinned_definition = deepcopy(definition)
+    unpinned_definition["do"][0]["issues"]["do"].pop()
+    unpinned_plan = compile_structured_loop_plan(
+        unpinned_definition,
+        strict_contract=contract,
+    )
+    with pytest.raises(StrictWorkflowExecutionError):
+        _strict_task_map(
+            definition,
+            execution_mode=execution_mode,
+            d5_plan=unpinned_plan,
+            d5_contract=contract,
+        )
+
+
 @pytest.mark.parametrize(
     ("field", "invalid_value"),
     [
@@ -362,6 +481,87 @@ def test_pure_d5_executor_still_rejects_agent_plan(tmp_path: Any) -> None:
         )
 
     assert error.value.reason_code == "strict_execution_target_unavailable"
+
+
+def test_pure_d5_dbos_execution_routes_planned_continue_through_interpreter(
+    tmp_path: Path,
+) -> None:
+    from codex_bridge.workflows.strict_executor import _execute_d5_isolated_ows_workflow
+    from codex_bridge.workflows.strict_variable_runtime import (
+        StrictWorkflowVariableRuntimeAdapter,
+    )
+    from codex_bridge.workflows.worker import _dbos_config
+    from tests.test_workflow_d5_i3b_durable_loop_execution import (
+        _raw_contract,
+        _reserved_d5_run,
+    )
+
+    definition = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "codexbridge",
+            "name": "d5-i4a-pure-durable-control",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [
+            {
+                "loop": {
+                    "metadata": {"codexbridge-loop": {"version": 1, "mode": "for"}},
+                    "for": {"in": "${ [2, 4] }", "each": "item", "at": "index"},
+                    "do": [
+                        {"double": {"set": "${ $item * 2 }"}},
+                        {
+                            "continue-loop": {
+                                "call": "codexbridge-loop-control",
+                                "with": {"operation": "continue"},
+                            }
+                        },
+                    ],
+                    "export": {"as": "${ $context + {values: $output} }"},
+                }
+            }
+        ],
+        "output": {"as": "${ $context }"},
+    }
+    contract_value = _raw_contract(variables=[])
+    contract_value["output_schema"] = {
+        "$schema": DRAFT_2020_12,
+        "type": "object",
+        "properties": {"values": {"type": "array", "items": {"type": "integer"}}},
+        "required": ["values"],
+        "additionalProperties": False,
+    }
+    state_root, run_id, workflow_id, allowed_roots = _reserved_d5_run(
+        tmp_path,
+        definition=definition,
+        contract_value=contract_value,
+    )
+    DBOS(config=_dbos_config(tmp_path / "dbos.sqlite"))
+    try:
+        DBOS.launch()
+        with SetWorkflowID(workflow_id):
+            handle = DBOS.start_workflow(
+                _execute_d5_isolated_ows_workflow,
+                run_id,
+                str(state_root),
+                list(allowed_roots),
+            )
+        result = handle.get_result()
+        assert result["status"] == "succeeded"
+        assert result["result"] == {"values": [4, 8]}
+        assert len(DBOS.list_workflow_steps(workflow_id, load_output=False)) >= 15
+
+        adapter = StrictWorkflowVariableRuntimeAdapter.from_d5_isolated_manifest_claim(
+            state_root,
+            run_id,
+            allowed_roots=allowed_roots,
+        )
+        ledger = adapter._store.inspect_ledger()
+        assert ledger.frame_count == 4
+        assert ledger.mutation_count == 0
+    finally:
+        DBOS.destroy(workflow_completion_timeout_sec=5)
 
 
 def _review_contract_value() -> dict[str, Any]:
@@ -552,6 +752,31 @@ def _review_definition() -> dict[str, Any]:
                     "${ {issue: $issue.id, index: $issue_index, "
                     f'review: $cbvars.scopes["{issue_scope}"]["review"]}} }}'
                 )
+            }
+        },
+        {
+            "select-control": {
+                "switch": [
+                    {
+                        "first-item": {
+                            "when": "${ $issue_index == 0 }",
+                            "then": "continue-outer",
+                        }
+                    },
+                    {"default": {"then": "break-outer"}},
+                ]
+            }
+        },
+        {
+            "continue-outer": {
+                "call": "codexbridge-loop-control",
+                "with": {"operation": "continue"},
+            }
+        },
+        {
+            "break-outer": {
+                "call": "codexbridge-loop-control",
+                "with": {"operation": "break"},
             }
         },
     ]

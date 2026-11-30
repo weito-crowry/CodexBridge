@@ -178,7 +178,11 @@ def _validate_d5_agent_validation_view(
     validation_contract: CompiledContract,
 ) -> None:
     """Validate a normalized D5 view with permission for its pinned Agent calls only."""
-    from .structured_loops import StructuredLoopPlan, compile_structured_loop_plan
+    from .structured_loops import (
+        LOOP_CONTROL_TARGET,
+        StructuredLoopPlan,
+        compile_structured_loop_plan,
+    )
 
     if (
         type(original_definition) is not dict
@@ -200,10 +204,65 @@ def _validate_d5_agent_validation_view(
     if verified_plan != plan:
         raise OwsError("D5 Agent validation view mismatch")
 
-    def call_identity(classification: Any) -> tuple[tuple[str, str, str], ...]:
+    control_plans = {control.node_pointer: control for control in plan.controls}
+    control_calls = [call for call in original_calls.calls if call.target == LOOP_CONTROL_TARGET]
+    original_tasks: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    def index_tasks(tasks: list[Any], scope_pointer: str) -> None:
+        for index, task in enumerate(tasks):
+            task_name, task_spec = next(iter(task.items()))
+            node_pointer = f"{scope_pointer}/{index}/{_escape_node_pointer_segment(task_name)}"
+            original_tasks[node_pointer] = (task_name, task_spec)
+            if "do" in task_spec:
+                index_tasks(task_spec["do"], f"{node_pointer}/do")
+
+    index_tasks(original_definition["do"], "/do")
+    actual_control_pointers = {call.node_pointer for call in control_calls}
+    if (
+        len(control_calls) != len(control_plans)
+        or actual_control_pointers != set(control_plans)
+        or len(actual_control_pointers) != len(control_calls)
+    ):
+        raise OwsError("D5 Agent validation view mismatch")
+    for call in control_calls:
+        control = control_plans.get(call.node_pointer)
+        indexed = original_tasks.get(call.node_pointer)
+        if control is None or indexed is None:
+            raise OwsError("D5 Agent validation view mismatch")
+        _task_name, task_spec = indexed
+        target_loop = next(
+            (loop for loop in plan.loops if loop.node_pointer == control.target_loop_pointer),
+            None,
+        )
+        if (
+            call.target != LOOP_CONTROL_TARGET
+            or set(task_spec) != {"call", "with"}
+            or task_spec.get("call") != LOOP_CONTROL_TARGET
+            or task_spec.get("with") != {"operation": control.operation}
+            or control.operation not in {"break", "continue"}
+            or not control.enclosing_loop_pointers
+            or control.target_loop_pointer != control.enclosing_loop_pointers[-1]
+            or target_loop is None
+            or not target_loop.marked
+        ):
+            raise OwsError("D5 Agent validation view mismatch")
+
+    if any(
+        call.target == LOOP_CONTROL_TARGET or call.node_pointer in control_plans
+        for call in normalized_calls.calls
+    ):
+        raise OwsError("D5 Agent validation view mismatch")
+
+    def call_identity(
+        classification: Any,
+        *,
+        excluded_pointers: frozenset[str] = frozenset(),
+    ) -> tuple[tuple[str, str, str], ...]:
         return tuple(
             sorted(
-                (call.node_pointer, call.target, call.task_name) for call in classification.calls
+                (call.node_pointer, call.target, call.task_name)
+                for call in classification.calls
+                if call.node_pointer not in excluded_pointers
             )
         )
 
@@ -214,7 +273,8 @@ def _validate_d5_agent_validation_view(
         call.node_pointer for call in plan.agent_calls if call.eligible_for_future
     }
     if (
-        call_identity(original_calls) != call_identity(normalized_calls)
+        call_identity(original_calls, excluded_pointers=frozenset(control_plans))
+        != call_identity(normalized_calls)
         or original_agent_pointers != normalized_agent_pointers
         or original_agent_pointers != planned_agent_pointers
         or any(not call.eligible_for_future for call in plan.agent_calls)

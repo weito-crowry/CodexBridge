@@ -1250,7 +1250,12 @@ def _prepare_d5_agent_request_checkpoint_body(
         ):
             raise StrictWorkflowExecutionError("strict_execution_uncertain")
         vector = _validate_d5_agent_iteration(adapter, node_id, iteration_vector)
-        pinned = _strict_task_map(definition, execution_mode="authorized_agent").get(node_id)
+        pinned = _strict_task_map(
+            definition,
+            execution_mode="authorized_agent",
+            d5_plan=plan,
+            d5_contract=adapter.compiled_contract,
+        ).get(node_id)
         if (
             pinned is None
             or pinned[0] != task_name
@@ -1457,7 +1462,11 @@ def _execute_d5_agent_action(
 
 
 def _strict_task_map(
-    definition: dict[str, Any], *, execution_mode: str = "isolated"
+    definition: dict[str, Any],
+    *,
+    execution_mode: str = "isolated",
+    d5_plan: object | None = None,
+    d5_contract: CompiledContract | None = None,
 ) -> dict[str, tuple[str, str, dict[str, Any]]]:
     try:
         if execution_mode not in {"isolated", "authorized_codex", "authorized_agent"}:
@@ -1475,9 +1484,67 @@ def _strict_task_map(
             allowed_call_targets.add("codex-job")
         elif execution_mode == "authorized_agent":
             allowed_call_targets.add("codexbridge-agent")
+        d5_control_pointers: set[str] = set()
+        if d5_plan is not None or d5_contract is not None:
+            from .structured_loops import (
+                LOOP_CONTROL_TARGET,
+                StructuredLoopPlan,
+                compile_structured_loop_plan,
+            )
+
+            if (
+                not isinstance(d5_plan, StructuredLoopPlan)
+                or not d5_plan.is_d5_revision
+                or not isinstance(d5_contract, CompiledContract)
+                or compile_structured_loop_plan(
+                    definition,
+                    strict_contract=d5_contract,
+                )
+                != d5_plan
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+            controls_by_pointer = {control.node_pointer: control for control in d5_plan.controls}
+            actual_controls = {
+                node_id: task
+                for node_id, task in task_map.items()
+                if task[1] == "call" and task[2].get("call") == LOOP_CONTROL_TARGET
+            }
+            if len(controls_by_pointer) != len(d5_plan.controls) or set(actual_controls) != set(
+                controls_by_pointer
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+            for node_id, control in controls_by_pointer.items():
+                task = task_map.get(node_id)
+                target_loop = next(
+                    (
+                        loop
+                        for loop in d5_plan.loops
+                        if loop.node_pointer == control.target_loop_pointer
+                    ),
+                    None,
+                )
+                if (
+                    task is None
+                    or task[1] != "call"
+                    or task[2].get("call") != LOOP_CONTROL_TARGET
+                    or set(task[2]) != {"call", "with"}
+                    or task[2].get("with") != {"operation": control.operation}
+                    or control.operation not in {"break", "continue"}
+                    or not control.enclosing_loop_pointers
+                    or control.target_loop_pointer != control.enclosing_loop_pointers[-1]
+                    or target_loop is None
+                    or not target_loop.marked
+                ):
+                    raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+                d5_control_pointers.add(node_id)
         if any(
-            operation == "call" and task_spec.get("call") not in allowed_call_targets
-            for _name, operation, task_spec in task_map.values()
+            operation == "call"
+            and task_spec.get("call") not in allowed_call_targets
+            and not (
+                task_spec.get("call") == "codexbridge-loop-control"
+                and node_id in d5_control_pointers
+            )
+            for node_id, (_name, operation, task_spec) in task_map.items()
         ):
             raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
         return task_map
@@ -1896,7 +1963,12 @@ def _execute_verified_d5_run(
                 or adapter.max_live_codex_jobs != 1
             ):
                 raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
-            _strict_task_map(definition, execution_mode="authorized_agent")
+            _strict_task_map(
+                definition,
+                execution_mode="authorized_agent",
+                d5_plan=plan,
+                d5_contract=adapter.compiled_contract,
+            )
             from .interpreter import _validate_d5_agent_validation_view
             from .structured_loops import normalize_structured_loop_validation_view
 
@@ -1915,12 +1987,12 @@ def _execute_verified_d5_run(
         else:
             if classification.kind is StrictTaskTreeKind.STRICT_AGENT:
                 raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
-            _strict_task_map(definition, execution_mode="isolated")
-            if any(
-                operation == "call" and task_spec.get("call") != "codexbridge-variable"
-                for _name, operation, task_spec in _pinned_task_map(definition).values()
-            ):
-                raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+            _strict_task_map(
+                definition,
+                execution_mode="isolated",
+                d5_plan=plan,
+                d5_contract=adapter.compiled_contract,
+            )
         identity = adapter.checkpoint_identity
         state_root = str(Path(state_root).resolve(strict=True))
         roots = list(allowed_roots)
