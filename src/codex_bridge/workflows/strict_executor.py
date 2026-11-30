@@ -369,6 +369,21 @@ def _validate_d5_iteration(
     return tuple(vector)
 
 
+def _validate_d5_loop_vector(
+    adapter: StrictWorkflowVariableRuntimeAdapter,
+    node_id: str,
+    vector: Any,
+) -> tuple[int, ...]:
+    loop = _d5_loop_for_adapter(adapter, node_id)
+    if (
+        type(vector) is not list
+        or any(type(index) is not int or index < 0 for index in vector)
+        or len(vector) != len(loop.enclosing_loop_pointers)
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    return tuple(vector)
+
+
 def _d5_payload_node_and_vector(payload: dict[str, Any]) -> tuple[str, list[int]]:
     node_id = payload.get("node_id")
     vector = payload.get("iteration_vector")
@@ -508,6 +523,7 @@ def _d5_checkpoint_body(
             result = _frame_checkpoint_payload(info)
         elif action == "loop_entry":
             loop = _d5_loop_for_adapter(adapter, node_id)
+            _validate_d5_loop_vector(adapter, node_id, vector)
             loop_input = payload.get("input")
             variables = payload.get("variables")
             if type(variables) is not dict:
@@ -576,8 +592,8 @@ def _d5_checkpoint_body(
                 raise StrictWorkflowExecutionError("strict_execution_uncertain")
             if action == "iteration_end":
                 _validate_d5_iteration(adapter, node_id, vector)
-            elif type(vector) is not list or any(type(i) is not int or i < 0 for i in vector):
-                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            else:
+                _validate_d5_loop_vector(adapter, node_id, vector)
             result = {
                 "result": payload.get("result"),
                 "control": operation,

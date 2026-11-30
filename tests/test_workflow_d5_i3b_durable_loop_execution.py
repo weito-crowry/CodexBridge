@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import sqlite3
+import subprocess
+import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -13,7 +19,7 @@ from dbos import DBOS, SetWorkflowID
 
 from codex_bridge.workflows.contracts import DRAFT_2020_12, compile_contract
 from codex_bridge.workflows.definitions import DefinitionValidation, _utc_now
-from codex_bridge.workflows.interpreter import Interpreter, validate_workflow
+from codex_bridge.workflows.interpreter import Interpreter, OwsError, validate_workflow
 from codex_bridge.workflows.strict_binding import (
     StrictWorkflowBindingVerifier,
 )
@@ -505,6 +511,19 @@ def test_closed_frame_enter_and_close_replay_are_readonly_and_keep_initial_once(
     assert replayed_close == closed
     assert adapter._store.inspect_ledger().mutation_count == 1
 
+    conflicting_checkpoint = checkpoint(closed)
+    conflicting_checkpoint["closed_at"] = None
+    with pytest.raises(StrictVariableRuntimeError) as error:
+        adapter.verify_scope_frame_checkpoint(
+            "frame_close",
+            outer_pointer,
+            "loop",
+            "output",
+            (),
+            conflicting_checkpoint,
+        )
+    assert error.value.reason_code == "strict_variable_needs_reconciliation"
+
 
 def test_committed_root_and_local_mutations_replay_without_duplicate_keys(
     tmp_path: Path,
@@ -876,3 +895,499 @@ def test_pure_d5_run_uses_real_dbos_sqlite_checkpoints_and_can_be_retrieved(
         assert DBOS.retrieve_workflow(workflow_id).get_result() == result
     finally:
         DBOS.destroy(workflow_completion_timeout_sec=5)
+
+
+@pytest.mark.parametrize(
+    "checkpoint",
+    [
+        None,
+        {"condition": 1, "iteration_vector": [0, 0]},
+        {"condition": True, "iteration_vector": [0]},
+        {"condition": True, "iteration_vector": [0, 0, 1]},
+    ],
+)
+def test_durable_condition_checkpoint_requires_bool_and_exact_full_vector(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    checkpoint: Any,
+) -> None:
+    definition = _definition()
+    adapter, plan = _runtime(tmp_path / "variables", definition)
+    adapter.configure_d5_checkpoint_provider(
+        lambda action, *_arguments: checkpoint if action == "condition" else {}
+    )
+    interpreter = Interpreter(
+        definition,
+        strict_variable_runtime=adapter,
+        _structured_loop_plan=plan,
+    )
+    monkeypatch.setattr(
+        interpreter,
+        "_strict_phase_variables",
+        lambda variables, *_arguments: variables,
+    )
+    loop = next(loop for loop in plan.loops if loop.mode == "while")
+
+    with pytest.raises(OwsError):
+        interpreter._evaluate_d5_condition(
+            loop,
+            "condition_pre",
+            {},
+            {loop.at_name: 0},
+            (0, 0),
+        )
+
+
+@pytest.mark.parametrize(
+    "fault_action",
+    ["loop_entry", "iteration_start", "iteration_end", "loop_exit"],
+)
+def test_durable_loop_stops_on_missing_checkpoint_instead_of_recomputing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault_action: str,
+) -> None:
+    definition = _definition()
+    adapter, plan = _runtime(tmp_path / "variables", definition)
+    loop = next(loop for loop in plan.loops if loop.mode == "for")
+    loop_spec = definition["do"][0]["outer"]
+    actions: list[str] = []
+
+    def checkpoint(action: str, *arguments: Any) -> Any:
+        actions.append(action)
+        if action == fault_action:
+            return None
+        if action == "loop_entry":
+            return {"collection": [1], "maximum": None}
+        if action == "iteration_start":
+            return {"iteration_vector": list(arguments[1]), "started": True}
+        if action in {"iteration_end", "loop_exit"}:
+            return {
+                "result": arguments[2],
+                "control": arguments[3],
+                "target_loop_pointer": arguments[4],
+            }
+        raise AssertionError(f"unexpected D5 checkpoint action: {action}")
+
+    adapter.configure_d5_checkpoint_provider(checkpoint)
+    interpreter = Interpreter(
+        definition,
+        strict_variable_runtime=adapter,
+        _structured_loop_plan=plan,
+    )
+    monkeypatch.setattr(interpreter, "_enter_d5_frame", lambda *_arguments: None)
+    monkeypatch.setattr(interpreter, "_close_d5_frame", lambda *_arguments: None)
+    monkeypatch.setattr(
+        interpreter,
+        "_run_scope",
+        lambda *_arguments, **_kwargs: SimpleNamespace(value=4),
+    )
+
+    with pytest.raises(OwsError):
+        interpreter._run_d5_loop(loop, loop_spec, {}, {}, None, "do", ())
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_action", "wrong_field"),
+    [
+        ("iteration_end", "result"),
+        ("iteration_end", "control"),
+        ("iteration_end", "target_loop_pointer"),
+        ("loop_exit", "result"),
+        ("loop_exit", "control"),
+        ("loop_exit", "target_loop_pointer"),
+    ],
+)
+def test_durable_loop_checkpoint_must_match_result_and_control(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    checkpoint_action: str,
+    wrong_field: str,
+) -> None:
+    definition = _definition()
+    adapter, plan = _runtime(tmp_path / "variables", definition)
+    loop = next(loop for loop in plan.loops if loop.mode == "for")
+    loop_spec = definition["do"][0]["outer"]
+
+    def checkpoint(action: str, *arguments: Any) -> Any:
+        if action == "loop_entry":
+            return {"collection": [1], "maximum": None}
+        if action == "iteration_start":
+            return {"iteration_vector": list(arguments[1]), "started": True}
+        if action in {"iteration_end", "loop_exit"}:
+            result = arguments[2]
+            control = arguments[3]
+            target = arguments[4]
+            if action == checkpoint_action:
+                if wrong_field == "result":
+                    result = "different durable result"
+                elif wrong_field == "control":
+                    control = "break"
+                else:
+                    target = "/do/unplanned-loop"
+            return {"result": result, "control": control, "target_loop_pointer": target}
+        raise AssertionError(f"unexpected D5 checkpoint action: {action}")
+
+    adapter.configure_d5_checkpoint_provider(checkpoint)
+    interpreter = Interpreter(
+        definition,
+        strict_variable_runtime=adapter,
+        _structured_loop_plan=plan,
+    )
+    monkeypatch.setattr(interpreter, "_enter_d5_frame", lambda *_arguments: None)
+    monkeypatch.setattr(interpreter, "_close_d5_frame", lambda *_arguments: None)
+    monkeypatch.setattr(
+        interpreter,
+        "_run_scope",
+        lambda *_arguments, **_kwargs: SimpleNamespace(value=4),
+    )
+
+    with pytest.raises(OwsError):
+        interpreter._run_d5_loop(loop, loop_spec, {}, {}, None, "do", ())
+
+
+def test_durable_loop_exit_must_preserve_termination_and_last_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    definition = _definition()
+    adapter, plan = _runtime(tmp_path / "variables", definition)
+    loop = next(loop for loop in plan.loops if loop.mode == "while")
+    loop_spec = definition["do"][0]["outer"]["do"][0]["inner"]
+    expected = {"iterations": 2, "termination": "condition", "last": 2}
+
+    def checkpoint(action: str, *arguments: Any) -> Any:
+        if action == "loop_entry":
+            return {"collection": None, "maximum": 2}
+        if action == "loop_exit":
+            return {
+                "result": {"iterations": 2, "termination": "limit", "last": 1},
+                "control": "normal",
+                "target_loop_pointer": loop.node_pointer,
+            }
+        raise AssertionError(f"unexpected D5 checkpoint action: {action}")
+
+    adapter.configure_d5_checkpoint_provider(checkpoint)
+    interpreter = Interpreter(
+        definition,
+        strict_variable_runtime=adapter,
+        _structured_loop_plan=plan,
+    )
+    monkeypatch.setattr(interpreter, "_enter_d5_frame", lambda *_arguments: None)
+    monkeypatch.setattr(interpreter, "_close_d5_frame", lambda *_arguments: None)
+    monkeypatch.setattr(interpreter, "_run_d5_while", lambda *_arguments: expected)
+
+    with pytest.raises(OwsError):
+        interpreter._run_d5_loop(loop, loop_spec, {}, {}, None, "do", ())
+
+
+@pytest.mark.parametrize("action", ["loop_entry", "loop_exit"])
+def test_d5_checkpoint_body_rejects_wrong_outer_loop_vector_length(
+    tmp_path: Path,
+    action: str,
+) -> None:
+    from codex_bridge.workflows import strict_executor
+
+    state_root, run_id, _workflow_id, allowed_roots = _reserved_d5_run(tmp_path)
+    adapter = StrictWorkflowVariableRuntimeAdapter.from_d5_isolated_manifest_claim(
+        state_root,
+        run_id,
+        allowed_roots=allowed_roots,
+    )
+    assert adapter._scope_plan is not None
+    loop = next(loop for loop in adapter._scope_plan.loops if loop.mode == "for")
+    payload: dict[str, Any] = {
+        "node_id": loop.node_pointer,
+        "iteration_vector": [0],
+    }
+    if action == "loop_entry":
+        payload.update({"input": {}, "variables": {}})
+    else:
+        payload.update(
+            {
+                "result": [],
+                "control": "normal",
+                "target_loop_pointer": loop.node_pointer,
+            }
+        )
+    action_identity = strict_executor._d5_checkpoint_identity(action, payload)
+
+    with pytest.raises(strict_executor.StrictWorkflowExecutionError) as error:
+        strict_executor._d5_checkpoint_body(
+            str(state_root),
+            run_id,
+            list(allowed_roots),
+            adapter.checkpoint_identity,
+            strict_executor._d5_plan_sha256(adapter),
+            action,
+            action_identity,
+            payload,
+            strict_executor.sha256_json(payload),
+        )
+
+    assert error.value.reason_code == "strict_execution_uncertain"
+
+
+def _read_d5_recovery_ledger(
+    database_path: Path,
+    run_id: str,
+) -> tuple[tuple[tuple[Any, ...], ...], tuple[tuple[Any, ...], ...]]:
+    connection = sqlite3.connect(
+        f"file:{database_path.as_posix()}?mode=ro",
+        uri=True,
+    )
+    try:
+        frames = tuple(
+            connection.execute(
+                """
+                SELECT frame_id, parent_frame_id, scope_path, iteration_vector_json,
+                       status, created_at, closed_at
+                FROM scope_frames WHERE run_id=?
+                ORDER BY scope_path, iteration_vector_json, frame_id
+                """,
+                (run_id,),
+            ).fetchall()
+        )
+        mutations = tuple(
+            connection.execute(
+                """
+                SELECT execution_key, frame_id, declaration_id, mutation_ordinal,
+                       after_version, committed_at, operation
+                FROM variable_mutations WHERE run_id=?
+                ORDER BY frame_id, declaration_id, after_version
+                """,
+                (run_id,),
+            ).fetchall()
+        )
+        return frames, mutations
+    finally:
+        connection.close()
+
+
+def test_d5_dbos_process_kill_replays_same_run_and_run_local_ledger(
+    tmp_path: Path,
+) -> None:
+    state_root, run_id, workflow_id, allowed_roots = _reserved_d5_run(tmp_path)
+    adapter = StrictWorkflowVariableRuntimeAdapter.from_d5_isolated_manifest_claim(
+        state_root,
+        run_id,
+        allowed_roots=allowed_roots,
+    )
+    assert adapter._scope_plan is not None
+    condition_loop = next(loop for loop in adapter._scope_plan.loops if loop.mode == "while")
+    assert condition_loop.rewritten_condition is not None
+    database_path = tmp_path / "dbos.sqlite"
+    variables_path = state_root / run_id / "variables.sqlite"
+    worker_script = Path(__file__).with_name("d5_i3c_recovery_worker.py")
+    repository_root = Path(__file__).resolve().parents[1]
+    child_environment = os.environ.copy()
+    python_paths = [str(Path(sys.prefix) / "Lib" / "site-packages"), str(repository_root / "src")]
+    inherited_python_path = child_environment.get("PYTHONPATH")
+    if inherited_python_path:
+        python_paths.append(inherited_python_path)
+    child_environment["PYTHONPATH"] = os.pathsep.join(python_paths)
+    python_executable = str(sys._base_executable)
+    roots_json = json.dumps(list(allowed_roots), separators=(",", ":"))
+    boundaries = ["frame_enter_initial", "condition", "scoped_mutation", "frame_close"]
+    snapshots: list[
+        tuple[
+            str,
+            dict[str, Any],
+            tuple[tuple[Any, ...], ...],
+            tuple[tuple[Any, ...], ...],
+        ]
+    ] = []
+    recovery_report: dict[str, Any] | None = None
+    recovered: dict[str, Any] | None = None
+    for phase_index, fault in enumerate([*boundaries, "none"]):
+        mode = "start" if phase_index == 0 else "recover"
+        marker_path = tmp_path / f"{phase_index}-{fault}.ready.json"
+        log_path = tmp_path / f"{phase_index}-{fault}-worker.log"
+        arguments = [
+            python_executable,
+            str(worker_script),
+            mode,
+            fault,
+            str(state_root),
+            run_id,
+            workflow_id,
+            roots_json,
+            str(database_path),
+            str(marker_path),
+            condition_loop.node_pointer,
+            condition_loop.rewritten_condition,
+            condition_loop.at_name,
+        ]
+        fault_reached = fault == "none"
+        timed_out = False
+        process: subprocess.Popen[str]
+        with log_path.open("w", encoding="utf-8") as child_output:
+            process = subprocess.Popen(
+                arguments,
+                cwd=repository_root,
+                env=child_environment,
+                stdout=child_output,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            try:
+                if fault == "none":
+                    try:
+                        process.wait(timeout=240)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        process.kill()
+                        process.wait(timeout=10)
+                else:
+                    deadline = time.monotonic() + 240
+                    while (
+                        not marker_path.exists()
+                        and process.poll() is None
+                        and time.monotonic() < deadline
+                    ):
+                        time.sleep(0.05)
+                    fault_reached = marker_path.exists()
+                    if fault_reached:
+                        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+                        assert marker["fault"] == fault
+                        assert marker["commit_boundary_reached"] is True
+                        assert marker["pid"] == process.pid
+                        frames_before, mutations_before = _read_d5_recovery_ledger(
+                            variables_path,
+                            run_id,
+                        )
+                        if fault in {"frame_enter_initial", "condition"}:
+                            assert any(
+                                row[2] == condition_loop.node_pointer and row[4] == "ACTIVE"
+                                for row in frames_before
+                            )
+                            assert any(
+                                row[2] == "loop-count" and row[6] == "initialize"
+                                for row in mutations_before
+                            )
+                            if fault == "condition":
+                                assert not any(row[6] == "increment" for row in mutations_before)
+                        elif fault == "scoped_mutation":
+                            assert any(row[6] == "increment" for row in mutations_before)
+                        elif fault == "frame_close":
+                            assert any(
+                                row[2] == condition_loop.node_pointer and row[4] == "CLOSED"
+                                for row in frames_before
+                            )
+                            assert sum(row[6] == "increment" for row in mutations_before) == 2
+                        snapshots.append((fault, marker, frames_before, mutations_before))
+                        process.kill()
+                        process.wait(timeout=10)
+                    elif process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=10)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=10)
+        output = log_path.read_text(encoding="utf-8")
+        if timed_out:
+            pytest.fail(f"D5 {fault} timed out; output={output[-3000:]}")
+        if fault != "none":
+            if not fault_reached:
+                pytest.fail(
+                    f"D5 {fault} fault hook was not reached; exit={process.returncode}; "
+                    f"output={output[-3000:]}"
+                )
+            assert "D5_I3C_RESULT=" not in output
+            recovery_report = {
+                "fault": fault,
+                "workflow_id": workflow_id,
+                "run_id": run_id,
+                "killed_worker_pid": snapshots[-1][1]["pid"],
+                "frames_at_boundary": len(snapshots[-1][2]),
+                "mutations_at_boundary": len(snapshots[-1][3]),
+            }
+            print(
+                "D5_I3C_BOUNDARY=" + json.dumps(recovery_report, separators=(",", ":")),
+                flush=True,
+            )
+            continue
+        assert process.returncode == 0, output[-3000:]
+        result_line = next(
+            (line for line in output.splitlines() if line.startswith("D5_I3C_RESULT=")),
+            None,
+        )
+        assert result_line is not None, output[-3000:]
+        recovered = json.loads(result_line.partition("=")[2])
+
+    assert recovered is not None
+    assert recovery_report is not None
+    workflow_result = recovered["result"]
+    assert workflow_result["status"] == "succeeded"
+    assert workflow_result["workflow_id"] == workflow_id
+    assert workflow_result["binding"]["run_id"] == run_id
+    assert workflow_result["result"] == {
+        "values": [4, 8],
+        "loop": {"iterations": 2, "termination": "condition", "last": 2},
+        "root": 7,
+    }
+    assert recovered["step_count"] >= 30
+
+    frames_after, mutations_after = _read_d5_recovery_ledger(variables_path, run_id)
+    assert len(frames_after) == 7
+    assert len(mutations_after) == 4
+    frame_ids = [row[0] for row in frames_after]
+    assert len(frame_ids) == len(set(frame_ids))
+    frame_identities = [row[1:4] for row in frames_after if row[1] is not None]
+    assert len(frame_identities) == len(set(frame_identities))
+    frame_map = {row[0]: row for row in frames_after}
+    frame_vectors = {row[0]: tuple(json.loads(row[3])) for row in frames_after}
+    for frame in frames_after:
+        assert frame[5]
+        assert frame[4] == ("ACTIVE" if frame[2] == "workflow" else "CLOSED")
+        if frame[4] == "CLOSED":
+            assert frame[6]
+        if frame[1] is not None:
+            assert frame[1] in frame_map
+            parent_vector = frame_vectors[frame[1]]
+            assert frame_vectors[frame[0]][: len(parent_vector)] == parent_vector
+    for _fault, _marker, previous_frames, _previous_mutations in snapshots:
+        for previous in previous_frames:
+            current = frame_map[previous[0]]
+            assert current[1:4] == previous[1:4]
+            assert current[5] == previous[5]
+            if previous[4] == "CLOSED":
+                assert current == previous
+            else:
+                assert current[4] in {"ACTIVE", "CLOSED"}
+
+    mutation_keys = [row[0] for row in mutations_after]
+    mutation_ordinals = [(row[0], row[3]) for row in mutations_after]
+    after_versions = [(row[1], row[2], row[4]) for row in mutations_after]
+    assert len(mutation_keys) == len(set(mutation_keys))
+    assert len(mutation_ordinals) == len(set(mutation_ordinals))
+    assert len(after_versions) == len(set(after_versions))
+    for _fault, _marker, _previous_frames, previous_mutations in snapshots:
+        assert set(previous_mutations).issubset(set(mutations_after))
+
+    print(
+        "D5_I3C_ACCEPTED="
+        + json.dumps(
+            {
+                "workflow_id": workflow_id,
+                "run_id": run_id,
+                "boundaries": [
+                    {
+                        "fault": fault,
+                        "worker_pid": marker["pid"],
+                        "frames": len(frames),
+                        "mutations": len(mutations),
+                    }
+                    for fault, marker, frames, mutations in snapshots
+                ],
+                "recovery": "DBOS.launch pending workflow recovery",
+                "result": "succeeded",
+                "frames": len(frames_after),
+                "mutations": len(mutations_after),
+                "dbos_steps": recovered["step_count"],
+            },
+            separators=(",", ":"),
+        ),
+        flush=True,
+    )
