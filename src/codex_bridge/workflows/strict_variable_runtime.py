@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from . import strict_variable_frames as _frames
 from .contracts import (
@@ -193,6 +193,7 @@ class StrictWorkflowVariableRuntimeAdapter:
             Callable[[PreparedStrictVariableMutation], dict[str, Any]] | None
         ) = None
         self._durable_task_provider: Callable[..., Any] | None = None
+        self._durable_d5_checkpoint_provider: Callable[..., Any] | None = None
         self._workflow_names = frozenset(
             variable["declaration_id"]
             for variable in compiled_contract.variables
@@ -253,6 +254,63 @@ class StrictWorkflowVariableRuntimeAdapter:
                 expected_request_digest=claim.request_digest,
                 allowed_roots=allowed_roots,
                 scope_plan=scope_plan,
+            )
+        except StrictVariableRuntimeError:
+            raise
+        except Exception:
+            raise StrictVariableRuntimeError("strict_variable_run_invalid") from None
+
+    @classmethod
+    def from_d5_isolated_manifest_claim(
+        cls,
+        state_root: Path,
+        run_id: str,
+        *,
+        allowed_roots: tuple[str, ...],
+    ) -> StrictWorkflowVariableRuntimeAdapter:
+        """Verify a pinned D5 reservation through the private isolated reader."""
+        try:
+            from .strict_reader_gate import _verify_strict_d5_isolated_reserved_readonly
+            from .structured_loops import compile_structured_loop_plan
+
+            manifest_bytes = _read_manifest_bytes(Path(state_root), run_id)
+            claim = parse_strict_manifest_v2(manifest_bytes)
+            verified = _verify_strict_d5_isolated_reserved_readonly(
+                Path(state_root),
+                run_id,
+                manifest_bytes,
+                expected_workflow_id=claim.workflow_id,
+                expected_request_digest=claim.request_digest,
+                allowed_roots=allowed_roots,
+            )
+            definition = verified._definition
+            if (
+                verified.reservation_verified is not True
+                or definition is None
+                or definition.contract is None
+                or type(verified._normalized_input) is not dict
+            ):
+                raise StrictVariableRuntimeError("strict_variable_run_invalid")
+            plan = compile_structured_loop_plan(
+                definition.definition,
+                strict_contract=definition.contract,
+            )
+            if not plan.is_d5_revision:
+                raise StrictVariableRuntimeError("strict_variable_run_invalid")
+            run_binding = _run_binding_input(verified.manifest)
+            store = StrictWorkflowVariableMutationStore(
+                Path(state_root) / run_id,
+                run_binding,
+                definition.contract,
+            )
+            return cls(
+                Path(state_root) / run_id,
+                definition.contract,
+                store,
+                normalized_input=verified._normalized_input,
+                verified_manifest=verified.manifest,
+                pinned_definition=definition.definition,
+                scope_plan=plan,
             )
         except StrictVariableRuntimeError:
             raise
@@ -352,17 +410,27 @@ class StrictWorkflowVariableRuntimeAdapter:
         ):
             raise StrictVariableRuntimeError("strict_variable_invalid")
         vector = tuple(iteration_vector)
-        if phase == "task":
+        if phase in {"task", "task_input", "operation", "output", "export"}:
             tasks = [item for item in plan.task_scopes if item.node_pointer == node_id]
+            matches = [
+                item
+                for item in plan.phase_scopes
+                if item.node_pointer == node_id and item.phase == phase
+            ]
             if len(tasks) != 1:
                 raise StrictVariableRuntimeError("strict_variable_invalid")
             task = tasks[0]
-            phase_plan = ScopePhaseVisibility(
-                task.node_pointer,
-                "task",
-                task.visible_scope_paths,
-                task.visible_declaration_ids,
-            )
+            if matches:
+                if len(matches) != 1:
+                    raise StrictVariableRuntimeError("strict_variable_invalid")
+                phase_plan = matches[0]
+            else:
+                phase_plan = ScopePhaseVisibility(
+                    task.node_pointer,
+                    "task",
+                    task.visible_scope_paths,
+                    task.visible_declaration_ids,
+                )
         else:
             matches = [
                 item
@@ -378,6 +446,8 @@ class StrictWorkflowVariableRuntimeAdapter:
             task = tasks[0]
         expected_depth = len(task.enclosing_loop_pointers)
         if phase == "body" and any(loop.node_pointer == node_id for loop in plan.loops):
+            expected_depth += 1
+        elif phase in {"condition_pre", "condition_post"}:
             expected_depth += 1
         if len(vector) != expected_depth:
             raise StrictVariableRuntimeError("strict_variable_invalid")
@@ -502,6 +572,24 @@ class StrictWorkflowVariableRuntimeAdapter:
             raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
         return provider(*arguments)
 
+    def configure_d5_checkpoint_provider(self, provider: Callable[..., Any]) -> None:
+        """Install the isolated D5 DBOS checkpoint adapter once per run."""
+        if self._scope_plan is None or not callable(provider):
+            raise StrictVariableRuntimeError("strict_variable_invalid")
+        if self._durable_d5_checkpoint_provider is not None:
+            raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+        self._durable_d5_checkpoint_provider = provider
+
+    @property
+    def has_durable_d5_checkpoint_provider(self) -> bool:
+        return self._durable_d5_checkpoint_provider is not None
+
+    def run_d5_checkpoint(self, *arguments: Any) -> Any:
+        provider = self._durable_d5_checkpoint_provider
+        if provider is None:
+            raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+        return provider(*arguments)
+
     def projection_for_phase(
         self,
         phase: str,
@@ -554,6 +642,16 @@ class StrictWorkflowVariableRuntimeAdapter:
     ) -> dict[str, Any]:
         """Return detached present values from the root and planned visible frames."""
         try:
+            if self._durable_d5_checkpoint_provider is not None:
+                values = self._durable_d5_checkpoint_provider(
+                    "scoped_projection",
+                    phase,
+                    node_id,
+                    tuple(iteration_vector),
+                )
+                if not isinstance(values, Mapping):
+                    raise StrictVariableRuntimeError("strict_variable_storage_unavailable")
+                return cast(dict[str, Any], parse_strict_json(canonical_json(dict(values))))
             phase_plan, vector = self._scope_phase(node_id, phase, iteration_vector)
             references = self._frame_references_for_paths(
                 phase_plan.visible_scope_paths,
@@ -570,6 +668,8 @@ class StrictWorkflowVariableRuntimeAdapter:
         phase: str,
         iteration_vector: tuple[int, ...] | list[int],
         created_at: Any,
+        *,
+        _allow_existing_timestamp: bool = False,
     ) -> Any:
         """Enter one frame named by the pinned D5 plan and persist its initials."""
         try:
@@ -592,8 +692,48 @@ class StrictWorkflowVariableRuntimeAdapter:
             ):
                 raise StrictVariableRuntimeError("strict_variable_invalid")
             parent_chain = self._frame_path_to(planned.parent_scope_path or "", vector)
+            if self._durable_d5_checkpoint_provider is not None:
+                checkpoint = self._durable_d5_checkpoint_provider(
+                    "frame_enter",
+                    node_id,
+                    frame_kind,
+                    phase,
+                    vector,
+                )
+                self.verify_scope_frame_checkpoint(
+                    "frame_enter",
+                    node_id,
+                    frame_kind,
+                    phase,
+                    vector,
+                    checkpoint,
+                )
+                return checkpoint
+            parent = parent_chain[-1]
+            vector_json = _frames._canonical_iteration_vector(list(vector))
+            frame_id = _frames._child_frame_id(
+                self._store._expected_binding.run_id,
+                parent.frame_id,
+                planned.scope_path,
+                vector_json,
+            )
+            existing = self._store.read_frame_history_if_present(frame_id)
+            if existing is not None:
+                if (
+                    existing.parent_frame_id != parent.frame_id
+                    or existing.scope_path != planned.scope_path
+                    or existing.iteration_vector != vector
+                    or existing.status != "ACTIVE"
+                    or (
+                        not _allow_existing_timestamp
+                        and existing.created_at != _frames._canonical_timestamp(created_at)
+                    )
+                ):
+                    raise StrictWorkflowVariableNeedsReconciliation()
+                self._store.initialize_scope_frame(frame_id, node_id, vector)
+                return existing
             entered = self._store.enter_frame(
-                parent_chain[-1].frame_id,
+                parent.frame_id,
                 planned.scope_path,
                 list(vector),
                 created_at,
@@ -612,6 +752,8 @@ class StrictWorkflowVariableRuntimeAdapter:
         phase: str,
         iteration_vector: tuple[int, ...] | list[int],
         closed_at: Any,
+        *,
+        _allow_existing_timestamp: bool = False,
     ) -> Any:
         """Close the deterministic frame selected by its planned owner node."""
         try:
@@ -630,10 +772,138 @@ class StrictWorkflowVariableRuntimeAdapter:
             planned = matches[0]
             if len(vector) != len(planned.enclosing_loop_pointers):
                 raise StrictVariableRuntimeError("strict_variable_invalid")
+            if self._durable_d5_checkpoint_provider is not None:
+                checkpoint = self._durable_d5_checkpoint_provider(
+                    "frame_close",
+                    node_id,
+                    frame_kind,
+                    phase,
+                    vector,
+                )
+                self.verify_scope_frame_checkpoint(
+                    "frame_close",
+                    node_id,
+                    frame_kind,
+                    phase,
+                    vector,
+                    checkpoint,
+                )
+                return checkpoint
             references = self._frame_path_to(planned.scope_path, vector)
-            return self._store.close_frame(references[-1].frame_id, closed_at)
+            target = references[-1]
+            existing = self._store.read_frame_history(target.frame_id)
+            if (
+                existing.parent_frame_id != target.parent_frame_id
+                or existing.scope_path != target.scope_path
+                or existing.iteration_vector != vector
+                or (
+                    existing.status == "CLOSED"
+                    and not _allow_existing_timestamp
+                    and existing.closed_at != _frames._canonical_timestamp(closed_at)
+                )
+            ):
+                raise StrictWorkflowVariableNeedsReconciliation()
+            if existing.status == "CLOSED":
+                self._verify_scope_frame_initials(target.frame_id, node_id, vector)
+                return existing
+            return self._store.close_frame(target.frame_id, closed_at)
         except Exception as error:
             raise _scope_runtime_error(error) from None
+
+    def verify_scope_frame_checkpoint(
+        self,
+        action: str,
+        node_id: str,
+        frame_kind: str,
+        phase: str,
+        iteration_vector: tuple[int, ...] | list[int],
+        checkpoint: Any,
+    ) -> None:
+        """Read-verify a DBOS frame result without reopening or reading values."""
+        try:
+            if action not in {"frame_enter", "frame_close"} or type(checkpoint) is not dict:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            plan = self._require_scope_plan()
+            phase_plan, vector = self._scope_phase(node_id, phase, iteration_vector)
+            del phase_plan
+            matches = [
+                frame
+                for frame in plan.scope_frames
+                if frame.owner_node_pointer == node_id and frame.frame_kind == frame_kind
+            ]
+            if len(matches) != 1:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            planned = matches[0]
+            if len(vector) != len(planned.enclosing_loop_pointers):
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            parent_chain = self._frame_path_to(planned.parent_scope_path or "", vector)
+            parent = parent_chain[-1]
+            vector_json = _frames._canonical_iteration_vector(list(vector))
+            frame_id = _frames._child_frame_id(
+                self._store._expected_binding.run_id,
+                parent.frame_id,
+                planned.scope_path,
+                vector_json,
+            )
+            frame = self._store.read_frame_history(frame_id)
+            if (
+                frame.frame_id != frame_id
+                or frame.parent_frame_id != parent.frame_id
+                or frame.scope_path != planned.scope_path
+                or frame.iteration_vector != vector
+                or type(checkpoint.get("frame_id")) is not str
+                or checkpoint.get("frame_id") != frame.frame_id
+                or checkpoint.get("parent_frame_id") != frame.parent_frame_id
+                or checkpoint.get("scope_path") != frame.scope_path
+                or checkpoint.get("iteration_vector") != list(frame.iteration_vector)
+                or checkpoint.get("created_at") != frame.created_at
+            ):
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            if action == "frame_enter":
+                if (
+                    frame.status not in {"ACTIVE", "CLOSED"}
+                    or checkpoint.get("status") != "ACTIVE"
+                    or checkpoint.get("closed_at") is not None
+                ):
+                    raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            elif (
+                frame.status != "CLOSED"
+                or frame.closed_at is None
+                or checkpoint.get("status") != "CLOSED"
+                or checkpoint.get("closed_at") != frame.closed_at
+            ):
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            self._verify_scope_frame_initials(frame.frame_id, node_id, vector)
+        except Exception as error:
+            raise _scope_runtime_error(error) from None
+
+    def _verify_scope_frame_initials(
+        self,
+        frame_id: str,
+        node_id: str,
+        iteration_vector: tuple[int, ...],
+    ) -> None:
+        frame = self._store.read_frame_history(frame_id)
+        for ordinal, declaration in enumerate(
+            resolve_variable_declarations(self.compiled_contract),
+            start=1,
+        ):
+            if declaration.owner_scope != frame.scope_path or not declaration.has_initial:
+                continue
+            context = MutationContext(
+                node_path=node_id,
+                iteration_vector=iteration_vector,
+                frame_id=frame_id,
+                mutation_ordinal=ordinal,
+            )
+            self._store.verify_existing_prepared_scoped(
+                context,
+                declaration.owner_scope,
+                declaration.declaration_id,
+                "initialize",
+                expected_before_version=0,
+                expected_before_digest=None,
+            )
 
     def prepare_mutation(
         self,
@@ -1347,6 +1617,36 @@ class StrictWorkflowVariableRuntimeAdapter:
             if self._durable_apply_provider is None
             else self._durable_apply_provider(prepared)
         )
+
+    def execute_scoped_mutation(
+        self,
+        arguments: Mapping[str, Any],
+        *,
+        node_id: str,
+        phase: str,
+        iteration_vector: tuple[int, ...] | list[int],
+    ) -> dict[str, Any]:
+        """Execute one D5 mutation after resolving its pinned visible owner."""
+        if self._durable_d5_checkpoint_provider is not None:
+            result = self._durable_d5_checkpoint_provider(
+                "scoped_mutation",
+                arguments,
+                node_id,
+                phase,
+                tuple(iteration_vector),
+            )
+            if type(result) is not dict:
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            return cast(dict[str, Any], parse_strict_json(canonical_json(result)))
+        prepared = self.prepare_scoped_mutation(
+            arguments,
+            node_id=node_id,
+            phase=phase,
+            iteration_vector=iteration_vector,
+        )
+        if prepared.owner_scope == "workflow":
+            return self.apply_prepared(prepared)
+        return self.apply_scoped_prepared(prepared)
 
 
 __all__ = [

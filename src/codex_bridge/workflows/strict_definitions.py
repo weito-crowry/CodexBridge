@@ -774,6 +774,36 @@ class StrictWorkflowDefinitionStore:
                 raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
             return self._revision_from_row(connection, revision_row)
 
+    def get_d5_isolated(self, definition_id: str, revision: int) -> StrictDefinitionRevision:
+        """Read an explicitly pinned D5 revision for the private isolated executor."""
+        canonical_id = _validate_definition_id(definition_id)
+        _validate_revision(revision)
+        with self._read_connection(required=False) as connection:
+            if connection is None:
+                raise DefinitionNotFound("workflow definition was not found")
+            definition_row = connection.execute(
+                "SELECT latest_revision FROM workflow_definitions WHERE definition_id = ?",
+                (canonical_id,),
+            ).fetchone()
+            revision_row = connection.execute(
+                """
+                SELECT definition_id, revision, source_yaml, source_sha256,
+                       canonical_sha256, max_live_codex_jobs, created_at
+                FROM workflow_definition_revisions
+                WHERE definition_id = ? AND revision = ?
+                """,
+                (canonical_id, revision),
+            ).fetchone()
+            if definition_row is None or revision_row is None:
+                raise DefinitionNotFound("workflow definition was not found")
+            latest = definition_row["latest_revision"]
+            if type(latest) is not int or latest < revision:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            result = self._revision_from_row(connection, revision_row, d5_isolated=True)
+            if not result.is_strict or result.contract is None:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            return result
+
     def revision_for_etag(self, definition_id: str, etag: str) -> int | None:
         """Resolve a recorded v1/v2 strong ETag through verified immutable rows."""
         canonical_id = _validate_definition_id(definition_id)
@@ -920,6 +950,7 @@ class StrictWorkflowDefinitionStore:
         row: sqlite3.Row,
         *,
         contract_values: tuple[object, object, object, object] | None | object = _MISSING,
+        d5_isolated: bool = False,
     ) -> StrictDefinitionRevision:
         if contract_values is _MISSING:
             contract_row = connection.execute(
@@ -981,7 +1012,11 @@ class StrictWorkflowDefinitionStore:
         except Exception:
             raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
         try:
-            base = self._validator._revision_from_row(row, strict_contract=compiled)
+            base = (
+                self._d5_isolated_base_revision(row, compiled)
+                if d5_isolated
+                else self._validator._revision_from_row(row, strict_contract=compiled)
+            )
         except DefinitionError:
             raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
         expected_binding = _binding_digest(
@@ -1011,6 +1046,69 @@ class StrictWorkflowDefinitionStore:
             compiled.contract_sha256,
             expected_binding,
             etag,
+        )
+
+    def _d5_isolated_base_revision(
+        self,
+        row: sqlite3.Row,
+        contract: CompiledContract,
+    ) -> DefinitionRevision:
+        """Validate pinned D5 syntax through the normal OWS validation view."""
+        try:
+            from .interpreter import parse_workflow_text, validate_workflow
+            from .structured_loops import (
+                compile_structured_loop_plan,
+                normalize_structured_loop_validation_view,
+            )
+
+            source_yaml = row["source_yaml"]
+            max_jobs = row["max_live_codex_jobs"]
+            source_bytes = _validate_source_fields(source_yaml, max_jobs)
+            definition = parse_workflow_text(source_yaml)
+            plan = compile_structured_loop_plan(definition, strict_contract=contract)
+            if not plan.is_d5_revision:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            validation_view, validation_contract = normalize_structured_loop_validation_view(
+                definition,
+                plan,
+                contract,
+            )
+            validate_workflow(
+                validation_view,
+                codex_job_live=True,
+                max_live_codex_jobs=max_jobs,
+                strict_contract=validation_contract,
+            )
+            canonical = _canonical_json(definition)
+            source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+            canonical_sha256 = hashlib.sha256((canonical + "\n").encode("utf-8")).hexdigest()
+        except DefinitionError:
+            raise
+        except Exception:
+            raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
+        if (
+            row["source_sha256"] != source_sha256
+            or row["canonical_sha256"] != canonical_sha256
+            or type(row["revision"]) is not int
+            or not _is_canonical_uuid(row["definition_id"])
+            or not isinstance(row["created_at"], str)
+        ):
+            raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+        return DefinitionRevision(
+            definition_id=row["definition_id"],
+            revision=row["revision"],
+            source_yaml=source_yaml,
+            source_sha256=source_sha256,
+            canonical_sha256=canonical_sha256,
+            max_live_codex_jobs=max_jobs,
+            created_at=row["created_at"],
+            etag=_strong_etag(
+                row["definition_id"],
+                row["revision"],
+                source_sha256,
+                max_jobs,
+            ),
+            definition=definition,
         )
 
     def _insert_revision(

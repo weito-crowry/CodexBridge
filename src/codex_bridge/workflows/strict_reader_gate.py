@@ -234,6 +234,48 @@ def verify_strict_reserved_readonly(
         raise StrictReaderGateError() from None
 
 
+def _verify_strict_d5_isolated_reserved_readonly(
+    state_root: Path,
+    run_id: str,
+    manifest_bytes: bytes,
+    *,
+    expected_workflow_id: str,
+    expected_request_digest: str,
+    allowed_roots: tuple[str, ...],
+) -> StrictWorkflowSnapshotVerification:
+    """Verify a D5 snapshot for the private isolated executor only."""
+    try:
+        if type(manifest_bytes) is not bytes:
+            _fail()
+        if (
+            classify_readonly(
+                state_root,
+                run_id,
+                manifest_bytes,
+                expected_workflow_id=expected_workflow_id,
+                expected_request_digest=expected_request_digest,
+            )
+            is not RunFormatVersion.STRICT_V2
+        ):
+            _fail()
+        original_manifest = parse_strict_manifest_v2(manifest_bytes)
+        verification = StrictWorkflowSnapshotVerifier(
+            state_root,
+            allowed_roots,
+        ).verify_reserved_d5_isolated(run_id)
+        if (
+            verification.reservation_verified is not True
+            or verification.manifest != original_manifest
+            or verification.manifest.run_id != run_id
+            or verification.manifest.workflow_id != expected_workflow_id
+            or verification.manifest.request_digest != expected_request_digest
+        ):
+            _fail()
+        return verification
+    except Exception:
+        raise StrictReaderGateError() from None
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _VerifiedStrictReservation:
     reservation: StrictWorkflowRequestReservation = field(repr=False)
@@ -298,6 +340,45 @@ def _reserve_prepared_strict_run(
             manifest_bytes
         ):
             _fail()
+        return _VerifiedStrictReservation(reservation, verification)
+    except Exception:
+        raise StrictReaderGateError() from None
+
+
+def _reserve_d5_isolated_prepared_strict_run(
+    state_root: Path,
+    run_id: str,
+    *,
+    client_request_id: str,
+    allowed_roots: tuple[str, ...],
+) -> _VerifiedStrictReservation:
+    """Reserve a D5 fixture using the production request/binding stores."""
+    try:
+        store = StrictWorkflowRequestStore(state_root)
+        verifier = StrictWorkflowSnapshotVerifier(state_root, allowed_roots)
+        existing = store.read_binding(run_id)
+        if existing is None:
+            prepared = verifier.verify_pre_reservation_d5_isolated(run_id)
+            request = _request_input_from_manifest(prepared.manifest, client_request_id)
+            reservation = store.reserve_strict(request)
+        else:
+            manifest_bytes = _read_manifest_bytes(state_root, run_id)
+            manifest = parse_strict_manifest_v2(manifest_bytes)
+            request = _request_input_from_manifest(manifest, client_request_id)
+            if not _same_request(request, existing):
+                _fail()
+            reservation = existing
+        if not _same_request(request, reservation):
+            _fail()
+        manifest_bytes = _read_manifest_bytes(state_root, run_id)
+        verification = _verify_strict_d5_isolated_reserved_readonly(
+            state_root,
+            run_id,
+            manifest_bytes,
+            expected_workflow_id=request.workflow_id,
+            expected_request_digest=request.request_digest,
+            allowed_roots=allowed_roots,
+        )
         return _VerifiedStrictReservation(reservation, verification)
     except Exception:
         raise StrictReaderGateError() from None

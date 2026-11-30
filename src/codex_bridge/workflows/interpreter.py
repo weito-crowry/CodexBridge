@@ -6,6 +6,7 @@ import re
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -69,6 +70,16 @@ def validate_codex_job_prompt(prompt: object) -> str:
 class _ScopeResult:
     value: Any
     exited: bool = False
+
+
+class _StructuredLoopControlSignal(Exception):
+    """Internal control transfer consumed only by its planned D5 loop."""
+
+    def __init__(self, operation: str, target_loop_pointer: str, input_data: Any) -> None:
+        self.operation = operation
+        self.target_loop_pointer = target_loop_pointer
+        self.input_data = input_data
+        super().__init__(operation)
 
 
 @dataclass(frozen=True)
@@ -1412,6 +1423,64 @@ def _uses_strict_cbvars(value: Any, contract: CompiledContract) -> bool:
     return False
 
 
+def _contains_d5_cbvars_reference(expression: str) -> bool:
+    def scan(index: int, *, stop_at_closing_paren: bool = False) -> tuple[bool, int]:
+        in_string = False
+        escaped = False
+        parenthesis_depth = 0
+        while index < len(expression):
+            character = expression[index]
+            if in_string:
+                if escaped:
+                    if character == "(":
+                        found, end = scan(index + 1, stop_at_closing_paren=True)
+                        if found:
+                            return True, end
+                        index = end - 1
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == '"':
+                    in_string = False
+                index += 1
+                continue
+            if character == '"':
+                in_string = True
+            elif character == "#":
+                newline = expression.find("\n", index)
+                index = len(expression) if newline < 0 else newline
+            elif character == "(":
+                parenthesis_depth += 1
+            elif character == ")":
+                if stop_at_closing_paren and parenthesis_depth == 0:
+                    return False, index + 1
+                if parenthesis_depth:
+                    parenthesis_depth -= 1
+            elif expression.startswith("$cbvars", index):
+                end = index + len("$cbvars")
+                if end == len(expression) or not (
+                    expression[end].isalnum() or expression[end] == "_"
+                ):
+                    return True, end
+                index = end - 1
+            index += 1
+        return False, index
+
+    found, _end = scan(0)
+    return found
+
+
+def _contains_d5_cbvars_expression(value: Any) -> bool:
+    if isinstance(value, str):
+        expression = _optional_expression(value, "strict")
+        return expression is not None and _contains_d5_cbvars_reference(expression)
+    if isinstance(value, dict):
+        return any(_contains_d5_cbvars_expression(child) for child in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_d5_cbvars_expression(child) for child in value)
+    return False
+
+
 def _compile_required_expression(
     value: Any,
     path: str,
@@ -1643,17 +1712,55 @@ class Interpreter:
         max_live_codex_jobs: int = 1,
         observer: Callable[[_InterpreterEvent], None] | None = None,
         strict_variable_runtime: StrictWorkflowVariableRuntimeAdapter | None = None,
+        _structured_loop_plan: Any | None = None,
+        _strict_contract_override: CompiledContract | None = None,
     ) -> None:
-        validate_workflow(
-            definition,
-            codex_job_live=codex_job_live,
-            max_live_codex_jobs=max_live_codex_jobs,
-            strict_contract=(
-                strict_variable_runtime.compiled_contract
-                if strict_variable_runtime is not None
-                else None
-            ),
+        strict_contract = (
+            strict_variable_runtime.compiled_contract
+            if strict_variable_runtime is not None
+            else _strict_contract_override
         )
+        if _structured_loop_plan is None:
+            validate_workflow(
+                definition,
+                codex_job_live=codex_job_live,
+                max_live_codex_jobs=max_live_codex_jobs,
+                strict_contract=strict_contract,
+            )
+        else:
+            from .structured_loops import (
+                StructuredLoopError,
+                compile_structured_loop_plan,
+                normalize_structured_loop_validation_view,
+            )
+
+            if strict_contract is None:
+                raise OwsError("D5 internal execution requires a strict contract")
+            try:
+                compiled_plan = compile_structured_loop_plan(
+                    definition,
+                    strict_contract=strict_contract,
+                )
+            except StructuredLoopError:
+                raise OwsError("D5 internal execution plan is invalid") from None
+            if not compiled_plan.is_d5_revision or compiled_plan != _structured_loop_plan:
+                raise OwsError("D5 internal execution plan does not match the definition")
+            if (
+                strict_variable_runtime is not None
+                and strict_variable_runtime._scope_plan != compiled_plan
+            ):
+                raise OwsError("D5 internal runtime plan does not match the definition")
+            validation_view, validation_contract = normalize_structured_loop_validation_view(
+                definition,
+                compiled_plan,
+                strict_contract,
+            )
+            validate_workflow(
+                validation_view,
+                codex_job_live=codex_job_live,
+                max_live_codex_jobs=max_live_codex_jobs,
+                strict_contract=validation_contract,
+            )
         if strict_variable_runtime is not None:
             pinned = strict_variable_runtime.pinned_definition
             if pinned is None or canonical_json(definition) != canonical_json(pinned):
@@ -1666,6 +1773,18 @@ class Interpreter:
         self.max_live_codex_jobs = max_live_codex_jobs
         self.observer = observer
         self.strict_variable_runtime = strict_variable_runtime
+        self._structured_loop_plan = _structured_loop_plan
+        self._strict_contract_override = _strict_contract_override
+        self._d5_loops = (
+            {loop.node_pointer: loop for loop in _structured_loop_plan.loops}
+            if _structured_loop_plan is not None
+            else {}
+        )
+        self._d5_controls = (
+            {control.node_pointer: control for control in _structured_loop_plan.controls}
+            if _structured_loop_plan is not None
+            else {}
+        )
         self._task_count = 0
 
     def run(self, input_data: Any) -> Any:
@@ -1684,9 +1803,12 @@ class Interpreter:
                 strict_error_boundary=self.strict_variable_runtime is not None,
             )
         context = _WorkflowContext(workflow_input)
-        result = self._run_scope(
-            self.definition["do"], workflow_input, {}, context, "do", "/do", ()
-        ).value
+        try:
+            result = self._run_scope(
+                self.definition["do"], workflow_input, {}, context, "do", "/do", ()
+            ).value
+        except _StructuredLoopControlSignal:
+            raise OwsError("D5 loop control escaped its planned loop") from None
         workflow_output_config = self.definition.get("output", {})
         if "as" in workflow_output_config:
             output_variables: dict[str, Any] = {"context": context.value}
@@ -1701,7 +1823,9 @@ class Interpreter:
                 workflow_output_config["as"],
                 result,
                 output_variables,
-                strict_contract=self._strict_contract,
+                strict_contract=(
+                    None if self._structured_loop_plan is not None else self._strict_contract
+                ),
             )
         return result
 
@@ -1736,6 +1860,8 @@ class Interpreter:
             operation, _ = _task_action(task_name, task_spec)
             task_path = f"{scope_path}[{index}].{task_name}"
             node_id = f"{scope_node_pointer}/{index}/{_escape_node_pointer_segment(task_name)}"
+            d5_loop = self._d5_loops.get(node_id)
+            d5_control = self._d5_controls.get(node_id)
             self._observe(
                 _InterpreterEvent(
                     "task_started",
@@ -1750,6 +1876,12 @@ class Interpreter:
             input_config = task_spec.get("input", {})
             if "from" in input_config:
                 try:
+                    input_expression = self._rewrite_d5_value(
+                        node_id,
+                        "task_input",
+                        input_config["from"],
+                        task_input_variables,
+                    )
                     task_input_variables = self._strict_phase_variables(
                         task_input_variables,
                         input_config["from"],
@@ -1758,10 +1890,14 @@ class Interpreter:
                         iteration_vector,
                     )
                     task_input = evaluate_jq(
-                        input_config["from"],
+                        input_expression,
                         current,
                         task_input_variables,
-                        strict_contract=self._strict_contract,
+                        strict_contract=(
+                            None
+                            if self._structured_loop_plan is not None
+                            else self._strict_contract
+                        ),
                     )
                 except Exception:
                     self._observe(
@@ -1777,24 +1913,49 @@ class Interpreter:
             task_variables = dict(variables)
             task_variables["context"] = context.value
             task_variables["input"] = task_input
+            phase = "entry" if d5_loop is not None else "operation"
+            phase_expressions = (
+                self._d5_loop_entry_expressions(d5_loop)
+                if d5_loop is not None
+                else self._operation_jq_values(operation, task_spec)
+            )
             operation_variables = self._strict_phase_variables(
                 task_variables,
-                self._operation_jq_values(operation, task_spec),
+                phase_expressions,
                 node_id,
-                "operation",
+                phase,
                 iteration_vector,
             )
             try:
-                action_result = self._execute_step(
-                    task_path,
-                    task_name,
-                    operation,
-                    task_spec,
-                    task_input,
-                    operation_variables,
-                    node_id=node_id,
-                    iteration_vector=iteration_vector,
-                )
+                if d5_control is not None:
+                    raise _StructuredLoopControlSignal(
+                        d5_control.operation,
+                        d5_control.target_loop_pointer,
+                        task_input,
+                    )
+                if d5_loop is not None:
+                    action_result = self._run_d5_loop(
+                        d5_loop,
+                        task_spec,
+                        task_input,
+                        operation_variables,
+                        context,
+                        task_path,
+                        iteration_vector,
+                    )
+                else:
+                    action_result = self._execute_step(
+                        task_path,
+                        task_name,
+                        operation,
+                        task_spec,
+                        task_input,
+                        operation_variables,
+                        node_id=node_id,
+                        iteration_vector=iteration_vector,
+                    )
+            except _StructuredLoopControlSignal:
+                raise
             except Exception:
                 if self.step_runner is None and operation in {"set", "for", "switch"}:
                     self._observe(
@@ -1808,9 +1969,13 @@ class Interpreter:
                     )
                 raise
 
-            if operation == "do":
+            if d5_loop is not None:
+                raw_task_output = action_result
+            elif operation == "do":
                 child_scope_identity = f"{task_path}.do"
                 child_node_pointer = f"{node_id}/do"
+                if self._structured_loop_plan is not None:
+                    self._enter_d5_frame(node_id, "nested_do", "entry", iteration_vector)
                 self._observe(
                     _InterpreterEvent(
                         "scope_entered",
@@ -1819,15 +1984,35 @@ class Interpreter:
                         operation="do",
                     )
                 )
-                nested = self._run_scope(
-                    task_spec["do"],
-                    task_input,
-                    dict(variables),
-                    context,
-                    child_scope_identity,
-                    child_node_pointer,
-                    iteration_vector,
-                )
+                try:
+                    nested = self._run_scope(
+                        task_spec["do"],
+                        task_input,
+                        dict(variables),
+                        context,
+                        child_scope_identity,
+                        child_node_pointer,
+                        iteration_vector,
+                    )
+                except _StructuredLoopControlSignal:
+                    if self._structured_loop_plan is not None:
+                        self._close_d5_frame(
+                            node_id,
+                            "nested_do",
+                            "output",
+                            iteration_vector,
+                        )
+                    self._observe(
+                        _InterpreterEvent(
+                            "scope_exited",
+                            node_id=node_id,
+                            scope_identity=child_scope_identity,
+                            operation="do",
+                        )
+                    )
+                    raise
+                if self._structured_loop_plan is not None:
+                    self._close_d5_frame(node_id, "nested_do", "output", iteration_vector)
                 self._observe(
                     _InterpreterEvent(
                         "scope_exited",
@@ -1907,6 +2092,12 @@ class Interpreter:
                 raw_output_variables = dict(variables)
                 raw_output_variables.update({"context": context.value, "input": task_input})
                 try:
+                    output_expression = self._rewrite_d5_value(
+                        node_id,
+                        "output",
+                        output_config["as"],
+                        raw_output_variables,
+                    )
                     raw_output_variables = self._strict_phase_variables(
                         raw_output_variables,
                         output_config["as"],
@@ -1915,10 +2106,14 @@ class Interpreter:
                         iteration_vector,
                     )
                     transformed_task_output = evaluate_jq(
-                        output_config["as"],
+                        output_expression,
                         raw_task_output,
                         raw_output_variables,
-                        strict_contract=self._strict_contract,
+                        strict_contract=(
+                            None
+                            if self._structured_loop_plan is not None
+                            else self._strict_contract
+                        ),
                     )
                 except Exception:
                     self._observe(
@@ -1945,6 +2140,12 @@ class Interpreter:
                     }
                 )
                 try:
+                    export_expression = self._rewrite_d5_value(
+                        node_id,
+                        "export",
+                        export_config["as"],
+                        export_variables,
+                    )
                     export_variables = self._strict_phase_variables(
                         export_variables,
                         export_config["as"],
@@ -1953,10 +2154,14 @@ class Interpreter:
                         iteration_vector,
                     )
                     context.value = evaluate_jq(
-                        export_config["as"],
+                        export_expression,
                         transformed_task_output,
                         export_variables,
-                        strict_contract=self._strict_contract,
+                        strict_contract=(
+                            None
+                            if self._structured_loop_plan is not None
+                            else self._strict_contract
+                        ),
                     )
                 except Exception:
                     self._observe(
@@ -2019,6 +2224,462 @@ class Interpreter:
         return _ScopeResult(current)
 
     @staticmethod
+    def _d5_loop_entry_expressions(loop: Any) -> Any:
+        if loop.collection_expression is not None:
+            return loop.collection_expression
+        return loop.max_iterations if type(loop.max_iterations) is str else None
+
+    @staticmethod
+    def _d5_expression(value: str | None) -> str:
+        if type(value) is not str:
+            raise OwsError("D5 loop expression is unavailable")
+        return value if value.startswith("${") else "${" + value + "}"
+
+    def _rewrite_d5_value(
+        self,
+        node_id: str,
+        phase: str,
+        value: Any,
+        variables: Mapping[str, Any],
+    ) -> Any:
+        if self._structured_loop_plan is None or self._strict_contract is None:
+            return value
+        if type(value) is str and value.startswith("${") and value.endswith("}"):
+            from .structured_loops import rewrite_structured_loop_expression
+
+            try:
+                rewritten = rewrite_structured_loop_expression(
+                    self._structured_loop_plan,
+                    self._strict_contract,
+                    node_id,
+                    phase,
+                    value,
+                    variable_names=frozenset(variables),
+                )
+            except Exception:
+                raise OwsError("D5 workflow expression is invalid") from None
+            return "${" + rewritten + "}"
+        if type(value) is dict:
+            return {
+                key: self._rewrite_d5_value(node_id, phase, child, variables)
+                for key, child in value.items()
+            }
+        if type(value) is list:
+            return [self._rewrite_d5_value(node_id, phase, child, variables) for child in value]
+        return value
+
+    def _enter_d5_frame(
+        self,
+        node_id: str,
+        frame_kind: str,
+        phase: str,
+        iteration_vector: tuple[int, ...],
+    ) -> None:
+        if self.strict_variable_runtime is not None:
+            self.strict_variable_runtime.enter_scope_frame(
+                node_id,
+                frame_kind,
+                phase,
+                iteration_vector,
+                (
+                    None
+                    if self.strict_variable_runtime.has_durable_d5_checkpoint_provider
+                    else datetime.now(UTC)
+                ),
+            )
+
+    def _close_d5_frame(
+        self,
+        node_id: str,
+        frame_kind: str,
+        phase: str,
+        iteration_vector: tuple[int, ...],
+    ) -> None:
+        if self.strict_variable_runtime is not None:
+            self.strict_variable_runtime.close_scope_frame(
+                node_id,
+                frame_kind,
+                phase,
+                iteration_vector,
+                (
+                    None
+                    if self.strict_variable_runtime.has_durable_d5_checkpoint_provider
+                    else datetime.now(UTC)
+                ),
+            )
+
+    def _d5_checkpoint(self, action: str, *arguments: Any) -> Any:
+        adapter = self.strict_variable_runtime
+        if adapter is None or not adapter.has_durable_d5_checkpoint_provider:
+            return None
+        return adapter.run_d5_checkpoint(action, *arguments)
+
+    def _run_d5_loop(
+        self,
+        loop: Any,
+        task_spec: dict[str, Any],
+        task_input: Any,
+        entry_variables: dict[str, Any],
+        context: _WorkflowContext,
+        task_path: str,
+        iteration_vector: tuple[int, ...],
+    ) -> Any:
+        entry = self._d5_checkpoint(
+            "loop_entry",
+            loop.node_pointer,
+            iteration_vector,
+            task_input,
+            entry_variables,
+        )
+        if entry is None:
+            if loop.mode == "for":
+                expression = self._d5_expression(loop.rewritten_collection_expression)
+                collection = evaluate_jq(
+                    expression,
+                    task_input,
+                    entry_variables,
+                    strict_error_boundary=True,
+                )
+                if not isinstance(collection, list):
+                    raise OwsError("for.in must produce an array")
+                maximum: int | None = None
+            else:
+                maximum_value = loop.rewritten_max_iterations
+                if type(maximum_value) is int:
+                    maximum = maximum_value
+                else:
+                    try:
+                        maximum = evaluate_jq_single_result(
+                            self._d5_expression(maximum_value),
+                            task_input,
+                            entry_variables,
+                            strict_error_boundary=True,
+                        )
+                    except OwsError:
+                        raise OwsError(
+                            "structured loop max_iterations must produce exactly one "
+                            "positive integer"
+                        ) from None
+                if type(maximum) is not int or maximum <= 0:
+                    raise OwsError("structured loop max_iterations must be a positive integer")
+        else:
+            collection = entry.get("collection")
+            maximum = entry.get("maximum")
+            if loop.mode == "for":
+                if type(collection) is not list or maximum is not None:
+                    raise OwsError("D5 loop entry checkpoint is invalid")
+            elif collection is not None or type(maximum) is not int or maximum <= 0:
+                raise OwsError("D5 loop entry checkpoint is invalid")
+
+        self._enter_d5_frame(loop.node_pointer, "loop", "entry", iteration_vector)
+        try:
+            if loop.mode == "for":
+                outputs: list[Any] = []
+                if loop.each_name is None:
+                    raise OwsError("D5 For plan has no item variable")
+                assert isinstance(collection, list)
+                for ordinal, item in enumerate(collection):
+                    vector = iteration_vector + (ordinal,)
+                    body_variables = dict(entry_variables)
+                    body_variables[loop.each_name] = item
+                    body_variables[loop.at_name] = ordinal
+                    self._d5_checkpoint("iteration_start", loop.node_pointer, vector)
+                    self._enter_d5_frame(loop.node_pointer, "iteration", "body", vector)
+                    try:
+                        body = self._run_scope(
+                            task_spec["do"],
+                            task_input,
+                            body_variables,
+                            context,
+                            f"{task_path}.iteration[{ordinal}].do",
+                            f"{loop.node_pointer}/do",
+                            vector,
+                        )
+                    except _StructuredLoopControlSignal as signal:
+                        self._close_d5_frame(loop.node_pointer, "iteration", "body", vector)
+                        end = self._d5_checkpoint(
+                            "iteration_end",
+                            loop.node_pointer,
+                            vector,
+                            signal.input_data,
+                            signal.operation,
+                            signal.target_loop_pointer,
+                        )
+                        if signal.target_loop_pointer != loop.node_pointer:
+                            raise
+                        outputs.append(end["result"] if type(end) is dict else signal.input_data)
+                        if signal.operation == "break":
+                            break
+                        if signal.operation != "continue":
+                            raise OwsError("D5 loop control operation is invalid") from None
+                    else:
+                        self._close_d5_frame(loop.node_pointer, "iteration", "body", vector)
+                        end = self._d5_checkpoint(
+                            "iteration_end",
+                            loop.node_pointer,
+                            vector,
+                            body.value,
+                            "normal",
+                            loop.node_pointer,
+                        )
+                        outputs.append(end["result"] if type(end) is dict else body.value)
+                result: Any = outputs
+            elif loop.mode == "while":
+                assert isinstance(maximum, int)
+                result = self._run_d5_while(
+                    loop,
+                    task_spec,
+                    task_input,
+                    entry_variables,
+                    context,
+                    task_path,
+                    iteration_vector,
+                    maximum,
+                )
+            elif loop.mode == "repeat-until":
+                assert isinstance(maximum, int)
+                result = self._run_d5_repeat_until(
+                    loop,
+                    task_spec,
+                    task_input,
+                    entry_variables,
+                    context,
+                    task_path,
+                    iteration_vector,
+                    maximum,
+                )
+            else:
+                raise OwsError("D5 loop mode is invalid")
+        except _StructuredLoopControlSignal as signal:
+            self._close_d5_frame(loop.node_pointer, "loop", "output", iteration_vector)
+            self._d5_checkpoint(
+                "loop_exit",
+                loop.node_pointer,
+                iteration_vector,
+                None,
+                signal.operation,
+                signal.target_loop_pointer,
+            )
+            raise
+        self._close_d5_frame(loop.node_pointer, "loop", "output", iteration_vector)
+        exit_result = self._d5_checkpoint(
+            "loop_exit",
+            loop.node_pointer,
+            iteration_vector,
+            result,
+            "normal",
+            loop.node_pointer,
+        )
+        return exit_result["result"] if type(exit_result) is dict else result
+
+    def _evaluate_d5_condition(
+        self,
+        loop: Any,
+        phase: str,
+        candidate_input: Any,
+        variables: dict[str, Any],
+        iteration_vector: tuple[int, ...],
+    ) -> bool:
+        condition = self._d5_expression(loop.rewritten_condition)
+        condition_variables = self._strict_phase_variables(
+            variables,
+            condition,
+            loop.node_pointer,
+            phase,
+            iteration_vector,
+        )
+        try:
+            if self._structured_loop_plan is not None:
+                checkpoint = self._d5_checkpoint(
+                    "condition",
+                    phase,
+                    loop.node_pointer,
+                    iteration_vector,
+                    candidate_input,
+                    condition_variables,
+                )
+                if type(checkpoint) is dict:
+                    checkpoint_condition = checkpoint.get("condition")
+                    if type(checkpoint_condition) is bool:
+                        return checkpoint_condition
+            result = evaluate_jq_single_result(
+                condition,
+                candidate_input,
+                condition_variables,
+                strict_error_boundary=True,
+            )
+        except OwsError:
+            raise OwsError("structured loop condition must produce exactly one boolean") from None
+        if type(result) is not bool:
+            raise OwsError("structured loop condition must produce exactly one boolean")
+        return result
+
+    def _run_d5_while(
+        self,
+        loop: Any,
+        task_spec: dict[str, Any],
+        task_input: Any,
+        variables: dict[str, Any],
+        context: _WorkflowContext,
+        task_path: str,
+        iteration_vector: tuple[int, ...],
+        maximum: int,
+    ) -> dict[str, Any]:
+        last: Any = None
+        iterations = 0
+        condition_input = task_input
+        while True:
+            candidate_vector = iteration_vector + (iterations,)
+            condition_variables = dict(variables)
+            condition_variables.update(
+                {"context": context.value, "input": task_input, loop.at_name: iterations}
+            )
+            if not self._evaluate_d5_condition(
+                loop,
+                "condition_pre",
+                condition_input,
+                condition_variables,
+                candidate_vector,
+            ):
+                termination = "condition"
+                break
+            if iterations >= maximum:
+                termination = "limit"
+                break
+            vector = iteration_vector + (iterations,)
+            body_variables = dict(variables)
+            body_variables[loop.at_name] = iterations
+            self._d5_checkpoint("iteration_start", loop.node_pointer, vector)
+            self._enter_d5_frame(loop.node_pointer, "iteration", "body", vector)
+            try:
+                body = self._run_scope(
+                    task_spec["do"],
+                    task_input,
+                    body_variables,
+                    context,
+                    f"{task_path}.iteration[{iterations}].do",
+                    f"{loop.node_pointer}/do",
+                    vector,
+                )
+            except _StructuredLoopControlSignal as signal:
+                self._close_d5_frame(loop.node_pointer, "iteration", "body", vector)
+                end = self._d5_checkpoint(
+                    "iteration_end",
+                    loop.node_pointer,
+                    vector,
+                    signal.input_data,
+                    signal.operation,
+                    signal.target_loop_pointer,
+                )
+                if signal.target_loop_pointer != loop.node_pointer:
+                    raise
+                last = end["result"] if type(end) is dict else signal.input_data
+                iterations += 1
+                if signal.operation == "break":
+                    termination = "break"
+                    break
+                if signal.operation != "continue":
+                    raise OwsError("D5 loop control operation is invalid") from None
+            else:
+                self._close_d5_frame(loop.node_pointer, "iteration", "body", vector)
+                end = self._d5_checkpoint(
+                    "iteration_end",
+                    loop.node_pointer,
+                    vector,
+                    body.value,
+                    "normal",
+                    loop.node_pointer,
+                )
+                last = end["result"] if type(end) is dict else body.value
+                iterations += 1
+            condition_input = last
+        return {"iterations": iterations, "termination": termination, "last": last}
+
+    def _run_d5_repeat_until(
+        self,
+        loop: Any,
+        task_spec: dict[str, Any],
+        task_input: Any,
+        variables: dict[str, Any],
+        context: _WorkflowContext,
+        task_path: str,
+        iteration_vector: tuple[int, ...],
+        maximum: int,
+    ) -> dict[str, Any]:
+        last: Any = None
+        iterations = 0
+        while True:
+            completed_index = iterations
+            vector = iteration_vector + (completed_index,)
+            body_variables = dict(variables)
+            body_variables[loop.at_name] = completed_index
+            self._d5_checkpoint("iteration_start", loop.node_pointer, vector)
+            self._enter_d5_frame(loop.node_pointer, "iteration", "body", vector)
+            try:
+                body = self._run_scope(
+                    task_spec["do"],
+                    task_input,
+                    body_variables,
+                    context,
+                    f"{task_path}.iteration[{completed_index}].do",
+                    f"{loop.node_pointer}/do",
+                    vector,
+                )
+            except _StructuredLoopControlSignal as signal:
+                self._close_d5_frame(loop.node_pointer, "iteration", "body", vector)
+                end = self._d5_checkpoint(
+                    "iteration_end",
+                    loop.node_pointer,
+                    vector,
+                    signal.input_data,
+                    signal.operation,
+                    signal.target_loop_pointer,
+                )
+                if signal.target_loop_pointer != loop.node_pointer:
+                    raise
+                last = end["result"] if type(end) is dict else signal.input_data
+                iterations += 1
+                if signal.operation == "break":
+                    termination = "break"
+                    break
+                if signal.operation != "continue":
+                    raise OwsError("D5 loop control operation is invalid") from None
+            else:
+                self._close_d5_frame(loop.node_pointer, "iteration", "body", vector)
+                end = self._d5_checkpoint(
+                    "iteration_end",
+                    loop.node_pointer,
+                    vector,
+                    body.value,
+                    "normal",
+                    loop.node_pointer,
+                )
+                last = end["result"] if type(end) is dict else body.value
+                iterations += 1
+
+            condition_variables = dict(variables)
+            condition_variables.update(
+                {
+                    "context": context.value,
+                    "input": task_input,
+                    loop.at_name: completed_index,
+                }
+            )
+            if self._evaluate_d5_condition(
+                loop,
+                "condition_post",
+                last,
+                condition_variables,
+                vector,
+            ):
+                termination = "condition"
+                break
+            if iterations >= maximum:
+                termination = "limit"
+                break
+        return {"iterations": iterations, "termination": termination, "last": last}
+
+    @staticmethod
     def _switch_case_index(cases: list[dict[str, Any]], directive: str) -> int | None:
         matches = [
             case_index
@@ -2047,6 +2708,25 @@ class Interpreter:
         if operation == "call" and task_spec.get("call") == "codexbridge-variable":
             if self.strict_variable_runtime is None:
                 raise OwsError("codexbridge-variable requires a verified strict runtime")
+            if self._structured_loop_plan is not None:
+                evaluated = self._rewrite_d5_value(
+                    node_id,
+                    "operation",
+                    task_spec["with"],
+                    variables,
+                )
+                evaluated_arguments = _evaluate_set_value(
+                    evaluated,
+                    input_data,
+                    variables,
+                    strict_contract=None,
+                )
+                return self.strict_variable_runtime.execute_scoped_mutation(
+                    evaluated_arguments,
+                    node_id=node_id,
+                    phase="operation",
+                    iteration_vector=iteration_vector,
+                )
             evaluated_arguments = _evaluate_set_value(
                 task_spec["with"],
                 input_data,
@@ -2057,6 +2737,22 @@ class Interpreter:
                 evaluated_arguments,
                 node_id=node_id,
                 iteration_vector=iteration_vector,
+            )
+        if (
+            self._structured_loop_plan is not None
+            and self.strict_variable_runtime is not None
+            and self.strict_variable_runtime.has_durable_d5_checkpoint_provider
+        ):
+            return self._d5_checkpoint(
+                "task_action",
+                identity,
+                task_name,
+                operation,
+                task_spec,
+                input_data,
+                variables,
+                node_id,
+                iteration_vector,
             )
         if (
             self.strict_variable_runtime is not None
@@ -2081,6 +2777,22 @@ class Interpreter:
                 input_data,
                 variables,
             )
+        if self._structured_loop_plan is not None and operation in {"set", "switch"}:
+            task_spec = dict(task_spec)
+            expression_key = "set" if operation == "set" else "switch"
+            task_spec[expression_key] = self._rewrite_d5_value(
+                node_id,
+                "operation",
+                task_spec[expression_key],
+                variables,
+            )
+            return compute_task_action(
+                operation,
+                task_spec,
+                input_data,
+                variables,
+                strict_contract=None,
+            )
         return compute_task_action(
             operation,
             task_spec,
@@ -2091,9 +2803,9 @@ class Interpreter:
 
     @property
     def _strict_contract(self) -> CompiledContract | None:
-        if self.strict_variable_runtime is None:
-            return None
-        return self.strict_variable_runtime.compiled_contract
+        if self.strict_variable_runtime is not None:
+            return self.strict_variable_runtime.compiled_contract
+        return self._strict_contract_override
 
     def _strict_phase_variables(
         self,
@@ -2105,10 +2817,26 @@ class Interpreter:
     ) -> dict[str, Any]:
         contract = self._strict_contract
         adapter = self.strict_variable_runtime
-        if contract is None or adapter is None or not _uses_strict_cbvars(expressions, contract):
+        if contract is None:
             return variables
+        uses_cbvars = (
+            _contains_d5_cbvars_expression(expressions)
+            if self._structured_loop_plan is not None
+            else _uses_strict_cbvars(expressions, contract)
+        )
+        if not uses_cbvars:
+            return variables
+        if adapter is None:
+            raise OwsError("D5 variable projection requires a verified strict runtime")
         result = dict(variables)
-        result["cbvars"] = adapter.projection_for_phase(phase, node_id, iteration_vector)
+        if self._structured_loop_plan is not None:
+            result["cbvars"] = adapter.scoped_projection_for_phase(
+                phase,
+                node_id,
+                iteration_vector,
+            )
+        else:
+            result["cbvars"] = adapter.projection_for_phase(phase, node_id, iteration_vector)
         return result
 
     @staticmethod
