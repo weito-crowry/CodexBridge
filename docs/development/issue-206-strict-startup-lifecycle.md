@@ -65,3 +65,13 @@ PR #218後の新規実機試行で起動・capacity経路を通過し、workflow
 review thread `01a22a5f-a8da-7900-9f69-262c2f59f770`は、read-only diffを確認できていない理由でUNKNOWNを返し、activityにcommand実行はなかった。同じthreadの明示的補足turn `01a22a62-942f-7c20-bba8-42c7ab41761d`では、指定workspaceで`git diff -- src/bounds.py tests/test_bounds.py`を実行したactivity（開始・出力・exit 0）を確認し、`src/bounds.py`の`<`→`<=`一行変更とtest変更なしからreview `OK`を得た。この独立reviewは元Workflow/ledger/resultを変更せず、元runのCombined verdictやFAILを上書きしない。詳細は[D4-I1 recipe証跡](../workflow-design/phases/d4-i1-single-repair-recipe/README.md)を参照。
 
 原因はreview promptの「このread-only commandだけを使ってよい」という表現が実行義務を明確にしていなかったこと。recipeのreview promptに、判断前に指定diffを必ず実行・確認すること、実行失敗時は試行commandと安全な理由を示してUNKNOWNにすることを明記し、契約テストを追加した。JSON/schema・UNKNOWN伝播・read-only制約・model/timeout・Runtimeは変更していない。次のoperator試行はpull後に新しいfixture/definition/runで行う予定であり、今回は実機再試行なし。起動・capacity問題の突破は確認したが、以前のOwsErrorとの原因同一性は未確定。Issue #206は引き続きopen。
+
+## 2026-11-30 D4-I2 operational acceptance closeout
+
+PR #220後のdev `159647ac4910decb4202072b60fea6fb3901280f`で、operatorは新しいfixture・definition・runを使ったD4-I2第五実機試行を完了した。definition `60eab9d9-d8bd-43c8-bc28-41403f3c1d54` revision 1、workflow `581a1ac5-3ce7-4123-ad9f-b8533751e6ff`、run `run-0c8d3eb7236a48ee8066a045648dae0b`。operator報告は全13 checks PASS、独立post unittest 3/3 PASS。runtimeは90293c08相当で、今回のcloseoutは文書だけである。
+
+元のresult inspectionは`needs_reconciliation/strict_execution_uncertain`でSTOPPEDだった。後の限定read-only確認では同じrunが`succeeded`、DBOS `SUCCESS`、strict terminal `succeeded`、entry `completed` / exit 0、Bridge worker exit 0と投影された。operatorは同一runのGETで受入を再開し、追加POSTなしで13/13 PASSを報告した。STOPPED記録は元の証跡として保持し、成功結果で置き換えない。
+
+worker terminal書込03:17:59.388 UTCとentry `completed`03:18:00.141 UTCの間は約0.753秒であり、この間のresult inspectionなら一時的な`strict_execution_uncertain`投影を説明し得る。起動初期化中のDBOS status未確定も候補だが、STOPPED GETの時刻・応答本文がないため直接原因は未確定。旧`OwsError`との根本原因同一性も未確定である。SHM timestamp変化はread-only SQLite調査後に観測されたが、読取りとの因果は不明で、復元していない。
+
+受入checkの全項目、fixture diff/hash、Agent thread/turn、review commandの直接activity確認とoperator報告の区分、旧STOPPED・supplemental review履歴、残件は[D4-I3 acceptance evidence](../workflow-design/phases/D4-I3-acceptance-evidence.md)に記録する。#221はfollow-up、D4 rewind incompleteと中断したisolated fake-provider DBOS testは未解決のまま維持する。Issue #206の原因調査を完了扱いにはしない。
