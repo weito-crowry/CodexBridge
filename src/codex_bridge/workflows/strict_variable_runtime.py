@@ -268,54 +268,15 @@ class StrictWorkflowVariableRuntimeAdapter:
         *,
         allowed_roots: tuple[str, ...],
     ) -> StrictWorkflowVariableRuntimeAdapter:
-        """Verify a pinned D5 reservation through the private isolated reader."""
-        try:
-            from .strict_reader_gate import _verify_strict_d5_isolated_reserved_readonly
-            from .structured_loops import compile_structured_loop_plan
-
-            manifest_bytes = _read_manifest_bytes(Path(state_root), run_id)
-            claim = parse_strict_manifest_v2(manifest_bytes)
-            verified = _verify_strict_d5_isolated_reserved_readonly(
-                Path(state_root),
-                run_id,
-                manifest_bytes,
-                expected_workflow_id=claim.workflow_id,
-                expected_request_digest=claim.request_digest,
-                allowed_roots=allowed_roots,
-            )
-            definition = verified._definition
-            if (
-                verified.reservation_verified is not True
-                or definition is None
-                or definition.contract is None
-                or type(verified._normalized_input) is not dict
-            ):
-                raise StrictVariableRuntimeError("strict_variable_run_invalid")
-            plan = compile_structured_loop_plan(
-                definition.definition,
-                strict_contract=definition.contract,
-            )
-            if not plan.is_d5_revision:
-                raise StrictVariableRuntimeError("strict_variable_run_invalid")
-            run_binding = _run_binding_input(verified.manifest)
-            store = StrictWorkflowVariableMutationStore(
-                Path(state_root) / run_id,
-                run_binding,
-                definition.contract,
-            )
-            return cls(
-                Path(state_root) / run_id,
-                definition.contract,
-                store,
-                normalized_input=verified._normalized_input,
-                verified_manifest=verified.manifest,
-                pinned_definition=definition.definition,
-                scope_plan=plan,
-            )
-        except StrictVariableRuntimeError:
-            raise
-        except Exception:
-            raise StrictVariableRuntimeError("strict_variable_run_invalid") from None
+        """Compatibility wrapper that requires a D5 plan from the standard reader."""
+        adapter = cls.from_manifest_claim(
+            state_root,
+            run_id,
+            allowed_roots=allowed_roots,
+        )
+        if adapter._scope_plan is None:
+            raise StrictVariableRuntimeError("strict_variable_run_invalid")
+        return adapter
 
     @classmethod
     def _from_reserved_manifest_bytes(
@@ -350,6 +311,16 @@ class StrictWorkflowVariableRuntimeAdapter:
                 normalized_input = verified._normalized_input
                 if type(normalized_input) is not dict:
                     raise StrictVariableRuntimeError("strict_variable_run_invalid")
+                from .structured_loops import compile_structured_loop_plan
+
+                compiled_plan = compile_structured_loop_plan(
+                    definition.definition,
+                    strict_contract=definition.contract,
+                )
+                verified_scope_plan = compiled_plan if compiled_plan.is_d5_revision else None
+                if scope_plan is not None and scope_plan != verified_scope_plan:
+                    raise StrictVariableRuntimeError("strict_variable_run_invalid")
+                scope_plan = verified_scope_plan
                 run_binding = _run_binding_input(verified.manifest)
             with _startup_measure("strict_variable_mutation_store_construct"):
                 store = StrictWorkflowVariableMutationStore(

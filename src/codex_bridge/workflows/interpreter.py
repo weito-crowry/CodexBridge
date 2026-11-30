@@ -161,6 +161,67 @@ def validate_workflow(
     max_live_codex_jobs: int = 1,
     strict_contract: CompiledContract | None = None,
 ) -> None:
+    if strict_contract is not None and type(definition) is dict:
+        from .structured_loops import (
+            StructuredLoopError,
+            _has_d5_syntax,
+            compile_structured_loop_plan,
+            normalize_structured_loop_validation_view,
+        )
+
+        tasks = definition.get("do")
+        has_d5_syntax = False
+        if type(tasks) is list:
+            try:
+                has_d5_syntax = _has_d5_syntax(tasks)
+            except (StructuredLoopError, AttributeError, RecursionError, StopIteration, TypeError):
+                # Leave malformed task trees to the established subset validator.
+                pass
+        if has_d5_syntax:
+            try:
+                plan = compile_structured_loop_plan(
+                    definition,
+                    strict_contract=strict_contract,
+                )
+                if not plan.is_d5_revision:
+                    raise StructuredLoopError("strict_contract_required")
+                if plan.agent_calls:
+                    if max_live_codex_jobs != 1:
+                        raise OwsError("codexbridge-agent requires max_live_codex_jobs=1 sentinel")
+                    validation_view, validation_contract = (
+                        normalize_structured_loop_validation_view(
+                            definition,
+                            plan,
+                            strict_contract,
+                        )
+                    )
+                    _validate_d5_agent_validation_view(
+                        definition,
+                        plan,
+                        validation_view,
+                        strict_contract,
+                        validation_contract,
+                        schema_path=schema_path,
+                    )
+                else:
+                    validation_view, validation_contract = (
+                        normalize_structured_loop_validation_view(
+                            definition,
+                            plan,
+                            strict_contract,
+                        )
+                    )
+                    _validate_subset(
+                        validation_view,
+                        codex_job_live=codex_job_live,
+                        max_live_codex_jobs=max_live_codex_jobs,
+                        strict_contract=validation_contract,
+                    )
+                    validate_official_schema(validation_view, schema_path=schema_path)
+                return
+            except StructuredLoopError:
+                raise OwsError("D5 structured loop validation failed") from None
+
     _validate_subset(
         definition,
         codex_job_live=codex_job_live,
@@ -168,6 +229,10 @@ def validate_workflow(
         strict_contract=strict_contract,
     )
     validate_official_schema(definition, schema_path=schema_path)
+    if strict_contract is not None and any(
+        variable.get("owner_scope") != "workflow" for variable in strict_contract.variables
+    ):
+        raise OwsError("non-root variable declarations require an explicit D5 marker")
 
 
 def _validate_d5_agent_validation_view(
@@ -176,6 +241,8 @@ def _validate_d5_agent_validation_view(
     validation_view: Any,
     original_contract: CompiledContract,
     validation_contract: CompiledContract,
+    *,
+    schema_path: Path | Traversable | None = None,
 ) -> None:
     """Validate a normalized D5 view with permission for its pinned Agent calls only."""
     from .structured_loops import (
@@ -292,7 +359,7 @@ def _validate_d5_agent_validation_view(
         strict_contract=validation_contract,
         _d5_agent_call_pointers=frozenset(allowed_agent_pointers),
     )
-    validate_official_schema(validation_view)
+    validate_official_schema(validation_view, schema_path=schema_path)
 
 
 def _validate_dataflow_config(

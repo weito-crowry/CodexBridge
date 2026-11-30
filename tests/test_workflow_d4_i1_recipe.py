@@ -429,8 +429,6 @@ def test_d4_worker_diagnostic_tolerates_lifecycle_change_and_reports_binding_fai
         run_id: str,
         request: Any,
         definition: Any,
-        *,
-        d5_isolated: bool = False,
     ) -> None:
         nonlocal confirmation_count
         confirmation_count += 1
@@ -448,7 +446,6 @@ def test_d4_worker_diagnostic_tolerates_lifecycle_change_and_reports_binding_fai
             run_id,
             request,
             definition,
-            d5_isolated=d5_isolated,
         )
 
     monkeypatch.setattr(

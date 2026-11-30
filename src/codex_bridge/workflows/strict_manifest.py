@@ -288,11 +288,7 @@ class StrictWorkflowSnapshotWriter:
             created_text = _format_utc_timestamp(created_at)
 
             definitions = StrictWorkflowDefinitionStore(root)
-            definition = (
-                definitions.get_d5_isolated(definition_id, definition_revision)
-                if _d5_isolated
-                else definitions.get(definition_id, definition_revision)
-            )
+            definition = definitions.get(definition_id, definition_revision)
             if not _is_strict_definition(definition):
                 _raise_snapshot_error()
             contract = definition.contract
@@ -311,18 +307,7 @@ class StrictWorkflowSnapshotWriter:
                 definition_id,
                 definition_revision,
             )
-            if _d5_isolated:
-                if contract is None:
-                    _raise_snapshot_error()
-                normalized_value = normalize_input(contract, verified_input.normalized_input)
-                if (
-                    canonical_json(normalized_value)
-                    != canonical_json(verified_input.normalized_input)
-                    or sha256_json(normalized_value) != verified_input.normalized_input_sha256
-                ):
-                    _raise_snapshot_error()
-            else:
-                normalized_value = normalize_input(contract, verified_input.normalized_input)
+            normalized_value = normalize_input(contract, verified_input.normalized_input)
             supplied_input_json = canonical_json(verified_input.normalized_input)
             normalized_input_json = canonical_json(normalized_value)
             normalized_input_sha256 = sha256_json(normalized_value)
@@ -458,47 +443,8 @@ class StrictWorkflowSnapshotVerifier:
             _raise_snapshot_error()
 
     def verify_pre_reservation_d5_isolated(self, run_id: str) -> StrictWorkflowSnapshotVerification:
-        """Verify a D5 snapshot only for the explicit private executor path."""
-        try:
-            root = _resolve_state_root(self._state_root)
-            checked = _verify_snapshot_files(
-                root,
-                self._allowed_roots,
-                run_id,
-                d5_isolated=True,
-            )
-            _ensure_variable_store_boundary(checked.run_directory)
-            normalized = StrictWorkflowBindingVerifier(root).normalize_for_definition(
-                checked.manifest.definition_id,
-                checked.manifest.definition_revision,
-                checked.input_value,
-                _d5_isolated=True,
-            )
-            if (
-                canonical_json(normalized.normalized_input) != canonical_json(checked.input_value)
-                or normalized.normalized_input_sha256 != checked.manifest.normalized_input_sha256
-            ):
-                _raise_snapshot_error()
-            info = _inspect_initial_variable_store(
-                checked.run_directory,
-                checked.manifest,
-                _parse_manifest_timestamp(checked.manifest.created_at),
-            )
-            if info.frame_count != 1 or info.variable_state_count != 0:
-                _raise_snapshot_error()
-            return StrictWorkflowSnapshotVerification(
-                manifest=checked.manifest,
-                reservation_verified=False,
-                mutation_count=0,
-                frame_count=info.frame_count,
-                state_count=info.variable_state_count,
-                _definition=checked.definition,
-                _normalized_input=normalized.normalized_input,
-            )
-        except StrictWorkflowSnapshotError:
-            raise
-        except Exception:
-            _raise_snapshot_error()
+        """Compatibility wrapper over the ordinary prepared-snapshot reader."""
+        return self.verify_pre_reservation(run_id)
 
     def verify_reserved(self, run_id: str) -> StrictWorkflowSnapshotVerification:
         """Verify the v2 snapshot against I3 reservation and I4 ledger reads."""
@@ -569,66 +515,8 @@ class StrictWorkflowSnapshotVerifier:
             _raise_snapshot_error()
 
     def verify_reserved_d5_isolated(self, run_id: str) -> StrictWorkflowSnapshotVerification:
-        """Verify D5 against the ordinary reservation and variable ledgers."""
-        try:
-            root = _resolve_state_root(self._state_root)
-            _validate_run_id(run_id)
-            reservation = StrictWorkflowRequestStore(root).read_binding(run_id)
-            if reservation is None:
-                _raise_snapshot_error()
-            checked = _verify_snapshot_files(
-                root,
-                self._allowed_roots,
-                run_id,
-                d5_isolated=True,
-            )
-            manifest = checked.manifest
-            _check_reservation_matches_manifest(reservation, manifest)
-            binding = StrictWorkflowBindingVerifier(root).verify_normalized_input(
-                run_id,
-                checked.input_value,
-                expected_workflow_id=manifest.workflow_id,
-                expected_request_digest=manifest.request_digest,
-                _d5_isolated=True,
-            )
-            _check_binding_metadata_matches_manifest(binding, manifest)
-            definition = checked.definition
-            if not _is_strict_definition(definition) or definition.contract is None:
-                _raise_snapshot_error()
-            _ensure_variable_store_boundary(checked.run_directory)
-            ledger = StrictWorkflowVariableMutationStore(
-                checked.run_directory,
-                _run_binding_input(manifest),
-                definition.contract,
-            ).inspect_ledger()
-            if ledger.run_id != run_id:
-                _raise_snapshot_error()
-            if ledger.mutation_count == 0:
-                if ledger.state_count != 0 or ledger.frame_count < 1:
-                    _raise_snapshot_error()
-                if ledger.frame_count == 1:
-                    info = _inspect_initial_variable_store(
-                        checked.run_directory,
-                        manifest,
-                        _parse_manifest_timestamp(manifest.created_at),
-                    )
-                    if info.frame_count != 1 or info.variable_state_count != 0:
-                        _raise_snapshot_error()
-            elif ledger.state_count < 1:
-                _raise_snapshot_error()
-            return StrictWorkflowSnapshotVerification(
-                manifest=manifest,
-                reservation_verified=True,
-                mutation_count=ledger.mutation_count,
-                frame_count=ledger.frame_count,
-                state_count=ledger.state_count,
-                _definition=definition,
-                _normalized_input=checked.input_value,
-            )
-        except StrictWorkflowSnapshotError:
-            raise
-        except Exception:
-            _raise_snapshot_error()
+        """Compatibility wrapper over the ordinary reserved-snapshot reader."""
+        return self.verify_reserved(run_id)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -646,8 +534,6 @@ def _verify_snapshot_files(
     state_root: Path,
     allowed_roots: tuple[str, ...],
     run_id: str,
-    *,
-    d5_isolated: bool = False,
 ) -> _CheckedSnapshot:
     _validate_run_id(run_id)
     run_directory = _resolve_run_directory(state_root, run_id, create=False)
@@ -683,11 +569,7 @@ def _verify_snapshot_files(
         _raise_snapshot_error()
 
     definitions = StrictWorkflowDefinitionStore(state_root)
-    definition = (
-        definitions.get_d5_isolated(manifest.definition_id, manifest.definition_revision)
-        if d5_isolated
-        else definitions.get(manifest.definition_id, manifest.definition_revision)
-    )
+    definition = definitions.get(manifest.definition_id, manifest.definition_revision)
     if not _is_strict_definition(definition):
         _raise_snapshot_error()
     contract = definition.contract
