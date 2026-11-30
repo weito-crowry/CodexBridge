@@ -27,6 +27,7 @@
 | [D2: 汎用Agent呼び出し・埋め込みプロンプト](phases/D2-agent-nodes.md) | DRAFT（formal design。I0-I6実装とoperational main pathは留保付き受入済み） | 汎用実行方針、Provider契約、永続実行、互換境界、実装工程案 |
 | [D3: 判定・レビューの合成](phases/D3-judgment-review.md) | DRAFT（formal design。isolated composition scopeを留保付き受入。実機D3合成・D4未実施） | Machine/Agent/Combined判定、review合成とI3受入証跡 |
 | [D4: 単一修正・検証・受入の縦断実証](phases/D4-single-repair-vertical.md) | DRAFT（formal design。I1資材を使ったI2 current operational scopeは13/13 PASS、I3文書closeout済み） | D1/D2/D3既存wireの合成、test実行Agent、判定・review、[I1保存recipeとoperator手順](phases/d4-i1-single-repair-recipe/README.md) |
+| [D5-I0: 構造化ループ・scope実行契約](phases/D5-I0-structured-loop-runtime-contract.md) | DRAFT（詳細設計。未実装） | For/While/Repeat-Until、Break/Continue、frame、DBOS回復、Agent反復、I1–I6実装計画 |
 
 ## Phase一覧
 
@@ -38,7 +39,7 @@
 | D2 | 汎用エージェント呼び出し・埋め込みプロンプト | **DRAFT（formal design。I0-I6実装とoperational main pathは留保付き受入済み）** |
 | D3 | 機械判定・エージェント判定・レビュー | **DRAFT（formal design。isolated composition scopeを留保付き受入。実機D3合成・D4未実施）** |
 | D4 | 単一Issue相当の修正要求・1回修正・実test検証・review・受入の縦断実証 | **DRAFT（formal design。I1資材を用いたI2 operational acceptance 13/13 PASS、I3文書closeout済み）** |
-| D5 | While / Repeat-Until / Break / Continue、有界反復 | **PLANNED** |
+| D5 | While / Repeat-Until / Break / Continue、有界反復 | **DRAFT（I0詳細設計作成。実装・受入未完了）** |
 | D6 | サブWorkflow呼び出し・親子永続化・引数戻り値 | **PLANNED** |
 | D7 | 複数Issue For・Git連携・結果集計 | **PLANNED** |
 | D8 | GUI編集・実行表示・MCP管理拡充 | **PLANNED** |
