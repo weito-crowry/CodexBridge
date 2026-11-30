@@ -152,6 +152,8 @@ class StrictWorkflowSnapshotVerification:
     manifest: StrictWorkflowManifestV2 = field(repr=False)
     reservation_verified: bool = field(repr=False)
     mutation_count: int = field(repr=False)
+    frame_count: int | None = field(default=None, repr=False)
+    state_count: int | None = field(default=None, repr=False)
     _definition: StrictDefinitionRevision | None = field(default=None, repr=False, compare=False)
     _normalized_input: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
@@ -429,6 +431,8 @@ class StrictWorkflowSnapshotVerifier:
                 manifest=checked.manifest,
                 reservation_verified=False,
                 mutation_count=0,
+                frame_count=info.frame_count,
+                state_count=info.variable_state_count,
                 _definition=checked.definition,
                 _normalized_input=normalized.normalized_input,
             )
@@ -495,6 +499,8 @@ class StrictWorkflowSnapshotVerifier:
                 manifest=manifest,
                 reservation_verified=True,
                 mutation_count=ledger.mutation_count,
+                frame_count=ledger.frame_count,
+                state_count=ledger.state_count,
                 _definition=checked.definition,
                 _normalized_input=checked.input_value,
             )

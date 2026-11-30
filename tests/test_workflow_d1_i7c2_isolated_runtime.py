@@ -586,7 +586,7 @@ async def test_strict_saved_readiness_failure_records_spawned_worker_without_ret
         calls.append("spawn")
         return object()
 
-    async def fail_readiness(_row: Any) -> str:
+    async def fail_readiness(_row: Any, **_kwargs: Any) -> str:
         raise RuntimeError("readiness secret marker")
 
     monkeypatch.setattr(manager, "start_worker", record_spawn)
@@ -639,7 +639,7 @@ async def test_opted_in_service_runs_reserved_v2_replays_and_worker_recovers(
     }
     try:
         started = await service.start_saved_workflow(**arguments)
-        assert started.status in {"running", "succeeded"}
+        assert started.status in {"starting", "running", "succeeded"}
         assert not (state_root / started.run_id / "startup-diagnostic.json").exists()
         for _ in range(100):
             current = await service.get_workflow(started.workflow_id)
