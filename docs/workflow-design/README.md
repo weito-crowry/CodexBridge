@@ -27,7 +27,6 @@
 | [D2: 汎用Agent呼び出し・埋め込みプロンプト](phases/D2-agent-nodes.md) | DRAFT（formal design。I0-I6実装とoperational main pathは留保付き受入済み） | 汎用実行方針、Provider契約、永続実行、互換境界、実装工程案 |
 | [D3: 判定・レビューの合成](phases/D3-judgment-review.md) | DRAFT（formal design。isolated composition scopeを留保付き受入。実機D3合成・D4未実施） | Machine/Agent/Combined判定、review合成とI3受入証跡 |
 | [D4: 単一修正・検証・受入の縦断実証](phases/D4-single-repair-vertical.md) | DRAFT（formal design。I1資材を使ったI2 current operational scopeは13/13 PASS、I3文書closeout済み） | D1/D2/D3既存wireの合成、test実行Agent、判定・review、[I1保存recipeとoperator手順](phases/d4-i1-single-repair-recipe/README.md) |
-
 | [D5-I0: 構造化ループ・scope実行契約](phases/D5-I0-structured-loop-runtime-contract.md) | DRAFT（詳細設計。未実装） | For/While/Repeat-Until、Break/Continue、frame、DBOS回復、Agent反復、I1–I6実装計画 |
 
 ## Phase一覧
