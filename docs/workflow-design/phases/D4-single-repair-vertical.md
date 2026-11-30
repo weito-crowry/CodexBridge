@@ -1,6 +1,6 @@
 # D4-I0: 単一修正・検証・受入の縦断実証
 
-- **文書状態:** DRAFT（D4-I0設計。D4-I1 recipe/fixtureの隔離実装・検証記録を含む。I2実機実証とI3 closeoutは未実施）
+- **文書状態:** DRAFT（formal D4-I0 design。D4-I1 recipe/fixtureの隔離記録と、限定されたD4-I2 operational acceptance 13/13 PASS、D4-I3文書closeoutを含む）
 - **基準:** D4-I0設計時 dev / 855802db894db0bf3baeb4f2fd61308bffe6b43c。D4-I1実装branchのbaseはdev / 9bf68b53e806e8578a0cb77ede3136e0963d42c9。
 - **対象:** D4-I0設計と承認済みD4-I1の保存recipe・専用fixture・隔離検証。提示済みChatGPT方針の再承認は求めない。
 - **前提:** [基本仕様](../requirements.md)の最上位設計原則。PolicyはWorkflow、MechanismはCodexBridge。
@@ -140,8 +140,8 @@ CodexBridgeがWorkflow内でtest commandを機械実行し、そのOS exit code�
 | --- | --- | --- |
 | I0 | 本DRAFTとREADMEのphase status更新。既存wire照合のみ | DRAFT文書、参照先、境界、受入matrix、I1〜I3条件を記録。実装・試験・実環境操作なし。 |
 | I1 | 保存Workflow/contract/fixture準備、隔離Fake Provider + 実DBOS検証 | 正常、test NG、不確定、repair失敗時の後段skip、JSON違反、元結果保持、Machine/review/Combined、明示model/effortを検証。fixture schemaと実test baseline/postを別々に確認。必要最小限の既存runtime回帰を行い、既知の失敗を成功扱いしない。 |
-| I2 | operatorによる許可root内fixture作成、baseline、saved run一回、独立post-test/diff、metadata readback | 実機でD3合成を初確認する。Workflow/Agent IDsと終了状態を記録。必要な場合は既存Console tokenをPowerShellのsecure promptへ手入力し、tokenをAIや証跡へ渡さない。 |
-| I3 | closeoutとD5 handoff | PASS/FAIL/SKIP/UNKNOWN/NOT_RUNを区別し、実証範囲・未達・証跡・次phase依存を記録する。D5反復を先取りしない。 |
+| I2 | operatorによる許可root内fixture作成、baseline、saved run一回、独立post-test/diff、metadata readback | 2026-11-30の記録対象runでoperator報告の13/13 checks PASS。Workflow/Agent IDsとstatus、baseline/post、独立post-test、diff/hashを[D4-I3 evidence](D4-I3-acceptance-evidence.md)に記録。過去のSTOPPED attemptも別証跡として保持する。 |
+| I3 | closeoutとD5 handoff | 2026-11-30に文書closeoutを完了。受入範囲、証跡の出所、限界、残件を[D4-I3 evidence](D4-I3-acceptance-evidence.md)に記録。D5 structured loopは未着手。 |
 
 ### 8.1 D4-I1 artifacts and evidence
 
@@ -152,6 +152,8 @@ I0ではI1〜I3を実行しない。実機実行は後続I2のみとする。D4-
 ## 9. 継承する未解決証跡と非目標
 
 [D2-I6B live acceptance](D2-I6B-live-acceptance-evidence.md)と[D3-I3 closeout](D3-I3-acceptance-evidence.md)の既存結果は再調査せず、その記録のまま継承する。D3-I3のI1/I2一括は81 PASS / 1 FAIL、I2 regressionは459 PASS / 2 SKIP / 1 FAIL、D2-I6-A inherited full suiteは4,280 PASS / 24 SKIP / 1 FAIL。startup不安定性のroot causeは未確定で、[Issue #206](https://github.com/weito-crowry/CodexBridge/issues/206)も解消済みとは扱わない。D4の新しい不確定runは同じ失敗を無視して成功に変えない。
+
+上記のD3-I3/D2-I6B記録とD4-I0時点の境界は履歴として維持する。D4-I2第五実機試行の現在の運用受入statusは13/13 PASSで、最初のSTOPPED観測を隠さず、後続の同一run read-only確認と分けて記録した。詳細は[2026-11-30 D4-I3 evidence](D4-I3-acceptance-evidence.md)を参照する。startup不安定性と過去`OwsError`のroot causeは未確定で、Issue #206自体を解消済みとは扱わない。
 
 D4-I0の非目標:
 
@@ -172,3 +174,11 @@ D4-I0の非目標:
 startup調査では、Bridge側のrun-local `startup-diagnostic.json` を最初に確認し、stage/exception class/reasonとworker config write/spawn状態を読む。workerが起動した後の失敗は、既存の厳密3-key契約を持つ `worker-entry-status.json` に加え、run-local `worker-startup-diagnostic-<launch-id>.json` を確認する。launch IDは検証済みworker configの `worker-shutdown-<32-hex>.request` 名から対応付ける。launch IDが使えない場合の診断名は `worker-startup-diagnostic.json`。
 
 worker診断JSON version 1は `run_id`、`mode`、`launch_id`、failureの `stage`、`exception_class`、許可list内の `reason_code`、必要な場合の `errno` / `winerror`、最大8件のpackage相対 `file/function/line` を含み、最大4 KiBで排他的に作成する。例外message、locals、argv/config/env、token、prompt/answer、絶対pathは保存しない。worker entry config/manifest/strict binding/classification/workspace・environment/Agent binding、worker main arguments/run-directory/startup/shutdown path、strict adapter/Agent ledger/process identity/identity write/bootstrap/DBOS configure・launch/workflow startまでの起動段階を示す。workflow started後の実行時失敗はstartup診断へ混ぜない。診断write失敗はworkerの元の結果や `worker-entry-status.json` 契約を変えず、成功起動ではworker診断を作らない。
+
+## 11. D4-I3: 2026-11-30 operational acceptance closeout
+
+D4-I2は対象runについてoperator報告の13/13 checks PASSと独立post-test 3/3 PASSを得た。これは現行D4 operational scopeの受入記録であり、formal D4 design statusはDRAFTのまま維持する。I2/I3の全証跡、original STOPPEDと同一runのresume結果、証跡の出所および限界は[D4-I3 acceptance evidence](D4-I3-acceptance-evidence.md)を参照する。
+
+同一runは最初のresult inspectionで`needs_reconciliation/strict_execution_uncertain`としてSTOPPEDだったが、後のread-only確認では`succeeded`を投影し、operatorが新規POSTなしで同一runのGETから受入を再開した。二つの結果は別証跡として残す。terminal書込からentry `completed`までの約0.753秒窓などが一時的projectionを説明し得るが、STOPPED GETの時刻がないため直接原因は未確定である。過去のstrict startup `OwsError`との根本原因同一性も未確定であり、Issue #221はfollow-upとしてopen、D4 rewind incompleteと中断したisolated fake-provider DBOS testも未解決のまま維持する。
+
+このcloseoutでRuntime、保存definition/contract、test、実Bridge、既存runを変更・再実行していない。D5 structured loop以降は未着手であり、D7のGitHub実連携・PR/mergeはD4 scope外である。

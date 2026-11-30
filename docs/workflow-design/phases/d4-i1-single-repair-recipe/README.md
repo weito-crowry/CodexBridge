@@ -2,7 +2,7 @@
 
 ## 状態と資材
 
-formal design statusはDRAFTのままです。このrecipeは承認済みD4-I1仕様に沿って既存D1/D2/D3 wireを合成します。新しいruntime、command runner、adapter、DB、flag、APIを追加しません。I2の実Bridge・実Codex runとI3 closeoutは未実施です。
+formal design statusはDRAFTのままです。このrecipeは承認済みD4-I1仕様に沿って既存D1/D2/D3 wireを合成します。新しいruntime、command runner、adapter、DB、flag、APIを追加しません。D4-I2は2026-11-30の限定実機runでoperator報告の13/13 checks PASSと独立post-test 3/3 PASSを得て、D4-I3文書closeoutを記録しました。詳細は[D4-I3 acceptance evidence](../D4-I3-acceptance-evidence.md)を参照してください。formal designや一般的なproduction rolloutの承認を意味しません。
 
 | 資材 | 内容 |
 | --- | --- |
@@ -11,7 +11,7 @@ formal design statusはDRAFTのままです。このrecipeは承認済みD4-I1�
 | [input.example.json](input.example.json) | fixture、command、許可変更、各Agentのmodel/effort/timeoutを指定する入力例 |
 | [fixture-seed](fixture-seed/) | 製品source/test treeから独立したPython標準ライブラリfixture |
 | [test_workflow_d4_i1_recipe.py](../../../../tests/test_workflow_d4_i1_recipe.py) | 保存YAML/contract、式、fixture、隔離DBOS/Fake Providerを検証 |
-| [D4設計・I1証跡](../D4-single-repair-vertical.md) | formal DRAFT、既存wire境界、I1-I3のphase記録 |
+| [D4設計・I1/I2/I3証跡](../D4-single-repair-vertical.md) | formal DRAFT、既存wire境界、phase記録 |
 
 DefinitionはD1 strict repositoryのvalidate/register/normalize経路を通します。Input rootとすべてのnested objectで`additionalProperties`を明示し、入力全体を`input_snapshot`へ保存します。`repair_state`、`repair_gate`、`verification_state`、`machine_result`、`review_state`、`combined_result`はそれぞれworkflow-scopeの型付き変数です。Agentの`timeout_seconds`は`null`または正整数です。
 
@@ -253,3 +253,9 @@ operator報告とChatGPTが直接確認したactivityでは、base HEAD `90293c0
 修正・検証・reviewのthread/turnは、repair `01a22a5d-ae5c-70a1-8b32-adc34bf5d32d` / `01a22a5d-b103-7132-b84d-fb97ab569f86`、verification `01a22a5e-ace3-7923-b440-2d7e30e39713` / `01a22a5e-aecb-77e1-81cc-9760d291430a`、review `01a22a5f-a8da-7900-9f69-262c2f59f770` / `01a22a5f-acc2-7562-9602-1c20e7ad48f2`です。review promptがコマンド実行を明確に要求せず「使ってよい」と任意に読めたため、次のoperator試行に備え、指定diffを必ず実行して出力を独立評価すること、実行失敗時は試行コマンドと安全な理由を示してUNKNOWNを返すことを明記しました。read-only範囲、禁止操作、JSON version 1、UNKNOWN規則、bindings/model/timeout、Combined propagationは維持しています。
 
 これはdefinition/docs/testだけの変更で、Runtime変更やBridge再起動は不要です。次回はoperatorがpull後、同一scriptから新しいfixture・definition・runでfull acceptanceを実施する予定で、今回は再試行していません。起動・capacityの実機経路は突破しましたが、旧OwsErrorとの根本原因同一性は未確定です。以前中断した隔離fake-provider試験も未確定のままで、Issue #206は開いたままです。
+
+## 2026-11-30 D4-I2 fifth trial: 13/13 operational acceptance
+
+上記の「次回」計画はその後の履歴です。operatorはPR #220後のdev `159647ac4910decb4202072b60fea6fb3901280f`で、別fixtureと新規definition/runを使って5回目の実機試行を完了しました。definition `60eab9d9-d8bd-43c8-bc28-41403f3c1d54` revision 1、workflow `581a1ac5-3ce7-4123-ad9f-b8533751e6ff`、run `run-0c8d3eb7236a48ee8066a045648dae0b`です。workflowは`succeeded`、operator報告で13/13 checks、独立unittest 3/3がPASSです。fixtureは`src/bounds.py`の`<`から`<=`への変更のみで、test hashはbaselineと一致しました。
+
+元のresult inspection STOPPED記録は削除・上書きしません。同じrunをread-onlyで再確認してoperatorが受入を再開し、resume POSTは0回でした。元STOPPEDの直接原因はGET時刻がないため未確定です。全13項目、実機・直接activityの証跡区分、時系列、未解決事項は[D4-I3 acceptance evidence](../D4-I3-acceptance-evidence.md)を参照してください。recipe definition/contract、fixture seed、testsおよびRuntimeはこのcloseoutで変更していません。
