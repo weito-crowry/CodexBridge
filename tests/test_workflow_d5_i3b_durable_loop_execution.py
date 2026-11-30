@@ -511,6 +511,19 @@ def test_closed_frame_enter_and_close_replay_are_readonly_and_keep_initial_once(
     assert replayed_close == closed
     assert adapter._store.inspect_ledger().mutation_count == 1
 
+    conflicting_checkpoint = checkpoint(closed)
+    conflicting_checkpoint["closed_at"] = None
+    with pytest.raises(StrictVariableRuntimeError) as error:
+        adapter.verify_scope_frame_checkpoint(
+            "frame_close",
+            outer_pointer,
+            "loop",
+            "output",
+            (),
+            conflicting_checkpoint,
+        )
+    assert error.value.reason_code == "strict_variable_needs_reconciliation"
+
 
 def test_committed_root_and_local_mutations_replay_without_duplicate_keys(
     tmp_path: Path,
