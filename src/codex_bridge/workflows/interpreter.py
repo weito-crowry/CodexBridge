@@ -2074,3 +2074,21 @@ class Interpreter:
                 if isinstance(case_spec, dict) and "when" in case_spec
             ]
         return None
+
+
+def _execute_structured_loop_plan_for_tests(
+    definition: dict[str, Any],
+    input_data: Any,
+    *,
+    strict_contract: CompiledContract,
+    max_tasks: int = 10_000,
+) -> Any:
+    """Run the isolated D5 test plan without wiring it into a Workflow entrypoint."""
+    from .structured_loop_executor import execute_structured_loop_plan_for_tests
+
+    return execute_structured_loop_plan_for_tests(
+        definition,
+        input_data,
+        strict_contract=strict_contract,
+        max_tasks=max_tasks,
+    )
