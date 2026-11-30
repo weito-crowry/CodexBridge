@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import sqlite3
@@ -18,21 +17,16 @@ import yaml
 from dbos import DBOS, SetWorkflowID
 
 from codex_bridge.workflows.contracts import DRAFT_2020_12, compile_contract
-from codex_bridge.workflows.definitions import DefinitionValidation, _utc_now
 from codex_bridge.workflows.interpreter import Interpreter, OwsError, validate_workflow
 from codex_bridge.workflows.strict_binding import (
     StrictWorkflowBindingVerifier,
 )
 from codex_bridge.workflows.strict_definitions import (
-    DefinitionRepositoryUnavailable,
     StrictWorkflowDefinitionStore,
-    _contract_binding,
-    _strict_etag,
-    _strict_mutation_digest,
 )
 from codex_bridge.workflows.strict_executor import _execute_d5_isolated_ows_workflow
 from codex_bridge.workflows.strict_manifest import StrictWorkflowSnapshotWriter
-from codex_bridge.workflows.strict_reader_gate import _reserve_d5_isolated_prepared_strict_run
+from codex_bridge.workflows.strict_reader_gate import _reserve_prepared_strict_run
 from codex_bridge.workflows.strict_requests import StrictWorkflowRequestStore
 from codex_bridge.workflows.strict_variable_mutations import StrictWorkflowVariableMutationStore
 from codex_bridge.workflows.strict_variable_runtime import (
@@ -192,12 +186,10 @@ def _reserved_d5_run(
     contract_value: dict[str, Any] | None = None,
     input_data: Any = None,
 ) -> tuple[Path, str, str, tuple[str, ...]]:
+    from codex_bridge.workflows.agent_ledger import AgentInvocationLedger
+    from codex_bridge.workflows.agent_runtime import canonical_agent_target_context
     from codex_bridge.workflows.definition_contract import compile_definition_contract
-    from codex_bridge.workflows.definitions import _canonical_json, _validate_source_fields
-    from codex_bridge.workflows.structured_loops import (
-        compile_structured_loop_plan,
-        normalize_structured_loop_validation_view,
-    )
+    from codex_bridge.workflows.strict_variable_runtime import checkpoint_identity_from_manifest
 
     definition = definition or {
         "document": {
@@ -271,23 +263,6 @@ def _reserved_d5_run(
     compiled_contract = compile_definition_contract(raw_contract)
     plan = compile_structured_loop_plan(definition, strict_contract=compiled_contract)
     assert plan.is_d5_revision
-    validation_view, validation_contract = normalize_structured_loop_validation_view(
-        definition,
-        plan,
-        compiled_contract,
-    )
-    if plan.agent_calls:
-        from codex_bridge.workflows.interpreter import _validate_d5_agent_validation_view
-
-        _validate_d5_agent_validation_view(
-            definition,
-            plan,
-            validation_view,
-            compiled_contract,
-            validation_contract,
-        )
-    else:
-        validate_workflow(validation_view, strict_contract=validation_contract)
 
     state_root = tmp_path / "state"
     workspace = tmp_path / "workspace"
@@ -299,91 +274,28 @@ def _reserved_d5_run(
     store.initialize_new_database()
 
     source_yaml = yaml.safe_dump(definition, sort_keys=False, allow_unicode=True)
-    source_bytes = _validate_source_fields(source_yaml, 1)
-    source_sha256 = hashlib.sha256(source_bytes).hexdigest()
-    canonical_sha256 = hashlib.sha256((_canonical_json(definition) + "\n").encode()).hexdigest()
-    validated = DefinitionValidation(
+    saved = store.create(
+        mutation_request_id=f"d5-i4b-create-{uuid4().hex}",
         source_yaml=source_yaml,
-        definition=definition,
-        source_sha256=source_sha256,
-        canonical_sha256=canonical_sha256,
         max_live_codex_jobs=1,
-        contract_version=1,
-        contract_sha256=compiled_contract.contract_sha256,
+        contract=raw_contract,
     )
-    definition_id = str(uuid4())
     workflow_id = str(uuid4())
     run_id = "run-" + uuid4().hex
-    created_at = _utc_now()
-    contract_sha256, binding_digest = _contract_binding(
-        definition_id,
-        1,
-        source_sha256,
-        canonical_sha256,
-        1,
-        compiled_contract,
-    )
-    etag = _strict_etag(
-        definition_id,
-        1,
-        source_sha256,
-        canonical_sha256,
-        1,
-        contract_sha256,
-        binding_digest,
-    )
-    request_digest = _strict_mutation_digest(
-        operation="create",
-        definition_id=None,
-        expected_revision=None,
-        source_yaml=source_yaml,
-        max_live_codex_jobs=1,
-        contract=compiled_contract,
-    )
-    with store._write_transaction() as connection:
-        connection.execute(
-            "INSERT INTO workflow_definitions VALUES (?, 1, ?, ?)",
-            (definition_id, created_at, created_at),
-        )
-        store._insert_revision(connection, definition_id, 1, validated, created_at)
-        store._insert_contract(
-            connection,
-            definition_id,
-            1,
-            compiled_contract,
-            contract_sha256,
-            binding_digest,
-            created_at,
-        )
-        store._insert_mutation(
-            connection,
-            f"d5-i3b-{uuid4().hex}",
-            "create",
-            request_digest,
-            definition_id,
-            1,
-            etag,
-            created_at,
-        )
-
-    if plan.agent_calls:
-        store.get_d5_isolated(definition_id, 1)
-
     normalization = StrictWorkflowBindingVerifier(state_root).normalize_for_definition(
-        definition_id,
-        1,
+        saved.definition_id,
+        saved.revision,
         {} if input_data is None else input_data,
-        _d5_isolated=True,
     )
     run_directory = state_root / run_id
     run_directory.mkdir()
     binding = StrictWorkflowRunBindingInput(
         run_id=run_id,
         workflow_id=workflow_id,
-        definition_id=definition_id,
-        definition_revision=1,
-        contract_sha256=contract_sha256,
-        binding_digest=binding_digest,
+        definition_id=saved.definition_id,
+        definition_revision=saved.revision,
+        contract_sha256=saved.contract_sha256,
+        binding_digest=saved.binding_digest,
         normalized_input_sha256=normalization.normalized_input_sha256,
         created_at=_CREATED_AT,
     )
@@ -391,29 +303,40 @@ def _reserved_d5_run(
     manifest = StrictWorkflowSnapshotWriter(state_root, allowed_roots).prepare_snapshot(
         workflow_id=workflow_id,
         run_id=run_id,
-        definition_id=definition_id,
-        definition_revision=1,
+        definition_id=saved.definition_id,
+        definition_revision=saved.revision,
         workspace_root=allowed_roots[0],
         normalized_input=normalization,
         created_at=_CREATED_AT,
-        _d5_isolated=True,
     )
-    _reserve_d5_isolated_prepared_strict_run(
+    if plan.agent_calls:
+        AgentInvocationLedger.initialize_new_database(
+            run_directory,
+            checkpoint_identity_from_manifest(manifest),
+            canonical_agent_target_context(18001, allowed_roots[0]),
+        )
+    reserved = _reserve_prepared_strict_run(
         state_root,
         run_id,
         client_request_id=f"d5-i3b-{uuid4().hex}",
         allowed_roots=allowed_roots,
     )
-    assert manifest.workflow_id == workflow_id
-    with pytest.raises(DefinitionRepositoryUnavailable):
-        store.get(definition_id, 1)
-    with pytest.raises(StrictVariableRuntimeError):
-        StrictWorkflowVariableRuntimeAdapter.from_manifest_claim(
-            state_root,
-            run_id,
-            allowed_roots=allowed_roots,
-        )
+    assert reserved.verification.manifest == manifest
+    assert store.get(saved.definition_id, saved.revision) == saved
+    adapter = StrictWorkflowVariableRuntimeAdapter.from_manifest_claim(
+        state_root,
+        run_id,
+        allowed_roots=allowed_roots,
+    )
+    assert adapter._scope_plan == plan
     return state_root, run_id, workflow_id, allowed_roots
+
+
+def test_public_strict_validator_accepts_marked_d5_pure_workflow() -> None:
+    with pytest.raises(OwsError):
+        validate_workflow(_definition())
+
+    validate_workflow(_definition(), strict_contract=_contract(variables=[]))
 
 
 def test_condition_projection_uses_full_candidate_vector_without_iteration_frame(

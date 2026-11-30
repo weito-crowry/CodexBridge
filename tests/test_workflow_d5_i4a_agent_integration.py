@@ -6,10 +6,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from dbos import DBOS, SetWorkflowID
 
 from codex_bridge.workflows.contracts import DRAFT_2020_12, compile_contract
 from codex_bridge.workflows.interpreter import OwsError, validate_workflow
+from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
 from codex_bridge.workflows.structured_loops import (
     compile_structured_loop_plan,
     normalize_structured_loop_validation_view,
@@ -424,6 +426,51 @@ def test_legacy_d2_agent_remains_rejected_inside_markerless_for() -> None:
         validate_workflow(definition, strict_contract=_contract())
 
 
+def test_public_strict_validator_accepts_marked_d5_agent_under_for() -> None:
+    definition = _definition()
+    definition["do"][0]["issues"]["do"][0]["agent"]["with"] = _agent_wire()
+
+    validate_workflow(definition, strict_contract=_contract())
+
+
+def test_marked_d5_agent_uses_common_definition_store_revision_and_etag_paths(
+    tmp_path: Path,
+) -> None:
+    store = StrictWorkflowDefinitionStore(tmp_path / "state")
+    store.initialize_new_database()
+    first_definition = _definition()
+    first_definition["do"][0]["issues"]["do"][0]["agent"]["with"] = _agent_wire()
+    first_source = yaml.safe_dump(first_definition, sort_keys=False)
+    first = store.create(
+        mutation_request_id="d5-i4b-agent-create-0001",
+        source_yaml=first_source,
+        max_live_codex_jobs=1,
+        contract=_contract_value(),
+    )
+
+    second_definition = deepcopy(first_definition)
+    second_definition["document"]["name"] = "d5-i4b-agent-revision-two"
+    second_source = yaml.safe_dump(second_definition, sort_keys=False)
+    second = store.update(
+        definition_id=first.definition_id,
+        expected_revision=1,
+        mutation_request_id="d5-i4b-agent-update-0001",
+        source_yaml=second_source,
+        max_live_codex_jobs=1,
+        contract=_contract_value(),
+    )
+
+    assert second.revision == 2
+    assert store.get(first.definition_id, 1) == first
+    assert store.get(first.definition_id, 2) == second
+    assert store.revision_for_etag(first.definition_id, first.etag) == 1
+    assert store.revision_for_etag(first.definition_id, second.etag) == 2
+    listed = store.list().items
+    assert len(listed) == 1
+    assert listed[0].latest_revision == 2
+    assert listed[0].etag == second.etag
+
+
 def test_d5_isolated_reader_revalidates_pinned_agent_plan(tmp_path: Any) -> None:
     from codex_bridge.workflows.strict_variable_runtime import (
         StrictWorkflowVariableRuntimeAdapter,
@@ -486,7 +533,7 @@ def test_pure_d5_executor_still_rejects_agent_plan(tmp_path: Any) -> None:
 def test_pure_d5_dbos_execution_routes_planned_continue_through_interpreter(
     tmp_path: Path,
 ) -> None:
-    from codex_bridge.workflows.strict_executor import _execute_d5_isolated_ows_workflow
+    from codex_bridge.workflows.strict_executor import execute_strict_ows_workflow
     from codex_bridge.workflows.strict_variable_runtime import (
         StrictWorkflowVariableRuntimeAdapter,
     )
@@ -542,10 +589,11 @@ def test_pure_d5_dbos_execution_routes_planned_continue_through_interpreter(
         DBOS.launch()
         with SetWorkflowID(workflow_id):
             handle = DBOS.start_workflow(
-                _execute_d5_isolated_ows_workflow,
+                execute_strict_ows_workflow,
                 run_id,
                 str(state_root),
                 list(allowed_roots),
+                "isolated",
             )
         result = handle.get_result()
         assert result["status"] == "succeeded"
@@ -873,14 +921,13 @@ def test_isolated_dbos_agent_repeat_until_runs_vectors_and_recovers_without_repo
     from codex_bridge.workflows import strict_executor
     from codex_bridge.workflows.agent_contracts import ProviderRegistry
     from codex_bridge.workflows.agent_executor import AgentInvocationExecutor
-    from codex_bridge.workflows.agent_ledger import AgentInvocationLedger
     from codex_bridge.workflows.agent_runtime import (
         canonical_agent_target_context,
         open_agent_ledger_for_manifest,
     )
     from codex_bridge.workflows.strict_executor import (
         StrictWorkflowExecutionError,
-        _execute_d5_isolated_agent_ows_workflow,
+        execute_strict_ows_workflow,
     )
     from codex_bridge.workflows.strict_variable_runtime import (
         StrictWorkflowVariableRuntimeAdapter,
@@ -895,7 +942,7 @@ def test_isolated_dbos_agent_repeat_until_runs_vectors_and_recovers_without_repo
         contract_value=_review_contract_value(),
         input_data=issue_data,
     )
-    adapter = StrictWorkflowVariableRuntimeAdapter.from_d5_isolated_manifest_claim(
+    adapter = StrictWorkflowVariableRuntimeAdapter.from_manifest_claim(
         state_root,
         run_id,
         allowed_roots=allowed_roots,
@@ -911,10 +958,10 @@ def test_isolated_dbos_agent_repeat_until_runs_vectors_and_recovers_without_repo
     )
     monkeypatch.setenv("CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED", "1")
     monkeypatch.setenv("CODEXBRIDGE_WORKFLOW_BRIDGE_PORT", "18001")
-    AgentInvocationLedger.initialize_new_database(
+    open_agent_ledger_for_manifest(
         state_root / run_id,
-        adapter.checkpoint_identity,
-        context,
+        adapter._verified_manifest,
+        expected_port=18001,
     )
 
     original_executor = AgentInvocationExecutor
@@ -940,10 +987,11 @@ def test_isolated_dbos_agent_repeat_until_runs_vectors_and_recovers_without_repo
         DBOS.launch()
         with SetWorkflowID(workflow_id):
             handle = DBOS.start_workflow(
-                _execute_d5_isolated_agent_ows_workflow,
+                execute_strict_ows_workflow,
                 run_id,
                 str(state_root),
                 list(allowed_roots),
+                "authorized_agent",
             )
         with pytest.raises(StrictWorkflowExecutionError) as failed:
             handle.get_result()

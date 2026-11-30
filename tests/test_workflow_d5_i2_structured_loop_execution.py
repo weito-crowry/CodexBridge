@@ -802,7 +802,7 @@ def test_internal_path_refuses_local_variable_frames_and_cbvars_projection() -> 
         _run(variable_definition, {}, strict_contract=root_contract)
 
 
-def test_normal_workflow_validator_still_rejects_d5_definition() -> None:
+def test_normal_workflow_validator_requires_strict_contract_for_d5_definition() -> None:
     definition = _definition(
         [
             {
@@ -817,7 +817,8 @@ def test_normal_workflow_validator_still_rejects_d5_definition() -> None:
     )
 
     with pytest.raises(OwsError):
-        validate_workflow(definition, strict_contract=_contract())
+        validate_workflow(definition)
+    validate_workflow(definition, strict_contract=_contract())
 
 
 def test_legacy_interpreter_for_and_named_directives_keep_existing_behavior() -> None:

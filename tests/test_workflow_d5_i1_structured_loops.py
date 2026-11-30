@@ -586,7 +586,7 @@ def test_rejects_legacy_job_call_in_d5_revision(target: str) -> None:
         _compile(definition, _contract())
 
 
-def test_official_schema_accepts_real_d5_wire_while_existing_validator_still_rejects_it() -> None:
+def test_official_schema_and_public_strict_validator_accept_d5_wire() -> None:
     definition = _definition(
         [
             {
@@ -604,7 +604,8 @@ def test_official_schema_accepts_real_d5_wire_while_existing_validator_still_rej
 
     validate_official_schema(definition)
     with pytest.raises(OwsError):
-        validate_workflow(definition, strict_contract=_contract())
+        validate_workflow(definition)
+    validate_workflow(definition, strict_contract=_contract())
 
 
 def test_existing_validator_keeps_d1_d2_for_and_legacy_paths_unchanged() -> None:
@@ -640,8 +641,20 @@ def test_existing_validator_keeps_d1_d2_for_and_legacy_paths_unchanged() -> None
             }
         ]
     )
+    validate_workflow(marked_agent_for, strict_contract=contract)
+
+    markerless_agent_for = _definition(
+        [
+            {
+                "loop": {
+                    "for": {"in": "${ .items }"},
+                    "do": [_agent_task()],
+                }
+            }
+        ]
+    )
     with pytest.raises(OwsError, match="may not be nested under for"):
-        validate_workflow(marked_agent_for, strict_contract=contract)
+        validate_workflow(markerless_agent_for, strict_contract=contract)
 
     old_for = _definition(
         [

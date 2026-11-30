@@ -332,13 +332,15 @@ def _verified_d5_adapter(
             or any(type(root) is not str for root in allowed_roots)
         ):
             raise StrictWorkflowExecutionError("strict_execution_uncertain")
-        adapter = StrictWorkflowVariableRuntimeAdapter.from_d5_isolated_manifest_claim(
+        adapter = StrictWorkflowVariableRuntimeAdapter.from_manifest_claim(
             Path(state_root),
             run_id,
             allowed_roots=tuple(allowed_roots),
         )
         if (
-            dict(expected_identity) != adapter.checkpoint_identity
+            adapter._scope_plan is None
+            or not adapter._scope_plan.is_d5_revision
+            or dict(expected_identity) != adapter.checkpoint_identity
             or _d5_plan_sha256(adapter) != expected_plan_sha256
         ):
             raise StrictWorkflowExecutionError("strict_execution_uncertain")
@@ -2156,7 +2158,7 @@ def _execute_d5_isolated_ows_workflow(
 ) -> dict[str, Any]:
     """Execute one verified pure D5 run through the private SQLite DBOS path."""
     try:
-        adapter = StrictWorkflowVariableRuntimeAdapter.from_d5_isolated_manifest_claim(
+        adapter = StrictWorkflowVariableRuntimeAdapter.from_manifest_claim(
             Path(state_root),
             run_id,
             allowed_roots=tuple(allowed_roots),
@@ -2185,7 +2187,7 @@ def _execute_d5_isolated_agent_ows_workflow(
 ) -> dict[str, Any]:
     """Execute a verified isolated D5 Agent run through the existing ledger path."""
     try:
-        adapter = StrictWorkflowVariableRuntimeAdapter.from_d5_isolated_manifest_claim(
+        adapter = StrictWorkflowVariableRuntimeAdapter.from_manifest_claim(
             Path(state_root),
             run_id,
             allowed_roots=tuple(allowed_roots),
@@ -2222,13 +2224,26 @@ def execute_strict_ows_workflow(
         definition = adapter.pinned_definition
         if definition is None:
             raise StrictWorkflowExecutionError("strict_execution_uncertain")
-        _strict_task_map(definition, execution_mode=execution_mode)
+        d5_plan = adapter._scope_plan
+        if d5_plan is not None:
+            if execution_mode == "authorized_codex":
+                raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+        else:
+            _strict_task_map(definition, execution_mode=execution_mode)
         workflow_id = DBOS.workflow_id
         if (
             type(workflow_id) is not str
             or workflow_id != adapter.checkpoint_identity["workflow_id"]
         ):
             raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        if d5_plan is not None:
+            return _execute_verified_d5_run(
+                adapter,
+                state_root=state_root,
+                run_id=run_id,
+                allowed_roots=allowed_roots,
+                d5_agent_mode=execution_mode == "authorized_agent",
+            )
         return _execute_verified_run(
             adapter,
             state_root=state_root,
