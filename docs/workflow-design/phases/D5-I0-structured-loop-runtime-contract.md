@@ -128,5 +128,6 @@ Agent invoke/observe/wait/interruptのidentity算法、MAYBE_SENT、receipt、re
 ## 7. 受入・残事項
 
 各sliceの対象pytest、Ruff check/format check、関連mypy/compileall。I4–I6で関連既存D1–D4/legacy回帰と全体suite。実行できない項目はNOT_RUN/理由。特にDBOS crash matrixはloop entry、condition、frame enter/close commit直後、mutation commit直後、Agent prepare/dispatch/receipt直後、iteration_end前後を隔離環境で検証する。意図したdistinct vectorの操作とreplayの同一vectorを区別する。
+I3-Cで実施したpure loopの限定DBOS再生とrun-local ledger再開の実測は [D5-I3C recovery evidence](D5-I3C-recovery-evidence.md) に記録する。この限定受入は本書のformal statusを変更せず、引き続きDRAFTとする。
 D5 recipeは修正Agent・検証Agent・独立review・combined判定をD4から再利用。NG reviewをloop scopeへ明示保存、OK/UNKNOWNはそれぞれ業務結果を明示保存してBreak。UNKNOWNで新規修正を起動しない。上限はWorkflow指定、終了後REJECTEDへの変換もrecipe。実機でNGを制御するためのfixture/プロンプト設計はI5で確定し、test書換えを禁止、実機受入では自然な偶発NGだけに依存しない。Agent model/effort/回数はWorkflow指定。
-既存resource guardの具体的上限、DBOS checkpointの性能、旧readerの全入口、実機再起動後の回復は対応sliceで実測する。現時点ではコード調査と仕様決定のみで、テスト実行なし。#206/#221とD4 rewind残件は記録を維持し、D5開始を阻害しない。
+既存resource guardの具体的上限、DBOS checkpointの性能、旧readerの全入口、運用Bridge再起動後の回復は対応sliceで実測する。#206/#221とD4 rewind残件は記録を維持し、D5開始を阻害しない。
