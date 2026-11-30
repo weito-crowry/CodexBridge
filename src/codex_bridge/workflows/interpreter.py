@@ -2314,6 +2314,43 @@ class Interpreter:
             return None
         return adapter.run_d5_checkpoint(action, *arguments)
 
+    def _has_durable_d5_checkpoint_provider(self) -> bool:
+        adapter = self.strict_variable_runtime
+        return adapter is not None and adapter.has_durable_d5_checkpoint_provider
+
+    @staticmethod
+    def _require_d5_checkpoint(
+        action: str,
+        checkpoint: Any,
+        expected_fields: set[str],
+        expected_values: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if type(checkpoint) is not dict or set(checkpoint) != expected_fields:
+            raise OwsError(f"D5 {action} checkpoint is invalid")
+        for key, expected in (expected_values or {}).items():
+            if canonical_json(checkpoint[key]) != canonical_json(expected):
+                raise OwsError(f"D5 {action} checkpoint is invalid")
+        return checkpoint
+
+    def _require_d5_control_checkpoint(
+        self,
+        action: str,
+        checkpoint: Any,
+        expected_result: Any,
+        expected_control: str,
+        expected_target: str,
+    ) -> dict[str, Any]:
+        return self._require_d5_checkpoint(
+            action,
+            checkpoint,
+            {"result", "control", "target_loop_pointer"},
+            {
+                "result": expected_result,
+                "control": expected_control,
+                "target_loop_pointer": expected_target,
+            },
+        )
+
     def _run_d5_loop(
         self,
         loop: Any,
@@ -2331,7 +2368,22 @@ class Interpreter:
             task_input,
             entry_variables,
         )
-        if entry is None:
+        collection: Any = None
+        maximum: Any = None
+        if self._has_durable_d5_checkpoint_provider():
+            entry = self._require_d5_checkpoint(
+                "loop entry",
+                entry,
+                {"collection", "maximum"},
+            )
+            collection = entry.get("collection")
+            maximum = entry.get("maximum")
+            if loop.mode == "for":
+                if type(collection) is not list or maximum is not None:
+                    raise OwsError("D5 loop entry checkpoint is invalid")
+            elif collection is not None or type(maximum) is not int or maximum <= 0:
+                raise OwsError("D5 loop entry checkpoint is invalid")
+        else:
             if loop.mode == "for":
                 expression = self._d5_expression(loop.rewritten_collection_expression)
                 collection = evaluate_jq(
@@ -2342,7 +2394,7 @@ class Interpreter:
                 )
                 if not isinstance(collection, list):
                     raise OwsError("for.in must produce an array")
-                maximum: int | None = None
+                maximum = None
             else:
                 maximum_value = loop.rewritten_max_iterations
                 if type(maximum_value) is int:
@@ -2362,14 +2414,6 @@ class Interpreter:
                         ) from None
                 if type(maximum) is not int or maximum <= 0:
                     raise OwsError("structured loop max_iterations must be a positive integer")
-        else:
-            collection = entry.get("collection")
-            maximum = entry.get("maximum")
-            if loop.mode == "for":
-                if type(collection) is not list or maximum is not None:
-                    raise OwsError("D5 loop entry checkpoint is invalid")
-            elif collection is not None or type(maximum) is not int or maximum <= 0:
-                raise OwsError("D5 loop entry checkpoint is invalid")
 
         self._enter_d5_frame(loop.node_pointer, "loop", "entry", iteration_vector)
         try:
@@ -2383,7 +2427,16 @@ class Interpreter:
                     body_variables = dict(entry_variables)
                     body_variables[loop.each_name] = item
                     body_variables[loop.at_name] = ordinal
-                    self._d5_checkpoint("iteration_start", loop.node_pointer, vector)
+                    iteration_start = self._d5_checkpoint(
+                        "iteration_start", loop.node_pointer, vector
+                    )
+                    if self._has_durable_d5_checkpoint_provider():
+                        self._require_d5_checkpoint(
+                            "iteration start",
+                            iteration_start,
+                            {"iteration_vector", "started"},
+                            {"iteration_vector": list(vector), "started": True},
+                        )
                     self._enter_d5_frame(loop.node_pointer, "iteration", "body", vector)
                     try:
                         body = self._run_scope(
@@ -2405,9 +2458,22 @@ class Interpreter:
                             signal.operation,
                             signal.target_loop_pointer,
                         )
+                        if self._has_durable_d5_checkpoint_provider():
+                            end = self._require_d5_control_checkpoint(
+                                "iteration end",
+                                end,
+                                signal.input_data,
+                                signal.operation,
+                                signal.target_loop_pointer,
+                            )
                         if signal.target_loop_pointer != loop.node_pointer:
                             raise
-                        outputs.append(end["result"] if type(end) is dict else signal.input_data)
+                        iteration_result = (
+                            end["result"]
+                            if self._has_durable_d5_checkpoint_provider()
+                            else signal.input_data
+                        )
+                        outputs.append(iteration_result)
                         if signal.operation == "break":
                             break
                         if signal.operation != "continue":
@@ -2422,7 +2488,20 @@ class Interpreter:
                             "normal",
                             loop.node_pointer,
                         )
-                        outputs.append(end["result"] if type(end) is dict else body.value)
+                        if self._has_durable_d5_checkpoint_provider():
+                            end = self._require_d5_control_checkpoint(
+                                "iteration end",
+                                end,
+                                body.value,
+                                "normal",
+                                loop.node_pointer,
+                            )
+                        iteration_result = (
+                            end["result"]
+                            if self._has_durable_d5_checkpoint_provider()
+                            else body.value
+                        )
+                        outputs.append(iteration_result)
                 result: Any = outputs
             elif loop.mode == "while":
                 assert isinstance(maximum, int)
@@ -2452,7 +2531,7 @@ class Interpreter:
                 raise OwsError("D5 loop mode is invalid")
         except _StructuredLoopControlSignal as signal:
             self._close_d5_frame(loop.node_pointer, "loop", "output", iteration_vector)
-            self._d5_checkpoint(
+            exit_result = self._d5_checkpoint(
                 "loop_exit",
                 loop.node_pointer,
                 iteration_vector,
@@ -2460,6 +2539,14 @@ class Interpreter:
                 signal.operation,
                 signal.target_loop_pointer,
             )
+            if self._has_durable_d5_checkpoint_provider():
+                self._require_d5_control_checkpoint(
+                    "loop exit",
+                    exit_result,
+                    None,
+                    signal.operation,
+                    signal.target_loop_pointer,
+                )
             raise
         self._close_d5_frame(loop.node_pointer, "loop", "output", iteration_vector)
         exit_result = self._d5_checkpoint(
@@ -2470,7 +2557,16 @@ class Interpreter:
             "normal",
             loop.node_pointer,
         )
-        return exit_result["result"] if type(exit_result) is dict else result
+        if self._has_durable_d5_checkpoint_provider():
+            exit_result = self._require_d5_control_checkpoint(
+                "loop exit",
+                exit_result,
+                result,
+                "normal",
+                loop.node_pointer,
+            )
+            return exit_result["result"]
+        return result
 
     def _evaluate_d5_condition(
         self,
@@ -2488,20 +2584,31 @@ class Interpreter:
             phase,
             iteration_vector,
         )
-        try:
-            if self._structured_loop_plan is not None:
-                checkpoint = self._d5_checkpoint(
+        if self._structured_loop_plan is not None and self._has_durable_d5_checkpoint_provider():
+            checkpoint = self._require_d5_checkpoint(
+                "condition",
+                self._d5_checkpoint(
                     "condition",
                     phase,
                     loop.node_pointer,
                     iteration_vector,
                     candidate_input,
                     condition_variables,
-                )
-                if type(checkpoint) is dict:
-                    checkpoint_condition = checkpoint.get("condition")
-                    if type(checkpoint_condition) is bool:
-                        return checkpoint_condition
+                ),
+                {"condition", "iteration_vector"},
+            )
+            checkpoint_condition = checkpoint.get("condition")
+            if type(checkpoint_condition) is not bool:
+                raise OwsError("structured loop condition must produce exactly one boolean")
+            checkpoint_vector = checkpoint.get("iteration_vector")
+            if (
+                type(checkpoint_vector) is not list
+                or any(type(index) is not int or index < 0 for index in checkpoint_vector)
+                or tuple(checkpoint_vector) != iteration_vector
+            ):
+                raise OwsError("D5 condition checkpoint is invalid")
+            return checkpoint_condition
+        try:
             result = evaluate_jq_single_result(
                 condition,
                 candidate_input,
@@ -2549,7 +2656,14 @@ class Interpreter:
             vector = iteration_vector + (iterations,)
             body_variables = dict(variables)
             body_variables[loop.at_name] = iterations
-            self._d5_checkpoint("iteration_start", loop.node_pointer, vector)
+            iteration_start = self._d5_checkpoint("iteration_start", loop.node_pointer, vector)
+            if self._has_durable_d5_checkpoint_provider():
+                self._require_d5_checkpoint(
+                    "iteration start",
+                    iteration_start,
+                    {"iteration_vector", "started"},
+                    {"iteration_vector": list(vector), "started": True},
+                )
             self._enter_d5_frame(loop.node_pointer, "iteration", "body", vector)
             try:
                 body = self._run_scope(
@@ -2571,9 +2685,21 @@ class Interpreter:
                     signal.operation,
                     signal.target_loop_pointer,
                 )
+                if self._has_durable_d5_checkpoint_provider():
+                    end = self._require_d5_control_checkpoint(
+                        "iteration end",
+                        end,
+                        signal.input_data,
+                        signal.operation,
+                        signal.target_loop_pointer,
+                    )
                 if signal.target_loop_pointer != loop.node_pointer:
                     raise
-                last = end["result"] if type(end) is dict else signal.input_data
+                last = (
+                    end["result"]
+                    if self._has_durable_d5_checkpoint_provider()
+                    else signal.input_data
+                )
                 iterations += 1
                 if signal.operation == "break":
                     termination = "break"
@@ -2590,7 +2716,15 @@ class Interpreter:
                     "normal",
                     loop.node_pointer,
                 )
-                last = end["result"] if type(end) is dict else body.value
+                if self._has_durable_d5_checkpoint_provider():
+                    end = self._require_d5_control_checkpoint(
+                        "iteration end",
+                        end,
+                        body.value,
+                        "normal",
+                        loop.node_pointer,
+                    )
+                last = end["result"] if self._has_durable_d5_checkpoint_provider() else body.value
                 iterations += 1
             condition_input = last
         return {"iterations": iterations, "termination": termination, "last": last}
@@ -2613,7 +2747,14 @@ class Interpreter:
             vector = iteration_vector + (completed_index,)
             body_variables = dict(variables)
             body_variables[loop.at_name] = completed_index
-            self._d5_checkpoint("iteration_start", loop.node_pointer, vector)
+            iteration_start = self._d5_checkpoint("iteration_start", loop.node_pointer, vector)
+            if self._has_durable_d5_checkpoint_provider():
+                self._require_d5_checkpoint(
+                    "iteration start",
+                    iteration_start,
+                    {"iteration_vector", "started"},
+                    {"iteration_vector": list(vector), "started": True},
+                )
             self._enter_d5_frame(loop.node_pointer, "iteration", "body", vector)
             try:
                 body = self._run_scope(
@@ -2635,9 +2776,21 @@ class Interpreter:
                     signal.operation,
                     signal.target_loop_pointer,
                 )
+                if self._has_durable_d5_checkpoint_provider():
+                    end = self._require_d5_control_checkpoint(
+                        "iteration end",
+                        end,
+                        signal.input_data,
+                        signal.operation,
+                        signal.target_loop_pointer,
+                    )
                 if signal.target_loop_pointer != loop.node_pointer:
                     raise
-                last = end["result"] if type(end) is dict else signal.input_data
+                last = (
+                    end["result"]
+                    if self._has_durable_d5_checkpoint_provider()
+                    else signal.input_data
+                )
                 iterations += 1
                 if signal.operation == "break":
                     termination = "break"
@@ -2654,7 +2807,15 @@ class Interpreter:
                     "normal",
                     loop.node_pointer,
                 )
-                last = end["result"] if type(end) is dict else body.value
+                if self._has_durable_d5_checkpoint_provider():
+                    end = self._require_d5_control_checkpoint(
+                        "iteration end",
+                        end,
+                        body.value,
+                        "normal",
+                        loop.node_pointer,
+                    )
+                last = end["result"] if self._has_durable_d5_checkpoint_provider() else body.value
                 iterations += 1
 
             condition_variables = dict(variables)
