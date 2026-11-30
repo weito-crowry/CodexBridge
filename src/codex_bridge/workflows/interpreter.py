@@ -1205,23 +1205,36 @@ def _required_expression(value: Any, path: str) -> str:
     return expression
 
 
-def _rewrite_strict_cbvars(expression: str, contract: CompiledContract) -> str:
-    """Guard supported static root lookups so absent values cannot become null."""
+def _rewrite_strict_cbvars(
+    expression: str,
+    contract: CompiledContract,
+    *,
+    visible_scope_paths: tuple[str, ...] | None = None,
+) -> str:
+    """Guard supported static variable lookups so absence cannot become null."""
     if type(expression) is not str:
         raise OwsError("strict jq expression is invalid")
     declarations = [
         item
         for item in contract.variables
-        if item.get("owner_scope") == "workflow"
+        if type(item.get("owner_scope")) is str
         and type(item.get("declaration_id")) is str
         and type(item.get("name")) is str
     ]
 
-    def lookup_id(key: str, *, shorthand: bool) -> str:
+    def lookup_id(key: str, *, shorthand: bool, scope_path: str = "workflow") -> str:
         if shorthand:
-            matches = [item for item in declarations if item["name"] == key]
+            matches = [
+                item
+                for item in declarations
+                if item["owner_scope"] == scope_path and item["name"] == key
+            ]
         else:
-            matches = [item for item in declarations if item["declaration_id"] == key]
+            matches = [
+                item
+                for item in declarations
+                if item["owner_scope"] == scope_path and item["declaration_id"] == key
+            ]
         unique = {item["declaration_id"]: item for item in matches}
         if len(unique) != 1:
             raise OwsError("strict jq references an unsupported workflow variable")
@@ -1235,6 +1248,17 @@ def _rewrite_strict_cbvars(expression: str, contract: CompiledContract) -> str:
         return (
             f"((if ($cbvars.workflow | has({literal})) then "
             f"$cbvars.workflow[{literal}] "
+            'else error("strict workflow variable is missing") end))'
+        )
+
+    def guarded_scoped(scope_path: str, declaration_id: str) -> str:
+        path_literal = json.dumps(scope_path, ensure_ascii=False)
+        id_literal = json.dumps(declaration_id, ensure_ascii=False)
+        return (
+            "((if ((($cbvars.scopes | has("
+            f'{path_literal}))) and (($cbvars.scopes[{path_literal}] | type) == "object") '
+            f"and ($cbvars.scopes[{path_literal}] | has({id_literal}))) then "
+            f"$cbvars.scopes[{path_literal}][{id_literal}] "
             'else error("strict workflow variable is missing") end))'
         )
 
@@ -1310,37 +1334,68 @@ def _rewrite_strict_cbvars(expression: str, contract: CompiledContract) -> str:
         if position >= len(expression) or expression[position] != ".":
             raise OwsError("strict jq requires a static workflow variable lookup")
         position = skip_space(position + 1)
-        if not expression.startswith("workflow", position):
-            raise OwsError("strict jq requires a workflow variable lookup")
-        after_scope = position + len("workflow")
-        if after_scope < len(expression) and (
-            expression[after_scope].isalnum() or expression[after_scope] == "_"
-        ):
-            raise OwsError("strict jq requires a workflow variable lookup")
+        scope_name_match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", expression[position:])
+        if scope_name_match is None:
+            raise OwsError("strict jq requires a static workflow variable lookup")
+        scope_name = scope_name_match.group(0)
+        after_scope = position + len(scope_name)
         position = skip_space(after_scope)
-        if position < len(expression) and expression[position] == "[":
-            position = skip_space(position + 1)
-            if position >= len(expression) or expression[position] != '"':
-                raise OwsError("strict jq requires a static workflow variable lookup")
+
+        def read_static_key(start: int) -> tuple[str, int]:
+            start = skip_space(start)
+            if start >= len(expression) or expression[start] != "[":
+                raise OwsError("strict jq requires a static variable lookup")
+            start = skip_space(start + 1)
+            if start >= len(expression) or expression[start] != '"':
+                raise OwsError("strict jq requires a JSON quoted variable selector")
             try:
-                key, consumed = json.JSONDecoder().raw_decode(expression[position:])
+                key, consumed = json.JSONDecoder().raw_decode(expression[start:])
             except Exception:
-                raise OwsError("strict jq requires a static workflow variable lookup") from None
+                raise OwsError("strict jq requires a JSON quoted variable selector") from None
             if type(key) is not str:
-                raise OwsError("strict jq requires a static workflow variable lookup")
-            position = skip_space(position + consumed)
-            if position >= len(expression) or expression[position] != "]":
-                raise OwsError("strict jq requires a static workflow variable lookup")
-            declaration_id = lookup_id(key, shorthand=False)
-            return guarded(declaration_id), position + 1
-        if position < len(expression) and expression[position] == ".":
-            name_start = position + 1
-            match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", expression[name_start:])
-            if match is None:
-                raise OwsError("strict jq requires a static workflow variable lookup")
-            declaration_id = lookup_id(match.group(0), shorthand=True)
-            return guarded(declaration_id), name_start + len(match.group(0))
-        raise OwsError("strict jq requires a static workflow variable lookup")
+                raise OwsError("strict jq requires a JSON quoted variable selector")
+            close = skip_space(start + consumed)
+            if close >= len(expression) or expression[close] != "]":
+                raise OwsError("strict jq requires a static variable lookup")
+            return key, close + 1
+
+        if scope_name == "workflow":
+            if after_scope < len(expression) and (
+                expression[after_scope].isalnum() or expression[after_scope] == "_"
+            ):
+                raise OwsError("strict jq requires a workflow variable lookup")
+            root_visible_paths = (
+                ("workflow",) if visible_scope_paths is None else visible_scope_paths
+            )
+            if "workflow" not in root_visible_paths:
+                raise OwsError("strict jq references an invisible workflow variable")
+            if position < len(expression) and expression[position] == "[":
+                key, end = read_static_key(position)
+                return guarded(lookup_id(key, shorthand=False)), end
+            if position < len(expression) and expression[position] == ".":
+                name_start = position + 1
+                match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", expression[name_start:])
+                if match is None:
+                    raise OwsError("strict jq requires a static workflow variable lookup")
+                declaration_id = lookup_id(match.group(0), shorthand=True)
+                return guarded(declaration_id), name_start + len(match.group(0))
+            raise OwsError("strict jq requires a static workflow variable lookup")
+
+        if scope_name == "scopes":
+            if visible_scope_paths is None:
+                raise OwsError("strict jq scoped variables require a D5 scope plan")
+            scope_path, position = read_static_key(position)
+            declaration_id, position = read_static_key(position)
+            if scope_path == "workflow" or scope_path not in visible_scope_paths:
+                raise OwsError("strict jq references an invisible scope")
+            declaration_id = lookup_id(
+                declaration_id,
+                shorthand=False,
+                scope_path=scope_path,
+            )
+            return guarded_scoped(scope_path, declaration_id), position
+
+        raise OwsError("strict jq requires a workflow or scoped variable lookup")
 
     rewritten, _end = scan(0)
     return rewritten
