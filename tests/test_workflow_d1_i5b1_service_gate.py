@@ -614,9 +614,12 @@ def test_strict_identity_mismatch_and_error_redaction(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "invalid_evidence",
+    "scenario",
     [
         None,
+        "allowed_roots_added",
+        "allowed_roots_reordered",
+        "allowed_roots_replaced",
         "unknown_spawn",
         "exit_mismatch",
         "dbos_sidecar",
@@ -625,34 +628,95 @@ def test_strict_identity_mismatch_and_error_redaction(tmp_path: Path) -> None:
         "identity_file",
         "invalid_error_code",
         "live_manager",
+        "saved_roots_not_list",
+        "saved_roots_non_string",
+        "saved_roots_relative",
+        "saved_roots_empty",
+        "saved_roots_empty_item",
+        "saved_roots_parent_traversal",
+        "saved_roots_not_directory",
+        "saved_roots_workspace_outside",
+        "current_roots_workspace_outside",
+        "workspace_mismatch",
     ],
 )
 def test_strict_prestart_failure_requires_and_accepts_positive_exit_evidence(
     tmp_path: Path,
-    invalid_evidence: str | None,
+    scenario: str | None,
 ) -> None:
     fixture = _strict_fixture(tmp_path)
     launch_id = "b" * 32
     pid = 24568
     manifest = fixture.manifest
     run_dir = fixture.run_directory
+    workspace_root = str(fixture.workspace.resolve())
+    saved_allowed_roots: object = [workspace_root]
+    inspection_allowed_roots = (str(fixture.workspace),)
+    outside_root = tmp_path / "outside-root"
+    outside_root.mkdir()
+
+    if scenario == "allowed_roots_added":
+        saved_roots = [workspace_root]
+        for index in range(6):
+            root = tmp_path / f"saved-root-{index}"
+            root.mkdir()
+            saved_roots.append(str(root.resolve()))
+        added_root = tmp_path / "added-root"
+        added_root.mkdir()
+        saved_allowed_roots = saved_roots
+        inspection_allowed_roots = (*saved_roots, str(added_root.resolve()))
+    elif scenario == "allowed_roots_reordered":
+        other_root = tmp_path / "other-root"
+        other_root.mkdir()
+        saved_allowed_roots = [workspace_root, str(other_root.resolve())]
+        inspection_allowed_roots = tuple(reversed(saved_allowed_roots))
+    elif scenario == "allowed_roots_replaced":
+        saved_root = tmp_path / "saved-root"
+        current_root = tmp_path / "current-root"
+        saved_root.mkdir()
+        current_root.mkdir()
+        saved_allowed_roots = [workspace_root, str(saved_root.resolve())]
+        inspection_allowed_roots = (workspace_root, str(current_root.resolve()))
+    elif scenario == "saved_roots_not_list":
+        saved_allowed_roots = workspace_root
+    elif scenario == "saved_roots_non_string":
+        saved_allowed_roots = [workspace_root, 7]
+    elif scenario == "saved_roots_relative":
+        saved_allowed_roots = [workspace_root, "relative-root"]
+    elif scenario == "saved_roots_empty":
+        saved_allowed_roots = []
+    elif scenario == "saved_roots_empty_item":
+        saved_allowed_roots = [workspace_root, ""]
+    elif scenario == "saved_roots_parent_traversal":
+        traversing_root = fixture.workspace.parent / ".." / fixture.workspace.name
+        saved_allowed_roots = [workspace_root, str(traversing_root)]
+    elif scenario == "saved_roots_not_directory":
+        not_a_directory = tmp_path / "not-a-directory.txt"
+        not_a_directory.write_text("file", encoding="utf-8")
+        saved_allowed_roots = [workspace_root, str(not_a_directory.resolve())]
+    elif scenario == "saved_roots_workspace_outside":
+        saved_allowed_roots = [str(outside_root.resolve())]
+    elif scenario == "current_roots_workspace_outside":
+        inspection_allowed_roots = (str(outside_root.resolve()),)
+
     (run_dir / "worker-entry-status.json").write_text(
         '{"state":"failed","exit_code":1,"error_code":"OwsError"}',
         encoding="utf-8",
     )
+    worker_config = {
+        "version": 2,
+        "mode": "start",
+        "workspace_root": manifest.workspace_root,
+        "allowed_roots": saved_allowed_roots,
+        "shutdown_file": f"worker-shutdown-{launch_id}.request",
+        "strict_runtime": True,
+        "execution_mode": "authorized_codex",
+        "codex_bridge_port": 18001,
+    }
+    if scenario == "workspace_mismatch":
+        worker_config["workspace_root"] = str(fixture.workspace.parent.resolve())
     (run_dir / f"worker-config-{launch_id}.json").write_text(
-        json.dumps(
-            {
-                "version": 2,
-                "mode": "start",
-                "workspace_root": manifest.workspace_root,
-                "allowed_roots": [str(fixture.workspace.resolve())],
-                "shutdown_file": f"worker-shutdown-{launch_id}.request",
-                "strict_runtime": True,
-                "execution_mode": "authorized_codex",
-                "codex_bridge_port": 18001,
-            }
-        ),
+        json.dumps(worker_config),
         encoding="utf-8",
     )
     events = (
@@ -679,7 +743,7 @@ def test_strict_prestart_failure_requires_and_accepts_positive_exit_evidence(
             launch_id=launch_id,
             **extra,
         )
-    if invalid_evidence == "unknown_spawn":
+    if scenario == "unknown_spawn":
         assert append_lifecycle_event(
             run_dir,
             source="bridge",
@@ -691,20 +755,20 @@ def test_strict_prestart_failure_requires_and_accepts_positive_exit_evidence(
             reason_code="spawn_exception_outcome_unknown",
             exception_class="RuntimeError",
         )
-    elif invalid_evidence == "exit_mismatch":
+    elif scenario == "exit_mismatch":
         (run_dir / "worker-entry-status.json").write_text(
             '{"state":"failed","exit_code":2,"error_code":"OwsError"}',
             encoding="utf-8",
         )
-    elif invalid_evidence == "dbos_sidecar":
+    elif scenario == "dbos_sidecar":
         (run_dir / "dbos.sqlite-wal").write_bytes(b"pending")
-    elif invalid_evidence == "extra_config":
+    elif scenario == "extra_config":
         (run_dir / f"worker-config-{'c' * 32}.json").write_text("{}", encoding="utf-8")
-    elif invalid_evidence == "worker_lifecycle":
+    elif scenario == "worker_lifecycle":
         (run_dir / "worker-lifecycle.jsonl").write_text("", encoding="utf-8")
-    elif invalid_evidence == "identity_file":
+    elif scenario == "identity_file":
         (run_dir / "start-worker-identity.json").write_text("{}", encoding="utf-8")
-    elif invalid_evidence == "invalid_error_code":
+    elif scenario == "invalid_error_code":
         (run_dir / "worker-entry-status.json").write_text(
             '{"state":"failed","exit_code":1,"error_code":"private error"}',
             encoding="utf-8",
@@ -716,7 +780,7 @@ def test_strict_prestart_failure_requires_and_accepts_positive_exit_evidence(
             pid=pid,
             returncode=None,
         )
-        if invalid_evidence == "live_manager"
+        if scenario == "live_manager"
         else None
     )
     StrictWorkflowRequestStore(fixture.state_root).update_state(
@@ -727,11 +791,16 @@ def test_strict_prestart_failure_requires_and_accepts_positive_exit_evidence(
     inspection = _inspect_run(
         fixture.state_root,
         row,
-        allowed_roots=(str(fixture.workspace),),
+        allowed_roots=inspection_allowed_roots,
         worker_status=worker_status,
     )
 
-    if invalid_evidence is None:
+    if scenario in {
+        None,
+        "allowed_roots_added",
+        "allowed_roots_reordered",
+        "allowed_roots_replaced",
+    }:
         assert inspection.status == "failed_to_start"
         assert inspection.worker_state == "failed"
         assert inspection._strict_metadata is not None

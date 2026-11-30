@@ -520,11 +520,16 @@ def _prepare_prestart_failure(
     input_data: dict[str, object],
     ordinal: int,
     include_exit_evidence: bool = True,
+    allowed_roots: tuple[str, ...] | None = None,
+    saved_allowed_roots: tuple[str, ...] | None = None,
+    include_agent_invocation: bool = False,
 ) -> tuple[Path, _RequestRow]:
-    adapter, run_dir, workflow_id, _context = _prepare_saved_run(
+    active_roots = (str(workspace.resolve()),) if allowed_roots is None else allowed_roots
+    worker_roots = active_roots if saved_allowed_roots is None else saved_allowed_roots
+    adapter, run_dir, workflow_id, target_context = _prepare_saved_run(
         state_root=state_root,
         workspace=workspace,
-        allowed_roots=(str(workspace.resolve()),),
+        allowed_roots=active_roots,
         revision=revision,
         input_data=input_data,
         port=18001,
@@ -532,6 +537,36 @@ def _prepare_prestart_failure(
     )
     manifest = adapter._verified_manifest
     assert manifest is not None
+    if include_agent_invocation:
+        from codex_bridge.workflows.agent_contracts import AgentRequest, PreparedProviderRequest
+        from codex_bridge.workflows.agent_ledger import AgentInvocationLedger
+        from codex_bridge.workflows.agent_runtime import inspect_agent_ledger_binding
+
+        inspection, ledger_context = inspect_agent_ledger_binding(run_dir, manifest)
+        ledger = AgentInvocationLedger.open_existing(
+            run_dir,
+            inspection.binding_identity,
+            ledger_context,
+        )
+        request = AgentRequest(
+            operation="invoke",
+            provider="codex",
+            target="default",
+            target_context=target_context,
+            session={"mode": "new"},
+            handle=None,
+            options={},
+            prompt="isolated prestart ledger fixture",
+            response={"format": "text"},
+            wait=True,
+            timeout_seconds=None,
+        )
+        ledger.prepare_invoke(
+            "/do/0/agent",
+            [],
+            PreparedProviderRequest(request, target_context),
+            created_ms=1_800_000_000_000,
+        )
     launch_id = f"{ordinal:032x}"
     pid = 26000 + ordinal
     (run_dir / "worker-entry-status.json").write_text(
@@ -544,7 +579,7 @@ def _prepare_prestart_failure(
                 "version": 2,
                 "mode": "start",
                 "workspace_root": manifest.workspace_root,
-                "allowed_roots": [str(workspace.resolve())],
+                "allowed_roots": list(worker_roots),
                 "shutdown_file": f"worker-shutdown-{launch_id}.request",
                 "strict_runtime": True,
                 "execution_mode": "authorized_agent",
@@ -614,6 +649,14 @@ def test_two_verified_strict_agent_prestart_failures_release_capacity_read_only(
     tmp_path: Path,
 ) -> None:
     state_root, workspace, _repository, revision, input_example = _strict_state(tmp_path)
+    saved_allowed_roots = [str(workspace.resolve())]
+    for index in range(6):
+        root = tmp_path / f"saved-allowed-root-{index}"
+        root.mkdir()
+        saved_allowed_roots.append(str(root.resolve()))
+    added_root = tmp_path / "newly-allowed-root"
+    added_root.mkdir()
+    current_allowed_roots = (*saved_allowed_roots, str(added_root.resolve()))
     failures = [
         _prepare_prestart_failure(
             state_root=state_root,
@@ -621,6 +664,8 @@ def test_two_verified_strict_agent_prestart_failures_release_capacity_read_only(
             revision=revision,
             input_data=_agent_input(input_example, ordinal),
             ordinal=ordinal,
+            allowed_roots=current_allowed_roots,
+            saved_allowed_roots=tuple(saved_allowed_roots),
         )
         for ordinal in (1, 2)
     ]
@@ -629,7 +674,7 @@ def test_two_verified_strict_agent_prestart_failures_release_capacity_read_only(
         inspection = _inspect_run(
             state_root,
             row,
-            allowed_roots=(str(workspace.resolve()),),
+            allowed_roots=current_allowed_roots,
         )
         assert inspection.status == "failed_to_start"
         assert inspection._strict_metadata is not None
@@ -637,7 +682,7 @@ def test_two_verified_strict_agent_prestart_failures_release_capacity_read_only(
     _assert_strict_admission_capacity(
         state_root,
         str(workspace.resolve()),
-        (str(workspace.resolve()),),
+        current_allowed_roots,
     )
 
     with sqlite3.connect(state_root / "requests.sqlite") as connection:
@@ -663,5 +708,28 @@ def test_missing_strict_exit_evidence_keeps_reconciliation(tmp_path: Path) -> No
     )
 
     inspection = _inspect_run(state_root, row, allowed_roots=(str(workspace.resolve()),))
+
+    assert inspection.status == "needs_reconciliation"
+
+
+def test_prestart_failure_with_agent_invocation_keeps_reconciliation_when_roots_change(
+    tmp_path: Path,
+) -> None:
+    state_root, workspace, _repository, revision, input_example = _strict_state(tmp_path)
+    added_root = tmp_path / "added-root"
+    added_root.mkdir()
+    active_roots = (str(workspace.resolve()), str(added_root.resolve()))
+    _run_dir, row = _prepare_prestart_failure(
+        state_root=state_root,
+        workspace=workspace,
+        revision=revision,
+        input_data=_agent_input(input_example, 1),
+        ordinal=1,
+        allowed_roots=active_roots,
+        saved_allowed_roots=(str(workspace.resolve()),),
+        include_agent_invocation=True,
+    )
+
+    inspection = _inspect_run(state_root, row, allowed_roots=active_roots)
 
     assert inspection.status == "needs_reconciliation"

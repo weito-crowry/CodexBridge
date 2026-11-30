@@ -3433,6 +3433,31 @@ def _verified_prestart_failure(
     if has_agents:
         expected_config_keys.add("strict_agent_enabled")
     expected_port = config.get("codex_bridge_port") if isinstance(config, dict) else None
+    saved_allowed_roots = config.get("allowed_roots") if isinstance(config, dict) else None
+    workspace_allowed_by_both_root_sets = False
+    if (
+        isinstance(saved_allowed_roots, list)
+        and saved_allowed_roots
+        and all(
+            isinstance(root, str)
+            and root
+            and Path(root).is_absolute()
+            and ".." not in Path(root).parts
+            for root in saved_allowed_roots
+        )
+    ):
+        try:
+            saved_workspace = AllowedPathPolicy(tuple(saved_allowed_roots)).validate_cwd(
+                manifest.workspace_root
+            )
+            current_workspace = AllowedPathPolicy(allowed_roots).validate_cwd(
+                manifest.workspace_root
+            )
+            workspace_allowed_by_both_root_sets = os.path.normcase(
+                saved_workspace
+            ) == os.path.normcase(current_workspace)
+        except (OSError, PathPolicyError, RuntimeError, ValueError):
+            workspace_allowed_by_both_root_sets = False
     if (
         not isinstance(config, dict)
         or set(config) != expected_config_keys
@@ -3440,7 +3465,7 @@ def _verified_prestart_failure(
         or config.get("version") != 2
         or config.get("mode") != "start"
         or config.get("workspace_root") != manifest.workspace_root
-        or config.get("allowed_roots") != list(allowed_roots)
+        or not workspace_allowed_by_both_root_sets
         or config.get("shutdown_file") != f"worker-shutdown-{launch_id}.request"
         or config.get("strict_runtime") is not True
         or config.get("execution_mode") != expected_mode

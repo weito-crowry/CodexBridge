@@ -43,3 +43,17 @@ PR merge後にoperatorがBridgeを更新・再起動した後、正規GETと新�
 - 隔離worker/reader/API/MCP関連の今回の結果: focused projection 23 passed、i7c2 readiness failureと実OS worker recovery 2 passed、startup lifecycle 10 passed、service gate 40 passed、service 40 passed、saved API/MCP 20 passed、D1-I5B3 reader gate 66 passed / 1 skipped（Windows symlink作成権限なし）。
 - 今回の変更対象Ruff check/format、`service.py`のmypy、compileall、`git diff --check`: pass。
 - 前回5分超で中断した隔離fake-provider DBOS testは未確定のまま再試行していない。全suite、実Bridge、旧実機runは今回も未実施。
+
+## 2026-11-30 実容量診断とallowed_roots比較修正
+
+PR #218適用後のD4-I2第三試行はHTTP 409 `workflow_capacity_reached`。client request `da011f6f-f913-4347-993e-af9ad8c04ed8`の予約rowはなく、workflow/run IDは割り当てられていない。
+
+read-only確認時点でactive-state rowは7件あり、D4旧2runがそれぞれ`needs_reconciliation` / `strict_execution_uncertain`として2枠を占有していた。両方ともentry `failed` / `OwsError` / exit 1、同一launchのspawn成功とexit失敗のBridge lifecycle証拠があり、DBOS、identity/start、worker lifecycle、variable mutation、Agent invocation、owned handleは確認されなかった。workspace overlapはない。残る5件はrowが`running`でもprojectionが`succeeded`で容量外。D1孤立run `run-9bcfc40fcba54e89bb4591c4430137da`はrequest rowがなく容量外で、実行状態は不明。
+
+両D4 runで`_verified_prestart_failure`を最初に拒否したのは、worker configの`allowed_roots`全体が現在の一覧と一致しない条件だった。保存7件に対して現在8件で、正規化後の差は現在側の追加1件、削除0件。保存・現行の両root policyともmanifest workspaceを許可していた。OwsError自体のlive根本原因は未確定。
+
+この比較を、保存root一覧の妥当性検証と、保存・現行の`AllowedPathPolicy`双方でmanifest workspaceが許可され同じcanonical pathになる確認へ置き換えた。保存configのworkspace完全一致、現在の認可、launch/exit、DBOS、identity、ledger、mutation等の既存条件とread-only projectionは維持する。request DB rowは書き換えない。
+
+隔離検証では旧実装の7→8 root追加ケースが`needs_reconciliation`となるREDを確認した。修正後のservice-gate proof matrixは21 passed、追加の非directory root拒否は1 passed。root追加・順番変更・workspaceを許可したroot構成変更で`failed_to_start`へ投影し、不正root、workspace不一致、current policyによる不許可、DBOS sidecar、Agent invocation、exit証拠不一致/欠損ではreconciliationを維持した。Agent prestart失敗2件のcapacity解放/row不変テスト、Agent invocationありの拒否テスト、exit証拠欠損テストは各1 passed。Ruff check/format、service.py mypy、対象3ファイルcompileall、`git diff --check`もpass。全suiteは実行していない。
+
+旧2実機runの修正後projectionと枠解放は未確認。今回の修正を稼働Bridgeへ適用しておらず、再起動・GET・run変更も行っていない。read-only SQLite照会後の`requests.sqlite-shm`は`2026-11-30 01:14:44 UTC`のmtimeを観測したが、読取前の記録がないため更新との因果は不明。復元はしていない。
