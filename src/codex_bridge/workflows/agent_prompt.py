@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Collection
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -215,3 +216,41 @@ def collect_agent_operation_expressions(operation: object) -> tuple[str, ...]:
 
 def _is_explicit_ows_expression(value: str) -> bool:
     return value.startswith("${") and value.endswith("}") and bool(value[2:-1].strip())
+
+
+def map_agent_operation_expressions(
+    operation: object,
+    transform: Callable[[str], str],
+) -> dict[str, Any]:
+    """Copy a D2 wire object and transform only fields defined as jq expressions."""
+    if type(operation) is not dict or not callable(transform):
+        raise AgentPromptError("invalid_binding")
+    result = deepcopy(operation)
+
+    def map_value(value: Any) -> Any:
+        if type(value) is str and _is_explicit_ows_expression(value):
+            return transform(value)
+        return value
+
+    bindings = result.get("bindings")
+    if type(bindings) is dict:
+        for binding in bindings.values():
+            if type(binding) is dict and "from" in binding:
+                binding["from"] = map_value(binding["from"])
+
+    session = result.get("session")
+    if type(session) is dict and "thread_id" in session:
+        session["thread_id"] = map_value(session["thread_id"])
+
+    if "handle" in result:
+        result["handle"] = map_value(result["handle"])
+
+    options = result.get("options")
+    if type(options) is dict:
+        for name, value in options.items():
+            options[name] = map_value(value)
+
+    for name in ("timeout_seconds", "wait"):
+        if name in result:
+            result[name] = map_value(result[name])
+    return result

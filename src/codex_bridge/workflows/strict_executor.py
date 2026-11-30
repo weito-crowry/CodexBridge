@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime
 from functools import cache
@@ -23,17 +23,25 @@ from .agent_contracts import (
     AgentRequest,
     AgentResult,
     PreparedProviderRequest,
+    ProviderProtocol,
+    ProviderRegistry,
+    TargetContext,
     evaluate_agent_request,
     validate_agent_wire,
 )
 from .agent_executor import AgentInvocationExecutor
-from .agent_ledger import AgentLedgerConflictError, AgentLedgerIntegrityError
+from .agent_ledger import (
+    AgentInvocationLedger,
+    AgentLedgerConflictError,
+    AgentLedgerIntegrityError,
+)
 from .agent_runtime import (
     build_codex_agent_runtime,
     open_agent_ledger_for_manifest,
     validate_pinned_agent_definition,
 )
 from .contracts import (
+    CompiledContract,
     ContractOutputInvalid,
     ContractResourceLimit,
     canonical_json,
@@ -364,6 +372,28 @@ def _validate_d5_iteration(
         or type(vector) is not list
         or any(type(index) is not int or index < 0 for index in vector)
         or len(vector) != len(loops[0].enclosing_loop_pointers) + 1
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    return tuple(vector)
+
+
+def _validate_d5_agent_iteration(
+    adapter: StrictWorkflowVariableRuntimeAdapter,
+    node_id: str,
+    vector: Any,
+) -> tuple[int, ...]:
+    plan = adapter._scope_plan
+    task_scopes = (
+        [item for item in plan.task_scopes if item.node_pointer == node_id] if plan else []
+    )
+    agents = [item for item in plan.agent_calls if item.node_pointer == node_id] if plan else []
+    if (
+        len(task_scopes) != 1
+        or len(agents) != 1
+        or not agents[0].eligible_for_future
+        or type(vector) is not list
+        or any(type(index) is not int or index < 0 for index in vector)
+        or len(vector) != len(task_scopes[0].enclosing_loop_pointers)
     ):
         raise StrictWorkflowExecutionError("strict_execution_uncertain")
     return tuple(vector)
@@ -1007,6 +1037,95 @@ def _task_action_step(step_identity: str) -> Any:
     return DBOS.step(name=_step_name("pure-task", step_identity))(_compute_task_checkpoint_body)
 
 
+def _prepare_agent_request_payload(
+    wire: object,
+    registry: ProviderRegistry,
+    provider: ProviderProtocol,
+    context: TargetContext,
+    input_data: Any,
+    variables: dict[str, Any],
+    strict_contract: CompiledContract,
+    *,
+    rewrite_wire: Callable[[object], dict[str, Any]] | None = None,
+) -> tuple[str | None, str | None]:
+    try:
+        if rewrite_wire is not None:
+            validate_agent_wire(wire, registry)
+            wire = rewrite_wire(wire)
+        call_definition = validate_agent_wire(wire, registry)
+        evaluation_contract = None if rewrite_wire is not None else strict_contract
+        request = evaluate_agent_request(
+            call_definition,
+            lambda expression: evaluate_jq_single_result(
+                expression,
+                input_data,
+                variables,
+                strict_contract=evaluation_contract,
+            ),
+        )
+        provider.prepare(request, context)
+        return request.to_json(), None
+    except (AgentContractError, OwsError) as error:
+        code = getattr(error, "code", None)
+        return None, code if type(code) is str else "preflight_failed"
+
+
+def _agent_preparation_error_result(
+    invocation_id: str,
+    operation: object,
+    error_code: object,
+) -> dict[str, Any]:
+    if (
+        type(invocation_id) is not str
+        or type(operation) is not str
+        or operation not in {"invoke", "observe", "wait", "interrupt"}
+        or type(error_code) is not str
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    return AgentResult(
+        invocation_id=invocation_id,
+        operation=operation,
+        provider="codex",
+        target="default",
+        status="FAILED",
+        error=AgentError(error_code),
+    ).to_dict()
+
+
+def _execute_prepared_agent_invocation(
+    ledger: AgentInvocationLedger,
+    provider: ProviderProtocol,
+    context: TargetContext,
+    request_json: object,
+    *,
+    node_id: str,
+    iteration_vector: list[int],
+    definition_sha256: str,
+    input_data: Any,
+    variables: dict[str, Any],
+) -> dict[str, Any]:
+    if type(request_json) is not str:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    request = AgentRequest.from_json(request_json)
+    if request.target_context != context:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    existing = ledger.get_invocation_for_node(node_id, iteration_vector)
+    if (
+        existing is not None
+        and PreparedProviderRequest(request, context).to_json() != existing.request_json
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    result = AgentInvocationExecutor(ledger, provider).execute(
+        lambda: AgentRequest.from_json(request_json),
+        node_pointer=node_id,
+        iteration_vector=iteration_vector,
+        definition_sha256=definition_sha256,
+        task_input=input_data,
+        variables=variables,
+    )
+    return result.to_dict()
+
+
 def _prepare_agent_request_checkpoint_body(
     state_root: str,
     run_id: str,
@@ -1056,49 +1175,28 @@ def _prepare_agent_request_checkpoint_body(
             expected_port=port,
         )
         invocation_id = ledger.invocation_id_for(node_id, iteration_vector)
-        wire = task_spec.get("with")
-        try:
-            call_definition = validate_agent_wire(wire, registry)
-            request = evaluate_agent_request(
-                call_definition,
-                lambda expression: evaluate_jq_single_result(
-                    expression,
-                    input_data,
-                    variables,
-                    strict_contract=adapter.compiled_contract,
-                ),
-            )
-            provider.prepare(request, context)
-            return {
-                "checkpoint_version": 1,
-                "kind": "agent_request_preparation",
-                "binding_identity": expected_identity,
-                "node_id": node_id,
-                "iteration_vector": iteration_vector,
-                "task_name": task_name,
-                "input_sha256": sha256_json(input_data),
-                "variables_sha256": sha256_json(variables),
-                "invocation_id": invocation_id,
-                "request_json": request.to_json(),
-                "error_code": None,
-            }
-        except (AgentContractError, OwsError) as error:
-            code = getattr(error, "code", None)
-            if type(code) is not str:
-                code = "preflight_failed"
-            return {
-                "checkpoint_version": 1,
-                "kind": "agent_request_preparation",
-                "binding_identity": expected_identity,
-                "node_id": node_id,
-                "iteration_vector": iteration_vector,
-                "task_name": task_name,
-                "input_sha256": sha256_json(input_data),
-                "variables_sha256": sha256_json(variables),
-                "invocation_id": invocation_id,
-                "request_json": None,
-                "error_code": code,
-            }
+        request_json, error_code = _prepare_agent_request_payload(
+            task_spec.get("with"),
+            registry,
+            provider,
+            context,
+            input_data,
+            variables,
+            adapter.compiled_contract,
+        )
+        return {
+            "checkpoint_version": 1,
+            "kind": "agent_request_preparation",
+            "binding_identity": expected_identity,
+            "node_id": node_id,
+            "iteration_vector": iteration_vector,
+            "task_name": task_name,
+            "input_sha256": sha256_json(input_data),
+            "variables_sha256": sha256_json(variables),
+            "invocation_id": invocation_id,
+            "request_json": request_json,
+            "error_code": error_code,
+        }
     except StrictWorkflowExecutionError:
         raise
     except (AgentLedgerConflictError, AgentLedgerIntegrityError):
@@ -1111,6 +1209,250 @@ def _prepare_agent_request_checkpoint_body(
 def _prepare_agent_request_step(step_identity: str) -> Any:
     return DBOS.step(name=_step_name("agent-request-prepare", step_identity))(
         _prepare_agent_request_checkpoint_body
+    )
+
+
+def _prepare_d5_agent_request_checkpoint_body(
+    state_root: str,
+    run_id: str,
+    allowed_roots: list[str],
+    expected_identity: dict[str, Any],
+    expected_plan_sha256: str,
+    port: int,
+    node_id: str,
+    iteration_vector: list[int],
+    task_name: str,
+    task_spec: dict[str, Any],
+    input_data: Any,
+    variables: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        adapter = _verified_d5_adapter(
+            state_root,
+            run_id,
+            allowed_roots,
+            expected_identity,
+            expected_plan_sha256,
+        )
+        manifest = adapter._verified_manifest
+        definition = adapter.pinned_definition
+        plan = adapter._scope_plan
+        if (
+            manifest is None
+            or definition is None
+            or plan is None
+            or adapter.max_live_codex_jobs != 1
+            or type(node_id) is not str
+            or type(iteration_vector) is not list
+            or type(task_name) is not str
+            or type(task_spec) is not dict
+            or type(variables) is not dict
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        vector = _validate_d5_agent_iteration(adapter, node_id, iteration_vector)
+        pinned = _strict_task_map(definition, execution_mode="authorized_agent").get(node_id)
+        if (
+            pinned is None
+            or pinned[0] != task_name
+            or pinned[1] != "call"
+            or pinned[2].get("call") != "codexbridge-agent"
+            or canonical_json(pinned[2]) != canonical_json(task_spec)
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+        provider, registry, context = build_codex_agent_runtime(
+            port=port,
+            allowed_roots=tuple(allowed_roots),
+            workspace_root=manifest.workspace_root,
+        )
+        validate_pinned_agent_definition(definition, registry)
+        run_directory = Path(state_root) / run_id
+        ledger = open_agent_ledger_for_manifest(
+            run_directory,
+            manifest,
+            expected_port=port,
+        )
+        invocation_id = ledger.invocation_id_for(node_id, list(vector))
+        task_spec_sha256 = sha256_json(task_spec)
+        input_sha256 = sha256_json(input_data)
+        variables_sha256 = sha256_json(variables)
+        projection_present = "cbvars" in variables
+        projection = variables.get("cbvars")
+        if projection_present and type(projection) is not dict:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        projection_sha256 = sha256_json(projection)
+
+        def checkpoint(request_json: str | None, error_code: str | None) -> dict[str, Any]:
+            return {
+                "checkpoint_version": 1,
+                "kind": "d5_agent_request_preparation",
+                "binding_identity": expected_identity,
+                "d5_plan_sha256": expected_plan_sha256,
+                "node_id": node_id,
+                "iteration_vector": list(vector),
+                "task_name": task_name,
+                "task_spec_sha256": task_spec_sha256,
+                "input_sha256": input_sha256,
+                "variables_sha256": variables_sha256,
+                "projection_present": projection_present,
+                "projection_sha256": projection_sha256,
+                "invocation_id": invocation_id,
+                "request_json": request_json,
+                "error_code": error_code,
+            }
+
+        from .structured_loops import rewrite_agent_operation_expressions
+
+        request_json, error_code = _prepare_agent_request_payload(
+            task_spec.get("with"),
+            registry,
+            provider,
+            context,
+            input_data,
+            variables,
+            adapter.compiled_contract,
+            rewrite_wire=lambda wire: rewrite_agent_operation_expressions(
+                plan,
+                adapter.compiled_contract,
+                node_id,
+                wire,
+            ),
+        )
+        if error_code is not None and ledger.get_invocation_for_node(node_id, list(vector)):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain") from None
+        return checkpoint(request_json, error_code)
+    except StrictWorkflowExecutionError:
+        raise
+    except (AgentLedgerConflictError, AgentLedgerIntegrityError):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain") from None
+    except Exception as error:
+        raise _safe_execution_error(error) from None
+
+
+@cache
+def _prepare_d5_agent_request_step(step_identity: str) -> Any:
+    return DBOS.step(name=_step_name("d5-agent-request-prepare", step_identity))(
+        _prepare_d5_agent_request_checkpoint_body
+    )
+
+
+def _execute_d5_agent_action(
+    adapter: StrictWorkflowVariableRuntimeAdapter,
+    *,
+    state_root: str,
+    run_id: str,
+    allowed_roots: list[str],
+    expected_identity: dict[str, Any],
+    expected_plan_sha256: str,
+    port: int,
+    task_identity: str,
+    task_name: str,
+    task_spec: dict[str, Any],
+    input_data: Any,
+    variables: dict[str, Any],
+    node_id: str,
+    iteration_vector: tuple[int, ...],
+) -> dict[str, Any]:
+    if os.environ.get("CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED") != "1":
+        raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+    manifest = adapter._verified_manifest
+    definition = adapter.pinned_definition
+    if manifest is None or definition is None or adapter._scope_plan is None:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    vector = _validate_d5_agent_iteration(adapter, node_id, list(iteration_vector))
+    if type(task_identity) is not str:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    port_text = os.environ.get("CODEXBRIDGE_WORKFLOW_BRIDGE_PORT", "")
+    if not port_text.isascii() or not port_text.isdigit() or int(port_text) != port:
+        raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+    provider, registry, context = build_codex_agent_runtime(
+        port=port,
+        allowed_roots=tuple(allowed_roots),
+        workspace_root=manifest.workspace_root,
+    )
+    validate_pinned_agent_definition(definition, registry)
+    run_directory = Path(state_root) / run_id
+    ledger = open_agent_ledger_for_manifest(
+        run_directory,
+        manifest,
+        expected_port=port,
+    )
+    step_identity = f"{node_id}:{canonical_json(list(vector))}"
+    checkpoint = _prepare_d5_agent_request_step(step_identity)(
+        state_root,
+        run_id,
+        allowed_roots,
+        expected_identity,
+        expected_plan_sha256,
+        port,
+        node_id,
+        list(vector),
+        task_name,
+        task_spec,
+        input_data,
+        variables,
+    )
+    checkpoint = _validate_envelope(
+        checkpoint,
+        expected_fields={
+            "checkpoint_version",
+            "kind",
+            "binding_identity",
+            "d5_plan_sha256",
+            "node_id",
+            "iteration_vector",
+            "task_name",
+            "task_spec_sha256",
+            "input_sha256",
+            "variables_sha256",
+            "projection_present",
+            "projection_sha256",
+            "invocation_id",
+            "request_json",
+            "error_code",
+        },
+        expected_kind="d5_agent_request_preparation",
+        expected_identity=expected_identity,
+        expected_version=1,
+    )
+    projection_present = "cbvars" in variables
+    if (
+        checkpoint["checkpoint_version"] != 1
+        or checkpoint["d5_plan_sha256"] != expected_plan_sha256
+        or checkpoint["node_id"] != node_id
+        or checkpoint["iteration_vector"] != list(vector)
+        or checkpoint["task_name"] != task_name
+        or checkpoint["task_spec_sha256"] != sha256_json(task_spec)
+        or checkpoint["input_sha256"] != sha256_json(input_data)
+        or checkpoint["variables_sha256"] != sha256_json(variables)
+        or checkpoint["projection_present"] is not projection_present
+        or checkpoint["projection_sha256"] != sha256_json(variables.get("cbvars"))
+        or checkpoint["invocation_id"] != ledger.invocation_id_for(node_id, list(vector))
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    if checkpoint["error_code"] is not None:
+        wire = task_spec.get("with")
+        operation = wire.get("operation", "invoke") if type(wire) is dict else "invoke"
+        if (
+            checkpoint["request_json"] is not None
+            or ledger.get_invocation_for_node(node_id, list(vector)) is not None
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        return _agent_preparation_error_result(
+            checkpoint["invocation_id"],
+            operation,
+            checkpoint["error_code"],
+        )
+    return _execute_prepared_agent_invocation(
+        ledger,
+        provider,
+        context,
+        checkpoint["request_json"],
+        node_id=node_id,
+        iteration_vector=list(vector),
+        definition_sha256=manifest.source_sha256,
+        input_data=input_data,
+        variables=variables,
     )
 
 
@@ -1394,8 +1736,7 @@ def _execute_verified_run(
                         raise StrictWorkflowExecutionError("strict_execution_uncertain")
                     if checkpoint["error_code"] is not None:
                         if (
-                            type(checkpoint["error_code"]) is not str
-                            or checkpoint["request_json"] is not None
+                            checkpoint["request_json"] is not None
                             or ledger.get_invocation_for_node(node_id, list(iteration_vector))
                             is not None
                         ):
@@ -1404,37 +1745,22 @@ def _execute_verified_run(
                         operation = (
                             wire.get("operation", "invoke") if type(wire) is dict else "invoke"
                         )
-                        if operation not in {"invoke", "observe", "wait", "interrupt"}:
-                            raise StrictWorkflowExecutionError("strict_execution_uncertain")
-                        return AgentResult(
-                            invocation_id=checkpoint["invocation_id"],
-                            operation=operation,
-                            provider="codex",
-                            target="default",
-                            status="FAILED",
-                            error=AgentError(checkpoint["error_code"]),
-                        ).to_dict()
-                    if type(checkpoint["request_json"]) is not str:
-                        raise StrictWorkflowExecutionError("strict_execution_uncertain")
-                    request = AgentRequest.from_json(checkpoint["request_json"])
-                    if request.target_context != context:
-                        raise StrictWorkflowExecutionError("strict_execution_uncertain")
-                    existing = ledger.get_invocation_for_node(node_id, list(iteration_vector))
-                    if (
-                        existing is not None
-                        and PreparedProviderRequest(request, context).to_json()
-                        != existing.request_json
-                    ):
-                        raise StrictWorkflowExecutionError("strict_execution_uncertain")
-                    result = AgentInvocationExecutor(ledger, provider).execute(
-                        lambda: AgentRequest.from_json(checkpoint["request_json"]),
-                        node_pointer=node_id,
+                        return _agent_preparation_error_result(
+                            checkpoint["invocation_id"],
+                            operation,
+                            checkpoint["error_code"],
+                        )
+                    return _execute_prepared_agent_invocation(
+                        ledger,
+                        provider,
+                        context,
+                        checkpoint["request_json"],
+                        node_id=node_id,
                         iteration_vector=list(iteration_vector),
                         definition_sha256=manifest.source_sha256,
-                        task_input=input_data,
+                        input_data=input_data,
                         variables=variables,
                     )
-                    return result.to_dict()
                 if _operation == "call" and _task_spec.get("call") == "codex-job":
                     if execution_mode != "authorized_codex":
                         raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
@@ -1556,17 +1882,45 @@ def _execute_verified_d5_run(
     state_root: str,
     run_id: str,
     allowed_roots: list[str],
+    d5_agent_mode: bool = False,
 ) -> dict[str, Any]:
     try:
         definition = adapter.pinned_definition
         plan = adapter._scope_plan
         if definition is None or plan is None or not plan.is_d5_revision:
             raise StrictWorkflowExecutionError("strict_execution_uncertain")
-        if any(
-            operation == "call" and task_spec.get("call") != "codexbridge-variable"
-            for _name, operation, task_spec in _pinned_task_map(definition).values()
-        ):
-            raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+        classification = classify_task_tree(definition, strict_contract=True)
+        if d5_agent_mode:
+            if (
+                classification.kind is not StrictTaskTreeKind.STRICT_AGENT
+                or adapter.max_live_codex_jobs != 1
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+            _strict_task_map(definition, execution_mode="authorized_agent")
+            from .interpreter import _validate_d5_agent_validation_view
+            from .structured_loops import normalize_structured_loop_validation_view
+
+            validation_view, validation_contract = normalize_structured_loop_validation_view(
+                definition,
+                plan,
+                adapter.compiled_contract,
+            )
+            _validate_d5_agent_validation_view(
+                definition,
+                plan,
+                validation_view,
+                adapter.compiled_contract,
+                validation_contract,
+            )
+        else:
+            if classification.kind is StrictTaskTreeKind.STRICT_AGENT:
+                raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+            _strict_task_map(definition, execution_mode="isolated")
+            if any(
+                operation == "call" and task_spec.get("call") != "codexbridge-variable"
+                for _name, operation, task_spec in _pinned_task_map(definition).values()
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
         identity = adapter.checkpoint_identity
         state_root = str(Path(state_root).resolve(strict=True))
         roots = list(allowed_roots)
@@ -1638,6 +1992,42 @@ def _execute_verified_d5_run(
                     "node_id": node_id,
                     "iteration_vector": list(vector),
                 }
+            elif action == "agent_action":
+                if not d5_agent_mode:
+                    raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+                (
+                    task_identity,
+                    task_name,
+                    task_spec,
+                    input_data,
+                    variables,
+                    node_id,
+                    vector,
+                ) = arguments
+                if type(variables) is not dict:
+                    raise StrictWorkflowExecutionError("strict_execution_uncertain")
+                port_text = os.environ.get("CODEXBRIDGE_WORKFLOW_BRIDGE_PORT", "")
+                if not port_text.isascii() or not port_text.isdigit():
+                    raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+                port = int(port_text)
+                if not 1 <= port <= 65535:
+                    raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+                return _execute_d5_agent_action(
+                    adapter,
+                    state_root=state_root,
+                    run_id=run_id,
+                    allowed_roots=roots,
+                    expected_identity=identity,
+                    expected_plan_sha256=plan_sha256,
+                    port=port,
+                    task_identity=task_identity,
+                    task_name=task_name,
+                    task_spec=task_spec,
+                    input_data=input_data,
+                    variables=variables,
+                    node_id=node_id,
+                    iteration_vector=tuple(vector),
+                )
             elif action == "scoped_mutation":
                 arguments_value, node_id, phase, vector = arguments
                 return _execute_d5_scoped_mutation(
@@ -1710,6 +2100,36 @@ def _execute_d5_isolated_ows_workflow(
             state_root=state_root,
             run_id=run_id,
             allowed_roots=allowed_roots,
+        )
+    except Exception as error:
+        raise _safe_execution_error(error) from None
+
+
+@DBOS.workflow()
+def _execute_d5_isolated_agent_ows_workflow(
+    run_id: str,
+    state_root: str,
+    allowed_roots: list[str],
+) -> dict[str, Any]:
+    """Execute a verified isolated D5 Agent run through the existing ledger path."""
+    try:
+        adapter = StrictWorkflowVariableRuntimeAdapter.from_d5_isolated_manifest_claim(
+            Path(state_root),
+            run_id,
+            allowed_roots=tuple(allowed_roots),
+        )
+        workflow_id = DBOS.workflow_id
+        if (
+            type(workflow_id) is not str
+            or workflow_id != adapter.checkpoint_identity["workflow_id"]
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        return _execute_verified_d5_run(
+            adapter,
+            state_root=state_root,
+            run_id=run_id,
+            allowed_roots=allowed_roots,
+            d5_agent_mode=True,
         )
     except Exception as error:
         raise _safe_execution_error(error) from None

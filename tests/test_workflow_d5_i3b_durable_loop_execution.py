@@ -190,6 +190,7 @@ def _reserved_d5_run(
     *,
     definition: dict[str, Any] | None = None,
     contract_value: dict[str, Any] | None = None,
+    input_data: Any = None,
 ) -> tuple[Path, str, str, tuple[str, ...]]:
     from codex_bridge.workflows.definition_contract import compile_definition_contract
     from codex_bridge.workflows.definitions import _canonical_json, _validate_source_fields
@@ -275,7 +276,18 @@ def _reserved_d5_run(
         plan,
         compiled_contract,
     )
-    validate_workflow(validation_view, strict_contract=validation_contract)
+    if plan.agent_calls:
+        from codex_bridge.workflows.interpreter import _validate_d5_agent_validation_view
+
+        _validate_d5_agent_validation_view(
+            definition,
+            plan,
+            validation_view,
+            compiled_contract,
+            validation_contract,
+        )
+    else:
+        validate_workflow(validation_view, strict_contract=validation_contract)
 
     state_root = tmp_path / "state"
     workspace = tmp_path / "workspace"
@@ -354,10 +366,13 @@ def _reserved_d5_run(
             created_at,
         )
 
+    if plan.agent_calls:
+        store.get_d5_isolated(definition_id, 1)
+
     normalization = StrictWorkflowBindingVerifier(state_root).normalize_for_definition(
         definition_id,
         1,
-        {},
+        {} if input_data is None else input_data,
         _d5_isolated=True,
     )
     run_directory = state_root / run_id
