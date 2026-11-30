@@ -448,6 +448,70 @@ async def test_startup_wait_never_promotes_failure_or_uncertain_inspection(
     assert result.status != "starting"
 
 
+@pytest.mark.parametrize("ledger_signal", ["invocation", "owned_handle"])
+def test_pre_dbos_pending_rejects_agent_invocation_and_owned_handle_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ledger_signal: str,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    state_root, workspace, _repository, revision, input_example = _strict_state(tmp_path)
+    allowed_roots = (str(workspace.resolve()),)
+    _adapter, run_dir, workflow_id, _context = _prepare_saved_run(
+        state_root=state_root,
+        workspace=workspace,
+        allowed_roots=allowed_roots,
+        revision=revision,
+        input_data=_input_for_saved_run(copy.deepcopy(input_example)),
+        port=18001,
+        ordinal=1,
+    )
+    reservation = StrictWorkflowRequestStore(state_root).read_binding(run_dir.name)
+    assert reservation is not None
+    StrictWorkflowRequestStore(state_root).update_state(run_dir.name, "starting")
+    row = _RequestRow(
+        client_request_id=reservation.client_request_id,
+        workflow_id=workflow_id,
+        run_id=run_dir.name,
+        request_digest=reservation.request_digest,
+        state="starting",
+        created_at=reservation.created_at,
+        updated_at=reservation.created_at,
+    )
+    (run_dir / "worker-entry-status.json").write_text(
+        '{"state":"running","exit_code":null,"error_code":null}',
+        encoding="utf-8",
+    )
+    worker_status = WorkflowWorkerStatus(
+        run_id=run_dir.name,
+        state="running",
+        pid=25371,
+        returncode=None,
+    )
+    if ledger_signal == "invocation":
+        monkeypatch.setattr(
+            service_module,
+            "_read_verified_agent_invocations",
+            lambda *_args, **_kwargs: (SimpleNamespace(),),
+        )
+    else:
+        monkeypatch.setattr(
+            service_module.AgentInvocationLedger,
+            "list_owned_handles",
+            lambda self, **_kwargs: (SimpleNamespace(),),
+        )
+
+    inspection = _inspect_run(
+        state_root,
+        row,
+        allowed_roots=allowed_roots,
+        worker_status=worker_status,
+    )
+
+    assert inspection.status == "needs_reconciliation"
+
+
 def _prepare_prestart_failure(
     *,
     state_root: Path,

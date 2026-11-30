@@ -624,6 +624,7 @@ def test_strict_identity_mismatch_and_error_redaction(tmp_path: Path) -> None:
         "worker_lifecycle",
         "identity_file",
         "invalid_error_code",
+        "live_manager",
     ],
 )
 def test_strict_prestart_failure_requires_and_accepts_positive_exit_evidence(
@@ -708,12 +709,27 @@ def test_strict_prestart_failure_requires_and_accepts_positive_exit_evidence(
             '{"state":"failed","exit_code":1,"error_code":"private error"}',
             encoding="utf-8",
         )
+    worker_status = (
+        WorkflowWorkerStatus(
+            run_id=manifest.run_id,
+            state="running",
+            pid=pid,
+            returncode=None,
+        )
+        if invalid_evidence == "live_manager"
+        else None
+    )
     StrictWorkflowRequestStore(fixture.state_root).update_state(
         manifest.run_id, "needs_reconciliation"
     )
     row = replace(_strict_row(fixture), state="needs_reconciliation")
 
-    inspection = _inspect_run(fixture.state_root, row, allowed_roots=(str(fixture.workspace),))
+    inspection = _inspect_run(
+        fixture.state_root,
+        row,
+        allowed_roots=(str(fixture.workspace),),
+        worker_status=worker_status,
+    )
 
     if invalid_evidence is None:
         assert inspection.status == "failed_to_start"
@@ -736,6 +752,257 @@ def test_live_manager_does_not_promote_reconciliation_row_to_starting(tmp_path: 
         state="running",
         pid=24568,
         returncode=None,
+    )
+
+    inspection = _inspect_run(
+        fixture.state_root,
+        row,
+        allowed_roots=(str(fixture.workspace),),
+        worker_status=live_status,
+    )
+
+    assert inspection.status == "needs_reconciliation"
+
+
+def _write_worker_start_evidence(fixture: _StrictFixture, *, entry_status: str | None) -> None:
+    if entry_status is not None:
+        (fixture.run_directory / "worker-entry-status.json").write_text(
+            entry_status,
+            encoding="utf-8",
+        )
+    (fixture.run_directory / "start-worker.json").write_text(
+        json.dumps(
+            {
+                "workflow_id": fixture.manifest.workflow_id,
+                "run_dir": str(fixture.run_directory),
+                "mode": "start",
+                "pid": 24568,
+                "creation_time_100ns": 123456,
+                "image_path": "isolated-worker.exe",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _write_dbos_status(fixture: _StrictFixture, status: str) -> None:
+    with sqlite3.connect(fixture.run_directory / "dbos.sqlite") as connection:
+        connection.execute(
+            "CREATE TABLE workflow_status (workflow_uuid TEXT PRIMARY KEY, status TEXT NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO workflow_status VALUES (?, ?)",
+            (fixture.manifest.workflow_id, status),
+        )
+
+
+@pytest.mark.parametrize("dbos_status", ["PENDING", "RUNNING"])
+def test_dbos_backed_running_projection_keeps_existing_row_and_manager_independence(
+    tmp_path: Path,
+    dbos_status: str,
+) -> None:
+    fixture = _strict_fixture(tmp_path)
+    row = replace(_strict_row(fixture), state="needs_reconciliation")
+    (fixture.run_directory / "worker-entry-status.json").write_text(
+        '{"state":"running","exit_code":null,"error_code":null}',
+        encoding="utf-8",
+    )
+    _write_worker_start_evidence(fixture, entry_status=None)
+    _write_dbos_status(fixture, dbos_status)
+
+    inspection = _inspect_run(
+        fixture.state_root,
+        row,
+        allowed_roots=(str(fixture.workspace),),
+    )
+
+    assert inspection.status == "running"
+
+
+def test_dbos_pending_without_startup_evidence_keeps_existing_projection(
+    tmp_path: Path,
+) -> None:
+    fixture = _strict_fixture(tmp_path)
+    row = replace(_strict_row(fixture), state="needs_reconciliation")
+    (fixture.run_directory / "worker-entry-status.json").write_text(
+        '{"state":"running","exit_code":null,"error_code":null}',
+        encoding="utf-8",
+    )
+    _write_dbos_status(fixture, "PENDING")
+
+    inspection = _inspect_run(
+        fixture.state_root,
+        row,
+        allowed_roots=(str(fixture.workspace),),
+    )
+
+    assert inspection.status == "starting"
+
+
+def test_startup_seen_running_keeps_existing_projection_without_manager_or_state_gate(
+    tmp_path: Path,
+) -> None:
+    fixture = _strict_fixture(tmp_path)
+    row = replace(_strict_row(fixture), state="needs_reconciliation")
+    (fixture.run_directory / "worker-entry-status.json").write_text(
+        '{"state":"running","exit_code":null,"error_code":null}',
+        encoding="utf-8",
+    )
+    _write_worker_start_evidence(fixture, entry_status=None)
+
+    inspection = _inspect_run(
+        fixture.state_root,
+        row,
+        allowed_roots=(str(fixture.workspace),),
+    )
+
+    assert inspection.status == "starting"
+
+
+@pytest.mark.parametrize(
+    ("entry_status", "has_dbos_sidecar", "manager_live", "expected_status"),
+    [
+        (
+            '{"state":"running","exit_code":null,"error_code":null}',
+            False,
+            True,
+            "starting",
+        ),
+        (None, False, True, "starting"),
+        (
+            '{"state":"running","exit_code":1,"error_code":"OwsError"}',
+            False,
+            True,
+            "needs_reconciliation",
+        ),
+        (
+            '{"state":"failed","exit_code":1,"error_code":"OwsError"}',
+            False,
+            True,
+            "needs_reconciliation",
+        ),
+        (
+            '{"state":"running","exit_code":null,"error_code":null}',
+            True,
+            True,
+            "needs_reconciliation",
+        ),
+        (
+            '{"state":"running","exit_code":null,"error_code":null}',
+            False,
+            False,
+            "needs_reconciliation",
+        ),
+    ],
+)
+def test_pre_dbos_pending_requires_live_worker_and_consistent_evidence(
+    tmp_path: Path,
+    entry_status: str | None,
+    has_dbos_sidecar: bool,
+    manager_live: bool,
+    expected_status: str,
+) -> None:
+    fixture = _strict_fixture(tmp_path)
+    row = replace(_strict_row(fixture), state="starting")
+    if entry_status is not None:
+        (fixture.run_directory / "worker-entry-status.json").write_text(
+            entry_status,
+            encoding="utf-8",
+        )
+    if has_dbos_sidecar:
+        (fixture.run_directory / "dbos.sqlite-wal").write_bytes(b"uncommitted")
+    worker_status = (
+        WorkflowWorkerStatus(
+            run_id=row.run_id,
+            state="running",
+            pid=24568,
+            returncode=None,
+        )
+        if manager_live
+        else None
+    )
+
+    inspection = _inspect_run(
+        fixture.state_root,
+        row,
+        allowed_roots=(str(fixture.workspace),),
+        worker_status=worker_status,
+    )
+
+    assert inspection.status == expected_status
+
+
+def test_pre_dbos_pending_rejects_verified_variable_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    fixture = _strict_fixture(tmp_path)
+    row = replace(_strict_row(fixture), state="starting")
+    (fixture.run_directory / "worker-entry-status.json").write_text(
+        '{"state":"running","exit_code":null,"error_code":null}',
+        encoding="utf-8",
+    )
+    live_status = WorkflowWorkerStatus(
+        run_id=row.run_id,
+        state="running",
+        pid=24568,
+        returncode=None,
+    )
+    verify = service_module.verify_strict_reserved_readonly
+
+    def verify_with_mutation(*args: Any, **kwargs: Any) -> Any:
+        result = verify(*args, **kwargs)
+        assert result is not None
+        return replace(result, mutation_count=1)
+
+    monkeypatch.setattr(service_module, "verify_strict_reserved_readonly", verify_with_mutation)
+
+    inspection = _inspect_run(
+        fixture.state_root,
+        row,
+        allowed_roots=(str(fixture.workspace),),
+        worker_status=live_status,
+    )
+
+    assert inspection.status == "needs_reconciliation"
+
+
+def test_pre_dbos_pending_rejects_codex_job_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    fixture = _strict_fixture(tmp_path)
+    row = replace(_strict_row(fixture), state="starting")
+    (fixture.run_directory / "worker-entry-status.json").write_text(
+        '{"state":"running","exit_code":null,"error_code":null}',
+        encoding="utf-8",
+    )
+    (fixture.run_directory / "codex_jobs.sqlite").write_bytes(b"validated by fixture seam")
+    live_status = WorkflowWorkerStatus(
+        run_id=row.run_id,
+        state="running",
+        pid=24568,
+        returncode=None,
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_read_codex_jobs",
+        lambda *_args, **_kwargs: (
+            (
+                {
+                    "job_id": "job-i206-started",
+                    "task_identity": "first",
+                    "state": "RUNNING",
+                    "thread_id": None,
+                    "turn_id": None,
+                },
+            ),
+            False,
+        ),
     )
 
     inspection = _inspect_run(

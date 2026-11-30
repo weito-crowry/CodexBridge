@@ -33,3 +33,13 @@ PR merge後にoperatorがBridgeを更新・再起動した後、正規GETと新�
 - Ruff check/format、workflow source 3ファイルのmypy、compileall、`git diff --check`: pass
 
 既存の隔離fake-provider DBOS subprocess test 1件は5分超の無出力で中断したため、結果は未確定。全suiteおよび実機D4 recipeは実行していない。
+
+## PR前レビュー修正
+
+- DBOS `PENDING` / `ENQUEUED` / `RUNNING` は、request rowのstateやmanager statusに依存しない従来projectionへ戻した。validなstartup evidenceを伴うworker `running` のprojectionも従来どおりとし、capacity/read-only inspectionからのDBOS認識を維持する。
+- managerの同一run live確認は、DBOS statusがなく、rowが`starting`のpre-DBOS pending projectionに限定した。単なるlive managerでは古い`needs_reconciliation` rowをpendingにしない。
+- pre-DBOS pendingはentry statusの整合、variable mutationゼロ、Agent invocation/owned handleゼロ、job recordゼロ、DBOS本体/sidecar・terminal/result・task eventなし、およびAgent/job ledger混在なしを確認する。既存verified Agent ledger inspectionを利用する。
+- 起動前失敗projectionはmanagerが同一runで稼働中なら拒否する。既存i7c2 isolated runtime testは初回statusに`starting`も許可し、最終`succeeded`確認を維持する。
+- 隔離worker/reader/API/MCP関連の今回の結果: focused projection 23 passed、i7c2 readiness failureと実OS worker recovery 2 passed、startup lifecycle 10 passed、service gate 40 passed、service 40 passed、saved API/MCP 20 passed、D1-I5B3 reader gate 66 passed / 1 skipped（Windows symlink作成権限なし）。
+- 今回の変更対象Ruff check/format、`service.py`のmypy、compileall、`git diff --check`: pass。
+- 前回5分超で中断した隔離fake-provider DBOS testは未確定のまま再試行していない。全suite、実Bridge、旧実機runは今回も未実施。

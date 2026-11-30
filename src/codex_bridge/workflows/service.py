@@ -3053,6 +3053,8 @@ def _inspect_strict_reserved_run(
         return reconciliation(worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id)
 
     if worker_state == "failed" and entry_status is not None and not startup_seen:
+        if _is_live_worker_status(worker_status, row.run_id):
+            return reconciliation(worker_state, timestamp=timestamp)
         if (
             entry_status.get("error_code")
             in {
@@ -3108,10 +3110,6 @@ def _inspect_strict_reserved_run(
     if dbos_status in {"ERROR", "CANCELLED", "FAILED", "RETRIES_EXCEEDED"}:
         return reconciliation(worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id)
     if dbos_status in {"PENDING", "ENQUEUED", "RUNNING"}:
-        if row.state not in {"starting", "running"} or not _is_live_worker_status(
-            worker_status, row.run_id
-        ):
-            return reconciliation(worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id)
         return _RunInspection(
             "running" if startup_seen or row.state == "running" else "starting",
             worker_state,
@@ -3125,12 +3123,7 @@ def _inspect_strict_reserved_run(
             _strict_candidate=True,
             _strict_metadata=replace(metadata, reason_code=None),
         )
-    if (
-        row.state == "starting"
-        and startup_seen
-        and worker_state == "running"
-        and _is_live_worker_status(worker_status, row.run_id)
-    ):
+    if startup_seen and worker_state == "running":
         return _RunInspection(
             "starting",
             worker_state,
@@ -3148,6 +3141,16 @@ def _inspect_strict_reserved_run(
         row.state == "starting"
         and worker_state in {"not_started", "running"}
         and _is_live_worker_status(worker_status, row.run_id)
+        and _pre_dbos_starting_evidence_is_consistent(
+            run_dir,
+            verification,
+            task_classification,
+            entry_status,
+            agent_records,
+            records,
+            jobs,
+            job_reconciliation,
+        )
     ):
         return _RunInspection(
             "starting",
@@ -3180,6 +3183,77 @@ def _inspect_strict_reserved_run(
         job_id=job_id,
         thread_id=thread_id,
     )
+
+
+def _pre_dbos_starting_evidence_is_consistent(
+    run_dir: Path,
+    verification: Any,
+    task_classification: Any,
+    entry_status: dict[str, Any] | None,
+    agent_records: tuple[Any, ...],
+    job_records: tuple[dict[str, Any], ...],
+    jobs: tuple[WorkflowJobSnapshot, ...],
+    job_reconciliation: bool,
+) -> bool:
+    """Reject pre-DBOS pending projections when execution evidence already exists."""
+    if (
+        verification.mutation_count != 0
+        or agent_records
+        or job_records
+        or jobs
+        or job_reconciliation
+        or (
+            entry_status is not None
+            and (
+                entry_status.get("state") != "running"
+                or entry_status.get("exit_code") is not None
+                or entry_status.get("error_code") is not None
+            )
+        )
+        or _has_any_path(
+            run_dir,
+            (
+                "dbos.sqlite",
+                "dbos.sqlite-wal",
+                "dbos.sqlite-shm",
+                "dbos.sqlite-journal",
+                "strict-terminal.json",
+                "result.json",
+                "task-events.jsonl",
+                "jobs.sqlite",
+                "jobs.sqlite-wal",
+                "jobs.sqlite-shm",
+            ),
+        )
+    ):
+        return False
+
+    has_agents = task_classification.kind is StrictTaskTreeKind.STRICT_AGENT
+    has_codex_jobs = task_classification.kind is StrictTaskTreeKind.STRICT_CODEX_JOB
+    agent_database_paths = (
+        "agent_invocations.sqlite",
+        "agent_invocations.sqlite-wal",
+        "agent_invocations.sqlite-shm",
+        "agent_invocations.sqlite-journal",
+    )
+    codex_job_database_paths = (
+        "codex_jobs.sqlite",
+        "codex_jobs.sqlite-wal",
+        "codex_jobs.sqlite-shm",
+        "codex_jobs.sqlite-journal",
+    )
+    if not has_agents and _has_any_path(run_dir, agent_database_paths):
+        return False
+    if not has_codex_jobs and _has_any_path(run_dir, codex_job_database_paths):
+        return False
+    if has_agents:
+        try:
+            ledger = open_agent_ledger_for_manifest(run_dir, verification.manifest)
+            if ledger.list_owned_handles(limit=1):
+                return False
+        except Exception:
+            return False
+    return True
 
 
 _WORKER_ERROR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z", re.ASCII)
