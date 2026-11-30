@@ -8,7 +8,7 @@ existing For, Agent, job, persistence, or execution paths.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, NoReturn
 
 import jq
@@ -82,6 +82,9 @@ class LoopPlan:
     condition: str | None
     max_iterations: int | str | None
     phase_visibility: tuple[ScopePhaseVisibility, ...]
+    rewritten_collection_expression: str | None = None
+    rewritten_condition: str | None = None
+    rewritten_max_iterations: int | str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,28 +238,159 @@ def _required_expression(value: object) -> str:
 def _compile_expression(
     value: object,
     variable_names: frozenset[str],
-    strict_contract: CompiledContract | None,
 ) -> str:
     if type(value) is not str:
         _fail("jq_expression_shape_invalid")
     expression = _required_expression(value)
     try:
-        if strict_contract is not None and "$cbvars.scopes" not in expression:
-            # Resolve current workflow-root references with the existing compiler.
-            # Import lazily so I2 can call this module from interpreter.py safely.
-            from .interpreter import _compile_jq
-
-            _compile_jq(
-                expression,
-                "structured loop expression",
-                variable_names,
-                strict_contract=strict_contract,
-            )
-        else:
-            jq.compile(expression, args={name: None for name in variable_names})
+        jq.compile(expression, args={name: None for name in variable_names})
     except Exception:
         _fail("jq_expression_invalid")
     return value
+
+
+def _planned_phase(
+    plan: StructuredLoopPlan, node_pointer: str, phase_name: str
+) -> ScopePhaseVisibility:
+    matches = [
+        item
+        for item in plan.phase_scopes
+        if item.node_pointer == node_pointer and item.phase == phase_name
+    ]
+    if phase_name == "task" and not matches:
+        task_matches = [item for item in plan.task_scopes if item.node_pointer == node_pointer]
+        if len(task_matches) == 1:
+            task = task_matches[0]
+            return ScopePhaseVisibility(
+                task.node_pointer,
+                "task",
+                task.visible_scope_paths,
+                task.visible_declaration_ids,
+            )
+    if len(matches) != 1:
+        _fail("scope_phase_unknown")
+    return matches[0]
+
+
+def rewrite_structured_loop_expression(
+    plan: StructuredLoopPlan,
+    strict_contract: CompiledContract,
+    node_pointer: str,
+    phase: str,
+    expression: object,
+    *,
+    variable_names: frozenset[str] = frozenset(),
+) -> str:
+    """Validate and rewrite a D5 expression using its statically visible scopes."""
+    if not isinstance(plan, StructuredLoopPlan) or not plan.is_d5_revision:
+        _fail("scope_plan_required")
+    if not isinstance(strict_contract, CompiledContract):
+        _fail("strict_contract_invalid")
+    phase_plan = _planned_phase(plan, node_pointer, phase)
+    source = _required_expression(expression)
+    try:
+        from .interpreter import _rewrite_strict_cbvars
+
+        rewritten = _rewrite_strict_cbvars(
+            source,
+            strict_contract,
+            visible_scope_paths=phase_plan.visible_scope_paths,
+        )
+        names = set(variable_names) | {"cbvars", "context", "input"}
+        if phase_plan.at_name is not None:
+            names.add(phase_plan.at_name)
+        jq.compile(rewritten, args={name: None for name in names})
+        return rewritten
+    except Exception:
+        _fail("jq_expression_invalid")
+
+
+def validate_scoped_variable_owner(
+    plan: StructuredLoopPlan,
+    node_pointer: str,
+    phase: str,
+    owner_scope: str,
+    declaration_id: str,
+) -> VariableScopePlan:
+    """Resolve one explicit mutation owner inside a planned lexical phase."""
+    if not isinstance(plan, StructuredLoopPlan) or not plan.is_d5_revision:
+        _fail("scope_plan_required")
+    phase_plan = _planned_phase(plan, node_pointer, phase)
+    if type(owner_scope) is not str or owner_scope not in phase_plan.visible_scope_paths:
+        _fail("scope_reference_invisible")
+    matches = [item for item in plan.declarations if item.declaration_id == declaration_id]
+    if len(matches) != 1:
+        _fail("scope_reference_invalid")
+    declaration = matches[0]
+    visible_in = (
+        declaration_id in phase_plan.visible_declaration_ids
+        if phase == "task"
+        else (node_pointer, phase) in declaration.visible_in
+    )
+    if declaration.owner_scope != owner_scope or not visible_in:
+        _fail("scope_reference_invalid")
+    return declaration
+
+
+def _rewrite_loop_expressions(
+    plan: StructuredLoopPlan, strict_contract: CompiledContract
+) -> StructuredLoopPlan:
+    loops_by_pointer = {item.node_pointer: item for item in plan.loops}
+    rewritten: list[LoopPlan] = []
+    for loop in plan.loops:
+        names = {"cbvars", "context", "input"}
+        for pointer in loop.enclosing_loop_pointers:
+            parent = loops_by_pointer.get(pointer)
+            if parent is None:
+                _fail("scope_loop_chain_invalid")
+            if parent.each_name is not None:
+                names.add(parent.each_name)
+            names.add(parent.at_name)
+        scoped_names = frozenset(names)
+        collection = (
+            rewrite_structured_loop_expression(
+                plan,
+                strict_contract,
+                loop.node_pointer,
+                "entry",
+                loop.collection_expression,
+                variable_names=scoped_names,
+            )
+            if loop.collection_expression is not None
+            else None
+        )
+        condition_phase = "condition_pre" if loop.mode == "while" else "condition_post"
+        condition = (
+            rewrite_structured_loop_expression(
+                plan,
+                strict_contract,
+                loop.node_pointer,
+                condition_phase,
+                loop.condition,
+                variable_names=frozenset((*names, loop.at_name)),
+            )
+            if loop.condition is not None
+            else None
+        )
+        maximum: int | str | None = loop.max_iterations
+        if type(maximum) is str:
+            maximum = rewrite_structured_loop_expression(
+                plan,
+                strict_contract,
+                loop.node_pointer,
+                "entry",
+                maximum,
+                variable_names=scoped_names,
+            )
+        rewritten.append(
+            replace(
+                loop,
+                rewritten_collection_expression=collection,
+                rewritten_condition=condition,
+                rewritten_max_iterations=maximum,
+            )
+        )
+    return replace(plan, loops=tuple(rewritten))
 
 
 def _validate_jq_name(value: object) -> str:
@@ -319,13 +453,10 @@ def _check_action_shape(task_spec: dict[str, Any], *, for_task: bool) -> None:
 def _read_for_spec(
     value: object,
     variable_names: frozenset[str],
-    strict_contract: CompiledContract,
 ) -> tuple[str, str, str]:
     if type(value) is not dict or set(value) - {"in", "each", "at"} or "in" not in value:
         _fail("for_task_shape_invalid")
-    expression = _compile_expression(
-        value["in"], variable_names | {"context", "input"}, strict_contract
-    )
+    expression = _compile_expression(value["in"], variable_names | {"context", "input"})
     each_name = value.get("each", "item")
     at_name = value.get("at", "index")
     each = _validate_jq_name(each_name)
@@ -473,9 +604,7 @@ def compile_structured_loop_plan(
                     _fail("for_task_shape_invalid")
                 _check_action_shape(task_spec, for_task=True)
                 body = _validate_task_list_shape(task_spec["do"])
-                collection, each_name, at_name = _read_for_spec(
-                    task_spec["for"], jq_variables, contract
-                )
+                collection, each_name, at_name = _read_for_spec(task_spec["for"], jq_variables)
                 if marker is not None and marker.mode != "for":
                     _fail("loop_marker_shape_mismatch")
                 loop_path = node_pointer
@@ -533,12 +662,11 @@ def compile_structured_loop_plan(
                     "input",
                     "cbvars",
                 }
-                _compile_expression(marker.condition, loop_variables, contract)
+                _compile_expression(marker.condition, loop_variables)
                 if type(marker.max_iterations) is str:
                     _compile_expression(
                         marker.max_iterations,
                         jq_variables | {"context", "input", "cbvars"},
-                        contract,
                     )
                 loop_path = node_pointer
                 iteration_path = f"{node_pointer}/do"
@@ -704,7 +832,7 @@ def compile_structured_loop_plan(
         )
         for agent in agents
     )
-    return StructuredLoopPlan(
+    plan = StructuredLoopPlan(
         True,
         tuple(frames),
         phase_scopes,
@@ -714,6 +842,7 @@ def compile_structured_loop_plan(
         tuple(controls),
         agent_plans,
     )
+    return _rewrite_loop_expressions(plan, contract)
 
 
 __all__ = [
@@ -730,4 +859,6 @@ __all__ = [
     "TaskScopePlan",
     "VariableScopePlan",
     "compile_structured_loop_plan",
+    "rewrite_structured_loop_expression",
+    "validate_scoped_variable_owner",
 ]

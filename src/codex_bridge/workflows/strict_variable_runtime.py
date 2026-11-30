@@ -11,8 +11,9 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from . import strict_variable_frames as _frames
 from .contracts import (
     CompiledContract,
     ContractResourceLimit,
@@ -31,9 +32,11 @@ from .strict_variable_logic import (
     StrictVariableLogicResourceLimit,
     _pointer_segments,
     resolve_variable_declaration,
+    resolve_variable_declarations,
 )
 from .strict_variable_mutations import (
     MutationContext,
+    StrictWorkflowScopeFrameReference,
     StrictWorkflowVariableMutationStore,
     StrictWorkflowVariableNeedsReconciliation,
     StrictWorkflowVariableResourceLimit,
@@ -43,6 +46,9 @@ from .strict_variables import (
     StrictWorkflowVariableInvalidMetadata,
     StrictWorkflowVariableStorageUnavailable,
 )
+
+if TYPE_CHECKING:
+    from .structured_loops import StructuredLoopPlan
 
 _OPERATIONS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "initialize": (frozenset({"value"}), frozenset()),
@@ -60,6 +66,28 @@ def _startup_measure(name: str) -> AbstractContextManager[None]:
     from .worker_startup_diagnostics import WorkerStartupSubstage, worker_startup_measure
 
     return worker_startup_measure(WorkerStartupSubstage(name))
+
+
+def _scope_runtime_error(error: Exception) -> StrictVariableRuntimeError:
+    if isinstance(error, StrictVariableRuntimeError):
+        return error
+    if isinstance(error, (StrictWorkflowVariableResourceLimit, ContractResourceLimit)):
+        return StrictVariableRuntimeError("strict_variable_resource_limit")
+    if isinstance(error, (StrictWorkflowVariableStorageUnavailable,)):
+        return StrictVariableRuntimeError("strict_variable_storage_unavailable")
+    if isinstance(error, StrictWorkflowVariableInvalidMetadata):
+        return StrictVariableRuntimeError("strict_variable_invalid")
+    if isinstance(error, (StrictWorkflowVariableNeedsReconciliation, StrictWorkflowVariableError)):
+        return StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+    if isinstance(error, StrictVariableLogicResourceLimit):
+        return StrictVariableRuntimeError("strict_variable_resource_limit")
+    if isinstance(error, StrictVariableLogicError):
+        return StrictVariableRuntimeError("strict_variable_invalid")
+    from .structured_loops import StructuredLoopError
+
+    if isinstance(error, StructuredLoopError):
+        return StrictVariableRuntimeError("strict_variable_invalid")
+    return StrictVariableRuntimeError("strict_variable_invalid")
 
 
 class StrictVariableRuntimeError(RuntimeError):
@@ -103,6 +131,8 @@ class PreparedStrictVariableMutation:
     expected_before_digest: str | None = field(repr=False)
     evaluated_arguments_sha256: str = field(repr=False)
     _operation_args_json: str = field(repr=False)
+    owner_scope: str = field(default="workflow", repr=False)
+    scope_phase: str | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return "PreparedStrictVariableMutation(<redacted>)"
@@ -121,6 +151,7 @@ class StrictWorkflowVariableRuntimeAdapter:
         normalized_input: dict[str, Any] | None = None,
         verified_manifest: StrictWorkflowManifestV2 | None = None,
         pinned_definition: dict[str, Any] | None = None,
+        scope_plan: StructuredLoopPlan | None = None,
     ) -> None:
         self._run_directory = Path(run_directory)
         self.compiled_contract = compiled_contract
@@ -129,6 +160,33 @@ class StrictWorkflowVariableRuntimeAdapter:
         self._normalized_input = copy.deepcopy(normalized_input)
         self._verified_manifest = verified_manifest
         self.pinned_definition = copy.deepcopy(pinned_definition) if pinned_definition else None
+        self._scope_plan = scope_plan
+        if scope_plan is not None:
+            from .structured_loops import StructuredLoopPlan
+
+            if not isinstance(scope_plan, StructuredLoopPlan) or not scope_plan.is_d5_revision:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            plan_declarations = {
+                (item.declaration_id, item.owner_scope) for item in scope_plan.declarations
+            }
+            contract_declarations = {
+                (item.declaration_id, item.owner_scope)
+                for item in resolve_variable_declarations(compiled_contract)
+            }
+            if plan_declarations != contract_declarations:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            if self.pinned_definition is not None:
+                from .structured_loops import compile_structured_loop_plan
+
+                try:
+                    pinned_plan = compile_structured_loop_plan(
+                        self.pinned_definition,
+                        strict_contract=compiled_contract,
+                    )
+                except Exception:
+                    raise StrictVariableRuntimeError("strict_variable_invalid") from None
+                if pinned_plan != scope_plan:
+                    raise StrictVariableRuntimeError("strict_variable_invalid")
         self._durable_projection_provider: Callable[..., Mapping[str, Any]] | None = None
         self._durable_prepare_provider: Callable[..., PreparedStrictVariableMutation] | None = None
         self._durable_apply_provider: (
@@ -152,6 +210,7 @@ class StrictWorkflowVariableRuntimeAdapter:
         expected_request_digest: str,
         allowed_roots: tuple[str, ...],
         projection_provider: Callable[[str], Mapping[str, Any]] | None = None,
+        scope_plan: StructuredLoopPlan | None = None,
     ) -> StrictWorkflowVariableRuntimeAdapter:
         """Verify a reserved run through I5 before attaching the I4 store."""
         try:
@@ -164,6 +223,7 @@ class StrictWorkflowVariableRuntimeAdapter:
                 expected_request_digest=expected_request_digest,
                 allowed_roots=allowed_roots,
                 projection_provider=projection_provider,
+                scope_plan=scope_plan,
             )
         except StrictVariableRuntimeError:
             raise
@@ -177,6 +237,7 @@ class StrictWorkflowVariableRuntimeAdapter:
         run_id: str,
         *,
         allowed_roots: tuple[str, ...],
+        scope_plan: StructuredLoopPlan | None = None,
     ) -> StrictWorkflowVariableRuntimeAdapter:
         """Use only identity claims read from the reserved manifest itself."""
         try:
@@ -191,6 +252,7 @@ class StrictWorkflowVariableRuntimeAdapter:
                 expected_workflow_id=claim.workflow_id,
                 expected_request_digest=claim.request_digest,
                 allowed_roots=allowed_roots,
+                scope_plan=scope_plan,
             )
         except StrictVariableRuntimeError:
             raise
@@ -208,6 +270,7 @@ class StrictWorkflowVariableRuntimeAdapter:
         expected_request_digest: str,
         allowed_roots: tuple[str, ...],
         projection_provider: Callable[[str], Mapping[str, Any]] | None = None,
+        scope_plan: StructuredLoopPlan | None = None,
     ) -> StrictWorkflowVariableRuntimeAdapter:
         try:
             run_directory = Path(state_root) / run_id
@@ -245,6 +308,7 @@ class StrictWorkflowVariableRuntimeAdapter:
                     normalized_input=normalized_input,
                     verified_manifest=verified.manifest,
                     pinned_definition=definition.definition,
+                    scope_plan=scope_plan,
                 )
             return adapter
         except StrictVariableRuntimeError:
@@ -258,6 +322,132 @@ class StrictWorkflowVariableRuntimeAdapter:
         if manifest is None:
             raise StrictVariableRuntimeError("strict_variable_run_invalid")
         return checkpoint_identity_from_manifest(manifest)
+
+    def _require_scope_plan(self) -> StructuredLoopPlan:
+        from .structured_loops import StructuredLoopPlan
+
+        if (
+            not isinstance(self._scope_plan, StructuredLoopPlan)
+            or not self._scope_plan.is_d5_revision
+        ):
+            raise StrictVariableRuntimeError("strict_variable_invalid")
+        return self._scope_plan
+
+    def _scope_phase(
+        self,
+        node_id: str,
+        phase: str,
+        iteration_vector: tuple[int, ...] | list[int],
+    ) -> tuple[Any, tuple[int, ...]]:
+        from .structured_loops import ScopePhaseVisibility
+
+        plan = self._require_scope_plan()
+        if (
+            type(node_id) is not str
+            or not node_id
+            or type(phase) is not str
+            or not phase
+            or type(iteration_vector) not in (tuple, list)
+            or any(type(index) is not int or index < 0 for index in iteration_vector)
+        ):
+            raise StrictVariableRuntimeError("strict_variable_invalid")
+        vector = tuple(iteration_vector)
+        if phase == "task":
+            tasks = [item for item in plan.task_scopes if item.node_pointer == node_id]
+            if len(tasks) != 1:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            task = tasks[0]
+            phase_plan = ScopePhaseVisibility(
+                task.node_pointer,
+                "task",
+                task.visible_scope_paths,
+                task.visible_declaration_ids,
+            )
+        else:
+            matches = [
+                item
+                for item in plan.phase_scopes
+                if item.node_pointer == node_id and item.phase == phase
+            ]
+            if len(matches) != 1:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            phase_plan = matches[0]
+            tasks = [item for item in plan.task_scopes if item.node_pointer == node_id]
+            if len(tasks) != 1:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            task = tasks[0]
+        expected_depth = len(task.enclosing_loop_pointers)
+        if phase == "body" and any(loop.node_pointer == node_id for loop in plan.loops):
+            expected_depth += 1
+        if len(vector) != expected_depth:
+            raise StrictVariableRuntimeError("strict_variable_invalid")
+        return phase_plan, vector
+
+    def _frame_references_for_paths(
+        self,
+        scope_paths: tuple[str, ...],
+        iteration_vector: tuple[int, ...],
+    ) -> tuple[StrictWorkflowScopeFrameReference, ...]:
+        plan = self._require_scope_plan()
+        if not scope_paths or scope_paths[0] != "workflow":
+            raise StrictVariableRuntimeError("strict_variable_invalid")
+        frames = {item.scope_path: item for item in plan.scope_frames}
+        root = StrictWorkflowScopeFrameReference("workflow", "workflow-root", None, ())
+        references = [root]
+        if len(scope_paths) == 1:
+            return tuple(references)
+        if len(set(scope_paths)) != len(scope_paths):
+            raise StrictVariableRuntimeError("strict_variable_invalid")
+        for scope_path in scope_paths[1:]:
+            planned = frames.get(scope_path)
+            if planned is None or planned.frame_kind == "workflow":
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            parent = references[-1]
+            if planned.parent_scope_path != parent.scope_path:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            vector_depth = len(planned.enclosing_loop_pointers)
+            if vector_depth > len(iteration_vector):
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            frame_vector = iteration_vector[:vector_depth]
+            if (
+                len(frame_vector) < len(parent.iteration_vector)
+                or frame_vector[: len(parent.iteration_vector)] != parent.iteration_vector
+            ):
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            vector_json = _frames._canonical_iteration_vector(list(frame_vector))
+            frame_id = _frames._child_frame_id(
+                self._store._expected_binding.run_id,
+                parent.frame_id,
+                scope_path,
+                vector_json,
+            )
+            references.append(
+                StrictWorkflowScopeFrameReference(
+                    scope_path,
+                    frame_id,
+                    parent.frame_id,
+                    frame_vector,
+                )
+            )
+        return tuple(references)
+
+    def _frame_path_to(
+        self, scope_path: str, iteration_vector: tuple[int, ...]
+    ) -> tuple[StrictWorkflowScopeFrameReference, ...]:
+        plan = self._require_scope_plan()
+        frames = {item.scope_path: item for item in plan.scope_frames}
+        reversed_paths = [scope_path]
+        seen = {scope_path}
+        while reversed_paths[-1] != "workflow":
+            frame = frames.get(reversed_paths[-1])
+            if frame is None or frame.parent_scope_path is None:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            parent = frame.parent_scope_path
+            if parent in seen or len(reversed_paths) > len(frames):
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            seen.add(parent)
+            reversed_paths.append(parent)
+        return self._frame_references_for_paths(tuple(reversed(reversed_paths)), iteration_vector)
 
     @property
     def max_live_codex_jobs(self) -> int:
@@ -356,6 +546,95 @@ class StrictWorkflowVariableRuntimeAdapter:
         except Exception:
             raise StrictVariableRuntimeError("strict_variable_storage_unavailable") from None
 
+    def scoped_projection_for_phase(
+        self,
+        phase: str,
+        node_id: str,
+        iteration_vector: tuple[int, ...] | list[int] = (),
+    ) -> dict[str, Any]:
+        """Return detached present values from the root and planned visible frames."""
+        try:
+            phase_plan, vector = self._scope_phase(node_id, phase, iteration_vector)
+            references = self._frame_references_for_paths(
+                phase_plan.visible_scope_paths,
+                vector,
+            )
+            return self._store.read_scoped_projection(references)
+        except Exception as error:
+            raise _scope_runtime_error(error) from None
+
+    def enter_scope_frame(
+        self,
+        node_id: str,
+        frame_kind: str,
+        phase: str,
+        iteration_vector: tuple[int, ...] | list[int],
+        created_at: Any,
+    ) -> Any:
+        """Enter one frame named by the pinned D5 plan and persist its initials."""
+        try:
+            plan = self._require_scope_plan()
+            phase_plan, vector = self._scope_phase(node_id, phase, iteration_vector)
+            expected_phase = "body" if frame_kind == "iteration" else "entry"
+            if phase != expected_phase or frame_kind not in {"loop", "iteration", "nested_do"}:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            matches = [
+                frame
+                for frame in plan.scope_frames
+                if frame.owner_node_pointer == node_id and frame.frame_kind == frame_kind
+            ]
+            if len(matches) != 1:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            planned = matches[0]
+            if (
+                len(vector) != len(planned.enclosing_loop_pointers)
+                or planned.parent_scope_path not in phase_plan.visible_scope_paths
+            ):
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            parent_chain = self._frame_path_to(planned.parent_scope_path or "", vector)
+            entered = self._store.enter_frame(
+                parent_chain[-1].frame_id,
+                planned.scope_path,
+                list(vector),
+                created_at,
+            )
+            if entered.created_at != _frames._canonical_timestamp(created_at):
+                raise StrictWorkflowVariableNeedsReconciliation()
+            self._store.initialize_scope_frame(entered.frame_id, node_id, vector)
+            return entered
+        except Exception as error:
+            raise _scope_runtime_error(error) from None
+
+    def close_scope_frame(
+        self,
+        node_id: str,
+        frame_kind: str,
+        phase: str,
+        iteration_vector: tuple[int, ...] | list[int],
+        closed_at: Any,
+    ) -> Any:
+        """Close the deterministic frame selected by its planned owner node."""
+        try:
+            plan = self._require_scope_plan()
+            _phase_plan, vector = self._scope_phase(node_id, phase, iteration_vector)
+            expected_phase = "body" if frame_kind == "iteration" else "output"
+            if phase != expected_phase or frame_kind not in {"loop", "iteration", "nested_do"}:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            matches = [
+                frame
+                for frame in plan.scope_frames
+                if frame.owner_node_pointer == node_id and frame.frame_kind == frame_kind
+            ]
+            if len(matches) != 1:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            planned = matches[0]
+            if len(vector) != len(planned.enclosing_loop_pointers):
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            references = self._frame_path_to(planned.scope_path, vector)
+            return self._store.close_frame(references[-1].frame_id, closed_at)
+        except Exception as error:
+            raise _scope_runtime_error(error) from None
+
     def prepare_mutation(
         self,
         arguments: Mapping[str, Any],
@@ -441,6 +720,382 @@ class StrictWorkflowVariableRuntimeAdapter:
             raise StrictVariableRuntimeError("strict_variable_invalid") from None
         except Exception:
             raise StrictVariableRuntimeError("strict_variable_invalid") from None
+
+    def prepare_scoped_mutation(
+        self,
+        arguments: Mapping[str, Any],
+        *,
+        node_id: str,
+        phase: str,
+        iteration_vector: tuple[int, ...] | list[int],
+    ) -> PreparedStrictVariableMutation:
+        """Prepare an explicit D5 owner-scope mutation against its planned frame."""
+        try:
+            from .structured_loops import validate_scoped_variable_owner
+
+            if not isinstance(arguments, Mapping):
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            owner_scope = arguments.get("scope")
+            declaration_id = arguments.get("declaration_id")
+            operation = arguments.get("operation")
+            if (
+                type(owner_scope) is not str
+                or type(declaration_id) is not str
+                or type(operation) is not str
+                or operation not in _OPERATIONS
+            ):
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            plan = self._require_scope_plan()
+            _phase_plan, vector = self._scope_phase(node_id, phase, iteration_vector)
+            validate_scoped_variable_owner(plan, node_id, phase, owner_scope, declaration_id)
+            if owner_scope == "workflow":
+                return self.prepare_mutation(
+                    arguments,
+                    node_id=node_id,
+                    iteration_vector=vector,
+                )
+            resolve_variable_declaration(self.compiled_contract, declaration_id, owner_scope)
+
+            required, optional = _OPERATIONS[operation]
+            expected = {"operation", "declaration_id", "scope"} | required | optional
+            base = {"operation", "declaration_id", "scope"}
+            if set(arguments) - expected or not (base | required) <= set(arguments):
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            operation_args = {
+                name: value
+                for name, value in arguments.items()
+                if name not in {"operation", "declaration_id", "scope"}
+            }
+            if operation in {"object_set", "object_delete"}:
+                pointer = operation_args.pop("path")
+                _pointer_segments(pointer)
+                operation_args["pointer"] = pointer
+            args_json = canonical_json(operation_args)
+            args_digest = sha256_json(dict(arguments))
+            references = self._frame_references_for_paths(
+                _phase_plan.visible_scope_paths,
+                vector,
+            )
+            target = next(
+                (item for item in references if item.scope_path == owner_scope),
+                None,
+            )
+            if target is None:
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            context = MutationContext(
+                node_path=node_id,
+                iteration_vector=vector,
+                frame_id=target.frame_id,
+                mutation_ordinal=0,
+            )
+            execution_key = self._store.execution_key_for(context)
+            historical = self._store.get_mutation(execution_key)
+            if historical is not None:
+                prepared = PreparedStrictVariableMutation(
+                    context=context,
+                    declaration_id=declaration_id,
+                    operation=operation,
+                    expected_before_version=historical.before_version,
+                    expected_before_digest=historical.before_digest,
+                    evaluated_arguments_sha256=args_digest,
+                    _operation_args_json=args_json,
+                    owner_scope=owner_scope,
+                    scope_phase=phase,
+                )
+                self._store.verify_existing_prepared_scoped(
+                    context,
+                    owner_scope,
+                    declaration_id,
+                    operation,
+                    expected_before_version=historical.before_version,
+                    expected_before_digest=historical.before_digest,
+                    **operation_args,
+                )
+                return prepared
+
+            self._store.read_scoped_projection(references)
+            current = self._store.read_current(target.frame_id, declaration_id)
+            return PreparedStrictVariableMutation(
+                context=context,
+                declaration_id=declaration_id,
+                operation=operation,
+                expected_before_version=current.version,
+                expected_before_digest=current.value_digest,
+                evaluated_arguments_sha256=args_digest,
+                _operation_args_json=args_json,
+                owner_scope=owner_scope,
+                scope_phase=phase,
+            )
+        except Exception as error:
+            raise _scope_runtime_error(error) from None
+
+    def _validate_prepared_scope(
+        self, prepared: PreparedStrictVariableMutation
+    ) -> tuple[tuple[StrictWorkflowScopeFrameReference, ...], StrictWorkflowScopeFrameReference]:
+        from .structured_loops import validate_scoped_variable_owner
+
+        if not isinstance(prepared, PreparedStrictVariableMutation):
+            raise StrictVariableRuntimeError("strict_variable_invalid")
+        if prepared.owner_scope == "workflow":
+            raise StrictVariableRuntimeError("strict_variable_invalid")
+        if type(prepared.scope_phase) is not str:
+            raise StrictVariableRuntimeError("strict_variable_invalid")
+        phase_plan, vector = self._scope_phase(
+            prepared.context.node_path,
+            prepared.scope_phase,
+            prepared.context.iteration_vector,
+        )
+        validate_scoped_variable_owner(
+            self._require_scope_plan(),
+            prepared.context.node_path,
+            prepared.scope_phase,
+            prepared.owner_scope,
+            prepared.declaration_id,
+        )
+        if prepared.context.mutation_ordinal != 0:
+            raise StrictVariableRuntimeError("strict_variable_invalid")
+        references = self._frame_references_for_paths(phase_plan.visible_scope_paths, vector)
+        target = next(
+            (item for item in references if item.scope_path == prepared.owner_scope),
+            None,
+        )
+        if target is None or prepared.context.frame_id != target.frame_id:
+            raise StrictVariableRuntimeError("strict_variable_invalid")
+        return references, target
+
+    def apply_scoped_prepared(self, prepared: PreparedStrictVariableMutation) -> dict[str, Any]:
+        """Apply a prepared D5 mutation, or read-verify its already committed key."""
+        try:
+            references, _target = self._validate_prepared_scope(prepared)
+            arguments = parse_strict_json(prepared._operation_args_json)
+            execution_key = self._store.execution_key_for(prepared.context)
+            historical = self._store.get_mutation(execution_key)
+            if historical is not None:
+                result = self._store.verify_existing_prepared_scoped(
+                    prepared.context,
+                    prepared.owner_scope,
+                    prepared.declaration_id,
+                    prepared.operation,
+                    expected_before_version=prepared.expected_before_version,
+                    expected_before_digest=prepared.expected_before_digest,
+                    **arguments,
+                )
+            else:
+                self._store.read_scoped_projection(references)
+                result = self._store.apply_scoped(
+                    prepared.context,
+                    prepared.owner_scope,
+                    prepared.declaration_id,
+                    prepared.operation,
+                    expected_before_version=prepared.expected_before_version,
+                    expected_before_digest=prepared.expected_before_digest,
+                    **arguments,
+                )
+            if result.after_present:
+                return {"present": True, "value": copy.deepcopy(result.after_value)}
+            return {"present": False}
+        except Exception as error:
+            raise _scope_runtime_error(error) from None
+
+    def verify_scoped_historical_prepared_readonly(
+        self, prepared: PreparedStrictVariableMutation
+    ) -> dict[str, Any]:
+        """Verify a scoped ledger result without reading current frame values."""
+        try:
+            self._validate_prepared_scope(prepared)
+            arguments = parse_strict_json(prepared._operation_args_json)
+            result = self._store.verify_existing_prepared_scoped(
+                prepared.context,
+                prepared.owner_scope,
+                prepared.declaration_id,
+                prepared.operation,
+                expected_before_version=prepared.expected_before_version,
+                expected_before_digest=prepared.expected_before_digest,
+                **arguments,
+            )
+            if result.after_present:
+                return {"present": True, "value": copy.deepcopy(result.after_value)}
+            return {"present": False}
+        except Exception as error:
+            raise _scope_runtime_error(error) from None
+
+    def serialize_scoped_prepared_mutation(
+        self, prepared: PreparedStrictVariableMutation
+    ) -> dict[str, Any]:
+        """Serialize the explicit v2 scoped checkpoint without changing root v1."""
+        try:
+            self._validate_prepared_scope(prepared)
+            if prepared.owner_scope == "workflow":
+                raise StrictVariableRuntimeError("strict_variable_invalid")
+            return {
+                "format_version": 2,
+                "binding_identity": self.checkpoint_identity,
+                "execution_key": self._store.execution_key_for(prepared.context),
+                "node_id": prepared.context.node_path,
+                "iteration_vector": list(prepared.context.iteration_vector),
+                "frame_id": prepared.context.frame_id,
+                "mutation_ordinal": prepared.context.mutation_ordinal,
+                "subflow_call_context": None,
+                "owner_scope": prepared.owner_scope,
+                "scope_phase": prepared.scope_phase,
+                "declaration_id": prepared.declaration_id,
+                "operation": prepared.operation,
+                "expected_before_version": prepared.expected_before_version,
+                "expected_before_digest": prepared.expected_before_digest,
+                "evaluated_arguments_sha256": prepared.evaluated_arguments_sha256,
+                "operation_args": parse_strict_json(prepared._operation_args_json),
+            }
+        except Exception as error:
+            raise _scope_runtime_error(error) from None
+
+    def restore_scoped_prepared_mutation(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        node_id: str,
+        phase: str,
+        iteration_vector: tuple[int, ...] | list[int],
+        evaluated_arguments_sha256: str | None = None,
+    ) -> PreparedStrictVariableMutation:
+        """Validate a v2 scoped checkpoint against its static owner and frame chain."""
+        try:
+            from .structured_loops import validate_scoped_variable_owner
+
+            fields = {
+                "format_version",
+                "binding_identity",
+                "execution_key",
+                "node_id",
+                "iteration_vector",
+                "frame_id",
+                "mutation_ordinal",
+                "subflow_call_context",
+                "owner_scope",
+                "scope_phase",
+                "declaration_id",
+                "operation",
+                "expected_before_version",
+                "expected_before_digest",
+                "evaluated_arguments_sha256",
+                "operation_args",
+            }
+            if type(payload) is not dict or set(payload) != fields:
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            if (
+                type(payload.get("format_version")) is not int
+                or payload.get("format_version") != 2
+                or payload.get("binding_identity") != self.checkpoint_identity
+                or payload.get("node_id") != node_id
+                or type(payload.get("iteration_vector")) is not list
+                or payload.get("iteration_vector") != list(iteration_vector)
+                or type(payload.get("mutation_ordinal")) is not int
+                or payload.get("mutation_ordinal") != 0
+                or payload.get("subflow_call_context") is not None
+                or payload.get("scope_phase") != phase
+                or type(payload.get("owner_scope")) is not str
+            ):
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            owner_scope = payload["owner_scope"]
+            declaration_id = payload.get("declaration_id")
+            operation = payload.get("operation")
+            if (
+                owner_scope == "workflow"
+                or type(declaration_id) is not str
+                or type(operation) is not str
+                or operation not in _OPERATIONS
+            ):
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            _phase_plan, vector = self._scope_phase(node_id, phase, iteration_vector)
+            validate_scoped_variable_owner(
+                self._require_scope_plan(),
+                node_id,
+                phase,
+                owner_scope,
+                declaration_id,
+            )
+            resolve_variable_declaration(self.compiled_contract, declaration_id, owner_scope)
+            required, optional = _OPERATIONS[operation]
+            operation_args = payload.get("operation_args")
+            if type(operation_args) is not dict:
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            required_internal = set(required)
+            allowed_internal = set(required | optional)
+            if operation in {"object_set", "object_delete"}:
+                required_internal.discard("path")
+                allowed_internal.discard("path")
+                required_internal.add("pointer")
+                allowed_internal.add("pointer")
+            if set(operation_args) - allowed_internal or not required_internal <= set(
+                operation_args
+            ):
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            if operation in {"object_set", "object_delete"}:
+                _pointer_segments(operation_args.get("pointer"))
+            version = payload.get("expected_before_version")
+            digest = payload.get("expected_before_digest")
+            if type(version) is not int or version < 0:
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            if version == 0:
+                if digest is not None:
+                    raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            elif (
+                type(digest) is not str
+                or len(digest) != 64
+                or any(character not in "0123456789abcdef" for character in digest)
+            ):
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            arguments_digest = payload.get("evaluated_arguments_sha256")
+            if (
+                type(arguments_digest) is not str
+                or len(arguments_digest) != 64
+                or any(character not in "0123456789abcdef" for character in arguments_digest)
+                or (
+                    evaluated_arguments_sha256 is not None
+                    and arguments_digest != evaluated_arguments_sha256
+                )
+            ):
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            reconstructed_arguments: dict[str, Any] = {
+                "operation": operation,
+                "declaration_id": declaration_id,
+                "scope": owner_scope,
+                **operation_args,
+            }
+            if operation in {"object_set", "object_delete"}:
+                reconstructed_arguments["path"] = reconstructed_arguments.pop("pointer")
+            if sha256_json(reconstructed_arguments) != arguments_digest:
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            references = self._frame_references_for_paths(
+                _phase_plan.visible_scope_paths,
+                vector,
+            )
+            target = next(
+                (item for item in references if item.scope_path == owner_scope),
+                None,
+            )
+            if target is None or payload.get("frame_id") != target.frame_id:
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            context = MutationContext(
+                node_path=node_id,
+                iteration_vector=vector,
+                frame_id=target.frame_id,
+                mutation_ordinal=0,
+            )
+            if payload.get("execution_key") != self._store.execution_key_for(context):
+                raise StrictVariableRuntimeError("strict_variable_needs_reconciliation")
+            return PreparedStrictVariableMutation(
+                context=context,
+                declaration_id=declaration_id,
+                operation=operation,
+                expected_before_version=version,
+                expected_before_digest=digest,
+                evaluated_arguments_sha256=arguments_digest,
+                _operation_args_json=canonical_json(operation_args),
+                owner_scope=owner_scope,
+                scope_phase=phase,
+            )
+        except Exception as error:
+            raise _scope_runtime_error(error) from None
 
     def apply_prepared(self, prepared: PreparedStrictVariableMutation) -> dict[str, Any]:
         """Commit/replay the captured payload and return the call's safe output."""

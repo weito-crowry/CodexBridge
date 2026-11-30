@@ -127,6 +127,19 @@ class StrictWorkflowVariableState:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class StrictWorkflowScopeFrameReference:
+    """One statically planned frame in an ordered visible scope chain."""
+
+    scope_path: str = field(repr=False)
+    frame_id: str = field(repr=False)
+    parent_frame_id: str | None = field(repr=False)
+    iteration_vector: tuple[int, ...] = field(repr=False)
+
+    def __repr__(self) -> str:
+        return "StrictWorkflowScopeFrameReference(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class StrictWorkflowVariableMutation:
     """Verified historical mutation result with redacted value storage."""
 
@@ -220,7 +233,53 @@ class StrictWorkflowVariableMutationStore:
         expected_before_digest: str | None,
         **operation_args: object,
     ) -> StrictWorkflowVariableMutation:
-        """Atomically commit a state change and ledger row, or replay history."""
+        """Atomically commit a root/exact-frame state change or replay history."""
+        return self._apply(
+            context,
+            declaration_id,
+            operation,
+            expected_before_version=expected_before_version,
+            expected_before_digest=expected_before_digest,
+            _scoped_owner_scope=None,
+            **operation_args,
+        )
+
+    def apply_scoped(
+        self,
+        context: MutationContext,
+        owner_scope: str,
+        declaration_id: str,
+        operation: str,
+        *,
+        expected_before_version: int,
+        expected_before_digest: str | None,
+        **operation_args: object,
+    ) -> StrictWorkflowVariableMutation:
+        """Apply through the internal D5 path, allowing a planned ancestor vector."""
+        if type(owner_scope) is not str or not owner_scope or owner_scope == "workflow":
+            raise StrictWorkflowVariableInvalidMetadata()
+        return self._apply(
+            context,
+            declaration_id,
+            operation,
+            expected_before_version=expected_before_version,
+            expected_before_digest=expected_before_digest,
+            _scoped_owner_scope=owner_scope,
+            **operation_args,
+        )
+
+    def _apply(
+        self,
+        context: MutationContext,
+        declaration_id: str,
+        operation: str,
+        *,
+        expected_before_version: int,
+        expected_before_digest: str | None,
+        _scoped_owner_scope: str | None,
+        **operation_args: object,
+    ) -> StrictWorkflowVariableMutation:
+        """Commit one validated request using the unchanged execution identity."""
         context_identity, vector = self._validate_context(context)
         self._validate_cas_metadata(expected_before_version, expected_before_digest)
         if type(declaration_id) is not str or type(operation) is not str:
@@ -260,7 +319,14 @@ class StrictWorkflowVariableMutationStore:
                 and frame["scope_path"] == "workflow"
                 and not stored_vector
             )
-            if not is_root_frame and stored_vector != vector:
+            if _scoped_owner_scope is None:
+                if not is_root_frame and stored_vector != vector:
+                    raise StrictWorkflowVariableInvalidMetadata()
+            elif (
+                frame["scope_path"] != _scoped_owner_scope
+                or len(stored_vector) > len(vector)
+                or vector[: len(stored_vector)] != stored_vector
+            ):
                 raise StrictWorkflowVariableInvalidMetadata()
             declaration = resolve_variable_declaration(
                 self._compiled_contract, declaration_id, frame["scope_path"]
@@ -273,6 +339,8 @@ class StrictWorkflowVariableMutationStore:
                 (execution_key,),
             ).fetchone()
             if existing is not None:
+                if _scoped_owner_scope is not None and frame["status"] != "ACTIVE":
+                    raise StrictWorkflowVariableNeedsReconciliation()
                 result = self._replay_existing(
                     existing,
                     history,
@@ -542,6 +610,123 @@ class StrictWorkflowVariableMutationStore:
         finally:
             self._close_read_connection(connection)
 
+    def read_scoped_projection(
+        self,
+        frame_chain: tuple[StrictWorkflowScopeFrameReference, ...],
+    ) -> dict[str, Any]:
+        """Read one audited root plus visible planned frames in one transaction."""
+        if type(frame_chain) is not tuple or not frame_chain:
+            raise StrictWorkflowVariableInvalidMetadata()
+        if any(not isinstance(item, StrictWorkflowScopeFrameReference) for item in frame_chain):
+            raise StrictWorkflowVariableInvalidMetadata()
+        root_reference = frame_chain[0]
+        if (
+            root_reference.scope_path != "workflow"
+            or root_reference.frame_id != "workflow-root"
+            or root_reference.parent_frame_id is not None
+            or root_reference.iteration_vector != ()
+        ):
+            raise StrictWorkflowVariableInvalidMetadata()
+
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = self._open_read_connection()
+            connection.execute("BEGIN")
+            frames = self._validate_database(connection)
+            _mutations, _state_count, current_bytes = self._audit_all(connection, frames)
+            if current_bytes > _MAX_STATE_BYTES:
+                raise StrictWorkflowVariableStorageUnavailable()
+            previous = root_reference
+            resolved: list[sqlite3.Row] = []
+            seen_paths = {"workflow"}
+            for reference in frame_chain:
+                if (
+                    type(reference.scope_path) is not str
+                    or type(reference.frame_id) is not str
+                    or type(reference.iteration_vector) is not tuple
+                    or any(
+                        type(index) is not int or index < 0 for index in reference.iteration_vector
+                    )
+                ):
+                    raise StrictWorkflowVariableInvalidMetadata()
+                if reference.scope_path == "workflow":
+                    if reference is not root_reference:
+                        raise StrictWorkflowVariableInvalidMetadata()
+                    frame = frames.get("workflow-root")
+                else:
+                    if (
+                        reference.scope_path in seen_paths
+                        or reference.parent_frame_id != previous.frame_id
+                        or not _frames._is_static_child_scope(
+                            previous.scope_path, reference.scope_path
+                        )
+                        or len(reference.iteration_vector) < len(previous.iteration_vector)
+                        or reference.iteration_vector[: len(previous.iteration_vector)]
+                        != previous.iteration_vector
+                    ):
+                        raise StrictWorkflowVariableInvalidMetadata()
+                    vector_json = _frames._canonical_iteration_vector(
+                        list(reference.iteration_vector)
+                    )
+                    expected_id = _frames._child_frame_id(
+                        self._expected_binding.run_id,
+                        previous.frame_id,
+                        reference.scope_path,
+                        vector_json,
+                    )
+                    if reference.frame_id != expected_id:
+                        raise StrictWorkflowVariableInvalidMetadata()
+                    frame = frames.get(reference.frame_id)
+                    if (
+                        frame is None
+                        or frame["parent_frame_id"] != previous.frame_id
+                        or frame["scope_path"] != reference.scope_path
+                        or frame["iteration_vector_json"] != vector_json
+                    ):
+                        raise StrictWorkflowVariableConflict()
+                    seen_paths.add(reference.scope_path)
+                if frame is None or frame["status"] != "ACTIVE":
+                    raise StrictWorkflowVariableConflict()
+                resolved.append(frame)
+                previous = reference
+
+            root = resolved[0]
+            projection: dict[str, Any] = {"workflow": {}, "scopes": {}}
+            for declaration in self._declarations.values():
+                if declaration.owner_scope != "workflow":
+                    continue
+                history = self._load_history(connection, root, declaration)
+                latest = history.states[max(history.states)]
+                if (
+                    history.state_row is not None
+                    and latest.present
+                    and latest.value_json is not None
+                ):
+                    projection["workflow"][declaration.declaration_id] = parse_strict_json(
+                        latest.value_json
+                    )
+            for reference, frame in zip(frame_chain[1:], resolved[1:], strict=True):
+                values: dict[str, Any] = {}
+                for declaration in self._declarations.values():
+                    if declaration.owner_scope != reference.scope_path:
+                        continue
+                    history = self._load_history(connection, frame, declaration)
+                    latest = history.states[max(history.states)]
+                    if (
+                        history.state_row is not None
+                        and latest.present
+                        and latest.value_json is not None
+                    ):
+                        values[declaration.declaration_id] = parse_strict_json(latest.value_json)
+                projection["scopes"][reference.scope_path] = values
+            return projection
+        except (StrictWorkflowVariableError, StrictVariableLogicError):
+            raise
+        except Exception:
+            raise StrictWorkflowVariableStorageUnavailable() from None
+        finally:
+            self._close_read_connection(connection)
+
     def get_mutation(self, execution_key: str) -> StrictWorkflowVariableMutation | None:
         """Read one historical result after validating its variable chain."""
         if type(execution_key) is not str or _EXECUTION_KEY.fullmatch(execution_key) is None:
@@ -584,7 +769,53 @@ class StrictWorkflowVariableMutationStore:
         expected_before_digest: str | None,
         **operation_args: object,
     ) -> StrictWorkflowVariableMutation:
-        """Verify an already committed prepared mutation without writing.
+        """Verify an already committed root/exact-frame mutation without writing."""
+        return self._verify_existing_prepared(
+            context,
+            declaration_id,
+            operation,
+            expected_before_version=expected_before_version,
+            expected_before_digest=expected_before_digest,
+            _scoped_owner_scope=None,
+            **operation_args,
+        )
+
+    def verify_existing_prepared_scoped(
+        self,
+        context: MutationContext,
+        owner_scope: str,
+        declaration_id: str,
+        operation: str,
+        *,
+        expected_before_version: int,
+        expected_before_digest: str | None,
+        **operation_args: object,
+    ) -> StrictWorkflowVariableMutation:
+        """Verify a committed D5 result, including after its planned frame closes."""
+        if type(owner_scope) is not str or not owner_scope or owner_scope == "workflow":
+            raise StrictWorkflowVariableInvalidMetadata()
+        return self._verify_existing_prepared(
+            context,
+            declaration_id,
+            operation,
+            expected_before_version=expected_before_version,
+            expected_before_digest=expected_before_digest,
+            _scoped_owner_scope=owner_scope,
+            **operation_args,
+        )
+
+    def _verify_existing_prepared(
+        self,
+        context: MutationContext,
+        declaration_id: str,
+        operation: str,
+        *,
+        expected_before_version: int,
+        expected_before_digest: str | None,
+        _scoped_owner_scope: str | None,
+        **operation_args: object,
+    ) -> StrictWorkflowVariableMutation:
+        """Verify a committed prepared mutation without writing.
 
         This is used after a DBOS step checkpoint is returned. Unlike ``apply``,
         a missing execution row is uncertainty and never causes a new mutation.
@@ -620,7 +851,7 @@ class StrictWorkflowVariableMutationStore:
             frames = self._validate_database(connection)
             _self_audit, _state_count, _current_bytes = self._audit_all(connection, frames)
             frame = frames.get(context.frame_id)
-            if frame is None or frame["status"] != "ACTIVE":
+            if frame is None:
                 raise StrictWorkflowVariableNeedsReconciliation()
             stored_vector = _frames._decode_iteration_vector(frame["iteration_vector_json"])
             is_root_frame = (
@@ -629,7 +860,15 @@ class StrictWorkflowVariableMutationStore:
                 and frame["scope_path"] == "workflow"
                 and not stored_vector
             )
-            if not is_root_frame and stored_vector != vector:
+            if _scoped_owner_scope is None:
+                if frame["status"] != "ACTIVE" or (not is_root_frame and stored_vector != vector):
+                    raise StrictWorkflowVariableNeedsReconciliation()
+            elif (
+                frame["status"] not in {"ACTIVE", "CLOSED"}
+                or frame["scope_path"] != _scoped_owner_scope
+                or len(stored_vector) > len(vector)
+                or vector[: len(stored_vector)] != stored_vector
+            ):
                 raise StrictWorkflowVariableNeedsReconciliation()
             declaration = resolve_variable_declaration(
                 self._compiled_contract, declaration_id, frame["scope_path"]
@@ -824,6 +1063,69 @@ class StrictWorkflowVariableMutationStore:
             raise StrictWorkflowVariableStorageUnavailable() from None
         finally:
             self._close_connection(connection, committed)
+
+    def initialize_scope_frame(
+        self,
+        frame_id: str,
+        owner_node_pointer: str,
+        iteration_vector: tuple[int, ...] | list[int],
+    ) -> tuple[StrictWorkflowVariableMutation, ...]:
+        """Persist declared initials under replay-stable non-root execution keys."""
+        if (
+            type(frame_id) is not str
+            or not frame_id
+            or type(owner_node_pointer) is not str
+            or not owner_node_pointer
+            or type(iteration_vector) not in (tuple, list)
+            or any(type(index) is not int or index < 0 for index in iteration_vector)
+        ):
+            raise StrictWorkflowVariableInvalidMetadata()
+        try:
+            owner_node_pointer.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise StrictWorkflowVariableInvalidMetadata() from None
+
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = self._open_read_connection()
+            frames = self._validate_database(connection)
+            frame = frames.get(frame_id)
+            if frame is None or frame["status"] != "ACTIVE" or frame_id == "workflow-root":
+                raise StrictWorkflowVariableConflict()
+            if _frames._decode_iteration_vector(frame["iteration_vector_json"]) != tuple(
+                iteration_vector
+            ):
+                raise StrictWorkflowVariableInvalidMetadata()
+            owner_scope = frame["scope_path"]
+            self._audit_all(connection, frames)
+        except (StrictWorkflowVariableError, StrictVariableLogicError):
+            raise
+        except Exception:
+            raise StrictWorkflowVariableStorageUnavailable() from None
+        finally:
+            self._close_read_connection(connection)
+
+        initialized: list[StrictWorkflowVariableMutation] = []
+        for ordinal, declaration in enumerate(self._declarations.values(), start=1):
+            if declaration.owner_scope != owner_scope or not declaration.has_initial:
+                continue
+            context = MutationContext(
+                node_path=owner_node_pointer,
+                iteration_vector=tuple(iteration_vector),
+                frame_id=frame_id,
+                mutation_ordinal=ordinal,
+            )
+            initialized.append(
+                self.apply_scoped(
+                    context,
+                    owner_scope,
+                    declaration.declaration_id,
+                    "initialize",
+                    expected_before_version=0,
+                    expected_before_digest=None,
+                )
+            )
+        return tuple(initialized)
 
     def _validate_context(
         self, context: MutationContext

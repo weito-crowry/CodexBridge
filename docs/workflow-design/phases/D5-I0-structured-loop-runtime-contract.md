@@ -93,7 +93,9 @@ D5 revisionのみ、workflow-rootに加え全loop instance、各iteration、通�
 例: /do/0/issues はIssue一覧loopの共有変数、/do/0/issues/do は各Issue iteration、/do/0/issues/do/0/repair-loop は各Issue内の再修正loop、/do/0/issues/do/0/repair-loop/do は各attempt。業務固有scope型ではない。
 
 既存 $cbvars.workflow.<declaration_id> / 既存root shorthandは意味・wireを維持。非root readは $cbvars.scopes["/do/0/issues/do"]["declaration-id"] の静的2段selectorを導入。mutationは既存call/operation/argsでscopeに静的owner_scope文字列を指定（workflowは従来通り）。declaration IDがownerと一致し、現在の字句的可視frame stackから一意に解決できることをvalidate。兄弟/未来/閉じたframe、動的selector、暗黙parent探索、同名shadowによる曖昧解決を拒否。別scope同名可、ID全体一意。外側へのwriteは明示scope指定で可能。root shorthandはrootのみ。局所missingは既存のguarded jq同様nullに変換しない。prompt bindings、set、switch、dataflow、mutation args、conditionに同じ参照規則を適用。
-frame entryは宣言のinitialを論理的初期値として提供（既存storeのinitial/missing semanticsを再利用し二重initializeしない）。loop共有値は反復間保持、iterationとnested blockは新規entryで独立、退出時閉じる。閉じた値は履歴として残すが実行式から不可視。明示的な親変数更新またはbody output/contextで必要な値を伝える。loop entryのinputとmax/collection式は親scope、loop条件はloop scopeと外側のみ可視（iteration localは条件評価前に明示exportする）、bodyはiteration scopeも可視。loop output/exportは閉鎖後の親scope。通常doのinput/output/exportも親scope。実行異常で途中frameを無条件finally-closeしない（回復可能性保護）。
+非root frame entryでは、そのscopeの宣言initialを既存initialize mutationとして一度だけ永続化する。ordinalはcontractの宣言順で1から割り当て、通常mutation ordinal 0と分ける。beforeはversion 0 / digest null。initialなしはmissing、null initialはpresent null。entryと初期化の間で中断した場合は同じframe・keyで続行し、記録済みinitialを現在値へ巻き戻さず履歴を照合する。CLOSED frameは初期化しない。workflow-rootは従来通りinitialを自動materializeせず、root projectionは実state行のpresent値だけを返す。
+
+loop共有値は反復間保持、iterationとnested blockは新規entryで独立、退出時閉じる。閉じた値は履歴として残すが実行式から不可視。明示的な親変数更新またはbody output/contextで必要な値を伝える。loop entryのinputとmax/collection式は親scope、loop条件はloop scopeと外側のみ可視（iteration localは条件評価前に明示exportする）、bodyはiteration scopeも可視。loop output/exportは閉鎖後の親scope。通常doのinput/output/exportも親scope。実行異常で途中frameを無条件finally-closeしない（回復可能性保護）。
 
 ## 5. 永続化・回復
 
@@ -104,7 +106,7 @@ frame entryは宣言のinitialを論理的初期値として提供（既存store
 - iteration_start / iteration_end: index/vector、bodyの完了またはbreak/continue signal、body result digest、次遷移。step結果の再生で進行し、単なるnode-eventを真実源にしない。
 - loop_exit: 実行回数、termination、結果digest。既存loop output/exportへ接続。
 
-各checkpointはpinned task map、mode、path、vectorの長さ/構造、bindingと入力digestを検査。過去phaseのprojectionを最新DB値で作り直さない。D5 scoped projectionは既存root-only checkpointから別kind/versionとし、明示可視frame ID/path、present値のsnapshotを保存。storeのread_current/read_root_projectionを必要な範囲で拡張。既存root mutation identityを変えず、local mutationは既存MutationContext.frame_idと全vectorを使い、prepare/restore/applyで同じframeを検証。commit済みmutationを繰り返さない。frameが閉じた後の正常DBOS replayでは過去の確定checkpoint/ledgerを読み、現在値を巻き戻さない。任意DBOS rewind、消失したcheckpointの捏造は対象外。不一致は既存整合性エラー/needs_reconciliation。制御signalをユーザー結果と混同しない。観測イベントは既存開始/終了/iteration eventsを再利用し、必要に応じてtermination理由を追加、機密値は記録しない。
+各checkpointはpinned task map、mode、path、vectorの長さ/構造、bindingと入力digestを検査。過去phaseのprojectionを最新DB値で作り直さない。D5 scoped projectionは既存root-only checkpointから別kind/versionとし、明示可視frame ID/path、present値のsnapshotを保存。storeのread_current/read_root_projectionを必要な範囲で拡張。既存root mutation identityを変えず、local mutationは既存MutationContext.frame_idと全vectorを使い、prepare/restore/applyで同じframeを検証する。既存mutation APIの非root exact-vector規則は維持する。D5静的planと可視ancestor chainを検証した内部経路に限り、target frame vectorが実行nodeの全vectorのprefixである外側scopeへの明示writeを許可する。この場合もmutation identityは全実行vector・target frame ID・ordinalを使うため、別iterationは別keyになる。commit済みmutationを繰り返さない。CLOSED frameでは既存keyの履歴照合だけを許可し、current read、新規mutation、再entryは行わない。frameが閉じた後の正常DBOS replayでは過去の確定checkpoint/ledgerを読み、現在値を巻き戻さない。任意DBOS rewind、消失したcheckpointの捏造は対象外。不一致は既存整合性エラー/needs_reconciliation。制御signalをユーザー結果と混同しない。観測イベントは既存開始/終了/iteration eventsを再利用し、必要に応じてtermination理由を追加、機密値は記録しない。
 
 Agent invoke/observe/wait/interruptのidentity算法、MAYBE_SENT、receipt、result、owned handle、deadlineを変更しない。各反復の同一nodeは別vectorなので別論理操作。同じvectorのreplayは追加POSTなし。UNKNOWNを再送根拠にしない。実行可否は分類と既存認可・flagsを通す。AgentのFor制限解除はD5 markerと統合検証が揃うI4でのみ実施。外側For/内側repeatの両vectorを検証。既存max_live_codex_jobs=1 sentinelはAgent総数制限ではない。
 
@@ -114,7 +116,9 @@ Agent invoke/observe/wait/interruptのidentity算法、MAYBE_SENT、receipt、re
 | --- | --- | --- |
 | I1 | pure構文/静的構造compiler、loop marker/control解析、scope path/lexical map、式位置検証設計 | 公式Schema untouched。既存validatorの外部有効化なし。正/負例、escape、nested、旧directive衝突なし。 |
 | I2 | interpreter純粋loop制御、signal伝播、条件strict-single、dataflow | zero/one/many、limit、break/continue、nested、旧For回帰。隔離pure試験。未完成D5をserviceから実行させない。 |
-| I3 | scope adapter/DBOS controlとframe checkpoint、scoped projection/mutation、reader/recovery gate | 初期値・missing・同名・外側明示read/write、frame lifecycle、crash境界、同一結果・mutation一回。旧checkpoint/DB互換。 |
+| I3-A | 既存variables.sqliteのscope adapter（`enter_scope_frame` / `close_scope_frame` / `scoped_projection_for_phase` / `prepare_scoped_mutation` / `apply_scoped_prepared`）、initial、scoped jq guard | 初期値・missing・同名・外側明示read/write、旧root/API互換、isolated DB。production validator/admissionは引き続きD5を拒否。 |
+| I3-B | I2 pure executorの意味を既存interpreterへ接続し、制御実行とDBOS named step/checkpointを実装 | loop/iteration/do境界、crash再開、同一結果・mutation一回。`structured_loop_executor.py`はtest-onlyのまま、重複interpreterを作らない。 |
+| I3-C (必要時) | I3-Bで必要性が確認された隔離回復・reader境界 | 必要な範囲の旧checkpoint/DB互換と隔離回復。 |
 | I4 | Agent統合、全分類/実行経路、marker付きFor対応、admission | nested全vector、Fake dispatch件数、UNKNOWN/timeout、送信前後crash、同一invocation再送なし、旧flags/認可維持。 |
 | I5 | D4由来のD5 recipe、隔離統合・回復試験 | NG→OK、初回OK、上限REJECTED、UNKNOWN停止、外For×内repeat、試行review carry。 |
 | I6 | Windows Native実機dogfood・独立検証・closeout | 実AgentでNG→OKの実修正、独立testとgit diff、invocation/turn/vector、必要に応じ回復。受入範囲・未実施を記録。 |
