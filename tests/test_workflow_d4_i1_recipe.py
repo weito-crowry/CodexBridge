@@ -133,6 +133,36 @@ def _evaluate(expression: str, value: object, contract: dict[str, Any]) -> Any:
     return evaluate_jq(expression, value, strict_contract=compile_contract(contract))
 
 
+def test_review_prompt_requires_diff_execution_and_safe_unknown_failure() -> None:
+    _, definition, _, _ = _read_recipe()
+    raw_prompt = _task_spec(definition, "review_fixture")["with"]["prompt"]
+
+    assert isinstance(raw_prompt, str)
+    prompt = " ".join(raw_prompt.split())
+    assert "Before returning any judgment" in prompt
+    assert "MUST actually execute" in prompt
+    assert "exact read-only shell/tool command" in prompt
+    assert "`git diff -- src/bounds.py tests/test_bounds.py`" in prompt
+    assert "current target fixture working directory" in prompt
+    assert "inspect its output" in prompt
+    assert (
+        "Do not simply state that the diff is unverified without attempting the command" in prompt
+    )
+    assert "Independently compare the actual diff" in prompt
+    assert "do not rely only on prior agent reports" in prompt
+    assert (
+        "If the command is attempted but fails or the evidence cannot be obtained, return UNKNOWN"
+        in prompt
+    )
+    assert "attempted command and a safe failure reason" in prompt
+    assert "Read only the target fixture Git diff and files needed to assess the repair" in prompt
+    assert (
+        "Do not modify files, run tests, stage, commit, push, merge, or access a network" in prompt
+    )
+    assert "Return exactly one JSON object with version, verdict, reason, findings" in prompt
+    assert "version must be integer 1; verdict exactly OK, NG, or UNKNOWN" in prompt
+
+
 def test_saved_recipe_validates_registers_and_binds_three_d2_agents(tmp_path: Path) -> None:
     source, definition, contract, input_example = _read_recipe()
     assert set(contract) == {"contract_version", "input_schema", "output_schema", "variables"}

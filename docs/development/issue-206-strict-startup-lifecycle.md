@@ -57,3 +57,11 @@ read-only確認時点でactive-state rowは7件あり、D4旧2runがそれぞれ
 隔離検証では旧実装の7→8 root追加ケースが`needs_reconciliation`となるREDを確認した。修正後のservice-gate proof matrixは21 passed、追加の非directory root拒否は1 passed。root追加・順番変更・workspaceを許可したroot構成変更で`failed_to_start`へ投影し、不正root、workspace不一致、current policyによる不許可、DBOS sidecar、Agent invocation、exit証拠不一致/欠損ではreconciliationを維持した。Agent prestart失敗2件のcapacity解放/row不変テスト、Agent invocationありの拒否テスト、exit証拠欠損テストは各1 passed。Ruff check/format、service.py mypy、対象3ファイルcompileall、`git diff --check`もpass。全suiteは実行していない。
 
 旧2実機runの修正後projectionと枠解放は未確認。今回の修正を稼働Bridgeへ適用しておらず、再起動・GET・run変更も行っていない。read-only SQLite照会後の`requests.sqlite-shm`は`2026-11-30 01:14:44 UTC`のmtimeを観測したが、読取前の記録がないため更新との因果は不明。復元はしていない。
+
+## 2026-11-30 D4-I2実機完走後のreview証跡
+
+PR #218後の新規実機試行で起動・capacity経路を通過し、workflow `28e25d39-859f-41b3-bbb6-518e369bc8ff` / run `run-ae7df71f82c64d2287ae1390d6c21487`は`succeeded`となった。definition `c26cc04d-a943-41d6-8614-93ca85e620f6` revision 1、client request `a3f9b944-42b3-4e5f-9857-87f42f9289a2`。修正・検証Agentは成功したが、初回review verdictは`UNKNOWN`、Combinedも`UNKNOWN`で、全13 checks中11 PASSに留まり、受入FAILを維持する。
+
+review thread `01a22a5f-a8da-7900-9f69-262c2f59f770`は、read-only diffを確認できていない理由でUNKNOWNを返し、activityにcommand実行はなかった。同じthreadの明示的補足turn `01a22a62-942f-7c20-bba8-42c7ab41761d`では、指定workspaceで`git diff -- src/bounds.py tests/test_bounds.py`を実行したactivity（開始・出力・exit 0）を確認し、`src/bounds.py`の`<`→`<=`一行変更とtest変更なしからreview `OK`を得た。この独立reviewは元Workflow/ledger/resultを変更せず、元runのCombined verdictやFAILを上書きしない。詳細は[D4-I1 recipe証跡](../workflow-design/phases/d4-i1-single-repair-recipe/README.md)を参照。
+
+原因はreview promptの「このread-only commandだけを使ってよい」という表現が実行義務を明確にしていなかったこと。recipeのreview promptに、判断前に指定diffを必ず実行・確認すること、実行失敗時は試行commandと安全な理由を示してUNKNOWNにすることを明記し、契約テストを追加した。JSON/schema・UNKNOWN伝播・read-only制約・model/timeout・Runtimeは変更していない。次のoperator試行はpull後に新しいfixture/definition/runで行う予定であり、今回は実機再試行なし。起動・capacity問題の突破は確認したが、以前のOwsErrorとの原因同一性は未確定。Issue #206は引き続きopen。

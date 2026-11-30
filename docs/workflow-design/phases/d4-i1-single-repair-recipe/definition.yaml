@@ -357,11 +357,17 @@ do:
           reasoning_effort: '${ .agents.review.reasoning_effort }'
         timeout_seconds: '${ .agents.review.timeout_seconds }'
         prompt: |
-          Independently review the single repair against its design and acceptance
-          criteria. Read only the target fixture Git diff and files needed to assess
-          the repair. You may use only the read-only command
-          `git diff -- src/bounds.py tests/test_bounds.py` for the diff. Do not
-          modify files, run tests, stage, commit, push, merge, or access a network.
+          Before returning any judgment, you MUST actually execute the exact
+          read-only shell/tool command `git diff -- src/bounds.py tests/test_bounds.py`
+          in the current target fixture working directory and inspect its output.
+          Do not simply state that the diff is unverified without attempting the
+          command. Independently compare the actual diff output to the design and
+          acceptance criteria; do not rely only on prior agent reports. Read only
+          the target fixture Git diff and files needed to assess the repair. You
+          may use only the exact read-only command above for the diff. If the
+          command is attempted but fails or the evidence cannot be obtained,
+          return UNKNOWN and state the attempted command and a safe failure reason.
+          Do not modify files, run tests, stage, commit, push, merge, or access a network.
           These are prompt instructions; the current D2 wire does not enforce a
           review-only filesystem permission. Return exactly one JSON object with
           version, verdict, reason, findings. version must be integer 1; verdict
