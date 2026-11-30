@@ -15,6 +15,7 @@ from typing import Any, NoReturn
 
 import jq
 
+from .agent_prompt import map_agent_operation_expressions
 from .contracts import CompiledContract, compile_contract
 
 LOOP_MARKER_KEY = "codexbridge-loop"
@@ -307,6 +308,47 @@ def rewrite_structured_loop_expression(
         _fail("jq_expression_invalid")
 
 
+def rewrite_agent_operation_expressions(
+    plan: StructuredLoopPlan,
+    strict_contract: CompiledContract,
+    node_pointer: str,
+    operation: object,
+) -> dict[str, Any]:
+    """Rewrite scoped jq only in the D2 Agent operation's expression fields."""
+    agent_matches = [item for item in plan.agent_calls if item.node_pointer == node_pointer]
+    task_matches = [item for item in plan.task_scopes if item.node_pointer == node_pointer]
+    if (
+        not plan.is_d5_revision
+        or len(agent_matches) != 1
+        or not agent_matches[0].eligible_for_future
+        or len(task_matches) != 1
+    ):
+        _fail("agent_loop_plan_invalid")
+
+    loops_by_pointer = {item.node_pointer: item for item in plan.loops}
+    variable_names = {"cbvars", "context", "input"}
+    for loop_pointer in task_matches[0].enclosing_loop_pointers:
+        loop = loops_by_pointer.get(loop_pointer)
+        if loop is None:
+            _fail("scope_loop_chain_invalid")
+        if loop.each_name is not None:
+            variable_names.add(loop.each_name)
+        variable_names.add(loop.at_name)
+
+    def rewrite(expression: str) -> str:
+        rewritten = rewrite_structured_loop_expression(
+            plan,
+            strict_contract,
+            node_pointer,
+            "operation",
+            expression,
+            variable_names=frozenset(variable_names),
+        )
+        return "${" + rewritten + "}"
+
+    return map_agent_operation_expressions(operation, rewrite)
+
+
 def validate_scoped_variable_owner(
     plan: StructuredLoopPlan,
     node_pointer: str,
@@ -440,6 +482,16 @@ def normalize_structured_loop_validation_view(
         validation_expression = scoped_selector.sub(replace_selector, value[2:-1].strip())
         return "${" + validation_expression + "}"
 
+    def root_agent_validation_expression(expression: str, node_pointer: str) -> str:
+        rewritten_expression = root_validation_expression(
+            expression,
+            node_pointer,
+            "operation",
+        )
+        if type(rewritten_expression) is not str:
+            _fail("agent_expression_invalid")
+        return rewritten_expression
+
     def normalize_task_expressions(task_spec: dict[str, Any], node_pointer: str) -> None:
         input_config = task_spec.get("input")
         if type(input_config) is dict and "from" in input_config:
@@ -459,7 +511,18 @@ def normalize_structured_loop_validation_view(
         if type(switch) is list:
             task_spec["switch"] = transform_expression_tree(switch, node_pointer, "operation")
         arguments = task_spec.get("with")
-        if type(arguments) in (dict, list):
+        if task_spec.get("call") == "codexbridge-agent":
+            from .agent_contracts import (
+                codex_agent_i4b_registry,
+                validate_agent_wire,
+            )
+
+            validate_agent_wire(arguments, codex_agent_i4b_registry())
+            task_spec["with"] = map_agent_operation_expressions(
+                arguments,
+                lambda expression: root_agent_validation_expression(expression, node_pointer),
+            )
+        elif type(arguments) in (dict, list):
             task_spec["with"] = transform_expression_tree(arguments, node_pointer, "operation")
         for section, phase in (("output", "output"), ("export", "export")):
             config = task_spec.get(section)
@@ -1013,6 +1076,7 @@ __all__ = [
     "VariableScopePlan",
     "compile_structured_loop_plan",
     "normalize_structured_loop_validation_view",
+    "rewrite_agent_operation_expressions",
     "rewrite_structured_loop_expression",
     "validate_scoped_variable_owner",
 ]

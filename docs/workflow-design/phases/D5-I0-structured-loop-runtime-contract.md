@@ -108,7 +108,7 @@ loop共有値は反復間保持、iterationとnested blockは新規entryで独�
 
 各checkpointはpinned task map、mode、path、vectorの長さ/構造、bindingと入力digestを検査。過去phaseのprojectionを最新DB値で作り直さない。D5 scoped projectionは既存root-only checkpointから別kind/versionとし、明示可視frame ID/path、present値のsnapshotを保存。storeのread_current/read_root_projectionを必要な範囲で拡張。既存root mutation identityを変えず、local mutationは既存MutationContext.frame_idと全vectorを使い、prepare/restore/applyで同じframeを検証する。既存mutation APIの非root exact-vector規則は維持する。D5静的planと可視ancestor chainを検証した内部経路に限り、target frame vectorが実行nodeの全vectorのprefixである外側scopeへの明示writeを許可する。この場合もmutation identityは全実行vector・target frame ID・ordinalを使うため、別iterationは別keyになる。commit済みmutationを繰り返さない。CLOSED frameでは既存keyの履歴照合だけを許可し、current read、新規mutation、再entryは行わない。frameが閉じた後の正常DBOS replayでは過去の確定checkpoint/ledgerを読み、現在値を巻き戻さない。任意DBOS rewind、消失したcheckpointの捏造は対象外。不一致は既存整合性エラー/needs_reconciliation。制御signalをユーザー結果と混同しない。観測イベントは既存開始/終了/iteration eventsを再利用し、必要に応じてtermination理由を追加、機密値は記録しない。
 
-Agent invoke/observe/wait/interruptのidentity算法、MAYBE_SENT、receipt、result、owned handle、deadlineを変更しない。各反復の同一nodeは別vectorなので別論理操作。同じvectorのreplayは追加POSTなし。UNKNOWNを再送根拠にしない。実行可否は分類と既存認可・flagsを通す。AgentのFor制限解除はD5 markerと統合検証が揃うI4でのみ実施。外側For/内側repeatの両vectorを検証。既存max_live_codex_jobs=1 sentinelはAgent総数制限ではない。
+Agent invoke/observe/wait/interruptのidentity算法、MAYBE_SENT、receipt、result、owned handle、deadlineを変更しない。各反復の同一nodeは別vectorなので別論理操作。同じvectorのreplayは追加POSTなし。UNKNOWNを再送根拠にしない。実行可否は分類と既存認可・flagsを通す。D5 marker付きForでのAgent許可は、I4-Aで検証済みplanを使う隔離実行に限り、公開validator・保存・admission・worker経路はI4-Bまで拒否を維持する。外側For/内側repeatの両vectorを検証。既存max_live_codex_jobs=1 sentinelはAgent総数制限ではない。
 
 ## 6. 実装スライス
 
@@ -119,15 +119,16 @@ Agent invoke/observe/wait/interruptのidentity算法、MAYBE_SENT、receipt、re
 | I3-A | 既存variables.sqliteのscope adapter（`enter_scope_frame` / `close_scope_frame` / `scoped_projection_for_phase` / `prepare_scoped_mutation` / `apply_scoped_prepared`）、initial、scoped jq guard | 初期値・missing・同名・外側明示read/write、旧root/API互換、isolated DB。production validator/admissionは引き続きD5を拒否。 |
 | I3-B | I2 pure executorの意味を既存interpreterへ接続し、制御実行とDBOS named step/checkpointを実装 | loop/iteration/do境界、crash再開、同一結果・mutation一回。`structured_loop_executor.py`はtest-onlyのまま、重複interpreterを作らない。 |
 | I3-C (必要時) | I3-Bで必要性が確認された隔離回復・reader境界 | 必要な範囲の旧checkpoint/DB互換と隔離回復。 |
-| I4 | Agent統合、全分類/実行経路、marker付きFor対応、admission | nested全vector、Fake dispatch件数、UNKNOWN/timeout、送信前後crash、同一invocation再送なし、旧flags/認可維持。 |
+| I4-A | 検証済みD5 planに限定した隔離DBOS Agent実行を既存Agent request preparation・ledger・executorへ接続 | marker付きFor×条件loopのnested vector、fake provider/transport、代表DBOS replay、同一vector再POSTなし。通常公開入口は拒否を維持。 |
+| I4-B | 公開validator、definition store create/update/get/list、binding/snapshot/reservation、reader、service/admission、worker/HTTP/MCPを統合し全体回帰 | 全pinned reader/実行入口、D1–D4/legacy回帰、既存flags・認可維持。対象異常系と全体suiteを検証。 |
 | I5 | D4由来のD5 recipe、隔離統合・回復試験 | NG→OK、初回OK、上限REJECTED、UNKNOWN停止、外For×内repeat、試行review carry。 |
 | I6 | Windows Native実機dogfood・独立検証・closeout | 実AgentでNG→OKの実修正、独立testとgit diff、invocation/turn/vector、必要に応じ回復。受入範囲・未実施を記録。 |
 
-各sliceは小さくcommit/pushしChatGPTが差分レビュー。I1はpure parser/planとテストに限定し、production validation/admissionの新規D5有効化をしない。I2/I3の中間も既存入口から未完成D5を実行させない。I4完了後に全pinned reader経路と設定既定値を確認。不要な設定flag、migration、広範リファクタリングを追加しない。I1で実装可能性のために本書wireを変更する必要が生じた場合は、勝手に別仕様にせず根拠と狭い提案を報告する。
+各sliceは小さくcommit/pushしChatGPTが差分レビュー。I1はpure parser/planとテストに限定し、production validation/admissionの新規D5有効化をしない。I2/I3の中間も既存入口から未完成D5を実行させない。I4-Aは既存の隔離内部入口だけを使い、通常公開経路を有効化しない。I4-Bで全pinned reader/実行経路を統合し、設定既定値を確認する。不要な設定flag、migration、広範リファクタリングを追加しない。I1で実装可能性のために本書wireを変更する必要が生じた場合は、勝手に別仕様にせず根拠と狭い提案を報告する。
 
 ## 7. 受入・残事項
 
-各sliceの対象pytest、Ruff check/format check、関連mypy/compileall。I4–I6で関連既存D1–D4/legacy回帰と全体suite。実行できない項目はNOT_RUN/理由。特にDBOS crash matrixはloop entry、condition、frame enter/close commit直後、mutation commit直後、Agent prepare/dispatch/receipt直後、iteration_end前後を隔離環境で検証する。意図したdistinct vectorの操作とreplayの同一vectorを区別する。
+各sliceの対象pytest、Ruff check/format check、関連mypy/compileall。I4-AはAgent dispatch/receiptに関する代表隔離DBOS replayと関連旧Agent ledger回帰、I4-Bで関連既存D1–D4/legacy回帰と全体suiteを行う。実行できない項目はNOT_RUN/理由。DBOS crash境界はsliceの変更範囲と既存受入証跡に応じて対象を選び、意図したdistinct vectorの操作とreplayの同一vectorを区別する。
 I3-Cで実施したpure loopの限定DBOS再生とrun-local ledger再開の実測は [D5-I3C recovery evidence](D5-I3C-recovery-evidence.md) に記録する。この限定受入は本書のformal statusを変更せず、引き続きDRAFTとする。
 D5 recipeは修正Agent・検証Agent・独立review・combined判定をD4から再利用。NG reviewをloop scopeへ明示保存、OK/UNKNOWNはそれぞれ業務結果を明示保存してBreak。UNKNOWNで新規修正を起動しない。上限はWorkflow指定、終了後REJECTEDへの変換もrecipe。実機でNGを制御するためのfixture/プロンプト設計はI5で確定し、test書換えを禁止、実機受入では自然な偶発NGだけに依存しない。Agent model/effort/回数はWorkflow指定。
 既存resource guardの具体的上限、DBOS checkpointの性能、旧readerの全入口、運用Bridge再起動後の回復は対応sliceで実測する。#206/#221とD4 rewind残件は記録を維持し、D5開始を阻害しない。

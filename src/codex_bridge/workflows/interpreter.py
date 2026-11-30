@@ -170,6 +170,131 @@ def validate_workflow(
     validate_official_schema(definition, schema_path=schema_path)
 
 
+def _validate_d5_agent_validation_view(
+    original_definition: Any,
+    plan: object,
+    validation_view: Any,
+    original_contract: CompiledContract,
+    validation_contract: CompiledContract,
+) -> None:
+    """Validate a normalized D5 view with permission for its pinned Agent calls only."""
+    from .structured_loops import (
+        LOOP_CONTROL_TARGET,
+        StructuredLoopPlan,
+        compile_structured_loop_plan,
+    )
+
+    if (
+        type(original_definition) is not dict
+        or not isinstance(plan, StructuredLoopPlan)
+        or not plan.is_d5_revision
+        or not isinstance(original_contract, CompiledContract)
+        or not isinstance(validation_contract, CompiledContract)
+    ):
+        raise OwsError("D5 Agent validation view mismatch")
+    try:
+        verified_plan = compile_structured_loop_plan(
+            original_definition,
+            strict_contract=original_contract,
+        )
+        original_calls = classify_task_tree(original_definition, strict_contract=True)
+        normalized_calls = classify_task_tree(validation_view, strict_contract=True)
+    except Exception:
+        raise OwsError("D5 Agent validation view mismatch") from None
+    if verified_plan != plan:
+        raise OwsError("D5 Agent validation view mismatch")
+
+    control_plans = {control.node_pointer: control for control in plan.controls}
+    control_calls = [call for call in original_calls.calls if call.target == LOOP_CONTROL_TARGET]
+    original_tasks: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    def index_tasks(tasks: list[Any], scope_pointer: str) -> None:
+        for index, task in enumerate(tasks):
+            task_name, task_spec = next(iter(task.items()))
+            node_pointer = f"{scope_pointer}/{index}/{_escape_node_pointer_segment(task_name)}"
+            original_tasks[node_pointer] = (task_name, task_spec)
+            if "do" in task_spec:
+                index_tasks(task_spec["do"], f"{node_pointer}/do")
+
+    index_tasks(original_definition["do"], "/do")
+    actual_control_pointers = {call.node_pointer for call in control_calls}
+    if (
+        len(control_calls) != len(control_plans)
+        or actual_control_pointers != set(control_plans)
+        or len(actual_control_pointers) != len(control_calls)
+    ):
+        raise OwsError("D5 Agent validation view mismatch")
+    for call in control_calls:
+        control = control_plans.get(call.node_pointer)
+        indexed = original_tasks.get(call.node_pointer)
+        if control is None or indexed is None:
+            raise OwsError("D5 Agent validation view mismatch")
+        _task_name, task_spec = indexed
+        target_loop = next(
+            (loop for loop in plan.loops if loop.node_pointer == control.target_loop_pointer),
+            None,
+        )
+        if (
+            call.target != LOOP_CONTROL_TARGET
+            or set(task_spec) != {"call", "with"}
+            or task_spec.get("call") != LOOP_CONTROL_TARGET
+            or task_spec.get("with") != {"operation": control.operation}
+            or control.operation not in {"break", "continue"}
+            or not control.enclosing_loop_pointers
+            or control.target_loop_pointer != control.enclosing_loop_pointers[-1]
+            or target_loop is None
+            or not target_loop.marked
+        ):
+            raise OwsError("D5 Agent validation view mismatch")
+
+    if any(
+        call.target == LOOP_CONTROL_TARGET or call.node_pointer in control_plans
+        for call in normalized_calls.calls
+    ):
+        raise OwsError("D5 Agent validation view mismatch")
+
+    def call_identity(
+        classification: Any,
+        *,
+        excluded_pointers: frozenset[str] = frozenset(),
+    ) -> tuple[tuple[str, str, str], ...]:
+        return tuple(
+            sorted(
+                (call.node_pointer, call.target, call.task_name)
+                for call in classification.calls
+                if call.node_pointer not in excluded_pointers
+            )
+        )
+
+    original_agent_pointers = {call.node_pointer for call in original_calls.agent_calls}
+    normalized_agent_pointers = {call.node_pointer for call in normalized_calls.agent_calls}
+    planned_agent_pointers = {call.node_pointer for call in plan.agent_calls}
+    allowed_agent_pointers = {
+        call.node_pointer for call in plan.agent_calls if call.eligible_for_future
+    }
+    if (
+        call_identity(original_calls, excluded_pointers=frozenset(control_plans))
+        != call_identity(normalized_calls)
+        or original_agent_pointers != normalized_agent_pointers
+        or original_agent_pointers != planned_agent_pointers
+        or any(not call.eligible_for_future for call in plan.agent_calls)
+        or any(
+            call.node_pointer not in allowed_agent_pointers
+            for call in normalized_calls.agent_calls_under_for
+        )
+    ):
+        raise OwsError("D5 Agent validation view mismatch")
+
+    _validate_subset(
+        validation_view,
+        codex_job_live=True,
+        max_live_codex_jobs=1,
+        strict_contract=validation_contract,
+        _d5_agent_call_pointers=frozenset(allowed_agent_pointers),
+    )
+    validate_official_schema(validation_view)
+
+
 def _validate_dataflow_config(
     config: Any,
     *,
@@ -477,7 +602,12 @@ def _validate_subset(
     codex_job_live: bool = False,
     max_live_codex_jobs: int = 1,
     strict_contract: CompiledContract | None = None,
+    _d5_agent_call_pointers: frozenset[str] = frozenset(),
 ) -> None:
+    if type(_d5_agent_call_pointers) is not frozenset or any(
+        type(pointer) is not str for pointer in _d5_agent_call_pointers
+    ):
+        raise OwsError("strict workflow validation context is invalid")
     if strict_contract is not None and not isinstance(strict_contract, CompiledContract):
         raise OwsError("strict workflow validation context is invalid")
     max_live_codex_jobs = _validate_max_live_codex_jobs(max_live_codex_jobs)
@@ -536,7 +666,9 @@ def _validate_subset(
         raise OwsError("codexbridge-agent requires a strict workflow contract")
     if agent_calls and max_live_codex_jobs != 1:
         raise OwsError("codexbridge-agent requires max_live_codex_jobs=1 sentinel")
-    if task_tree.agent_calls_under_for:
+    if any(
+        call.node_pointer not in _d5_agent_call_pointers for call in task_tree.agent_calls_under_for
+    ):
         raise OwsError("codexbridge-agent may not be nested under for")
     if codex_calls and not codex_job_live:
         raise OwsError("codex-job requires --codex-job-live")
@@ -1755,12 +1887,23 @@ class Interpreter:
                 compiled_plan,
                 strict_contract,
             )
-            validate_workflow(
-                validation_view,
-                codex_job_live=codex_job_live,
-                max_live_codex_jobs=max_live_codex_jobs,
-                strict_contract=validation_contract,
-            )
+            if compiled_plan.agent_calls:
+                if strict_variable_runtime is None or max_live_codex_jobs != 1:
+                    raise OwsError("D5 Agent validation requires its verified runtime")
+                _validate_d5_agent_validation_view(
+                    definition,
+                    compiled_plan,
+                    validation_view,
+                    strict_contract,
+                    validation_contract,
+                )
+            else:
+                validate_workflow(
+                    validation_view,
+                    codex_job_live=codex_job_live,
+                    max_live_codex_jobs=max_live_codex_jobs,
+                    strict_contract=validation_contract,
+                )
         if strict_variable_runtime is not None:
             pinned = strict_variable_runtime.pinned_definition
             if pinned is None or canonical_json(definition) != canonical_json(pinned):
@@ -2898,6 +3041,23 @@ class Interpreter:
                 evaluated_arguments,
                 node_id=node_id,
                 iteration_vector=iteration_vector,
+            )
+        if (
+            operation == "call"
+            and task_spec.get("call") == "codexbridge-agent"
+            and self._structured_loop_plan is not None
+            and self.strict_variable_runtime is not None
+            and self.strict_variable_runtime.has_durable_d5_checkpoint_provider
+        ):
+            return self._d5_checkpoint(
+                "agent_action",
+                identity,
+                task_name,
+                task_spec,
+                input_data,
+                variables,
+                node_id,
+                iteration_vector,
             )
         if (
             self._structured_loop_plan is not None

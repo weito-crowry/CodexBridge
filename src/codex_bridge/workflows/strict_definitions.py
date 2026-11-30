@@ -1055,7 +1055,11 @@ class StrictWorkflowDefinitionStore:
     ) -> DefinitionRevision:
         """Validate pinned D5 syntax through the normal OWS validation view."""
         try:
-            from .interpreter import parse_workflow_text, validate_workflow
+            from .interpreter import (
+                _validate_d5_agent_validation_view,
+                parse_workflow_text,
+                validate_workflow,
+            )
             from .structured_loops import (
                 compile_structured_loop_plan,
                 normalize_structured_loop_validation_view,
@@ -1073,12 +1077,23 @@ class StrictWorkflowDefinitionStore:
                 plan,
                 contract,
             )
-            validate_workflow(
-                validation_view,
-                codex_job_live=True,
-                max_live_codex_jobs=max_jobs,
-                strict_contract=validation_contract,
-            )
+            if plan.agent_calls:
+                if max_jobs != 1:
+                    raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+                _validate_d5_agent_validation_view(
+                    definition,
+                    plan,
+                    validation_view,
+                    contract,
+                    validation_contract,
+                )
+            else:
+                validate_workflow(
+                    validation_view,
+                    codex_job_live=True,
+                    max_live_codex_jobs=max_jobs,
+                    strict_contract=validation_contract,
+                )
             canonical = _canonical_json(definition)
             source_sha256 = hashlib.sha256(source_bytes).hexdigest()
             canonical_sha256 = hashlib.sha256((canonical + "\n").encode("utf-8")).hexdigest()
