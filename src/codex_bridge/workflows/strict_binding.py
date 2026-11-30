@@ -107,10 +107,16 @@ class StrictWorkflowBindingVerifier:
         definition_id: str,
         revision: int,
         raw_input: object,
+        *,
+        _d5_isolated: bool = False,
     ) -> StrictWorkflowInputNormalization:
         """Normalize raw JSON input once against an exact strict revision."""
         try:
-            definition = self._definitions.get(definition_id, revision)
+            definition = (
+                self._definitions.get_d5_isolated(definition_id, revision)
+                if _d5_isolated
+                else self._definitions.get(definition_id, revision)
+            )
             contract = definition.contract
             if not definition.is_strict or contract is None:
                 raise StrictWorkflowBindingError()
@@ -121,7 +127,7 @@ class StrictWorkflowBindingVerifier:
             if type(isolated) is not dict:
                 raise StrictWorkflowBindingError()
             digest = sha256_json(isolated)
-            self._confirm_definition_stable(definition)
+            self._confirm_definition_stable(definition, d5_isolated=_d5_isolated)
             return StrictWorkflowInputNormalization(
                 definition_id=definition.definition_id,
                 definition_revision=definition.revision,
@@ -140,6 +146,7 @@ class StrictWorkflowBindingVerifier:
         *,
         expected_workflow_id: str | None = None,
         expected_request_digest: str | None = None,
+        _d5_isolated: bool = False,
     ) -> StrictWorkflowBindingMetadata:
         """Verify an explicitly supplied post-normalization input snapshot.
 
@@ -150,7 +157,7 @@ class StrictWorkflowBindingVerifier:
         """
         self._validate_expectations(expected_workflow_id, expected_request_digest)
         try:
-            request, definition = self._read_pair(run_id)
+            request, definition = self._read_pair(run_id, d5_isolated=_d5_isolated)
             self._check_pair(request, definition)
             if expected_workflow_id is not None and request.workflow_id != expected_workflow_id:
                 raise StrictWorkflowBindingError()
@@ -171,7 +178,12 @@ class StrictWorkflowBindingVerifier:
                 raise StrictWorkflowBindingError()
             if sha256_json(isolated_snapshot) != request.normalized_input_sha256:
                 raise StrictWorkflowBindingError()
-            self._confirm_stable(run_id, request, definition)
+            self._confirm_stable(
+                run_id,
+                request,
+                definition,
+                d5_isolated=_d5_isolated,
+            )
             return self._metadata(request, normalized_input_snapshot_verified=True)
         except StrictWorkflowBindingError:
             raise
@@ -179,12 +191,19 @@ class StrictWorkflowBindingVerifier:
             raise StrictWorkflowBindingError() from None
 
     def _read_pair(
-        self, run_id: str
+        self,
+        run_id: str,
+        *,
+        d5_isolated: bool = False,
     ) -> tuple[StrictWorkflowRequestReservation, StrictDefinitionRevision]:
         request = self._requests.read_binding(run_id)
         if request is None:
             raise StrictWorkflowBindingError()
-        definition = self._definitions.get(request.definition_id, request.definition_revision)
+        definition = (
+            self._definitions.get_d5_isolated(request.definition_id, request.definition_revision)
+            if d5_isolated
+            else self._definitions.get(request.definition_id, request.definition_revision)
+        )
         return request, definition
 
     @staticmethod
@@ -215,16 +234,30 @@ class StrictWorkflowBindingVerifier:
         run_id: str,
         request: StrictWorkflowRequestReservation,
         definition: StrictDefinitionRevision,
+        *,
+        d5_isolated: bool = False,
     ) -> None:
-        current_request, current_definition = self._read_pair(run_id)
+        current_request, current_definition = self._read_pair(
+            run_id,
+            d5_isolated=d5_isolated,
+        )
         # Lifecycle state can advance while this read-only binding check runs;
         # it is not part of the immutable request/definition binding identity.
         stable_request = replace(current_request, state=request.state)
         if stable_request != request or current_definition != definition:
             raise StrictWorkflowBindingError()
 
-    def _confirm_definition_stable(self, definition: StrictDefinitionRevision) -> None:
-        current = self._definitions.get(definition.definition_id, definition.revision)
+    def _confirm_definition_stable(
+        self,
+        definition: StrictDefinitionRevision,
+        *,
+        d5_isolated: bool = False,
+    ) -> None:
+        current = (
+            self._definitions.get_d5_isolated(definition.definition_id, definition.revision)
+            if d5_isolated
+            else self._definitions.get(definition.definition_id, definition.revision)
+        )
         if current != definition:
             raise StrictWorkflowBindingError()
 

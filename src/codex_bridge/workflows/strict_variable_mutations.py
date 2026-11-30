@@ -1064,6 +1064,46 @@ class StrictWorkflowVariableMutationStore:
         finally:
             self._close_connection(connection, committed)
 
+    def read_frame_history(self, frame_id: str) -> _frames.StrictWorkflowScopeFrameInfo:
+        """Read one deterministic frame after auditing the complete ledger."""
+        if type(frame_id) is not str or not frame_id:
+            raise StrictWorkflowVariableInvalidMetadata()
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = self._open_read_connection()
+            frames = self._validate_database(connection)
+            self._audit_all(connection, frames)
+            frame = frames.get(frame_id)
+            if frame is None:
+                raise StrictWorkflowVariableNeedsReconciliation()
+            return _frames._frame_info(frame)
+        except (StrictWorkflowVariableError, StrictVariableLogicError):
+            raise
+        except Exception:
+            raise StrictWorkflowVariableStorageUnavailable() from None
+        finally:
+            self._close_read_connection(connection)
+
+    def read_frame_history_if_present(
+        self, frame_id: str
+    ) -> _frames.StrictWorkflowScopeFrameInfo | None:
+        """Read a frame if present while still auditing the complete ledger."""
+        if type(frame_id) is not str or not frame_id:
+            raise StrictWorkflowVariableInvalidMetadata()
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = self._open_read_connection()
+            frames = self._validate_database(connection)
+            self._audit_all(connection, frames)
+            frame = frames.get(frame_id)
+            return None if frame is None else _frames._frame_info(frame)
+        except (StrictWorkflowVariableError, StrictVariableLogicError):
+            raise
+        except Exception:
+            raise StrictWorkflowVariableStorageUnavailable() from None
+        finally:
+            self._close_read_connection(connection)
+
     def initialize_scope_frame(
         self,
         frame_id: str,

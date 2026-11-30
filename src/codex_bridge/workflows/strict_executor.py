@@ -9,9 +9,11 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Mapping
+from dataclasses import asdict
+from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from dbos import DBOS
 
@@ -46,6 +48,7 @@ from .interpreter import (
     _task_action,
     compute_codex_job_request,
     compute_task_action,
+    evaluate_jq,
     evaluate_jq_single_result,
     validate_workflow,
 )
@@ -286,6 +289,635 @@ def _apply_mutation_step(execution_key: str) -> Any:
     return DBOS.step(name=_step_name("variable-apply", execution_key))(
         _apply_mutation_checkpoint_body
     )
+
+
+def _d5_plan_sha256(adapter: StrictWorkflowVariableRuntimeAdapter) -> str:
+    plan = adapter._scope_plan
+    if plan is None:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+    def detached(value: Any) -> Any:
+        if type(value) is tuple:
+            return [detached(item) for item in value]
+        if type(value) is list:
+            return [detached(item) for item in value]
+        if type(value) is dict:
+            return {key: detached(item) for key, item in value.items()}
+        return value
+
+    return sha256_json(detached(asdict(plan)))
+
+
+def _verified_d5_adapter(
+    state_root: str,
+    run_id: str,
+    allowed_roots: list[str],
+    expected_identity: Mapping[str, Any],
+    expected_plan_sha256: str,
+) -> StrictWorkflowVariableRuntimeAdapter:
+    try:
+        if (
+            type(state_root) is not str
+            or type(run_id) is not str
+            or type(allowed_roots) is not list
+            or not allowed_roots
+            or any(type(root) is not str for root in allowed_roots)
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        adapter = StrictWorkflowVariableRuntimeAdapter.from_d5_isolated_manifest_claim(
+            Path(state_root),
+            run_id,
+            allowed_roots=tuple(allowed_roots),
+        )
+        if (
+            dict(expected_identity) != adapter.checkpoint_identity
+            or _d5_plan_sha256(adapter) != expected_plan_sha256
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        return adapter
+    except StrictWorkflowExecutionError:
+        raise
+    except Exception as error:
+        raise _safe_execution_error(error) from None
+
+
+def _d5_loop_for_adapter(
+    adapter: StrictWorkflowVariableRuntimeAdapter,
+    node_id: str,
+) -> Any:
+    plan = adapter._scope_plan
+    loops = [loop for loop in plan.loops if loop.node_pointer == node_id] if plan else []
+    if len(loops) != 1:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    return loops[0]
+
+
+def _validate_d5_iteration(
+    adapter: StrictWorkflowVariableRuntimeAdapter,
+    node_id: str,
+    vector: Any,
+) -> tuple[int, ...]:
+    plan = adapter._scope_plan
+    loops = [loop for loop in plan.loops if loop.node_pointer == node_id] if plan else []
+    if (
+        len(loops) != 1
+        or type(vector) is not list
+        or any(type(index) is not int or index < 0 for index in vector)
+        or len(vector) != len(loops[0].enclosing_loop_pointers) + 1
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    return tuple(vector)
+
+
+def _d5_payload_node_and_vector(payload: dict[str, Any]) -> tuple[str, list[int]]:
+    node_id = payload.get("node_id")
+    vector = payload.get("iteration_vector")
+    if (
+        type(node_id) is not str
+        or type(vector) is not list
+        or any(type(index) is not int or index < 0 for index in vector)
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    return node_id, cast(list[int], vector)
+
+
+def _d5_payload_string(payload: dict[str, Any], key: str) -> str:
+    value = payload.get(key)
+    if type(value) is not str:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    return value
+
+
+def _frame_checkpoint_payload(frame: Any) -> dict[str, Any]:
+    return {
+        "frame_id": frame.frame_id,
+        "parent_frame_id": frame.parent_frame_id,
+        "scope_path": frame.scope_path,
+        "iteration_vector": list(frame.iteration_vector),
+        "status": frame.status,
+        "created_at": frame.created_at,
+        "closed_at": frame.closed_at,
+    }
+
+
+def _d5_runtime_expression(value: str) -> str:
+    """Ensure a pinned D5 jq filter uses the workflow runtime wire form."""
+    return value if value.startswith("${") else "${" + value + "}"
+
+
+def _d5_checkpoint_datetime(value: Any) -> datetime:
+    if type(value) is not str:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain") from None
+    if (
+        parsed.tzinfo is None
+        or parsed.utcoffset() != UTC.utcoffset(parsed)
+        or parsed.isoformat(timespec="microseconds") != value
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    return parsed
+
+
+def _d5_checkpoint_body(
+    state_root: str,
+    run_id: str,
+    allowed_roots: list[str],
+    expected_identity: dict[str, Any],
+    expected_plan_sha256: str,
+    action: str,
+    action_identity: str,
+    payload: dict[str, Any],
+    payload_sha256: str,
+) -> dict[str, Any]:
+    try:
+        adapter = _verified_d5_adapter(
+            state_root,
+            run_id,
+            allowed_roots,
+            expected_identity,
+            expected_plan_sha256,
+        )
+        if (
+            type(action) is not str
+            or type(action_identity) is not str
+            or type(payload) is not dict
+            or sha256_json(payload) != payload_sha256
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        plan = adapter._scope_plan
+        if plan is None:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        node_id, vector = _d5_payload_node_and_vector(payload)
+
+        if action == "scoped_projection":
+            phase = _d5_payload_string(payload, "phase")
+            result: Any = adapter.scoped_projection_for_phase(
+                phase,
+                node_id,
+                vector,
+            )
+        elif action == "frame_timestamp":
+            frame_kind = _d5_payload_string(payload, "frame_kind")
+            phase = _d5_payload_string(payload, "phase")
+            frame_action = _d5_payload_string(payload, "frame_action")
+            expected_phase = {
+                "frame_enter": "body" if frame_kind == "iteration" else "entry",
+                "frame_close": "body" if frame_kind == "iteration" else "output",
+            }.get(frame_action)
+            if frame_kind not in {"loop", "iteration", "nested_do"} or phase != expected_phase:
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            phase_plan, frame_vector = adapter._scope_phase(node_id, phase, vector)
+            del phase_plan
+            frames = [
+                frame
+                for frame in plan.scope_frames
+                if frame.owner_node_pointer == node_id and frame.frame_kind == frame_kind
+            ]
+            if len(frames) != 1 or len(frame_vector) != len(frames[0].enclosing_loop_pointers):
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            result = datetime.now(UTC).isoformat(timespec="microseconds")
+        elif action == "frame_enter":
+            timestamp = _d5_checkpoint_datetime(payload.get("timestamp"))
+            frame_kind = _d5_payload_string(payload, "frame_kind")
+            phase = _d5_payload_string(payload, "phase")
+            info = adapter.enter_scope_frame(
+                node_id,
+                frame_kind,
+                phase,
+                vector,
+                timestamp,
+            )
+            result = _frame_checkpoint_payload(info)
+        elif action == "frame_close":
+            timestamp = _d5_checkpoint_datetime(payload.get("timestamp"))
+            frame_kind = _d5_payload_string(payload, "frame_kind")
+            phase = _d5_payload_string(payload, "phase")
+            expected_phase = "body" if frame_kind == "iteration" else "output"
+            if phase != expected_phase:
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            info = adapter.close_scope_frame(
+                node_id,
+                frame_kind,
+                phase,
+                vector,
+                timestamp,
+            )
+            result = _frame_checkpoint_payload(info)
+        elif action == "loop_entry":
+            loop = _d5_loop_for_adapter(adapter, node_id)
+            loop_input = payload.get("input")
+            variables = payload.get("variables")
+            if type(variables) is not dict:
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            if loop.mode == "for":
+                expression = loop.rewritten_collection_expression
+                if type(expression) is not str:
+                    raise StrictWorkflowExecutionError("strict_execution_uncertain")
+                value = evaluate_jq(
+                    _d5_runtime_expression(expression),
+                    loop_input,
+                    variables,
+                    strict_error_boundary=True,
+                )
+                if type(value) is not list:
+                    raise OwsError("for.in must produce an array")
+                result = {"collection": value, "maximum": None}
+            else:
+                maximum_value = loop.rewritten_max_iterations
+                if type(maximum_value) is int:
+                    maximum = maximum_value
+                elif type(maximum_value) is str:
+                    maximum = evaluate_jq_single_result(
+                        _d5_runtime_expression(maximum_value),
+                        loop_input,
+                        variables,
+                        strict_error_boundary=True,
+                    )
+                else:
+                    raise StrictWorkflowExecutionError("strict_execution_uncertain")
+                if type(maximum) is not int or maximum <= 0:
+                    raise OwsError("structured loop max_iterations must be a positive integer")
+                result = {"collection": None, "maximum": maximum}
+        elif action == "condition":
+            loop = _d5_loop_for_adapter(adapter, node_id)
+            phase = _d5_payload_string(payload, "phase")
+            expected_phase = "condition_pre" if loop.mode == "while" else "condition_post"
+            vector_value = _validate_d5_iteration(adapter, node_id, vector)
+            if phase != expected_phase or type(payload.get("variables")) is not dict:
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            condition = loop.rewritten_condition
+            if type(condition) is not str:
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            result_value = evaluate_jq_single_result(
+                _d5_runtime_expression(condition),
+                payload.get("input"),
+                payload["variables"],
+                strict_error_boundary=True,
+            )
+            if type(result_value) is not bool:
+                raise OwsError("structured loop condition must produce exactly one boolean")
+            result = {"condition": result_value, "iteration_vector": list(vector_value)}
+        elif action == "iteration_start":
+            vector_value = _validate_d5_iteration(adapter, node_id, vector)
+            result = {"iteration_vector": list(vector_value), "started": True}
+        elif action in {"iteration_end", "loop_exit"}:
+            loop = _d5_loop_for_adapter(adapter, node_id)
+            operation = payload.get("control")
+            target = payload.get("target_loop_pointer")
+            allowed_targets = {loop.node_pointer, *loop.enclosing_loop_pointers}
+            if (
+                operation not in {"normal", "break", "continue"}
+                or target not in allowed_targets
+                or (operation == "normal" and target != loop.node_pointer)
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            if action == "iteration_end":
+                _validate_d5_iteration(adapter, node_id, vector)
+            elif type(vector) is not list or any(type(i) is not int or i < 0 for i in vector):
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            result = {
+                "result": payload.get("result"),
+                "control": operation,
+                "target_loop_pointer": target,
+            }
+        elif action == "task_action":
+            definition = adapter.pinned_definition
+            if definition is None or type(payload.get("variables")) is not dict:
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            task_name = payload.get("task_name")
+            operation = payload.get("operation")
+            task_spec = payload.get("task_spec")
+            if (
+                type(task_name) is not str
+                or type(operation) is not str
+                or type(task_spec) is not dict
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            pinned = _pinned_task_map(definition).get(node_id)
+            if (
+                pinned is None
+                or pinned[0] != task_name
+                or pinned[1] != operation
+                or canonical_json(pinned[2]) != canonical_json(task_spec)
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            if operation == "call":
+                raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+            interpreter = Interpreter(
+                definition,
+                max_tasks=adapter.max_tasks,
+                max_live_codex_jobs=adapter.max_live_codex_jobs,
+                strict_variable_runtime=adapter,
+                _structured_loop_plan=plan,
+            )
+            rewritten = interpreter._rewrite_d5_value(
+                node_id,
+                "operation",
+                task_spec,
+                payload["variables"],
+            )
+            result = compute_task_action(
+                operation,
+                rewritten,
+                payload.get("input"),
+                payload["variables"],
+                strict_contract=None,
+            )
+        elif action == "mutation_prepare":
+            arguments = payload.get("arguments")
+            phase = _d5_payload_string(payload, "phase")
+            arguments_sha256 = payload.get("evaluated_arguments_sha256")
+            if (
+                type(arguments) is not dict
+                or type(arguments_sha256) is not str
+                or sha256_json(arguments) != arguments_sha256
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            pinned = _pinned_task_map(adapter.pinned_definition or {}).get(node_id)
+            if (
+                pinned is None
+                or pinned[1] != "call"
+                or pinned[2].get("call") != "codexbridge-variable"
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+            prepared = adapter.prepare_scoped_mutation(
+                arguments,
+                node_id=node_id,
+                phase=phase,
+                iteration_vector=vector,
+            )
+            serialized = (
+                adapter.serialize_prepared_mutation(prepared)
+                if prepared.owner_scope == "workflow"
+                else adapter.serialize_scoped_prepared_mutation(prepared)
+            )
+            result = {
+                "owner_scope": prepared.owner_scope,
+                "execution_key": serialized["execution_key"],
+                "prepared": serialized,
+                "evaluated_arguments_sha256": arguments_sha256,
+            }
+        elif action == "mutation_apply":
+            prepared_payload = payload.get("prepared")
+            phase = _d5_payload_string(payload, "phase")
+            owner_scope = payload.get("owner_scope")
+            execution_key = payload.get("execution_key")
+            arguments_sha256 = payload.get("evaluated_arguments_sha256")
+            format_version = (
+                prepared_payload.get("format_version") if type(prepared_payload) is dict else None
+            )
+            if (
+                type(prepared_payload) is not dict
+                or type(owner_scope) is not str
+                or type(execution_key) is not str
+                or prepared_payload.get("execution_key") != execution_key
+                or type(format_version) is not int
+                or format_version not in {1, 2}
+                or type(arguments_sha256) is not str
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            prepared = (
+                adapter.restore_prepared_mutation(
+                    prepared_payload,
+                    node_id=node_id,
+                    iteration_vector=vector,
+                    evaluated_arguments_sha256=arguments_sha256,
+                )
+                if owner_scope == "workflow" and format_version == 1
+                else adapter.restore_scoped_prepared_mutation(
+                    prepared_payload,
+                    node_id=node_id,
+                    phase=phase,
+                    iteration_vector=vector,
+                    evaluated_arguments_sha256=arguments_sha256,
+                )
+            )
+            result = (
+                adapter.apply_prepared(prepared)
+                if owner_scope == "workflow"
+                else adapter.apply_scoped_prepared(prepared)
+            )
+            result = {
+                "owner_scope": owner_scope,
+                "execution_key": execution_key,
+                "result": result,
+                "evaluated_arguments_sha256": arguments_sha256,
+            }
+        else:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+        result = parse_strict_json(canonical_json(result))
+        return {
+            "checkpoint_version": 1,
+            "kind": f"d5_{action}",
+            "binding_identity": expected_identity,
+            "plan_sha256": expected_plan_sha256,
+            "action_identity": action_identity,
+            "payload_sha256": payload_sha256,
+            "result": result,
+        }
+    except StrictWorkflowExecutionError:
+        raise
+    except Exception as error:
+        raise _safe_execution_error(error) from None
+
+
+@cache
+def _d5_checkpoint_step(action: str, action_identity: str) -> Any:
+    return DBOS.step(name=_step_name(f"d5-{action}", action_identity))(_d5_checkpoint_body)
+
+
+def _d5_checkpoint_identity(action: str, payload: dict[str, Any]) -> str:
+    identity: dict[str, Any] = {"action": action}
+    for key in (
+        "node_id",
+        "phase",
+        "frame_kind",
+        "frame_action",
+        "iteration_vector",
+        "task_identity",
+    ):
+        if key in payload:
+            identity[key] = payload[key]
+    return canonical_json(identity)
+
+
+def _run_d5_checkpoint_step(
+    state_root: str,
+    run_id: str,
+    roots: list[str],
+    identity: dict[str, Any],
+    plan_sha256: str,
+    action: str,
+    payload: dict[str, Any],
+) -> Any:
+    try:
+        detached = parse_strict_json(canonical_json(payload))
+        if action in {"frame_enter", "frame_close"}:
+            timestamp = _run_d5_checkpoint_step(
+                state_root,
+                run_id,
+                roots,
+                identity,
+                plan_sha256,
+                "frame_timestamp",
+                {
+                    "node_id": detached.get("node_id"),
+                    "frame_kind": detached.get("frame_kind"),
+                    "frame_action": action,
+                    "phase": detached.get("phase"),
+                    "iteration_vector": detached.get("iteration_vector"),
+                },
+            )
+            if type(timestamp) is not str:
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            detached["timestamp"] = timestamp
+        payload_sha256 = sha256_json(detached)
+        action_identity = _d5_checkpoint_identity(action, detached)
+        checkpoint = _d5_checkpoint_step(action, action_identity)(
+            state_root,
+            run_id,
+            roots,
+            identity,
+            plan_sha256,
+            action,
+            action_identity,
+            detached,
+            payload_sha256,
+        )
+        checkpoint = _validate_envelope(
+            checkpoint,
+            expected_fields={
+                "checkpoint_version",
+                "kind",
+                "binding_identity",
+                "plan_sha256",
+                "action_identity",
+                "payload_sha256",
+                "result",
+            },
+            expected_kind=f"d5_{action}",
+            expected_identity=identity,
+        )
+        if (
+            checkpoint["plan_sha256"] != plan_sha256
+            or checkpoint["action_identity"] != action_identity
+            or checkpoint["payload_sha256"] != payload_sha256
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        return checkpoint["result"]
+    except StrictWorkflowExecutionError:
+        raise
+    except Exception as error:
+        raise _safe_execution_error(error) from None
+
+
+def _execute_d5_scoped_mutation(
+    adapter: StrictWorkflowVariableRuntimeAdapter,
+    *,
+    state_root: str,
+    run_id: str,
+    roots: list[str],
+    identity: dict[str, Any],
+    plan_sha256: str,
+    arguments: Mapping[str, Any],
+    node_id: str,
+    phase: str,
+    iteration_vector: tuple[int, ...],
+) -> dict[str, Any]:
+    detached_arguments = parse_strict_json(canonical_json(dict(arguments)))
+    arguments_sha256 = sha256_json(detached_arguments)
+    prepare_payload = {
+        "arguments": detached_arguments,
+        "node_id": node_id,
+        "phase": phase,
+        "iteration_vector": list(iteration_vector),
+        "evaluated_arguments_sha256": arguments_sha256,
+    }
+    prepared_result = _run_d5_checkpoint_step(
+        state_root,
+        run_id,
+        roots,
+        identity,
+        plan_sha256,
+        "mutation_prepare",
+        prepare_payload,
+    )
+    if (
+        type(prepared_result) is not dict
+        or set(prepared_result)
+        != {
+            "owner_scope",
+            "execution_key",
+            "prepared",
+            "evaluated_arguments_sha256",
+        }
+        or type(prepared_result["prepared"]) is not dict
+        or prepared_result["evaluated_arguments_sha256"] != arguments_sha256
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    owner_scope = prepared_result["owner_scope"]
+    prepared = (
+        adapter.restore_prepared_mutation(
+            prepared_result["prepared"],
+            node_id=node_id,
+            iteration_vector=iteration_vector,
+            evaluated_arguments_sha256=arguments_sha256,
+        )
+        if owner_scope == "workflow"
+        else adapter.restore_scoped_prepared_mutation(
+            prepared_result["prepared"],
+            node_id=node_id,
+            phase=phase,
+            iteration_vector=iteration_vector,
+            evaluated_arguments_sha256=arguments_sha256,
+        )
+    )
+    serialized = prepared_result["prepared"]
+    if (
+        prepared.owner_scope != owner_scope
+        or serialized.get("execution_key") != prepared_result["execution_key"]
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    apply_payload = {
+        "prepared": serialized,
+        "owner_scope": owner_scope,
+        "execution_key": prepared_result["execution_key"],
+        "node_id": node_id,
+        "phase": phase,
+        "iteration_vector": list(iteration_vector),
+        "evaluated_arguments_sha256": arguments_sha256,
+    }
+    applied_result = _run_d5_checkpoint_step(
+        state_root,
+        run_id,
+        roots,
+        identity,
+        plan_sha256,
+        "mutation_apply",
+        apply_payload,
+    )
+    if (
+        type(applied_result) is not dict
+        or set(applied_result)
+        != {"owner_scope", "execution_key", "result", "evaluated_arguments_sha256"}
+        or applied_result["owner_scope"] != owner_scope
+        or applied_result["execution_key"] != prepared_result["execution_key"]
+        or applied_result["evaluated_arguments_sha256"] != arguments_sha256
+        or type(applied_result["result"]) is not dict
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    historical = (
+        adapter.verify_historical_prepared_readonly(prepared)
+        if owner_scope == "workflow"
+        else adapter.verify_scoped_historical_prepared_readonly(prepared)
+    )
+    if canonical_json(historical) != canonical_json(applied_result["result"]):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    return historical
 
 
 def _pinned_task_map(definition: dict[str, Any]) -> dict[str, tuple[str, str, dict[str, Any]]]:
@@ -898,6 +1530,171 @@ def _execute_verified_run(
             "binding": identity,
             "result": validated,
         }
+    except Exception as error:
+        raise _safe_execution_error(error) from None
+
+
+def _execute_verified_d5_run(
+    adapter: StrictWorkflowVariableRuntimeAdapter,
+    *,
+    state_root: str,
+    run_id: str,
+    allowed_roots: list[str],
+) -> dict[str, Any]:
+    try:
+        definition = adapter.pinned_definition
+        plan = adapter._scope_plan
+        if definition is None or plan is None or not plan.is_d5_revision:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        if any(
+            operation == "call" and task_spec.get("call") != "codexbridge-variable"
+            for _name, operation, task_spec in _pinned_task_map(definition).values()
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
+        identity = adapter.checkpoint_identity
+        state_root = str(Path(state_root).resolve(strict=True))
+        roots = list(allowed_roots)
+        plan_sha256 = _d5_plan_sha256(adapter)
+
+        def checkpoint_provider(action: str, *arguments: Any) -> Any:
+            if action == "scoped_projection":
+                phase, node_id, vector = arguments
+                payload = {
+                    "phase": phase,
+                    "node_id": node_id,
+                    "iteration_vector": list(vector),
+                }
+            elif action in {"frame_enter", "frame_close"}:
+                node_id, frame_kind, phase, vector = arguments
+                payload = {
+                    "node_id": node_id,
+                    "frame_kind": frame_kind,
+                    "phase": phase,
+                    "iteration_vector": list(vector),
+                }
+            elif action == "loop_entry":
+                node_id, vector, input_data, variables = arguments
+                payload = {
+                    "node_id": node_id,
+                    "iteration_vector": list(vector),
+                    "input": input_data,
+                    "variables": variables,
+                }
+            elif action == "condition":
+                phase, node_id, vector, input_data, variables = arguments
+                payload = {
+                    "phase": phase,
+                    "node_id": node_id,
+                    "iteration_vector": list(vector),
+                    "input": input_data,
+                    "variables": variables,
+                }
+            elif action in {"iteration_start", "iteration_end", "loop_exit"}:
+                node_id, vector, *details = arguments
+                payload = {"node_id": node_id, "iteration_vector": list(vector)}
+                if action != "iteration_start":
+                    result, control, target = details
+                    payload.update(
+                        {
+                            "result": result,
+                            "control": control,
+                            "target_loop_pointer": target,
+                        }
+                    )
+            elif action == "task_action":
+                (
+                    task_identity,
+                    task_name,
+                    operation,
+                    task_spec,
+                    input_data,
+                    variables,
+                    node_id,
+                    vector,
+                ) = arguments
+                payload = {
+                    "task_identity": task_identity,
+                    "task_name": task_name,
+                    "operation": operation,
+                    "task_spec": task_spec,
+                    "input": input_data,
+                    "variables": variables,
+                    "node_id": node_id,
+                    "iteration_vector": list(vector),
+                }
+            elif action == "scoped_mutation":
+                arguments_value, node_id, phase, vector = arguments
+                return _execute_d5_scoped_mutation(
+                    adapter,
+                    state_root=state_root,
+                    run_id=run_id,
+                    roots=roots,
+                    identity=identity,
+                    plan_sha256=plan_sha256,
+                    arguments=arguments_value,
+                    node_id=node_id,
+                    phase=phase,
+                    iteration_vector=tuple(vector),
+                )
+            else:
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            return _run_d5_checkpoint_step(
+                state_root,
+                run_id,
+                roots,
+                identity,
+                plan_sha256,
+                action,
+                payload,
+            )
+
+        adapter.configure_d5_checkpoint_provider(checkpoint_provider)
+        result = Interpreter(
+            definition,
+            max_tasks=adapter.max_tasks,
+            max_live_codex_jobs=adapter.max_live_codex_jobs,
+            strict_variable_runtime=adapter,
+            _structured_loop_plan=plan,
+        ).run(adapter.normalized_input())
+        validated = _validated_output(adapter.compiled_contract, result)
+        return {
+            "format_version": 1,
+            "status": "succeeded",
+            "reason_code": None,
+            "run_id": run_id,
+            "workflow_id": identity["workflow_id"],
+            "binding": identity,
+            "result": validated,
+        }
+    except Exception as error:
+        raise _safe_execution_error(error) from None
+
+
+@DBOS.workflow()
+def _execute_d5_isolated_ows_workflow(
+    run_id: str,
+    state_root: str,
+    allowed_roots: list[str],
+) -> dict[str, Any]:
+    """Execute one verified pure D5 run through the private SQLite DBOS path."""
+    try:
+        adapter = StrictWorkflowVariableRuntimeAdapter.from_d5_isolated_manifest_claim(
+            Path(state_root),
+            run_id,
+            allowed_roots=tuple(allowed_roots),
+        )
+        workflow_id = DBOS.workflow_id
+        if (
+            type(workflow_id) is not str
+            or workflow_id != adapter.checkpoint_identity["workflow_id"]
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        return _execute_verified_d5_run(
+            adapter,
+            state_root=state_root,
+            run_id=run_id,
+            allowed_roots=allowed_roots,
+        )
     except Exception as error:
         raise _safe_execution_error(error) from None
 

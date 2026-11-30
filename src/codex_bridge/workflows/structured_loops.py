@@ -7,13 +7,15 @@ existing For, Agent, job, persistence, or execution paths.
 
 from __future__ import annotations
 
+import json
 import re
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any, NoReturn
 
 import jq
 
-from .contracts import CompiledContract
+from .contracts import CompiledContract, compile_contract
 
 LOOP_MARKER_KEY = "codexbridge-loop"
 LOOP_CONTROL_TARGET = "codexbridge-loop-control"
@@ -257,7 +259,7 @@ def _planned_phase(
         for item in plan.phase_scopes
         if item.node_pointer == node_pointer and item.phase == phase_name
     ]
-    if phase_name == "task" and not matches:
+    if phase_name in {"task", "task_input", "operation", "output", "export"} and not matches:
         task_matches = [item for item in plan.task_scopes if item.node_pointer == node_pointer]
         if len(task_matches) == 1:
             task = task_matches[0]
@@ -324,7 +326,7 @@ def validate_scoped_variable_owner(
     declaration = matches[0]
     visible_in = (
         declaration_id in phase_plan.visible_declaration_ids
-        if phase == "task"
+        if phase_plan.phase == "task"
         else (node_pointer, phase) in declaration.visible_in
     )
     if declaration.owner_scope != owner_scope or not visible_in:
@@ -391,6 +393,157 @@ def _rewrite_loop_expressions(
             )
         )
     return replace(plan, loops=tuple(rewritten))
+
+
+def normalize_structured_loop_validation_view(
+    definition: dict[str, Any],
+    plan: StructuredLoopPlan,
+    strict_contract: CompiledContract,
+) -> tuple[dict[str, Any], CompiledContract]:
+    """Remove only D5 syntax for the existing OWS subset validator."""
+    if type(definition) is not dict or not plan.is_d5_revision:
+        _fail("scope_plan_required")
+    validation = deepcopy(definition)
+    loops = {item.node_pointer: item for item in plan.loops}
+    names = {
+        name for loop in plan.loops for name in (loop.each_name, loop.at_name) if name is not None
+    }
+    item_name = "_d5_validation_item"
+    while item_name in names:
+        item_name += "_"
+    expression_names = frozenset(names | {"cbvars", "context", "input", "output"})
+    scoped_selector = re.compile(
+        r'\$cbvars\.scopes\[("(?:\\.|[^"\\])*")\]'
+        r'\[("(?:\\.|[^"\\])*")\]'
+    )
+
+    def root_validation_expression(
+        value: object,
+        node_pointer: str,
+        phase: str,
+    ) -> object:
+        if type(value) is not str or not value.startswith("${") or not value.endswith("}"):
+            return value
+        rewrite_structured_loop_expression(
+            plan,
+            strict_contract,
+            node_pointer,
+            phase,
+            value,
+            variable_names=expression_names,
+        )
+
+        def replace_selector(match: re.Match[str]) -> str:
+            declaration_id = json.loads(match.group(2))
+            return "$cbvars.workflow[" + json.dumps(declaration_id) + "]"
+
+        validation_expression = scoped_selector.sub(replace_selector, value[2:-1].strip())
+        return "${" + validation_expression + "}"
+
+    def normalize_task_expressions(task_spec: dict[str, Any], node_pointer: str) -> None:
+        input_config = task_spec.get("input")
+        if type(input_config) is dict and "from" in input_config:
+            input_config["from"] = root_validation_expression(
+                input_config["from"], node_pointer, "task_input"
+            )
+        if "set" in task_spec:
+            task_spec["set"] = transform_expression_tree(
+                task_spec["set"], node_pointer, "operation"
+            )
+        for_task = task_spec.get("for")
+        if type(for_task) is dict and "in" in for_task:
+            loop = loops.get(node_pointer)
+            phase = "entry" if loop is not None else "operation"
+            for_task["in"] = root_validation_expression(for_task["in"], node_pointer, phase)
+        switch = task_spec.get("switch")
+        if type(switch) is list:
+            task_spec["switch"] = transform_expression_tree(switch, node_pointer, "operation")
+        arguments = task_spec.get("with")
+        if type(arguments) in (dict, list):
+            task_spec["with"] = transform_expression_tree(arguments, node_pointer, "operation")
+        for section, phase in (("output", "output"), ("export", "export")):
+            config = task_spec.get(section)
+            if type(config) is dict and "as" in config:
+                config["as"] = root_validation_expression(config["as"], node_pointer, phase)
+
+    def transform_expression_tree(value: Any, node_pointer: str, phase: str) -> Any:
+        if type(value) is str:
+            return root_validation_expression(value, node_pointer, phase)
+        if type(value) is dict:
+            return {
+                key: transform_expression_tree(child, node_pointer, phase)
+                for key, child in value.items()
+            }
+        if type(value) is list:
+            return [transform_expression_tree(child, node_pointer, phase) for child in value]
+        return value
+
+    def walk(tasks: object, scope_pointer: str) -> None:
+        if type(tasks) is not list:
+            return
+        for index, item in enumerate(tasks):
+            if type(item) is not dict or len(item) != 1:
+                continue
+            task_name, task_spec = next(iter(item.items()))
+            if type(task_name) is not str or type(task_spec) is not dict:
+                continue
+            node_pointer = f"{scope_pointer}/{index}/{_escape_pointer_segment(task_name)}"
+            loop = loops.get(node_pointer)
+            metadata = task_spec.get("metadata")
+            if type(metadata) is dict and LOOP_MARKER_KEY in metadata:
+                remaining = {
+                    key: value for key, value in metadata.items() if key != LOOP_MARKER_KEY
+                }
+                if remaining:
+                    task_spec["metadata"] = remaining
+                else:
+                    task_spec.pop("metadata")
+            if loop is not None and loop.mode in {"while", "repeat-until"}:
+                task_spec["for"] = {
+                    "in": "${ [0] }",
+                    "each": item_name,
+                    "at": loop.at_name,
+                }
+            normalize_task_expressions(task_spec, node_pointer)
+            if task_spec.get("call") == LOOP_CONTROL_TARGET:
+                task_spec.clear()
+                task_spec["set"] = {"_d5_validation_placeholder": True}
+            elif task_spec.get("call") == "codexbridge-variable":
+                arguments = task_spec.get("with")
+                if type(arguments) is not dict:
+                    _fail("scope_mutation_invalid")
+                owner_scope = arguments.get("scope")
+                declaration_id = arguments.get("declaration_id")
+                if type(owner_scope) is not str or type(declaration_id) is not str:
+                    _fail("scope_mutation_invalid")
+                try:
+                    validate_scoped_variable_owner(
+                        plan,
+                        node_pointer,
+                        "operation",
+                        owner_scope,
+                        declaration_id,
+                    )
+                except StructuredLoopError:
+                    _fail("scope_mutation_invalid")
+                arguments["scope"] = "workflow"
+            if "do" in task_spec:
+                walk(task_spec["do"], f"{node_pointer}/do")
+
+    walk(validation.get("do"), "/do")
+    contract_value: dict[str, Any] = {
+        "contract_version": strict_contract.contract_version,
+        "input_schema": strict_contract.input_schema,
+        "output_schema": strict_contract.output_schema,
+        "variables": deepcopy(strict_contract.variables),
+    }
+    next_name = 0
+    for declaration in contract_value["variables"]:
+        if declaration.get("owner_scope") != "workflow":
+            declaration["owner_scope"] = "workflow"
+            declaration["name"] = f"__d5_validation_{next_name}"
+            next_name += 1
+    return validation, compile_contract(contract_value)
 
 
 def _validate_jq_name(value: object) -> str:
@@ -859,6 +1012,7 @@ __all__ = [
     "TaskScopePlan",
     "VariableScopePlan",
     "compile_structured_loop_plan",
+    "normalize_structured_loop_validation_view",
     "rewrite_structured_loop_expression",
     "validate_scoped_variable_owner",
 ]
