@@ -3,7 +3,7 @@
 Status: DRAFT（実装レビュー用） / 2026-11-30
 Baseline: dev facdf590627b71ab561721bb7c9736d420b9511d
 Parent: [ADR 0001](../decisions/0001-structured-loops.md)、[D1](D1-input-output-variables.md)、[D2-I0](D2-I0-agent-runtime-contract.md)、[D4](D4-single-repair-vertical.md)。
-D1–D4のcurrent operational acceptanceは維持。本書はD5詳細仕様であり実装済み・実機受入済みを意味しない。
+D1–D4のcurrent operational acceptanceは維持します。D5-I1–I4-B runtime implementationに加え、I5ではD4由来recipeと隔離検証証跡を追加します。実AgentによるI6実機dogfoodは別の受入です。本書のformal design statusはDRAFTのままです。[D5-I5 recipe](d5-i5-repair-loop-recipe/README.md)と[D5-I5 evidence](D5-I5-recipe-evidence.md)を参照してください。
 
 ## 1. 範囲・現状
 
@@ -134,4 +134,5 @@ I4-Bの接続点は通常strict経路に限定する。strict contractを持つ�
 I3-Cで実施したpure loopの限定DBOS再生とrun-local ledger再開の実測は [D5-I3C recovery evidence](D5-I3C-recovery-evidence.md) に記録する。この限定受入は本書のformal statusを変更せず、引き続きDRAFTとする。
 I4-Bの標準保存・予約・実行・結果読取とHTTP/MCPの限定回帰は[D5-I4B production-admission evidence](D5-I4B-production-admission-evidence.md)に記録する。本書はI4-B実装後もformal DRAFTのままとし、I5はこの既存strict入口を前提にする。
 D5 recipeは修正Agent・検証Agent・独立review・combined判定をD4から再利用。NG reviewをloop scopeへ明示保存、OK/UNKNOWNはそれぞれ業務結果を明示保存してBreak。UNKNOWNで新規修正を起動しない。上限はWorkflow指定、終了後REJECTEDへの変換もrecipe。実機でNGを制御するためのfixture/プロンプト設計はI5で確定し、test書換えを禁止、実機受入では自然な偶発NGだけに依存しない。Agent model/effort/回数はWorkflow指定。
+I5 recipe、隔離検証のPASS/NOT_RUN区分、I6 fixture再現手順は[D5-I5 recipe evidence](D5-I5-recipe-evidence.md)に記録します。I5の限定結果はformal DRAFTを変更せず、I6 Windows Native real-Agent dogfoodを代替しません。
 既存resource guardの具体的上限、DBOS checkpointの性能、旧readerの全入口、運用Bridge再起動後の回復は対応sliceで実測する。#206/#221とD4 rewind残件は記録を維持し、D5開始を阻害しない。

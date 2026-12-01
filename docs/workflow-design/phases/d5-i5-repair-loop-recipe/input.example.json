@@ -1,0 +1,45 @@
+{
+  "issues": [
+    {
+      "id": "inclusive-range",
+      "repair_request": "Include both the lower and upper endpoints in the accepted range.",
+      "repair_design": "In src/bounds.py, use >= for the lower comparison. For the first attempt, leave the upper comparison unchanged and state that it remains for the next attempt. If prior findings identify the upper boundary, use <= for the upper comparison.",
+      "acceptance_criteria": [
+        "The lower endpoint is accepted.",
+        "Values strictly between the endpoints are accepted.",
+        "The upper endpoint is accepted.",
+        "Values below or above the endpoints are rejected."
+      ],
+      "expected_change": "Attempt 1 changes only the lower comparison from > to >=; attempt 2 uses the prior upper-bound finding to change < to <=. tests/test_bounds.py remains byte-for-byte unchanged.",
+      "fixture": {
+        "fixture_id": "inclusive-range-staged-repair",
+        "operator_workspace_id": "REPLACE_WITH_OPERATOR_MATCHED_WORKSPACE_ID",
+        "seed_path": "docs/workflow-design/phases/d5-i5-repair-loop-recipe/fixture-seed"
+      },
+      "allowed_changed_files": [
+        "src/bounds.py"
+      ],
+      "command_id": "python-unittest-range",
+      "command": "python -m unittest discover -s tests -v",
+      "diff_command": "git diff -- src/bounds.py tests/test_bounds.py"
+    }
+  ],
+  "max_attempts": 2,
+  "agents": {
+    "repair": {
+      "model": "REPLACE_WITH_CURRENT_CATALOG_MODEL_ID",
+      "reasoning_effort": "REPLACE_WITH_SUPPORTED_REASONING_EFFORT",
+      "timeout_seconds": null
+    },
+    "verification": {
+      "model": "REPLACE_WITH_CURRENT_CATALOG_MODEL_ID",
+      "reasoning_effort": "REPLACE_WITH_SUPPORTED_REASONING_EFFORT",
+      "timeout_seconds": null
+    },
+    "review": {
+      "model": "REPLACE_WITH_CURRENT_CATALOG_MODEL_ID",
+      "reasoning_effort": "REPLACE_WITH_SUPPORTED_REASONING_EFFORT",
+      "timeout_seconds": null
+    }
+  }
+}

@@ -1,0 +1,1349 @@
+{
+  "contract_version": 1,
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "issues": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "$ref": "#/$defs/issue"
+        }
+      },
+      "max_attempts": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "agents": {
+        "type": "object",
+        "properties": {
+          "repair": {
+            "$ref": "#/$defs/agent"
+          },
+          "verification": {
+            "$ref": "#/$defs/agent"
+          },
+          "review": {
+            "$ref": "#/$defs/agent"
+          }
+        },
+        "required": [
+          "repair",
+          "verification",
+          "review"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "issues",
+      "max_attempts",
+      "agents"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+      "issue": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "repair_request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "repair_design": {
+            "type": "string",
+            "minLength": 1
+          },
+          "acceptance_criteria": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "expected_change": {
+            "type": "string",
+            "minLength": 1
+          },
+          "fixture": {
+            "$ref": "#/$defs/fixture"
+          },
+          "allowed_changed_files": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "command_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "command": {
+            "type": "string",
+            "minLength": 1
+          },
+          "diff_command": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "repair_request",
+          "repair_design",
+          "acceptance_criteria",
+          "expected_change",
+          "fixture",
+          "allowed_changed_files",
+          "command_id",
+          "command",
+          "diff_command"
+        ],
+        "additionalProperties": false
+      },
+      "fixture": {
+        "type": "object",
+        "properties": {
+          "fixture_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "operator_workspace_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Operator-matched identifier; Runtime does not compare it to manifest.workspace_root."
+          },
+          "seed_path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Repository-relative fixture seed path; Runtime workspace root comes from the run manifest."
+          }
+        },
+        "required": [
+          "fixture_id",
+          "operator_workspace_id",
+          "seed_path"
+        ],
+        "additionalProperties": false
+      },
+      "agent": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reasoning_effort": {
+            "type": "string",
+            "minLength": 1
+          },
+          "timeout_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          }
+        },
+        "required": [
+          "model",
+          "reasoning_effort",
+          "timeout_seconds"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "issues": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/issue_output"
+        }
+      }
+    },
+    "required": [
+      "issues"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+      "agent_status": {
+        "type": "string",
+        "enum": [
+          "ACCEPTED",
+          "BLOCKED",
+          "FAILED",
+          "INTERRUPTED",
+          "RUNNING",
+          "SUCCEEDED",
+          "TIMED_OUT",
+          "UNKNOWN"
+        ]
+      },
+      "agent_error": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "json_value": {
+        "type": [
+          "object",
+          "array",
+          "string",
+          "integer",
+          "number",
+          "boolean",
+          "null"
+        ],
+        "additionalProperties": true,
+        "items": {}
+      },
+      "judgment": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "OK",
+              "NG",
+              "UNKNOWN"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "evidence_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "evidence_ref"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "version",
+          "verdict",
+          "reason",
+          "findings"
+        ],
+        "additionalProperties": false
+      },
+      "repair_state": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "ACCEPTED",
+              "BLOCKED",
+              "FAILED",
+              "INTERRUPTED",
+              "RUNNING",
+              "SUCCEEDED",
+              "TIMED_OUT",
+              "UNKNOWN",
+              null
+            ]
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          },
+          "report": {
+            "$ref": "#/$defs/json_value"
+          }
+        },
+        "required": [
+          "status",
+          "error",
+          "report"
+        ],
+        "additionalProperties": false
+      },
+      "repair_gate": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "report": {
+            "$ref": "#/$defs/json_value"
+          }
+        },
+        "required": [
+          "accepted",
+          "reason",
+          "report"
+        ],
+        "additionalProperties": false
+      },
+      "verification_state": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "ACCEPTED",
+              "BLOCKED",
+              "FAILED",
+              "INTERRUPTED",
+              "RUNNING",
+              "SUCCEEDED",
+              "TIMED_OUT",
+              "UNKNOWN",
+              null
+            ]
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          },
+          "report": {
+            "$ref": "#/$defs/json_value"
+          },
+          "skipped": {
+            "type": "boolean"
+          },
+          "skip_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "error",
+          "report",
+          "skipped",
+          "skip_reason"
+        ],
+        "additionalProperties": false
+      },
+      "review_state": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "ACCEPTED",
+              "BLOCKED",
+              "FAILED",
+              "INTERRUPTED",
+              "RUNNING",
+              "SUCCEEDED",
+              "TIMED_OUT",
+              "UNKNOWN",
+              null
+            ]
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          },
+          "report": {
+            "$ref": "#/$defs/json_value"
+          },
+          "judgment": {
+            "$ref": "#/$defs/judgment"
+          },
+          "skipped": {
+            "type": "boolean"
+          },
+          "skip_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "error",
+          "report",
+          "judgment",
+          "skipped",
+          "skip_reason"
+        ],
+        "additionalProperties": false
+      },
+      "issue_output": {
+        "type": "object",
+        "properties": {
+          "issue_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "attempt_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "business_status": {
+            "type": "string",
+            "enum": [
+              "ACCEPTED",
+              "REJECTED",
+              "UNKNOWN"
+            ]
+          },
+          "termination": {
+            "type": "string",
+            "enum": [
+              "condition",
+              "break",
+              "limit"
+            ]
+          },
+          "last": {
+            "$ref": "#/$defs/json_value"
+          },
+          "repair_state": {
+            "$ref": "#/$defs/repair_state"
+          },
+          "repair_gate": {
+            "$ref": "#/$defs/repair_gate"
+          },
+          "verification_state": {
+            "$ref": "#/$defs/verification_state"
+          },
+          "machine_result": {
+            "$ref": "#/$defs/judgment"
+          },
+          "review_state": {
+            "$ref": "#/$defs/review_state"
+          },
+          "combined_result": {
+            "$ref": "#/$defs/judgment"
+          }
+        },
+        "required": [
+          "issue_id",
+          "attempt_count",
+          "business_status",
+          "termination",
+          "last",
+          "repair_state",
+          "repair_gate",
+          "verification_state",
+          "machine_result",
+          "review_state",
+          "combined_result"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "variables": [
+    {
+      "declaration_id": "input_snapshot",
+      "name": "input_snapshot",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "issues": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/issue"
+            }
+          },
+          "max_attempts": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "agents": {
+            "type": "object",
+            "properties": {
+              "repair": {
+                "$ref": "#/$defs/agent"
+              },
+              "verification": {
+                "$ref": "#/$defs/agent"
+              },
+              "review": {
+                "$ref": "#/$defs/agent"
+              }
+            },
+            "required": [
+              "repair",
+              "verification",
+              "review"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "issues",
+          "max_attempts",
+          "agents"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "issue": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "repair_request": {
+                "type": "string",
+                "minLength": 1
+              },
+              "repair_design": {
+                "type": "string",
+                "minLength": 1
+              },
+              "acceptance_criteria": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "expected_change": {
+                "type": "string",
+                "minLength": 1
+              },
+              "fixture": {
+                "$ref": "#/$defs/fixture"
+              },
+              "allowed_changed_files": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "command_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "command": {
+                "type": "string",
+                "minLength": 1
+              },
+              "diff_command": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "id",
+              "repair_request",
+              "repair_design",
+              "acceptance_criteria",
+              "expected_change",
+              "fixture",
+              "allowed_changed_files",
+              "command_id",
+              "command",
+              "diff_command"
+            ],
+            "additionalProperties": false
+          },
+          "fixture": {
+            "type": "object",
+            "properties": {
+              "fixture_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "operator_workspace_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Operator-matched identifier; Runtime does not compare it to manifest.workspace_root."
+              },
+              "seed_path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Repository-relative fixture seed path; Runtime workspace root comes from the run manifest."
+              }
+            },
+            "required": [
+              "fixture_id",
+              "operator_workspace_id",
+              "seed_path"
+            ],
+            "additionalProperties": false
+          },
+          "agent": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "reasoning_effort": {
+                "type": "string",
+                "minLength": 1
+              },
+              "timeout_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              }
+            },
+            "required": [
+              "model",
+              "reasoning_effort",
+              "timeout_seconds"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "repair_state",
+      "name": "repair_state",
+      "owner_scope": "/do/1/issues/do/0/repair_loop/do",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "ACCEPTED",
+              "BLOCKED",
+              "FAILED",
+              "INTERRUPTED",
+              "RUNNING",
+              "SUCCEEDED",
+              "TIMED_OUT",
+              "UNKNOWN",
+              null
+            ]
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          },
+          "report": {
+            "type": [
+              "object",
+              "array",
+              "string",
+              "integer",
+              "number",
+              "boolean",
+              "null"
+            ],
+            "additionalProperties": true,
+            "items": {}
+          }
+        },
+        "required": [
+          "status",
+          "error",
+          "report"
+        ],
+        "additionalProperties": false
+      },
+      "sensitivity": "public",
+      "initial": {
+        "status": null,
+        "error": null,
+        "report": null
+      }
+    },
+    {
+      "declaration_id": "repair_gate",
+      "name": "repair_gate",
+      "owner_scope": "/do/1/issues/do/0/repair_loop/do",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "report": {
+            "type": [
+              "object",
+              "array",
+              "string",
+              "integer",
+              "number",
+              "boolean",
+              "null"
+            ],
+            "additionalProperties": true,
+            "items": {}
+          }
+        },
+        "required": [
+          "accepted",
+          "reason",
+          "report"
+        ],
+        "additionalProperties": false
+      },
+      "sensitivity": "public",
+      "initial": {
+        "accepted": false,
+        "reason": "repair has not been assessed",
+        "report": null
+      }
+    },
+    {
+      "declaration_id": "verification_state",
+      "name": "verification_state",
+      "owner_scope": "/do/1/issues/do/0/repair_loop/do",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "ACCEPTED",
+              "BLOCKED",
+              "FAILED",
+              "INTERRUPTED",
+              "RUNNING",
+              "SUCCEEDED",
+              "TIMED_OUT",
+              "UNKNOWN",
+              null
+            ]
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          },
+          "report": {
+            "type": [
+              "object",
+              "array",
+              "string",
+              "integer",
+              "number",
+              "boolean",
+              "null"
+            ],
+            "additionalProperties": true,
+            "items": {}
+          },
+          "skipped": {
+            "type": "boolean"
+          },
+          "skip_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "error",
+          "report",
+          "skipped",
+          "skip_reason"
+        ],
+        "additionalProperties": false
+      },
+      "sensitivity": "public",
+      "initial": {
+        "status": null,
+        "error": null,
+        "report": null,
+        "skipped": true,
+        "skip_reason": "verification has not run"
+      }
+    },
+    {
+      "declaration_id": "machine_result",
+      "name": "machine_result",
+      "owner_scope": "/do/1/issues/do/0/repair_loop/do",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "OK",
+              "NG",
+              "UNKNOWN"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "evidence_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "evidence_ref"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "version",
+          "verdict",
+          "reason",
+          "findings"
+        ],
+        "additionalProperties": false
+      },
+      "sensitivity": "public",
+      "initial": {
+        "version": 1,
+        "verdict": "UNKNOWN",
+        "reason": "machine check has not run",
+        "findings": []
+      }
+    },
+    {
+      "declaration_id": "review_state",
+      "name": "review_state",
+      "owner_scope": "/do/1/issues/do/0/repair_loop/do",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "ACCEPTED",
+              "BLOCKED",
+              "FAILED",
+              "INTERRUPTED",
+              "RUNNING",
+              "SUCCEEDED",
+              "TIMED_OUT",
+              "UNKNOWN",
+              null
+            ]
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          },
+          "report": {
+            "type": [
+              "object",
+              "array",
+              "string",
+              "integer",
+              "number",
+              "boolean",
+              "null"
+            ],
+            "additionalProperties": true,
+            "items": {}
+          },
+          "judgment": {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "integer",
+                "enum": [
+                  1
+                ]
+              },
+              "verdict": {
+                "type": "string",
+                "enum": [
+                  "OK",
+                  "NG",
+                  "UNKNOWN"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "findings": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "evidence_ref": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "evidence_ref"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "version",
+              "verdict",
+              "reason",
+              "findings"
+            ],
+            "additionalProperties": false
+          },
+          "skipped": {
+            "type": "boolean"
+          },
+          "skip_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "error",
+          "report",
+          "judgment",
+          "skipped",
+          "skip_reason"
+        ],
+        "additionalProperties": false
+      },
+      "sensitivity": "public",
+      "initial": {
+        "status": null,
+        "error": null,
+        "report": null,
+        "judgment": {
+          "version": 1,
+          "verdict": "UNKNOWN",
+          "reason": "review has not run",
+          "findings": []
+        },
+        "skipped": true,
+        "skip_reason": "review has not run"
+      }
+    },
+    {
+      "declaration_id": "combined_result",
+      "name": "combined_result",
+      "owner_scope": "/do/1/issues/do/0/repair_loop/do",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "OK",
+              "NG",
+              "UNKNOWN"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "evidence_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "evidence_ref"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "version",
+          "verdict",
+          "reason",
+          "findings"
+        ],
+        "additionalProperties": false
+      },
+      "sensitivity": "public",
+      "initial": {
+        "version": 1,
+        "verdict": "UNKNOWN",
+        "reason": "combined check has not run",
+        "findings": []
+      }
+    },
+    {
+      "declaration_id": "attempt_count",
+      "name": "attempt_count",
+      "owner_scope": "/do/1/issues/do/0/repair_loop",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "integer",
+        "minimum": 0
+      },
+      "sensitivity": "public",
+      "initial": 0
+    },
+    {
+      "declaration_id": "complete",
+      "name": "complete",
+      "owner_scope": "/do/1/issues/do/0/repair_loop",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "boolean"
+      },
+      "sensitivity": "public",
+      "initial": false
+    },
+    {
+      "declaration_id": "business_status",
+      "name": "business_status",
+      "owner_scope": "/do/1/issues/do/0/repair_loop",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "string",
+        "enum": [
+          "ACCEPTED",
+          "REJECTED",
+          "UNKNOWN",
+          "REPAIRING"
+        ]
+      },
+      "sensitivity": "public",
+      "initial": "UNKNOWN"
+    },
+    {
+      "declaration_id": "previous_findings",
+      "name": "previous_findings",
+      "owner_scope": "/do/1/issues/do/0/repair_loop",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "review": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "message": {
+                  "type": "string"
+                },
+                "evidence_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "evidence_ref"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "combined": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "message": {
+                  "type": "string"
+                },
+                "evidence_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "evidence_ref"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "machine": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "message": {
+                  "type": "string"
+                },
+                "evidence_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "evidence_ref"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "review",
+          "combined",
+          "machine"
+        ],
+        "additionalProperties": false
+      },
+      "sensitivity": "public",
+      "initial": {
+        "review": [],
+        "combined": [],
+        "machine": []
+      }
+    },
+    {
+      "declaration_id": "last_attempt",
+      "name": "last_attempt",
+      "owner_scope": "/do/1/issues/do/0/repair_loop",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": true
+      },
+      "sensitivity": "public",
+      "initial": {}
+    },
+    {
+      "declaration_id": "loop_decision",
+      "name": "loop_decision",
+      "owner_scope": "/do/1/issues/do/0/repair_loop/do",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": true
+      },
+      "sensitivity": "public",
+      "initial": {}
+    },
+    {
+      "declaration_id": "latest_result",
+      "name": "latest_result",
+      "owner_scope": "/do/1/issues/do",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": true
+      },
+      "sensitivity": "public",
+      "initial": {}
+    }
+  ]
+}

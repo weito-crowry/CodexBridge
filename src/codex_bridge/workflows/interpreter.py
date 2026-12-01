@@ -7,6 +7,7 @@ import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -134,23 +135,80 @@ def validate_official_schema(
     definition: Any,
     schema_path: Path | Traversable | None = None,
 ) -> None:
+    schema_resource = SCHEMA_PATH if schema_path is None else schema_path
     try:
-        schema_resource = SCHEMA_PATH if schema_path is None else schema_path
-        schema = yaml.safe_load(schema_resource.read_text(encoding="utf-8"))
-        Draft202012Validator.check_schema(schema)
-        validator = Draft202012Validator(schema)
-        errors = sorted(
-            validator.iter_errors(definition),
-            key=lambda error: tuple(str(part) for part in error.absolute_path),
-        )
+        schema_text = schema_resource.read_text(encoding="utf-8")
+    except OSError as load_error:
+        raise OwsError(f"could not load official OWS v1.0.3 schema: {load_error}") from load_error
+
+    definition_json = _official_schema_cache_definition_json(definition)
+    try:
+        if definition_json is None:
+            _validate_official_schema_text(schema_text, definition)
+        else:
+            _validate_official_schema_cached(schema_text, definition_json)
+    except OwsError:
+        raise
     except (OSError, yaml.YAMLError, ValueError) as load_error:
         raise OwsError(f"could not load official OWS v1.0.3 schema: {load_error}") from load_error
+
+
+def _official_schema_cache_definition_json(definition: Any) -> str | None:
+    active_containers: set[int] = set()
+
+    def is_strict_json_value(value: Any) -> bool:
+        value_type = type(value)
+        if value is None or value_type in {str, bool, int}:
+            return True
+        if value_type is float:
+            return math.isfinite(value)
+        if value_type is list or value_type is dict:
+            identity = id(value)
+            if identity in active_containers:
+                return False
+            active_containers.add(identity)
+            try:
+                if value_type is list:
+                    return all(is_strict_json_value(item) for item in value)
+                return all(
+                    type(key) is str and is_strict_json_value(item) for key, item in value.items()
+                )
+            finally:
+                active_containers.remove(identity)
+        return False
+
+    try:
+        if not is_strict_json_value(definition):
+            return None
+        return json.dumps(
+            definition,
+            ensure_ascii=True,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+    except (OverflowError, RecursionError, TypeError, ValueError):
+        return None
+
+
+def _validate_official_schema_text(schema_text: str, definition: Any) -> None:
+    schema = yaml.safe_load(schema_text)
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+    errors = sorted(
+        validator.iter_errors(definition),
+        key=lambda error: tuple(str(part) for part in error.absolute_path),
+    )
     if errors:
         validation_error = errors[0]
         location = "/" + "/".join(str(part) for part in validation_error.absolute_path)
         raise OwsError(
             f"official OWS v1.0.3 schema violation at {location}: {validation_error.message}"
         )
+
+
+@lru_cache(maxsize=16)
+def _validate_official_schema_cached(schema_text: str, definition_json: str) -> None:
+    _validate_official_schema_text(schema_text, json.loads(definition_json))
 
 
 def validate_workflow(
