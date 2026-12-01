@@ -245,6 +245,21 @@ def _instrument(book: TimerBook) -> Iterator[None]:
         patch_function(
             structured_loops, "compile_structured_loop_plan", "compile_structured_loop_plan"
         )
+        patch_function(
+            structured_loops,
+            "_compile_structured_loop_plan",
+            "_compile_structured_loop_plan",
+        )
+        patch_function(
+            interpreter,
+            "compile_static_jq_expression",
+            "interpreter.compile_static_jq_expression",
+        )
+        patch_function(
+            structured_loops,
+            "compile_static_jq_expression",
+            "structured_loops.compile_static_jq_expression",
+        )
         patch_function(interpreter.jq, "compile", "jq.compile")
         patch_function(contracts, "compile_contract", "compile_contract")
         patch_function(
@@ -586,6 +601,7 @@ def _profile_one(label: str, operation: Callable[[], Any]) -> dict[str, Any]:
 def _run_profile(args: argparse.Namespace) -> dict[str, Any]:
     from dataclasses import asdict
 
+    from codex_bridge.workflows import structured_loops, workflow_compile_cache
     from codex_bridge.workflows.contracts import compile_contract, sha256_json
     from codex_bridge.workflows.strict_executor import _verified_d5_adapter
     from codex_bridge.workflows.strict_manifest import parse_strict_manifest_v2
@@ -618,6 +634,8 @@ def _run_profile(args: argparse.Namespace) -> dict[str, Any]:
             "expected_plan_sha256": plan_sha256,
         }
 
+        workflow_compile_cache._compile_static_jq_cached.cache_clear()
+        structured_loops._compile_structured_loop_plan_cached.cache_clear()
         book.clear()
         with _instrument(book):
             adapter_samples: list[dict[str, Any]] = []
@@ -648,6 +666,7 @@ def _run_profile(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 adapters.append(current)
             adapter_nested = book.summaries()
+            adapter_cache_info = _workflow_compile_cache_info()
             book.clear()
             checkpoint_arguments = _checkpoint_arguments(
                 state_root,
@@ -675,6 +694,7 @@ def _run_profile(args: argparse.Namespace) -> dict[str, Any]:
                     }
                 )
             checkpoint_nested = book.summaries()
+            checkpoint_cache_info = _workflow_compile_cache_info()
         # Rebuild a clean function tuple after instrumented wrappers have been
         # restored so cProfile measures the original call path.
         checkpoint_arguments = _checkpoint_arguments(
@@ -691,6 +711,10 @@ def _run_profile(args: argparse.Namespace) -> dict[str, Any]:
             "fixture": "D5-I5 saved recipe in isolated temporary strict state",
             "measurement_model": "perf_counter_ns, process_time_ns, thread_time_ns",
             "schema_validation": schema,
+            "compile_cache": {
+                "after_adapter_rebuilds": adapter_cache_info,
+                "after_representative_checkpoint": checkpoint_cache_info,
+            },
             "adapter": {
                 "runs": adapter_samples,
                 "nested_calls": adapter_nested,
@@ -723,6 +747,27 @@ def _run_profile(args: argparse.Namespace) -> dict[str, Any]:
                 checkpoint_runs,
             )
         return output
+
+
+def _workflow_compile_cache_info() -> dict[str, dict[str, int | None]]:
+    from codex_bridge.workflows import structured_loops, workflow_compile_cache
+
+    static_jq = workflow_compile_cache._compile_static_jq_cached.cache_info()
+    loop_plan = structured_loops._compile_structured_loop_plan_cached.cache_info()
+    return {
+        "static_jq": {
+            "hits": static_jq.hits,
+            "misses": static_jq.misses,
+            "maxsize": static_jq.maxsize,
+            "currsize": static_jq.currsize,
+        },
+        "loop_plan": {
+            "hits": loop_plan.hits,
+            "misses": loop_plan.misses,
+            "maxsize": loop_plan.maxsize,
+            "currsize": loop_plan.currsize,
+        },
+    }
 
 
 def _git_head() -> str:

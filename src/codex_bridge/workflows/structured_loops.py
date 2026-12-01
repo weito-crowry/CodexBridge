@@ -10,13 +10,17 @@ from __future__ import annotations
 import json
 import re
 from copy import deepcopy
-from dataclasses import dataclass, replace
-from typing import Any, NoReturn
-
-import jq
+from dataclasses import dataclass, fields, replace
+from functools import lru_cache
+from typing import Any, NoReturn, cast
 
 from .agent_prompt import map_agent_operation_expressions
 from .contracts import CompiledContract, compile_contract
+from .workflow_compile_cache import (
+    compile_static_jq_expression,
+    has_jq_module_reference_candidate,
+    strict_json_value_cache_key,
+)
 
 LOOP_MARKER_KEY = "codexbridge-loop"
 LOOP_CONTROL_TARGET = "codexbridge-loop-control"
@@ -246,7 +250,7 @@ def _compile_expression(
         _fail("jq_expression_shape_invalid")
     expression = _required_expression(value)
     try:
-        jq.compile(expression, args={name: None for name in variable_names})
+        compile_static_jq_expression(expression, variable_names)
     except Exception:
         _fail("jq_expression_invalid")
     return value
@@ -302,7 +306,7 @@ def rewrite_structured_loop_expression(
         names = set(variable_names) | {"cbvars", "context", "input"}
         if phase_plan.at_name is not None:
             names.add(phase_plan.at_name)
-        jq.compile(rewritten, args={name: None for name in names})
+        compile_static_jq_expression(rewritten, names)
         return rewritten
     except Exception:
         _fail("jq_expression_invalid")
@@ -682,7 +686,78 @@ def _read_for_spec(
     return expression, each, at
 
 
+_COMPILED_CONTRACT_FIELD_NAMES = tuple(item.name for item in fields(CompiledContract))
+
+
+def _compiled_contract_cache_values(contract: object) -> tuple[str, ...] | None:
+    if type(contract) is not CompiledContract:
+        return None
+    values = tuple(getattr(contract, name) for name in _COMPILED_CONTRACT_FIELD_NAMES)
+    if any(type(value) is not str for value in values):
+        return None
+    return cast(tuple[str, ...], values)
+
+
+def _definition_has_jq_module_expression(value: object) -> bool:
+    if type(value) is str:
+        if value.startswith("${") and value.endswith("}"):
+            return has_jq_module_reference_candidate(value[2:-1])
+        return False
+    if type(value) is list:
+        return any(_definition_has_jq_module_expression(child) for child in value)
+    if type(value) is dict:
+        return any(_definition_has_jq_module_expression(child) for child in value.values())
+    return False
+
+
+def _structured_loop_plan_cache_key(
+    definition: object,
+    strict_contract: CompiledContract | None,
+) -> tuple[str, tuple[str, ...]] | None:
+    if type(definition) is not dict or type(strict_contract) is not CompiledContract:
+        return None
+    contract_values = _compiled_contract_cache_values(strict_contract)
+    if contract_values is None:
+        return None
+    definition_json = strict_json_value_cache_key(definition)
+    if definition_json is None or _definition_has_jq_module_expression(definition):
+        return None
+    tasks = definition.get("do")
+    if type(tasks) is not list:
+        return None
+    try:
+        if not _has_d5_syntax(tasks):
+            return None
+    except Exception:
+        # Preserve the original compiler's validation and error ordering.
+        return None
+    return definition_json, contract_values
+
+
+@lru_cache(maxsize=16)
+def _compile_structured_loop_plan_cached(
+    definition_json: str,
+    contract_values: tuple[str, ...],
+) -> StructuredLoopPlan:
+    definition = json.loads(definition_json)
+    contract_kwargs = dict(zip(_COMPILED_CONTRACT_FIELD_NAMES, contract_values, strict=True))
+    contract = CompiledContract(**cast(dict[str, Any], contract_kwargs))
+    return _compile_structured_loop_plan(definition, strict_contract=contract)
+
+
 def compile_structured_loop_plan(
+    definition: object,
+    *,
+    strict_contract: CompiledContract | None,
+) -> StructuredLoopPlan:
+    """Compile D5 syntax, reusing only immutable content-keyed plans."""
+    cache_key = _structured_loop_plan_cache_key(definition, strict_contract)
+    if cache_key is None:
+        return _compile_structured_loop_plan(definition, strict_contract=strict_contract)
+    return _compile_structured_loop_plan_cached(*cache_key)
+
+
+def _compile_structured_loop_plan(
     definition: object,
     *,
     strict_contract: CompiledContract | None,

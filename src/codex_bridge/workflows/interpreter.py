@@ -28,6 +28,10 @@ from .strict_variable_logic import (
     calculate_variable_candidate,
 )
 from .task_tree import TaskTreeClassificationError, classify_task_tree
+from .workflow_compile_cache import (
+    compile_static_jq_expression,
+    strict_json_value_cache_key,
+)
 
 if TYPE_CHECKING:
     from .strict_variable_runtime import StrictWorkflowVariableRuntimeAdapter
@@ -154,40 +158,7 @@ def validate_official_schema(
 
 
 def _official_schema_cache_definition_json(definition: Any) -> str | None:
-    active_containers: set[int] = set()
-
-    def is_strict_json_value(value: Any) -> bool:
-        value_type = type(value)
-        if value is None or value_type in {str, bool, int}:
-            return True
-        if value_type is float:
-            return math.isfinite(value)
-        if value_type is list or value_type is dict:
-            identity = id(value)
-            if identity in active_containers:
-                return False
-            active_containers.add(identity)
-            try:
-                if value_type is list:
-                    return all(is_strict_json_value(item) for item in value)
-                return all(
-                    type(key) is str and is_strict_json_value(item) for key, item in value.items()
-                )
-            finally:
-                active_containers.remove(identity)
-        return False
-
-    try:
-        if not is_strict_json_value(definition):
-            return None
-        return json.dumps(
-            definition,
-            ensure_ascii=True,
-            allow_nan=False,
-            separators=(",", ":"),
-        )
-    except (OverflowError, RecursionError, TypeError, ValueError):
-        return None
+    return strict_json_value_cache_key(definition)
 
 
 def _validate_official_schema_text(schema_text: str, definition: Any) -> None:
@@ -1760,14 +1731,13 @@ def _compile_jq(
     *,
     strict_contract: CompiledContract | None = None,
 ) -> None:
-    args = {name: None for name in jq_variables}
     try:
-        jq.compile(
+        compiled_expression = (
             _rewrite_strict_cbvars(expression, strict_contract)
             if strict_contract is not None
-            else expression,
-            args=args,
+            else expression
         )
+        compile_static_jq_expression(compiled_expression, jq_variables)
     except Exception as error:
         raise OwsError(f"jq compile failed at {path}: {error}") from error
 
