@@ -480,6 +480,293 @@ def test_reserved_snapshot_verifies_cross_database_binding_and_nonempty_ledger(
     assert result.mutation_count == 2  # initialize and increment are both ledgered.
 
 
+def test_reserved_verification_fully_validates_pinned_definition_once_per_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _base_fixture(tmp_path)
+    manifest = _prepare(fixture)
+    _reserve(fixture, manifest)
+
+    original = StrictWorkflowDefinitionStore._revision_from_row
+    original_raw_read = StrictWorkflowDefinitionStore._read_strict_revision_raw_identity
+    calls = 0
+    raw_reads = 0
+
+    def count_full_validation(
+        store: StrictWorkflowDefinitionStore,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        nonlocal calls
+        calls += 1
+        return original(store, *args, **kwargs)
+
+    def count_raw_read(
+        store: StrictWorkflowDefinitionStore,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        nonlocal raw_reads
+        raw_reads += 1
+        return original_raw_read(store, *args, **kwargs)
+
+    monkeypatch.setattr(StrictWorkflowDefinitionStore, "_revision_from_row", count_full_validation)
+    monkeypatch.setattr(
+        StrictWorkflowDefinitionStore,
+        "_read_strict_revision_raw_identity",
+        count_raw_read,
+    )
+
+    first = fixture.verifier.verify_reserved(_RUN_ID)
+    assert first.reservation_verified is True
+    assert first.manifest == manifest
+    assert calls == 1
+    assert raw_reads == 2
+
+    second = fixture.verifier.verify_reserved(_RUN_ID)
+    assert second.reservation_verified is True
+    assert second.manifest == manifest
+    assert calls == 2
+    assert raw_reads == 4
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "source_yaml_without_hash_change",
+        "source_sha256",
+        "canonical_sha256",
+        "max_live_codex_jobs",
+        "revision_created_at",
+        "contract_json_without_hash_change",
+        "contract_sha256",
+        "binding_digest",
+        "contract_created_at",
+        "contract_row_missing",
+    ],
+)
+def test_reserved_verification_rechecks_every_raw_definition_field_without_revalidation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tamper: str,
+) -> None:
+    fixture = _base_fixture(tmp_path)
+    manifest = _prepare(fixture)
+    _reserve(fixture, manifest)
+
+    original_revision_from_row = StrictWorkflowDefinitionStore._revision_from_row
+    full_validation_calls = 0
+
+    def count_full_validation(
+        store: StrictWorkflowDefinitionStore,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        nonlocal full_validation_calls
+        full_validation_calls += 1
+        return original_revision_from_row(store, *args, **kwargs)
+
+    monkeypatch.setattr(
+        StrictWorkflowDefinitionStore,
+        "_revision_from_row",
+        count_full_validation,
+    )
+    original_verify = manifest_module._verify_snapshot_files
+
+    def verify_then_tamper(
+        state_root: Path,
+        allowed_roots: tuple[str, ...],
+        run_id: str,
+    ) -> Any:
+        checked = original_verify(state_root, allowed_roots, run_id)
+        connection = sqlite3.connect(fixture.state_root / "definitions.sqlite")
+        try:
+            revision_key = (fixture.definition.definition_id, fixture.definition.revision)
+            if tamper == "source_yaml_without_hash_change":
+                connection.execute(
+                    "UPDATE workflow_definition_revisions "
+                    "SET source_yaml=source_yaml || ? WHERE definition_id=? AND revision=?",
+                    ("# raw change without hash update\n", *revision_key),
+                )
+            elif tamper == "source_sha256":
+                connection.execute(
+                    "UPDATE workflow_definition_revisions SET source_sha256=? "
+                    "WHERE definition_id=? AND revision=?",
+                    ("f" * 64, *revision_key),
+                )
+            elif tamper == "canonical_sha256":
+                connection.execute(
+                    "UPDATE workflow_definition_revisions SET canonical_sha256=? "
+                    "WHERE definition_id=? AND revision=?",
+                    ("e" * 64, *revision_key),
+                )
+            elif tamper == "max_live_codex_jobs":
+                connection.execute(
+                    "UPDATE workflow_definition_revisions SET max_live_codex_jobs=2 "
+                    "WHERE definition_id=? AND revision=?",
+                    revision_key,
+                )
+            elif tamper == "revision_created_at":
+                connection.execute(
+                    "UPDATE workflow_definition_revisions SET created_at=? "
+                    "WHERE definition_id=? AND revision=?",
+                    ("2026-11-20T00:00:00+00:00", *revision_key),
+                )
+            elif tamper == "contract_json_without_hash_change":
+                connection.execute(
+                    "UPDATE workflow_definition_contracts SET contract_json_canonical=? "
+                    "WHERE definition_id=? AND revision=?",
+                    ("{}", *revision_key),
+                )
+            elif tamper == "contract_sha256":
+                connection.execute(
+                    "UPDATE workflow_definition_contracts SET contract_sha256=? "
+                    "WHERE definition_id=? AND revision=?",
+                    ("d" * 64, *revision_key),
+                )
+            elif tamper == "binding_digest":
+                connection.execute(
+                    "UPDATE workflow_definition_contracts SET binding_digest=? "
+                    "WHERE definition_id=? AND revision=?",
+                    ("c" * 64, *revision_key),
+                )
+            elif tamper == "contract_created_at":
+                connection.execute(
+                    "UPDATE workflow_definition_contracts SET created_at=? "
+                    "WHERE definition_id=? AND revision=?",
+                    ("2026-11-20T00:00:00+00:00", *revision_key),
+                )
+            else:
+                connection.execute(
+                    "DELETE FROM workflow_definition_contracts "
+                    "WHERE definition_id=? AND revision=?",
+                    revision_key,
+                )
+            connection.commit()
+        finally:
+            connection.close()
+        return checked
+
+    monkeypatch.setattr(manifest_module, "_verify_snapshot_files", verify_then_tamper)
+
+    with pytest.raises(StrictWorkflowSnapshotError):
+        fixture.verifier.verify_reserved(_RUN_ID)
+    assert full_validation_calls == 1
+
+
+@pytest.mark.parametrize("schema_tamper", ["missing", "changed"])
+def test_reserved_verification_rechecks_definition_schema_on_next_call(
+    tmp_path: Path,
+    schema_tamper: str,
+) -> None:
+    fixture = _base_fixture(tmp_path)
+    manifest = _prepare(fixture)
+    _reserve(fixture, manifest)
+    assert fixture.verifier.verify_reserved(_RUN_ID).reservation_verified is True
+
+    connection = sqlite3.connect(fixture.state_root / "definitions.sqlite")
+    try:
+        if schema_tamper == "missing":
+            connection.execute("DROP TABLE workflow_definition_contracts")
+        else:
+            connection.execute("CREATE TABLE unexpected_schema_object (value TEXT)")
+    finally:
+        connection.close()
+
+    with pytest.raises(StrictWorkflowSnapshotError):
+        fixture.verifier.verify_reserved(_RUN_ID)
+
+
+def test_reserved_verification_allows_a_newer_latest_revision_for_pinned_run(
+    tmp_path: Path,
+) -> None:
+    fixture = _base_fixture(tmp_path)
+    manifest = _prepare(fixture)
+    _reserve(fixture, manifest)
+    definitions = StrictWorkflowDefinitionStore(fixture.state_root)
+    latest = definitions.update(
+        definition_id=fixture.definition.definition_id,
+        expected_revision=fixture.definition.revision,
+        mutation_request_id="i5a-definition-update-0001",
+        source_yaml=_VALID_YAML.replace('version: "1.0.0"', 'version: "1.0.1"'),
+        max_live_codex_jobs=1,
+        contract=_contract(),
+    )
+
+    result = fixture.verifier.verify_reserved(_RUN_ID)
+
+    assert latest.revision == 2
+    assert result.manifest.definition_revision == fixture.definition.revision
+    assert result.reservation_verified is True
+
+
+def test_reserved_verification_allows_request_state_progress_between_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _base_fixture(tmp_path)
+    manifest = _prepare(fixture)
+    _reserve(fixture, manifest)
+    requests = StrictWorkflowRequestStore(fixture.state_root)
+    requests.update_state(_RUN_ID, "starting")
+    original_check = manifest_module._check_reservation_matches_manifest
+
+    def advance_state_after_first_read(
+        reservation: Any,
+        checked_manifest: StrictWorkflowManifestV2,
+    ) -> None:
+        original_check(reservation, checked_manifest)
+        requests.update_state(_RUN_ID, "running")
+
+    monkeypatch.setattr(
+        manifest_module,
+        "_check_reservation_matches_manifest",
+        advance_state_after_first_read,
+    )
+
+    result = fixture.verifier.verify_reserved(_RUN_ID)
+
+    current = requests.read_binding(_RUN_ID)
+    assert result.reservation_verified is True
+    assert current is not None
+    assert current.state == "running"
+
+
+def test_reserved_verification_rejects_binding_row_change_after_reservation_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _base_fixture(tmp_path)
+    manifest = _prepare(fixture)
+    _reserve(fixture, manifest)
+    original_check = manifest_module._check_reservation_matches_manifest
+
+    def corrupt_binding_after_first_read(
+        reservation: Any,
+        checked_manifest: StrictWorkflowManifestV2,
+    ) -> None:
+        original_check(reservation, checked_manifest)
+        connection = sqlite3.connect(fixture.state_root / "requests.sqlite")
+        try:
+            connection.execute(
+                "UPDATE workflow_request_contract_bindings SET binding_digest=? WHERE run_id=?",
+                ("b" * 64, _RUN_ID),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    monkeypatch.setattr(
+        manifest_module,
+        "_check_reservation_matches_manifest",
+        corrupt_binding_after_first_read,
+    )
+
+    with pytest.raises(StrictWorkflowSnapshotError):
+        fixture.verifier.verify_reserved(_RUN_ID)
+
+
 @pytest.mark.parametrize("close_child", [False, True], ids=["active", "closed"])
 def test_reserved_snapshot_accepts_child_frames_without_mutations(
     tmp_path: Path,

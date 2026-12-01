@@ -199,6 +199,7 @@ def _instrument(book: TimerBook) -> Iterator[None]:
         strict_variable_runtime,
         structured_loops,
     )
+    from codex_bridge.workflows import definitions as workflow_definitions
 
     restore: list[Callable[[], None]] = []
 
@@ -235,12 +236,27 @@ def _instrument(book: TimerBook) -> Iterator[None]:
 
     try:
         patch_function(interpreter, "validate_workflow", "validate_workflow")
+        patch_function(
+            workflow_definitions,
+            "validate_workflow",
+            "definitions.validate_workflow",
+        )
         patch_function(interpreter, "validate_official_schema", "validate_official_schema")
         patch_function(
             structured_loops, "compile_structured_loop_plan", "compile_structured_loop_plan"
         )
         patch_function(interpreter.jq, "compile", "jq.compile")
         patch_function(contracts, "compile_contract", "compile_contract")
+        patch_function(
+            strict_definitions,
+            "compile_contract",
+            "strict_definitions.compile_contract",
+        )
+        patch_function(
+            structured_loops,
+            "compile_contract",
+            "structured_loops.compile_contract",
+        )
         patch_function(
             definition_contract, "compile_definition_contract", "compile_definition_contract"
         )
@@ -289,6 +305,31 @@ def _instrument(book: TimerBook) -> Iterator[None]:
             strict_definitions.StrictWorkflowDefinitionStore,
             "get",
             "DefinitionStore.get",
+        )
+        patch_method(
+            strict_definitions.StrictWorkflowDefinitionStore,
+            "_get_strict_revision_with_identity",
+            "DefinitionStore.get_strict_revision_with_identity",
+        )
+        patch_method(
+            strict_definitions.StrictWorkflowDefinitionStore,
+            "_read_strict_revision_raw_identity",
+            "DefinitionStore.read_strict_revision_raw_identity",
+        )
+        patch_method(
+            strict_definitions.StrictWorkflowDefinitionStore,
+            "_read_exact_revision_rows",
+            "DefinitionStore.read_exact_revision_rows",
+        )
+        patch_method(
+            strict_definitions.StrictWorkflowDefinitionStore,
+            "_revision_from_row",
+            "StrictDefinitionStore._revision_from_row",
+        )
+        patch_method(
+            workflow_definitions.WorkflowDefinitionRepository,
+            "_revision_from_row",
+            "WorkflowDefinitionRepository._revision_from_row",
         )
         patch_method(
             strict_binding.StrictWorkflowBindingVerifier,

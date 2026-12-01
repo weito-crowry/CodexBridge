@@ -26,7 +26,11 @@ from .strict_binding import (
     StrictWorkflowBindingVerifier,
     StrictWorkflowInputNormalization,
 )
-from .strict_definitions import StrictDefinitionRevision, StrictWorkflowDefinitionStore
+from .strict_definitions import (
+    StrictDefinitionRevision,
+    StrictWorkflowDefinitionStore,
+    _CheckedStrictDefinitionRevision,
+)
 from .strict_requests import (
     StrictWorkflowRequestReservation,
     StrictWorkflowRequestStore,
@@ -461,9 +465,12 @@ class StrictWorkflowSnapshotVerifier:
             with _startup_measure("strict_snapshot_reservation_metadata_check"):
                 _check_reservation_matches_manifest(reservation, manifest)
             with _startup_measure("strict_snapshot_normalized_input_verify"):
-                binding = StrictWorkflowBindingVerifier(root).verify_normalized_input(
+                binding = StrictWorkflowBindingVerifier(
+                    root
+                )._verify_normalized_input_with_checked_revision(
                     run_id,
                     checked.input_value,
+                    checked.checked_revision,
                     expected_workflow_id=manifest.workflow_id,
                     expected_request_digest=manifest.request_digest,
                 )
@@ -524,7 +531,11 @@ class _CheckedSnapshot:
     run_directory: Path = field(repr=False)
     manifest: StrictWorkflowManifestV2 = field(repr=False)
     input_value: dict[str, Any] = field(repr=False)
-    definition: StrictDefinitionRevision = field(repr=False)
+    checked_revision: _CheckedStrictDefinitionRevision = field(repr=False)
+
+    @property
+    def definition(self) -> StrictDefinitionRevision:
+        return self.checked_revision.definition
 
     def __repr__(self) -> str:
         return "_CheckedSnapshot(<verified>)"
@@ -569,7 +580,11 @@ def _verify_snapshot_files(
         _raise_snapshot_error()
 
     definitions = StrictWorkflowDefinitionStore(state_root)
-    definition = definitions.get(manifest.definition_id, manifest.definition_revision)
+    checked_revision = definitions._get_strict_revision_with_identity(
+        manifest.definition_id,
+        manifest.definition_revision,
+    )
+    definition = checked_revision.definition
     if not _is_strict_definition(definition):
         _raise_snapshot_error()
     contract = definition.contract
@@ -604,7 +619,7 @@ def _verify_snapshot_files(
     )
     if request_digest != manifest.request_digest:
         _raise_snapshot_error()
-    return _CheckedSnapshot(run_directory, manifest, input_value, definition)
+    return _CheckedSnapshot(run_directory, manifest, input_value, checked_revision)
 
 
 def _copy_normalized_input(

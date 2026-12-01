@@ -14,7 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import canonical_json, normalize_input, sha256_json
-from .strict_definitions import StrictDefinitionRevision, StrictWorkflowDefinitionStore
+from .strict_definitions import (
+    StrictDefinitionRevision,
+    StrictWorkflowDefinitionStore,
+    _CheckedStrictDefinitionRevision,
+)
 from .strict_requests import (
     StrictWorkflowRequestReservation,
     StrictWorkflowRequestStore,
@@ -155,9 +159,52 @@ class StrictWorkflowBindingVerifier:
         This validates the supplied snapshot against the request hash; it does
         not establish where that snapshot came from or authenticate a manifest.
         """
+        return self._verify_normalized_input(
+            run_id,
+            snapshot,
+            expected_workflow_id=expected_workflow_id,
+            expected_request_digest=expected_request_digest,
+            checked_revision=None,
+        )
+
+    def _verify_normalized_input_with_checked_revision(
+        self,
+        run_id: str,
+        snapshot: object,
+        checked_revision: _CheckedStrictDefinitionRevision,
+        *,
+        expected_workflow_id: str | None = None,
+        expected_request_digest: str | None = None,
+    ) -> StrictWorkflowBindingMetadata:
+        """Verify a reserved snapshot using its same-boundary checked revision."""
+        return self._verify_normalized_input(
+            run_id,
+            snapshot,
+            expected_workflow_id=expected_workflow_id,
+            expected_request_digest=expected_request_digest,
+            checked_revision=checked_revision,
+        )
+
+    def _verify_normalized_input(
+        self,
+        run_id: str,
+        snapshot: object,
+        *,
+        expected_workflow_id: str | None,
+        expected_request_digest: str | None,
+        checked_revision: _CheckedStrictDefinitionRevision | None,
+    ) -> StrictWorkflowBindingMetadata:
         self._validate_expectations(expected_workflow_id, expected_request_digest)
         try:
-            request, definition = self._read_pair(run_id)
+            if checked_revision is None:
+                request, definition = self._read_pair(run_id)
+            else:
+                current_request = self._requests.read_binding(run_id)
+                if current_request is None:
+                    raise StrictWorkflowBindingError()
+                request = current_request
+                definition = checked_revision.definition
+                self._confirm_raw_definition_identity(checked_revision)
             self._check_pair(request, definition)
             if expected_workflow_id is not None and request.workflow_id != expected_workflow_id:
                 raise StrictWorkflowBindingError()
@@ -178,11 +225,10 @@ class StrictWorkflowBindingVerifier:
                 raise StrictWorkflowBindingError()
             if sha256_json(isolated_snapshot) != request.normalized_input_sha256:
                 raise StrictWorkflowBindingError()
-            self._confirm_stable(
-                run_id,
-                request,
-                definition,
-            )
+            if checked_revision is None:
+                self._confirm_stable(run_id, request, definition)
+            else:
+                self._confirm_stable_with_checked_revision(run_id, request, checked_revision)
             return self._metadata(request, normalized_input_snapshot_verified=True)
         except StrictWorkflowBindingError:
             raise
@@ -233,6 +279,32 @@ class StrictWorkflowBindingVerifier:
         # it is not part of the immutable request/definition binding identity.
         stable_request = replace(current_request, state=request.state)
         if stable_request != request or current_definition != definition:
+            raise StrictWorkflowBindingError()
+
+    def _confirm_raw_definition_identity(
+        self,
+        checked_revision: _CheckedStrictDefinitionRevision,
+    ) -> None:
+        definition = checked_revision.definition
+        current_identity = self._definitions._read_strict_revision_raw_identity(
+            definition.definition_id,
+            definition.revision,
+        )
+        if current_identity != checked_revision.raw_identity:
+            raise StrictWorkflowBindingError()
+
+    def _confirm_stable_with_checked_revision(
+        self,
+        run_id: str,
+        request: StrictWorkflowRequestReservation,
+        checked_revision: _CheckedStrictDefinitionRevision,
+    ) -> None:
+        current_request = self._requests.read_binding(run_id)
+        if current_request is None:
+            raise StrictWorkflowBindingError()
+        stable_request = replace(current_request, state=request.state)
+        self._confirm_raw_definition_identity(checked_revision)
+        if stable_request != request:
             raise StrictWorkflowBindingError()
 
     def _confirm_definition_stable(
