@@ -7,7 +7,7 @@
 - **基本仕様 v0.2** はユーザー合意済みの方針です。正式な要件一覧は [requirements.md](requirements.md) に記録します。
 - **D1の詳細設計** はformal design statusとして **DRAFT** を維持します。現行D1 implementationと、今回の明示migration・default-OFF設定のoperator opt-in・実機pure-variable/single Codex-job smokeを含むtested operational scopeは、documented caveats付きで受入済みです。現在のdeploymentでは両strict flagが明示設定で有効ですが、config/codeのdefaultはOFFです。全設計ケースや一般的なproduction rolloutの承認を意味しません。最終証跡は[I8-B evidence](phases/D1-I8B-final-acceptance-evidence.md)を参照してください。
 - **D2** のformal design statusは **DRAFT** のままです。D2-I0〜I6の実装と今回のoperational main pathは留保付きで受入済みです。対象範囲、未解決事項、未実施項目は[D2-I6-C closeout / I6-B live acceptance evidence](phases/D2-I6B-live-acceptance-evidence.md)を参照してください。これは全設計ケース、全実機シナリオ、full suiteのPASSを意味しません。D3はI1/I2のrecipe・隔離検証とI3 closeoutを記録し、isolated composition scopeを留保付きで受入済みです。formal designはDRAFT、実機D3合成は未実施です。D4はformal design DRAFTを維持し、I1資材を用いたI2実機受入を13/13 PASSとして記録し、I3の文書closeoutを完了しました。この受入は記録した単一runとoperator条件に限定され、formal design全体の承認ではありません。[D3詳細設計とI3証跡](phases/D3-judgment-review.md)、[D4設計とI3受入証跡](phases/D4-single-repair-vertical.md)、[D4-I3 evidence](phases/D4-I3-acceptance-evidence.md)を参照してください。
-- **D5** のformal design statusは引き続き **DRAFT** です。I5のD4由来recipe、隔離結果、I6 fixture手順と未実施範囲は[D5-I5 recipe](phases/d5-i5-repair-loop-recipe/README.md)と[D5-I5 evidence](phases/D5-I5-recipe-evidence.md)を参照してください。実AgentのI6実機受入を意味しません。
+- **D5** のformal design statusは引き続き **DRAFT** です。I5のrecipe・隔離検証と、I6の単一実機runによる正常系operational scopeの受入は別々に記録します。I6受入の範囲・証跡・未実施項目は[D5-I6 operational acceptance evidence](phases/D5-I6-operational-acceptance-evidence.md)を参照してください。これはD5 formal design全体、recovery、性能、一般的なproduction rolloutの承認ではありません。D6着手前に[#232 performance issue](https://github.com/weito-crowry/CodexBridge/issues/232)の計測・改善を優先します。
 - 現行実装と将来案の差分は [architecture.md](architecture.md) に記載します。
 
 ## 文書目次
@@ -28,7 +28,7 @@
 | [D2: 汎用Agent呼び出し・埋め込みプロンプト](phases/D2-agent-nodes.md) | DRAFT（formal design。I0-I6実装とoperational main pathは留保付き受入済み） | 汎用実行方針、Provider契約、永続実行、互換境界、実装工程案 |
 | [D3: 判定・レビューの合成](phases/D3-judgment-review.md) | DRAFT（formal design。isolated composition scopeを留保付き受入。実機D3合成・D4未実施） | Machine/Agent/Combined判定、review合成とI3受入証跡 |
 | [D4: 単一修正・検証・受入の縦断実証](phases/D4-single-repair-vertical.md) | DRAFT（formal design。I1資材を使ったI2 current operational scopeは13/13 PASS、I3文書closeout済み） | D1/D2/D3既存wireの合成、test実行Agent、判定・review、[I1保存recipeとoperator手順](phases/d4-i1-single-repair-recipe/README.md) |
-| [D5-I0: 構造化ループ・scope実行契約](phases/D5-I0-structured-loop-runtime-contract.md) | DRAFT（formal design。I1–I5 runtime/recipe実装・限定隔離検証は証跡参照。I6実機は未実施） | For/While/Repeat-Until、Break/Continue、frame、DBOS回復、[D5-I5 recipe](phases/d5-i5-repair-loop-recipe/README.md)、[I5 evidence](phases/D5-I5-recipe-evidence.md) |
+| [D5-I0: 構造化ループ・scope実行契約](phases/D5-I0-structured-loop-runtime-contract.md) | DRAFT（formal design。I1–I5 implementation/isolated evidenceと、I6単一runの正常系operational acceptanceは留保付きで記録） | For/While/Repeat-Until、Break/Continue、frame、DBOS回復、[D5-I5 recipe](phases/d5-i5-repair-loop-recipe/README.md)、[I5 evidence](phases/D5-I5-recipe-evidence.md)、[I6 evidence](phases/D5-I6-operational-acceptance-evidence.md) |
 
 ## Phase一覧
 
@@ -40,7 +40,7 @@
 | D2 | 汎用エージェント呼び出し・埋め込みプロンプト | **DRAFT（formal design。I0-I6実装とoperational main pathは留保付き受入済み）** |
 | D3 | 機械判定・エージェント判定・レビュー | **DRAFT（formal design。isolated composition scopeを留保付き受入。実機D3合成・D4未実施）** |
 | D4 | 単一Issue相当の修正要求・1回修正・実test検証・review・受入の縦断実証 | **DRAFT（formal design。I1資材を用いたI2 operational acceptance 13/13 PASS、I3文書closeout済み）** |
-| D5 | While / Repeat-Until / Break / Continue、有界反復 | **DRAFT（formal design status。I5 recipe/隔離検証の範囲はevidenceに記録、I6実機は未実施）** |
+| D5 | While / Repeat-Until / Break / Continue、有界反復 | **DRAFT（formal design。I6の記録済み単一正常系operational scopeは留保付き受入済み。recovery/performance/general rolloutは未受入）** |
 | D6 | サブWorkflow呼び出し・親子永続化・引数戻り値 | **PLANNED** |
 | D7 | 複数Issue For・Git連携・結果集計 | **PLANNED** |
 | D8 | GUI編集・実行表示・MCP管理拡充 | **PLANNED** |
@@ -53,6 +53,7 @@
 - **Implementation accepted / isolated GO**: 対象実装と隔離検証の受入状態です。この記載単独ではproduction DB migrationやruntime enablementの実施記録を示しません。今回実施済みのcurrent deployment operational acceptanceは次項と[I8-B evidence](phases/D1-I8B-final-acceptance-evidence.md)に分けて記録します。
 - **Current D1 operational acceptance**: 明示移行済みdeploymentと記録済み実機dogfoodを含む、今回の対象範囲の受入です。現在のoperator設定は明示opt-inで有効、他deployment向けのconfig defaultはOFFです。未検証・DEFERRED項目や一般的なrelease判断は[I8-B evidence](phases/D1-I8B-final-acceptance-evidence.md)に残します。
 - **Current D4 operational acceptance**: 保存recipeを使った特定の実機runとoperatorの独立post-test、13項目の受入checkを記録した範囲です。formal D4 design statusや一般的なproduction rolloutを承認するものではありません。[D4-I3 evidence](phases/D4-I3-acceptance-evidence.md)に証跡と限界を記録します。
+- **Current D5 operational acceptance**: D5-I5 recipeを使った特定のI6実機runで、2回のrepair/verification/reviewによるNG→OK正常系、独立post-test、DBOS/Agent証跡を確認した範囲です。formal D5 design statusはDRAFTのままです。readiness/reconciliation、公開API最終GET、recovery、性能最適化、他recipeや全分岐の受入を含みません。[D5-I6 evidence](phases/D5-I6-operational-acceptance-evidence.md)に限界を記録します。
 - **Proposed**: ADRに記録した設計候補。レビュー待ちであり、Acceptedではありません。
 - **PLANNED**: 概要のみの予定。詳細設計・実装・受入は未完了です。
 - **Legacy mode**: 共通contractが結び付いていない既存Workflow定義を、保存済み内容の従来検証・実行挙動のまま扱う互換モード案です。
