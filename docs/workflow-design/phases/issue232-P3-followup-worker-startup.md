@@ -31,7 +31,7 @@ baseline runではworker spawnが `2026-12-01T19:54:08.597Z`、DBOS readyが `20
 ## 現branchで観測した2回
 
 1. P3の全体suite内で失敗。`start_saved_workflow`が返したsnapshotは `needs_reconciliation` / worker `running`。run `run-310cbac1030144c697bad066528972fc` の後続read-only確認ではDBOS SUCCESS、`strict-terminal.json` succeeded、`worker-entry-status.json` runningで、test cleanup時にworkerが停止した。失敗時のsnapshotと後続artifactは別時点の観測である。
-2. 同じtestのfocused retry。start snapshotは `starting` だったが、testの既存5秒terminal observation window後も `starting` で失敗。run `run-14a0d0763e8147d0a023a94ff068451f` ではspawn成功後、cleanup前にDBOS DB/`dbos_ready`が現れず、cleanupでworkerを停止した。後からreadyになったという証拠はない。
+2. 同じtestのfocused retry。start snapshotは `starting` だったが、testの既存5秒terminal observation window後も `starting` で失敗。run `run-14a0d0763e8147d0a023a94ff068451f` ではspawn成功後、cleanup前にDBOS DBが作成されず、cleanupでworkerを停止した。後からreadyになったという証拠はない。
 
 2回目はserviceが10秒readiness deadlineの後にlive・same-PID workerを確認して`starting`を返し得る経路に合う。testはその後さらに最大5秒だけterminalを待ってcleanupするため、cleanup後のlate-readyは観測されていない。これは遅い起動の可能性を示すが、そのrunが後でreadyになったとは断定できない。
 
