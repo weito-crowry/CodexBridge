@@ -1,9 +1,9 @@
 # D5-I0: 構造化ループ・scope実行契約 v1
 
-Status: DRAFT（実装レビュー用） / 2026-11-30
+Status: DRAFT（formal design。D5-I6単一runの正常系operational scopeは留保付きで受入済み） / 2026-12-01
 Baseline: dev facdf590627b71ab561721bb7c9736d420b9511d
 Parent: [ADR 0001](../decisions/0001-structured-loops.md)、[D1](D1-input-output-variables.md)、[D2-I0](D2-I0-agent-runtime-contract.md)、[D4](D4-single-repair-vertical.md)。
-D1–D4のcurrent operational acceptanceは維持します。D5-I1–I4-B runtime implementationに加え、I5ではD4由来recipeと隔離検証証跡を追加します。実AgentによるI6実機dogfoodは別の受入です。本書のformal design statusはDRAFTのままです。[D5-I5 recipe](d5-i5-repair-loop-recipe/README.md)と[D5-I5 evidence](D5-I5-recipe-evidence.md)を参照してください。
+D1–D4のcurrent operational acceptanceは維持します。D5-I1–I4-B runtime implementation、I5 recipe/isolated evidence、およびI6の特定recipe・input・runに限定した正常系operational acceptanceを区別します。I6は実Agentの段階的NG→OK runと独立post-testを確認しましたが、recovery、全分岐、公開API最終GET、性能受入は含みません。本書のformal design statusはDRAFTのままです。[D5-I5 recipe](d5-i5-repair-loop-recipe/README.md)、[D5-I5 evidence](D5-I5-recipe-evidence.md)、[D5-I6 operational acceptance evidence](D5-I6-operational-acceptance-evidence.md)を参照してください。D6着手前は[#232](https://github.com/weito-crowry/CodexBridge/issues/232)の性能計測・改善を優先します。
 
 ## 1. 範囲・現状
 

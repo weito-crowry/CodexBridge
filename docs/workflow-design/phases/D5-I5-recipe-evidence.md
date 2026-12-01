@@ -97,4 +97,4 @@ Expected baseline: `python -m unittest discover -s tests -v` exits 1, with only 
 
 After the run, independently record the workflow/run IDs, definition revision, Agent invocation/thread/turn IDs, vectors, each attempt verdict, test exit/output, exact diff, `git status`, and before/after test hash. If the first repair fixes both boundaries, or any operation is uncertain, record what happened and do not claim staged NG→OK acceptance. Prompt restrictions are not filesystem authorization; the dedicated workspace and independent file/diff checks provide the fixture evidence.
 
-I6 real-Agent execution, operator Bridge update, independent post-run checks, and any restart/recovery are NOT_RUN in I5.
+At the time of I5 closeout, real-Agent I6 execution, operator Bridge update, independent post-run checks, and restart/recovery were NOT_RUN. The later I6 normal-path result is recorded separately in [D5-I6 operational acceptance evidence](D5-I6-operational-acceptance-evidence.md); I5's historical NOT_RUN and full DBOS-path pytest limitation remain unchanged.
