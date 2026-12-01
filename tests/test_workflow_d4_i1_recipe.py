@@ -421,14 +421,14 @@ def test_d4_worker_diagnostic_tolerates_lifecycle_change_and_reports_binding_fai
     monkeypatch.setattr(worker_entry, "validate_pinned_agent_definition", lambda *_args: None)
     monkeypatch.setattr(worker_module, "validate_pinned_agent_definition", lambda *_args: None)
 
-    original_confirm = StrictWorkflowBindingVerifier._confirm_stable
+    original_confirm = StrictWorkflowBindingVerifier._confirm_stable_with_checked_revision
     confirmation_count = 0
 
     def transition_before_stability_check(
         verifier: StrictWorkflowBindingVerifier,
         run_id: str,
         request: Any,
-        definition: Any,
+        checked_revision: Any,
     ) -> None:
         nonlocal confirmation_count
         confirmation_count += 1
@@ -445,12 +445,12 @@ def test_d4_worker_diagnostic_tolerates_lifecycle_change_and_reports_binding_fai
             verifier,
             run_id,
             request,
-            definition,
+            checked_revision,
         )
 
     monkeypatch.setattr(
         StrictWorkflowBindingVerifier,
-        "_confirm_stable",
+        "_confirm_stable_with_checked_revision",
         transition_before_stability_check,
     )
     result = worker_entry.main(
@@ -485,7 +485,7 @@ def test_d4_worker_diagnostic_tolerates_lifecycle_change_and_reports_binding_fai
         ]
         assert any(
             frame["file"] == "workflows/strict_binding.py"
-            and frame["function"] == "_confirm_stable"
+            and frame["function"] == "_confirm_stable_with_checked_revision"
             for frame in binding_frames
         )
     assert all("secret" not in key.lower() for key in failure)
