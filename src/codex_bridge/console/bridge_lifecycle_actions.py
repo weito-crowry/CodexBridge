@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from ..workflows.process_identity import get_process_identity
 from .bridge_runtime_observer import advance_bridge_generation, set_tunnel_bridge_ready
 from .i18n import tr
 
@@ -101,6 +102,7 @@ class BridgeLifecycleController:
         except Exception:
             window._launch_in_progress = False
             window._control_token = None
+            window._detached_process_creation_time_100ns = None
             window._bridge_transition = False
             window._set_runtime_state("launch_failed")
             window.bottom_status_label.setText(tr("Bridge launch failed"))
@@ -109,6 +111,7 @@ class BridgeLifecycleController:
         if not result.started:
             window._launch_in_progress = False
             window._control_token = None
+            window._detached_process_creation_time_100ns = None
             window._bridge_transition = False
             window._set_runtime_state("launch_failed")
             window.bottom_status_label.setText(tr("Bridge launch failed"))
@@ -116,23 +119,88 @@ class BridgeLifecycleController:
             return
         window._detached_launch_started = True
         window._detached_pid = result.pid
-        window._bridge_readiness.begin()
+        window._detached_process_creation_time_100ns = self._process_creation_time(result.pid)
+        window._bridge_runtime_observer.record_launch_observation(
+            "bridge.launch.started",
+            reason="console_launch",
+            launch_generation=window._launch_generation,
+        )
+        window._bridge_readiness.begin(window._launch_generation)
 
     def on_launch_readiness_timeout(self) -> None:
         window = self._window
+        if not window._launch_in_progress:
+            return
+        window._set_runtime_state("launching")
+        window.bottom_status_label.setText(tr("Bridge launch timed out; it may still be starting"))
+        window._bridge_runtime_observer.record_launch_observation(
+            "bridge.launch.readiness_soft_timeout",
+            reason="readiness_timeout",
+            launch_generation=window._launch_generation,
+        )
+
+    def launch_process_active(self) -> bool | None:
+        window = self._window
+        process_id = window._detached_pid
+        expected_creation_time = window._detached_process_creation_time_100ns
+        if process_id is None:
+            return None
+        try:
+            identity = get_process_identity(process_id, include_image_path=False)
+        except (OSError, RuntimeError):
+            return None
+        if identity is None:
+            return False
+        creation_time = identity.get("creation_time_100ns")
+        if (
+            expected_creation_time is None
+            or isinstance(creation_time, bool)
+            or not isinstance(creation_time, int)
+        ):
+            return None
+        if creation_time != expected_creation_time:
+            return False
+        active = identity.get("active")
+        return active if isinstance(active, bool) else None
+
+    def on_launch_process_exited(self) -> None:
+        window = self._window
+        if not window._launch_in_progress or not window._detached_launch_started:
+            return
+        window._bridge_runtime_observer.record_launch_observation(
+            "bridge.launch.exited_before_ready",
+            reason="child_exit",
+            launch_generation=window._launch_generation,
+        )
         window._launch_in_progress = False
         window._bridge_transition = False
-        if window._managed_start_active:
-            window._set_runtime_state("launch_failed")
-        else:
-            window._set_runtime_state("launch_timed_out")
-        window.bottom_status_label.setText(tr("Bridge launch timed out; it may still be starting"))
+        window._health_ok = False
+        window._bridge_ready = False
+        window._app_server_ready = False
+        window._bridge_seen_ready = False
+        window._detached_launch_started = False
+        window._detached_pid = None
+        window._detached_process_creation_time_100ns = None
+        window._control_token = None
+        window._bridge_runtime_observer.reset_loss_count()
+        window.bridge_status_label.setText(tr("Bridge: disconnected"))
+        window.app_server_status_label.setText(tr("App Server: failed"))
+        window._set_runtime_state("launch_failed")
+        window.bottom_status_label.setText(tr("Bridge launch failed"))
+        set_tunnel_bridge_ready(window, False)
+        window._sync_tunnel_controls()
         window._schedule_managed_bridge_retry()
 
     def finish_launch_if_ready(self) -> None:
         window = self._window
         if not window._bridge_readiness.ready():
             return
+        if window._bridge_readiness.soft_timeout_reported:
+            window._bridge_runtime_observer.record_launch_observation(
+                "bridge.launch.late_ready",
+                reason="late_ready",
+                launch_generation=window._launch_generation,
+            )
         window.readiness_timer.stop()
         window._launch_in_progress = False
         window._health_ok = True
@@ -193,6 +261,7 @@ class BridgeLifecycleController:
         window._health_ok = False
         window._control_token = None
         window._detached_pid = None
+        window._detached_process_creation_time_100ns = None
         window._detached_launch_started = False
         window._bridge_seen_ready = False
         window._bridge_runtime_observer.reset_loss_count()
@@ -219,3 +288,18 @@ class BridgeLifecycleController:
         window.app_server_status_label.setText(tr("App Server: failed"))
         window._set_runtime_state("stopped")
         window.bottom_status_label.setText(tr("Bridge stopped"))
+
+    @staticmethod
+    def _process_creation_time(process_id: int | None) -> int | None:
+        if process_id is None or isinstance(process_id, bool):
+            return None
+        try:
+            identity = get_process_identity(process_id, include_image_path=False)
+        except (OSError, RuntimeError):
+            return None
+        if identity is None:
+            return None
+        creation_time = identity.get("creation_time_100ns")
+        if isinstance(creation_time, bool) or not isinstance(creation_time, int):
+            return None
+        return creation_time

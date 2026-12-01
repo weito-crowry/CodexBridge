@@ -330,6 +330,33 @@ def test_bridge_status_observations_validate_fixed_fields(tmp_path) -> None:
     assert '"token"' not in serialized
 
 
+def test_bridge_launch_observation_logs_only_safe_lifecycle_identity(tmp_path) -> None:
+    from codex_bridge.observability import ObservabilityLogger
+
+    log_path = tmp_path / "console-observability.jsonl"
+    observer = ObservabilityLogger(log_path)
+    observer.bridge_launch_observation(
+        "bridge.launch.readiness_soft_timeout",
+        reason="readiness_timeout",
+        launch_generation=3,
+        bridge_pid=4321,
+    )
+    observer.bridge_launch_observation(
+        "bridge.launch.readiness_soft_timeout",
+        reason="unlisted detail",
+        launch_generation=3,
+        bridge_pid=4321,
+    )
+
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+
+    assert len(records) == 1
+    assert records[0]["event"] == "bridge.launch.readiness_soft_timeout"
+    assert records[0]["reason"] == "readiness_timeout"
+    assert records[0]["launch_generation"] == 3
+    assert records[0]["bridge_pid"] == 4321
+
+
 @pytest.mark.asyncio
 async def test_mcp_exception_and_cancel_are_distinct_and_do_not_log_messages(tmp_path) -> None:
     from codex_bridge.observability import MCPObservabilityMiddleware, ObservabilityLogger

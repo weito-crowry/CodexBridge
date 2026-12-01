@@ -25,6 +25,10 @@ class ApiResultDispatcher:
 
     def apply_result(self, key: str, payload: object) -> None:
         window = self._window
+        current_key = _current_generation_key(window, key)
+        if current_key is None:
+            return
+        key = current_key
         if key in window._pending_thread_copies:
             window._apply_thread_copy_page(key, payload)
             return
@@ -201,6 +205,10 @@ class ApiResultDispatcher:
 
     def apply_error(self, key: str, message: str) -> None:
         window = self._window
+        current_key = _current_generation_key(window, key)
+        if current_key is None:
+            return
+        key = current_key
         if key in window._pending_thread_copies:
             window._thread_interactions.discard_copy(key)
             return
@@ -273,3 +281,34 @@ class ApiResultDispatcher:
         if suffix == "status":
             window._history_stream.status_request_failed(message)
         window._finish_selected_history_request(key)
+
+
+def _current_generation_key(window: MainWindow, key: str) -> str | None:
+    if key.startswith("launch:"):
+        parts = key.split(":")
+        if (
+            len(parts) != 3
+            or not parts[1].isdecimal()
+            or int(parts[1]) != window._launch_generation
+            or not window._launch_in_progress
+            or parts[2] not in {"health", "status"}
+        ):
+            return None
+        return f"launch:{parts[2]}"
+
+    for request_name in ("health", "bridge-status"):
+        if key == request_name:
+            if window._bridge_generation != 0 or window._launch_in_progress:
+                return None
+            return key
+        prefix = f"{request_name}:"
+        if key.startswith(prefix):
+            generation = key.removeprefix(prefix)
+            if (
+                not generation.isdecimal()
+                or int(generation) != window._bridge_generation
+                or (window._launch_in_progress and not window._bridge_stop_confirmation.active)
+            ):
+                return None
+            return request_name
+    return key

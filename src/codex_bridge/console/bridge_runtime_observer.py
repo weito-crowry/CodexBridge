@@ -187,6 +187,23 @@ class BridgeRuntimeObserver:
             ),
         )
 
+    def record_launch_observation(
+        self,
+        event: str,
+        *,
+        reason: str,
+        launch_generation: int,
+    ) -> None:
+        window = self._window
+        get_observer().bridge_launch_observation(
+            event,
+            reason=reason,
+            launch_generation=launch_generation,
+            bridge_pid=(
+                getattr(window, "_detached_pid", None) if window._detached_launch_started else None
+            ),
+        )
+
     def apply_runtime_observation(self) -> None:
         window = self._window
         ready = window._health_ok and window._bridge_ready and window._app_server_ready

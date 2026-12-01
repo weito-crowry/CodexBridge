@@ -7,6 +7,7 @@ from typing import Protocol
 from .i18n import tr
 
 _READINESS_TIMEOUT_SECONDS = 10.0
+_PROCESS_STATUS_CHECK_INTERVAL_SECONDS = 5.0
 
 
 class BridgeReadinessClient(Protocol):
@@ -41,6 +42,8 @@ class BridgeReadinessCoordinator:
         is_launch_in_progress: Callable[[], bool],
         on_ready: Callable[[], None],
         on_timeout: Callable[[], None],
+        is_launch_process_active: Callable[[], bool | None] | None = None,
+        on_process_exit: Callable[[], None] | None = None,
     ) -> None:
         self._timer = timer
         self._client = client
@@ -48,9 +51,14 @@ class BridgeReadinessCoordinator:
         self._app_server_status_label = app_server_status_label
         self._is_closing = is_closing
         self._is_launch_in_progress = is_launch_in_progress
+        self._is_launch_process_active = is_launch_process_active or (lambda: None)
         self._on_ready = on_ready
         self._on_timeout = on_timeout
+        self._on_process_exit = on_process_exit or (lambda: None)
         self._deadline = 0.0
+        self._next_process_check_at = 0.0
+        self._generation = 0
+        self._soft_timeout_reported = False
         self._health_ok = False
         self._bridge_ready = False
         self._app_server_ready = False
@@ -62,9 +70,18 @@ class BridgeReadinessCoordinator:
     @deadline.setter
     def deadline(self, value: float) -> None:
         self._deadline = value
+        self._next_process_check_at = min(self._next_process_check_at, value)
 
-    def begin(self) -> None:
-        self._deadline = monotonic() + _READINESS_TIMEOUT_SECONDS
+    @property
+    def soft_timeout_reported(self) -> bool:
+        return self._soft_timeout_reported
+
+    def begin(self, generation: int = 0) -> None:
+        now = monotonic()
+        self._deadline = now + _READINESS_TIMEOUT_SECONDS
+        self._next_process_check_at = self._deadline
+        self._generation = generation
+        self._soft_timeout_reported = False
         self._health_ok = False
         self._bridge_ready = False
         self._app_server_ready = False
@@ -74,17 +91,24 @@ class BridgeReadinessCoordinator:
     def request(self) -> None:
         if self._is_closing() or not self._is_launch_in_progress():
             return
-        self._client.get_json("/healthz", key="launch:health")
-        self._client.get_json("/ui-api/status", key="launch:status")
+        self._client.get_json("/healthz", key=f"launch:{self._generation}:health")
+        self._client.get_json("/ui-api/status", key=f"launch:{self._generation}:status")
 
     def tick(self) -> None:
         if self._is_closing() or not self._is_launch_in_progress():
             self._timer.stop()
             return
-        if monotonic() >= self._deadline:
-            self._timer.stop()
-            self._on_timeout()
-            return
+        now = monotonic()
+        if now >= self._next_process_check_at:
+            self._next_process_check_at = now + _PROCESS_STATUS_CHECK_INTERVAL_SECONDS
+            if self._is_launch_process_active() is False:
+                self._timer.stop()
+                self._on_process_exit()
+                return
+        if now >= self._deadline:
+            if not self._soft_timeout_reported:
+                self._soft_timeout_reported = True
+                self._on_timeout()
         self.request()
 
     def apply_health(self, payload: object) -> None:
