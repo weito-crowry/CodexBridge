@@ -183,7 +183,11 @@ class _ProfiledConnection(sqlite3.Connection):
 
 
 @contextmanager
-def _instrument(book: TimerBook) -> Iterator[None]:
+def _instrument(
+    book: TimerBook,
+    *,
+    close_connections_on_exit: bool = True,
+) -> Iterator[None]:
     global _SQL_BOOK
     from codex_bridge.workflows import (
         agent_runtime,
@@ -195,6 +199,7 @@ def _instrument(book: TimerBook) -> Iterator[None]:
         strict_executor,
         strict_manifest,
         strict_reader_gate,
+        strict_variable_logic,
         strict_variable_mutations,
         strict_variable_runtime,
         structured_loops,
@@ -202,6 +207,7 @@ def _instrument(book: TimerBook) -> Iterator[None]:
     from codex_bridge.workflows import definitions as workflow_definitions
 
     restore: list[Callable[[], None]] = []
+    profiled_connections: list[sqlite3.Connection] = []
 
     def patch_function(owner: Any, attribute: str, label: str) -> None:
         original = getattr(owner, attribute)
@@ -263,6 +269,11 @@ def _instrument(book: TimerBook) -> Iterator[None]:
         patch_function(interpreter.jq, "compile", "jq.compile")
         patch_function(contracts, "compile_contract", "compile_contract")
         patch_function(
+            contracts,
+            "_compile_contract_from_canonical",
+            "contracts._compile_contract_from_canonical",
+        )
+        patch_function(
             strict_definitions,
             "compile_contract",
             "strict_definitions.compile_contract",
@@ -271,6 +282,31 @@ def _instrument(book: TimerBook) -> Iterator[None]:
             structured_loops,
             "compile_contract",
             "structured_loops.compile_contract",
+        )
+        patch_function(
+            strict_variable_logic,
+            "compile_contract",
+            "strict_variable_logic.compile_contract",
+        )
+        patch_function(
+            strict_variable_logic,
+            "resolve_variable_declarations",
+            "strict_variable_logic.resolve_variable_declarations",
+        )
+        patch_function(
+            strict_variable_logic,
+            "_resolve_variable_declarations_uncached",
+            "strict_variable_logic._resolve_variable_declarations_uncached",
+        )
+        patch_function(
+            strict_variable_mutations,
+            "resolve_variable_declarations",
+            "strict_variable_mutations.resolve_variable_declarations",
+        )
+        patch_function(
+            strict_variable_runtime,
+            "resolve_variable_declarations",
+            "strict_variable_runtime.resolve_variable_declarations",
         )
         patch_function(
             definition_contract, "compile_definition_contract", "compile_definition_contract"
@@ -378,7 +414,12 @@ def _instrument(book: TimerBook) -> Iterator[None]:
         def profiled_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
             if len(args) < 6 and "factory" not in kwargs:
                 kwargs["factory"] = _ProfiledConnection
-            return book.measure("sqlite.connect", lambda: original_connect(*args, **kwargs))
+            connection = book.measure(
+                "sqlite.connect",
+                lambda: original_connect(*args, **kwargs),
+            )
+            profiled_connections.append(connection)
+            return connection
 
         sqlite3.connect = profiled_connect  # type: ignore[assignment]
         _SQL_BOOK = book
@@ -388,6 +429,12 @@ def _instrument(book: TimerBook) -> Iterator[None]:
         for undo in reversed(restore):
             undo()
         _SQL_BOOK = None
+        if close_connections_on_exit:
+            for connection in profiled_connections:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
 
 
 def _read_i5_recipe() -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -601,7 +648,12 @@ def _profile_one(label: str, operation: Callable[[], Any]) -> dict[str, Any]:
 def _run_profile(args: argparse.Namespace) -> dict[str, Any]:
     from dataclasses import asdict
 
-    from codex_bridge.workflows import structured_loops, workflow_compile_cache
+    from codex_bridge.workflows import (
+        contracts,
+        strict_variable_logic,
+        structured_loops,
+        workflow_compile_cache,
+    )
     from codex_bridge.workflows.contracts import compile_contract, sha256_json
     from codex_bridge.workflows.strict_executor import _verified_d5_adapter
     from codex_bridge.workflows.strict_manifest import parse_strict_manifest_v2
@@ -636,6 +688,8 @@ def _run_profile(args: argparse.Namespace) -> dict[str, Any]:
 
         workflow_compile_cache._compile_static_jq_cached.cache_clear()
         structured_loops._compile_structured_loop_plan_cached.cache_clear()
+        contracts._compile_contract_cached.cache_clear()
+        strict_variable_logic._resolve_variable_declarations_cached.cache_clear()
         book.clear()
         with _instrument(book):
             adapter_samples: list[dict[str, Any]] = []
@@ -750,10 +804,17 @@ def _run_profile(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _workflow_compile_cache_info() -> dict[str, dict[str, int | None]]:
-    from codex_bridge.workflows import structured_loops, workflow_compile_cache
+    from codex_bridge.workflows import (
+        contracts,
+        strict_variable_logic,
+        structured_loops,
+        workflow_compile_cache,
+    )
 
     static_jq = workflow_compile_cache._compile_static_jq_cached.cache_info()
     loop_plan = structured_loops._compile_structured_loop_plan_cached.cache_info()
+    contract = contracts._compile_contract_cached.cache_info()
+    declarations = strict_variable_logic._resolve_variable_declarations_cached.cache_info()
     return {
         "static_jq": {
             "hits": static_jq.hits,
@@ -766,6 +827,18 @@ def _workflow_compile_cache_info() -> dict[str, dict[str, int | None]]:
             "misses": loop_plan.misses,
             "maxsize": loop_plan.maxsize,
             "currsize": loop_plan.currsize,
+        },
+        "contract": {
+            "hits": contract.hits,
+            "misses": contract.misses,
+            "maxsize": contract.maxsize,
+            "currsize": contract.currsize,
+        },
+        "variable_declarations": {
+            "hits": declarations.hits,
+            "misses": declarations.misses,
+            "maxsize": declarations.maxsize,
+            "currsize": declarations.currsize,
         },
     }
 
@@ -937,7 +1010,13 @@ def _summarize_dbos(recorder: _DBOSRecorder) -> dict[str, Any]:
 def _run_dbos_sample() -> dict[str, Any]:
     from dbos import DBOS, SetWorkflowID
 
-    from codex_bridge.workflows import strict_executor
+    from codex_bridge.workflows import (
+        contracts,
+        strict_executor,
+        strict_variable_logic,
+        structured_loops,
+        workflow_compile_cache,
+    )
     from codex_bridge.workflows.strict_variable_runtime import (
         StrictWorkflowVariableRuntimeAdapter,
     )
@@ -945,6 +1024,7 @@ def _run_dbos_sample() -> dict[str, Any]:
 
     helpers = _load_i3b_test_helpers()
     recorder = _DBOSRecorder()
+    book = TimerBook()
     # DBOS may retain its worker thread's final requests.sqlite handle after
     # destroy() on Windows. Keep the completed measurement if temporary cleanup
     # hits that lock; any leftover task-prefixed directory can be removed after
@@ -969,41 +1049,58 @@ def _run_dbos_sample() -> dict[str, Any]:
             return connection
 
         strict_executor._d5_checkpoint_step.cache_clear()
+        contracts._compile_contract_cached.cache_clear()
+        strict_variable_logic._resolve_variable_declarations_cached.cache_clear()
+        structured_loops._compile_structured_loop_plan_cached.cache_clear()
+        workflow_compile_cache._compile_static_jq_cached.cache_clear()
         strict_executor._run_d5_checkpoint_step = recorder.wrap_run(original_run, strict_executor)
         strict_executor._d5_checkpoint_body = recorder.wrap_body(original_body)
         sqlite3.connect = tracked_connect  # type: ignore[assignment]
         database_path = root / "dbos.sqlite"
         output: dict[str, Any] | None = None
         try:
-            DBOS(config=_dbos_config(database_path))
-            DBOS.launch()
-            with SetWorkflowID(workflow_id):
-                handle = DBOS.start_workflow(
-                    strict_executor._execute_d5_isolated_ows_workflow,
+            with _instrument(book, close_connections_on_exit=False):
+                wall_started = time.perf_counter_ns()
+                process_started = time.process_time_ns()
+                DBOS(config=_dbos_config(database_path))
+                DBOS.launch()
+                with SetWorkflowID(workflow_id):
+                    handle = DBOS.start_workflow(
+                        strict_executor._execute_d5_isolated_ows_workflow,
+                        run_id,
+                        str(state_root),
+                        list(allowed_roots),
+                    )
+                result = handle.get_result()
+                steps = DBOS.list_workflow_steps(workflow_id, load_output=False)
+                adapter = StrictWorkflowVariableRuntimeAdapter.from_manifest_claim(
+                    state_root,
                     run_id,
-                    str(state_root),
-                    list(allowed_roots),
+                    allowed_roots=allowed_roots,
                 )
-            result = handle.get_result()
-            steps = DBOS.list_workflow_steps(workflow_id, load_output=False)
-            adapter = StrictWorkflowVariableRuntimeAdapter.from_manifest_claim(
-                state_root,
-                run_id,
-                allowed_roots=allowed_roots,
-            )
-            ledger = adapter._store.inspect_ledger()
-            result_value = result.get("result") if type(result) is dict else None
-            output = {
-                "fixture": "existing minimal D5 pure-loop fixture",
-                "dbos_status": result.get("status") if type(result) is dict else None,
-                "result_values": result_value.get("values") if type(result_value) is dict else None,
-                "step_count": len(steps),
-                "frame_count": ledger.frame_count,
-                "mutation_count": ledger.mutation_count,
-                "fake_dispatch_count": 0,
-                "tracked_state_sqlite_connections": len(tracked_connections),
-                "timing": _summarize_dbos(recorder),
-            }
+                ledger = adapter._store.inspect_ledger()
+                result_value = result.get("result") if type(result) is dict else None
+                output = {
+                    "fixture": "existing minimal D5 pure-loop fixture",
+                    "dbos_status": result.get("status") if type(result) is dict else None,
+                    "result_values": result_value.get("values")
+                    if type(result_value) is dict
+                    else None,
+                    "step_count": len(steps),
+                    "frame_count": ledger.frame_count,
+                    "mutation_count": ledger.mutation_count,
+                    "fake_dispatch_count": 0,
+                    "tracked_state_sqlite_connections": len(tracked_connections),
+                    "timing": _summarize_dbos(recorder),
+                    "end_to_end_wall_ms": round(
+                        (time.perf_counter_ns() - wall_started) / 1_000_000, 3
+                    ),
+                    "end_to_end_process_cpu_ms": round(
+                        (time.process_time_ns() - process_started) / 1_000_000, 3
+                    ),
+                    "compile_cache": _workflow_compile_cache_info(),
+                    "nested_calls": book.summaries(),
+                }
         finally:
             try:
                 DBOS.destroy(workflow_completion_timeout_sec=5)

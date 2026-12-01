@@ -11,6 +11,7 @@ import json
 import math
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, NoReturn, cast
 
 from jsonschema import Draft202012Validator
@@ -489,6 +490,12 @@ def _validate_contract(
         _raise(ContractInvalid)
     _check_json_tree(raw, max_depth=128)
     canonical = _serialize_json(raw, max_bytes=MAX_CONTRACT_BYTES)
+    return _validate_contract_content(raw, canonical)
+
+
+def _validate_contract_content(
+    raw: dict[str, Any], canonical: str
+) -> tuple[str, dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
     if set(raw) != _CONTRACT_KEYS:
         _raise(ContractInvalid)
     if type(raw["contract_version"]) is not int or raw["contract_version"] != CONTRACT_VERSION:
@@ -616,9 +623,10 @@ class CompiledContract:
         return cast(list[dict[str, Any]], json.loads(self._variables_json))
 
 
-def compile_contract(raw: object) -> CompiledContract:
-    """Validate and compile a strict-v1 contract without retaining caller data."""
-    canonical, input_schema, output_schema, variables = _validate_contract(raw)
+def _compiled_contract_from_validated(
+    validated: tuple[str, dict[str, Any], dict[str, Any], list[dict[str, Any]]],
+) -> CompiledContract:
+    canonical, input_schema, output_schema, variables = validated
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return CompiledContract(
         contract_sha256=digest,
@@ -627,6 +635,36 @@ def compile_contract(raw: object) -> CompiledContract:
         _output_schema_json=canonical_json(output_schema),
         _variables_json=canonical_json(variables),
     )
+
+
+def _compile_contract_uncached(raw: object) -> CompiledContract:
+    return _compiled_contract_from_validated(_validate_contract(raw))
+
+
+def _compile_contract_from_canonical(canonical: str) -> CompiledContract:
+    raw = json.loads(canonical)
+    if type(raw) is not dict:
+        _raise(ContractInvalid)
+    return _compiled_contract_from_validated(_validate_contract_content(raw, canonical))
+
+
+@lru_cache(maxsize=32)
+def _compile_contract_cached(canonical: str) -> CompiledContract:
+    """Compile a detached canonical snapshot; exceptions are never cached."""
+    return _compile_contract_from_canonical(canonical)
+
+
+def compile_contract(raw: object) -> CompiledContract:
+    """Validate and compile a strict-v1 contract without retaining caller data."""
+    if type(raw) is not dict:
+        return _compile_contract_uncached(raw)
+    _check_json_tree(raw, max_depth=128)
+    canonical = _serialize_json(raw, max_bytes=MAX_CONTRACT_BYTES)
+    try:
+        return _compile_contract_cached(canonical)
+    except ContractError:
+        # Preserve the original input traversal's error classification on a miss.
+        return _compile_contract_uncached(raw)
 
 
 def _schema_default(
