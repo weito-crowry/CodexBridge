@@ -496,6 +496,9 @@ class _FakeRecipeAgentProvider:
         self.test_exit_codes: dict[tuple[str, int], int] = {}
         self.test_runs: list[dict[str, Any]] = []
         self.diff_runs: list[dict[str, Any]] = []
+        self.dispatch_count = 0
+        self.observe_count = 0
+        self.observed_states: list[str] = []
         self._next_id = 0
 
     def capabilities(self, target: str) -> ProviderCapabilities:
@@ -514,6 +517,7 @@ class _FakeRecipeAgentProvider:
         prepared: PreparedProviderRequest,
         _client_request_id: str,
     ) -> DispatchReceipt:
+        self.dispatch_count += 1
         prompt = prepared.prompt
         assert prompt is not None
         operation = re.search(r"^Operation: (repair|verification|review)$", prompt, re.MULTILINE)
@@ -523,8 +527,8 @@ class _FakeRecipeAgentProvider:
         role = operation.group(1)
         issue_id = issue_match.group(1)
         attempt = int(attempt_match.group(1))
-        assert prepared.request.operation == "invoke"
-        assert prepared.request.session == {"mode": "new"}
+        assert prepared.operation == "invoke"
+        assert prepared.session == {"mode": "new"}
 
         self._next_id += 1
         handle = {
@@ -657,13 +661,25 @@ class _FakeRecipeAgentProvider:
             )
 
         self.pending[handle["turn_id"]] = (state, final_text, error)
+        print(
+            f"D5_I5_FAKE_AGENT event=dispatch call={self.dispatch_count} "
+            f"role={role} issue={issue_id} attempt={attempt} receipt=accepted",
+            flush=True,
+        )
         return DispatchReceipt.accepted(handle=handle, remote_state="in_progress")
 
     def observe(self, handle: object, target_context: Any) -> Observation:
+        self.observe_count += 1
         assert target_context == self.context
         assert isinstance(handle, dict)
         state, final_text, error = self.pending.pop(handle["turn_id"])
+        self.observed_states.append(state)
         remote_state = "unknown" if state == "UNKNOWN" else "completed"
+        print(
+            f"D5_I5_FAKE_AGENT event=observe call={self.observe_count} "
+            f"state={state} remote_state={remote_state}",
+            flush=True,
+        )
         return Observation(
             state,
             handle=handle,
@@ -891,7 +907,6 @@ async def test_saved_recipe_runs_repair_and_initial_ok_through_standard_dbos(
             for issue_id in _INTEGRATED_ISSUE_IDS
         } == baseline_test_hashes
         assert _git(workspace, "diff", "--name-only").stdout.splitlines() == [
-            "targets/range_initial_ok/src/bounds.py",
             "targets/range_repair/src/bounds.py",
         ]
         assert {
@@ -935,6 +950,8 @@ async def test_saved_recipe_runs_repair_and_initial_ok_through_standard_dbos(
         assert vectors == expected_vector_order
         assert len({record.invocation_id for record in records}) == 9
         assert len(records) == len(provider.posts) == 9
+        assert provider.dispatch_count == provider.observe_count == 9
+        assert provider.observed_states == ["COMPLETED"] * 9
         assert all(record.dispatch_state == "ACCEPTED" for record in records)
         assert all(post["options"]["model"] == f"{post['role']}-model" for post in provider.posts)
         assert "final_text" not in canonical_json(output)
@@ -947,8 +964,16 @@ async def test_saved_recipe_runs_repair_and_initial_ok_through_standard_dbos(
             "DBOS.start_workflow(execute_strict_ows_workflow) "
             f"issues={len(output['issues'])} invocations={len(records)} "
             f"posts={len(provider.posts)} "
+            f"dispatches={provider.dispatch_count} observes={provider.observe_count} "
+            f"agent_states={provider.observed_states} "
+            f"ledger_states={[record.dispatch_state for record in records]} "
+            f"invocation_ids={[record.invocation_id for record in records]} "
+            f"turn_ids={[post['handle']['turn_id'] for post in provider.posts]} "
             f"vectors={vectors} test_runs={len(provider.test_runs)} "
-            f"diff_runs={len(provider.diff_runs)} dbos={outcome['status']}"
+            f"test_exit_codes={[run['exit_code'] for run in provider.test_runs]} "
+            f"diff_runs={len(provider.diff_runs)} "
+            f"diff_files={_git(workspace, 'diff', '--name-only').stdout.splitlines()} "
+            f"dbos={outcome['status']}"
         )
     finally:
         if dbos_started:
