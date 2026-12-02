@@ -2801,28 +2801,34 @@ def _inspect_strict_reserved_run(
     worker_state = "not_started"
     entry_status: dict[str, Any] | None = None
     status_path = run_dir / "worker-entry-status.json"
-    if status_path.exists() or status_path.is_symlink():
-        try:
-            raw_status = _strict_json(_read_regular_file(status_path, limit=4096))
-            if (
-                not isinstance(raw_status, dict)
-                or set(raw_status) != {"state", "exit_code", "error_code"}
-                or raw_status.get("state") not in {"running", "completed", "failed"}
-                or (
-                    raw_status.get("exit_code") is not None
-                    and type(raw_status.get("exit_code")) is not int
-                )
-                or (
-                    raw_status.get("error_code") is not None
-                    and type(raw_status.get("error_code")) is not str
-                )
-            ):
-                raise ValueError
-            entry_status = raw_status
-            worker_state = str(raw_status["state"])
+
+    def read_entry_status() -> dict[str, Any] | None:
+        if not status_path.exists() and not status_path.is_symlink():
+            return None
+        raw_status = _strict_json(_read_regular_file(status_path, limit=4096))
+        if (
+            not isinstance(raw_status, dict)
+            or set(raw_status) != {"state", "exit_code", "error_code"}
+            or raw_status.get("state") not in {"running", "completed", "failed"}
+            or (
+                raw_status.get("exit_code") is not None
+                and type(raw_status.get("exit_code")) is not int
+            )
+            or (
+                raw_status.get("error_code") is not None
+                and type(raw_status.get("error_code")) is not str
+            )
+        ):
+            raise ValueError
+        return raw_status
+
+    try:
+        entry_status = read_entry_status()
+        if entry_status is not None:
+            worker_state = str(entry_status["state"])
             timestamp = _latest_file_time(timestamp, status_path)
-        except (OSError, ValueError, TypeError):
-            return reconciliation()
+    except (OSError, ValueError, TypeError):
+        return reconciliation()
 
     startup_seen = False
     for startup_name in ("start-worker.json", "recovery-worker.json"):
@@ -2850,13 +2856,11 @@ def _inspect_strict_reserved_run(
 
     dbos_path = run_dir / "dbos.sqlite"
     try:
-        dbos_status = (
-            _read_dbos_status(dbos_path, row.workflow_id)
-            if dbos_path.exists() or dbos_path.is_symlink()
-            else None
-        )
+        dbos_present = dbos_path.exists() or dbos_path.is_symlink()
+        dbos_status = _read_dbos_status(dbos_path, row.workflow_id) if dbos_present else None
     except (OSError, sqlite3.Error, ValueError, WorkflowServiceUnavailable):
         return reconciliation(worker_state)
+    dbos_initializing = dbos_present and dbos_status is None
 
     jobs: tuple[WorkflowJobSnapshot, ...] = ()
     records: tuple[dict[str, Any], ...] = ()
@@ -2931,6 +2935,34 @@ def _inspect_strict_reserved_run(
     if job_reconciliation or any(job["state"] == "MAYBE_SENT" for job in records):
         return reconciliation(worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id)
 
+    def pending_terminal_publication() -> _RunInspection | None:
+        if (
+            entry_status is None
+            or entry_status.get("state") != "running"
+            or entry_status.get("exit_code") is not None
+            or entry_status.get("error_code") is not None
+            or not startup_seen
+            or dbos_status not in {"SUCCESS", "SUCCEEDED"}
+            or not _is_live_worker_status(worker_status, row.run_id)
+            or (has_codex_jobs and len(records) != len(expected))
+            or any(job["state"] != "SUCCEEDED" for job in records)
+            or (has_agents and any(record.result_json is None for record in agent_records))
+        ):
+            return None
+        return _RunInspection(
+            "running",
+            "running",
+            job_id,
+            thread_id,
+            None,
+            timestamp,
+            max_live_codex_jobs=max_jobs,
+            jobs=jobs,
+            _strict_verified=True,
+            _strict_candidate=True,
+            _strict_metadata=replace(metadata, reason_code=None),
+        )
+
     terminal_path = run_dir / "strict-terminal.json"
     terminal: dict[str, Any] | None = None
     if terminal_path.exists() or terminal_path.is_symlink():
@@ -2976,8 +3008,32 @@ def _inspect_strict_reserved_run(
     if terminal is not None:
         terminal_status = terminal["status"]
         if terminal_status == "succeeded":
+            if worker_state == "running":
+                try:
+                    latest_entry_status = read_entry_status()
+                except (OSError, ValueError, TypeError):
+                    return reconciliation(
+                        worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id
+                    )
+                if latest_entry_status is None:
+                    return reconciliation(
+                        worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id
+                    )
+                if latest_entry_status.get("state") == "running":
+                    pending = pending_terminal_publication()
+                    if pending is not None:
+                        return pending
+                    return reconciliation(
+                        worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id
+                    )
+                entry_status = latest_entry_status
+                worker_state = str(latest_entry_status["state"])
+                timestamp = _latest_file_time(timestamp, status_path)
             if (
                 worker_state != "completed"
+                or entry_status is None
+                or entry_status.get("exit_code") != 0
+                or entry_status.get("error_code") is not None
                 or not startup_seen
                 or dbos_status not in {"SUCCESS", "SUCCEEDED"}
                 or (has_codex_jobs and len(records) != len(expected))
@@ -3128,7 +3184,28 @@ def _inspect_strict_reserved_run(
             _strict_candidate=True,
             _strict_metadata=replace(metadata, reason_code=None),
         )
-    if startup_seen and worker_state == "running":
+    if dbos_status in {"SUCCESS", "SUCCEEDED"}:
+        pending = pending_terminal_publication()
+        if pending is not None:
+            return pending
+        return reconciliation(worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id)
+    if (
+        dbos_status is None
+        and startup_seen
+        and worker_state == "running"
+        and _is_live_worker_status(worker_status, row.run_id)
+        and _pre_dbos_starting_evidence_is_consistent(
+            run_dir,
+            verification,
+            task_classification,
+            entry_status,
+            agent_records,
+            records,
+            jobs,
+            job_reconciliation,
+            dbos_initializing=dbos_initializing,
+        )
+    ):
         return _RunInspection(
             "starting",
             worker_state,
@@ -3145,6 +3222,7 @@ def _inspect_strict_reserved_run(
     if (
         row.state == "starting"
         and worker_state in {"not_started", "running"}
+        and dbos_status is None
         and _is_live_worker_status(worker_status, row.run_id)
         and _pre_dbos_starting_evidence_is_consistent(
             run_dir,
@@ -3155,6 +3233,7 @@ def _inspect_strict_reserved_run(
             records,
             jobs,
             job_reconciliation,
+            dbos_initializing=dbos_initializing,
         )
     ):
         return _RunInspection(
@@ -3199,8 +3278,26 @@ def _pre_dbos_starting_evidence_is_consistent(
     job_records: tuple[dict[str, Any], ...],
     jobs: tuple[WorkflowJobSnapshot, ...],
     job_reconciliation: bool,
+    *,
+    dbos_initializing: bool,
 ) -> bool:
     """Reject pre-DBOS pending projections when execution evidence already exists."""
+    dbos_paths = (
+        "dbos.sqlite",
+        "dbos.sqlite-wal",
+        "dbos.sqlite-shm",
+        "dbos.sqlite-journal",
+    )
+    if dbos_initializing:
+        dbos_path = run_dir / "dbos.sqlite"
+        if (
+            dbos_path.is_symlink()
+            or not dbos_path.is_file()
+            or any((run_dir / name).is_symlink() for name in dbos_paths[1:])
+        ):
+            return False
+    elif _has_any_path(run_dir, dbos_paths):
+        return False
     if (
         verification.mutation_count != 0
         or agent_records
@@ -3218,10 +3315,6 @@ def _pre_dbos_starting_evidence_is_consistent(
         or _has_any_path(
             run_dir,
             (
-                "dbos.sqlite",
-                "dbos.sqlite-wal",
-                "dbos.sqlite-shm",
-                "dbos.sqlite-journal",
                 "strict-terminal.json",
                 "result.json",
                 "task-events.jsonl",
@@ -4171,10 +4264,18 @@ def _read_dbos_status(database: Path, workflow_id: str) -> str | None:
         raise ValueError("DBOS database is invalid")
     connection = _connect_read(database)
     try:
-        table = connection.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workflow_status'"
-        ).fetchone()
-        if table is None:
+        tables = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+        table_names = {str(table["name"]) for table in tables}
+        if "workflow_status" not in table_names:
+            object_row = connection.execute(
+                "SELECT type FROM sqlite_master WHERE name = 'workflow_status'"
+            ).fetchone()
+            if object_row is not None or any(
+                not name.startswith("sqlite_") for name in table_names
+            ):
+                raise ValueError("DBOS workflow status table is unavailable")
             return None
         row = connection.execute(
             "SELECT workflow_uuid, status FROM workflow_status LIMIT 2"

@@ -14,7 +14,11 @@ from codex_bridge.workflows import manager as manager_module
 from codex_bridge.workflows import startup_diagnostics as diagnostics_module
 from codex_bridge.workflows.codex_job_adapter import CodexJobAdapter
 from codex_bridge.workflows.interpreter import SAFE_CODEX_JOB_PROMPT
-from codex_bridge.workflows.manager import WorkflowManagerError, WorkflowWorkerManager
+from codex_bridge.workflows.manager import (
+    WorkflowManagerError,
+    WorkflowWorkerManager,
+    WorkflowWorkerStatus,
+)
 from codex_bridge.workflows.service import (
     WorkflowReconciliationRequired,
     WorkflowRequestConflict,
@@ -48,6 +52,80 @@ def _prepared_definition(
         contract=contract,
     )
     return definitions, revision, contract
+
+
+def _strict_projection_fixture(
+    tmp_path: Path,
+    *,
+    include_startup: bool,
+) -> tuple[Any, Path, str, Any, WorkflowWorkerStatus]:
+    adapter, run_dir = _reserved_adapter(tmp_path, output="${ {} }")
+    workflow_id = str(adapter.checkpoint_identity["workflow_id"])
+    row = _find_workflow(run_dir.parent, workflow_id)
+    assert row is not None
+    (run_dir / "worker-entry-status.json").write_text(
+        json.dumps({"state": "running", "exit_code": None, "error_code": None}),
+        encoding="utf-8",
+    )
+    if include_startup:
+        (run_dir / "start-worker.json").write_text(
+            json.dumps(
+                {
+                    "mode": "start",
+                    "pid": 25371,
+                    "run_dir": str(run_dir),
+                    "workflow_id": workflow_id,
+                    "creation_time_100ns": 123456,
+                    "image_path": "worker.exe",
+                }
+            ),
+            encoding="utf-8",
+        )
+    worker_status = WorkflowWorkerStatus(
+        run_id=run_dir.name,
+        state="running",
+        pid=43210,
+        returncode=None,
+    )
+    return adapter, run_dir, workflow_id, row, worker_status
+
+
+def _write_projection_dbos_rows(run_dir: Path, rows: list[tuple[str, str]]) -> None:
+    with sqlite3.connect(run_dir / "dbos.sqlite") as connection:
+        connection.execute(
+            "CREATE TABLE workflow_status (workflow_uuid TEXT NOT NULL, status TEXT NOT NULL)"
+        )
+        connection.executemany("INSERT INTO workflow_status VALUES (?, ?)", rows)
+
+
+def _inspect_strict_projection(
+    run_dir: Path,
+    row: Any,
+    worker_status: WorkflowWorkerStatus | None,
+):
+    return _inspect_run(
+        run_dir.parent,
+        row,
+        allowed_roots=(str(run_dir.parent.parent / "workspace"),),
+        worker_status=worker_status,
+    )
+
+
+def _write_success_terminal(adapter: Any, run_dir: Path, workflow_id: str) -> None:
+    (run_dir / "strict-terminal.json").write_text(
+        json.dumps(
+            {
+                "format_version": 1,
+                "status": "succeeded",
+                "reason_code": None,
+                "run_id": run_dir.name,
+                "workflow_id": workflow_id,
+                "binding_identity": adapter.checkpoint_identity,
+                "result": {},
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 def _manager(state_root: Path, workspace: Path, *, enabled: bool) -> WorkflowWorkerManager:
@@ -708,6 +786,200 @@ async def test_opted_in_service_runs_reserved_v2_replays_and_worker_recovers(
         assert json.loads((run_dir / "strict-terminal.json").read_text())["status"] == "succeeded"
     finally:
         await recovery_manager.shutdown()
+
+
+def test_strict_publication_windows_remain_pending_until_entry_completes(
+    tmp_path: Path,
+) -> None:
+    adapter, run_dir, workflow_id, row, worker_status = _strict_projection_fixture(
+        tmp_path,
+        include_startup=True,
+    )
+    _write_projection_dbos_rows(run_dir, [(workflow_id, "SUCCESS")])
+
+    dbos_terminal = _inspect_strict_projection(run_dir, row, worker_status)
+    assert dbos_terminal.status == "running"
+    assert dbos_terminal.result is None
+    assert dbos_terminal._strict_metadata is not None
+    assert dbos_terminal._strict_metadata.reason_code is None
+
+    _write_success_terminal(adapter, run_dir, workflow_id)
+    strict_terminal = _inspect_strict_projection(run_dir, row, worker_status)
+    assert strict_terminal.status == "running"
+    assert strict_terminal.result is None
+
+    (run_dir / "worker-entry-status.json").write_text(
+        json.dumps({"state": "completed", "exit_code": 0, "error_code": None}),
+        encoding="utf-8",
+    )
+    completed = _inspect_strict_projection(run_dir, row, worker_status)
+    assert completed.status == "succeeded"
+    assert completed.result is not None
+    assert completed.result["result"] == {}
+
+
+def test_live_worker_projects_pre_dbos_startup_as_starting(tmp_path: Path) -> None:
+    _adapter, run_dir, _workflow_id, row, worker_status = _strict_projection_fixture(
+        tmp_path,
+        include_startup=True,
+    )
+
+    inspection = _inspect_strict_projection(run_dir, row, worker_status)
+
+    assert inspection.status == "starting"
+    assert inspection.worker_state == "running"
+    assert inspection.result is None
+    assert inspection._strict_metadata is not None
+    assert inspection._strict_metadata.reason_code is None
+
+
+@pytest.mark.parametrize("worker_state", ["missing", "exited", "other_run"])
+def test_pre_dbos_startup_requires_live_same_run_manager_status(
+    tmp_path: Path,
+    worker_state: str,
+) -> None:
+    _adapter, run_dir, _workflow_id, row, worker_status = _strict_projection_fixture(
+        tmp_path,
+        include_startup=True,
+    )
+    if worker_state == "missing":
+        current_worker_status = None
+    elif worker_state == "exited":
+        current_worker_status = WorkflowWorkerStatus(
+            run_id=run_dir.name,
+            state="failed",
+            pid=worker_status.pid,
+            returncode=1,
+        )
+    else:
+        current_worker_status = WorkflowWorkerStatus(
+            run_id="run-" + "f" * 32,
+            state="running",
+            pid=worker_status.pid,
+            returncode=None,
+        )
+
+    inspection = _inspect_strict_projection(run_dir, row, current_worker_status)
+
+    assert inspection.status == "needs_reconciliation"
+    assert inspection.result is None
+
+
+def test_success_projection_rereads_worker_entry_after_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, run_dir, workflow_id, row, worker_status = _strict_projection_fixture(
+        tmp_path,
+        include_startup=True,
+    )
+    _write_projection_dbos_rows(run_dir, [(workflow_id, "SUCCESS")])
+    _write_success_terminal(adapter, run_dir, workflow_id)
+    status_path = run_dir / "worker-entry-status.json"
+    completed_status = json.dumps(
+        {"state": "completed", "exit_code": 0, "error_code": None}
+    ).encode()
+    read_status_count = 0
+    read_regular_file = service_module._read_regular_file
+
+    def read_with_entry_publish(path: Path, *, limit: int) -> bytes:
+        nonlocal read_status_count
+        if path == status_path:
+            read_status_count += 1
+            if read_status_count == 2:
+                return completed_status
+        return read_regular_file(path, limit=limit)
+
+    monkeypatch.setattr(service_module, "_read_regular_file", read_with_entry_publish)
+    inspection = _inspect_strict_projection(run_dir, row, worker_status)
+
+    assert read_status_count == 2
+    assert inspection.status == "succeeded"
+    assert inspection.result is not None
+
+
+def test_success_terminal_rejects_nonzero_completed_worker_entry(tmp_path: Path) -> None:
+    adapter, run_dir, workflow_id, row, worker_status = _strict_projection_fixture(
+        tmp_path,
+        include_startup=True,
+    )
+    _write_projection_dbos_rows(run_dir, [(workflow_id, "SUCCESS")])
+    _write_success_terminal(adapter, run_dir, workflow_id)
+    (run_dir / "worker-entry-status.json").write_text(
+        json.dumps({"state": "completed", "exit_code": 1, "error_code": None}),
+        encoding="utf-8",
+    )
+
+    inspection = _inspect_strict_projection(run_dir, row, worker_status)
+
+    assert inspection.status == "needs_reconciliation"
+    assert inspection.result is None
+
+
+@pytest.mark.parametrize(
+    "database_state",
+    ["malformed", "wrong_workflow", "multiple_rows", "unexpected_status", "unrelated_table"],
+)
+def test_live_worker_does_not_mask_invalid_dbos_state(
+    tmp_path: Path,
+    database_state: str,
+) -> None:
+    _adapter, run_dir, workflow_id, row, worker_status = _strict_projection_fixture(
+        tmp_path,
+        include_startup=True,
+    )
+    database = run_dir / "dbos.sqlite"
+    if database_state == "malformed":
+        database.write_bytes(b"not a sqlite database")
+    elif database_state == "wrong_workflow":
+        _write_projection_dbos_rows(run_dir, [("99999999-9999-4999-8999-999999999999", "PENDING")])
+    elif database_state == "multiple_rows":
+        _write_projection_dbos_rows(
+            run_dir,
+            [(workflow_id, "PENDING"), (workflow_id, "RUNNING")],
+        )
+    elif database_state == "unexpected_status":
+        _write_projection_dbos_rows(run_dir, [(workflow_id, "NOT_A_DBOS_STATE")])
+    else:
+        with sqlite3.connect(database) as connection:
+            connection.execute("CREATE TABLE unrelated (value TEXT)")
+
+    inspection = _inspect_strict_projection(run_dir, row, worker_status)
+
+    assert inspection.status == "needs_reconciliation"
+
+
+@pytest.mark.parametrize("worker_state", ["missing", "exited", "other_run"])
+def test_terminal_publication_pending_requires_live_same_run_manager_status(
+    tmp_path: Path,
+    worker_state: str,
+) -> None:
+    _adapter, run_dir, workflow_id, row, worker_status = _strict_projection_fixture(
+        tmp_path,
+        include_startup=True,
+    )
+    _write_projection_dbos_rows(run_dir, [(workflow_id, "SUCCESS")])
+    if worker_state == "missing":
+        current_worker_status = None
+    elif worker_state == "exited":
+        current_worker_status = WorkflowWorkerStatus(
+            run_id=run_dir.name,
+            state="completed",
+            pid=worker_status.pid,
+            returncode=0,
+        )
+    else:
+        current_worker_status = WorkflowWorkerStatus(
+            run_id="run-" + "f" * 32,
+            state="running",
+            pid=worker_status.pid,
+            returncode=None,
+        )
+
+    inspection = _inspect_strict_projection(run_dir, row, current_worker_status)
+
+    assert inspection.status == "needs_reconciliation"
+    assert inspection.result is None
 
 
 def test_strict_result_reader_revalidates_bound_terminal_and_ignores_legacy_result(

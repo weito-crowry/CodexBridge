@@ -908,7 +908,7 @@ def test_dbos_pending_without_startup_evidence_keeps_existing_projection(
     assert inspection.status == "starting"
 
 
-def test_startup_seen_running_keeps_existing_projection_without_manager_or_state_gate(
+def test_startup_seen_running_with_live_manager_ignores_stale_row_state(
     tmp_path: Path,
 ) -> None:
     fixture = _strict_fixture(tmp_path)
@@ -918,11 +918,18 @@ def test_startup_seen_running_keeps_existing_projection_without_manager_or_state
         encoding="utf-8",
     )
     _write_worker_start_evidence(fixture, entry_status=None)
+    live_status = WorkflowWorkerStatus(
+        run_id=row.run_id,
+        state="running",
+        pid=24568,
+        returncode=None,
+    )
 
     inspection = _inspect_run(
         fixture.state_root,
         row,
         allowed_roots=(str(fixture.workspace),),
+        worker_status=live_status,
     )
 
     assert inspection.status == "starting"

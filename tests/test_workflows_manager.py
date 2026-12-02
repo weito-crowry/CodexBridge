@@ -172,6 +172,10 @@ async def test_worker_starts_only_on_explicit_call_and_reports_exit(
     handle = await manager.start_worker(run_dir, mode="start")
     process.returncode = exit_code
     process._exited.set()
+    observed_before_exit_task = manager.get_status(run_dir.name)
+    assert observed_before_exit_task is not None
+    assert observed_before_exit_task.returncode == exit_code
+    assert observed_before_exit_task.state == expected_state
     status = await handle.wait()
 
     assert len(calls) == 1

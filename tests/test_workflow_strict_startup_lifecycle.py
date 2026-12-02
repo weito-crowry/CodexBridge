@@ -52,6 +52,7 @@ class _ControlledWorkerManager:
         self._enable_isolated_strict_codex_jobs = False
         self.start_calls: list[Path] = []
         self._statuses: dict[str, WorkflowWorkerStatus] = {}
+        self.initial_dbos_state = "absent"
 
     def create_run_directory(self) -> Path:
         self.state_root.mkdir(parents=True, exist_ok=True)
@@ -116,6 +117,15 @@ class _ControlledWorkerManager:
         self._statuses[run_dir.name] = WorkflowWorkerStatus(
             run_id=run_dir.name, state="running", pid=25371, returncode=None
         )
+        if self.initial_dbos_state == "empty_schema":
+            with sqlite3.connect(run_dir / "dbos.sqlite"):
+                pass
+        elif self.initial_dbos_state == "empty_workflow_status":
+            with sqlite3.connect(run_dir / "dbos.sqlite") as connection:
+                connection.execute(
+                    "CREATE TABLE workflow_status "
+                    "(workflow_uuid TEXT PRIMARY KEY, status TEXT NOT NULL)"
+                )
         return SimpleNamespace(pid=25371)
 
     def get_status(self, run_id: str) -> WorkflowWorkerStatus | None:
@@ -139,7 +149,7 @@ class _ControlledWorkerManager:
         )
         with sqlite3.connect(run_dir / "dbos.sqlite") as connection:
             connection.execute(
-                "CREATE TABLE workflow_status "
+                "CREATE TABLE IF NOT EXISTS workflow_status "
                 "(workflow_uuid TEXT PRIMARY KEY, status TEXT NOT NULL)"
             )
             connection.execute("INSERT INTO workflow_status VALUES (?, 'PENDING')", (workflow_id,))
@@ -272,9 +282,11 @@ def _service_args(revision, workspace: Path, input_example: dict[str, object]):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dbos_initial_state", ["absent", "empty_schema", "empty_workflow_status"])
 async def test_strict_http_start_accepts_pending_and_get_tracks_lifecycle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    dbos_initial_state: str,
 ) -> None:
     from codex_bridge.workflows import service as service_module
 
@@ -282,6 +294,7 @@ async def test_strict_http_start_accepts_pending_and_get_tracks_lifecycle(
     monkeypatch.setattr(service_module, "_WORKER_START_TIMEOUT_SECONDS", 0.0)
     state_root, workspace, repository, revision, input_example = _strict_state(tmp_path)
     manager = _ControlledWorkerManager(state_root, workspace)
+    manager.initial_dbos_state = dbos_initial_state
     service = WorkflowService(
         manager,
         codex_bridge_port=18001,

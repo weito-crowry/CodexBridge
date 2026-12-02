@@ -449,11 +449,22 @@ class WorkflowWorkerManager:
         record = self._records.get(run_id)
         if record is None:
             return None
+        process = record.process
+        returncode = record.returncode
+        state = record.state
+        if process is not None and process.returncode is not None:
+            returncode = process.returncode
+            if record.shutdown_requested:
+                state = "stopped"
+            elif returncode == 0:
+                state = "completed"
+            else:
+                state = "failed"
         return WorkflowWorkerStatus(
             run_id=run_id,
-            state=record.state,
-            pid=None if record.process is None else record.process.pid,
-            returncode=record.returncode,
+            state=state,
+            pid=None if process is None else process.pid,
+            returncode=returncode,
             error=record.error,
         )
 
