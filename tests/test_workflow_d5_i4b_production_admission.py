@@ -431,7 +431,7 @@ async def test_saved_d5_agent_uses_standard_admission_worker_adapter_and_dbos_en
         verified_adapter = worker_module._strict_worker_adapter(worker_args, run_dir)
         assert verified_adapter._scope_plan is not None
 
-        DBOS(config=_dbos_config(tmp_path / "agent-d5-i4b.sqlite"))
+        DBOS(config=_dbos_config(run_dir / "dbos.sqlite"))
         DBOS.launch()
         dbos_started = True
         with SetWorkflowID(started.workflow_id):
@@ -452,6 +452,78 @@ async def test_saved_d5_agent_uses_standard_admission_worker_adapter_and_dbos_en
         ledger_records = ledger.list_invocations(limit=20)
         ledger_vectors = [record.iteration_vector for record in ledger_records]
         assert ledger_vectors == [[0]]
+        assert ledger_records[0].result_json is not None
+
+        (run_dir / "start-worker.json").write_text(
+            json.dumps(
+                {
+                    "workflow_id": started.workflow_id,
+                    "run_dir": str(run_dir),
+                    "mode": "start",
+                    "pid": 100_001,
+                    "creation_time_100ns": 123456,
+                    "image_path": sys.executable,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (run_dir / "worker-entry-status.json").write_text(
+            '{"state":"completed","exit_code":0,"error_code":null}',
+            encoding="utf-8",
+        )
+        worker_module._write_strict_terminal(
+            run_dir,
+            worker_module._strict_terminal_envelope(
+                verified_adapter,
+                run_id=started.run_id,
+                status="succeeded",
+                reason_code=None,
+                result=outcome["result"],
+            ),
+        )
+        row = service_module._find_workflow(state_root, started.workflow_id)
+        assert row is not None
+        inspection = service_module._inspect_run(
+            state_root,
+            row,
+            allowed_roots=manager.allowed_roots,
+        )
+        assert inspection.status == "succeeded"
+        assert inspection.worker_state == "completed"
+        assert inspection.result is not None
+        assert inspection.result["result"] == outcome["result"]
+        monkeypatch.setattr(service_module, "_MAX_ACTIVE_WORKFLOWS", 1)
+        terminal_path = run_dir / "strict-terminal.json"
+        terminal_bytes = terminal_path.read_bytes()
+        terminal_path.unlink()
+        try:
+            incomplete = service_module._inspect_run(
+                state_root,
+                row,
+                allowed_roots=manager.allowed_roots,
+            )
+            assert incomplete.status == "needs_reconciliation"
+            assert incomplete._strict_metadata is not None
+            assert incomplete._strict_metadata.reason_code == "strict_execution_uncertain"
+            with pytest.raises(service_module.WorkflowConcurrencyConflict):
+                service_module._assert_strict_admission_capacity(
+                    state_root,
+                    str(tmp_path / "separate-workspace"),
+                    manager.allowed_roots,
+                )
+        finally:
+            terminal_path.write_bytes(terminal_bytes)
+        inspection = service_module._inspect_run(
+            state_root,
+            row,
+            allowed_roots=manager.allowed_roots,
+        )
+        assert inspection.status == "succeeded"
+        service_module._assert_strict_admission_capacity(
+            state_root,
+            str(workspace.resolve()),
+            manager.allowed_roots,
+        )
         print(
             "D5_I4B_AGENT_EVIDENCE "
             f"workflow_id={started.workflow_id} run_id={started.run_id} "

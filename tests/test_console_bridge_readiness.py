@@ -111,8 +111,8 @@ def test_begin_sets_deadline_starts_timer_and_requests_in_health_then_status_ord
     assert timer.start_count == 1
     assert timer.active
     assert client.requests == [
-        ("/healthz", "launch:health"),
-        ("/ui-api/status", "launch:status"),
+        ("/healthz", "launch:0:health"),
+        ("/ui-api/status", "launch:0:status"),
     ]
     assert ready_calls == []
 
@@ -210,7 +210,7 @@ def test_fail_health_and_status_clear_their_readiness_before_recovery(
     assert ready_calls == [True, True]
 
 
-def test_tick_repolls_before_deadline_then_times_out_at_deadline(
+def test_tick_reports_soft_timeout_once_and_keeps_polling_until_ready_or_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (
@@ -219,7 +219,7 @@ def test_tick_repolls_before_deadline_then_times_out_at_deadline(
         client,
         _bridge,
         _app,
-        _ready,
+        ready_calls,
         timeout_calls,
         now,
         _state,
@@ -236,10 +236,22 @@ def test_tick_repolls_before_deadline_then_times_out_at_deadline(
     now[0] = 110.0
     coordinator.tick()
 
-    assert len(client.requests) == 4
-    assert timer.stop_count == 1
-    assert not timer.active
+    assert len(client.requests) == 6
+    assert timer.stop_count == 0
+    assert timer.active
     assert timeout_calls == [True]
+
+    now[0] = 145.0
+    coordinator.tick()
+
+    assert len(client.requests) == 8
+    assert timer.active
+    assert timeout_calls == [True]
+
+    coordinator.apply_health({"status": "ok"})
+    coordinator.apply_status({"bridge": "ready", "app_server": "ready"})
+
+    assert ready_calls == [True]
 
 
 @pytest.mark.parametrize(("closing", "launching"), [(True, True), (False, False)])

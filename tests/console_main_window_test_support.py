@@ -105,10 +105,31 @@ class FakeClient:
         return True
 
     def result(self, key: str, payload: object) -> None:
-        self.json_succeeded.emit(key, payload)
+        self.json_succeeded.emit(self._resolve_json_key(key), payload)
 
     def failure(self, key: str, message: str) -> None:
-        self.json_failed.emit(key, message)
+        self.json_failed.emit(self._resolve_json_key(key), message)
+
+    def _resolve_json_key(self, key: str) -> str:
+        if any(request_key == key for request_key, _path, _query in self.requests):
+            return key
+        if key in {"health", "bridge-status"}:
+            prefix = f"{key}:"
+            candidates = [
+                request_key
+                for request_key, _path, _query in self.requests
+                if request_key.startswith(prefix)
+            ]
+            return candidates[-1] if candidates else key
+        if key in {"launch:health", "launch:status"}:
+            suffix = key.removeprefix("launch:")
+            candidates = [
+                request_key
+                for request_key, _path, _query in self.requests
+                if request_key.startswith("launch:") and request_key.endswith(f":{suffix}")
+            ]
+            return candidates[-1] if candidates else key
+        return key
 
     def control_success(self, key: str) -> None:
         self.control_succeeded.emit(key)

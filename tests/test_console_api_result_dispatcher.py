@@ -99,6 +99,31 @@ def test_dispatcher_labels_bridge_status_loss_reasons(monkeypatch) -> None:
     window.close()
 
 
+def test_dispatcher_ignores_stale_launch_and_bridge_status_generations() -> None:
+    _application()
+    window = _window(FakeClient())
+    window._bridge_generation = 2
+    window._launch_generation = 2
+    window._launch_in_progress = True
+    window._bridge_transition = True
+    window._detached_launch_started = True
+    window._detached_pid = 1234
+    window._control_token = "control-token"
+
+    window._api_result_dispatcher.apply_error("bridge-status:1", "old status failed")
+    window._api_result_dispatcher.apply_error("bridge-status:1", "old status failed")
+    window._api_result_dispatcher.apply_result("launch:1:health", {"status": "ok"})
+    window._api_result_dispatcher.apply_result(
+        "launch:1:status", {"bridge": "ready", "app_server": "ready"}
+    )
+
+    assert window._bridge_runtime_observer.loss_count == 0
+    assert not window._bridge_readiness.ready()
+    assert window._launch_in_progress
+    assert window._bridge_transition is True
+    window.close()
+
+
 def test_dispatcher_uses_main_window_project_name_callback(monkeypatch, tmp_path) -> None:
     _application()
     client = FakeClient()

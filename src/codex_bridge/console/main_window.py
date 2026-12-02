@@ -313,6 +313,7 @@ class MainWindow(QMainWindow):
         self._launch_in_progress = False
         self._detached_launch_started = False
         self._detached_pid: int | None = None
+        self._detached_process_creation_time_100ns: int | None = None
         self._control_token: str | None = None
         self._control_token_dialog: ControlTokenDialog | None = None
         self._approval_control_pending = False
@@ -412,6 +413,8 @@ class MainWindow(QMainWindow):
             is_launch_in_progress=lambda: self._launch_in_progress,
             on_ready=self._finish_launch_if_ready,
             on_timeout=self._on_launch_readiness_timeout,
+            is_launch_process_active=self._bridge_lifecycle_controller.launch_process_active,
+            on_process_exit=self._bridge_lifecycle_controller.on_launch_process_exited,
         )
         self._history_requests = HistoryRequestCoordinator(
             self._client,
@@ -1186,11 +1189,15 @@ class MainWindow(QMainWindow):
         self._bridge_runtime_observer.recover_bridge_after_loss()
 
     def _request_health(self) -> None:
-        self._client.get_json("/healthz", key="health")
+        if self._launch_in_progress and not self._bridge_stop_confirmation.active:
+            return
+        self._client.get_json("/healthz", key=f"health:{self._bridge_generation}")
         self._request_bridge_status()
 
     def _request_bridge_status(self) -> None:
-        self._client.get_json("/ui-api/status", key="bridge-status")
+        if self._launch_in_progress and not self._bridge_stop_confirmation.active:
+            return
+        self._client.get_json("/ui-api/status", key=f"bridge-status:{self._bridge_generation}")
 
     def _request_threads(self) -> None:
         self._client.get_json("/ui-api/threads", key="threads", query={"limit": 100})

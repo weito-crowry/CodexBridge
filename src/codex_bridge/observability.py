@@ -54,6 +54,17 @@ _BRIDGE_STATUS_REASONS = frozenset(
         "status_recovered",
     }
 )
+_BRIDGE_LAUNCH_EVENTS = frozenset(
+    {
+        "bridge.launch.started",
+        "bridge.launch.readiness_soft_timeout",
+        "bridge.launch.late_ready",
+        "bridge.launch.exited_before_ready",
+    }
+)
+_BRIDGE_LAUNCH_REASONS = frozenset(
+    {"console_launch", "readiness_timeout", "late_ready", "child_exit"}
+)
 _ALLOWED_FIELDS = {
     "method",
     "path",
@@ -76,6 +87,7 @@ _ALLOWED_FIELDS = {
     "app_server_ready",
     "managed",
     "bridge_pid",
+    "launch_generation",
 }
 _observer: ObservabilityLogger | None = None
 
@@ -218,6 +230,29 @@ class ObservabilityLogger:
             bridge_ready=bridge_ready,
             app_server_ready=app_server_ready,
             managed=managed,
+            bridge_pid=bridge_pid,
+        )
+
+    def bridge_launch_observation(
+        self,
+        event: str,
+        *,
+        reason: str,
+        launch_generation: int,
+        bridge_pid: int | None = None,
+    ) -> None:
+        if (
+            event not in _BRIDGE_LAUNCH_EVENTS
+            or reason not in _BRIDGE_LAUNCH_REASONS
+            or isinstance(launch_generation, bool)
+            or not isinstance(launch_generation, int)
+            or launch_generation < 1
+        ):
+            return
+        self._emit(
+            event,
+            reason=reason,
+            launch_generation=launch_generation,
             bridge_pid=bridge_pid,
         )
 
@@ -389,6 +424,8 @@ class ObservabilityLogger:
                         if event.startswith("tunnel.")
                         else _BRIDGE_STATUS_REASONS
                         if event in _BRIDGE_STATUS_EVENTS
+                        else _BRIDGE_LAUNCH_REASONS
+                        if event in _BRIDGE_LAUNCH_EVENTS
                         else frozenset()
                     )
                     if not isinstance(value, str) or value not in allowed_reasons:
@@ -401,6 +438,7 @@ class ObservabilityLogger:
                     "recovery_delay_ms",
                     "consecutive_failures",
                     "bridge_pid",
+                    "launch_generation",
                 }:
                     if isinstance(value, bool) or not isinstance(value, int):
                         value = None
@@ -412,11 +450,20 @@ class ObservabilityLogger:
                             "recovery_delay_ms",
                             "consecutive_failures",
                             "bridge_pid",
+                            "launch_generation",
                         }
                         and value < 1
                     ):
                         value = None
-                    elif key in {"bridge_pid", "consecutive_failures"} and value > 4_294_967_295:
+                    elif (
+                        key
+                        in {
+                            "bridge_pid",
+                            "consecutive_failures",
+                            "launch_generation",
+                        }
+                        and value > 4_294_967_295
+                    ):
                         value = None
                 elif key in {
                     "health_ok",

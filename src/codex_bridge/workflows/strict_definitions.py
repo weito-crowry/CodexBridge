@@ -210,6 +210,28 @@ class StrictDefinitionRevision:
         return self.contract_json_canonical is not None
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _StrictDefinitionRawIdentity:
+    """Typed raw revision and contract values from one read-only lookup."""
+
+    revision_values: tuple[tuple[type[Any], Any], ...] = field(repr=False)
+    contract_values: tuple[tuple[type[Any], Any], ...] = field(repr=False)
+
+    def __repr__(self) -> str:
+        return "_StrictDefinitionRawIdentity(<verified>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _CheckedStrictDefinitionRevision:
+    """A fully validated strict revision and its same-read raw identity."""
+
+    definition: StrictDefinitionRevision = field(repr=False)
+    raw_identity: _StrictDefinitionRawIdentity = field(repr=False)
+
+    def __repr__(self) -> str:
+        return "_CheckedStrictDefinitionRevision(<verified>)"
+
+
 @dataclass(frozen=True, slots=True)
 class _LegacyIdentity:
     digest: str
@@ -750,29 +772,122 @@ class StrictWorkflowDefinitionStore:
                 if type(latest) is not int or latest < 1:
                     raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
                 revision = latest
-            definition_row = connection.execute(
-                "SELECT latest_revision FROM workflow_definitions WHERE definition_id = ?",
-                (canonical_id,),
-            ).fetchone()
-            revision_row = connection.execute(
-                """
-                SELECT definition_id, revision, source_yaml, source_sha256,
-                       canonical_sha256, max_live_codex_jobs, created_at
-                FROM workflow_definition_revisions
-                WHERE definition_id = ? AND revision = ?
-                """,
-                (canonical_id, revision),
-            ).fetchone()
-            if definition_row is None:
-                if revision_row is not None:
-                    raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            revision_row, contract_row = self._read_exact_revision_rows(
+                connection, canonical_id, revision
+            )
+            return self._revision_from_row(
+                connection,
+                revision_row,
+                contract_values=self._contract_values(contract_row),
+            )
+
+    def _get_strict_revision_with_identity(
+        self,
+        definition_id: str,
+        revision: int,
+    ) -> _CheckedStrictDefinitionRevision:
+        """Fully validate an exact strict revision and retain its raw row identity."""
+        canonical_id = _validate_definition_id(definition_id)
+        _validate_revision(revision)
+        with self._read_connection(required=False) as connection:
+            if connection is None:
                 raise DefinitionNotFound("workflow definition was not found")
-            if revision_row is None:
-                raise DefinitionNotFound("workflow definition was not found")
-            latest = definition_row["latest_revision"]
-            if type(latest) is not int or latest < revision:
+            revision_row, contract_row = self._read_exact_revision_rows(
+                connection, canonical_id, revision
+            )
+            if contract_row is None:
                 raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
-            return self._revision_from_row(connection, revision_row)
+            definition = self._revision_from_row(
+                connection,
+                revision_row,
+                contract_values=self._contract_values(contract_row),
+            )
+            if not definition.is_strict or definition.contract is None:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            return _CheckedStrictDefinitionRevision(
+                definition=definition,
+                raw_identity=self._raw_identity(revision_row, contract_row),
+            )
+
+    def _read_strict_revision_raw_identity(
+        self,
+        definition_id: str,
+        revision: int,
+    ) -> _StrictDefinitionRawIdentity:
+        """Freshly read exact strict rows without recompiling validated content."""
+        canonical_id = _validate_definition_id(definition_id)
+        _validate_revision(revision)
+        with self._read_connection(required=False) as connection:
+            if connection is None:
+                raise DefinitionNotFound("workflow definition was not found")
+            revision_row, contract_row = self._read_exact_revision_rows(
+                connection, canonical_id, revision
+            )
+            if contract_row is None:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            return self._raw_identity(revision_row, contract_row)
+
+    def _read_exact_revision_rows(
+        self,
+        connection: sqlite3.Connection,
+        definition_id: str,
+        revision: int,
+    ) -> tuple[sqlite3.Row, sqlite3.Row | None]:
+        definition_row = connection.execute(
+            "SELECT latest_revision FROM workflow_definitions WHERE definition_id = ?",
+            (definition_id,),
+        ).fetchone()
+        revision_row = connection.execute(
+            """
+            SELECT definition_id, revision, source_yaml, source_sha256,
+                   canonical_sha256, max_live_codex_jobs, created_at
+            FROM workflow_definition_revisions
+            WHERE definition_id = ? AND revision = ?
+            """,
+            (definition_id, revision),
+        ).fetchone()
+        if definition_row is None:
+            if revision_row is not None:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            raise DefinitionNotFound("workflow definition was not found")
+        if revision_row is None:
+            raise DefinitionNotFound("workflow definition was not found")
+        latest = definition_row["latest_revision"]
+        if type(latest) is not int or latest < revision:
+            raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+        contract_row = connection.execute(
+            """
+            SELECT definition_id, revision, contract_json_canonical,
+                   contract_sha256, binding_digest, created_at
+            FROM workflow_definition_contracts
+            WHERE definition_id = ? AND revision = ?
+            """,
+            (definition_id, revision),
+        ).fetchone()
+        return revision_row, contract_row
+
+    @staticmethod
+    def _contract_values(
+        contract_row: sqlite3.Row | None,
+    ) -> tuple[object, object, object, object] | None:
+        if contract_row is None:
+            return None
+        return (
+            contract_row["contract_json_canonical"],
+            contract_row["contract_sha256"],
+            contract_row["binding_digest"],
+            contract_row["created_at"],
+        )
+
+    @staticmethod
+    def _raw_identity(
+        revision_row: sqlite3.Row,
+        contract_row: sqlite3.Row,
+    ) -> _StrictDefinitionRawIdentity:
+        return _StrictDefinitionRawIdentity(
+            revision_values=tuple((type(value), value) for value in revision_row),
+            contract_values=tuple((type(value), value) for value in contract_row),
+        )
 
     def get_d5_isolated(self, definition_id: str, revision: int) -> StrictDefinitionRevision:
         """Compatibility wrapper over the ordinary exact-revision reader."""

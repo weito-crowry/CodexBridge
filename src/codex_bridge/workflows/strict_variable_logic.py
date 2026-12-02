@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field
+from dataclasses import fields as dataclass_fields
+from functools import lru_cache
 from typing import Any, cast
 
 from . import contracts as _contracts
@@ -113,6 +115,18 @@ class VariableDeclaration:
         return "VariableDeclaration(<redacted>)"
 
 
+_COMPILED_CONTRACT_FIELD_NAMES = tuple(item.name for item in dataclass_fields(CompiledContract))
+
+
+def _compiled_contract_cache_values(contract: object) -> tuple[str, ...] | None:
+    if type(contract) is not CompiledContract:
+        return None
+    values = tuple(getattr(contract, name) for name in _COMPILED_CONTRACT_FIELD_NAMES)
+    if any(type(value) is not str for value in values):
+        return None
+    return cast(tuple[str, ...], values)
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class VariableCandidate:
     declaration_id: str = field(repr=False)
@@ -137,7 +151,9 @@ class VariableCandidate:
         return "VariableCandidate(<redacted>)"
 
 
-def resolve_variable_declarations(contract: CompiledContract) -> tuple[VariableDeclaration, ...]:
+def _resolve_variable_declarations_uncached(
+    contract: CompiledContract,
+) -> tuple[VariableDeclaration, ...]:
     """Resolve immutable declarations from the compiled contract snapshot.
 
     The canonical snapshot is revalidated through I1's compiler so malformed
@@ -207,6 +223,23 @@ def resolve_variable_declarations(contract: CompiledContract) -> tuple[VariableD
         raise StrictVariableLogicInvalid() from None
     except Exception:
         raise StrictVariableLogicInvalid() from None
+
+
+@lru_cache(maxsize=32)
+def _resolve_variable_declarations_cached(
+    contract_values: tuple[str, ...],
+) -> tuple[VariableDeclaration, ...]:
+    contract_kwargs = dict(zip(_COMPILED_CONTRACT_FIELD_NAMES, contract_values, strict=True))
+    contract = CompiledContract(**cast(dict[str, Any], contract_kwargs))
+    return _resolve_variable_declarations_uncached(contract)
+
+
+def resolve_variable_declarations(contract: CompiledContract) -> tuple[VariableDeclaration, ...]:
+    """Resolve immutable declarations, reusing only complete exact snapshots."""
+    contract_values = _compiled_contract_cache_values(contract)
+    if contract_values is None:
+        return _resolve_variable_declarations_uncached(contract)
+    return _resolve_variable_declarations_cached(contract_values)
 
 
 def resolve_variable_declaration(

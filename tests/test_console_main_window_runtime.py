@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import time
 
+from codex_bridge.console import bridge_lifecycle_actions as lifecycle_actions_module
+from codex_bridge.console import bridge_readiness as bridge_readiness_module
+from codex_bridge.console import bridge_runtime_observer as runtime_observer_module
 from codex_bridge.console import main_window as main_window_module
 from codex_bridge.console.codex_resolver import CodexResolution
 from codex_bridge.console.config import ConsoleConfig
@@ -639,8 +642,8 @@ def test_start_bridge_is_detached_once_and_readiness_marks_console_started() -> 
     assert not window.retry_now_button.isEnabled()
     assert launcher.calls == [("C:/Codex/codex.exe", 8001)]
     assert [key for key, _, _ in client.requests if key.startswith("launch:")] == [
-        "launch:health",
-        "launch:status",
+        "launch:1:health",
+        "launch:1:status",
     ]
 
     client.result("launch:health", {"status": "ok"})
@@ -692,11 +695,19 @@ def test_successful_detached_launch_never_reenables_after_temporary_unavailable(
     window.close()
 
 
-def test_managed_launch_readiness_timeout_schedules_retry() -> None:
+def test_managed_launch_readiness_soft_timeout_keeps_owned_launch_waiting(monkeypatch) -> None:
     _application()
     client = FakeClient()
     probe = FakeCodexProbe()
     launcher = FakeLauncher()
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "get_process_identity",
+        lambda _pid, include_image_path=False: {
+            "creation_time_100ns": 11,
+            "active": True,
+        },
+    )
     window = MainWindow(
         _config(),
         api_client=client,
@@ -710,12 +721,19 @@ def test_managed_launch_readiness_timeout_schedules_retry() -> None:
     window._readiness_deadline = 0.0
     window._on_readiness_tick()
 
-    assert window.runtime_state == "launch_failed"
-    assert window.runtime_status_label.text() == "Runtime: launch failed"
+    assert window.runtime_state == "launching"
+    assert window.runtime_status_label.text() == "Runtime: launching"
+    assert window.bottom_status_label.text() == "Bridge launch timed out; it may still be starting"
+    assert window._launch_in_progress
+    assert window._bridge_transition
+    assert window._detached_launch_started
+    assert window._detached_pid == 1234
+    assert window._control_token == launcher.control_tokens[0]
     assert not window.start_bridge_button.isEnabled()
     assert len(launcher.calls) == 1
-    assert window.bridge_start_retry_timer.isActive()
-    assert window.bridge_start_retry_timer.interval() == 2_000
+    assert not window.bridge_start_retry_timer.isActive()
+    assert window.readiness_timer.isActive()
+    assert client.control_requests == []
     window.close()
 
 
@@ -1081,6 +1099,7 @@ def _owned_window(
     window.start_bridge_button.click()
     client.result("launch:health", {"status": "ok"})
     client.result("launch:status", {"bridge": "ready", "app_server": "ready"})
+    window._request_health()
     return window, client, launcher
 
 
@@ -1240,8 +1259,28 @@ def test_stop_timeout_is_fail_closed_and_does_not_clear_token_or_relaunch() -> N
     window.close()
 
 
-def test_launch_timeout_recovers_to_owned_ready_on_late_normal_poll() -> None:
+def test_launch_soft_timeout_keeps_polling_until_owned_bridge_is_ready(monkeypatch) -> None:
     _application()
+    now = [100.0]
+    monkeypatch.setattr(bridge_readiness_module, "monotonic", lambda: now[0])
+    events: list[str] = []
+
+    class RecordingObserver:
+        def bridge_launch_observation(self, event: str, **_fields: object) -> None:
+            events.append(event)
+
+        def bridge_status_observation(self, event: str, **_fields: object) -> None:
+            events.append(event)
+
+    monkeypatch.setattr(runtime_observer_module, "get_observer", lambda: RecordingObserver())
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "get_process_identity",
+        lambda _pid, include_image_path=False: {
+            "creation_time_100ns": 22,
+            "active": True,
+        },
+    )
     client = FakeClient()
     probe = FakeCodexProbe()
     launcher = FakeLauncher()
@@ -1259,23 +1298,170 @@ def test_launch_timeout_recovers_to_owned_ready_on_late_normal_poll() -> None:
     window.start_bridge_button.click()
     old_token = launcher.control_tokens[0]
 
-    window._readiness_deadline = 0.0
+    now[0] = 110.0
     window._on_readiness_tick()
 
-    assert window.runtime_state == "launch_failed"
-    assert not window._bridge_transition
+    assert window.runtime_state == "launching"
+    assert window._launch_in_progress
+    assert window._bridge_transition
+    assert window.readiness_timer.isActive()
     assert not window.start_bridge_button.isEnabled()
     assert len(launcher.calls) == 1
-    assert window.bridge_start_retry_timer.isActive()
+    assert not window.bridge_start_retry_timer.isActive()
+    assert window._detached_pid == 1234
+    assert window._control_token == old_token
 
-    client.result("health", {"status": "ok"})
-    client.result("bridge-status", {"bridge": "ready", "app_server": "ready"})
+    stale_status_key = next(
+        key for key, _path, _query in client.requests if key.startswith("bridge-status:")
+    )
+    client.failure(stale_status_key, "stale status failure")
+    client.failure(stale_status_key, "stale status failure")
+    launch_status_key = next(
+        key
+        for key, _path, _query in client.requests
+        if key.startswith("launch:") and key.endswith(":status")
+    )
+    client.failure(launch_status_key, "readiness status unavailable")
+    client.failure(launch_status_key, "readiness status unavailable")
+    now[0] = 125.0
+    window._on_readiness_tick()
+    now[0] = 145.0
+    window._on_readiness_tick()
+    assert window._launch_in_progress
+    assert window._bridge_transition
+    assert window._detached_pid == 1234
+    assert window._control_token == old_token
+    assert len(launcher.calls) == 1
+    assert client.control_requests == []
+
+    assert events.count("bridge.launch.started") == 1
+    assert events.count("bridge.launch.readiness_soft_timeout") == 1
+
+    client.failure("bridge-status", "stale pre-launch status failure")
+    client.failure("bridge-status", "stale pre-launch status failure")
+    assert client.control_requests == []
+
+    client.result("launch:health", {"status": "ok"})
+    client.result("launch:status", {"bridge": "ready", "app_server": "ready"})
 
     assert window.runtime_state == "console_started"
     assert window.stop_bridge_button.isEnabled()
     assert window.restart_bridge_button.isEnabled()
     assert len(launcher.calls) == 1
     assert window._control_token == old_token
+    assert not window._launch_in_progress
+    assert not window._bridge_transition
+    assert not window.readiness_timer.isActive()
+    assert not window.bridge_start_retry_timer.isActive()
+    assert window._bridge_runtime_observer.loss_count == 0
+    assert window._bridge_lifecycle_controller.bridge_control_allowed()
+    assert client.control_requests == []
+    assert events.count("bridge.launch.late_ready") == 1
+    assert len(launcher.calls) == 1
+    window.close()
+
+
+def test_managed_launch_process_exit_releases_owner_and_schedules_bounded_retry(
+    monkeypatch,
+) -> None:
+    _application()
+    identities = [
+        {"creation_time_100ns": 33, "active": True},
+        {"creation_time_100ns": 33, "active": False},
+    ]
+    events: list[str] = []
+
+    class RecordingObserver:
+        def bridge_launch_observation(self, event: str, **_fields: object) -> None:
+            events.append(event)
+
+        def bridge_status_observation(self, event: str, **_fields: object) -> None:
+            events.append(event)
+
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "get_process_identity",
+        lambda _pid, include_image_path=False: identities.pop(0),
+    )
+    monkeypatch.setattr(runtime_observer_module, "get_observer", lambda: RecordingObserver())
+    client = FakeClient()
+    probe = FakeCodexProbe()
+    launcher = FakeLauncher()
+    window = MainWindow(
+        _config(),
+        api_client=client,
+        codex_probe=probe,
+        runtime_launcher=launcher,
+        tray_available=False,
+    )
+    probe.result(CodexResolution("C:/Codex/codex.exe", "1.2.3", "path"))
+    client.failure("health", "Bridge unavailable")
+    client.failure("bridge-status", "Bridge unavailable")
+    assert window._detached_launch_started
+    token = window._control_token
+    window._readiness_deadline = 0.0
+
+    window._on_readiness_tick()
+
+    assert window.runtime_state == "launch_failed"
+    assert not window._launch_in_progress
+    assert not window._bridge_transition
+    assert not window._detached_launch_started
+    assert window._detached_pid is None
+    assert window._detached_process_creation_time_100ns is None
+    assert window._control_token is None
+    assert window.bridge_start_retry_timer.isActive()
+    assert window.bridge_start_retry_timer.interval() == 2_000
+    assert len(launcher.calls) == 1
+    assert client.control_requests == []
+    assert events.count("bridge.launch.exited_before_ready") == 1
+    assert token is not None
+    window.close()
+
+
+def test_process_identity_access_denied_keeps_slow_launch_waiting(monkeypatch) -> None:
+    _application()
+    now = [100.0]
+    monkeypatch.setattr(bridge_readiness_module, "monotonic", lambda: now[0])
+    identity_reads = 0
+
+    def process_identity(_pid, *, include_image_path=False):
+        nonlocal identity_reads
+        identity_reads += 1
+        if identity_reads == 1:
+            return {"creation_time_100ns": 44, "active": True}
+        raise PermissionError("process query denied")
+
+    monkeypatch.setattr(lifecycle_actions_module, "get_process_identity", process_identity)
+    client = FakeClient()
+    probe = FakeCodexProbe()
+    launcher = FakeLauncher()
+    window = MainWindow(
+        _config(),
+        api_client=client,
+        codex_probe=probe,
+        runtime_launcher=launcher,
+        tray_available=False,
+    )
+    probe.result(CodexResolution("C:/Codex/codex.exe", "1.2.3", "path"))
+    client.failure("health", "Bridge unavailable")
+    client.failure("bridge-status", "Bridge unavailable")
+    token = window._control_token
+
+    now[0] = 110.0
+    window._on_readiness_tick()
+    now[0] = 145.0
+    window._on_readiness_tick()
+
+    assert window.runtime_state == "launching"
+    assert window._launch_in_progress
+    assert window._bridge_transition
+    assert window._detached_pid == 1234
+    assert window._control_token == token
+    assert window.readiness_timer.isActive()
+    assert not window.bridge_start_retry_timer.isActive()
+    assert len(launcher.calls) == 1
+    assert client.control_requests == []
     window.close()
 
 
