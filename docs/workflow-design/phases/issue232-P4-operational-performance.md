@@ -43,3 +43,45 @@ P4を再開するには、実行主体が既存の正規経路でWorkflow defini
 ## 検証・変更範囲
 
 read-only preflightのみ実施。Product code、設定、運用state、worker、既存run、他threadは変更していない。fixture、saved definition、workflow run、Agent invocationはいずれも作成していない。P3の#221起動・terminal projection未解決事項は別件のまま。
+
+## 2026-12-02 P4 resume preflight
+
+The earlier **BLOCKED before fixture creation and run start** record above is
+retained as the 2026-12-02 preflight at commit
+`37045196505324d54c6f54dffd2ac9a82d7db3c1`. This follow-up observed a
+Console-managed slow launch, but did not start a P4 Workflow run.
+
+### Runtime observation
+
+The operator reported the Console-managed restart on checkout commit
+`98fdd205a0878dea563f7ea7eb2723d6e2ffab44`; the local checkout HEAD matches.
+The CodexBridge local target returned `available=true`. See the [#117 restart
+observation](issue117-console-slow-startup-fix.md) for the safe event evidence.
+Console PID `14616`, launch generation `1`, recorded
+soft timeout at `2026-12-01T23:53:49.540244Z` and late-ready at
+`23:54:01.079292Z`. The associated Bridge process PID `23256` was created at
+the launch second and currently owns loopback ports 18000/18001. The Console
+launch records did not include `bridge_pid`; association is based on the
+same-second process creation, Bridge `server.start` record, listener ownership
+and current health/status response. No post-launch shutdown/restart event was
+observed. The read-only UI API reported health `ok`, Bridge `ready`, and App
+Server `ready`.
+
+### Run authorization status
+
+The authenticated Workflow definition/run API was not exercised. The enabled
+CodexBridge MCP tool surface provides target availability but no Workflow
+definition or run operation. Inspecting the in-process Console control path was
+blocked by the Computer Use tool response `Computer Use was not approved to use
+python`. The source requires the existing Console control token for these
+routes. No token was read or exposed, no unauthenticated Control API request was
+sent, and no substitute authentication path was used.
+
+Accordingly, no fixture or baseline copy was created, no saved definition or
+client request was created, and no start POST was sent. No workflow/run IDs,
+DBOS operations, Agent dispatches, thread/turn IDs, or new performance values
+exist for this follow-up. The accepted I6 200-operation run remains the only
+operational comparison; the P3 fake run remains separate. P4 is still blocked
+at authenticated run initiation by this session's available tool surface. This
+does not establish a defect in the now-ready Console Control API. No product
+code, runtime configuration, worker, state, or other run was changed.

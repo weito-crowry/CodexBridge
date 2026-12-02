@@ -99,3 +99,37 @@ slow-start launch stays owned past 10 seconds, becomes ready without an automati
 shutdown, and exposes the normal authenticated Console control actions. Record
 the runtime source SHA and logs. Do not use direct launch as a substitute for
 Console control-plane acceptance.
+
+## Post-review live restart observation — 2026-12-02
+
+The operator reported restarting through Console management with checkout commit
+`98fdd205a0878dea563f7ea7eb2723d6e2ffab44`. The current checkout HEAD is that
+commit. The CodexBridge `local` target reported `available=true`.
+
+The current Console process was PID `14616` (created 2026-12-02 08:53:22 JST).
+Its safe lifecycle events record launch generation `1` at
+`2026-12-01T23:53:39.482239Z`, soft timeout at `23:53:49.540244Z` and late-ready
+at `23:54:01.079292Z`. Readiness was therefore observed 10.058 seconds after the
+launch event and recovered 21.861 seconds after it. The same Console PID and
+launch generation appear on the start, timeout and late-ready events.
+
+The Console lifecycle event's `bridge_pid` field was absent. The Bridge
+observability log records server PID `23256` starting at
+`2026-12-01T23:53:42.331328Z`; its process creation time is 08:53:39 JST, and it
+owns the loopback listeners on ports 18000 and 18001. Those timestamps and the
+current listener owner correlate PID `23256` with the Console generation, but
+the missing `bridge_pid` field means the event record does not directly bind
+them. No shutdown or restart event was observed for this Console/Bridge process
+after that start. Read-only requests to the UI API returned health `ok`, Bridge
+`ready`, App Server `ready`, port `18001`.
+
+The slow path is therefore observed after the operator-reported `98fdd20`
+Console checkout. The UI API exposes no runtime source SHA, so process-level
+source identity was not independently fingerprinted. The authenticated Workflow
+control path was not exercised. The enabled
+CodexBridge MCP tools expose target availability but no Workflow definition or
+run operations. The Computer Use attempt to inspect the Console window returned
+`Computer Use was not approved to use python`. No control token was read, printed
+or extracted, and no unauthenticated Control API request was sent. This is a
+tool-access limit; it does not establish that the Console's in-process token or
+Control API is broken.
