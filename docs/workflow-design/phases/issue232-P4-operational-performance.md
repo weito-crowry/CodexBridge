@@ -145,3 +145,64 @@ single-run attempt, if resumed after capacity permits, needs a new request ID;
 this rejected request must not be replayed. No product code, runtime
 configuration, Bridge, worker, workflow state, unrelated run, or other turn was
 changed. No run/thread/turn IDs were created.
+
+## 2026-12-02 capacity diagnosis
+
+### Admission rule and current occupants
+
+The start rejection is the strict saved-run admission capacity check, not a
+definition-specific quota. `service.py` sets `_MAX_ACTIVE_WORKFLOWS = 2` and
+`_MAX_ACTIVE_CHECKS = 100`; neither value is read from runtime configuration.
+`_assert_strict_admission_capacity` selects up to 101 persisted rows in
+`queued`, `starting`, `running`, `needs_reconciliation`, or `unknown`, then
+inspects each run. It counts only effective active states, and separately
+rejects overlapping workspaces. The scan found 12 persisted candidates (8
+`running`, 4 `needs_reconciliation`); ten inspected as terminal and two
+inspected as active `needs_reconciliation`, filling the global limit. Neither
+active workspace overlaps the dedicated P4 fixture.
+
+| Run | Ledger state / updated | Worker and DBOS evidence | Agent evidence | Effective status / capacity reason |
+| --- | --- | --- | --- | --- |
+| `run-7dae14344f334470aba62397b619584a` | `needs_reconciliation` / `2026-12-01T12:28:13.549409Z` | Worker entry `completed`, exit 0; DBOS `SUCCESS`; strict terminal `succeeded`. The recorded worker PID 72484 no longer matches its creation identity; the lifecycle record reports spawned PID 73924 exited 0. | 6 accepted invocations; all have results. | `needs_reconciliation`, `strict_execution_uncertain`; counted as one of two global active slots. |
+| `run-ff0ed644c50444e59b87a840965de3ae` | `needs_reconciliation` / `2026-12-01T10:13:01.423369Z` | Worker entry `completed`, exit 0; DBOS `SUCCESS`; strict terminal `succeeded`. Recorded worker PID 72128 is not running; the lifecycle record reports spawned PID 5864 exited 0. | 3 accepted invocations; all have results. | `needs_reconciliation`, `strict_execution_uncertain`; counted as one of two global active slots. |
+
+The D1 historical orphan `run-9bcfc40fcba54e89bb4591c4430137da` has a run
+directory but no `workflow_requests` row. Admission enumerates the request
+ledger, so this orphan is not one of the two capacity occupants. The first
+run above was historically associated with the #221 readiness/reconciliation
+episode; current evidence identifies the capacity-retention defect below,
+which is a separate projection/validation problem. No evidence ties the
+second run to #221.
+
+### Root cause and admission latency
+
+`service.py::_read_verified_agent_invocations` calls
+`strict_executor._strict_task_map(definition, execution_mode="authorized_agent")`
+without the pinned D5 plan and contract. These stored D5 recipes contain
+`codexbridge-loop-control` nodes. `_strict_task_map` permits those nodes only
+after validating the matching plan/contract and control pointers; without
+them it raises `strict_execution_target_unavailable`. The reserved-run
+inspector catches that exception and projects the run as
+`needs_reconciliation` with `strict_execution_uncertain`, even though both
+workers completed and their DBOS and terminal evidence are successful. This
+is why these two terminal D5 Agent runs continue to occupy admission capacity.
+
+The safe read-only diagnostic scan of all 12 candidates took 64.207 seconds
+wall and 25.703 seconds process CPU in the diagnostic process; the two slowest
+individual inspections took 32.114 and 23.601 seconds. The rejected start
+request took 35,109.5 ms end to end. No per-stage server timing was recorded
+for that request, so the separate scan supports expensive repeated snapshot
+and Agent-ledger verification as a likely contributor but does not establish
+the exact 35.1-second allocation or classify the remainder as I/O wait.
+
+The public Workflow routes inspected expose start and read operations but no
+operator state-only reconciliation endpoint. Worker recovery can execute the
+workflow and is not a state-only normalization path. No DB or run state was
+changed. The appropriate code target is the Agent-ledger projection path:
+reuse or reconstruct the fully verified pinned D5 plan/contract and pass them
+to `_strict_task_map`, retaining its control-pointer validation. Once that
+projection returns the already verified terminal result, admission can ignore
+these stale persisted states without rewriting the ledger. P4 remains blocked
+until that correction is available and a fresh read-only capacity scan
+confirms a slot; no SecureString prompt, new request ID, start POST, or Agent
+run was created during this diagnosis.
