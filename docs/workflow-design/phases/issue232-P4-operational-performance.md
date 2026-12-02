@@ -275,3 +275,127 @@ After the operator restarts the corrected checkout, P4 still needs a fresh
 authenticated single-run start with a new client request ID. The earlier
 35.1-second admission latency was not remeasured or optimized in this change;
 the full scan remains slow and is outside this root-cause fix.
+
+## 2026-12-02 Live single-run after projection correction
+
+### Admission and run outcome
+
+The operator reported restarting the Console-managed Bridge from checkout
+`f7e760c43433fd76259a756e8fd4485842ac7864`. The live process source was not
+independently fingerprinted. The earlier fresh-process read-only scan found
+12 candidates, 0 effectively active runs, and available capacity. This run
+was then admitted, providing an operational admission check after the D5
+Agent projection correction without repeating the full scan.
+
+| Identity or measurement | Result |
+| --- | --- |
+| Saved definition / revision | `7c064d38-467c-49da-b215-908eb2639043` / revision 1 |
+| Client request ID | `ee4dd5b7-908a-468c-a67a-f90ec717e2ae` |
+| Workflow ID / run ID | `7c1481f4-ec86-4985-a78a-99768b024210` / `run-f15d965d86a84ead90f79935055846a0` |
+| Start response | HTTP 202, `starting`; one POST, no retry |
+| Helper HTTP duration | 42.479 s |
+| Worker entry | `completed`, exit code 0; PID 41908 |
+| DBOS workflow | `SUCCESS`, 200 completed operations, 0 errors, 0 incomplete |
+| Strict terminal projection | `succeeded`, no reason code |
+| Business result | `ACCEPTED`, attempt count 2, combined verdict `OK` |
+
+Safe lifecycle timestamps show the request attempt at 2026-12-02 12:02:19.323
+UTC, request reservation at 12:02:50.770, worker launch requested at
+12:02:51.568, spawn succeeded at 12:02:51.597, and HTTP 202 returned at
+12:03:01.845. The worker bootstrap was recorded at 12:03:17.744, DBOS became
+ready at 12:03:17.976, and the workflow started at 12:03:18.013. The worker
+completed at 12:06:25.261. Thus the API returned `starting` about 16.1 seconds
+before `dbos_ready`. Reservation occurred about 31.4 seconds after the client
+attempt; the available server records do not break that interval into internal
+phases, so the 42.479-second admission time is recorded without attributing it
+to a specific bottleneck.
+
+The persisted request-ledger row still reads `starting`. A separate fresh
+Python process using the current checkout performed one read-only service
+snapshot and projected this run as `succeeded`, with worker state `completed`
+and terminal evidence present (24.127 s wall, 9.469 s process CPU). This is an
+offline projection check, not an authenticated live API GET. The DBOS,
+worker-entry, strict-terminal, and fresh-projection evidence agree on success;
+the ledger row itself was not rewritten. The successful HTTP 202 also
+confirms that capacity no longer blocked this admission. The Bridge process
+source SHA remains unverified independently.
+
+### DBOS operation timings
+
+Durations are per-operation wall intervals from DBOS operation output
+timestamps, not CPU time. Percentiles use nearest-rank. First-to-last is the
+span between the first operation start and last operation completion.
+
+| Operation group | Count | Median | p90 | p95 | Max | Duration sum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All operations | 200 | 0.518 s | 1.142 s | 5.001 s | 5.002 s | 173.628 s |
+| `ows7c1_` | 154 | 0.503 s | 0.714 s | 0.829 s | 1.178 s | 83.067 s |
+| `agent_i3_` | 32 | 0.572 s | 1.412 s | 1.543 s | 1.833 s | 20.544 s |
+| `DBOS.sleep` | 14 | 5.001 s | 5.002 s | 5.002 s | 5.002 s | 70.017 s |
+
+The operation span was 185.372 s. Across 199 adjacent-operation gaps, the
+median was 0.024 s, p90 0.155 s, and maximum 0.579 s; none reached one second.
+The grouped durations sum to the overall duration sum. The names are hashed
+DBOS step names grouped by the observed prefixes; the operation list does
+not by itself identify every action body.
+
+### Agent dispatches and repair path
+
+All six configured `gpt-6-luna` / medium invocations completed. The saved
+recipe followed the expected first repair → verification exit 1 → review
+`NG` → second repair → verification exit 0 → review `OK` path. The review
+terminal observation for attempt `[0,0]` was at 12:04:28.444 UTC; the next
+repair's `agent_i3_dispatch` began at 12:04:54.295, an interval of 25.851 s.
+This is about 97.9% shorter than the I6 record of 20m57.950s, although the
+endpoints are not identical: I6 used review completion to second repair-turn
+start, while this interval is review terminal observation to dispatch-step
+start.
+
+| Attempt vector | Role | Invocation ID | Thread ID | Turn ID |
+| --- | --- | --- | --- | --- |
+| `[0,0]` | repair | `2659a25f79d877a4c8b045fcb268867e08daa5232718db08a59661cddb953959` | `01a236a3-66c7-7582-8dfd-9ef1f37bad0a` | `01a236a3-6bea-70f2-bb15-ec86ad71f25f` |
+| `[0,0]` | verify | `bdf0c7b6abc589653f9a5d4818ec613a3824720e1c41c8a8b1dc02b39a960d41` | `01a236a3-b6e7-7213-aeb6-fb1b333e2022` | `01a236a3-b905-7773-9797-4f691320323d` |
+| `[0,0]` | review | `eee66ba09b46f99c061643baa0d3ce169371c3cb99807f24cff224e02230ba6c` | `01a236a4-08b0-7df3-a68d-0bd51f02f19c` | `01a236a4-0ade-7bf1-902e-9f94c6b2cc45` |
+| `[0,1]` | repair | `ceccbedacbd14a4a34639236854b152e52293ab4bbce91036a643498593c23ea` | `01a236a4-b9bc-74d0-b5de-83830e106ae8` | `01a236a4-bc74-7143-97fb-41a20abd8e5e` |
+| `[0,1]` | verify | `a328e449a0841e16857c8cac51234b9f607b035acb71a092267af365ec911cf0` | `01a236a5-1c58-7dd1-b1ba-d5e4f9af38f7` | `01a236a5-1ff7-7fb0-a2cb-fc597365d820` |
+| `[0,1]` | review | `fad68715d4ce8933d18a3ca5dcb95b0b2f8470742e55dc06554a1626b3686621` | `01a236a5-6d3d-78c1-b427-31587586b283` | `01a236a5-6f6d-7043-a08d-91b822f1c299` |
+
+### Comparison with the prior I6 run
+
+The prior I6 accepted run ultimately had 200 operations, but its cited
+performance snapshot was an interim 124-operation sample. Its 92 `ows7c1_`
+operations had a 19.697 s median, 29.946 s p90, 48.427 s maximum, and
+1,762.473 s duration sum. The present complete 200-operation run measured
+154 `ows7c1_` operations at 0.503 s median and 0.714 s p90, about 97.4% and
+97.6% lower respectively. The I6 `agent_i3_` median was 0.689 s for 22
+operations; this run measured 0.572 s for 32 operations (about 17.0% lower).
+These are indicative comparisons, not a strict A/B: the I6 timing values are
+from its interim sample while the current values cover the completed run, and
+operation counts differ. The approximately five-second `DBOS.sleep` calls
+remain visible as intentional wait time in both records. See [D5-I6
+operational acceptance evidence](D5-I6-operational-acceptance-evidence.md) for
+the prior run record.
+
+### Independent fixture and scope
+
+The isolated saved-recipe fixture was independently checked at baseline
+commit `c69f31100f8492a3578655a1bf146537539d8951`, using Python 3.14.10:
+`uv run --no-sync python -B -m unittest discover -s tests -v` completed with
+5 tests passed. `tests/test_bounds.py` remained unchanged with SHA-256
+`d53f83155f3b179fb31a48d9b2140208a5431cac00f0d25c3ac821986ba25f45`;
+`git diff --check` passed. The fixture's only tracked change was the expected
+`src/bounds.py` inclusive-range repair, and its HEAD remained at the baseline.
+The inherited `VIRTUAL_ENV` warning was emitted and ignored by uv; the
+fixture's existing environment ran the tests without changing the environment.
+
+Run metadata also recorded definition SHA-256
+`4044054ac93cccc5a9b4010338a996d07d8e1158ba9c07d0d1ffcbd22755f65f`,
+contract SHA-256
+`b887e0a5cbe14b7e6de4962ad43717f268c255f3c975ef60f1d0adf4ad2f5aeb`,
+input SHA-256
+`e7f315ec151157f940a8757a970114a91ad0f8203eb2f148970f6c626c4ed4ff`,
+and request-body SHA-256
+`efcb1c2931a3d1a9caf3207b1b61d2745c333e9143807e7d933ead92168ff06c`.
+No token, prompt text, or machine-specific path is recorded here. No product
+code, configuration, Bridge process, or persisted state was changed during
+this P4 measurement.
