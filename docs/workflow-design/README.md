@@ -8,7 +8,7 @@
 - **D1の詳細設計** はformal design statusとして **DRAFT** を維持します。現行D1 implementationと、今回の明示migration・default-OFF設定のoperator opt-in・実機pure-variable/single Codex-job smokeを含むtested operational scopeは、documented caveats付きで受入済みです。現在のdeploymentでは両strict flagが明示設定で有効ですが、config/codeのdefaultはOFFです。全設計ケースや一般的なproduction rolloutの承認を意味しません。最終証跡は[I8-B evidence](phases/D1-I8B-final-acceptance-evidence.md)を参照してください。
 - **D2** のformal design statusは **DRAFT** のままです。D2-I0〜I6の実装と今回のoperational main pathは留保付きで受入済みです。対象範囲、未解決事項、未実施項目は[D2-I6-C closeout / I6-B live acceptance evidence](phases/D2-I6B-live-acceptance-evidence.md)を参照してください。これは全設計ケース、全実機シナリオ、full suiteのPASSを意味しません。D3はI1/I2のrecipe・隔離検証とI3 closeoutを記録し、isolated composition scopeを留保付きで受入済みです。formal designはDRAFT、実機D3合成は未実施です。D4はformal design DRAFTを維持し、I1資材を用いたI2実機受入を13/13 PASSとして記録し、I3の文書closeoutを完了しました。この受入は記録した単一runとoperator条件に限定され、formal design全体の承認ではありません。[D3詳細設計とI3証跡](phases/D3-judgment-review.md)、[D4設計とI3受入証跡](phases/D4-single-repair-vertical.md)、[D4-I3 evidence](phases/D4-I3-acceptance-evidence.md)を参照してください。
 - **D5** のformal design statusは引き続き **DRAFT** です。I5のrecipe・隔離検証と、I6の単一実機runによる正常系operational scopeの受入は別々に記録します。I6受入の範囲・証跡・未実施項目は[D5-I6 operational acceptance evidence](phases/D5-I6-operational-acceptance-evidence.md)を参照してください。これはD5 formal design全体、recovery、性能、一般的なproduction rolloutの承認ではありません。D5 formal designの状態と受入範囲に変更はありません。
-- **D6** は詳細設計 **DRAFT** です。I0でnative DBOS child workflowの隔離PoCを実証し、I1-Aでprivate wire/static graph compilerを実装・隔離検証しました。保存、admission、worker実行、DBOS dispatchは未接続です。[D6-I0 runtime contract](phases/D6-I0-child-workflow-runtime-contract.md)、[I0 PoC evidence](phases/D6-I0-child-workflow-runtime-poc-evidence.md)、[I1-A static graph](phases/D6-I1A-static-child-graph.md)を参照してください。#232 P4の単一実機性能受入は [P4 evidence](phases/issue232-P4-operational-performance.md) に記録済みです。#221はdevへ統合済みですが、統合後Bridgeの運用再起動は未実施です。[#221 evidence](phases/issue221-worker-projection.md) を参照してください。
+- **D6** は詳細設計 **DRAFT** です。I0でnative DBOS child workflowの隔離PoCを実証し、I1-Aでprivate wire/static graph compiler、I1-Bでversioned root/child bindingとroot-local invocation ledgerを実装・隔離検証しました。保存、admission、worker実行、DBOS dispatchは未接続です。[D6-I0 runtime contract](phases/D6-I0-child-workflow-runtime-contract.md)、[I0 PoC evidence](phases/D6-I0-child-workflow-runtime-poc-evidence.md)、[I1-A static graph](phases/D6-I1A-static-child-graph.md)、[I1-B child binding and ledger](phases/D6-I1B-child-binding-and-ledger.md)を参照してください。#232 P4の単一実機性能受入は [P4 evidence](phases/issue232-P4-operational-performance.md) に記録済みです。#221はdevへ統合済みですが、統合後Bridgeの運用再起動は未実施です。[#221 evidence](phases/issue221-worker-projection.md) を参照してください。
 - 現行実装と将来案の差分は [architecture.md](architecture.md) に記載します。
 
 ## 文書目次
@@ -32,6 +32,7 @@
 | [D5-I0: 構造化ループ・scope実行契約](phases/D5-I0-structured-loop-runtime-contract.md) | DRAFT（formal design。I1–I5 implementation/isolated evidenceと、I6単一runの正常系operational acceptanceは留保付きで記録） | For/While/Repeat-Until、Break/Continue、frame、DBOS回復、[D5-I5 recipe](phases/d5-i5-repair-loop-recipe/README.md)、[I5 evidence](phases/D5-I5-recipe-evidence.md)、[I6 evidence](phases/D5-I6-operational-acceptance-evidence.md) |
 | [D6-I0: 子Workflow実行契約](phases/D6-I0-child-workflow-runtime-contract.md) | DRAFT（native DBOS child feasibility PoCのみ実証、製品実装なし） | 静的pinned revision参照、root/child identity、native child/replay境界、[I0 PoC evidence](phases/D6-I0-child-workflow-runtime-poc-evidence.md) |
 | [D6-I1-A: 子Workflow wire・静的graph](phases/D6-I1A-static-child-graph.md) | DRAFT（private validator/compilerの隔離実装。保存/admission/実行は未接続） | strict pinned revision参照、task-tree wire、immutable graph plan、domain-separated digest |
+| [D6-I1-B: versioned root/child bindingとinvocation ledger](phases/D6-I1B-child-binding-and-ledger.md) | DRAFT（private binding/ledgerの隔離実装。production reservation/admission/dispatch未接続） | manifest v3、graph-bound request digest、子invocation identity、root-local immutable prepared rowsとresult receipt |
 
 ## Phase一覧
 
@@ -44,7 +45,7 @@
 | D3 | 機械判定・エージェント判定・レビュー | **DRAFT（formal design。isolated composition scopeを留保付き受入。実機D3合成・D4未実施）** |
 | D4 | 単一Issue相当の修正要求・1回修正・実test検証・review・受入の縦断実証 | **DRAFT（formal design。I1資材を用いたI2 operational acceptance 13/13 PASS、I3文書closeout済み）** |
 | D5 | While / Repeat-Until / Break / Continue、有界反復 | **DRAFT（formal design。I6の記録済み単一正常系operational scopeは留保付き受入済み。recovery/performance/general rolloutは未受入）** |
-| D6 | サブWorkflow呼び出し・親子永続化・引数戻り値 | **DRAFT（I0設計/PoCとI1-A隔離validator/compiler。保存/admission/実行は未接続）** |
+| D6 | サブWorkflow呼び出し・親子永続化・引数戻り値 | **DRAFT（I0 PoC、I1-A validator/compiler、I1-B binding/ledgerは隔離検証。保存/admission/実行は未接続）** |
 | D7 | 複数Issue For・Git連携・結果集計 | **PLANNED** |
 | D8 | GUI編集・実行表示・MCP管理拡充 | **PLANNED** |
 
