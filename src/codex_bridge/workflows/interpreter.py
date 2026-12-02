@@ -4,6 +4,7 @@ import json
 import math
 import re
 import unicodedata
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,7 +20,7 @@ from jsonschema import Draft202012Validator
 
 from .agent_contracts import AgentContractError, codex_agent_i4b_registry, validate_agent_wire
 from .agent_prompt import collect_agent_operation_expressions
-from .contracts import CompiledContract, canonical_json
+from .contracts import CompiledContract, canonical_json, parse_strict_json
 from .job_adapter import JobRequestError, validate_mock_job_request
 from .strict_variable_logic import (
     MISSING,
@@ -190,6 +191,43 @@ def validate_workflow(
     max_live_codex_jobs: int = 1,
     strict_contract: CompiledContract | None = None,
 ) -> None:
+    _validate_workflow(
+        definition,
+        schema_path,
+        codex_job_live=codex_job_live,
+        max_live_codex_jobs=max_live_codex_jobs,
+        strict_contract=strict_contract,
+        _allow_d6_calls=False,
+    )
+
+
+def _validate_workflow_for_d6(
+    definition: Any,
+    schema_path: Path | Traversable | None = None,
+    *,
+    max_live_codex_jobs: int = 1,
+    strict_contract: CompiledContract,
+) -> None:
+    """Validate a static D6 definition without exposing the call to public save paths."""
+    _validate_workflow(
+        definition,
+        schema_path,
+        codex_job_live=False,
+        max_live_codex_jobs=max_live_codex_jobs,
+        strict_contract=strict_contract,
+        _allow_d6_calls=True,
+    )
+
+
+def _validate_workflow(
+    definition: Any,
+    schema_path: Path | Traversable | None = None,
+    *,
+    codex_job_live: bool = False,
+    max_live_codex_jobs: int = 1,
+    strict_contract: CompiledContract | None = None,
+    _allow_d6_calls: bool,
+) -> None:
     if strict_contract is not None and type(definition) is dict:
         from .structured_loops import (
             StructuredLoopError,
@@ -256,6 +294,7 @@ def validate_workflow(
         codex_job_live=codex_job_live,
         max_live_codex_jobs=max_live_codex_jobs,
         strict_contract=strict_contract,
+        _allow_d6_calls=_allow_d6_calls,
     )
     validate_official_schema(definition, schema_path=schema_path)
     if strict_contract is not None and any(
@@ -699,7 +738,10 @@ def _validate_subset(
     max_live_codex_jobs: int = 1,
     strict_contract: CompiledContract | None = None,
     _d5_agent_call_pointers: frozenset[str] = frozenset(),
+    _allow_d6_calls: bool = False,
 ) -> None:
+    if type(_allow_d6_calls) is not bool:
+        raise OwsError("strict workflow validation context is invalid")
     if type(_d5_agent_call_pointers) is not frozenset or any(
         type(pointer) is not str for pointer in _d5_agent_call_pointers
     ):
@@ -796,6 +838,7 @@ def _validate_subset(
         codex_job_live=codex_job_live,
         max_live_codex_jobs=max_live_codex_jobs,
         strict_contract=strict_contract,
+        _allow_d6_calls=_allow_d6_calls,
     )
 
 
@@ -818,6 +861,7 @@ def _validate_task_list(
     codex_job_live: bool = False,
     max_live_codex_jobs: int = 1,
     strict_contract: CompiledContract | None = None,
+    _allow_d6_calls: bool = False,
 ) -> None:
     if not isinstance(tasks, list) or not tasks:
         raise OwsError(f"{scope_path} must be a non-empty task list")
@@ -904,6 +948,7 @@ def _validate_task_list(
             codex_job_live=codex_job_live,
             max_live_codex_jobs=max_live_codex_jobs,
             strict_contract=strict_contract,
+            _allow_d6_calls=_allow_d6_calls,
         )
         directive = task_spec.get("then")
         if directive is not None:
@@ -1044,9 +1089,20 @@ def _validate_action(
     codex_job_live: bool = False,
     max_live_codex_jobs: int = 1,
     strict_contract: CompiledContract | None = None,
+    _allow_d6_calls: bool = False,
 ) -> None:
     if operation == "call":
         target = action["call"]
+        if target == "codexbridge-workflow":
+            if not _allow_d6_calls:
+                raise OwsError("unsupported call target 'codexbridge-workflow'")
+            _validate_d6_workflow_call(
+                action.get("with"),
+                task_path,
+                jq_variables,
+                strict_contract,
+            )
+            return
         if target == "codexbridge-variable":
             if strict_contract is None:
                 raise OwsError("unsupported call target 'codexbridge-variable'")
@@ -1157,6 +1213,7 @@ def _validate_action(
             codex_job_live=codex_job_live,
             max_live_codex_jobs=max_live_codex_jobs,
             strict_contract=strict_contract,
+            _allow_d6_calls=_allow_d6_calls,
         )
         return
     if operation == "for":
@@ -1199,6 +1256,7 @@ def _validate_action(
             codex_job_live=codex_job_live,
             max_live_codex_jobs=max_live_codex_jobs,
             strict_contract=strict_contract,
+            _allow_d6_calls=_allow_d6_calls,
         )
         return
     if operation == "switch":
@@ -1375,6 +1433,61 @@ def _switch_targets(cases: Any, task_name: str) -> list[str]:
         if target not in SUPPORTED_DIRECTIVES:
             targets.append(target)
     return targets
+
+
+def _parse_d6_workflow_reference(wire: object) -> tuple[str, int]:
+    """Read the literal target from the private D6 call wire."""
+    if type(wire) is not dict or set(wire) != {"definition_id", "revision", "input"}:
+        raise OwsError("codexbridge-workflow with must contain definition_id, revision, and input")
+    definition_id = wire["definition_id"]
+    if type(definition_id) is not str:
+        raise OwsError("codexbridge-workflow definition_id must be a canonical UUID")
+    try:
+        if str(uuid.UUID(definition_id)) != definition_id:
+            raise ValueError
+    except (ValueError, AttributeError):
+        raise OwsError("codexbridge-workflow definition_id must be a canonical UUID") from None
+    revision = wire["revision"]
+    if type(revision) is not int or revision <= 0:
+        raise OwsError("codexbridge-workflow revision must be a positive integer")
+    return definition_id, revision
+
+
+def _validate_d6_workflow_call(
+    wire: object,
+    task_path: str,
+    jq_variables: frozenset[str],
+    strict_contract: CompiledContract | None,
+) -> None:
+    if type(strict_contract) is not CompiledContract:
+        raise OwsError("codexbridge-workflow requires a strict workflow contract")
+    _parse_d6_workflow_reference(wire)
+    assert type(wire) is dict
+    input_value = wire["input"]
+    input_path = f"{task_path}.with.input"
+    visible_variables = jq_variables.union({"context", "input"})
+    if type(input_value) is str:
+        _compile_required_expression(
+            input_value,
+            input_path,
+            visible_variables,
+            strict_contract=strict_contract,
+        )
+        return
+    if type(input_value) is not dict:
+        raise OwsError("codexbridge-workflow input must be an object template or jq expression")
+    try:
+        detached_input = parse_strict_json(canonical_json(input_value))
+    except Exception:
+        raise OwsError("codexbridge-workflow input template must be strict JSON") from None
+    if type(detached_input) is not dict:
+        raise OwsError("codexbridge-workflow input must be an object template")
+    _validate_set_value(
+        detached_input,
+        input_path,
+        visible_variables,
+        strict_contract=strict_contract,
+    )
 
 
 def _reject_jump_cycles(
