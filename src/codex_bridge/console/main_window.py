@@ -413,8 +413,8 @@ class MainWindow(QMainWindow):
             is_launch_in_progress=lambda: self._launch_in_progress,
             on_ready=self._finish_launch_if_ready,
             on_timeout=self._on_launch_readiness_timeout,
-            is_launch_process_active=self._launch_process_active,
-            on_process_exit=self._on_launch_process_exited,
+            is_launch_process_active=self._bridge_lifecycle_controller.launch_process_active,
+            on_process_exit=self._bridge_lifecycle_controller.on_launch_process_exited,
         )
         self._history_requests = HistoryRequestCoordinator(
             self._client,
@@ -1105,12 +1105,6 @@ class MainWindow(QMainWindow):
 
     def _on_launch_readiness_timeout(self) -> None:
         self._bridge_lifecycle_controller.on_launch_readiness_timeout()
-
-    def _launch_process_active(self) -> bool | None:
-        return self._bridge_lifecycle_controller.launch_process_active()
-
-    def _on_launch_process_exited(self) -> None:
-        self._bridge_lifecycle_controller.on_launch_process_exited()
 
     def _finish_launch_if_ready(self) -> None:
         self._bridge_lifecycle_controller.finish_launch_if_ready()
