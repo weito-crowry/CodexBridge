@@ -30,3 +30,21 @@ D4-I2では、正常完了したrunが一時的に`needs_reconciliation`と表�
 - Ruff check、Ruff format check、`mypy src`、`compileall -q src tests scripts`、`git diff --check`を実施。全体pytestは未実施。
 
 通常の非D5 legacy投影、D5 Agent投影、明確なDBOS失敗、壊れたterminal/binding、未確定Agent/job証拠の回帰は関連既存suiteで確認した。real Agent、稼働Bridge、production state、実機再起動は未実施。D6前に実機へ反映する場合は、レビュー後に対象runtimeを更新して再起動し、起動・完了statusをread-onlyで確認する。
+
+## ChatGPTレビュー追補（2026-12-03）
+
+レビューで、terminal後のentry再読値をpending判定closureへ反映する前に判定していた不整合を確認した。再読後すぐ`entry_status`、`worker_state`、timestampを更新し、その最新値で分岐する。再読時に`running`でもexit/errorがあればreconciliationとなり、`failed`、欠落、破損もreconciliationを維持する。初回runningから再読completed/exit 0/errorなしなら、従来の全success条件へ進む。
+
+bound terminalがentry running中に見つかった場合も、output contractを一度検証してからpending判定する。違反ならpendingにせずreconciliationとし、entry completed後の既存`output_contract_violation` failedは維持する。completed成功経路のresultは重複validateしない。回帰テストでvalidation呼出しが一度であることを確認した。
+
+legacy経路への影響を避けるため、`workflow_status` table不在時に他のuser tableを拒否する追加判定をstrict呼出しだけで有効にした。既定のlegacy `_read_dbos_status` は以前どおり`workflow_status`不在で`None`を返す。
+
+インストール済みDBOSは3.4.0。`.venv/Lib/site-packages/dbos/_sys_db_sqlite.py`の`SQLiteSystemDatabase.run_migrations`は`engine.begin()`内で`BEGIN IMMEDIATE`を行い、migration statementとversion記録を同じtransaction内で実行する。`_migration.py`のSQLite migration 1は`workflow_status`と他の初期tableを同じmigration SQLに含む。従って初期migration中に他tableだけが先にcommitされる順序ではなく、read-only readerにはcommit前の空DBかcommit後の全schemaが見える。schema作成後、対象workflow rowがまだない状態は有効な初期化窓である。
+
+managerのlivenessは`get_status`呼出時に取得したprocess returncodeの観測であり、直後のexitやread-only snapshot間の状態変化をゼロにはできない。固定sleep、再poll、別の監視機構は追加していない。
+
+追補後の検証:
+
+- 再読runningのexit/error、failed/missing/corrupt、invalid output、完了再読と1回のvalidation、legacy DBOS readerを含むfocused tests: `18 passed`。
+- D1-I7C2 isolated worker/replay/recovery: `1 passed`（14.10秒）。
+- 関連suiteとmodule-size: `354 passed, 2 skipped, 1 deselected`（140.14秒）。deselected testは上記で単独実行済み。skipはWindows symlink作成権限による2件。

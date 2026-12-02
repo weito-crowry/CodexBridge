@@ -450,10 +450,11 @@ class WorkflowWorkerManager:
         if record is None:
             return None
         process = record.process
+        process_returncode = None if process is None else process.returncode
         returncode = record.returncode
         state = record.state
-        if process is not None and process.returncode is not None:
-            returncode = process.returncode
+        if process_returncode is not None:
+            returncode = process_returncode
             if record.shutdown_requested:
                 state = "stopped"
             elif returncode == 0:

@@ -880,7 +880,9 @@ def test_success_projection_rereads_worker_entry_after_terminal(
         {"state": "completed", "exit_code": 0, "error_code": None}
     ).encode()
     read_status_count = 0
+    validation_count = 0
     read_regular_file = service_module._read_regular_file
+    validate_output = service_module.validate_output
 
     def read_with_entry_publish(path: Path, *, limit: int) -> bytes:
         nonlocal read_status_count
@@ -890,12 +892,117 @@ def test_success_projection_rereads_worker_entry_after_terminal(
                 return completed_status
         return read_regular_file(path, limit=limit)
 
+    def count_output_validation(contract: Any, result: Any) -> Any:
+        nonlocal validation_count
+        validation_count += 1
+        return validate_output(contract, result)
+
     monkeypatch.setattr(service_module, "_read_regular_file", read_with_entry_publish)
+    monkeypatch.setattr(service_module, "validate_output", count_output_validation)
     inspection = _inspect_strict_projection(run_dir, row, worker_status)
 
     assert read_status_count == 2
+    assert validation_count == 1
     assert inspection.status == "succeeded"
     assert inspection.result is not None
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "error_code"),
+    [(1, None), (None, "worker_error")],
+)
+def test_success_projection_uses_latest_running_entry_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_code: int | None,
+    error_code: str | None,
+) -> None:
+    adapter, run_dir, workflow_id, row, worker_status = _strict_projection_fixture(
+        tmp_path,
+        include_startup=True,
+    )
+    _write_projection_dbos_rows(run_dir, [(workflow_id, "SUCCESS")])
+    _write_success_terminal(adapter, run_dir, workflow_id)
+    status_path = run_dir / "worker-entry-status.json"
+    latest_running_status = json.dumps(
+        {"state": "running", "exit_code": exit_code, "error_code": error_code}
+    ).encode()
+    read_status_count = 0
+    read_regular_file = service_module._read_regular_file
+
+    def read_with_changed_entry(path: Path, *, limit: int) -> bytes:
+        nonlocal read_status_count
+        if path == status_path:
+            read_status_count += 1
+            if read_status_count == 2:
+                return latest_running_status
+        return read_regular_file(path, limit=limit)
+
+    monkeypatch.setattr(service_module, "_read_regular_file", read_with_changed_entry)
+    inspection = _inspect_strict_projection(run_dir, row, worker_status)
+
+    assert read_status_count == 2
+    assert inspection.status == "needs_reconciliation"
+    assert inspection.result is None
+
+
+@pytest.mark.parametrize("latest_state", ["failed", "missing", "corrupt"])
+def test_success_projection_rejects_failed_missing_or_corrupt_reread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    latest_state: str,
+) -> None:
+    adapter, run_dir, workflow_id, row, worker_status = _strict_projection_fixture(
+        tmp_path,
+        include_startup=True,
+    )
+    _write_projection_dbos_rows(run_dir, [(workflow_id, "SUCCESS")])
+    _write_success_terminal(adapter, run_dir, workflow_id)
+    status_path = run_dir / "worker-entry-status.json"
+    latest_status = {
+        "failed": json.dumps(
+            {"state": "failed", "exit_code": 1, "error_code": "worker_error"}
+        ).encode(),
+        "corrupt": b'{"state":',
+    }.get(latest_state)
+    read_status_count = 0
+    read_regular_file = service_module._read_regular_file
+
+    def read_with_invalid_entry(path: Path, *, limit: int) -> bytes:
+        nonlocal read_status_count
+        if path == run_dir / "strict-terminal.json" and latest_state == "missing":
+            status_path.unlink()
+        if path == status_path:
+            read_status_count += 1
+            if read_status_count == 2 and latest_status is not None:
+                return latest_status
+        return read_regular_file(path, limit=limit)
+
+    monkeypatch.setattr(service_module, "_read_regular_file", read_with_invalid_entry)
+    inspection = _inspect_strict_projection(run_dir, row, worker_status)
+
+    assert inspection.status == "needs_reconciliation"
+    assert inspection.result is None
+
+
+def test_success_terminal_with_invalid_output_is_not_pending_while_entry_runs(
+    tmp_path: Path,
+) -> None:
+    adapter, run_dir, workflow_id, row, worker_status = _strict_projection_fixture(
+        tmp_path,
+        include_startup=True,
+    )
+    _write_projection_dbos_rows(run_dir, [(workflow_id, "SUCCESS")])
+    _write_success_terminal(adapter, run_dir, workflow_id)
+    terminal_path = run_dir / "strict-terminal.json"
+    terminal = json.loads(terminal_path.read_text(encoding="utf-8"))
+    terminal["result"] = 7
+    terminal_path.write_text(json.dumps(terminal), encoding="utf-8")
+
+    inspection = _inspect_strict_projection(run_dir, row, worker_status)
+
+    assert inspection.status == "needs_reconciliation"
+    assert inspection.result is None
 
 
 def test_success_terminal_rejects_nonzero_completed_worker_entry(tmp_path: Path) -> None:
@@ -947,6 +1054,26 @@ def test_live_worker_does_not_mask_invalid_dbos_state(
     inspection = _inspect_strict_projection(run_dir, row, worker_status)
 
     assert inspection.status == "needs_reconciliation"
+
+
+def test_legacy_dbos_reader_keeps_missing_workflow_table_behavior(tmp_path: Path) -> None:
+    database = tmp_path / "dbos.sqlite"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE unrelated (value TEXT)")
+
+    assert (
+        service_module._read_dbos_status(
+            database,
+            "22222222-2222-4222-8222-222222222222",
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="status table is unavailable"):
+        service_module._read_dbos_status(
+            database,
+            "22222222-2222-4222-8222-222222222222",
+            reject_incomplete_schema=True,
+        )
 
 
 @pytest.mark.parametrize("worker_state", ["missing", "exited", "other_run"])

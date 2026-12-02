@@ -2857,7 +2857,15 @@ def _inspect_strict_reserved_run(
     dbos_path = run_dir / "dbos.sqlite"
     try:
         dbos_present = dbos_path.exists() or dbos_path.is_symlink()
-        dbos_status = _read_dbos_status(dbos_path, row.workflow_id) if dbos_present else None
+        dbos_status = (
+            _read_dbos_status(
+                dbos_path,
+                row.workflow_id,
+                reject_incomplete_schema=True,
+            )
+            if dbos_present
+            else None
+        )
     except (OSError, sqlite3.Error, ValueError, WorkflowServiceUnavailable):
         return reconciliation(worker_state)
     dbos_initializing = dbos_present and dbos_status is None
@@ -3019,16 +3027,30 @@ def _inspect_strict_reserved_run(
                     return reconciliation(
                         worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id
                     )
-                if latest_entry_status.get("state") == "running":
+                entry_status = latest_entry_status
+                worker_state = str(latest_entry_status["state"])
+                timestamp = _latest_file_time(timestamp, status_path)
+                if worker_state == "running":
+                    try:
+                        validate_output(
+                            definition_revision.contract,
+                            terminal["result"],
+                        )
+                    except (
+                        ContractOutputInvalid,
+                        ContractResourceLimit,
+                        ValueError,
+                        TypeError,
+                    ):
+                        return reconciliation(
+                            worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id
+                        )
                     pending = pending_terminal_publication()
                     if pending is not None:
                         return pending
                     return reconciliation(
                         worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id
                     )
-                entry_status = latest_entry_status
-                worker_state = str(latest_entry_status["state"])
-                timestamp = _latest_file_time(timestamp, status_path)
             if (
                 worker_state != "completed"
                 or entry_status is None
@@ -4255,7 +4277,12 @@ def _read_codex_job(database: Path, workflow_id: str) -> dict[str, Any] | None:
         connection.close()
 
 
-def _read_dbos_status(database: Path, workflow_id: str) -> str | None:
+def _read_dbos_status(
+    database: Path,
+    workflow_id: str,
+    *,
+    reject_incomplete_schema: bool = False,
+) -> str | None:
     if (
         database.is_symlink()
         or not database.is_file()
@@ -4269,13 +4296,14 @@ def _read_dbos_status(database: Path, workflow_id: str) -> str | None:
         ).fetchall()
         table_names = {str(table["name"]) for table in tables}
         if "workflow_status" not in table_names:
-            object_row = connection.execute(
-                "SELECT type FROM sqlite_master WHERE name = 'workflow_status'"
-            ).fetchone()
-            if object_row is not None or any(
-                not name.startswith("sqlite_") for name in table_names
-            ):
-                raise ValueError("DBOS workflow status table is unavailable")
+            if reject_incomplete_schema:
+                object_row = connection.execute(
+                    "SELECT type FROM sqlite_master WHERE name = 'workflow_status'"
+                ).fetchone()
+                if object_row is not None or any(
+                    not name.startswith("sqlite_") for name in table_names
+                ):
+                    raise ValueError("DBOS workflow status table is unavailable")
             return None
         row = connection.execute(
             "SELECT workflow_uuid, status FROM workflow_status LIMIT 2"
