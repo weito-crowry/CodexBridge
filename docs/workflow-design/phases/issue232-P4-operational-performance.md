@@ -206,3 +206,72 @@ these stale persisted states without rewriting the ledger. P4 remains blocked
 until that correction is available and a fresh read-only capacity scan
 confirms a slot; no SecureString prompt, new request ID, start POST, or Agent
 run was created during this diagnosis.
+
+## 2026-12-02 D5 Agent projection correction
+
+### Change and regression coverage
+
+The Agent-ledger projection now receives the `StrictDefinitionRevision` from
+the reserved snapshot verification. When that pinned definition has D5 syntax,
+the reader compiles its plan against that revision's verified contract and
+passes both values to `_strict_task_map`. The task-map plan comparison and
+loop-control pointer, target, and operation checks remain active. Non-D5 Agent
+definitions retain the existing task-map call; Agent ledger identity, target,
+operation, and result checks are unchanged.
+
+The D5 I4B regression runs the fake Agent through DBOS in isolated state,
+confirms the persisted Agent result and production-format terminal projection,
+and asserts the service returns `succeeded`. It temporarily removes the
+terminal file in that fixture and confirms DBOS `SUCCESS` alone still projects
+to `needs_reconciliation` and is rejected by admission at a test-only capacity
+of one; restoring the verified terminal makes admission available. The D2
+reader test now obtains the revision through `verify_strict_reserved_readonly`,
+preserving its non-D5 pinned-target assertion.
+
+Before the production change, the new completed-run assertion failed with
+`needs_reconciliation`; after the change, the full D5 I4B file passed.
+
+Focused pytest results:
+
+- `test_workflow_d5_i4b_production_admission.py`: 6 passed.
+- D5 I4A verified-plan control test: 2 passed; D5 control-pointer validation
+  and D2 legacy-agent-database reconciliation checks: 3 passed.
+- D5 I5 saved-recipe validation and loop-decision tests: 2 passed, 2
+  deselected; the long repair-loop integration was not rerun.
+- D2 Agent ledger and pinned service-reader tests: 30 passed.
+- D1 strict service-gate tests: 53 passed.
+- Selected service capacity, active-state, and terminal projection tests: 12
+  passed, 28 deselected.
+
+Static checks also passed: Ruff check and format check on the three changed
+Python files, `mypy src` (168 source files), `compileall -q src tests scripts`,
+and `git diff --check`. Full pytest and the long D5 I5 repair-loop integration
+were not run.
+
+### Read-only operational-state scan
+
+A fresh `uv run --no-sync python` process imported the corrected working tree
+based on parent commit `90d1dbf`; it did not use the already-running Bridge
+process. The scan used the normal capacity admission function and performed no
+state writes. It inspected all 12 persisted candidates (8 `running`, 4
+`needs_reconciliation`): 9 effective `succeeded`, 1 `failed`, 2
+`failed_to_start`, and 0 active. Both previously occupying runs now inspect as
+`succeeded` with worker state `completed` and no reason code. The normal
+capacity check returned available.
+
+| Measurement | Result |
+| --- | ---: |
+| Candidate count | 12 |
+| Effective active count | 0 |
+| `run-7dae14344f334470aba62397b619584a` inspection | `succeeded`, 20,988.848 ms wall / 7,515.625 ms process CPU |
+| `run-ff0ed644c50444e59b87a840965de3ae` inspection | `succeeded`, 20,612.186 ms wall / 8,296.875 ms process CPU |
+| Full admission scan | 48,258.312 ms wall / 17,671.875 ms process CPU |
+| Capacity admission | available |
+
+The ledger rows remain `needs_reconciliation`; read-only effective projection
+is sufficient to release their capacity. The Bridge was not restarted, so
+this scan does not establish that the live process has loaded the correction.
+After the operator restarts the corrected checkout, P4 still needs a fresh
+authenticated single-run start with a new client request ID. The earlier
+35.1-second admission latency was not remeasured or optimized in this change;
+the full scan remains slow and is outside this root-cause fix.

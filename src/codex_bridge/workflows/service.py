@@ -46,6 +46,7 @@ from .startup_diagnostics import (
     startup_diagnostic_scope,
 )
 from .strict_binding import StrictWorkflowInputNormalization
+from .strict_definitions import StrictDefinitionRevision
 from .strict_manifest import (
     StrictWorkflowSnapshotError,
     StrictWorkflowSnapshotVerifier,
@@ -2873,7 +2874,11 @@ def _inspect_strict_reserved_run(
     agent_records: tuple[Any, ...] = ()
     if has_agents:
         try:
-            agent_records = _read_verified_agent_invocations(run_dir, manifest, definition)
+            agent_records = _read_verified_agent_invocations(
+                run_dir,
+                manifest,
+                definition_revision,
+            )
         except Exception:
             return reconciliation(reason_code="strict_execution_uncertain")
     jobs_path = run_dir / "codex_jobs.sqlite"
@@ -3505,14 +3510,35 @@ def _has_any_matching_path(run_dir: Path, patterns: tuple[str, ...]) -> bool:
 def _read_verified_agent_invocations(
     run_dir: Path,
     manifest: Any,
-    definition: dict[str, Any],
+    definition_revision: StrictDefinitionRevision,
 ) -> tuple[Any, ...]:
     """Read every Agent row and validate it against the pinned task tree."""
+    definition = definition_revision.definition
     inspection, target_context = inspect_agent_ledger_binding(run_dir, manifest)
     ledger = AgentInvocationLedger(run_dir, inspection.binding_identity, target_context)
     from .strict_executor import _strict_task_map
 
-    pinned = _strict_task_map(definition, execution_mode="authorized_agent")
+    tasks = definition.get("do")
+    if type(tasks) is list:
+        from .structured_loops import _has_d5_syntax, compile_structured_loop_plan
+
+        if _has_d5_syntax(tasks):
+            contract = definition_revision.contract
+            if contract is None:
+                raise AgentLedgerIntegrityError("Agent definition contract is unavailable")
+            d5_plan = compile_structured_loop_plan(definition, strict_contract=contract)
+            if not d5_plan.is_d5_revision:
+                raise AgentLedgerIntegrityError("Agent D5 plan is not pinned")
+            pinned = _strict_task_map(
+                definition,
+                execution_mode="authorized_agent",
+                d5_plan=d5_plan,
+                d5_contract=contract,
+            )
+        else:
+            pinned = _strict_task_map(definition, execution_mode="authorized_agent")
+    else:
+        pinned = _strict_task_map(definition, execution_mode="authorized_agent")
     collected: list[Any] = []
     after: tuple[int, str] | None = None
     while True:

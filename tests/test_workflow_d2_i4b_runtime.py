@@ -963,8 +963,9 @@ def test_service_reader_matches_prepared_target_identity_to_pinned_ledger(
     from codex_bridge.workflows.agent_contracts import AgentRequest, PreparedProviderRequest
     from codex_bridge.workflows.agent_ledger import AgentInvocationLedger
     from codex_bridge.workflows.service import _read_verified_agent_invocations
+    from codex_bridge.workflows.strict_reader_gate import verify_strict_reserved_readonly
 
-    adapter, run_dir, _allowed_roots, context = _reserved_agent_run(
+    adapter, run_dir, allowed_roots, context = _reserved_agent_run(
         tmp_path,
         [_agent_task("invoke")],
     )
@@ -993,10 +994,18 @@ def test_service_reader_matches_prepared_target_identity_to_pinned_ledger(
         created_ms=1000,
     )
     manifest = adapter._verified_manifest
-    definition = adapter.pinned_definition
-    assert manifest is not None and definition is not None
+    assert manifest is not None
+    verification = verify_strict_reserved_readonly(
+        run_dir.parent,
+        run_dir.name,
+        (run_dir / "manifest.json").read_bytes(),
+        expected_workflow_id=manifest.workflow_id,
+        expected_request_digest=manifest.request_digest,
+        allowed_roots=allowed_roots,
+    )
+    assert verification is not None and verification._definition is not None
 
-    records = _read_verified_agent_invocations(run_dir, manifest, definition)
+    records = _read_verified_agent_invocations(run_dir, manifest, verification._definition)
 
     assert len(records) == 1
     assert records[0].invocation_id == created.invocation_id
