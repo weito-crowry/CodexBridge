@@ -2,9 +2,9 @@
 
 Date: 2026-12-02
 
-Status: **BLOCKED before fixture creation and run start**
+Initial preflight status: **BLOCKED before fixture creation and run start**; see the latest authenticated attempt below.
 
-## 結果
+## 初回preflight結果 (2026-12-02)
 
 P4の実Agent single-runは開始していない。現在のBridgeは応答しstrict runtimeも有効だが、Workflow定義保存・実行の正規権限が公開されていない。指定どおり認証や設定を迂回せず、fixture作成、definition保存、run開始を行わずに停止した。
 
@@ -26,7 +26,7 @@ MCPの問い合わせはloopback上の既存Streamable HTTP `/mcp`に対するre
 
 Strict flagsとlocal target availabilityだけでは、保存definitionの作成とrun開始権限を満たさない。ユーザー報告のとおりConsoleを閉じてBridgeを直接起動した後にConsoleを開く経路では、現時点でWorkflow Control APIを利用できない。起動障害は#117関連の別件として残し、ここでは修正・再起動していない。
 
-## 実行しなかった項目
+## 初回preflightで実行しなかった項目
 
 - 新しい専用fixtureの作成、baseline unittest/hash取得
 - 新しいsaved definitionの登録
@@ -85,3 +85,63 @@ operational comparison; the P3 fake run remains separate. P4 is still blocked
 at authenticated run initiation by this session's available tool surface. This
 does not establish a defect in the now-ready Console Control API. No product
 code, runtime configuration, worker, state, or other run was changed.
+
+## 2026-12-02 authenticated P4 attempt
+
+### Outcome
+
+The operator entered the existing Control API token through the visible
+PowerShell `SecureString` prompt. The helper used it only in memory for the
+normal authenticated local API calls; no token value was read into chat, saved,
+or written to logs.
+
+| Stage | Result | Duration |
+| --- | --- | ---: |
+| Definition validation | HTTP 200 | 263.5 ms |
+| Definition create | HTTP 201, revision 1 | 448.2 ms |
+| Definition GET | HTTP 200; source and contract matched the submitted definition | 183.5 ms |
+| Start | HTTP 409, `workflow_capacity_reached` | 35,109.5 ms |
+
+The first helper stopped after validation succeeded because of a metadata
+update exception (`SetValueInvocationException`). The continuation helper
+recorded the prior HTTP 200 and did not resend validation. It created and read
+back the definition, then sent the start POST exactly once. The response
+contained no workflow or run ID. A read-only lookup for that exact client
+request ID in the request ledger returned no row. No POST was retried, no run
+was admitted, and no Agent or DBOS operation started. The capacity condition's
+other occupants were not inspected.
+
+The unique request and definition identifiers are omitted from this tracked
+evidence. The non-secret local helper record remains the source for correlating
+this attempt.
+
+### Independent fixture check
+
+The dedicated fixture remained at baseline commit
+`c69f31100f8492a3578655a1bf146537539d8951`, with a clean working tree. The
+`tests/test_bounds.py` SHA-256 before and after the check was
+`d53f83155f3b179fb31a48d9b2140208a5431cac00f0d25c3ac821986ba25f45`.
+Using the fixture's existing uv environment (Python 3.14.10),
+`uv run --no-sync python -m unittest discover -s tests -v` ran five tests:
+three passed and the expected lower- and upper-bound acceptance tests failed
+against the pre-repair baseline. Post-run fixture `git diff --check` exited 0.
+This is baseline verification only; the fixture was not repaired or otherwise
+changed because the workflow did not start.
+
+### Performance comparison and scope
+
+This attempt produced no workflow ID, run ID, DBOS operations, worker timing,
+Agent dispatch, thread/turn ID, business verdict, or end-to-end workflow
+duration. The 35.1-second start response is API admission latency, not a D5
+checkpoint or Agent measurement. The accepted I6 reference remains the separate
+200-operation run; its interim 92 `ows7c1_` operations had a 19.697-second
+median, and review completion to second repair start was 20m57.950s. Those I6
+values are not comparable to this rejected start. See [I6 operational
+evidence](D5-I6-operational-acceptance-evidence.md). The P3 fake run is also
+separate.
+
+P4 real-Agent performance is therefore still **NOT MEASURED**. A future
+single-run attempt, if resumed after capacity permits, needs a new request ID;
+this rejected request must not be replayed. No product code, runtime
+configuration, Bridge, worker, workflow state, unrelated run, or other turn was
+changed. No run/thread/turn IDs were created.
