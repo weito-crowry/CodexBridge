@@ -690,6 +690,26 @@ class D6ChildWorkflowPreparer:
             f"{_VARIABLES_FILENAME}-shm",
             f"{_VARIABLES_FILENAME}-journal",
         }
+        try:
+            from .task_tree import classify_task_tree
+
+            has_agent = bool(
+                classify_task_tree(revision.definition, strict_contract=True).agent_calls
+            )
+        except Exception:
+            raise D6ChildPreparationError() from None
+        if has_agent:
+            agent_database = "agent_invocations.sqlite"
+            allowed.update(
+                {
+                    agent_database,
+                    f"{agent_database}-wal",
+                    f"{agent_database}-shm",
+                    f"{agent_database}-journal",
+                }
+            )
+            if agent_database in files and _is_symlink_or_junction(directory / agent_database):
+                raise D6ChildPreparationError()
         if not required.issubset(files) or not files.issubset(allowed):
             raise D6ChildPreparationError()
         if stage_owner and _read_child_file(

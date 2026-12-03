@@ -6,10 +6,12 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -22,6 +24,12 @@ from codex_bridge.workflows.contracts import (
     canonical_json,
     compile_contract,
     sha256_json,
+)
+from codex_bridge.workflows.d6_agent_runtime import (
+    D6AgentRuntimeError,
+    d6_child_agent_request_digest_v1,
+    list_d6_owned_agent_handles_v1,
+    verify_d6_agent_authority_v1,
 )
 from codex_bridge.workflows.d6_child_bindings import (
     D6RootReservationAnchorV1,
@@ -1046,6 +1054,7 @@ def _run_worker(
     *,
     prepared_path: str | None = None,
     wrong_workflow_id: str | None = None,
+    agent_state_path: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     repository_root = Path(__file__).resolve().parents[1]
     environment = os.environ.copy()
@@ -1065,6 +1074,8 @@ def _run_worker(
         arguments.append(prepared_path)
     if wrong_workflow_id is not None:
         arguments.append(wrong_workflow_id)
+    if agent_state_path is not None:
+        arguments.append(agent_state_path)
     return subprocess.run(
         arguments,
         cwd=repository_root,
@@ -1254,6 +1265,730 @@ def test_invalid_child_input_fails_before_native_child_dispatch(tmp_path: Path) 
     assert _read_operation_child_ids(Path(root_text) / "dbos.sqlite") == []
     assert _read_child_bindings(Path(root_text) / "child-invocations.sqlite") == []
     assert _read_receipts(Path(root_text) / "child-invocations.sqlite") == []
+
+
+def test_native_d6_graph_executes_root_and_child_agent_calls_with_fake_provider(
+    tmp_path: Path,
+) -> None:
+    def agent_task(name: str) -> dict[str, Any]:
+        return {
+            name: {
+                "call": "codexbridge-agent",
+                "with": {
+                    "operation": "invoke",
+                    "provider": "codex",
+                    "target": "default",
+                    "session": {"mode": "new"},
+                    "prompt": "Return a deterministic fake result.",
+                    "bindings": {},
+                    "options": {},
+                    "response": {"format": "text"},
+                    "wait": True,
+                },
+                "output": {"as": "${ $input }"},
+            }
+        }
+
+    def definitions(
+        root_id: str, child_id: str, grandchild_id: str
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        root = _definition(
+            ROOT_NAME,
+            [
+                agent_task("root-agent"),
+                {
+                    "invoke-child": {
+                        "call": "codexbridge-workflow",
+                        "with": {
+                            "definition_id": child_id,
+                            "revision": 1,
+                            "input": {"item": "${ .items[0] }"},
+                        },
+                    }
+                },
+                {"summary": {"set": {"accepted": "${ .accepted }", "seen": 1}}},
+            ],
+        )
+        child = _definition(
+            CHILD_NAME,
+            [
+                agent_task("child-agent"),
+                {
+                    "invoke-grandchild": {
+                        "call": "codexbridge-workflow",
+                        "with": {
+                            "definition_id": grandchild_id,
+                            "revision": 1,
+                            "input": {"item": "${ .item }"},
+                        },
+                    }
+                },
+                {
+                    "return-grandchild": {
+                        "set": {
+                            "accepted": "${ .accepted }",
+                            "item": "${ .item }",
+                            "optional": "${ .optional }",
+                        }
+                    }
+                },
+            ],
+        )
+        grandchild = _definition(
+            GRANDCHILD_NAME,
+            [
+                {
+                    "result": {
+                        "set": {
+                            "accepted": True,
+                            "item": "${ .item }",
+                            "optional": "${ .optional }",
+                        }
+                    }
+                }
+            ],
+        )
+        return root, child, grandchild
+
+    run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "agent-run",
+        root_items=["alpha"],
+        definition_factory=definitions,
+    )
+    root = Path(root_text)
+    bootstrap_path = Path(bootstrap_text)
+    bootstrap = json.loads(bootstrap_path.read_text(encoding="utf-8"))
+    manifest_value = json.loads(bootstrap["manifest_json"])
+    authority_json = canonical_json(
+        {
+            "version": 1,
+            "root_run_id": manifest_value["run_id"],
+            "root_workflow_id": manifest_value["workflow_id"],
+            "root_request_digest": manifest_value["request_digest"],
+            "graph_sha256": manifest_value["graph_sha256"],
+            "workspace_root": manifest_value["workspace_root"],
+            "allowed_roots": [manifest_value["workspace_root"]],
+            "port": 18000,
+        }
+    )
+    bootstrap["agent_authority_json"] = authority_json
+    bootstrap_path.write_text(canonical_json(bootstrap), encoding="utf-8")
+    fake_state_path = str(root / "fake-agent-state.sqlite")
+
+    result = _run_worker(
+        root_text,
+        bootstrap_text,
+        "start-agent",
+        agent_state_path=fake_state_path,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    result_line = next(
+        line for line in result.stdout.splitlines() if line.startswith("D6_I3A_RESULT=")
+    )
+    assert json.loads(result_line.partition("=")[2]) == {"accepted": True, "seen": 1}
+    dbos_rows = _read_dbos_rows(root / "dbos.sqlite")
+    assert len(dbos_rows) == 3
+    assert {row[1] for row in dbos_rows} == {"SUCCESS"}
+    assert next(row for row in dbos_rows if row[0] == root_workflow_id)[2] is None
+    bindings = _read_child_bindings(root / "child-invocations.sqlite")
+    assert len(bindings) == 2
+    assert {row["child_workflow_id"] for row in bindings} == {
+        row[0] for row in dbos_rows if row[0] != root_workflow_id
+    }
+    root_agent = sqlite3.connect(root / "agent_invocations.sqlite")
+    try:
+        root_count = root_agent.execute("SELECT count(*) FROM invocations").fetchone()[0]
+        root_state = root_agent.execute("SELECT dispatch_state FROM invocations").fetchone()[0]
+    finally:
+        root_agent.close()
+    assert root_count == 1
+    assert root_state == "ACCEPTED"
+    direct_child = next(item for item in bindings if item["parent_execution_id"] == run_id)
+    child_agent = sqlite3.connect(
+        root / "children" / direct_child["child_execution_id"] / "agent_invocations.sqlite"
+    )
+    try:
+        child_count = child_agent.execute("SELECT count(*) FROM invocations").fetchone()[0]
+        child_state = child_agent.execute("SELECT dispatch_state FROM invocations").fetchone()[0]
+    finally:
+        child_agent.close()
+    assert child_count == 1
+    assert child_state == "ACCEPTED"
+    with sqlite3.connect(fake_state_path) as connection:
+        assert connection.execute("SELECT count(*) FROM dispatches").fetchone()[0] == 2
+        assert connection.execute("SELECT count(*) FROM observations").fetchone()[0] == 2
+        handles = [
+            json.loads(row[0]) for row in connection.execute("SELECT handle_json FROM dispatches")
+        ]
+    assert len({(item["thread_id"], item["turn_id"]) for item in handles}) == 2
+
+    snapshot, child_ledger = _reopen_snapshot_and_ledger(root, bootstrap_path)
+    projection = project_d6_tree_status(
+        snapshot,
+        child_ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        agent_authority_json=authority_json,
+    )
+    assert projection.status == "succeeded"
+    assert projection.result == {"accepted": True, "seen": 1}
+    owned = list_d6_owned_agent_handles_v1(snapshot, child_ledger, authority_json)
+    assert {item.execution_id for item in owned} == {run_id, direct_child["child_execution_id"]}
+    assert len(owned) == 2
+    assert all(
+        item.target_context["provider"] == "codex"
+        and item.target_context["target"] == "default"
+        and item.target_context["workspace"] == manifest_value["workspace_root"]
+        for item in owned
+    )
+
+
+def _d6_agent_task(name: str) -> dict[str, Any]:
+    return {
+        name: {
+            "call": "codexbridge-agent",
+            "with": {
+                "operation": "invoke",
+                "provider": "codex",
+                "target": "default",
+                "session": {"mode": "new"},
+                "prompt": "Return a deterministic fake result.",
+                "bindings": {},
+                "options": {},
+                "response": {"format": "text"},
+                "wait": True,
+            },
+            "output": {"as": "${ $input }"},
+        }
+    }
+
+
+def _d6_agent_graph_definitions(
+    root_id: str,
+    child_id: str,
+    grandchild_id: str,
+    *,
+    child_agent: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    root_tasks: list[dict[str, Any]] = [
+        _d6_agent_task("root-agent"),
+        {
+            "invoke-child": {
+                "call": "codexbridge-workflow",
+                "with": {
+                    "definition_id": child_id,
+                    "revision": 1,
+                    "input": {"item": "${ .items[0] }"},
+                },
+            }
+        },
+        {"summary": {"set": {"accepted": "${ .accepted }", "seen": 1}}},
+    ]
+    child_tasks: list[dict[str, Any]] = []
+    if child_agent:
+        child_tasks.append(_d6_agent_task("child-agent"))
+    child_tasks.extend(
+        [
+            {
+                "invoke-grandchild": {
+                    "call": "codexbridge-workflow",
+                    "with": {
+                        "definition_id": grandchild_id,
+                        "revision": 1,
+                        "input": {"item": "${ .item }"},
+                    },
+                }
+            },
+            {
+                "return-grandchild": {
+                    "set": {
+                        "accepted": "${ .accepted }",
+                        "item": "${ .item }",
+                        "optional": "${ .optional }",
+                    }
+                }
+            },
+        ]
+    )
+    grandchild = _definition(
+        GRANDCHILD_NAME,
+        [
+            {
+                "result": {
+                    "set": {
+                        "accepted": True,
+                        "item": "${ .item }",
+                        "optional": "${ .optional }",
+                    }
+                }
+            }
+        ],
+    )
+    return (
+        _definition(ROOT_NAME, root_tasks),
+        _definition(CHILD_NAME, child_tasks),
+        grandchild,
+    )
+
+
+def _write_d6_agent_authority(bootstrap_path: Path) -> str:
+    bootstrap = json.loads(bootstrap_path.read_text(encoding="utf-8"))
+    manifest = json.loads(bootstrap["manifest_json"])
+    authority_json = canonical_json(
+        {
+            "version": 1,
+            "root_run_id": manifest["run_id"],
+            "root_workflow_id": manifest["workflow_id"],
+            "root_request_digest": manifest["request_digest"],
+            "graph_sha256": manifest["graph_sha256"],
+            "workspace_root": manifest["workspace_root"],
+            "allowed_roots": [manifest["workspace_root"]],
+            "port": 18000,
+        }
+    )
+    bootstrap["agent_authority_json"] = authority_json
+    bootstrap_path.write_text(canonical_json(bootstrap), encoding="utf-8")
+    return authority_json
+
+
+def test_d6_agent_graph_requires_explicit_root_authority(tmp_path: Path) -> None:
+    _run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run",
+        root_items=["alpha"],
+        definition_factory=_d6_agent_graph_definitions,
+    )
+    root = Path(root_text)
+    result = _run_worker(root_text, bootstrap_text, "start")
+    assert result.returncode != 0
+    assert _read_dbos_rows(root / "dbos.sqlite") == [(root_workflow_id, "ERROR", None)]
+    assert _read_child_bindings(root / "child-invocations.sqlite") == []
+    assert _read_operation_child_ids(root / "dbos.sqlite") == []
+    assert not (root / "agent_invocations.sqlite").exists()
+
+
+def test_d6_agent_authority_rejects_scope_overrides(tmp_path: Path) -> None:
+    _run_id, _root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run",
+        root_items=["alpha"],
+        definition_factory=_d6_agent_graph_definitions,
+    )
+    root = Path(root_text)
+    bootstrap_path = Path(bootstrap_text)
+    authority_json = _write_d6_agent_authority(bootstrap_path)
+    bootstrap = json.loads(bootstrap_path.read_text(encoding="utf-8"))
+    snapshot = D6PinnedRevisionSnapshot.reopen_from_binding(
+        root,
+        bootstrap["manifest_json"],
+        bootstrap["anchor_json"],
+    )
+    value = json.loads(authority_json)
+
+    provider_override = {**value, "provider": "mock"}
+    workspace_override = {
+        **value,
+        "workspace_root": str(root / "other-workspace"),
+        "allowed_roots": [str(root / "other-workspace")],
+    }
+    target_override = {**value, "target": "alternate"}
+    for override in (provider_override, workspace_override, target_override):
+        with pytest.raises(D6AgentRuntimeError):
+            verify_d6_agent_authority_v1(snapshot, canonical_json(override))
+
+
+def test_d6_child_agent_request_digest_has_stable_golden_value() -> None:
+    manifest = SimpleNamespace(request_digest="1" * 64, graph_sha256="2" * 64)
+    binding = SimpleNamespace(
+        child_execution_id="run-" + "3" * 32,
+        child_workflow_id="44444444-4444-4444-8444-444444444444",
+        invocation_sha256="5" * 64,
+        binding_sha256="6" * 64,
+        child_definition_id="77777777-7777-4777-8777-777777777777",
+        child_definition_revision=2,
+        child_source_sha256="8" * 64,
+        child_contract_sha256="9" * 64,
+        child_definition_binding_digest="a" * 64,
+        normalized_input_sha256="b" * 64,
+    )
+
+    assert (
+        d6_child_agent_request_digest_v1(manifest, binding)
+        == "93b1ccb738a88e2edb3b4791a1b7b45456e8c85e3fdc92d46bea072f1b88126b"
+    )
+
+
+def test_d6_uncertain_agent_dispatch_is_not_retried_and_projects_uncertain(
+    tmp_path: Path,
+) -> None:
+    _run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run",
+        root_items=["alpha"],
+        definition_factory=lambda root_id, child_id, grandchild_id: _d6_agent_graph_definitions(
+            root_id,
+            child_id,
+            grandchild_id,
+            child_agent=False,
+        ),
+    )
+    root = Path(root_text)
+    bootstrap_path = Path(bootstrap_text)
+    authority_json = _write_d6_agent_authority(bootstrap_path)
+    fake_state_path = root / "fake-agent-state.sqlite"
+
+    result = _run_worker(
+        root_text,
+        bootstrap_text,
+        "start-agent-uncertain",
+        agent_state_path=str(fake_state_path),
+    )
+    assert result.returncode != 0
+    rows = _read_dbos_rows(root / "dbos.sqlite")
+    assert len(rows) == 3
+    assert next(row for row in rows if row[0] == root_workflow_id)[1] == "ERROR"
+    with sqlite3.connect(root / "agent_invocations.sqlite") as connection:
+        agent_row = connection.execute(
+            "SELECT invocation_id, dispatch_state, result_json FROM invocations"
+        ).fetchone()
+    assert agent_row is not None
+    result_value = json.loads(agent_row[2])
+    assert agent_row[1] == "MAYBE_SENT"
+    assert result_value["status"] == "UNKNOWN"
+    with sqlite3.connect(fake_state_path) as connection:
+        assert connection.execute("SELECT count(*) FROM dispatch_attempts").fetchone()[0] == 1
+        observation_table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'"
+        ).fetchone()
+        assert observation_table is None
+
+    snapshot, child_ledger = _reopen_snapshot_and_ledger(root, bootstrap_path)
+    projection = project_d6_tree_status(
+        snapshot,
+        child_ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        agent_authority_json=authority_json,
+    )
+    assert projection.status == "needs_reconciliation"
+    assert projection.result is None
+    with pytest.raises(D6AgentRuntimeError):
+        list_d6_owned_agent_handles_v1(snapshot, child_ledger, authority_json)
+
+
+def test_live_d6_agent_preflight_projects_running_until_dispatch_begins(tmp_path: Path) -> None:
+    _run_id, _root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run",
+        root_items=["alpha"],
+        definition_factory=_d6_agent_graph_definitions,
+    )
+    root = Path(root_text)
+    bootstrap_path = Path(bootstrap_text)
+    authority_json = _write_d6_agent_authority(bootstrap_path)
+    fake_state_path = root / "fake-agent-state.sqlite"
+    gate_directory = tmp_path / "preflight-gate"
+    repository_root = Path(__file__).resolve().parents[1]
+    environment = os.environ.copy()
+    paths = [str(repository_root / "src")]
+    inherited_path = environment.get("PYTHONPATH")
+    if inherited_path:
+        paths.append(inherited_path)
+    environment["PYTHONPATH"] = os.pathsep.join(paths)
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("d6_i3a_native_child_worker.py")),
+            "start-agent-blocked",
+            root_text,
+            bootstrap_text,
+            str(fake_state_path),
+            str(gate_directory),
+        ],
+        cwd=repository_root,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    entered = gate_directory / "preflight-entered"
+    deadline = time.monotonic() + 30
+    try:
+        while not entered.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert entered.is_file(), "fake provider preflight did not reach the barrier"
+        snapshot, child_ledger = _reopen_snapshot_and_ledger(root, bootstrap_path)
+        projection = project_d6_tree_status(
+            snapshot,
+            child_ledger,
+            root / "dbos.sqlite",
+            D6RootWorkerObservationV1(ownership_verified=True, alive=True),
+            agent_authority_json=authority_json,
+        )
+        assert projection.status == "running"
+        assert projection.result is None
+        with sqlite3.connect(root / "agent_invocations.sqlite") as connection:
+            assert connection.execute(
+                "SELECT dispatch_state, result_json FROM invocations"
+            ).fetchone() == ("PREPARED", None)
+    finally:
+        gate_directory.mkdir(parents=True, exist_ok=True)
+        (gate_directory / "release-preflight").write_text("release", encoding="ascii")
+        stdout, stderr = process.communicate(timeout=120)
+    assert process.returncode == 0, stdout + stderr
+
+
+def test_live_d6_agent_poll_projects_running_after_accepted_dispatch(tmp_path: Path) -> None:
+    _run_id, _root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run",
+        root_items=["alpha"],
+        definition_factory=_d6_agent_graph_definitions,
+    )
+    root = Path(root_text)
+    bootstrap_path = Path(bootstrap_text)
+    authority_json = _write_d6_agent_authority(bootstrap_path)
+    fake_state_path = root / "fake-agent-state.sqlite"
+    gate_directory = tmp_path / "observation-gate"
+    repository_root = Path(__file__).resolve().parents[1]
+    environment = os.environ.copy()
+    paths = [str(repository_root / "src")]
+    inherited_path = environment.get("PYTHONPATH")
+    if inherited_path:
+        paths.append(inherited_path)
+    environment["PYTHONPATH"] = os.pathsep.join(paths)
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("d6_i3a_native_child_worker.py")),
+            "start-agent-observe-blocked",
+            root_text,
+            bootstrap_text,
+            str(fake_state_path),
+            str(gate_directory),
+        ],
+        cwd=repository_root,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    entered = gate_directory / "observation-entered"
+    deadline = time.monotonic() + 30
+    try:
+        while not entered.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert entered.is_file(), "fake provider observation did not reach the barrier"
+        snapshot, child_ledger = _reopen_snapshot_and_ledger(root, bootstrap_path)
+        projection = project_d6_tree_status(
+            snapshot,
+            child_ledger,
+            root / "dbos.sqlite",
+            D6RootWorkerObservationV1(ownership_verified=True, alive=True),
+            agent_authority_json=authority_json,
+        )
+        assert projection.status == "running"
+        assert projection.result is None
+        with sqlite3.connect(root / "agent_invocations.sqlite") as connection:
+            assert connection.execute(
+                "SELECT operation, dispatch_state, result_json FROM invocations"
+            ).fetchone() == ("invoke", "ACCEPTED", None)
+    finally:
+        gate_directory.mkdir(parents=True, exist_ok=True)
+        (gate_directory / "release-observation").write_text("release", encoding="ascii")
+        stdout, stderr = process.communicate(timeout=120)
+    assert process.returncode == 0, stdout + stderr
+    with sqlite3.connect(fake_state_path) as connection:
+        assert connection.execute("SELECT count(*) FROM dispatch_attempts").fetchone()[0] == 2
+        assert connection.execute("SELECT count(*) FROM observations").fetchone()[0] == 2
+
+
+def test_d6_agent_dispatch_receipt_recovers_without_duplicate_dispatch(tmp_path: Path) -> None:
+    run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run",
+        root_items=["alpha"],
+        definition_factory=_d6_agent_graph_definitions,
+    )
+    root = Path(root_text)
+    bootstrap_path = Path(bootstrap_text)
+    authority_json = _write_d6_agent_authority(bootstrap_path)
+    fake_state_path = root / "fake-agent-state.sqlite"
+
+    crashed = _run_worker(
+        root_text,
+        bootstrap_text,
+        "start-agent-crash-after-receipt",
+        agent_state_path=str(fake_state_path),
+    )
+    assert crashed.returncode == 86, crashed.stdout + crashed.stderr
+    before_rows = _read_dbos_rows(root / "dbos.sqlite")
+    assert before_rows == [(root_workflow_id, "PENDING", None)]
+    with sqlite3.connect(root / "agent_invocations.sqlite") as connection:
+        before = connection.execute(
+            "SELECT invocation_id, client_request_id, dispatch_state, "
+            "dispatch_receipt_json, result_json FROM invocations"
+        ).fetchone()
+    assert before is not None
+    assert before[2] == "ACCEPTED" and before[3] is not None and before[4] is None
+    with sqlite3.connect(fake_state_path) as connection:
+        assert connection.execute("SELECT count(*) FROM dispatch_attempts").fetchone()[0] == 1
+
+    recovered = _run_worker(
+        root_text,
+        bootstrap_text,
+        "recover-agent",
+        agent_state_path=str(fake_state_path),
+    )
+    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+    result_line = next(
+        line for line in recovered.stdout.splitlines() if line.startswith("D6_I3A_RESULT=")
+    )
+    assert json.loads(result_line.partition("=")[2]) == {"accepted": True, "seen": 1}
+    assert len(_read_dbos_rows(root / "dbos.sqlite")) == 3
+    assert all(row[1] == "SUCCESS" for row in _read_dbos_rows(root / "dbos.sqlite"))
+    with sqlite3.connect(root / "agent_invocations.sqlite") as connection:
+        after = connection.execute(
+            "SELECT invocation_id, client_request_id, dispatch_state, result_json FROM invocations"
+        ).fetchall()
+    root_after = next(row for row in after if row[0] == before[0])
+    assert root_after[1] == before[1] and root_after[2] == "ACCEPTED"
+    assert json.loads(root_after[3])["status"] == "SUCCEEDED"
+    with sqlite3.connect(fake_state_path) as connection:
+        assert connection.execute("SELECT count(*) FROM dispatch_attempts").fetchone()[0] == 2
+        assert connection.execute("SELECT count(*) FROM dispatches").fetchone()[0] == 2
+        assert connection.execute("SELECT count(*) FROM observations").fetchone()[0] == 2
+        attempts = connection.execute(
+            "SELECT client_request_id, count(*) FROM dispatch_attempts "
+            "GROUP BY client_request_id ORDER BY client_request_id"
+        ).fetchall()
+    assert len(attempts) == 2 and all(count == 1 for _, count in attempts)
+    bindings = _read_child_bindings(root / "child-invocations.sqlite")
+    assert len(bindings) == 2
+    snapshot, child_ledger = _reopen_snapshot_and_ledger(root, bootstrap_path)
+    projection = project_d6_tree_status(
+        snapshot,
+        child_ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        agent_authority_json=authority_json,
+    )
+    assert projection.status == "succeeded"
+    assert len(list_d6_owned_agent_handles_v1(snapshot, child_ledger, authority_json)) == 2
+
+
+def test_d5_root_and_child_scopes_call_agents_with_fake_provider(tmp_path: Path) -> None:
+    def agent_task(name: str, label: str, expression: str) -> dict[str, Any]:
+        return {
+            name: {
+                "call": "codexbridge-agent",
+                "with": {
+                    "operation": "invoke",
+                    "provider": "codex",
+                    "target": "default",
+                    "session": {"mode": "new"},
+                    "prompt": f"{label}-{{{{value}}}}",
+                    "bindings": {"value": {"from": expression, "format": "text"}},
+                    "options": {},
+                    "response": {"format": "text"},
+                    "wait": True,
+                },
+                "output": {"as": "${ $input }"},
+            }
+        }
+
+    def definitions(
+        root_id: str, child_id: str, grandchild_id: str
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        root, child, grandchild = _d5_loop_call_fixture(root_id, child_id, grandchild_id)
+        root_loop_body = root["do"][2]["repeat-loop"]["do"]
+        root_loop_body.insert(
+            1,
+            agent_task(
+                "root-loop-agent",
+                "root",
+                '${ $cbvars.scopes["/do/2/repeat-loop"]["loop-count"] | tostring }',
+            ),
+        )
+        child_loop_body = child["do"][2]["child-loop"]["do"]
+        child_loop_body.insert(
+            4,
+            agent_task("child-loop-agent", "child", "${ $inner | tostring }"),
+        )
+        return root, child, grandchild
+
+    run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "d5-agent-run",
+        with_variables=True,
+        definition_factory=definitions,
+        contract_overrides=_d5_loop_call_contracts(),
+        root_input_override={"items": ["NG", "OK"]},
+    )
+    root = Path(root_text)
+    bootstrap_path = Path(bootstrap_text)
+    bootstrap = json.loads(bootstrap_path.read_text(encoding="utf-8"))
+    manifest_value = json.loads(bootstrap["manifest_json"])
+    authority_json = canonical_json(
+        {
+            "version": 1,
+            "root_run_id": manifest_value["run_id"],
+            "root_workflow_id": manifest_value["workflow_id"],
+            "root_request_digest": manifest_value["request_digest"],
+            "graph_sha256": manifest_value["graph_sha256"],
+            "workspace_root": manifest_value["workspace_root"],
+            "allowed_roots": [manifest_value["workspace_root"]],
+            "port": 18000,
+        }
+    )
+    bootstrap["agent_authority_json"] = authority_json
+    bootstrap_path.write_text(canonical_json(bootstrap), encoding="utf-8")
+    fake_state_path = str(root / "fake-agent-state.sqlite")
+
+    result = _run_worker(
+        root_text,
+        bootstrap_text,
+        "start-agent",
+        agent_state_path=fake_state_path,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    result_line = next(
+        line for line in result.stdout.splitlines() if line.startswith("D6_I3A_RESULT=")
+    )
+    assert json.loads(result_line.partition("=")[2]) == {"accepted": True, "seen": 2}
+    dbos_rows = _read_dbos_rows(root / "dbos.sqlite")
+    assert len(dbos_rows) == 5
+    assert {row[1] for row in dbos_rows} == {"SUCCESS"}
+    bindings = _read_child_bindings(root / "child-invocations.sqlite")
+    root_children = [item for item in bindings if item["parent_execution_id"] == run_id]
+    assert len(root_children) == 2
+    assert len(bindings) == 4
+
+    with sqlite3.connect(root / "agent_invocations.sqlite") as connection:
+        root_records = connection.execute(
+            "SELECT iteration_json, dispatch_state FROM invocations ORDER BY iteration_json"
+        ).fetchall()
+    assert root_records == [("[0]", "ACCEPTED"), ("[1]", "ACCEPTED")]
+    for binding in root_children:
+        with sqlite3.connect(
+            root / "children" / binding["child_execution_id"] / "agent_invocations.sqlite"
+        ) as connection:
+            child_records = connection.execute(
+                "SELECT iteration_json, dispatch_state FROM invocations"
+            ).fetchall()
+        assert child_records == [("[1]", "ACCEPTED")]
+    with sqlite3.connect(fake_state_path) as connection:
+        assert connection.execute("SELECT count(*) FROM dispatches").fetchone()[0] == 4
+        assert connection.execute("SELECT count(*) FROM observations").fetchone()[0] == 4
+        prompts = sorted(row[0] for row in connection.execute("SELECT prompt FROM dispatches"))
+    assert prompts == ["child-1", "child-1", "root-1", "root-2"]
+
+    snapshot, child_ledger = _reopen_snapshot_and_ledger(root, bootstrap_path)
+    projection = project_d6_tree_status(
+        snapshot,
+        child_ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        agent_authority_json=authority_json,
+    )
+    assert projection.status == "succeeded"
+    assert projection.result == {"accepted": True, "seen": 2}
+    assert len(list_d6_owned_agent_handles_v1(snapshot, child_ledger, authority_json)) == 4
 
 
 def test_invalid_child_output_has_no_success_receipt_or_root_result(tmp_path: Path) -> None:

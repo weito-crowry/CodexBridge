@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,168 @@ from codex_bridge.workflows.d6_native_executor import (
     execute_d6_native_root_workflow,
 )
 from codex_bridge.workflows.worker import _dbos_config
+
+
+def _install_fake_agent_provider(
+    state_path: str,
+    authority_json: str,
+    *,
+    uncertain: bool = False,
+    crash_after_dispatch_receipt: bool = False,
+    block_preflight_directory: str | None = None,
+    block_observation_directory: str | None = None,
+) -> None:
+    from codex_bridge.workflows import d6_agent_runtime, strict_executor
+    from codex_bridge.workflows.agent_contracts import (
+        AgentRequest,
+        DispatchReceipt,
+        Observation,
+        PreparedProviderRequest,
+        ProviderCapabilities,
+        ProviderRegistry,
+        TargetContext,
+    )
+
+    authority = json.loads(authority_json)
+    context = TargetContext(
+        "codex",
+        "default",
+        1,
+        f"http://127.0.0.1:{authority['port']}",
+        authority["workspace_root"],
+    )
+
+    class FakeAgentProvider:
+        def capabilities(self, target: str) -> ProviderCapabilities:
+            if target != "default":
+                raise ValueError("unsupported test target")
+            return ProviderCapabilities(
+                provider="codex",
+                target="default",
+                operations=("invoke", "observe", "wait", "interrupt"),
+                session_modes=("new", "continue"),
+                endpoint=context.endpoint,
+                workspace=context.workspace,
+            )
+
+        def prepare(
+            self,
+            request: AgentRequest,
+            target_context: TargetContext,
+        ) -> PreparedProviderRequest:
+            if target_context != context:
+                raise ValueError("wrong fake target context")
+            return PreparedProviderRequest(request, target_context)
+
+        def preflight(self, request: Any) -> None:
+            del request
+            if block_preflight_directory is None:
+                return
+            gate = Path(block_preflight_directory)
+            gate.mkdir(parents=True, exist_ok=True)
+            (gate / "preflight-entered").write_text("entered", encoding="ascii")
+            deadline = time.monotonic() + 60
+            while not (gate / "release-preflight").exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("fake preflight release marker was not written")
+                time.sleep(0.01)
+
+        def dispatch(
+            self,
+            prepared: PreparedProviderRequest,
+            client_request_id: str,
+        ) -> DispatchReceipt:
+            stable_id = client_request_id[-32:]
+            handle = {
+                "thread_id": f"thread-{stable_id}",
+                "turn_id": f"turn-{stable_id}",
+            }
+            with sqlite3.connect(state_path) as connection:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS dispatch_attempts "
+                    "(attempt_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "client_request_id TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT INTO dispatch_attempts (client_request_id) VALUES (?)",
+                    (client_request_id,),
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS dispatches "
+                    "(client_request_id TEXT PRIMARY KEY, handle_json TEXT NOT NULL, "
+                    "prompt TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO dispatches VALUES (?, ?, ?)",
+                    (
+                        client_request_id,
+                        json.dumps(handle, sort_keys=True),
+                        prepared.prompt,
+                    ),
+                )
+            if uncertain:
+                return DispatchReceipt.uncertain()
+            return DispatchReceipt.accepted(handle=handle, remote_state="in_progress")
+
+        def observe(self, handle: object, target_context: TargetContext) -> Observation:
+            if target_context != context or type(handle) is not dict:
+                raise ValueError("wrong fake observation context")
+            if block_observation_directory is not None:
+                gate = Path(block_observation_directory)
+                gate.mkdir(parents=True, exist_ok=True)
+                (gate / "observation-entered").write_text("entered", encoding="ascii")
+                deadline = time.monotonic() + 60
+                while not (gate / "release-observation").exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("fake observation release marker was not written")
+                    time.sleep(0.01)
+            with sqlite3.connect(state_path) as connection:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS observations "
+                    "(thread_id TEXT PRIMARY KEY, count INTEGER NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT INTO observations VALUES (?, 1) ON CONFLICT(thread_id) "
+                    "DO UPDATE SET count=count+1",
+                    (handle["thread_id"],),
+                )
+            return Observation(
+                "COMPLETED",
+                handle=handle,
+                remote_state="completed",
+                final_text="fake-complete",
+            )
+
+        def interrupt(
+            self,
+            handle: object,
+            target_context: TargetContext,
+            client_request_id: str,
+        ) -> DispatchReceipt:
+            if target_context != context:
+                raise ValueError("wrong fake interrupt context")
+            return DispatchReceipt.accepted(handle=handle, remote_state="in_progress")
+
+    provider = FakeAgentProvider()
+    registry = ProviderRegistry({"codex": provider}, {"codex": "default"})
+    d6_agent_runtime._build_d6_agent_runtime = lambda _port, _roots, _workspace: (
+        provider,
+        registry,
+        context,
+    )
+    if crash_after_dispatch_receipt:
+        executor_type = strict_executor.AgentInvocationExecutor
+
+        class CrashAfterDispatchReceipt(executor_type):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                def inject(point: str) -> None:
+                    if point == "after_receipt_before_dispatch_checkpoint":
+                        os._exit(86)
+
+                kwargs["fault_injector"] = inject
+                super().__init__(*args, **kwargs)
+
+        strict_executor.AgentInvocationExecutor = CrashAfterDispatchReceipt
 
 
 def _install_fault_injection(mode: str, marker_path: str) -> None:
@@ -131,8 +295,36 @@ def _read_bootstrap(path: Path) -> tuple[str, str]:
 def _main() -> None:
     mode, root_directory_text, bootstrap_text, *extra = sys.argv[1:]
     root_directory = Path(root_directory_text)
-    manifest_json, anchor_json = _read_bootstrap(Path(bootstrap_text))
+    bootstrap = json.loads(Path(bootstrap_text).read_text(encoding="utf-8"))
+    manifest_json = bootstrap["manifest_json"]
+    anchor_json = bootstrap["anchor_json"]
     manifest = json.loads(manifest_json)
+    if mode in {
+        "start-agent",
+        "start-agent-uncertain",
+        "start-agent-crash-after-receipt",
+        "start-agent-blocked",
+        "start-agent-observe-blocked",
+        "recover-agent",
+    }:
+        if not extra:
+            raise ValueError("fake provider state path is required")
+        _install_fake_agent_provider(
+            extra[0],
+            bootstrap["agent_authority_json"],
+            uncertain=mode == "start-agent-uncertain",
+            crash_after_dispatch_receipt=mode == "start-agent-crash-after-receipt",
+            block_preflight_directory=extra[1]
+            if mode == "start-agent-blocked" and len(extra) > 1
+            else None,
+            block_observation_directory=(
+                extra[1] if mode == "start-agent-observe-blocked" and len(extra) > 1 else None
+            ),
+        )
+        if mode == "start-agent-blocked" and len(extra) < 2:
+            raise ValueError("fake preflight gate directory is required")
+        if mode == "start-agent-observe-blocked" and len(extra) < 2:
+            raise ValueError("fake observation gate directory is required")
     database = root_directory / "dbos.sqlite"
     _install_fault_injection(mode, extra[0] if extra else "")
     DBOS(config=_dbos_config(database))
@@ -142,6 +334,11 @@ def _main() -> None:
             return
         if mode in {
             "start",
+            "start-agent",
+            "start-agent-uncertain",
+            "start-agent-crash-after-receipt",
+            "start-agent-blocked",
+            "start-agent-observe-blocked",
             "start-crash",
             "start-crash-prepared",
             "start-crash-mutation",
@@ -160,13 +357,14 @@ def _main() -> None:
                     str(root_directory),
                     manifest_json,
                     anchor_json,
+                    bootstrap.get("agent_authority_json"),
                 )
             if handle.workflow_id != requested_root_id:
                 raise RuntimeError("DBOS returned an unexpected root workflow ID")
             result = handle.get_result()
             print("D6_I3A_RESULT=" + json.dumps(result, separators=(",", ":")), flush=True)
             return
-        if mode in {"recover", "recover-count-prepared"}:
+        if mode in {"recover", "recover-count-prepared", "recover-agent"}:
             result = DBOS.retrieve_workflow(manifest["workflow_id"]).get_result()
             print("D6_I3A_RESULT=" + json.dumps(result, separators=(",", ":")), flush=True)
             return

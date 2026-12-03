@@ -104,6 +104,8 @@ def project_d6_tree_status(
     ledger: ChildInvocationLedgerV1,
     dbos_database: Path,
     worker: D6RootWorkerObservationV1,
+    *,
+    agent_authority_json: str | None = None,
 ) -> D6TreeStatusProjectionV1:
     """Project one verified D6 root tree without writing or dispatching work."""
     try:
@@ -115,7 +117,12 @@ def project_d6_tree_status(
         try:
             tree, workflow_rows, operation_rows = _read_tree(snapshot, ledger, dbos_database)
         except _D6DbosNotInitialized:
-            return _project_pre_dbos_start(snapshot, ledger, worker)
+            return _project_pre_dbos_start(
+                snapshot,
+                ledger,
+                worker,
+                agent_authority_json,
+            )
         manifest = snapshot.context.manifest
         row_by_id = {row.workflow_id: row for row in workflow_rows}
         root_row = row_by_id.get(manifest.workflow_id)
@@ -148,6 +155,14 @@ def project_d6_tree_status(
             ):
                 raise D6TreeProjectionError()
         children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
+        _verify_agent_evidence(
+            snapshot,
+            ledger,
+            agent_authority_json,
+            tree,
+            workflow_rows,
+            worker,
+        )
         if root_row.status in _FAILED_STATUSES:
             if any(item.active for item in children):
                 raise D6TreeProjectionError()
@@ -176,6 +191,14 @@ def project_d6_tree_status(
             children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
             if not all(item.complete for item in children):
                 raise D6TreeProjectionError()
+            _verify_agent_evidence(
+                snapshot,
+                ledger,
+                agent_authority_json,
+                tree,
+                workflow_rows,
+                worker,
+            )
         if root_row.error is not None:
             raise D6TreeProjectionError()
         root_revision = snapshot.revision(manifest.definition_id, manifest.definition_revision)
@@ -198,6 +221,8 @@ def require_d6_children_complete_for_root(
     snapshot: D6VerifiedPinnedSnapshotV1,
     ledger: ChildInvocationLedgerV1,
     dbos_database: Path,
+    *,
+    agent_authority_json: str | None = None,
 ) -> None:
     """Refuse root success unless every issued child has a verified result receipt."""
     try:
@@ -217,6 +242,15 @@ def require_d6_children_complete_for_root(
         children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
         if not all(item.complete for item in children):
             raise D6TreeProjectionError()
+        _verify_agent_evidence(
+            snapshot,
+            ledger,
+            agent_authority_json,
+            tree,
+            workflow_rows,
+            D6RootWorkerObservationV1(ownership_verified=True, alive=True),
+            require_all=True,
+        )
     except D6TreeProjectionError:
         raise
     except Exception:
@@ -315,8 +349,14 @@ def _project_pre_dbos_start(
     snapshot: D6VerifiedPinnedSnapshotV1,
     ledger: ChildInvocationLedgerV1,
     worker: D6RootWorkerObservationV1,
+    agent_authority_json: str | None,
 ) -> D6TreeStatusProjectionV1:
     try:
+        from .d6_agent_runtime import verify_d6_agent_authority_v1
+
+        verify_d6_agent_authority_v1(snapshot, agent_authority_json)
+        if (snapshot.directory.parent / "agent_invocations.sqlite").exists():
+            raise D6TreeProjectionError()
         if not _worker_live(worker):
             raise D6TreeProjectionError()
         tree = ledger.read_tree_snapshot()
@@ -327,6 +367,39 @@ def _project_pre_dbos_start(
         return D6TreeStatusProjectionV1("starting", None, None)
     except Exception:
         return D6TreeStatusProjectionV1("needs_reconciliation", None, "strict_execution_uncertain")
+
+
+def _verify_agent_evidence(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    ledger: ChildInvocationLedgerV1,
+    authority_json: str | None,
+    tree: ChildInvocationTreeSnapshotV1,
+    workflow_rows: tuple[_WorkflowRow, ...],
+    worker: D6RootWorkerObservationV1,
+    *,
+    require_all: bool = False,
+) -> None:
+    from .d6_agent_runtime import verify_d6_agent_evidence_v1
+
+    active = frozenset(row.workflow_id for row in workflow_rows if row.status in _ACTIVE_STATUSES)
+    if not require_all and _worker_live(worker):
+        present = {row.workflow_id for row in workflow_rows}
+        active = active | frozenset(
+            record.binding.child_workflow_id
+            for record in tree.records
+            if record.binding.child_workflow_id not in present
+        )
+    verify_d6_agent_evidence_v1(
+        snapshot,
+        ledger,
+        authority_json,
+        allow_missing_workflow_ids=(
+            frozenset() if require_all or not _worker_live(worker) else active
+        ),
+        allow_active_workflow_ids=(
+            frozenset() if require_all or not _worker_live(worker) else active
+        ),
+    )
 
 
 def _root_variable_is_initial(snapshot: D6VerifiedPinnedSnapshotV1) -> bool:

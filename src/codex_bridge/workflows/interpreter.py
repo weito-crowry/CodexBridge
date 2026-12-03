@@ -117,6 +117,9 @@ D6ChildCallHandler = Callable[
 D6PureActionHandler = Callable[
     [str, str, str, dict[str, Any], Any, dict[str, Any], str, tuple[int, ...]], Any
 ]
+D6AgentActionHandler = Callable[
+    [str, str, dict[str, Any], Any, dict[str, Any], str, tuple[int, ...]], Any
+]
 
 
 def parse_workflow_text(text: str) -> dict[str, Any]:
@@ -275,6 +278,7 @@ def _validate_workflow(
                         strict_contract,
                         validation_contract,
                         schema_path=schema_path,
+                        allow_d6_calls=_allow_d6_calls,
                     )
                 else:
                     validation_view, validation_contract = (
@@ -318,6 +322,7 @@ def _validate_d5_agent_validation_view(
     validation_contract: CompiledContract,
     *,
     schema_path: Path | Traversable | None = None,
+    allow_d6_calls: bool = False,
 ) -> None:
     """Validate a normalized D5 view with permission for its pinned Agent calls only."""
     from .structured_loops import (
@@ -433,6 +438,7 @@ def _validate_d5_agent_validation_view(
         max_live_codex_jobs=1,
         strict_contract=validation_contract,
         _d5_agent_call_pointers=frozenset(allowed_agent_pointers),
+        _allow_d6_calls=allow_d6_calls,
     )
     validate_official_schema(validation_view, schema_path=schema_path)
 
@@ -2063,6 +2069,7 @@ class Interpreter:
         _strict_contract_override: CompiledContract | None = None,
         _d6_child_call_handler: D6ChildCallHandler | None = None,
         _d6_pure_action_handler: D6PureActionHandler | None = None,
+        _d6_agent_action_handler: D6AgentActionHandler | None = None,
         _allow_d6_calls: bool = False,
     ) -> None:
         strict_contract = (
@@ -2070,7 +2077,11 @@ class Interpreter:
             if strict_variable_runtime is not None
             else _strict_contract_override
         )
-        if _d6_child_call_handler is not None or _d6_pure_action_handler is not None:
+        if (
+            _d6_child_call_handler is not None
+            or _d6_pure_action_handler is not None
+            or _d6_agent_action_handler is not None
+        ):
             if strict_contract is None:
                 raise OwsError("D6 private execution requires a strict contract")
             if _structured_loop_plan is None:
@@ -2123,6 +2134,7 @@ class Interpreter:
                         validation_view,
                         strict_contract,
                         validation_contract,
+                        allow_d6_calls=_allow_d6_calls,
                     )
                 else:
                     _validate_workflow_for_d6(
@@ -2174,6 +2186,7 @@ class Interpreter:
                     validation_view,
                     strict_contract,
                     validation_contract,
+                    allow_d6_calls=_allow_d6_calls,
                 )
             else:
                 if _allow_d6_calls:
@@ -2205,6 +2218,7 @@ class Interpreter:
         self._strict_contract_override = _strict_contract_override
         self._d6_child_call_handler = _d6_child_call_handler
         self._d6_pure_action_handler = _d6_pure_action_handler
+        self._d6_agent_action_handler = _d6_agent_action_handler
         self._d5_loops = (
             {loop.node_pointer: loop for loop in _structured_loop_plan.loops}
             if _structured_loop_plan is not None
@@ -3296,6 +3310,32 @@ class Interpreter:
         node_id: str,
         iteration_vector: tuple[int, ...],
     ) -> Any:
+        if operation == "call" and task_spec.get("call") == "codexbridge-agent":
+            if (
+                self._structured_loop_plan is not None
+                and self.strict_variable_runtime is not None
+                and self.strict_variable_runtime.has_durable_d5_checkpoint_provider
+            ):
+                return self._d5_checkpoint(
+                    "agent_action",
+                    identity,
+                    task_name,
+                    task_spec,
+                    input_data,
+                    variables,
+                    node_id,
+                    iteration_vector,
+                )
+            if self._d6_agent_action_handler is not None:
+                return self._d6_agent_action_handler(
+                    identity,
+                    task_name,
+                    task_spec,
+                    input_data,
+                    variables,
+                    node_id,
+                    iteration_vector,
+                )
         if operation == "call" and task_spec.get("call") == "codexbridge-workflow":
             if self._d6_child_call_handler is None:
                 raise OwsError("codexbridge-workflow requires a verified D6 runtime")

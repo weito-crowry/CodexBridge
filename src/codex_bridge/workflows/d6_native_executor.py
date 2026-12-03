@@ -17,6 +17,13 @@ from .contracts import (
     sha256_json,
     validate_output,
 )
+from .d6_agent_runtime import (
+    D6AgentRuntimeError,
+    open_d6_agent_scope_v1,
+    run_d6_agent_action_v1,
+    verify_d6_agent_authority_v1,
+    verify_d6_agent_scope_v1,
+)
 from .d6_child_bindings import (
     ChildInvocationBindingV1,
     D6RootManifestV3,
@@ -38,9 +45,12 @@ from .d6_variable_runtime import (
     open_d6_root_variable_runtime,
 )
 from .interpreter import (
+    D6AgentActionHandler,
     D6ChildCallHandler,
     D6PureActionHandler,
     Interpreter,
+    OwsError,
+    _validate_workflow_for_d6,
     compute_task_action,
 )
 from .strict_definitions import StrictDefinitionRevision
@@ -147,16 +157,22 @@ def _verify_i3a_graph(snapshot: D6VerifiedPinnedSnapshotV1) -> None:
                     "codexbridge-workflow",
                     "codexbridge-variable",
                     "codexbridge-loop-control",
+                    "codexbridge-agent",
                 }
                 for call in classification.calls
             ):
                 raise D6NativeExecutionError()
             plan = compile_structured_loop_plan(revision.definition, strict_contract=contract)
-            if plan.agent_calls:
+            if plan.agent_calls and revision.max_live_codex_jobs != 1:
                 raise D6NativeExecutionError()
+            _validate_workflow_for_d6(
+                revision.definition,
+                max_live_codex_jobs=revision.max_live_codex_jobs,
+                strict_contract=contract,
+            )
     except D6NativeExecutionError:
         raise
-    except (TaskTreeClassificationError, StructuredLoopError):
+    except (OwsError, TaskTreeClassificationError, StructuredLoopError):
         raise D6NativeExecutionError() from None
     except Exception:
         raise D6NativeExecutionError() from None
@@ -532,7 +548,10 @@ def _make_runtime_handlers(
     parent_workflow_id: str,
     revision: StrictDefinitionRevision,
     execution_identity: dict[str, Any],
-) -> tuple[D6ChildCallHandler, D6PureActionHandler]:
+    agent_authority_json: str | None,
+    agent_scope: Any,
+    scope_plan: StructuredLoopPlan | None,
+) -> tuple[D6ChildCallHandler, D6PureActionHandler, D6AgentActionHandler]:
     preparer = D6ChildWorkflowPreparer(snapshot, ledger)
 
     def child_call_handler(
@@ -634,6 +653,7 @@ def _make_runtime_handlers(
                     manifest_json,
                     anchor_json,
                     envelope["prepared_input_json"],
+                    agent_authority_json,
                 )
             if handle.workflow_id != binding.child_workflow_id:
                 raise D6NativeExecutionError()
@@ -657,6 +677,11 @@ def _make_runtime_handlers(
                 parent_workflow_id=parent_workflow_id,
                 child_workflow_id=handle.workflow_id,
                 contract=contract,
+            )
+            verify_d6_agent_scope_v1(
+                snapshot,
+                agent_authority_json,
+                child_binding=binding,
             )
             receipt_step_name = f"d6-receipt-{binding.invocation_sha256}"
             receipt_json = _receipt_step(receipt_step_name)(
@@ -705,17 +730,52 @@ def _make_runtime_handlers(
             iteration_vector=iteration_vector,
         )
 
-    return child_call_handler, pure_action_handler
+    def agent_action_handler(
+        task_identity: str,
+        task_name: str,
+        task_spec: dict[str, Any],
+        task_input: Any,
+        variables: dict[str, Any],
+        node_pointer: str,
+        iteration_vector: tuple[int, ...],
+    ) -> Any:
+        if agent_scope is None or agent_authority_json is None:
+            raise D6NativeExecutionError()
+        try:
+            return run_d6_agent_action_v1(
+                agent_scope,
+                root_directory=root_directory,
+                manifest_json=manifest_json,
+                anchor_json=anchor_json,
+                authority_json=agent_authority_json,
+                parent_binding=parent,
+                task_identity=task_identity,
+                task_name=task_name,
+                task_spec=task_spec,
+                input_data=task_input,
+                variables=variables,
+                node_pointer=node_pointer,
+                iteration_vector=iteration_vector,
+                d5_plan=scope_plan,
+            )
+        except D6AgentRuntimeError:
+            raise D6NativeExecutionError() from None
+        except Exception:
+            raise D6NativeExecutionError() from None
+
+    return child_call_handler, pure_action_handler, agent_action_handler
 
 
 def _execute_d6_native_root_body(
     root_directory: str,
     manifest_json: str,
     anchor_json: str,
+    agent_authority_json: str | None = None,
 ) -> dict[str, Any]:
     try:
         snapshot = _reopen(root_directory, manifest_json, anchor_json)
         _verify_i3a_graph(snapshot)
+        verify_d6_agent_authority_v1(snapshot, agent_authority_json)
         manifest = snapshot.context.manifest
         if DBOS.workflow_id != manifest.workflow_id:
             raise D6NativeExecutionError()
@@ -733,16 +793,17 @@ def _execute_d6_native_root_body(
         scope_plan: StructuredLoopPlan | None = (
             compiled_plan if compiled_plan.is_d5_revision else None
         )
+        agent_scope = open_d6_agent_scope_v1(
+            snapshot,
+            agent_authority_json,
+            child_binding=None,
+        )
         execution_identity = _root_execution_identity(revision, manifest)
         variable_runtime = open_d6_root_variable_runtime(
             snapshot,
             revision,
             execution_identity,
             scope_plan=scope_plan,
-        )
-        configure_d6_variable_durable_hooks(
-            variable_runtime.runtime_adapter,
-            variable_runtime.checkpoint_context_json,
         )
         handlers = _make_runtime_handlers(
             root_directory=str(root),
@@ -755,6 +816,14 @@ def _execute_d6_native_root_body(
             parent_workflow_id=manifest.workflow_id,
             revision=revision,
             execution_identity=execution_identity,
+            agent_authority_json=agent_authority_json,
+            agent_scope=agent_scope,
+            scope_plan=scope_plan,
+        )
+        configure_d6_variable_durable_hooks(
+            variable_runtime.runtime_adapter,
+            variable_runtime.checkpoint_context_json,
+            agent_action_handler=handlers[2],
         )
         interpreter = Interpreter(
             revision.definition,
@@ -765,12 +834,19 @@ def _execute_d6_native_root_body(
             _structured_loop_plan=scope_plan,
             _d6_child_call_handler=handlers[0],
             _d6_pure_action_handler=handlers[1],
+            _d6_agent_action_handler=handlers[2],
+            _allow_d6_calls=True,
         )
         raw_result = interpreter.run(snapshot.root_input)
         result = validate_output(contract, raw_result)
         from .d6_tree_projection import require_d6_children_complete_for_root
 
-        require_d6_children_complete_for_root(snapshot, ledger, root / "dbos.sqlite")
+        require_d6_children_complete_for_root(
+            snapshot,
+            ledger,
+            root / "dbos.sqlite",
+            agent_authority_json=agent_authority_json,
+        )
         return result
     except D6NativeExecutionError:
         raise
@@ -786,9 +862,15 @@ def execute_d6_native_root_workflow(
     root_directory: str,
     manifest_json: str,
     anchor_json: str,
+    agent_authority_json: str | None = None,
 ) -> dict[str, Any]:
     """Run one private D6 root with native sequential children in the same DBOS system DB."""
-    return _execute_d6_native_root_body(root_directory, manifest_json, anchor_json)
+    return _execute_d6_native_root_body(
+        root_directory,
+        manifest_json,
+        anchor_json,
+        agent_authority_json,
+    )
 
 
 @DBOS.workflow(
@@ -800,11 +882,13 @@ def execute_d6_native_child_workflow(
     manifest_json: str,
     anchor_json: str,
     prepared_input_json: str,
+    agent_authority_json: str | None = None,
 ) -> str:
     """Run a prepared child under its deterministic DBOS workflow ID."""
     try:
         snapshot = _reopen(root_directory, manifest_json, anchor_json)
         _verify_i3a_graph(snapshot)
+        verify_d6_agent_authority_v1(snapshot, agent_authority_json)
         ledger = _ledger(snapshot)
         preparer = D6ChildWorkflowPreparer(snapshot, ledger)
         durable_input = restore_prepared_child_input_v1(snapshot, prepared_input_json)
@@ -828,6 +912,11 @@ def execute_d6_native_child_workflow(
         if type(contract) is not CompiledContract:
             raise D6NativeExecutionError()
         scope_plan = prepared.variable_runtime.runtime_adapter._scope_plan
+        agent_scope = open_d6_agent_scope_v1(
+            snapshot,
+            agent_authority_json,
+            child_binding=binding,
+        )
         handlers = _make_runtime_handlers(
             root_directory=str(root),
             manifest_json=manifest_json,
@@ -839,10 +928,14 @@ def execute_d6_native_child_workflow(
             parent_workflow_id=binding.child_workflow_id,
             revision=revision,
             execution_identity=prepared.variable_runtime.checkpoint_identity,
+            agent_authority_json=agent_authority_json,
+            agent_scope=agent_scope,
+            scope_plan=scope_plan,
         )
         configure_d6_variable_durable_hooks(
             prepared.variable_runtime.runtime_adapter,
             prepared.variable_runtime.checkpoint_context_json,
+            agent_action_handler=handlers[2],
         )
         interpreter = Interpreter(
             revision.definition,
@@ -852,6 +945,8 @@ def execute_d6_native_child_workflow(
             _structured_loop_plan=scope_plan,
             _d6_child_call_handler=handlers[0],
             _d6_pure_action_handler=handlers[1],
+            _d6_agent_action_handler=handlers[2],
+            _allow_d6_calls=True,
         )
         raw_result = interpreter.run(durable_input.normalized_input)
         validated = validate_output(contract, raw_result)

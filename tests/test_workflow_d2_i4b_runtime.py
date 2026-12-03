@@ -482,8 +482,10 @@ async def test_manager_agent_config_passes_worker_entry_and_reaches_worker_main(
 
     class FakeProcess:
         pid = 43101
+        returncode: int | None = None
 
         async def wait(self) -> int:
+            self.returncode = 0
             return 0
 
     async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> FakeProcess:
@@ -1696,8 +1698,10 @@ async def test_uncertain_agent_dispatch_is_handled_succeeded_and_readable(
 
     class FakeWorkerProcess:
         pid = 43103
+        returncode: int | None = None
 
         async def wait(self) -> int:
+            self.returncode = 0
             return 0
 
     async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> FakeWorkerProcess:

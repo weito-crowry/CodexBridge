@@ -236,6 +236,38 @@ def test_private_validator_accepts_d5_loop_call_without_opening_public_validator
         validate_workflow(root.definition, strict_contract=root.contract)
 
 
+def test_private_validator_accepts_d5_agent_and_child_call_in_same_revision() -> None:
+    root = _revision(
+        ROOT_ID,
+        _definition(
+            [
+                {
+                    "each-item": {
+                        "metadata": {"codexbridge-loop": {"version": 1, "mode": "for"}},
+                        "for": {"in": '${ ["one"] }', "each": "item", "at": "index"},
+                        "do": [
+                            _agent_task(),
+                            _child_task("child", ALPHA_ID, input_value={}),
+                        ],
+                    }
+                }
+            ],
+            name="d5-agent-child-caller",
+        ),
+    )
+    child = _revision(
+        ALPHA_ID,
+        _definition([{"done": {"set": {"ok": True}}}], name="child"),
+    )
+
+    plan, _calls = _compile(root, {(ALPHA_ID, 1): child})
+
+    assert plan.requires_agent is True
+    assert len(plan.edges) == 1
+    with pytest.raises(OwsError):
+        validate_workflow(root.definition, strict_contract=root.contract)
+
+
 def test_static_dag_resolves_shared_revision_once_and_serializes_deterministically() -> None:
     root = _revision(
         ROOT_ID,

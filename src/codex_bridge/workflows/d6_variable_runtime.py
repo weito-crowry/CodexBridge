@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -289,6 +290,7 @@ def _configure_d6_d5_checkpoint_provider(
     adapter: D6WorkflowVariableRuntimeAdapter,
     checkpoint_context_json: str,
     context: dict[str, Any],
+    agent_action_handler: Callable[..., Any] | None,
 ) -> None:
     try:
         from .strict_executor import (
@@ -350,6 +352,10 @@ def _configure_d6_d5_checkpoint_provider(
             )
 
         def provider(action: str, *arguments: Any) -> Any:
+            if action == "agent_action":
+                if agent_action_handler is None or len(arguments) != 7:
+                    raise D6VariableRuntimeError()
+                return agent_action_handler(*arguments)
             if action == "scoped_projection":
                 phase, node_id, vector = arguments
                 payload = {
@@ -479,6 +485,8 @@ def _d5_checkpoint_step_body(
 def configure_d6_variable_durable_hooks(
     adapter: D6WorkflowVariableRuntimeAdapter,
     checkpoint_context_json: str,
+    *,
+    agent_action_handler: Callable[..., Any] | None = None,
 ) -> None:
     """Connect the existing D1 prepare/apply/history API to D6-only DBOS steps."""
     try:
@@ -590,7 +598,12 @@ def configure_d6_variable_durable_hooks(
             task_provider=lambda *_args: (_ for _ in ()).throw(D6VariableRuntimeError()),
         )
         if context["version"] == 3:
-            _configure_d6_d5_checkpoint_provider(adapter, checkpoint_context_json, context)
+            _configure_d6_d5_checkpoint_provider(
+                adapter,
+                checkpoint_context_json,
+                context,
+                agent_action_handler,
+            )
     except D6VariableRuntimeError:
         raise
     except Exception:

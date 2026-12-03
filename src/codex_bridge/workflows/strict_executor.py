@@ -674,7 +674,7 @@ def _d5_checkpoint_body(
                 strict_variable_runtime=adapter,
                 _strict_contract_override=adapter.compiled_contract,
                 _structured_loop_plan=plan,
-                _allow_d6_calls=True,
+                _allow_d6_calls=adapter_override is not None,
             )
             rewritten = interpreter._rewrite_d5_value(
                 node_id,
