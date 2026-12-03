@@ -45,7 +45,11 @@ from .interpreter import (
 )
 from .strict_definitions import StrictDefinitionRevision
 from .strict_variables import _is_symlink_or_junction
-from .structured_loops import StructuredLoopError, compile_structured_loop_plan
+from .structured_loops import (
+    StructuredLoopError,
+    StructuredLoopPlan,
+    compile_structured_loop_plan,
+)
 from .task_tree import TaskTreeClassificationError, classify_task_tree
 
 
@@ -138,12 +142,17 @@ def _verify_i3a_graph(snapshot: D6VerifiedPinnedSnapshotV1) -> None:
                 raise D6NativeExecutionError()
             classification = classify_task_tree(revision.definition, strict_contract=True)
             if any(
-                call.target not in {"codexbridge-workflow", "codexbridge-variable"}
+                call.target
+                not in {
+                    "codexbridge-workflow",
+                    "codexbridge-variable",
+                    "codexbridge-loop-control",
+                }
                 for call in classification.calls
             ):
                 raise D6NativeExecutionError()
             plan = compile_structured_loop_plan(revision.definition, strict_contract=contract)
-            if plan.is_d5_revision:
+            if plan.agent_calls:
                 raise D6NativeExecutionError()
     except D6NativeExecutionError:
         raise
@@ -717,11 +726,19 @@ def _execute_d6_native_root_body(
         contract = revision.contract
         if type(contract) is not CompiledContract:
             raise D6NativeExecutionError()
+        compiled_plan = compile_structured_loop_plan(
+            revision.definition,
+            strict_contract=contract,
+        )
+        scope_plan: StructuredLoopPlan | None = (
+            compiled_plan if compiled_plan.is_d5_revision else None
+        )
         execution_identity = _root_execution_identity(revision, manifest)
         variable_runtime = open_d6_root_variable_runtime(
             snapshot,
             revision,
             execution_identity,
+            scope_plan=scope_plan,
         )
         configure_d6_variable_durable_hooks(
             variable_runtime.runtime_adapter,
@@ -745,6 +762,7 @@ def _execute_d6_native_root_body(
             max_live_codex_jobs=manifest.max_live_codex_jobs,
             strict_variable_runtime=variable_runtime.runtime_adapter,
             _strict_contract_override=contract,
+            _structured_loop_plan=scope_plan,
             _d6_child_call_handler=handlers[0],
             _d6_pure_action_handler=handlers[1],
         )
@@ -809,6 +827,7 @@ def execute_d6_native_child_workflow(
         contract = revision.contract
         if type(contract) is not CompiledContract:
             raise D6NativeExecutionError()
+        scope_plan = prepared.variable_runtime.runtime_adapter._scope_plan
         handlers = _make_runtime_handlers(
             root_directory=str(root),
             manifest_json=manifest_json,
@@ -830,6 +849,7 @@ def execute_d6_native_child_workflow(
             max_tasks=snapshot.context.manifest.max_tasks,
             max_live_codex_jobs=binding.child_max_live_codex_jobs,
             strict_variable_runtime=prepared.variable_runtime.runtime_adapter,
+            _structured_loop_plan=scope_plan,
             _d6_child_call_handler=handlers[0],
             _d6_pure_action_handler=handlers[1],
         )

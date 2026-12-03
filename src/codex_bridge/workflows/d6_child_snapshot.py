@@ -187,6 +187,145 @@ class D6PinnedRevisionSnapshot:
         )
 
     @classmethod
+    def read_exact_revision_for_checkpoint(
+        cls,
+        root_run_directory: Path,
+        checkpoint_identity: Mapping[str, object],
+    ) -> StrictDefinitionRevision:
+        """Read one graph-bound revision without rebuilding the complete graph."""
+        try:
+            if type(checkpoint_identity) is not dict:
+                raise D6PinnedSnapshotError("D6 checkpoint identity is invalid")
+            definition_id = checkpoint_identity.get("definition_id")
+            revision_number = checkpoint_identity.get("definition_revision")
+            if (
+                type(definition_id) is not str
+                or type(revision_number) is not int
+                or revision_number < 1
+                or type(checkpoint_identity.get("graph_sha256")) is not str
+            ):
+                raise D6PinnedSnapshotError("D6 checkpoint identity is invalid")
+            if str(uuid.UUID(definition_id)) != definition_id:
+                raise D6PinnedSnapshotError("D6 checkpoint identity is invalid")
+
+            root = Path(root_run_directory).expanduser()
+            if _is_symlink_or_junction(root):
+                raise D6PinnedSnapshotError("D6 checkpoint root is unsafe")
+            root = root.resolve(strict=True)
+            snapshot = root / _SNAPSHOT_DIRECTORY
+            pinned = snapshot / _PINNED_DIRECTORY
+            definition_directory = pinned / definition_id
+            revision_directory = definition_directory / str(revision_number)
+            directories = (snapshot, pinned, definition_directory, revision_directory)
+            parents = (root, snapshot, pinned, definition_directory)
+            for directory, parent in zip(directories, parents, strict=True):
+                if (
+                    _is_symlink_or_junction(directory)
+                    or not directory.is_dir()
+                    or directory.resolve(strict=True).parent != parent.resolve(strict=True)
+                ):
+                    raise D6PinnedSnapshotError("D6 checkpoint revision path is unsafe")
+
+            graph_limit = (
+                MAX_CHILD_WORKFLOW_GRAPH_NODES * _MAX_WORKFLOW_BYTES
+                + MAX_CHILD_WORKFLOW_GRAPH_EDGES * 256
+            )
+            graph_bytes = _read_regular_file(snapshot / _GRAPH_FILENAME, graph_limit)
+            graph = parse_strict_json(graph_bytes)
+            if (
+                type(graph) is not dict
+                or set(graph) != {"version", "root", "nodes", "edges", "requires_agent"}
+                or graph.get("version") != 1
+                or type(graph.get("nodes")) is not list
+                or canonical_json(graph).encode("utf-8") != graph_bytes
+                or sha256_json(
+                    {
+                        "domain": "codexbridge-child-workflow-graph-v1",
+                        "graph": graph,
+                    }
+                )
+                != checkpoint_identity["graph_sha256"]
+            ):
+                raise D6PinnedSnapshotError("D6 checkpoint graph is invalid")
+            node_fields = {
+                "definition_id",
+                "revision",
+                "source_sha256",
+                "canonical_sha256",
+                "contract_version",
+                "contract_sha256",
+                "binding_digest",
+                "max_live_codex_jobs",
+                "local_capability",
+            }
+            matches = [
+                node
+                for node in graph["nodes"]
+                if type(node) is dict
+                and node.get("definition_id") == definition_id
+                and type(node.get("revision")) is int
+                and node.get("revision") == revision_number
+            ]
+            if len(matches) != 1 or set(matches[0]) != node_fields:
+                raise D6PinnedSnapshotError("D6 checkpoint graph node is invalid")
+            node = matches[0]
+            expected_fields = (
+                ("source_sha256", "source_sha256"),
+                ("canonical_sha256", "canonical_sha256"),
+                ("contract_sha256", "contract_sha256"),
+                ("binding_digest", "binding_digest"),
+            )
+            if any(
+                type(checkpoint_identity.get(identity_field)) is not str
+                or node[node_field] != checkpoint_identity[identity_field]
+                for node_field, identity_field in expected_fields
+            ):
+                raise D6PinnedSnapshotError("D6 checkpoint graph identity mismatch")
+
+            source_bytes = _read_regular_file(
+                revision_directory / _WORKFLOW_FILENAME,
+                _MAX_WORKFLOW_BYTES,
+            )
+            contract_bytes = _read_regular_file(
+                revision_directory / _CONTRACT_FILENAME,
+                MAX_CONTRACT_BYTES,
+            )
+            metadata_bytes = _read_regular_file(
+                revision_directory / _REVISION_METADATA_FILENAME,
+                1024,
+            )
+            metadata = parse_strict_json(metadata_bytes)
+            if (
+                type(metadata) is not dict
+                or set(metadata) != {"created_at"}
+                or type(metadata["created_at"]) is not str
+                or canonical_json(metadata).encode("utf-8") != metadata_bytes
+            ):
+                raise D6PinnedSnapshotError("D6 checkpoint revision metadata is invalid")
+            revision = _revision_from_payload(
+                definition_id=definition_id,
+                revision=revision_number,
+                source_text=source_bytes.decode("utf-8", errors="strict"),
+                contract_text=contract_bytes.decode("utf-8", errors="strict"),
+                source_sha256=node["source_sha256"],
+                canonical_sha256=node["canonical_sha256"],
+                max_live_codex_jobs=node["max_live_codex_jobs"],
+                created_at=metadata["created_at"],
+            )
+            if (
+                revision.contract is None
+                or revision.contract.contract_version != node["contract_version"]
+                or revision.contract_sha256 != node["contract_sha256"]
+                or revision.binding_digest != node["binding_digest"]
+            ):
+                raise D6PinnedSnapshotError("D6 checkpoint revision binding mismatch")
+            return revision
+        except D6PinnedSnapshotError:
+            raise
+        except Exception:
+            raise D6PinnedSnapshotError("D6 checkpoint revision is invalid") from None
+
+    @classmethod
     def reopen_from_binding(
         cls,
         root_run_directory: Path,

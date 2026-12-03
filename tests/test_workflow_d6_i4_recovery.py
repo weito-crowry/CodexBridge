@@ -183,7 +183,7 @@ def test_child_mutation_is_idempotent_after_pending_workflow_crash(tmp_path: Pat
 
 
 def test_child_success_before_receipt_recovers_same_invocation(tmp_path: Path) -> None:
-    _run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+    run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
         tmp_path / "run", root_items=["alpha"]
     )
     root = Path(root_text)
@@ -197,8 +197,22 @@ def test_child_success_before_receipt_recovers_same_invocation(tmp_path: Path) -
     assert len(before_bindings) == 2
     assert len(before_receipts) == 0
     assert len(before_dbos) == 3
-    successful_child = next(row for row in before_dbos if row[0] != root_workflow_id)
-    assert successful_child[1] == "SUCCESS"
+    root_child_binding = next(
+        item for item in before_bindings if item["parent_execution_id"] == run_id
+    )
+    grandchild_binding = next(
+        item
+        for item in before_bindings
+        if item["parent_execution_id"] == root_child_binding["child_execution_id"]
+    )
+    dbos_by_id = {row[0]: row for row in before_dbos}
+    assert dbos_by_id[root_workflow_id][1] == "PENDING"
+    assert dbos_by_id[root_child_binding["child_workflow_id"]][1] == "PENDING"
+    assert dbos_by_id[grandchild_binding["child_workflow_id"]][1] == "SUCCESS"
+    assert (
+        dbos_by_id[grandchild_binding["child_workflow_id"]][2]
+        == root_child_binding["child_workflow_id"]
+    )
     with sqlite3.connect(root / "dbos.sqlite") as connection:
         joins = connection.execute(
             "SELECT count(*) FROM operation_outputs WHERE function_name='DBOS.getResult'"

@@ -17,7 +17,11 @@ from .contracts import (
     parse_strict_json,
     sha256_json,
 )
-from .d6_child_snapshot import D6VerifiedPinnedSnapshotV1
+from .d6_child_snapshot import (
+    D6PinnedRevisionSnapshot,
+    D6PinnedSnapshotError,
+    D6VerifiedPinnedSnapshotV1,
+)
 from .strict_definitions import StrictDefinitionRevision
 from .strict_manifest import _parse_manifest_timestamp
 from .strict_variable_mutations import StrictWorkflowVariableMutationStore
@@ -27,6 +31,7 @@ from .strict_variables import (
     _format_utc_timestamp,
     _is_symlink_or_junction,
 )
+from .structured_loops import StructuredLoopError, StructuredLoopPlan, compile_structured_loop_plan
 
 _VARIABLES_FILENAME = "variables.sqlite"
 _VARIABLE_STORE_SCHEMA_VERSION = 1
@@ -47,7 +52,17 @@ class D6WorkflowVariableRuntimeAdapter(StrictWorkflowVariableRuntimeAdapter):
         try:
             if type(checkpoint_identity) is not dict:
                 raise D6VariableRuntimeError()
+            max_tasks = kwargs.pop("d6_max_tasks", None)
+            max_live_codex_jobs = kwargs.pop("d6_max_live_codex_jobs", None)
+            if max_tasks is not None and (type(max_tasks) is not int or max_tasks < 1):
+                raise D6VariableRuntimeError()
+            if max_live_codex_jobs is not None and (
+                type(max_live_codex_jobs) is not int or max_live_codex_jobs not in {1, 2, 3}
+            ):
+                raise D6VariableRuntimeError()
             self._d6_checkpoint_identity_json = canonical_json(checkpoint_identity)
+            self._d6_max_tasks = max_tasks
+            self._d6_max_live_codex_jobs = max_live_codex_jobs
             super().__init__(*args, **kwargs)
         except D6VariableRuntimeError:
             raise
@@ -60,6 +75,16 @@ class D6WorkflowVariableRuntimeAdapter(StrictWorkflowVariableRuntimeAdapter):
         if type(value) is not dict:
             raise D6VariableRuntimeError()
         return copy.deepcopy(value)
+
+    @property
+    def max_tasks(self) -> int:
+        value = self._d6_max_tasks
+        return super().max_tasks if value is None else value
+
+    @property
+    def max_live_codex_jobs(self) -> int:
+        value = self._d6_max_live_codex_jobs
+        return super().max_live_codex_jobs if value is None else value
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -77,6 +102,9 @@ def d6_variable_checkpoint_context_json(
     binding: StrictWorkflowRunBindingInput,
     contract: CompiledContract,
     checkpoint_identity: dict[str, Any],
+    d5_plan_sha256: str | None = None,
+    max_tasks: int | None = None,
+    max_live_codex_jobs: int | None = None,
 ) -> str:
     """Serialize only the verified scope inputs needed to reopen an I3-B step."""
     try:
@@ -105,15 +133,29 @@ def d6_variable_checkpoint_context_json(
             "run_format_version": binding.run_format_version,
             "store_schema_version": binding.store_schema_version,
         }
-        return canonical_json(
-            {
-                "version": _VARIABLE_CHECKPOINT_VERSION,
-                "root_directory": str(root_directory.resolve(strict=True)),
-                "checkpoint_identity": checkpoint_identity,
-                "store_binding": store_binding,
-                "contract_json": contract.contract_json_canonical,
-            }
-        )
+        context: dict[str, Any] = {
+            "version": 2 if d5_plan_sha256 is not None else _VARIABLE_CHECKPOINT_VERSION,
+            "root_directory": str(root_directory.resolve(strict=True)),
+            "checkpoint_identity": checkpoint_identity,
+            "store_binding": store_binding,
+            "contract_json": contract.contract_json_canonical,
+        }
+        if d5_plan_sha256 is not None:
+            if (
+                type(d5_plan_sha256) is not str
+                or len(d5_plan_sha256) != 64
+                or any(character not in "0123456789abcdef" for character in d5_plan_sha256)
+                or type(max_tasks) is not int
+                or max_tasks < 1
+                or type(max_live_codex_jobs) is not int
+                or max_live_codex_jobs not in {1, 2, 3}
+            ):
+                raise D6VariableRuntimeError()
+            context["version"] = 3
+            context["d5_plan_sha256"] = d5_plan_sha256
+            context["max_tasks"] = max_tasks
+            context["max_live_codex_jobs"] = max_live_codex_jobs
+        return canonical_json(context)
     except D6VariableRuntimeError:
         raise
     except Exception:
@@ -124,12 +166,21 @@ def open_d6_root_variable_runtime(
     snapshot: D6VerifiedPinnedSnapshotV1,
     revision: StrictDefinitionRevision,
     checkpoint_identity: dict[str, Any],
+    scope_plan: StructuredLoopPlan | None = None,
 ) -> D6VariableRuntimeContextV1:
     """Open, never initialize, the root's explicitly prepared D1 variable store."""
     try:
         context = snapshot.context
         manifest = context.manifest
         contract = revision.contract
+        compiled_plan = compile_structured_loop_plan(
+            revision.definition,
+            strict_contract=contract,
+        )
+        expected_scope_plan = compiled_plan if compiled_plan.is_d5_revision else None
+        if scope_plan is not None and scope_plan != expected_scope_plan:
+            raise D6VariableRuntimeError()
+        scope_plan = expected_scope_plan
         root_path = snapshot.directory.parent
         if _is_symlink_or_junction(root_path):
             raise D6VariableRuntimeError()
@@ -183,13 +234,24 @@ def open_d6_root_variable_runtime(
             store,
             normalized_input=snapshot.root_input,
             pinned_definition=revision.definition,
+            scope_plan=scope_plan,
             checkpoint_identity=checkpoint_identity,
+            d6_max_tasks=manifest.max_tasks,
+            d6_max_live_codex_jobs=manifest.max_live_codex_jobs,
         )
+        plan_sha256 = None
+        if scope_plan is not None:
+            from .strict_executor import _d5_plan_sha256
+
+            plan_sha256 = _d5_plan_sha256(adapter)
         durable_context = d6_variable_checkpoint_context_json(
             root_directory=root_directory,
             binding=binding,
             contract=contract,
             checkpoint_identity=checkpoint_identity,
+            d5_plan_sha256=plan_sha256,
+            max_tasks=manifest.max_tasks if scope_plan is not None else None,
+            max_live_codex_jobs=(manifest.max_live_codex_jobs if scope_plan is not None else None),
         )
         return D6VariableRuntimeContextV1(adapter, durable_context)
     except D6VariableRuntimeError:
@@ -216,6 +278,202 @@ def _prepare_step(name: str) -> Any:
 @cache
 def _apply_step(name: str) -> Any:
     return DBOS.step(name=name)(_apply_step_body)
+
+
+@cache
+def _d5_checkpoint_step(name: str) -> Any:
+    return DBOS.step(name=name)(_d5_checkpoint_step_body)
+
+
+def _configure_d6_d5_checkpoint_provider(
+    adapter: D6WorkflowVariableRuntimeAdapter,
+    checkpoint_context_json: str,
+    context: dict[str, Any],
+) -> None:
+    try:
+        from .strict_executor import (
+            _d5_checkpoint_identity,
+            _d5_plan_sha256,
+            _execute_d5_scoped_mutation,
+            _run_d5_checkpoint_step,
+        )
+
+        identity = context["checkpoint_identity"]
+        plan_sha256 = context["d5_plan_sha256"]
+        if (
+            adapter._scope_plan is None
+            or not adapter._scope_plan.is_d5_revision
+            or _d5_plan_sha256(adapter) != plan_sha256
+        ):
+            raise D6VariableRuntimeError()
+
+        def checkpoint_runner(
+            action: str,
+            action_identity: str,
+            payload: dict[str, Any],
+            payload_sha256: str,
+        ) -> Any:
+            step_identity = {
+                "binding_identity": identity,
+                "plan_sha256": plan_sha256,
+                "action_identity": action_identity,
+            }
+            step_name = _step_name("d5-checkpoint", step_identity)
+            return _d5_checkpoint_step(step_name)(
+                checkpoint_context_json,
+                identity,
+                plan_sha256,
+                action,
+                action_identity,
+                payload,
+                payload_sha256,
+            )
+
+        def run_checkpoint(action: str, payload: dict[str, Any]) -> Any:
+            return _run_d5_checkpoint_step(
+                context["root_directory"],
+                identity["run_id"],
+                [],
+                identity,
+                plan_sha256,
+                action,
+                payload,
+                checkpoint_runner=checkpoint_runner,
+            )
+
+        def scoped_checkpoint_runner(action: str, payload: dict[str, Any]) -> Any:
+            return checkpoint_runner(
+                action,
+                _d5_checkpoint_identity(action, payload),
+                payload,
+                sha256_json(payload),
+            )
+
+        def provider(action: str, *arguments: Any) -> Any:
+            if action == "scoped_projection":
+                phase, node_id, vector = arguments
+                payload = {
+                    "phase": phase,
+                    "node_id": node_id,
+                    "iteration_vector": list(vector),
+                }
+            elif action in {"frame_enter", "frame_close"}:
+                node_id, frame_kind, phase, vector = arguments
+                payload = {
+                    "node_id": node_id,
+                    "frame_kind": frame_kind,
+                    "phase": phase,
+                    "iteration_vector": list(vector),
+                }
+            elif action == "loop_entry":
+                node_id, vector, input_data, variables = arguments
+                payload = {
+                    "node_id": node_id,
+                    "iteration_vector": list(vector),
+                    "input": input_data,
+                    "variables": variables,
+                }
+            elif action == "condition":
+                phase, node_id, vector, input_data, variables = arguments
+                payload = {
+                    "phase": phase,
+                    "node_id": node_id,
+                    "iteration_vector": list(vector),
+                    "input": input_data,
+                    "variables": variables,
+                }
+            elif action in {"iteration_start", "iteration_end", "loop_exit"}:
+                node_id, vector, *details = arguments
+                payload = {"node_id": node_id, "iteration_vector": list(vector)}
+                if action != "iteration_start":
+                    result, control, target = details
+                    payload.update(
+                        {
+                            "result": result,
+                            "control": control,
+                            "target_loop_pointer": target,
+                        }
+                    )
+            elif action == "task_action":
+                (
+                    task_identity,
+                    task_name,
+                    operation,
+                    task_spec,
+                    input_data,
+                    variables,
+                    node_id,
+                    vector,
+                ) = arguments
+                payload = {
+                    "task_identity": task_identity,
+                    "task_name": task_name,
+                    "operation": operation,
+                    "task_spec": task_spec,
+                    "input": input_data,
+                    "variables": variables,
+                    "node_id": node_id,
+                    "iteration_vector": list(vector),
+                }
+            elif action == "scoped_mutation":
+                arguments_value, node_id, phase, vector = arguments
+                return _execute_d5_scoped_mutation(
+                    adapter,
+                    state_root=context["root_directory"],
+                    run_id=identity["run_id"],
+                    roots=[],
+                    identity=identity,
+                    plan_sha256=plan_sha256,
+                    arguments=arguments_value,
+                    node_id=node_id,
+                    phase=phase,
+                    iteration_vector=tuple(vector),
+                    checkpoint_runner=scoped_checkpoint_runner,
+                )
+            else:
+                raise D6VariableRuntimeError()
+            return run_checkpoint(action, payload)
+
+        adapter.configure_d5_checkpoint_provider(provider)
+    except D6VariableRuntimeError:
+        raise
+    except Exception:
+        raise D6VariableRuntimeError() from None
+
+
+def _d5_checkpoint_step_body(
+    checkpoint_context_json: str,
+    expected_identity: dict[str, Any],
+    expected_plan_sha256: str,
+    action: str,
+    action_identity: str,
+    payload: dict[str, Any],
+    payload_sha256: str,
+) -> dict[str, Any]:
+    try:
+        context = _parse_checkpoint_context(checkpoint_context_json)
+        if (
+            context["version"] != 3
+            or context["d5_plan_sha256"] != expected_plan_sha256
+            or canonical_json(context["checkpoint_identity"]) != canonical_json(expected_identity)
+        ):
+            raise D6VariableRuntimeError()
+        adapter, _store = _open_step_runtime(context)
+        from .strict_executor import _execute_d5_checkpoint_for_verified_adapter
+
+        return _execute_d5_checkpoint_for_verified_adapter(
+            adapter,
+            expected_identity,
+            expected_plan_sha256,
+            action,
+            action_identity,
+            payload,
+            payload_sha256,
+        )
+    except D6VariableRuntimeError:
+        raise
+    except Exception:
+        raise D6VariableRuntimeError() from None
 
 
 def configure_d6_variable_durable_hooks(
@@ -331,6 +589,8 @@ def configure_d6_variable_durable_hooks(
             apply_provider=apply_provider,
             task_provider=lambda *_args: (_ for _ in ()).throw(D6VariableRuntimeError()),
         )
+        if context["version"] == 3:
+            _configure_d6_d5_checkpoint_provider(adapter, checkpoint_context_json, context)
     except D6VariableRuntimeError:
         raise
     except Exception:
@@ -440,16 +700,43 @@ def _apply_step_body(
 
 def _parse_checkpoint_context(payload: str) -> dict[str, Any]:
     value = parse_strict_json(payload)
+    expected_fields = {
+        "version",
+        "root_directory",
+        "checkpoint_identity",
+        "store_binding",
+        "contract_json",
+    }
+    if type(value) is dict and value.get("version") == 2:
+        expected_fields.add("d5_plan_sha256")
+    if type(value) is dict and value.get("version") == 3:
+        expected_fields.update({"d5_plan_sha256", "max_tasks", "max_live_codex_jobs"})
     if (
         type(value) is not dict
-        or set(value)
-        != {"version", "root_directory", "checkpoint_identity", "store_binding", "contract_json"}
+        or set(value) != expected_fields
         or type(value["version"]) is not int
-        or value["version"] != _VARIABLE_CHECKPOINT_VERSION
+        or value["version"] not in {_VARIABLE_CHECKPOINT_VERSION, 2, 3}
         or type(value["root_directory"]) is not str
         or type(value["checkpoint_identity"]) is not dict
         or type(value["store_binding"]) is not dict
         or type(value["contract_json"]) is not str
+        or (
+            value["version"] in {2, 3}
+            and (
+                type(value["d5_plan_sha256"]) is not str
+                or len(value["d5_plan_sha256"]) != 64
+                or any(character not in "0123456789abcdef" for character in value["d5_plan_sha256"])
+            )
+        )
+        or (
+            value["version"] == 3
+            and (
+                type(value["max_tasks"]) is not int
+                or value["max_tasks"] < 1
+                or type(value["max_live_codex_jobs"]) is not int
+                or value["max_live_codex_jobs"] not in {1, 2, 3}
+            )
+        )
         or canonical_json(value) != payload
     ):
         raise D6VariableRuntimeError()
@@ -539,12 +826,52 @@ def _open_step_runtime(
         store_schema_version=binding_data["store_schema_version"],
     )
     store = StrictWorkflowVariableMutationStore(directory, binding, contract)
+    pinned_definition = None
+    scope_plan = None
+    if context["version"] in {2, 3}:
+        try:
+            revision = D6PinnedRevisionSnapshot.read_exact_revision_for_checkpoint(
+                root,
+                identity,
+            )
+            if (
+                revision.contract is None
+                or revision.contract.contract_sha256 != contract.contract_sha256
+                or revision.contract_json_canonical != contract.contract_json_canonical
+                or revision.binding_digest != binding.binding_digest
+                or (
+                    context["version"] == 3
+                    and revision.max_live_codex_jobs != context["max_live_codex_jobs"]
+                )
+            ):
+                raise D6VariableRuntimeError()
+            compiled_plan = compile_structured_loop_plan(
+                revision.definition,
+                strict_contract=contract,
+            )
+            if not compiled_plan.is_d5_revision:
+                raise D6VariableRuntimeError()
+            pinned_definition = revision.definition
+            scope_plan = compiled_plan
+        except (D6PinnedSnapshotError, StructuredLoopError):
+            raise D6VariableRuntimeError() from None
     adapter = D6WorkflowVariableRuntimeAdapter(
         directory,
         contract,
         store,
+        pinned_definition=pinned_definition,
+        scope_plan=scope_plan,
         checkpoint_identity=identity,
+        d6_max_tasks=(context["max_tasks"] if context["version"] == 3 else None),
+        d6_max_live_codex_jobs=(
+            context["max_live_codex_jobs"] if context["version"] == 3 else None
+        ),
     )
+    if scope_plan is not None:
+        from .strict_executor import _d5_plan_sha256
+
+        if _d5_plan_sha256(adapter) != context["d5_plan_sha256"]:
+            raise D6VariableRuntimeError()
     return adapter, store
 
 

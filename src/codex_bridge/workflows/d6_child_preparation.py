@@ -207,6 +207,8 @@ class D6ChildVariableRuntimeV1:
                 pinned_definition=revision.definition,
                 scope_plan=scope_plan,
                 checkpoint_identity=identity,
+                d6_max_tasks=snapshot.context.manifest.max_tasks,
+                d6_max_live_codex_jobs=binding.child_max_live_codex_jobs,
             )
             self._snapshot = snapshot
             self._ledger = ledger
@@ -230,11 +232,23 @@ class D6ChildVariableRuntimeV1:
     @property
     def checkpoint_context_json(self) -> str:
         try:
+            plan_sha256 = None
+            if self.runtime_adapter._scope_plan is not None:
+                from .strict_executor import _d5_plan_sha256
+
+                plan_sha256 = _d5_plan_sha256(self.runtime_adapter)
             return d6_variable_checkpoint_context_json(
                 root_directory=self._snapshot.directory.parent,
                 binding=_variable_binding(self._binding, self._created_at),
                 contract=self._contract,
                 checkpoint_identity=self.checkpoint_identity,
+                d5_plan_sha256=plan_sha256,
+                max_tasks=self._snapshot.context.manifest.max_tasks
+                if plan_sha256 is not None
+                else None,
+                max_live_codex_jobs=self._binding.child_max_live_codex_jobs
+                if plan_sha256 is not None
+                else None,
             )
         except Exception:
             raise D6ChildPreparationError() from None
@@ -363,6 +377,13 @@ class D6ChildWorkflowPreparer:
             child_contract = child_revision.contract
             if type(child_contract) is not CompiledContract:
                 raise D6ChildPreparationError()
+            from .structured_loops import compile_structured_loop_plan
+
+            parent_plan = compile_structured_loop_plan(
+                parent_revision.definition,
+                strict_contract=parent_revision.contract,
+            )
+            d5_parent_plan = parent_plan if parent_plan.is_d5_revision else None
             parent_eval_sha256 = sha256_json(raw_data)
             jq_variables_sha256 = sha256_json(raw_variables)
             if type(self._ledger) is ChildInvocationLedgerV2:
@@ -405,6 +426,9 @@ class D6ChildWorkflowPreparer:
                 raw_data,
                 raw_variables,
                 parent_revision.contract,
+                plan=d5_parent_plan,
+                node_pointer=node_pointer,
+                variable_names=frozenset(raw_variables),
             )
             if type(raw_child_input) is not dict:
                 raise D6ChildPreparationError()
@@ -752,18 +776,40 @@ def _evaluate_child_input(
     data: object,
     variables: dict[str, Any],
     contract: CompiledContract | None,
+    *,
+    plan: Any | None = None,
+    node_pointer: str | None = None,
+    variable_names: frozenset[str] = frozenset(),
 ) -> Any:
     if contract is None:
         raise D6ChildPreparationError()
-    if type(template) is str:
-        result = evaluate_jq_single_result(
-            template,
+
+    def evaluate(value: str) -> Any:
+        expression = value
+        if plan is not None and node_pointer is not None:
+            if not value.startswith("${") or not value.endswith("}"):
+                raise D6ChildPreparationError()
+            from .structured_loops import rewrite_structured_loop_expression
+
+            rewritten = rewrite_structured_loop_expression(
+                plan,
+                contract,
+                node_pointer,
+                "operation",
+                value,
+                variable_names=variable_names,
+            )
+            expression = "${" + rewritten + "}"
+        return evaluate_jq_single_result(
+            expression,
             data,
             variables,
-            strict_contract=contract,
+            strict_contract=(contract if plan is None or node_pointer is None else None),
             strict_error_boundary=True,
         )
-        return _detached_json(result)
+
+    if type(template) is str:
+        return _detached_json(evaluate(template))
     if type(template) is not dict:
         raise D6ChildPreparationError()
 
@@ -772,14 +818,7 @@ def _evaluate_child_input(
             expression = _optional_expression(value, "child_input")
             if expression is None:
                 return value
-            result = evaluate_jq_single_result(
-                value,
-                data,
-                variables,
-                strict_contract=contract,
-                strict_error_boundary=True,
-            )
-            return _detached_json(result)
+            return _detached_json(evaluate(value))
         if type(value) is dict:
             if any(type(key) is not str for key in value):
                 raise D6ChildPreparationError()
@@ -913,6 +952,7 @@ def _child_checkpoint_identity(binding: ChildInvocationBindingV1) -> dict[str, A
         "definition_id": binding.child_definition_id,
         "definition_revision": binding.child_definition_revision,
         "source_sha256": binding.child_source_sha256,
+        "canonical_sha256": binding.child_canonical_sha256,
         "contract_sha256": binding.child_contract_sha256,
         "binding_digest": binding.child_definition_binding_digest,
         "normalized_input_sha256": binding.normalized_input_sha256,

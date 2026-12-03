@@ -197,6 +197,45 @@ def test_private_validator_builds_escaped_edges_and_keeps_public_validator_close
         validate_workflow(root.definition, strict_contract=root.contract)
 
 
+def test_private_validator_accepts_d5_loop_call_without_opening_public_validator() -> None:
+    root = _revision(
+        ROOT_ID,
+        _definition(
+            [
+                {
+                    "each-item": {
+                        "metadata": {"codexbridge-loop": {"version": 1, "mode": "for"}},
+                        "for": {
+                            "in": '${ ["one"] }',
+                            "each": "item",
+                            "at": "index",
+                        },
+                        "do": [
+                            _child_task(
+                                "child",
+                                ALPHA_ID,
+                                input_value={"item": "${ $item }"},
+                            )
+                        ],
+                    }
+                }
+            ],
+            name="d5-parent",
+        ),
+    )
+    child = _revision(
+        ALPHA_ID,
+        _definition([{"done": {"set": {"ok": True}}}], name="child"),
+    )
+
+    plan, _calls = _compile(root, {(ALPHA_ID, 1): child})
+
+    assert [edge.node_pointer for edge in plan.edges] == ["/do/0/each-item/do/0/child"]
+    assert plan.requires_agent is False
+    with pytest.raises(OwsError):
+        validate_workflow(root.definition, strict_contract=root.contract)
+
+
 def test_static_dag_resolves_shared_revision_once_and_serializes_deterministically() -> None:
     root = _revision(
         ROOT_ID,
@@ -348,7 +387,9 @@ def test_cycles_missing_mismatched_and_legacy_revisions_are_rejected() -> None:
         _compile(root, {(ALPHA_ID, 1): legacy})
 
 
-def test_child_free_d5_leaf_is_valid_but_d5_caller_is_not_yet_supported() -> None:
+def test_d5_caller_is_valid_only_in_private_graph_path_and_checks_loop_scope() -> None:
+    from codex_bridge.workflows.child_workflow_graph import validate_d6_definition
+
     d5_tasks = [
         {
             "watch": {
@@ -368,6 +409,17 @@ def test_child_free_d5_leaf_is_valid_but_d5_caller_is_not_yet_supported() -> Non
     child_free, _ = _compile(leaf, {})
     assert len(child_free.nodes) == 1
 
+    d5_contract = _contract()
+    d5_contract["variables"] = [
+        {
+            "declaration_id": "loop-count",
+            "name": "loop-count",
+            "owner_scope": "/do/0/watch",
+            "value_schema": {"type": "integer"},
+            "sensitivity": "public",
+            "initial": 0,
+        }
+    ]
     d5_caller = _revision(
         ROOT_ID,
         _definition(
@@ -382,15 +434,56 @@ def test_child_free_d5_leaf_is_valid_but_d5_caller_is_not_yet_supported() -> Non
                                 "max_iterations": 2,
                             }
                         },
-                        "do": [_child_task("child", ALPHA_ID)],
+                        "do": [
+                            _child_task(
+                                "child",
+                                ALPHA_ID,
+                                input_value={
+                                    "item": (
+                                        '${ if $cbvars.scopes["/do/0/watch"]'
+                                        '["loop-count"] == 1 then $index else $index end }'
+                                    )
+                                },
+                            )
+                        ],
                     }
                 }
             ],
             name="d5-caller",
         ),
+        contract_raw=d5_contract,
     )
-    with pytest.raises(ValueError, match="D5 revisions containing child calls"):
-        _compile(d5_caller, {(ALPHA_ID, 1): leaf})
+    valid_plan, _ = _compile(d5_caller, {(ALPHA_ID, 1): leaf})
+    assert [edge.node_pointer for edge in valid_plan.edges] == ["/do/0/watch/do/0/child"]
+    with pytest.raises(OwsError, match="unsupported call target 'codexbridge-workflow'"):
+        validate_workflow(d5_caller.definition, strict_contract=d5_caller.contract)
+
+    invalid_scope_definition = {
+        **d5_caller.definition,
+        "do": [
+            {
+                "watch": {
+                    **d5_caller.definition["do"][0]["watch"],
+                    "do": [
+                        _child_task(
+                            "child",
+                            ALPHA_ID,
+                            input_value={
+                                "item": ('${ $cbvars.scopes["/do/0/not-a-loop"]["loop-count"] }')
+                            },
+                        )
+                    ],
+                }
+            }
+        ],
+    }
+    invalid_scope_caller = _revision(
+        ROOT_ID,
+        invalid_scope_definition,
+        contract_raw=d5_contract,
+    )
+    with pytest.raises(ValueError):
+        validate_d6_definition(invalid_scope_caller, lambda _definition_id, _revision: leaf)
 
     d5_agent_leaf = _revision(
         ALPHA_ID,

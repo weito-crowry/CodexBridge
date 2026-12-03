@@ -289,6 +289,7 @@ def _validate_workflow(
                         codex_job_live=codex_job_live,
                         max_live_codex_jobs=max_live_codex_jobs,
                         strict_contract=validation_contract,
+                        _allow_d6_calls=_allow_d6_calls,
                     )
                     validate_official_schema(validation_view, schema_path=schema_path)
                 return
@@ -2062,6 +2063,7 @@ class Interpreter:
         _strict_contract_override: CompiledContract | None = None,
         _d6_child_call_handler: D6ChildCallHandler | None = None,
         _d6_pure_action_handler: D6PureActionHandler | None = None,
+        _allow_d6_calls: bool = False,
     ) -> None:
         strict_contract = (
             strict_variable_runtime.compiled_contract
@@ -2071,11 +2073,63 @@ class Interpreter:
         if _d6_child_call_handler is not None or _d6_pure_action_handler is not None:
             if strict_contract is None:
                 raise OwsError("D6 private execution requires a strict contract")
-            _validate_workflow_for_d6(
-                definition,
-                max_live_codex_jobs=max_live_codex_jobs,
-                strict_contract=strict_contract,
-            )
+            if _structured_loop_plan is None:
+                runtime_plan = (
+                    strict_variable_runtime._scope_plan
+                    if strict_variable_runtime is not None
+                    else None
+                )
+                if runtime_plan is not None and runtime_plan.is_d5_revision:
+                    raise OwsError("D6 D5 execution requires its verified loop plan")
+                _validate_workflow_for_d6(
+                    definition,
+                    max_live_codex_jobs=max_live_codex_jobs,
+                    strict_contract=strict_contract,
+                )
+            else:
+                from .structured_loops import (
+                    StructuredLoopError,
+                    compile_structured_loop_plan,
+                    normalize_structured_loop_validation_view,
+                )
+
+                try:
+                    compiled_plan = compile_structured_loop_plan(
+                        definition,
+                        strict_contract=strict_contract,
+                    )
+                except StructuredLoopError:
+                    raise OwsError("D6 D5 execution plan is invalid") from None
+                if (
+                    not compiled_plan.is_d5_revision
+                    or compiled_plan != _structured_loop_plan
+                    or (
+                        strict_variable_runtime is not None
+                        and strict_variable_runtime._scope_plan != compiled_plan
+                    )
+                ):
+                    raise OwsError("D6 D5 execution plan does not match its runtime")
+                validation_view, validation_contract = normalize_structured_loop_validation_view(
+                    definition,
+                    compiled_plan,
+                    strict_contract,
+                )
+                if compiled_plan.agent_calls:
+                    if max_live_codex_jobs != 1:
+                        raise OwsError("D6 D5 Agent validation requires its sentinel")
+                    _validate_d5_agent_validation_view(
+                        definition,
+                        compiled_plan,
+                        validation_view,
+                        strict_contract,
+                        validation_contract,
+                    )
+                else:
+                    _validate_workflow_for_d6(
+                        validation_view,
+                        max_live_codex_jobs=max_live_codex_jobs,
+                        strict_contract=validation_contract,
+                    )
         elif _structured_loop_plan is None:
             validate_workflow(
                 definition,
@@ -2122,12 +2176,19 @@ class Interpreter:
                     validation_contract,
                 )
             else:
-                validate_workflow(
-                    validation_view,
-                    codex_job_live=codex_job_live,
-                    max_live_codex_jobs=max_live_codex_jobs,
-                    strict_contract=validation_contract,
-                )
+                if _allow_d6_calls:
+                    _validate_workflow_for_d6(
+                        validation_view,
+                        max_live_codex_jobs=max_live_codex_jobs,
+                        strict_contract=validation_contract,
+                    )
+                else:
+                    validate_workflow(
+                        validation_view,
+                        codex_job_live=codex_job_live,
+                        max_live_codex_jobs=max_live_codex_jobs,
+                        strict_contract=validation_contract,
+                    )
         if strict_variable_runtime is not None:
             pinned = strict_variable_runtime.pinned_definition
             if pinned is None or canonical_json(definition) != canonical_json(pinned):
@@ -3247,12 +3308,17 @@ class Interpreter:
                 node_id,
                 iteration_vector,
             )
-        if self._d6_pure_action_handler is not None and operation in {
-            "do",
-            "set",
-            "for",
-            "switch",
-        }:
+        if (
+            self._d6_pure_action_handler is not None
+            and self._structured_loop_plan is None
+            and operation
+            in {
+                "do",
+                "set",
+                "for",
+                "switch",
+            }
+        ):
             return self._d6_pure_action_handler(
                 identity,
                 task_name,

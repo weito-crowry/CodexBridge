@@ -136,7 +136,7 @@ def validate_d6_definition(
             raise ChildWorkflowGraphError("codex-job and mock-job are unsupported in a D6 graph")
 
         try:
-            loop_plan = compile_structured_loop_plan(
+            compile_structured_loop_plan(
                 definition,
                 strict_contract=contract,
             )
@@ -145,11 +145,6 @@ def validate_d6_definition(
         has_child_calls = any(
             call.target == "codexbridge-workflow" for call in classification.calls
         )
-        if loop_plan.is_d5_revision and has_child_calls:
-            raise ChildWorkflowGraphError(
-                "D5 revisions containing child calls are not supported in I1-A"
-            )
-
         try:
             if has_child_calls:
                 _validate_workflow_for_d6(

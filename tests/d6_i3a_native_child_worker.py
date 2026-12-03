@@ -24,6 +24,7 @@ def _install_fault_injection(mode: str, marker_path: str) -> None:
         "recover-count-prepared",
         "start-crash-mutation",
         "start-crash-receipt",
+        "start-crash-after-receipt",
     }:
         return
     marker = Path(marker_path)
@@ -101,6 +102,25 @@ def _install_fault_injection(mode: str, marker_path: str) -> None:
             return invoke
 
         d6_native_executor._receipt_step = crash_before_receipt
+    elif mode == "start-crash-after-receipt":
+        original_factory = d6_native_executor._receipt_step
+        receipt_count = 0
+
+        def crash_after_receipt(step_name: str) -> Any:
+            step = original_factory(step_name)
+
+            def invoke(*args: Any, **kwargs: Any) -> Any:
+                nonlocal receipt_count
+                result = step(*args, **kwargs)
+                receipt_count += 1
+                if receipt_count == 2:
+                    marker.write_text("child-receipt-committed", encoding="ascii")
+                    os._exit(86)
+                return result
+
+            return invoke
+
+        d6_native_executor._receipt_step = crash_after_receipt
 
 
 def _read_bootstrap(path: Path) -> tuple[str, str]:
@@ -126,6 +146,7 @@ def _main() -> None:
             "start-crash-prepared",
             "start-crash-mutation",
             "start-crash-receipt",
+            "start-crash-after-receipt",
             "start-wrong-root-id",
         }:
             requested_root_id = manifest["workflow_id"]
