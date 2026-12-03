@@ -111,6 +111,12 @@ class _WorkflowContext:
 
 
 StepRunner = Callable[[str, str, str, dict[str, Any], Any, dict[str, Any]], Any]
+D6ChildCallHandler = Callable[
+    [str, str, dict[str, Any], Any, dict[str, Any], str, tuple[int, ...]], Any
+]
+D6PureActionHandler = Callable[
+    [str, str, str, dict[str, Any], Any, dict[str, Any], str, tuple[int, ...]], Any
+]
 
 
 def parse_workflow_text(text: str) -> dict[str, Any]:
@@ -2054,13 +2060,23 @@ class Interpreter:
         strict_variable_runtime: StrictWorkflowVariableRuntimeAdapter | None = None,
         _structured_loop_plan: Any | None = None,
         _strict_contract_override: CompiledContract | None = None,
+        _d6_child_call_handler: D6ChildCallHandler | None = None,
+        _d6_pure_action_handler: D6PureActionHandler | None = None,
     ) -> None:
         strict_contract = (
             strict_variable_runtime.compiled_contract
             if strict_variable_runtime is not None
             else _strict_contract_override
         )
-        if _structured_loop_plan is None:
+        if _d6_child_call_handler is not None or _d6_pure_action_handler is not None:
+            if strict_contract is None:
+                raise OwsError("D6 private execution requires a strict contract")
+            _validate_workflow_for_d6(
+                definition,
+                max_live_codex_jobs=max_live_codex_jobs,
+                strict_contract=strict_contract,
+            )
+        elif _structured_loop_plan is None:
             validate_workflow(
                 definition,
                 codex_job_live=codex_job_live,
@@ -2126,6 +2142,8 @@ class Interpreter:
         self.strict_variable_runtime = strict_variable_runtime
         self._structured_loop_plan = _structured_loop_plan
         self._strict_contract_override = _strict_contract_override
+        self._d6_child_call_handler = _d6_child_call_handler
+        self._d6_pure_action_handler = _d6_pure_action_handler
         self._d5_loops = (
             {loop.node_pointer: loop for loop in _structured_loop_plan.loops}
             if _structured_loop_plan is not None
@@ -3217,6 +3235,34 @@ class Interpreter:
         node_id: str,
         iteration_vector: tuple[int, ...],
     ) -> Any:
+        if operation == "call" and task_spec.get("call") == "codexbridge-workflow":
+            if self._d6_child_call_handler is None:
+                raise OwsError("codexbridge-workflow requires a verified D6 runtime")
+            return self._d6_child_call_handler(
+                identity,
+                task_name,
+                task_spec,
+                input_data,
+                variables,
+                node_id,
+                iteration_vector,
+            )
+        if self._d6_pure_action_handler is not None and operation in {
+            "do",
+            "set",
+            "for",
+            "switch",
+        }:
+            return self._d6_pure_action_handler(
+                identity,
+                task_name,
+                operation,
+                task_spec,
+                input_data,
+                variables,
+                node_id,
+                iteration_vector,
+            )
         if operation == "call" and task_spec.get("call") == "codexbridge-variable":
             if self.strict_variable_runtime is None:
                 raise OwsError("codexbridge-variable requires a verified strict runtime")

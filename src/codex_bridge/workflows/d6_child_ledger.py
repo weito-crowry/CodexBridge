@@ -296,6 +296,21 @@ class ChildInvocationLedgerV1:
             if created and not initialized:
                 _remove_owned_database(database, root)
 
+    def verify_root_binding_readonly(self) -> None:
+        """Verify the existing ledger schema and its root anchor without writing."""
+        try:
+            _root, database = self._database_path(required=True)
+            connection = _read_connection(database)
+            try:
+                self._verify_database(connection)
+                self._verify_root_binding(connection)
+            finally:
+                connection.close()
+        except D6ChildLedgerError:
+            raise
+        except Exception:
+            raise D6ChildLedgerUnavailable() from None
+
     def prepare_child(
         self,
         binding: ChildInvocationBindingV1,

@@ -6,8 +6,9 @@ import hashlib
 import os
 import shutil
 import tempfile
+import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ from .child_workflow_graph import (
     MAX_CHILD_WORKFLOW_GRAPH_EDGES,
     MAX_CHILD_WORKFLOW_GRAPH_NODES,
     WorkflowRevisionKey,
+    validate_d6_definition,
 )
 from .contracts import (
     MAX_CONTRACT_BYTES,
@@ -27,7 +29,9 @@ from .contracts import (
 )
 from .d6_child_bindings import (
     D6BindingError,
+    D6RootReservationAnchorV1,
     D6VerifiedRootContextV1,
+    parse_d6_root_manifest_v3,
     serialize_d6_child_graph_plan_v1,
     verify_d6_root_context,
 )
@@ -41,6 +45,7 @@ from .strict_manifest import (
     _MAX_WORKFLOW_BYTES,
     _parse_manifest_timestamp,
     _parse_workflow_source,
+    _validate_sha256,
 )
 from .strict_variables import _is_symlink_or_junction
 
@@ -180,6 +185,207 @@ class D6PinnedRevisionSnapshot:
             self._context,
             expected_input_json=expected_input_json,
         )
+
+    @classmethod
+    def reopen_from_binding(
+        cls,
+        root_run_directory: Path,
+        manifest_json: str,
+        anchor_json: str,
+    ) -> D6VerifiedPinnedSnapshotV1:
+        """Rebuild a verified root context from serialized DBOS workflow arguments."""
+        try:
+            if type(manifest_json) is not str or type(anchor_json) is not str:
+                raise D6PinnedSnapshotError("D6 root binding arguments are invalid")
+            manifest_bytes = manifest_json.encode("utf-8", errors="strict")
+            anchor_bytes = anchor_json.encode("utf-8", errors="strict")
+            manifest = parse_d6_root_manifest_v3(manifest_bytes)
+            anchor_value = parse_strict_json(anchor_bytes)
+            anchor_fields = {item.name for item in fields(D6RootReservationAnchorV1)}
+            if (
+                type(anchor_value) is not dict
+                or set(anchor_value) != anchor_fields
+                or canonical_json(anchor_value).encode("utf-8") != anchor_bytes
+            ):
+                raise D6PinnedSnapshotError("D6 root reservation anchor is invalid")
+            anchor = D6RootReservationAnchorV1(**anchor_value)
+
+            root = Path(root_run_directory).expanduser()
+            if _is_symlink_or_junction(root):
+                raise D6PinnedSnapshotError("D6 root run path is unsafe")
+            root = root.resolve(strict=True)
+            if not root.is_dir():
+                raise D6PinnedSnapshotError("D6 root run directory is unavailable")
+            snapshot_directory = root / _SNAPSHOT_DIRECTORY
+            if _is_symlink_or_junction(snapshot_directory):
+                raise D6PinnedSnapshotError("D6 pinned snapshot path is unsafe")
+
+            graph_limit = (
+                MAX_CHILD_WORKFLOW_GRAPH_NODES * _MAX_WORKFLOW_BYTES
+                + MAX_CHILD_WORKFLOW_GRAPH_EDGES * 256
+            )
+            graph_bytes = _read_regular_file(
+                snapshot_directory / _GRAPH_FILENAME,
+                graph_limit,
+            )
+            graph_value = parse_strict_json(graph_bytes)
+            if (
+                type(graph_value) is not dict
+                or set(graph_value) != {"version", "root", "nodes", "edges", "requires_agent"}
+                or type(graph_value["version"]) is not int
+                or graph_value["version"] != 1
+                or type(graph_value["root"]) is not dict
+                or set(graph_value["root"]) != {"definition_id", "revision"}
+                or type(graph_value["nodes"]) is not list
+                or not graph_value["nodes"]
+                or len(graph_value["nodes"]) > MAX_CHILD_WORKFLOW_GRAPH_NODES
+                or type(graph_value["edges"]) is not list
+                or not graph_value["edges"]
+                or len(graph_value["edges"]) > MAX_CHILD_WORKFLOW_GRAPH_EDGES
+                or type(graph_value["requires_agent"]) is not bool
+                or canonical_json(graph_value).encode("utf-8") != graph_bytes
+            ):
+                raise D6PinnedSnapshotError("D6 pinned graph payload is invalid")
+            root_key_value = graph_value["root"]
+            if (
+                type(root_key_value["definition_id"]) is not str
+                or type(root_key_value["revision"]) is not int
+                or root_key_value["definition_id"] != manifest.definition_id
+                or root_key_value["revision"] != manifest.definition_revision
+            ):
+                raise D6PinnedSnapshotError("D6 pinned graph root does not match its manifest")
+
+            node_metadata: dict[tuple[str, int], tuple[str, str, int]] = {}
+            node_fields = {
+                "definition_id",
+                "revision",
+                "source_sha256",
+                "canonical_sha256",
+                "contract_version",
+                "contract_sha256",
+                "binding_digest",
+                "max_live_codex_jobs",
+                "local_capability",
+            }
+            for node in graph_value["nodes"]:
+                if type(node) is not dict or set(node) != node_fields:
+                    raise D6PinnedSnapshotError("D6 pinned graph node is invalid")
+                definition_id = node["definition_id"]
+                revision_number = node["revision"]
+                source_sha256 = node["source_sha256"]
+                canonical_sha256 = node["canonical_sha256"]
+                max_live_codex_jobs = node["max_live_codex_jobs"]
+                if (
+                    type(definition_id) is not str
+                    or type(revision_number) is not int
+                    or revision_number < 1
+                    or type(source_sha256) is not str
+                    or type(canonical_sha256) is not str
+                    or type(max_live_codex_jobs) is not int
+                    or max_live_codex_jobs not in {1, 2, 3}
+                ):
+                    raise D6PinnedSnapshotError("D6 pinned graph node identity is invalid")
+                try:
+                    if str(uuid.UUID(definition_id)) != definition_id:
+                        raise ValueError
+                    _validate_sha256(source_sha256)
+                    _validate_sha256(canonical_sha256)
+                except Exception:
+                    raise D6PinnedSnapshotError(
+                        "D6 pinned graph node identity is invalid"
+                    ) from None
+                key = (definition_id, revision_number)
+                if key in node_metadata:
+                    raise D6PinnedSnapshotError("D6 pinned graph contains duplicate nodes")
+                node_metadata[key] = (source_sha256, canonical_sha256, max_live_codex_jobs)
+
+            expected_files = {_GRAPH_FILENAME, _ROOT_INPUT_FILENAME}
+            expected_directories = {_PINNED_DIRECTORY}
+            for definition_id, revision_number in node_metadata:
+                base_relative = f"{_PINNED_DIRECTORY}/{definition_id}/{revision_number}"
+                expected_directories.add(f"{_PINNED_DIRECTORY}/{definition_id}")
+                expected_directories.add(base_relative)
+                expected_files.update(
+                    f"{base_relative}/{filename}"
+                    for filename in (
+                        _WORKFLOW_FILENAME,
+                        _CONTRACT_FILENAME,
+                        _REVISION_METADATA_FILENAME,
+                    )
+                )
+            files, directories = _list_tree(
+                snapshot_directory,
+                max_entries=MAX_CHILD_WORKFLOW_GRAPH_NODES * 5 + 3,
+            )
+            if files != expected_files or directories != expected_directories:
+                raise D6PinnedSnapshotError("D6 pinned snapshot contains an incomplete tree")
+
+            revisions: dict[tuple[str, int], StrictDefinitionRevision] = {}
+            for key, (
+                source_sha256,
+                canonical_sha256,
+                max_live_codex_jobs,
+            ) in node_metadata.items():
+                definition_id, revision_number = key
+                revision_directory = (
+                    snapshot_directory / _PINNED_DIRECTORY / definition_id / str(revision_number)
+                )
+                source_bytes = _read_regular_file(
+                    revision_directory / _WORKFLOW_FILENAME,
+                    _MAX_WORKFLOW_BYTES,
+                )
+                contract_bytes = _read_regular_file(
+                    revision_directory / _CONTRACT_FILENAME,
+                    MAX_CONTRACT_BYTES,
+                )
+                metadata_bytes = _read_regular_file(
+                    revision_directory / _REVISION_METADATA_FILENAME,
+                    1024,
+                )
+                metadata = parse_strict_json(metadata_bytes)
+                if (
+                    type(metadata) is not dict
+                    or set(metadata) != {"created_at"}
+                    or type(metadata["created_at"]) is not str
+                    or canonical_json(metadata).encode("utf-8") != metadata_bytes
+                ):
+                    raise D6PinnedSnapshotError("D6 pinned revision metadata is invalid")
+                _parse_manifest_timestamp(metadata["created_at"])
+                revisions[key] = _revision_from_payload(
+                    definition_id=definition_id,
+                    revision=revision_number,
+                    source_text=source_bytes.decode("utf-8", errors="strict"),
+                    contract_text=contract_bytes.decode("utf-8", errors="strict"),
+                    source_sha256=source_sha256,
+                    canonical_sha256=canonical_sha256,
+                    max_live_codex_jobs=max_live_codex_jobs,
+                    created_at=metadata["created_at"],
+                )
+
+            root_key = (manifest.definition_id, manifest.definition_revision)
+            root_revision = revisions.get(root_key)
+            if root_revision is None:
+                raise D6PinnedSnapshotError("D6 pinned root revision is missing")
+
+            def resolver(definition_id: str, revision: int) -> StrictDefinitionRevision:
+                revision_value = revisions.get((definition_id, revision))
+                if revision_value is None:
+                    raise D6PinnedSnapshotError("D6 pinned revision is missing")
+                return revision_value
+
+            graph_plan = validate_d6_definition(root_revision, resolver)
+            context = verify_d6_root_context(
+                manifest,
+                anchor,
+                graph_plan,
+                root_revision,
+                resolver,
+            )
+            return cls(root, context).open_verified()
+        except D6PinnedSnapshotError:
+            raise
+        except Exception:
+            raise D6PinnedSnapshotError("D6 pinned snapshot could not be reopened") from None
 
     def _validate_source_revisions(
         self,

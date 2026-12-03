@@ -1,0 +1,621 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+import yaml
+
+from codex_bridge.workflows.child_workflow_graph import validate_d6_definition
+from codex_bridge.workflows.contracts import (
+    DRAFT_2020_12,
+    canonical_json,
+    compile_contract,
+    sha256_json,
+)
+from codex_bridge.workflows.d6_child_bindings import (
+    D6RootReservationAnchorV1,
+    create_d6_root_manifest_v3,
+    verify_d6_root_context,
+)
+from codex_bridge.workflows.d6_child_ledger import ChildInvocationLedgerV1
+from codex_bridge.workflows.d6_child_preparation import D6ChildWorkflowPreparer
+from codex_bridge.workflows.d6_child_snapshot import D6PinnedRevisionSnapshot
+from codex_bridge.workflows.d6_native_executor import D6NativeExecutionError, _verify_child_result
+from codex_bridge.workflows.strict_definitions import (
+    StrictDefinitionRevision,
+    _contract_binding,
+    _strict_etag,
+)
+from codex_bridge.workflows.strict_manifest import (
+    StrictWorkflowManifestV2,
+    strict_request_digest_v2,
+)
+
+ROOT_NAME = "i3a-root"
+CHILD_NAME = "i3a-child"
+GRANDCHILD_NAME = "i3a-grandchild"
+
+
+def _definition(name: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "codexbridge",
+            "name": name,
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": tasks,
+    }
+
+
+def _contract(*, kind: str) -> dict[str, Any]:
+    object_schema: dict[str, Any] = {
+        "$schema": DRAFT_2020_12,
+        "type": "object",
+        "additionalProperties": True,
+    }
+    result_schema: dict[str, Any]
+    variables: list[dict[str, Any]] = []
+    if kind == "root":
+        object_schema["properties"] = {"items": {"type": "array"}}
+        object_schema["required"] = ["items"]
+        result_schema = {
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "properties": {"accepted": {"type": "boolean"}, "seen": {"type": "integer"}},
+            "required": ["accepted", "seen"],
+            "additionalProperties": False,
+        }
+    else:
+        object_schema = {
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "properties": {
+                "item": {"type": "string"},
+                "optional": {"type": "string", "default": "default"},
+            },
+            "required": ["item"],
+            "additionalProperties": False,
+        }
+        result_schema = {
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "properties": {
+                "accepted": {"type": "boolean"},
+                "item": {"type": "string"},
+                "optional": {"type": "string"},
+            },
+            "required": ["accepted", "item", "optional"],
+            "additionalProperties": False,
+        }
+        variables = [
+            {
+                "declaration_id": "local_counter",
+                "name": "local_counter",
+                "owner_scope": "workflow",
+                "value_schema": {"type": "integer"},
+                "sensitivity": "public",
+                "initial": 0,
+            }
+        ]
+    return {
+        "contract_version": 1,
+        "input_schema": object_schema,
+        "output_schema": result_schema,
+        "variables": variables,
+    }
+
+
+def _revision(
+    definition_id: str,
+    definition: dict[str, Any],
+    *,
+    kind: str,
+    invalid_grandchild_output: bool = False,
+) -> StrictDefinitionRevision:
+    if invalid_grandchild_output and kind == "grandchild":
+        definition["do"][0]["result"]["set"]["accepted"] = "yes"
+    source_yaml = yaml.safe_dump(definition, sort_keys=False, allow_unicode=True)
+    source_sha256 = hashlib.sha256(source_yaml.encode("utf-8")).hexdigest()
+    canonical_sha256 = hashlib.sha256(
+        (canonical_json(definition) + "\n").encode("utf-8")
+    ).hexdigest()
+    contract = compile_contract(_contract(kind=kind))
+    contract_sha256, binding_digest = _contract_binding(
+        definition_id,
+        1,
+        source_sha256,
+        canonical_sha256,
+        1,
+        contract,
+    )
+    created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return StrictDefinitionRevision(
+        definition_id=definition_id,
+        revision=1,
+        source_yaml=source_yaml,
+        source_sha256=source_sha256,
+        canonical_sha256=canonical_sha256,
+        max_live_codex_jobs=1,
+        created_at=created_at,
+        etag=_strict_etag(
+            definition_id,
+            1,
+            source_sha256,
+            canonical_sha256,
+            1,
+            contract_sha256,
+            binding_digest,
+        ),
+        definition=definition,
+        contract=contract,
+        contract_json_canonical=contract.contract_json_canonical,
+        contract_sha256=contract_sha256,
+        binding_digest=binding_digest,
+    )
+
+
+def _make_fixture(
+    root_directory: Path,
+    *,
+    root_items: list[Any] | None = None,
+    invalid_grandchild_output: bool = False,
+) -> tuple[str, str, str, str, dict[tuple[str, int], StrictDefinitionRevision]]:
+    root_directory.mkdir()
+    workspace = root_directory / "workspace"
+    workspace.mkdir()
+    root_id, child_id, grandchild_id = (str(uuid4()) for _ in range(3))
+    root_workflow_id = str(uuid4())
+    run_id = f"run-{uuid4().hex}"
+
+    root_definition = _definition(
+        ROOT_NAME,
+        [
+            {
+                "items_loop": {
+                    "for": {"in": "${ .items }", "each": "item", "at": "index"},
+                    "do": [
+                        {
+                            "invoke_child": {
+                                "call": "codexbridge-workflow",
+                                "with": {
+                                    "definition_id": child_id,
+                                    "revision": 1,
+                                    "input": {"item": "${ $item }"},
+                                },
+                            }
+                        },
+                        {
+                            "invoke_child_again": {
+                                "call": "codexbridge-workflow",
+                                "with": {
+                                    "definition_id": child_id,
+                                    "revision": 1,
+                                    "input": {"item": "${ $item }"},
+                                },
+                            }
+                        },
+                    ],
+                }
+            },
+            {
+                "summarize": {
+                    "set": {
+                        "accepted": '${ all(.[]; .accepted and .optional == "default") }',
+                        "seen": "${ length }",
+                    }
+                }
+            },
+        ],
+    )
+    child_definition = _definition(
+        CHILD_NAME,
+        [
+            {
+                "invoke_grandchild": {
+                    "call": "codexbridge-workflow",
+                    "with": {
+                        "definition_id": grandchild_id,
+                        "revision": 1,
+                        "input": {"item": "${ .item }"},
+                    },
+                }
+            },
+            {
+                "return_grandchild": {
+                    "set": {
+                        "accepted": "${ .accepted }",
+                        "item": "${ .item }",
+                        "optional": "${ .optional }",
+                    }
+                }
+            },
+        ],
+    )
+    grandchild_definition = _definition(
+        GRANDCHILD_NAME,
+        [
+            {
+                "result": {
+                    "set": {
+                        "accepted": True,
+                        "item": "${ .item }",
+                        "optional": "${ .optional }",
+                    }
+                }
+            }
+        ],
+    )
+    root_revision = _revision(root_id, root_definition, kind="root")
+    child_revision = _revision(child_id, child_definition, kind="child")
+    grandchild_revision = _revision(
+        grandchild_id,
+        grandchild_definition,
+        kind="grandchild",
+        invalid_grandchild_output=invalid_grandchild_output,
+    )
+    revisions = {
+        (child_id, 1): child_revision,
+        (grandchild_id, 1): grandchild_revision,
+    }
+
+    def resolver(definition_id: str, revision: int) -> StrictDefinitionRevision:
+        return revisions[(definition_id, revision)]
+
+    graph_plan = validate_d6_definition(root_revision, resolver)
+    root_input = {"items": ["alpha", "beta"] if root_items is None else root_items}
+    normalized_input_sha256 = sha256_json(root_input)
+    workspace_root = str(workspace.resolve())
+    request_digest = strict_request_digest_v2(
+        workflow=root_revision.definition,
+        workspace_root=workspace_root,
+        max_live_codex_jobs=1,
+        definition_id=root_id,
+        definition_revision=1,
+        source_sha256=root_revision.source_sha256,
+        contract_version=1,
+        contract_sha256=root_revision.contract_sha256 or "",
+        binding_digest=root_revision.binding_digest or "",
+        normalized_input_sha256=normalized_input_sha256,
+    )
+    base_manifest = StrictWorkflowManifestV2(
+        run_format_version=2,
+        workflow_id=root_workflow_id,
+        run_id=run_id,
+        workflow_source="ui-api",
+        mode="codex-job-live",
+        workspace_root=workspace_root,
+        max_live_codex_jobs=1,
+        max_tasks=10_000,
+        created_at=root_revision.created_at,
+        request_digest=request_digest,
+        definition_id=root_id,
+        definition_revision=1,
+        definition_sha256=root_revision.source_sha256,
+        source_sha256=root_revision.source_sha256,
+        contract_version=1,
+        contract_sha256=root_revision.contract_sha256 or "",
+        binding_digest=root_revision.binding_digest or "",
+        input_sha256=hashlib.sha256(canonical_json(root_input).encode("utf-8")).hexdigest(),
+        normalized_input_sha256=normalized_input_sha256,
+        variable_store_filename="variables.sqlite",
+        variable_store_schema_version=1,
+    )
+    manifest = create_d6_root_manifest_v3(base_manifest, graph_plan, root_revision, resolver)
+    anchor = D6RootReservationAnchorV1(
+        version=1,
+        client_request_id=f"d6-i3a-{uuid4().hex[:16]}",
+        workflow_id=manifest.workflow_id,
+        run_id=manifest.run_id,
+        request_digest=manifest.request_digest,
+        definition_id=manifest.definition_id,
+        definition_revision=manifest.definition_revision,
+        source_sha256=manifest.source_sha256,
+        run_format_version=3,
+        contract_version=manifest.contract_version,
+        contract_sha256=manifest.contract_sha256,
+        binding_digest=manifest.binding_digest,
+        normalized_input_sha256=manifest.normalized_input_sha256,
+        created_at=manifest.created_at,
+        graph_sha256=manifest.graph_sha256,
+    )
+    context = verify_d6_root_context(manifest, anchor, graph_plan, root_revision, resolver)
+    snapshot = D6PinnedRevisionSnapshot(root_directory, context)
+    snapshot.materialize(
+        {
+            (revision.definition_id, revision.revision): revision
+            for revision in (root_revision, *revisions.values())
+        },
+        root_input,
+    )
+    ChildInvocationLedgerV1(root_directory, context).initialize_new_database()
+
+    manifest_json = canonical_json(manifest.to_dict())
+    anchor_json = canonical_json(asdict(anchor))
+    bootstrap_path = root_directory / "test-bootstrap.json"
+    bootstrap_path.write_text(
+        canonical_json({"manifest_json": manifest_json, "anchor_json": anchor_json}),
+        encoding="utf-8",
+    )
+    return run_id, root_workflow_id, str(root_directory), str(bootstrap_path), revisions
+
+
+def _run_worker(
+    root_directory: str,
+    bootstrap_path: str,
+    mode: str,
+    *,
+    prepared_path: str | None = None,
+    wrong_workflow_id: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    repository_root = Path(__file__).resolve().parents[1]
+    environment = os.environ.copy()
+    paths = [str(repository_root / "src")]
+    inherited_path = environment.get("PYTHONPATH")
+    if inherited_path:
+        paths.append(inherited_path)
+    environment["PYTHONPATH"] = os.pathsep.join(paths)
+    arguments = [
+        sys.executable,
+        str(Path(__file__).with_name("d6_i3a_native_child_worker.py")),
+        mode,
+        root_directory,
+        bootstrap_path,
+    ]
+    if prepared_path is not None:
+        arguments.append(prepared_path)
+    if wrong_workflow_id is not None:
+        arguments.append(wrong_workflow_id)
+    return subprocess.run(
+        arguments,
+        cwd=repository_root,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def _read_dbos_rows(database: Path) -> list[tuple[str, str, str | None]]:
+    with sqlite3.connect(database) as connection:
+        return connection.execute(
+            "SELECT workflow_uuid, status, parent_workflow_id "
+            "FROM workflow_status ORDER BY workflow_uuid"
+        ).fetchall()
+
+
+def _read_operation_child_ids(database: Path) -> list[str]:
+    with sqlite3.connect(database) as connection:
+        rows = connection.execute(
+            "SELECT child_workflow_id FROM operation_outputs "
+            "WHERE child_workflow_id IS NOT NULL ORDER BY function_id"
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+def _read_child_bindings(database: Path) -> list[dict[str, Any]]:
+    with sqlite3.connect(database) as connection:
+        rows = connection.execute(
+            "SELECT binding_json FROM child_invocations ORDER BY created_at, invocation_sha256"
+        ).fetchall()
+    return [json.loads(row[0]) for row in rows]
+
+
+def _read_receipts(database: Path) -> list[tuple[str, str, str]]:
+    with sqlite3.connect(database) as connection:
+        return connection.execute(
+            "SELECT invocation_sha256, binding_sha256, result_json "
+            "FROM child_receipts ORDER BY invocation_sha256"
+        ).fetchall()
+
+
+def _prepare_root_child(
+    root_text: str,
+    bootstrap_text: str,
+) -> tuple[Any, Any]:
+    root = Path(root_text)
+    bootstrap = json.loads(Path(bootstrap_text).read_text(encoding="utf-8"))
+    snapshot = D6PinnedRevisionSnapshot.reopen_from_binding(
+        root,
+        bootstrap["manifest_json"],
+        bootstrap["anchor_json"],
+    )
+    ledger = ChildInvocationLedgerV1(root, snapshot.context)
+    ledger.verify_root_binding_readonly()
+    edge = next(
+        item
+        for item in snapshot.context.graph_plan.edges
+        if item.caller == snapshot.context.graph_plan.root
+    )
+    prepared = D6ChildWorkflowPreparer(snapshot, ledger).prepare_child(
+        None,
+        edge.node_pointer,
+        (0,),
+        parent_eval_data={"items": ["alpha", "beta"]},
+        jq_variables={"item": "alpha", "index": 0},
+    )
+    return snapshot, prepared
+
+
+def test_native_child_execution_replays_receipts_after_root_crash(tmp_path: Path) -> None:
+    _run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run"
+    )
+    root = Path(root_text)
+    marker = root / "crash-result.json"
+
+    first = _run_worker(root_text, bootstrap_text, "start-crash", prepared_path=str(marker))
+    assert first.returncode == 86, first.stdout + first.stderr
+    expected = {
+        "accepted": True,
+        "seen": 2,
+    }
+    assert json.loads(marker.read_text(encoding="utf-8")) == expected
+
+    database = root / "dbos.sqlite"
+    before = _read_dbos_rows(database)
+    assert len(before) == 9
+    before_by_id = {row[0]: row for row in before}
+    assert before_by_id[root_workflow_id][1:] == ("PENDING", None)
+    bindings = _read_child_bindings(root / "child-invocations.sqlite")
+    assert len(bindings) == 8
+    assert len({row["child_workflow_id"] for row in bindings}) == 8
+    assert len(_read_receipts(root / "child-invocations.sqlite")) == 8
+    root_invocations = [row for row in bindings if row["parent_execution_id"] == _run_id]
+    assert len({row["node_pointer"] for row in root_invocations}) == 2
+    assert {tuple(row["iteration_vector"]) for row in root_invocations} == {(0,), (1,)}
+    for binding in bindings:
+        child_row = before_by_id[binding["child_workflow_id"]]
+        assert child_row[1] == "SUCCESS"
+        assert child_row[2] == binding["parent_workflow_id"]
+        assert (root / "children" / binding["child_execution_id"] / "variables.sqlite").is_file()
+    child_operations = _read_operation_child_ids(database)
+    assert len(child_operations) == 16
+    assert set(child_operations) == {row["child_workflow_id"] for row in bindings}
+
+    receipts_before = _read_receipts(root / "child-invocations.sqlite")
+    recovered = _run_worker(root_text, bootstrap_text, "recover")
+    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+    result_line = next(
+        line for line in recovered.stdout.splitlines() if line.startswith("D6_I3A_RESULT=")
+    )
+    assert json.loads(result_line.partition("=")[2]) == expected
+    after = _read_dbos_rows(database)
+    assert len(after) == 9
+    assert all(row[1] == "SUCCESS" for row in after)
+    assert _read_operation_child_ids(database) == child_operations
+    assert _read_receipts(root / "child-invocations.sqlite") == receipts_before
+
+
+def test_invalid_child_input_fails_before_native_child_dispatch(tmp_path: Path) -> None:
+    _run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run", root_items=[7]
+    )
+    result = _run_worker(root_text, bootstrap_text, "start")
+    assert result.returncode != 0
+    rows = _read_dbos_rows(Path(root_text) / "dbos.sqlite")
+    assert rows == [(root_workflow_id, "ERROR", None)]
+    assert _read_operation_child_ids(Path(root_text) / "dbos.sqlite") == []
+    assert _read_child_bindings(Path(root_text) / "child-invocations.sqlite") == []
+    assert _read_receipts(Path(root_text) / "child-invocations.sqlite") == []
+
+
+def test_invalid_child_output_has_no_success_receipt_or_root_result(tmp_path: Path) -> None:
+    _run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run", root_items=["alpha"], invalid_grandchild_output=True
+    )
+    result = _run_worker(root_text, bootstrap_text, "start")
+    assert result.returncode != 0
+    rows = _read_dbos_rows(Path(root_text) / "dbos.sqlite")
+    assert len(rows) == 3
+    rows_by_id = {row[0]: row for row in rows}
+    assert rows_by_id[root_workflow_id][1] == "ERROR"
+    assert sum(row[1] == "ERROR" for row in rows) == 3
+    assert _read_receipts(Path(root_text) / "child-invocations.sqlite") == []
+
+
+def test_tampered_pinned_graph_fails_before_child_dispatch(tmp_path: Path) -> None:
+    _run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run"
+    )
+    graph = Path(root_text) / "d6-pinned-snapshot-v1" / "child-workflow-graph.json"
+    graph.write_bytes(b"{}")
+    result = _run_worker(root_text, bootstrap_text, "start")
+    assert result.returncode != 0
+    rows = _read_dbos_rows(Path(root_text) / "dbos.sqlite")
+    assert rows == [(root_workflow_id, "ERROR", None)]
+    assert _read_operation_child_ids(Path(root_text) / "dbos.sqlite") == []
+
+
+def test_dbos_root_workflow_id_must_match_pinned_manifest(tmp_path: Path) -> None:
+    _run_id, _root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run"
+    )
+    wrong_id = str(uuid4())
+    result = _run_worker(
+        root_text,
+        bootstrap_text,
+        "start-wrong-root-id",
+        wrong_workflow_id=wrong_id,
+    )
+    assert result.returncode != 0
+    rows = _read_dbos_rows(Path(root_text) / "dbos.sqlite")
+    assert rows == [(wrong_id, "ERROR", None)]
+    assert _read_operation_child_ids(Path(root_text) / "dbos.sqlite") == []
+
+
+def test_native_child_rejects_a_missing_dbos_parent(tmp_path: Path) -> None:
+    _run_id, _root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run"
+    )
+    snapshot, prepared = _prepare_root_child(root_text, bootstrap_text)
+    prepared_path = Path(root_text) / "prepared-child.json"
+    prepared_path.write_text(prepared.durable_input.to_json(), encoding="utf-8")
+
+    result = _run_worker(
+        root_text,
+        bootstrap_text,
+        "start-child-top-level",
+        prepared_path=str(prepared_path),
+    )
+    assert result.returncode != 0
+    rows = _read_dbos_rows(Path(root_text) / "dbos.sqlite")
+    assert rows == [(prepared.binding.child_workflow_id, "ERROR", None)]
+    assert _read_receipts(Path(root_text) / "child-invocations.sqlite") == []
+    assert snapshot.context.manifest.workflow_id not in {row[0] for row in rows}
+
+
+def test_child_result_envelope_rejects_binding_and_result_tampering(tmp_path: Path) -> None:
+    _run_id, _root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run"
+    )
+    snapshot, prepared = _prepare_root_child(root_text, bootstrap_text)
+    binding = prepared.binding
+    contract = snapshot.revision(
+        binding.child_definition_id,
+        binding.child_definition_revision,
+    ).contract
+    result = {"accepted": True, "item": "alpha", "optional": "default"}
+    result_json = canonical_json(result)
+    envelope = {
+        "version": 1,
+        "workflow_id": binding.child_workflow_id,
+        "parent_workflow_id": binding.parent_workflow_id,
+        "invocation_sha256": binding.invocation_sha256,
+        "binding_sha256": binding.binding_sha256,
+        "result_json": result_json,
+        "result_sha256": sha256_json(result),
+    }
+    verified, verified_json = _verify_child_result(
+        canonical_json(envelope),
+        binding=binding,
+        parent_workflow_id=binding.parent_workflow_id,
+        child_workflow_id=binding.child_workflow_id,
+        contract=contract,
+    )
+    assert verified == result
+    assert verified_json == result_json
+
+    for field in ("binding_sha256", "result_sha256"):
+        tampered = dict(envelope)
+        tampered[field] = "0" * 64
+        with pytest.raises(D6NativeExecutionError):
+            _verify_child_result(
+                canonical_json(tampered),
+                binding=binding,
+                parent_workflow_id=binding.parent_workflow_id,
+                child_workflow_id=binding.child_workflow_id,
+                contract=contract,
+            )
