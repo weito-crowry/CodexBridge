@@ -1,7 +1,7 @@
-"""Opt-in, isolated requests.sqlite v1 storage for strict workflow requests.
+"""Opt-in requests.sqlite storage for strict workflow requests.
 
 The legacy workflow runtime does not import or construct this store. Callers
-must explicitly initialize a new v1 database or migrate a verified v0 database
+must explicitly initialize a new database or migrate a verified prior version
 before reading or reserving strict requests.
 """
 
@@ -84,6 +84,34 @@ CREATE TABLE workflow_request_contract_bindings (
         ON DELETE RESTRICT
 )
 """
+_CREATE_BINDINGS_V2 = """
+CREATE TABLE workflow_request_contract_bindings (
+    run_id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL,
+    definition_id TEXT NOT NULL,
+    definition_revision INTEGER NOT NULL CHECK (definition_revision >= 1),
+    run_format_version INTEGER NOT NULL CHECK (run_format_version IN (2, 3)),
+    contract_version INTEGER NOT NULL CHECK (contract_version = 1),
+    contract_sha256 TEXT NOT NULL CHECK (length(contract_sha256) = 64),
+    binding_digest TEXT NOT NULL CHECK (length(binding_digest) = 64),
+    normalized_input_sha256 TEXT NOT NULL
+        CHECK (length(normalized_input_sha256) = 64),
+    request_digest TEXT NOT NULL CHECK (length(request_digest) = 64),
+    created_at TEXT NOT NULL,
+    graph_sha256 TEXT,
+    CHECK (
+        (run_format_version = 2 AND graph_sha256 IS NULL)
+        OR (
+            run_format_version = 3
+            AND graph_sha256 IS NOT NULL
+            AND length(graph_sha256) = 64
+        )
+    ),
+    FOREIGN KEY (run_id)
+        REFERENCES workflow_requests (run_id)
+        ON DELETE RESTRICT
+)
+"""
 
 
 class StrictWorkflowRequestError(RuntimeError):
@@ -109,6 +137,7 @@ class StrictWorkflowRequestInput:
     created_at: str = field(repr=False)
     run_format_version: int = field(default=2, repr=False)
     contract_version: int = field(default=1, repr=False)
+    graph_sha256: str | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return "StrictWorkflowRequestInput(<redacted>)"
@@ -131,6 +160,7 @@ class StrictWorkflowRequestReservation:
     binding_digest: str = field(repr=False)
     normalized_input_sha256: str = field(repr=False)
     replayed: bool = field(default=False, repr=False)
+    graph_sha256: str | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return "StrictWorkflowRequestReservation(<redacted>)"
@@ -166,8 +196,10 @@ class StrictWorkflowRequestStore:
     def __init__(self, state_root: Path) -> None:
         self._state_root = Path(state_root)
 
-    def initialize_new_database(self) -> None:
-        """Create a new v1 database only under an empty state root."""
+    def initialize_new_database(self, *, schema_version: int = 1) -> None:
+        """Create a new v1 or v2 database only under an empty state root."""
+        if type(schema_version) is not int or schema_version not in {1, 2}:
+            raise StrictWorkflowRequestError(_INVALID_REQUEST)
         root = self._resolve_state_root(create=True)
         if any(root.iterdir()):
             raise StrictWorkflowRequestError(_UNAVAILABLE)
@@ -188,9 +220,9 @@ class StrictWorkflowRequestStore:
             _configure_write_connection(connection)
             connection.execute("BEGIN IMMEDIATE")
             _expect_empty_database(connection)
-            _create_v1_schema(connection)
-            connection.execute("PRAGMA user_version=1")
-            _check_v1_database(connection)
+            _create_schema(connection, schema_version)
+            connection.execute(f"PRAGMA user_version={schema_version}")
+            _check_request_database(connection)
             connection.execute("COMMIT")
             initialized = True
         except StrictWorkflowRequestError:
@@ -333,15 +365,119 @@ class StrictWorkflowRequestStore:
             if _legacy_identity(read_connection) != backup_snapshot.identity:
                 raise StrictWorkflowRequestError(_UNAVAILABLE)
 
+    def migrate_v1_to_v2(self, *, backup_path: Path) -> None:
+        """Back up and explicitly migrate a verified v1 DB to schema v2."""
+        database = self._database_path(required=True)
+        backup = _new_artifact_path(backup_path, database)
+        self._create_verified_v1_backup(database, backup)
+
+        connection: sqlite3.Connection | None = None
+        try:
+            with _read_connection(backup) as backup_connection:
+                backup_connection.execute("BEGIN")
+                _check_v1_database(backup_connection)
+                backup_identity = _v1_storage_identity(backup_connection)
+
+            connection = _connect_write(database)
+            connection.execute("BEGIN IMMEDIATE")
+            _check_v1_database(connection)
+            if _v1_storage_identity(connection) != backup_identity:
+                raise StrictWorkflowRequestError(_UNAVAILABLE)
+
+            temporary_name = "workflow_request_contract_bindings_v2"
+            temporary_sql = _CREATE_BINDINGS_V2.replace(
+                "workflow_request_contract_bindings", temporary_name, 1
+            )
+            connection.execute(temporary_sql)
+            connection.execute(
+                f"INSERT INTO {temporary_name} ("
+                "run_id, workflow_id, definition_id, definition_revision, "
+                "run_format_version, contract_version, contract_sha256, "
+                "binding_digest, normalized_input_sha256, request_digest, "
+                "created_at, graph_sha256) "
+                "SELECT run_id, workflow_id, definition_id, definition_revision, "
+                "run_format_version, contract_version, contract_sha256, "
+                "binding_digest, normalized_input_sha256, request_digest, "
+                "created_at, NULL FROM workflow_request_contract_bindings"
+            )
+            _migration_checkpoint("v1_to_v2_after_copy")
+            connection.execute("DROP TABLE workflow_request_contract_bindings")
+            connection.execute(_CREATE_BINDINGS_V2)
+            connection.execute(
+                "INSERT INTO workflow_request_contract_bindings ("
+                "run_id, workflow_id, definition_id, definition_revision, "
+                "run_format_version, contract_version, contract_sha256, "
+                "binding_digest, normalized_input_sha256, request_digest, "
+                "created_at, graph_sha256) "
+                f"SELECT run_id, workflow_id, definition_id, definition_revision, "
+                "run_format_version, contract_version, contract_sha256, "
+                "binding_digest, normalized_input_sha256, request_digest, "
+                f"created_at, graph_sha256 FROM {temporary_name}"
+            )
+            connection.execute(f"DROP TABLE {temporary_name}")
+            _migration_checkpoint("v1_to_v2_after_swap")
+            connection.execute("PRAGMA user_version=2")
+            _check_v2_database(connection)
+            if _v2_migration_identity(connection) != backup_identity:
+                raise StrictWorkflowRequestError(_UNAVAILABLE)
+            _migration_checkpoint("v1_to_v2_before_commit")
+            connection.execute("COMMIT")
+        except StrictWorkflowRequestError:
+            if connection is not None and connection.in_transaction:
+                _rollback(connection)
+            raise
+        except Exception:
+            if connection is not None and connection.in_transaction:
+                _rollback(connection)
+            raise StrictWorkflowRequestError(_UNAVAILABLE) from None
+        finally:
+            if connection is not None:
+                connection.close()
+
+        with _read_connection(database) as read_connection:
+            read_connection.execute("BEGIN")
+            _check_v2_database(read_connection)
+            if _v2_migration_identity(read_connection) != backup_identity:
+                raise StrictWorkflowRequestError(_UNAVAILABLE)
+
+    def _create_verified_v1_backup(self, database: Path, backup: Path) -> None:
+        created_by_call = False
+        try:
+            with _read_connection(database) as source:
+                source.execute("BEGIN")
+                _check_v1_database(source)
+                source_identity = _v1_storage_identity(source)
+                with backup.open("xb"):
+                    pass
+                created_by_call = True
+                destination = sqlite3.connect(backup, isolation_level=None)
+                try:
+                    source.backup(destination)
+                finally:
+                    destination.close()
+            with _read_connection(backup) as restored:
+                restored.execute("BEGIN")
+                _check_v1_database(restored)
+                if _v1_storage_identity(restored) != source_identity:
+                    raise StrictWorkflowRequestError(_UNAVAILABLE)
+        except StrictWorkflowRequestError:
+            if created_by_call:
+                _remove_database_files(backup)
+            raise
+        except Exception:
+            if created_by_call:
+                _remove_database_files(backup)
+            raise StrictWorkflowRequestError(_UNAVAILABLE) from None
+
     def inspect(self) -> StrictWorkflowRequestDatabaseInfo:
-        """Read and validate an existing v1 database without creating files."""
+        """Read and validate an existing supported database without creating files."""
         database = self._database_path(required=True)
         try:
             with _read_connection(database) as connection:
                 connection.execute("BEGIN")
-                _check_v1_database(connection)
+                version = _check_request_database(connection)
                 return StrictWorkflowRequestDatabaseInfo(
-                    user_version=1,
+                    user_version=version,
                     request_count=_table_count(connection, "workflow_requests"),
                     source_count=_table_count(connection, "workflow_request_sources"),
                     strict_binding_count=_table_count(
@@ -363,7 +499,9 @@ class StrictWorkflowRequestStore:
         try:
             connection = _connect_write(database)
             connection.execute("BEGIN IMMEDIATE")
-            _check_v1_database(connection)
+            version = _check_request_database(connection)
+            if request.run_format_version == 3 and version < 2:
+                raise StrictWorkflowRequestError(_UNAVAILABLE)
             existing = connection.execute(
                 "SELECT * FROM workflow_requests WHERE client_request_id = ?",
                 (request.client_request_id,),
@@ -405,27 +543,34 @@ class StrictWorkflowRequestStore:
                     request.source_sha256,
                 ),
             )
-            connection.execute(
-                "INSERT INTO workflow_request_contract_bindings ("
+            binding_columns = (
                 "run_id, workflow_id, definition_id, definition_revision, "
                 "run_format_version, contract_version, contract_sha256, "
-                "binding_digest, normalized_input_sha256, request_digest, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    request.run_id,
-                    request.workflow_id,
-                    request.definition_id,
-                    request.definition_revision,
-                    request.run_format_version,
-                    request.contract_version,
-                    request.contract_sha256,
-                    request.binding_digest,
-                    request.normalized_input_sha256,
-                    request.request_digest,
-                    request.created_at,
-                ),
+                "binding_digest, normalized_input_sha256, request_digest, created_at"
             )
-            _check_v1_database(connection)
+            binding_values: tuple[object, ...] = (
+                request.run_id,
+                request.workflow_id,
+                request.definition_id,
+                request.definition_revision,
+                request.run_format_version,
+                request.contract_version,
+                request.contract_sha256,
+                request.binding_digest,
+                request.normalized_input_sha256,
+                request.request_digest,
+                request.created_at,
+            )
+            if version >= 2:
+                binding_columns += ", graph_sha256"
+                binding_values += (request.graph_sha256,)
+            placeholders = ", ".join("?" for _ in binding_values)
+            connection.execute(
+                f"INSERT INTO workflow_request_contract_bindings ({binding_columns}) "
+                f"VALUES ({placeholders})",
+                binding_values,
+            )
+            _check_request_database(connection)
             result = _reservation_for_run(connection, request.run_id)
             if result is None:
                 raise StrictWorkflowRequestError(_UNAVAILABLE)
@@ -459,13 +604,42 @@ class StrictWorkflowRequestStore:
         try:
             with _read_connection(database) as connection:
                 connection.execute("BEGIN")
-                _check_v1_database(connection)
+                _check_request_database(connection)
                 request = connection.execute(
                     "SELECT 1 FROM workflow_requests WHERE run_id = ?", (run_id,)
                 ).fetchone()
                 if request is None:
                     return None
                 reservation = _reservation_for_run(connection, run_id)
+                if reservation is None:
+                    raise StrictWorkflowRequestError(_UNAVAILABLE)
+                return reservation
+        except StrictWorkflowRequestError:
+            raise
+        except Exception:
+            raise StrictWorkflowRequestError(_UNAVAILABLE) from None
+
+    def read_by_client_request_id(
+        self, client_request_id: str
+    ) -> StrictWorkflowRequestReservation | None:
+        """Verify and return the reservation for a request identity, if present."""
+        if (
+            not isinstance(client_request_id, str)
+            or _REQUEST_ID.fullmatch(client_request_id) is None
+        ):
+            raise StrictWorkflowRequestError(_INVALID_REQUEST)
+        database = self._database_path(required=True)
+        try:
+            with _read_connection(database) as connection:
+                connection.execute("BEGIN")
+                _check_request_database(connection)
+                request = connection.execute(
+                    "SELECT run_id FROM workflow_requests WHERE client_request_id = ?",
+                    (client_request_id,),
+                ).fetchone()
+                if request is None:
+                    return None
+                reservation = _reservation_for_run(connection, str(request["run_id"]))
                 if reservation is None:
                     raise StrictWorkflowRequestError(_UNAVAILABLE)
                 return reservation
@@ -490,7 +664,7 @@ class StrictWorkflowRequestStore:
 
             connection = _connect_write(database)
             connection.execute("BEGIN IMMEDIATE")
-            _check_v1_database(connection)
+            _check_request_database(connection)
             reservation = _reservation_for_run(connection, run_id)
             if reservation is None:
                 raise StrictWorkflowRequestError(_UNAVAILABLE)
@@ -498,7 +672,7 @@ class StrictWorkflowRequestStore:
                 "UPDATE workflow_requests SET state = ?, updated_at = ? WHERE run_id = ?",
                 (state, _format_utc_timestamp(datetime.now(UTC)), run_id),
             )
-            _check_v1_database(connection)
+            _check_request_database(connection)
             updated = _reservation_for_run(connection, run_id)
             if updated is None:
                 raise StrictWorkflowRequestError(_UNAVAILABLE)
@@ -617,7 +791,33 @@ def _check_v1_database(connection: sqlite3.Connection) -> None:
     _check_schema(connection, version=1, include_bindings=True)
     _check_integrity(connection)
     _validate_legacy_rows(connection)
-    _validate_bindings(connection)
+    _validate_bindings(connection, schema_version=1)
+
+
+def _check_v2_database(connection: sqlite3.Connection) -> None:
+    _check_schema(
+        connection,
+        version=2,
+        include_bindings=True,
+        binding_schema_version=2,
+    )
+    _check_integrity(connection)
+    _validate_legacy_rows(connection)
+    _validate_bindings(connection, schema_version=2)
+
+
+def _check_request_database(connection: sqlite3.Connection) -> int:
+    version_row = connection.execute("PRAGMA user_version").fetchone()
+    if version_row is None or type(version_row[0]) is not int:
+        raise StrictWorkflowRequestError(_UNAVAILABLE)
+    version = int(version_row[0])
+    if version == 1:
+        _check_v1_database(connection)
+    elif version == 2:
+        _check_v2_database(connection)
+    else:
+        raise StrictWorkflowRequestError(_UNAVAILABLE)
+    return version
 
 
 def _check_schema(
@@ -626,13 +826,17 @@ def _check_schema(
     version: int,
     include_bindings: bool,
     allow_missing_sources: bool = False,
+    binding_schema_version: int = 1,
 ) -> bool:
     if allow_missing_sources and (version != 0 or include_bindings):
         raise StrictWorkflowRequestError(_UNAVAILABLE)
     row = connection.execute("PRAGMA user_version").fetchone()
     if row is None or type(row[0]) is not int or row[0] != version:
         raise StrictWorkflowRequestError(_UNAVAILABLE)
-    expected = _expected_objects(include_bindings=include_bindings)
+    expected = _expected_objects(
+        include_bindings=include_bindings,
+        binding_schema_version=binding_schema_version,
+    )
     actual = {
         (str(obj["type"]), str(obj["name"]), str(obj["tbl_name"]), _normalize_sql(obj["sql"]))
         for obj in connection.execute(
@@ -656,7 +860,10 @@ def _check_schema(
     if actual != expected:
         raise StrictWorkflowRequestError(_UNAVAILABLE)
 
-    expected_info = _expected_table_info(include_bindings=include_bindings)
+    expected_info = _expected_table_info(
+        include_bindings=include_bindings,
+        binding_schema_version=binding_schema_version,
+    )
     if allow_missing_sources and not has_source_table:
         expected_info.pop("workflow_request_sources")
     for table_name, expected_rows in expected_info.items():
@@ -692,7 +899,9 @@ def _check_schema(
     return has_source_table
 
 
-def _expected_objects(*, include_bindings: bool) -> set[tuple[str, str, str, str | None]]:
+def _expected_objects(
+    *, include_bindings: bool, binding_schema_version: int = 1
+) -> set[tuple[str, str, str, str | None]]:
     statements = [
         ("table", "workflow_requests", "workflow_requests", _CREATE_REQUESTS),
         (
@@ -715,7 +924,7 @@ def _expected_objects(*, include_bindings: bool) -> set[tuple[str, str, str, str
                 "table",
                 "workflow_request_contract_bindings",
                 "workflow_request_contract_bindings",
-                _CREATE_BINDINGS,
+                _CREATE_BINDINGS_V2 if binding_schema_version == 2 else _CREATE_BINDINGS,
             )
         )
 
@@ -724,7 +933,9 @@ def _expected_objects(*, include_bindings: bool) -> set[tuple[str, str, str, str
     }
 
 
-def _expected_table_info(*, include_bindings: bool) -> dict[str, tuple[tuple[object, ...], ...]]:
+def _expected_table_info(
+    *, include_bindings: bool, binding_schema_version: int = 1
+) -> dict[str, tuple[tuple[object, ...], ...]]:
     expected: dict[str, tuple[tuple[object, ...], ...]] = {
         "workflow_requests": (
             (0, "client_request_id", "TEXT", 1, None, 0),
@@ -743,7 +954,7 @@ def _expected_table_info(*, include_bindings: bool) -> dict[str, tuple[tuple[obj
         ),
     }
     if include_bindings:
-        expected["workflow_request_contract_bindings"] = (
+        binding_columns: tuple[tuple[object, ...], ...] = (
             (0, "run_id", "TEXT", 0, None, 1),
             (1, "workflow_id", "TEXT", 1, None, 0),
             (2, "definition_id", "TEXT", 1, None, 0),
@@ -756,6 +967,9 @@ def _expected_table_info(*, include_bindings: bool) -> dict[str, tuple[tuple[obj
             (9, "request_digest", "TEXT", 1, None, 0),
             (10, "created_at", "TEXT", 1, None, 0),
         )
+        if binding_schema_version == 2:
+            binding_columns += ((11, "graph_sha256", "TEXT", 0, None, 0),)
+        expected["workflow_request_contract_bindings"] = binding_columns
     return expected
 
 
@@ -907,7 +1121,7 @@ def _validate_legacy_rows(
     return request_rows, source_rows
 
 
-def _validate_bindings(connection: sqlite3.Connection) -> None:
+def _validate_bindings(connection: sqlite3.Connection, *, schema_version: int) -> None:
     requests = {
         str(row["run_id"]): row
         for row in connection.execute(
@@ -921,10 +1135,12 @@ def _validate_bindings(connection: sqlite3.Connection) -> None:
             "SELECT run_id, definition_id, revision, source_sha256 FROM workflow_request_sources"
         ).fetchall()
     }
+    graph_column = ", graph_sha256" if schema_version == 2 else ""
     binding_rows = connection.execute(
         "SELECT run_id, workflow_id, definition_id, definition_revision, "
         "run_format_version, contract_version, contract_sha256, binding_digest, "
-        "normalized_input_sha256, request_digest, created_at "
+        "normalized_input_sha256, request_digest, created_at"
+        f"{graph_column} "
         "FROM workflow_request_contract_bindings"
     ).fetchall()
     for binding in binding_rows:
@@ -945,7 +1161,7 @@ def _validate_bindings(connection: sqlite3.Connection) -> None:
             or revision < 1
             or revision != source["revision"]
             or type(binding["run_format_version"]) is not int
-            or binding["run_format_version"] != 2
+            or binding["run_format_version"] not in ({2} if schema_version == 1 else {2, 3})
             or type(binding["contract_version"]) is not int
             or binding["contract_version"] != 1
             or not _is_sha256(binding["contract_sha256"])
@@ -956,6 +1172,14 @@ def _validate_bindings(connection: sqlite3.Connection) -> None:
             or not isinstance(binding["created_at"], str)
             or binding["created_at"] != request["created_at"]
         ):
+            raise StrictWorkflowRequestError(_UNAVAILABLE)
+        if schema_version == 1:
+            if binding["run_format_version"] != 2:
+                raise StrictWorkflowRequestError(_UNAVAILABLE)
+        elif binding["run_format_version"] == 2:
+            if binding["graph_sha256"] is not None:
+                raise StrictWorkflowRequestError(_UNAVAILABLE)
+        elif not _is_sha256(binding["graph_sha256"]):
             raise StrictWorkflowRequestError(_UNAVAILABLE)
         _parse_utc_timestamp(binding["created_at"])
 
@@ -982,6 +1206,10 @@ def _reservation_for_run(
     ).fetchone()
     if source is None:
         raise StrictWorkflowRequestError(_UNAVAILABLE)
+    version_row = connection.execute("PRAGMA user_version").fetchone()
+    graph_sha256 = (
+        binding["graph_sha256"] if version_row is not None and version_row[0] == 2 else None
+    )
     return StrictWorkflowRequestReservation(
         client_request_id=str(request["client_request_id"]),
         workflow_id=str(request["workflow_id"]),
@@ -997,6 +1225,7 @@ def _reservation_for_run(
         contract_sha256=str(binding["contract_sha256"]),
         binding_digest=str(binding["binding_digest"]),
         normalized_input_sha256=str(binding["normalized_input_sha256"]),
+        graph_sha256=graph_sha256,
     )
 
 
@@ -1018,9 +1247,11 @@ def _validate_input(request: StrictWorkflowRequestInput) -> None:
         or not _is_sha256(request.binding_digest)
         or not _is_sha256(request.normalized_input_sha256)
         or type(request.run_format_version) is not int
-        or request.run_format_version != 2
+        or request.run_format_version not in {2, 3}
         or type(request.contract_version) is not int
         or request.contract_version != 1
+        or (request.run_format_version == 2 and request.graph_sha256 is not None)
+        or (request.run_format_version == 3 and not _is_sha256(request.graph_sha256))
     ):
         raise StrictWorkflowRequestError(_INVALID_REQUEST)
     _parse_utc_timestamp(request.created_at)
@@ -1043,7 +1274,39 @@ def _same_request(
         and request.contract_sha256 == existing.contract_sha256
         and request.binding_digest == existing.binding_digest
         and request.normalized_input_sha256 == existing.normalized_input_sha256
+        and request.graph_sha256 == existing.graph_sha256
     )
+
+
+def _v1_storage_identity(connection: sqlite3.Connection) -> tuple[tuple[object, ...], ...]:
+    identity: list[tuple[object, ...]] = []
+    for table in (
+        "workflow_requests",
+        "workflow_request_sources",
+        "workflow_request_contract_bindings",
+    ):
+        rows = connection.execute(f"SELECT rowid, * FROM {table} ORDER BY rowid").fetchall()
+        identity.extend((table, *tuple(row)) for row in rows)
+    return tuple(identity)
+
+
+def _v2_migration_identity(connection: sqlite3.Connection) -> tuple[tuple[object, ...], ...]:
+    identity: list[tuple[object, ...]] = []
+    for table in ("workflow_requests", "workflow_request_sources"):
+        rows = connection.execute(f"SELECT rowid, * FROM {table} ORDER BY rowid").fetchall()
+        identity.extend((table, *tuple(row)) for row in rows)
+    rows = connection.execute(
+        "SELECT rowid, run_id, workflow_id, definition_id, definition_revision, "
+        "run_format_version, contract_version, contract_sha256, binding_digest, "
+        "normalized_input_sha256, request_digest, created_at, graph_sha256 "
+        "FROM workflow_request_contract_bindings ORDER BY rowid"
+    ).fetchall()
+    for row in rows:
+        values = tuple(row)
+        if values[-1] is not None:
+            raise StrictWorkflowRequestError(_UNAVAILABLE)
+        identity.append(("workflow_request_contract_bindings", *values[:-1]))
+    return tuple(identity)
 
 
 def _is_canonical_uuid(value: object) -> bool:
@@ -1094,6 +1357,22 @@ def _create_v1_schema(connection: sqlite3.Connection) -> None:
         _CREATE_STATE_INDEX,
         _CREATE_SOURCES,
         _CREATE_BINDINGS,
+    ):
+        connection.execute(statement)
+
+
+def _create_schema(connection: sqlite3.Connection, schema_version: int) -> None:
+    if schema_version == 1:
+        _create_v1_schema(connection)
+        return
+    if schema_version != 2:
+        raise StrictWorkflowRequestError(_INVALID_REQUEST)
+    for statement in (
+        _CREATE_REQUESTS,
+        _CREATE_CREATED_INDEX,
+        _CREATE_STATE_INDEX,
+        _CREATE_SOURCES,
+        _CREATE_BINDINGS_V2,
     ):
         connection.execute(statement)
 

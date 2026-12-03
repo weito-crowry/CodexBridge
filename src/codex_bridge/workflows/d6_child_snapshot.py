@@ -35,6 +35,7 @@ from .d6_child_bindings import (
     serialize_d6_child_graph_plan_v1,
     verify_d6_root_context,
 )
+from .definitions import _is_canonical_utc_timestamp
 from .strict_definitions import (
     StrictDefinitionRevision,
     _contract_binding,
@@ -43,6 +44,7 @@ from .strict_definitions import (
 from .strict_manifest import (
     _MAX_INPUT_BYTES,
     _MAX_WORKFLOW_BYTES,
+    StrictWorkflowSnapshotError,
     _parse_manifest_timestamp,
     _parse_workflow_source,
     _validate_sha256,
@@ -489,7 +491,7 @@ class D6PinnedRevisionSnapshot:
                     or canonical_json(metadata).encode("utf-8") != metadata_bytes
                 ):
                     raise D6PinnedSnapshotError("D6 pinned revision metadata is invalid")
-                _parse_manifest_timestamp(metadata["created_at"])
+                _validate_revision_timestamp(metadata["created_at"])
                 revisions[key] = _revision_from_payload(
                     definition_id=definition_id,
                     revision=revision_number,
@@ -701,7 +703,7 @@ class D6PinnedRevisionSnapshot:
                     or canonical_json(metadata).encode("utf-8") != metadata_bytes
                 ):
                     raise D6PinnedSnapshotError("D6 pinned revision metadata is invalid")
-                _parse_manifest_timestamp(metadata["created_at"])
+                _validate_revision_timestamp(metadata["created_at"])
                 source_text = source_bytes.decode("utf-8", errors="strict")
                 contract_text = contract_bytes.decode("utf-8", errors="strict")
                 revision = _revision_from_payload(
@@ -923,6 +925,17 @@ def _build_revision(
         contract_sha256=contract_sha256,
         binding_digest=binding_digest,
     )
+
+
+def _validate_revision_timestamp(value: object) -> None:
+    if type(value) is not str:
+        raise D6PinnedSnapshotError("D6 revision timestamp is invalid")
+    if _is_canonical_utc_timestamp(value):
+        return
+    try:
+        _parse_manifest_timestamp(value)
+    except StrictWorkflowSnapshotError:
+        raise D6PinnedSnapshotError("D6 revision timestamp is invalid") from None
 
 
 def _record_from_revision(revision: StrictDefinitionRevision) -> _RevisionRecord:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from .contracts import CompiledContract
@@ -131,6 +132,47 @@ class StrictWorkflowDefinitionRepository(WorkflowDefinitionRepository):
 
     def get(self, definition_id: str, revision: int | None = None) -> DefinitionRevision:
         return _definition_revision(self._strict_store.get(definition_id, revision))
+
+    def _create_d6(
+        self,
+        *,
+        mutation_request_id: str,
+        source_yaml: str,
+        max_live_codex_jobs: int,
+        contract: object,
+        resolver: Callable[[str, int], StrictDefinitionRevision],
+    ) -> StrictDefinitionRevision:
+        return self._strict_store.create_d6(
+            mutation_request_id=mutation_request_id,
+            source_yaml=source_yaml,
+            max_live_codex_jobs=max_live_codex_jobs,
+            contract=contract,
+            resolver=resolver,
+        )
+
+    def _update_d6(
+        self,
+        *,
+        definition_id: str,
+        expected_revision: int,
+        mutation_request_id: str,
+        source_yaml: str,
+        max_live_codex_jobs: int,
+        contract: object,
+        resolver: Callable[[str, int], StrictDefinitionRevision],
+    ) -> StrictDefinitionRevision:
+        return self._strict_store.update_d6(
+            definition_id=definition_id,
+            expected_revision=expected_revision,
+            mutation_request_id=mutation_request_id,
+            source_yaml=source_yaml,
+            max_live_codex_jobs=max_live_codex_jobs,
+            contract=contract,
+            resolver=resolver,
+        )
+
+    def _get_d6_exact(self, definition_id: str, revision: int) -> StrictDefinitionRevision:
+        return self._strict_store.get_d6_exact(definition_id, revision)
 
     def revision_for_etag(self, definition_id: str, etag: str) -> int | None:
         return self._strict_store.revision_for_etag(definition_id, etag)

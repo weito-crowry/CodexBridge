@@ -627,9 +627,12 @@ class WorkflowService:
             or type(getattr(saved, "max_live_codex_jobs", None)) is not int
         ):
             raise WorkflowContractUnavailable() from None
+        contract_version = getattr(saved, "contract_version", None)
+        if contract_version is None:
+            contract_version = getattr(getattr(saved, "contract", None), "contract_version", None)
         if (
-            getattr(saved, "contract_version", None) != 1
-            or type(getattr(saved, "contract_version", None)) is not int
+            contract_version != 1
+            or type(contract_version) is not int
             or type(getattr(saved, "contract_sha256", None)) is not str
             or type(getattr(saved, "binding_digest", None)) is not str
             or getattr(saved, "contract", None) is None
@@ -638,7 +641,13 @@ class WorkflowService:
         ):
             raise WorkflowContractUnavailable() from None
         try:
-            contract: CompiledContract = compile_contract(saved.contract)
+            saved_contract = getattr(saved, "contract", None)
+            contract: CompiledContract = (
+                saved_contract
+                if type(saved) is StrictDefinitionRevision
+                and type(saved_contract) is CompiledContract
+                else compile_contract(saved_contract)
+            )
         except Exception:
             raise WorkflowContractUnavailable() from None
         if contract.contract_sha256 != saved.contract_sha256:
@@ -697,6 +706,51 @@ class WorkflowService:
             source_yaml=saved.source_yaml,
             definition=copy.deepcopy(saved.definition),
             normalized_input=copy.deepcopy(normalized),
+        )
+
+    def _reserve_d6_root(
+        self,
+        *,
+        definition_id: str,
+        revision: int,
+        client_request_id: str,
+        input_data: Any,
+        workspace_root: str,
+    ) -> Any:
+        """Privately reserve a saved D6 root without starting a worker."""
+        if not self._enable_isolated_strict_runtime:
+            raise WorkflowServiceUnavailable("strict Workflow runtime is disabled")
+        from .d6_reservation import (
+            D6AgentReservationConfigV1,
+            D6RootReservationCoordinator,
+        )
+        from .strict_definitions import StrictWorkflowDefinitionStore
+
+        definitions = StrictWorkflowDefinitionStore(self._state_root)
+        saved = definitions.get_d6_exact(definition_id, revision)
+        prepared = self._prepare_strict_saved_run(
+            saved,
+            client_request_id,
+            input_data,
+            workspace_root,
+        )
+        agent_config = D6AgentReservationConfigV1(
+            allowed_roots=self._allowed_roots,
+            port=self._codex_bridge_port,
+            strict_runtime_enabled=self._enable_isolated_strict_runtime,
+            strict_agent_enabled=self._enable_strict_agent,
+        )
+        coordinator = D6RootReservationCoordinator(
+            self._state_root,
+            self._allowed_roots,
+            definition_store=definitions,
+            run_directory_factory=self._worker_manager.create_run_directory,
+        )
+        return coordinator.reserve_prepared_root(
+            saved,
+            prepared,
+            client_request_id=client_request_id,
+            agent_config=agent_config,
         )
 
     async def _admit_strict_saved_run(

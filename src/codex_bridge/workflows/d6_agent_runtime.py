@@ -334,6 +334,76 @@ def open_d6_agent_scope_v1(
         raise D6AgentRuntimeError() from None
 
 
+def initialize_d6_root_agent_ledger_v1(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    authority_json: str,
+) -> AgentInvocationLedger | None:
+    """Initialize only the root's local Agent ledger without building a provider."""
+    try:
+        authority = verify_d6_agent_authority_v1(snapshot, authority_json)
+        if authority is None:
+            raise D6AgentRuntimeError()
+        manifest = snapshot.context.manifest
+        revision = snapshot.revision(manifest.definition_id, manifest.definition_revision)
+        root = snapshot.directory.parent
+        if _is_symlink_or_junction(root) or not root.is_dir():
+            raise D6AgentRuntimeError()
+        database = root / "agent_invocations.sqlite"
+        if not _has_agent(revision):
+            if _is_symlink_or_junction(database) or database.exists():
+                raise D6AgentRuntimeError()
+            return None
+        if revision.max_live_codex_jobs != 1:
+            raise D6AgentRuntimeError()
+        identity = _agent_ledger_identity(
+            manifest.run_id,
+            manifest.workflow_id,
+            manifest.request_digest,
+            revision,
+            manifest.normalized_input_sha256,
+        )
+        context = canonical_agent_target_context(authority.port, authority.workspace_root)
+        return AgentInvocationLedger.initialize_new_database(root, identity, context)
+    except D6AgentRuntimeError:
+        raise
+    except Exception:
+        raise D6AgentRuntimeError() from None
+
+
+def verify_d6_root_agent_ledger_v1(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    authority_json: str | None,
+) -> None:
+    """Read-only verify the root-local ledger when the root itself owns Agent calls."""
+    try:
+        authority = verify_d6_agent_authority_v1(snapshot, authority_json)
+        manifest = snapshot.context.manifest
+        revision = snapshot.revision(manifest.definition_id, manifest.definition_revision)
+        root = snapshot.directory.parent
+        database = root / "agent_invocations.sqlite"
+        if _is_symlink_or_junction(root) or _is_symlink_or_junction(database):
+            raise D6AgentRuntimeError()
+        if not _has_agent(revision):
+            if database.exists():
+                raise D6AgentRuntimeError()
+            return
+        if authority is None or revision.max_live_codex_jobs != 1:
+            raise D6AgentRuntimeError()
+        identity = _agent_ledger_identity(
+            manifest.run_id,
+            manifest.workflow_id,
+            manifest.request_digest,
+            revision,
+            manifest.normalized_input_sha256,
+        )
+        context = canonical_agent_target_context(authority.port, authority.workspace_root)
+        AgentInvocationLedger.open_existing(root, identity, context)
+    except D6AgentRuntimeError:
+        raise
+    except Exception:
+        raise D6AgentRuntimeError() from None
+
+
 def run_d6_agent_action_v1(
     scope: _AgentScope,
     *,
