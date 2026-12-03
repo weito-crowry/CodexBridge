@@ -177,6 +177,17 @@ class ChildInvocationReceiptV1:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class ChildInvocationRecordV1:
+    """Prepared binding and its original timestamp, read from the ledger."""
+
+    binding: ChildInvocationBindingV1 = field(repr=False)
+    created_at: str = field(repr=False)
+
+    def __repr__(self) -> str:
+        return "ChildInvocationRecordV1(<verified>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _VerifiedChildOutputV1:
     invocation_sha256: str = field(repr=False)
     binding_sha256: str = field(repr=False)
@@ -218,6 +229,11 @@ class ChildInvocationLedgerV1:
             self._context = context
         except Exception:
             raise D6ChildLedgerUnavailable() from None
+
+    @property
+    def root_run_directory(self) -> Path:
+        """Return the configured root directory for private I2 path binding."""
+        return self._root_directory
 
     def initialize_new_database(self) -> None:
         root, database = self._database_path(required=False)
@@ -360,6 +376,10 @@ class ChildInvocationLedgerV1:
             connection.close()
 
     def read_child(self, invocation_sha256: str) -> ChildInvocationBindingV1:
+        return self.read_child_record(invocation_sha256).binding
+
+    def read_child_record(self, invocation_sha256: str) -> ChildInvocationRecordV1:
+        """Read a verified prepared row without losing its first-write time."""
         try:
             _validate_sha256(invocation_sha256)
             _root, database = self._database_path(required=True)
@@ -373,7 +393,10 @@ class ChildInvocationLedgerV1:
                 ).fetchone()
                 if row is None:
                     raise D6ChildLedgerConflict()
-                return self._decode_invocation_row(connection, row)
+                binding = self._decode_invocation_row(connection, row)
+                created_at = row["created_at"]
+                _parse_manifest_timestamp(created_at)
+                return ChildInvocationRecordV1(binding, created_at)
             finally:
                 connection.close()
         except D6ChildLedgerError:

@@ -33,6 +33,7 @@
 | [D6-I0: 子Workflow実行契約](phases/D6-I0-child-workflow-runtime-contract.md) | DRAFT（native DBOS child feasibility PoCのみ実証、製品実装なし） | 静的pinned revision参照、root/child identity、native child/replay境界、[I0 PoC evidence](phases/D6-I0-child-workflow-runtime-poc-evidence.md) |
 | [D6-I1-A: 子Workflow wire・静的graph](phases/D6-I1A-static-child-graph.md) | DRAFT（private validator/compilerの隔離実装。保存/admission/実行は未接続） | strict pinned revision参照、task-tree wire、immutable graph plan、domain-separated digest |
 | [D6-I1-B: versioned root/child bindingとinvocation ledger](phases/D6-I1B-child-binding-and-ledger.md) | DRAFT（private binding/ledgerの隔離実装。production reservation/admission/dispatch未接続） | manifest v3、graph-bound request digest、子invocation identity、root-local immutable prepared rowsとresult receipt |
+| [D6-I2: child snapshot・入力正規化・変数・return境界](phases/D6-I2-child-snapshot-and-contract.md) | DRAFT（private snapshot/preparation/variable/receiptを隔離検証。production save/admission/worker/DBOS未接続） | graph到達revisionの固定snapshot、明示入力評価とD1正規化、子専用variables.sqlite、contract検証済みreturn receipt |
 
 ## Phase一覧
 
@@ -45,7 +46,7 @@
 | D3 | 機械判定・エージェント判定・レビュー | **DRAFT（formal design。isolated composition scopeを留保付き受入。実機D3合成・D4未実施）** |
 | D4 | 単一Issue相当の修正要求・1回修正・実test検証・review・受入の縦断実証 | **DRAFT（formal design。I1資材を用いたI2 operational acceptance 13/13 PASS、I3文書closeout済み）** |
 | D5 | While / Repeat-Until / Break / Continue、有界反復 | **DRAFT（formal design。I6の記録済み単一正常系operational scopeは留保付き受入済み。recovery/performance/general rolloutは未受入）** |
-| D6 | サブWorkflow呼び出し・親子永続化・引数戻り値 | **DRAFT（I0 PoC、I1-A validator/compiler、I1-B binding/ledgerは隔離検証。保存/admission/実行は未接続）** |
+| D6 | サブWorkflow呼び出し・親子永続化・引数戻り値 | **DRAFT（I0 PoC、I1-A validator/compiler、I1-B binding/ledger、I2 child snapshot/preparationは隔離検証。保存/admission/worker/DBOS実行は未接続）** |
 | D7 | 複数Issue For・Git連携・結果集計 | **PLANNED** |
 | D8 | GUI編集・実行表示・MCP管理拡充 | **PLANNED** |
 

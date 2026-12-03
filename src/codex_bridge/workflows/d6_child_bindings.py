@@ -722,12 +722,13 @@ def _normalize_anchor(anchor: object) -> D6RootReservationAnchorV1:
         result = anchor
     else:
         raise D6BindingError("D6 root reservation anchor type is invalid")
+    from .strict_requests import _REQUEST_ID
+
     if (
         type(result.version) is not int
         or result.version != 1
         or type(result.client_request_id) is not str
-        or not result.client_request_id
-        or len(result.client_request_id) > 256
+        or _REQUEST_ID.fullmatch(result.client_request_id) is None
         or type(result.run_format_version) is not int
         or result.run_format_version != 3
         or type(result.definition_revision) is not int
