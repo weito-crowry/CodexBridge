@@ -233,6 +233,11 @@ def _verified_child_output_for_isolated_test(
 class ChildInvocationLedgerV1:
     """Explicitly initialized isolated ledger rooted at one verified D6 context."""
 
+    _schema_version = _SCHEMA_VERSION
+    _create_statements = _CREATE_STATEMENTS
+    _expected_schema = _EXPECTED_SCHEMA
+    _table_columns = _TABLE_COLUMNS
+
     def __init__(self, root_run_directory: Path, context: D6VerifiedRootContextV1) -> None:
         try:
             _verify_context_shape(context)
@@ -269,9 +274,9 @@ class ChildInvocationLedgerV1:
             _configure_write_connection(connection)
             connection.execute("BEGIN IMMEDIATE")
             self._expect_empty_database(connection)
-            for statement in _CREATE_STATEMENTS:
+            for statement in self._create_statements:
                 connection.execute(statement)
-            connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+            connection.execute(f"PRAGMA user_version={self._schema_version}")
             manifest = self._context.manifest
             connection.execute(
                 """INSERT INTO root_binding (
@@ -655,23 +660,23 @@ class ChildInvocationLedgerV1:
         check_integrity: bool = False,
     ) -> None:
         version = connection.execute("PRAGMA user_version").fetchone()
-        if version is None or type(version[0]) is not int or version[0] != _SCHEMA_VERSION:
+        if version is None or type(version[0]) is not int or version[0] != self._schema_version:
             raise D6ChildLedgerUnavailable()
         objects = connection.execute(
             """SELECT type, name, sql FROM sqlite_master
                WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"""
         ).fetchall()
-        if len(objects) != len(_EXPECTED_SCHEMA):
+        if len(objects) != len(self._expected_schema):
             raise D6ChildLedgerUnavailable()
         for row in objects:
-            expected = _EXPECTED_SCHEMA.get(row["name"])
+            expected = self._expected_schema.get(row["name"])
             if (
                 expected is None
-                or row["type"] != ("table" if row["name"] in _TABLE_COLUMNS else "trigger")
+                or row["type"] != ("table" if row["name"] in self._table_columns else "trigger")
                 or _normalize_sql(row["sql"]) != _normalize_sql(expected)
             ):
                 raise D6ChildLedgerUnavailable()
-        for table, expected_columns in _TABLE_COLUMNS.items():
+        for table, expected_columns in self._table_columns.items():
             actual = tuple(tuple(row) for row in connection.execute(f"PRAGMA table_info({table})"))
             if actual != expected_columns:
                 raise D6ChildLedgerUnavailable()

@@ -463,17 +463,27 @@ def _open_step_runtime(
     binding_data = context["store_binding"]
     root = Path(context["root_directory"])
     run_kind = identity.get("execution_kind")
+    children: Path | None = None
     if run_kind == "d6-root-v1":
         directory = root
     elif run_kind == "d6-child-v1":
         child_id = identity.get("child_execution_id")
         if type(child_id) is not str or identity.get("run_id") != child_id:
             raise D6VariableRuntimeError()
-        directory = root / "children" / child_id
+        children = root / "children"
+        directory = children / child_id
     else:
         raise D6VariableRuntimeError()
     if (
         _is_symlink_or_junction(root)
+        or (
+            children is not None
+            and (
+                _is_symlink_or_junction(children)
+                or not children.is_dir()
+                or children.resolve(strict=True).parent != root.resolve(strict=True)
+            )
+        )
         or _is_symlink_or_junction(directory)
         or not directory.is_dir()
         or directory.resolve(strict=True).parent != directory.parent.resolve(strict=True)

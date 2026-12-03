@@ -36,6 +36,7 @@ from .d6_child_ledger import (
     D6ChildLedgerError,
     _VerifiedChildOutputV1,
 )
+from .d6_child_ledger_v2 import ChildInvocationLedgerV2
 from .d6_child_snapshot import (
     D6PinnedSnapshotError,
     D6VerifiedPinnedSnapshotV1,
@@ -64,6 +65,7 @@ _CHILD_DIRECTORY = "children"
 _CHILD_MANIFEST_FILENAME = "child-manifest.json"
 _CHILD_INPUT_FILENAME = "input.json"
 _VARIABLES_FILENAME = "variables.sqlite"
+_STAGE_OWNER_FILENAME = ".d6-child-stage-owner.json"
 _CHILD_FORMAT_VERSION = 1
 _VARIABLE_STORE_SCHEMA_VERSION = 1
 _CHILD_SEAL = object()
@@ -323,6 +325,25 @@ class D6ChildWorkflowPreparer:
         parent_eval_data: object,
         jq_variables: Mapping[str, object],
     ) -> D6PreparedChildV1:
+        prepared_input = self.prepare_child_input(
+            parent,
+            node_pointer,
+            iteration_vector,
+            parent_eval_data=parent_eval_data,
+            jq_variables=jq_variables,
+        )
+        return self.prepare_from_saved(prepared_input)
+
+    def prepare_child_input(
+        self,
+        parent: ChildInvocationBindingV1 | None,
+        node_pointer: str,
+        iteration_vector: tuple[int, ...] | list[int],
+        *,
+        parent_eval_data: object,
+        jq_variables: Mapping[str, object],
+    ) -> D6PreparedChildInputV1:
+        """Persist or restore immutable child input before snapshot materialization."""
         try:
             parent_revision = self._parent_revision(parent)
             task_spec, callee_key = self._verified_call(parent_revision, node_pointer)
@@ -335,19 +356,57 @@ class D6ChildWorkflowPreparer:
                 "input",
             }:
                 raise D6ChildPreparationError()
-            input_template = with_value["input"]
-            raw_child_input = _evaluate_child_input(
-                input_template,
-                raw_data,
-                raw_variables,
-                parent_revision.contract,
-            )
             child_revision = self._snapshot.revision(
                 callee_key.definition_id,
                 callee_key.revision,
             )
             child_contract = child_revision.contract
-            if type(child_contract) is not CompiledContract or type(raw_child_input) is not dict:
+            if type(child_contract) is not CompiledContract:
+                raise D6ChildPreparationError()
+            parent_eval_sha256 = sha256_json(raw_data)
+            jq_variables_sha256 = sha256_json(raw_variables)
+            if type(self._ledger) is ChildInvocationLedgerV2:
+                manifest = self._context.manifest
+                parent_execution_id = (
+                    manifest.run_id if parent is None else parent.child_execution_id
+                )
+                parent_workflow_id = (
+                    manifest.workflow_id if parent is None else parent.child_workflow_id
+                )
+                existing = self._ledger.find_prepared_child(
+                    parent_execution_id=parent_execution_id,
+                    parent_workflow_id=parent_workflow_id,
+                    parent=parent,
+                    node_pointer=node_pointer,
+                    iteration_vector=iteration_vector,
+                )
+                if existing is not None:
+                    binding = existing.binding
+                    normalized = existing.normalized_input
+                    normalized_json = canonical_json(normalized)
+                    if (
+                        existing.parent_eval_sha256 != parent_eval_sha256
+                        or existing.jq_variables_sha256 != jq_variables_sha256
+                        or binding.child_definition_id != callee_key.definition_id
+                        or binding.child_definition_revision != callee_key.revision
+                        or canonical_json(normalize_input(child_contract, normalized))
+                        != existing.normalized_input_json
+                        or normalized_json != existing.normalized_input_json
+                    ):
+                        raise D6ChildPreparationError()
+                    return D6PreparedChildInputV1(
+                        binding=binding,
+                        parent=parent,
+                        _normalized_input_json=normalized_json,
+                        _seal=_PREPARED_INPUT_SEAL,
+                    )
+            raw_child_input = _evaluate_child_input(
+                with_value["input"],
+                raw_data,
+                raw_variables,
+                parent_revision.contract,
+            )
+            if type(raw_child_input) is not dict:
                 raise D6ChildPreparationError()
             normalized = normalize_input(child_contract, raw_child_input)
             normalized_json = canonical_json(normalized)
@@ -366,14 +425,22 @@ class D6ChildWorkflowPreparer:
                 or binding.child_definition_revision != callee_key.revision
             ):
                 raise D6ChildPreparationError()
-            self._ledger.prepare_child(binding, parent=parent)
-            prepared_input = D6PreparedChildInputV1(
+            if type(self._ledger) is ChildInvocationLedgerV2:
+                self._ledger.prepare_child_input(
+                    binding,
+                    parent=parent,
+                    normalized_input_json=normalized_json,
+                    parent_eval_sha256=parent_eval_sha256,
+                    jq_variables_sha256=jq_variables_sha256,
+                )
+            else:
+                self._ledger.prepare_child(binding, parent=parent)
+            return D6PreparedChildInputV1(
                 binding=binding,
                 parent=parent,
                 _normalized_input_json=normalized_json,
                 _seal=_PREPARED_INPUT_SEAL,
             )
-            return self.prepare_from_saved(prepared_input)
         except D6ChildPreparationError:
             raise
         except (D6BindingError, D6ChildLedgerError, D6PinnedSnapshotError, OwsError):
@@ -395,6 +462,21 @@ class D6ChildWorkflowPreparer:
             record = self._ledger.read_child_record(binding.invocation_sha256)
             if record.binding != binding:
                 raise D6ChildPreparationError()
+            if type(self._ledger) is ChildInvocationLedgerV2:
+                persisted = self._ledger.find_prepared_child(
+                    parent_execution_id=binding.parent_execution_id,
+                    parent_workflow_id=binding.parent_workflow_id,
+                    parent=parent,
+                    node_pointer=binding.node_pointer,
+                    iteration_vector=binding.iteration_vector,
+                )
+                if (
+                    persisted is None
+                    or persisted.binding != binding
+                    or persisted.created_at != record.created_at
+                    or persisted.normalized_input_json != prepared_input._normalized_input_json
+                ):
+                    raise D6ChildPreparationError()
             normalized_input = prepared_input.normalized_input
             revision = self._snapshot.revision(
                 binding.child_definition_id,
@@ -509,11 +591,14 @@ class D6ChildWorkflowPreparer:
             self._verify_child_directory(target, binding, normalized_input_json, revision, record)
             return target.resolve(strict=True)
 
+        _cleanup_owned_child_stages(children, binding)
+
         stage = Path(tempfile.mkdtemp(prefix=".d6-child-stage-", dir=children))
         published = False
         try:
             if _is_symlink_or_junction(stage):
                 raise D6ChildPreparationError()
+            (stage / _STAGE_OWNER_FILENAME).write_bytes(_child_stage_owner_bytes(binding))
             (stage / _CHILD_MANIFEST_FILENAME).write_bytes(
                 _child_manifest_bytes(binding, record.created_at)
             )
@@ -522,7 +607,15 @@ class D6ChildWorkflowPreparer:
             )
             variable_binding = _variable_binding(binding, record.created_at)
             StrictWorkflowVariableStore(stage).initialize_new_database(variable_binding)
-            self._verify_child_directory(stage, binding, normalized_input_json, revision, record)
+            self._verify_child_directory(
+                stage,
+                binding,
+                normalized_input_json,
+                revision,
+                record,
+                stage_owner=True,
+            )
+            (stage / _STAGE_OWNER_FILENAME).unlink()
             try:
                 os.rename(stage, target)
                 published = True
@@ -536,6 +629,7 @@ class D6ChildWorkflowPreparer:
                     revision,
                     record,
                 )
+                _remove_owned_child_stage(stage, binding, current_process=True)
                 return target.resolve(strict=True)
             self._verify_child_directory(target, binding, normalized_input_json, revision, record)
             return target.resolve(strict=True)
@@ -545,7 +639,7 @@ class D6ChildWorkflowPreparer:
             raise D6ChildPreparationError() from None
         finally:
             if not published and stage.exists():
-                shutil.rmtree(stage, ignore_errors=True)
+                _remove_owned_child_stage(stage, binding, current_process=True)
 
     def _verify_child_directory(
         self,
@@ -554,6 +648,8 @@ class D6ChildWorkflowPreparer:
         normalized_input_json: str,
         revision: StrictDefinitionRevision,
         record: ChildInvocationRecordV1,
+        *,
+        stage_owner: bool = False,
     ) -> None:
         if (
             _is_symlink_or_junction(directory)
@@ -563,12 +659,18 @@ class D6ChildWorkflowPreparer:
             raise D6ChildPreparationError()
         files = _list_child_files(directory)
         required = {_CHILD_MANIFEST_FILENAME, _CHILD_INPUT_FILENAME, _VARIABLES_FILENAME}
+        if stage_owner:
+            required.add(_STAGE_OWNER_FILENAME)
         allowed = required | {
             f"{_VARIABLES_FILENAME}-wal",
             f"{_VARIABLES_FILENAME}-shm",
             f"{_VARIABLES_FILENAME}-journal",
         }
         if not required.issubset(files) or not files.issubset(allowed):
+            raise D6ChildPreparationError()
+        if stage_owner and _read_child_file(
+            directory / _STAGE_OWNER_FILENAME, 4096
+        ) != _child_stage_owner_bytes(binding):
             raise D6ChildPreparationError()
         manifest_bytes = _read_child_file(
             directory / _CHILD_MANIFEST_FILENAME,
@@ -836,6 +938,65 @@ def _list_child_files(directory: Path) -> set[str]:
                 raise D6ChildPreparationError()
             result.add(entry.name)
     return result
+
+
+def _child_stage_owner_bytes(binding: ChildInvocationBindingV1) -> bytes:
+    return canonical_json(
+        {
+            "version": 1,
+            "invocation_sha256": binding.invocation_sha256,
+            "binding_sha256": binding.binding_sha256,
+        }
+    ).encode("utf-8", errors="strict")
+
+
+def _cleanup_owned_child_stages(children: Path, binding: ChildInvocationBindingV1) -> None:
+    try:
+        for stage in children.iterdir():
+            if stage.name.startswith(".d6-child-stage-"):
+                _remove_owned_child_stage(stage, binding, current_process=False)
+    except D6ChildPreparationError:
+        raise
+    except Exception:
+        raise D6ChildPreparationError() from None
+
+
+def _remove_owned_child_stage(
+    stage: Path,
+    binding: ChildInvocationBindingV1,
+    *,
+    current_process: bool,
+) -> None:
+    try:
+        if (
+            _is_symlink_or_junction(stage)
+            or not stage.is_dir()
+            or stage.parent.resolve(strict=True) != stage.resolve(strict=True).parent
+        ):
+            return
+        marker = stage / _STAGE_OWNER_FILENAME
+        marker_matches = (
+            not _is_symlink_or_junction(marker)
+            and marker.is_file()
+            and marker.stat().st_size <= 4096
+            and marker.read_bytes() == _child_stage_owner_bytes(binding)
+        )
+        if not current_process and not marker_matches:
+            return
+        if marker.exists() and not marker_matches:
+            return
+        with os.scandir(stage) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if (
+                    _is_symlink_or_junction(path)
+                    or entry.is_symlink()
+                    or not entry.is_file(follow_symlinks=False)
+                ):
+                    return
+        shutil.rmtree(stage)
+    except OSError:
+        return
 
 
 def _read_child_file(path: Path, max_bytes: int) -> bytes:

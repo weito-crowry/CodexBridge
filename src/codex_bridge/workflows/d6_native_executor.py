@@ -22,7 +22,8 @@ from .d6_child_bindings import (
     D6RootManifestV3,
     _verify_context_shape,
 )
-from .d6_child_ledger import ChildInvocationLedgerV1, D6ChildLedgerError
+from .d6_child_ledger import D6ChildLedgerError
+from .d6_child_ledger_v2 import ChildInvocationLedgerV2
 from .d6_child_preparation import (
     D6ChildWorkflowPreparer,
     restore_prepared_child_input_v1,
@@ -113,9 +114,9 @@ def _reopen(
         raise D6NativeExecutionError() from None
 
 
-def _ledger(snapshot: D6VerifiedPinnedSnapshotV1) -> ChildInvocationLedgerV1:
+def _ledger(snapshot: D6VerifiedPinnedSnapshotV1) -> ChildInvocationLedgerV2:
     try:
-        ledger = ChildInvocationLedgerV1(snapshot.directory.parent, snapshot.context)
+        ledger = ChildInvocationLedgerV2(snapshot.directory.parent, snapshot.context)
         # Opening a read verifies the immutable root binding and schema without mutation.
         ledger.verify_root_binding_readonly()
         return ledger
@@ -179,6 +180,11 @@ def _step_digest(kind: str, value: object) -> str:
 @cache
 def _prepare_child_step(step_name: str) -> Any:
     return DBOS.step(name=step_name)(_prepare_child_step_body)
+
+
+@cache
+def _materialize_child_step(step_name: str) -> Any:
+    return DBOS.step(name=step_name)(_materialize_child_step_body)
 
 
 @cache
@@ -247,14 +253,14 @@ def _prepare_child_step_body(
                 or parent.child_workflow_id != parent_workflow_id
             ):
                 raise D6NativeExecutionError()
-        prepared = D6ChildWorkflowPreparer(snapshot, ledger).prepare_child(
+        prepared_input = D6ChildWorkflowPreparer(snapshot, ledger).prepare_child_input(
             parent,
             node_pointer,
             iteration_vector,
             parent_eval_data=parent_eval_data,
             jq_variables=jq_variables,
         )
-        durable_input_json = prepared.durable_input.to_json()
+        durable_input_json = prepared_input.to_json()
         envelope = {
             "version": 1,
             "parent_execution_id": parent_execution_id,
@@ -266,6 +272,31 @@ def _prepare_child_step_body(
             "prepared_input_json": durable_input_json,
         }
         return canonical_json(envelope)
+    except D6NativeExecutionError:
+        raise
+    except Exception:
+        raise D6NativeExecutionError() from None
+
+
+def _materialize_child_step_body(
+    root_directory: str,
+    manifest_json: str,
+    anchor_json: str,
+    prepared_input_json: str,
+) -> str:
+    try:
+        snapshot = _reopen(root_directory, manifest_json, anchor_json)
+        _verify_i3a_graph(snapshot)
+        ledger = _ledger(snapshot)
+        prepared_input = restore_prepared_child_input_v1(snapshot, prepared_input_json)
+        prepared = D6ChildWorkflowPreparer(snapshot, ledger).prepare_from_saved(prepared_input)
+        return canonical_json(
+            {
+                "version": 1,
+                "invocation_sha256": prepared.binding.invocation_sha256,
+                "binding_sha256": prepared.binding.binding_sha256,
+            }
+        )
     except D6NativeExecutionError:
         raise
     except Exception:
@@ -486,7 +517,7 @@ def _make_runtime_handlers(
     manifest_json: str,
     anchor_json: str,
     snapshot: D6VerifiedPinnedSnapshotV1,
-    ledger: ChildInvocationLedgerV1,
+    ledger: ChildInvocationLedgerV2,
     parent: ChildInvocationBindingV1 | None,
     parent_execution_id: str,
     parent_workflow_id: str,
@@ -567,6 +598,23 @@ def _make_runtime_handlers(
                 or binding.parent_workflow_id != parent_workflow_id
                 or binding.node_pointer != node_pointer
                 or binding.iteration_vector != tuple(vector)
+            ):
+                raise D6NativeExecutionError()
+            materialize_step_name = f"d6-materialize-{binding.invocation_sha256}"
+            materialized_json = _materialize_child_step(materialize_step_name)(
+                root_directory,
+                manifest_json,
+                anchor_json,
+                envelope["prepared_input_json"],
+            )
+            materialized = parse_strict_json(materialized_json)
+            if (
+                type(materialized) is not dict
+                or set(materialized) != {"version", "invocation_sha256", "binding_sha256"}
+                or canonical_json(materialized) != materialized_json
+                or materialized["version"] != 1
+                or materialized["invocation_sha256"] != binding.invocation_sha256
+                or materialized["binding_sha256"] != binding.binding_sha256
             ):
                 raise D6NativeExecutionError()
             prepared_child = preparer.prepare_from_saved(durable_input)

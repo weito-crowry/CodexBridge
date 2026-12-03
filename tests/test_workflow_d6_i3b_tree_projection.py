@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 
-from codex_bridge.workflows.d6_child_ledger import ChildInvocationLedgerV1
+from codex_bridge.workflows.d6_child_ledger_v2 import ChildInvocationLedgerV2
 from codex_bridge.workflows.d6_native_executor import _root_execution_identity
 from codex_bridge.workflows.d6_tree_projection import (
     D6RootWorkerObservationV1,
@@ -121,7 +121,7 @@ def test_d6_durable_mutation_verification_rejects_tampered_history(tmp_path: Pat
         adapter.verify_historical_prepared_readonly(prepared)
 
 
-def test_d6_tree_projection_keeps_prepared_child_pending_only_with_live_root(
+def test_d6_tree_projection_rejects_prepared_child_without_root_row(
     tmp_path: Path,
 ) -> None:
     _run_id, _workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(tmp_path / "run")
@@ -130,7 +130,7 @@ def test_d6_tree_projection_keeps_prepared_child_pending_only_with_live_root(
     assert prepared.directory.is_dir()
     initialized = _run_worker(root_text, bootstrap_text, "initialize-only")
     assert initialized.returncode == 0, initialized.stdout + initialized.stderr
-    ledger = ChildInvocationLedgerV1(root, snapshot.context)
+    ledger = ChildInvocationLedgerV2(root, snapshot.context)
     assert ledger.read_tree_snapshot().records
     database = root / "dbos.sqlite"
     with sqlite3.connect(database) as connection:
@@ -140,7 +140,7 @@ def test_d6_tree_projection_keeps_prepared_child_pending_only_with_live_root(
     before_ledger = hashlib.sha256((root / "child-invocations.sqlite").read_bytes()).hexdigest()
     live = D6RootWorkerObservationV1(ownership_verified=True, alive=True)
     stopped = D6RootWorkerObservationV1(ownership_verified=True, alive=False)
-    assert project_d6_tree_status(snapshot, ledger, database, live).status == "starting"
+    assert project_d6_tree_status(snapshot, ledger, database, live).status == "needs_reconciliation"
     assert (
         project_d6_tree_status(snapshot, ledger, database, stopped).status == "needs_reconciliation"
     )

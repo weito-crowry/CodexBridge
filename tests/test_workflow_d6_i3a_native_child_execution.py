@@ -27,7 +27,7 @@ from codex_bridge.workflows.d6_child_bindings import (
     create_d6_root_manifest_v3,
     verify_d6_root_context,
 )
-from codex_bridge.workflows.d6_child_ledger import ChildInvocationLedgerV1
+from codex_bridge.workflows.d6_child_ledger_v2 import ChildInvocationLedgerV2
 from codex_bridge.workflows.d6_child_preparation import D6ChildWorkflowPreparer
 from codex_bridge.workflows.d6_child_snapshot import D6PinnedRevisionSnapshot
 from codex_bridge.workflows.d6_native_executor import (
@@ -725,7 +725,7 @@ def _make_fixture(
             store_schema_version=manifest.variable_store_schema_version,
         )
     )
-    ChildInvocationLedgerV1(root_directory, context).initialize_new_database()
+    ChildInvocationLedgerV2(root_directory, context).initialize_new_database()
 
     manifest_json = canonical_json(manifest.to_dict())
     anchor_json = canonical_json(asdict(anchor))
@@ -822,14 +822,14 @@ def _read_variable_state(database: Path, run_id: str) -> dict[str, Any]:
 
 def _reopen_snapshot_and_ledger(
     root: Path, bootstrap_path: Path
-) -> tuple[D6PinnedRevisionSnapshot, ChildInvocationLedgerV1]:
+) -> tuple[D6PinnedRevisionSnapshot, ChildInvocationLedgerV2]:
     bootstrap = json.loads(bootstrap_path.read_text(encoding="utf-8"))
     snapshot = D6PinnedRevisionSnapshot.reopen_from_binding(
         root,
         bootstrap["manifest_json"],
         bootstrap["anchor_json"],
     )
-    ledger = ChildInvocationLedgerV1(root, snapshot.context)
+    ledger = ChildInvocationLedgerV2(root, snapshot.context)
     return snapshot, ledger
 
 
@@ -844,7 +844,7 @@ def _prepare_root_child(
         bootstrap["manifest_json"],
         bootstrap["anchor_json"],
     )
-    ledger = ChildInvocationLedgerV1(root, snapshot.context)
+    ledger = ChildInvocationLedgerV2(root, snapshot.context)
     ledger.verify_root_binding_readonly()
     edge = next(
         item

@@ -83,8 +83,9 @@ difference between the DBOS and ledger reads.
 ## Isolated execution evidence
 
 The native DBOS fixture executes a variable-bearing root, child, and
-grandchild. Four root loop iterations invoke two distinct child call pointers
-per iteration, and each child invokes one grandchild. The result is
+grandchild. Two root loop iterations each invoke two distinct child call
+pointers, and each direct child invokes one grandchild. This yields four direct
+children plus four grandchildren. The result is
 `{"accepted":true,"seen":4}`. The isolated DBOS database contains nine workflow
 rows (root plus eight children), eight distinct prepared child bindings and
 receipts, and sixteen native child start/join references. Root mutations end

@@ -54,6 +54,10 @@ class D6TreeProjectionError(RuntimeError):
         super().__init__("D6 execution tree is inconsistent or unavailable")
 
 
+class _D6DbosNotInitialized(D6TreeProjectionError):
+    """DBOS has not yet published its SQLite system schema for this root."""
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class D6RootWorkerObservationV1:
     ownership_verified: bool = field(repr=False)
@@ -108,14 +112,21 @@ def project_d6_tree_status(
             or type(worker.ownership_verified) is not bool
         ):
             raise D6TreeProjectionError()
-        tree, workflow_rows, operation_rows = _read_tree(snapshot, ledger, dbos_database)
+        try:
+            tree, workflow_rows, operation_rows = _read_tree(snapshot, ledger, dbos_database)
+        except _D6DbosNotInitialized:
+            return _project_pre_dbos_start(snapshot, ledger, worker)
         manifest = snapshot.context.manifest
         row_by_id = {row.workflow_id: row for row in workflow_rows}
         root_row = row_by_id.get(manifest.workflow_id)
         if root_row is None:
-            if _has_child_dbos_evidence(workflow_rows, operation_rows):
+            if (
+                _has_child_dbos_evidence(workflow_rows, operation_rows)
+                or tree.records
+                or tree.receipts
+            ):
                 raise D6TreeProjectionError()
-            if _worker_live(worker):
+            if _worker_live(worker) and _root_variable_is_initial(snapshot):
                 return D6TreeStatusProjectionV1("starting", None, None)
             return D6TreeStatusProjectionV1(
                 "needs_reconciliation", None, "strict_execution_uncertain"
@@ -123,8 +134,23 @@ def project_d6_tree_status(
 
         if root_row.name != _ROOT_WORKFLOW_NAME or root_row.parent_workflow_id not in (None, ""):
             raise D6TreeProjectionError()
+        if _is_live_child_publication_candidate(
+            snapshot, tree, workflow_rows, operation_rows
+        ) and _worker_live(worker):
+            tree, workflow_rows, operation_rows = _read_tree(snapshot, ledger, dbos_database)
+            row_by_id = {row.workflow_id: row for row in workflow_rows}
+            root_row = row_by_id.get(manifest.workflow_id)
+            if (
+                root_row is None
+                or root_row.name != _ROOT_WORKFLOW_NAME
+                or root_row.parent_workflow_id not in (None, "")
+                or root_row.status not in _ACTIVE_STATUSES | {"SUCCESS"}
+            ):
+                raise D6TreeProjectionError()
         children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
         if root_row.status in _FAILED_STATUSES:
+            if any(item.active for item in children):
+                raise D6TreeProjectionError()
             return D6TreeStatusProjectionV1("failed", None, "strict_execution_failed")
         if root_row.status in _ACTIVE_STATUSES:
             if _worker_live(worker):
@@ -140,7 +166,12 @@ def project_d6_tree_status(
             tree, workflow_rows, operation_rows = _read_tree(snapshot, ledger, dbos_database)
             row_by_id = {row.workflow_id: row for row in workflow_rows}
             root_row = row_by_id.get(manifest.workflow_id)
-            if root_row is None or root_row.status != "SUCCESS":
+            if (
+                root_row is None
+                or root_row.name != _ROOT_WORKFLOW_NAME
+                or root_row.parent_workflow_id not in (None, "")
+                or root_row.status != "SUCCESS"
+            ):
                 raise D6TreeProjectionError()
             children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
             if not all(item.complete for item in children):
@@ -174,7 +205,14 @@ def require_d6_children_complete_for_root(
         manifest = snapshot.context.manifest
         rows = {row.workflow_id: row for row in workflow_rows}
         root_row = rows.get(manifest.workflow_id)
-        if root_row is None or root_row.parent_workflow_id not in (None, ""):
+        if (
+            root_row is None
+            or root_row.name != _ROOT_WORKFLOW_NAME
+            or root_row.parent_workflow_id not in (None, "")
+            or root_row.status not in _ACTIVE_STATUSES
+            or root_row.output is not None
+            or root_row.error is not None
+        ):
             raise D6TreeProjectionError()
         children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
         if not all(item.complete for item in children):
@@ -190,6 +228,7 @@ class _ChildEvidence:
     record: ChildInvocationRecordV1
     receipt: ChildInvocationReceiptV1 | None
     complete: bool
+    active: bool
 
 
 def _read_tree(
@@ -202,11 +241,14 @@ def _read_tree(
     if (
         _is_symlink_or_junction(root_directory)
         or _is_symlink_or_junction(candidate)
-        or not candidate.is_file()
-        or candidate.resolve(strict=True).parent != root_directory
+        or candidate != root_directory / "dbos.sqlite"
+        or (candidate.exists() and not candidate.is_file())
+        or (candidate.exists() and candidate.resolve(strict=True).parent != root_directory)
     ):
         raise D6TreeProjectionError()
     tree = ledger.read_tree_snapshot()
+    if not candidate.exists():
+        raise _D6DbosNotInitialized()
     connection: sqlite3.Connection | None = None
     try:
         connection = sqlite3.connect(
@@ -219,6 +261,14 @@ def _read_tree(
         connection.execute("PRAGMA query_only=ON")
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("BEGIN")
+        user_objects = connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        user_version = connection.execute("PRAGMA user_version").fetchone()
+        if user_objects is None and user_version is not None and user_version[0] == 0:
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()
+            if integrity is None or integrity[0] != "ok":
+                raise D6TreeProjectionError()
+            connection.execute("ROLLBACK")
+            raise _D6DbosNotInitialized()
         if not _WORKFLOW_STATUS_COLUMNS.issubset(_table_columns(connection, "workflow_status")):
             raise D6TreeProjectionError()
         if not _WORKFLOW_OUTPUT_COLUMNS.issubset(_table_columns(connection, "workflow_output")):
@@ -259,6 +309,109 @@ def _read_tree(
     finally:
         if connection is not None:
             connection.close()
+
+
+def _project_pre_dbos_start(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    ledger: ChildInvocationLedgerV1,
+    worker: D6RootWorkerObservationV1,
+) -> D6TreeStatusProjectionV1:
+    try:
+        if not _worker_live(worker):
+            raise D6TreeProjectionError()
+        tree = ledger.read_tree_snapshot()
+        if tree.records or tree.receipts:
+            raise D6TreeProjectionError()
+        if not _root_variable_is_initial(snapshot):
+            raise D6TreeProjectionError()
+        return D6TreeStatusProjectionV1("starting", None, None)
+    except Exception:
+        return D6TreeStatusProjectionV1("needs_reconciliation", None, "strict_execution_uncertain")
+
+
+def _root_variable_is_initial(snapshot: D6VerifiedPinnedSnapshotV1) -> bool:
+    try:
+        from .d6_native_executor import _root_execution_identity
+        from .d6_variable_runtime import open_d6_root_variable_runtime
+
+        manifest = snapshot.context.manifest
+        revision = snapshot.revision(manifest.definition_id, manifest.definition_revision)
+        runtime = open_d6_root_variable_runtime(
+            snapshot,
+            revision,
+            _root_execution_identity(revision, manifest),
+        )
+        state = runtime.runtime_adapter._store.inspect_ledger()
+        return state.frame_count == 1 and state.state_count == 0 and state.mutation_count == 0
+    except Exception:
+        return False
+
+
+def _is_live_child_publication_candidate(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    tree: ChildInvocationTreeSnapshotV1,
+    workflows: tuple[_WorkflowRow, ...],
+    operations: tuple[_OperationRow, ...],
+) -> bool:
+    """Recognize only native start rows that may have appeared after the ledger read."""
+    manifest = snapshot.context.manifest
+    by_id = {row.workflow_id: row for row in workflows}
+    root = by_id.get(manifest.workflow_id)
+    if (
+        root is None
+        or root.name != _ROOT_WORKFLOW_NAME
+        or root.status not in _ACTIVE_STATUSES | {"SUCCESS"}
+    ):
+        return False
+    expected = {manifest.workflow_id}
+    expected.update(record.binding.child_workflow_id for record in tree.records)
+    unknown = set(by_id) - expected
+    if not unknown:
+        return False
+    if any(
+        row.name != _CHILD_WORKFLOW_NAME or row.parent_workflow_id not in expected | unknown
+        for workflow_id, row in by_id.items()
+        if workflow_id in unknown
+    ):
+        return False
+    starts: dict[str, list[_OperationRow]] = {workflow_id: [] for workflow_id in unknown}
+    joins: dict[str, list[_OperationRow]] = {workflow_id: [] for workflow_id in unknown}
+    for operation in operations:
+        if operation.workflow_id not in expected | unknown:
+            return False
+        child_id = operation.child_workflow_id
+        if child_id is None:
+            continue
+        if child_id in unknown:
+            if operation.workflow_id != by_id[child_id].parent_workflow_id:
+                return False
+            if operation.function_name == _CHILD_WORKFLOW_NAME:
+                starts[child_id].append(operation)
+            elif operation.function_name == _GET_RESULT_NAME:
+                joins[child_id].append(operation)
+            else:
+                return False
+        elif child_id not in expected:
+            return False
+    for workflow_id, start_rows in starts.items():
+        join_rows = joins[workflow_id]
+        if (
+            len(start_rows) != 1
+            or len(join_rows) > 1
+            or start_rows[0].output is not None
+            or start_rows[0].error is not None
+            or start_rows[0].serialization is not None
+            or (
+                join_rows
+                and (
+                    start_rows[0].function_id >= join_rows[0].function_id
+                    or join_rows[0].serialization != _DBOS_GET_RESULT_SERIALIZATION
+                    or join_rows[0].error is not None
+                )
+            )
+        ):
+            return False
+    return True
 
 
 def _table_columns(connection: sqlite3.Connection, table: str) -> frozenset[str]:
@@ -376,7 +529,7 @@ def _validate_child_evidence(
         if workflow is None:
             if start_rows or join_rows or receipt is not None:
                 raise D6TreeProjectionError()
-            evidence.append(_ChildEvidence(record, None, False))
+            evidence.append(_ChildEvidence(record, None, False, False))
             continue
         if len(start_rows) != 1:
             raise D6TreeProjectionError()
@@ -391,12 +544,17 @@ def _validate_child_evidence(
         if workflow.status in _FAILED_STATUSES:
             if receipt is not None:
                 raise D6TreeProjectionError()
-            evidence.append(_ChildEvidence(record, None, False))
+            evidence.append(_ChildEvidence(record, None, False, False))
             continue
         if workflow.status in _ACTIVE_STATUSES:
-            if receipt is not None or workflow.output is not None or workflow.error is not None:
+            if (
+                receipt is not None
+                or workflow.output is not None
+                or workflow.error is not None
+                or join_rows
+            ):
                 raise D6TreeProjectionError()
-            evidence.append(_ChildEvidence(record, None, False))
+            evidence.append(_ChildEvidence(record, None, False, True))
             continue
         if workflow.status != "SUCCESS":
             raise D6TreeProjectionError()
@@ -404,20 +562,6 @@ def _validate_child_evidence(
             raise D6TreeProjectionError()
         output = _decode_portable_output(workflow.output, workflow.serialization)
         if type(output) is not str:
-            raise D6TreeProjectionError()
-        if not join_rows:
-            if receipt is not None:
-                raise D6TreeProjectionError()
-            evidence.append(_ChildEvidence(record, None, False))
-            continue
-        # DBOS 3.4 records getResult with its default pickle serializer. Do not
-        # deserialize that opaque operation payload in a read-only projection;
-        # the portable child result and immutable receipt are checked below.
-        if (
-            type(join_rows[0].output) is not str
-            or join_rows[0].serialization != _DBOS_GET_RESULT_SERIALIZATION
-            or join_rows[0].error is not None
-        ):
             raise D6TreeProjectionError()
         envelope = parse_strict_json(output)
         expected_fields = {
@@ -454,8 +598,22 @@ def _validate_child_evidence(
             or envelope["result_sha256"] != sha256_json(validated)
         ):
             raise D6TreeProjectionError()
+        if not join_rows:
+            if receipt is not None:
+                raise D6TreeProjectionError()
+            evidence.append(_ChildEvidence(record, None, False, False))
+            continue
+        # DBOS 3.4 records getResult with its default pickle serializer. Do not
+        # deserialize that opaque operation payload in a read-only projection;
+        # the portable child result and immutable receipt are checked below.
+        if (
+            type(join_rows[0].output) is not str
+            or join_rows[0].serialization != _DBOS_GET_RESULT_SERIALIZATION
+            or join_rows[0].error is not None
+        ):
+            raise D6TreeProjectionError()
         if receipt is None:
-            evidence.append(_ChildEvidence(record, None, False))
+            evidence.append(_ChildEvidence(record, None, False, False))
             continue
         if (
             receipt.binding_sha256 != binding.binding_sha256
@@ -466,7 +624,7 @@ def _validate_child_evidence(
         receipt_value = validate_output(contract, parse_strict_json(receipt.result_json))
         if canonical_json(receipt_value) != receipt.result_json:
             raise D6TreeProjectionError()
-        evidence.append(_ChildEvidence(record, receipt, True))
+        evidence.append(_ChildEvidence(record, receipt, True, False))
     return tuple(evidence)
 
 
