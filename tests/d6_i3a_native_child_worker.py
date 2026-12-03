@@ -45,6 +45,8 @@ def _main() -> None:
     DBOS(config=_dbos_config(database))
     try:
         DBOS.launch()
+        if mode == "initialize-only":
+            return
         if mode in {"start", "start-crash", "start-wrong-root-id"}:
             requested_root_id = manifest["workflow_id"]
             if mode == "start-wrong-root-id":

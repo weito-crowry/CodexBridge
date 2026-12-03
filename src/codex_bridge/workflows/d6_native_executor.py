@@ -7,7 +7,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-from dbos import DBOS, SetWorkflowID
+from dbos import DBOS, SetWorkflowID, WorkflowSerializationFormat
 
 from .contracts import (
     CompiledContract,
@@ -32,12 +32,14 @@ from .d6_child_snapshot import (
     D6PinnedSnapshotError,
     D6VerifiedPinnedSnapshotV1,
 )
+from .d6_variable_runtime import (
+    configure_d6_variable_durable_hooks,
+    open_d6_root_variable_runtime,
+)
 from .interpreter import (
     D6ChildCallHandler,
     D6PureActionHandler,
     Interpreter,
-    _contains_d5_cbvars_expression,
-    _uses_strict_cbvars,
     compute_task_action,
 )
 from .strict_definitions import StrictDefinitionRevision
@@ -134,10 +136,9 @@ def _verify_i3a_graph(snapshot: D6VerifiedPinnedSnapshotV1) -> None:
             if type(contract) is not CompiledContract:
                 raise D6NativeExecutionError()
             classification = classify_task_tree(revision.definition, strict_contract=True)
-            if any(call.target != "codexbridge-workflow" for call in classification.calls):
-                raise D6NativeExecutionError()
-            if _contains_d5_cbvars_expression(revision.definition.get("do")) or _uses_strict_cbvars(
-                revision.definition.get("do"), contract
+            if any(
+                call.target not in {"codexbridge-workflow", "codexbridge-variable"}
+                for call in classification.calls
             ):
                 raise D6NativeExecutionError()
             plan = compile_structured_loop_plan(revision.definition, strict_contract=contract)
@@ -568,7 +569,7 @@ def _make_runtime_handlers(
                 or binding.iteration_vector != tuple(vector)
             ):
                 raise D6NativeExecutionError()
-            preparer.prepare_from_saved(durable_input)
+            prepared_child = preparer.prepare_from_saved(durable_input)
             with SetWorkflowID(binding.child_workflow_id):
                 handle = DBOS.start_workflow(
                     execute_d6_native_child_workflow,
@@ -614,6 +615,9 @@ def _make_runtime_handlers(
                 or canonical_json(receipt) != receipt_json
                 or canonical_json(validate_output(contract, receipt)) != output_json
             ):
+                raise D6NativeExecutionError()
+            fresh_receipt = prepared_child.variable_runtime.read_child_output()
+            if canonical_json(fresh_receipt) != output_json:
                 raise D6NativeExecutionError()
             return parse_strict_json(output_json)
         except D6NativeExecutionError:
@@ -665,6 +669,16 @@ def _execute_d6_native_root_body(
         contract = revision.contract
         if type(contract) is not CompiledContract:
             raise D6NativeExecutionError()
+        execution_identity = _root_execution_identity(revision, manifest)
+        variable_runtime = open_d6_root_variable_runtime(
+            snapshot,
+            revision,
+            execution_identity,
+        )
+        configure_d6_variable_durable_hooks(
+            variable_runtime.runtime_adapter,
+            variable_runtime.checkpoint_context_json,
+        )
         handlers = _make_runtime_handlers(
             root_directory=str(root),
             manifest_json=manifest_json,
@@ -675,25 +689,33 @@ def _execute_d6_native_root_body(
             parent_execution_id=manifest.run_id,
             parent_workflow_id=manifest.workflow_id,
             revision=revision,
-            execution_identity=_root_execution_identity(revision, manifest),
+            execution_identity=execution_identity,
         )
         interpreter = Interpreter(
             revision.definition,
             max_tasks=manifest.max_tasks,
             max_live_codex_jobs=manifest.max_live_codex_jobs,
+            strict_variable_runtime=variable_runtime.runtime_adapter,
             _strict_contract_override=contract,
             _d6_child_call_handler=handlers[0],
             _d6_pure_action_handler=handlers[1],
         )
         raw_result = interpreter.run(snapshot.root_input)
-        return validate_output(contract, raw_result)
+        result = validate_output(contract, raw_result)
+        from .d6_tree_projection import require_d6_children_complete_for_root
+
+        require_d6_children_complete_for_root(snapshot, ledger, root / "dbos.sqlite")
+        return result
     except D6NativeExecutionError:
         raise
     except Exception:
         raise D6NativeExecutionError() from None
 
 
-@DBOS.workflow()
+@DBOS.workflow(
+    name="d6.native.root.v1",
+    serialization_type=WorkflowSerializationFormat.PORTABLE,
+)
 def execute_d6_native_root_workflow(
     root_directory: str,
     manifest_json: str,
@@ -703,7 +725,10 @@ def execute_d6_native_root_workflow(
     return _execute_d6_native_root_body(root_directory, manifest_json, anchor_json)
 
 
-@DBOS.workflow()
+@DBOS.workflow(
+    name="d6.native.child.v1",
+    serialization_type=WorkflowSerializationFormat.PORTABLE,
+)
 def execute_d6_native_child_workflow(
     root_directory: str,
     manifest_json: str,
@@ -747,6 +772,10 @@ def execute_d6_native_child_workflow(
             parent_workflow_id=binding.child_workflow_id,
             revision=revision,
             execution_identity=prepared.variable_runtime.checkpoint_identity,
+        )
+        configure_d6_variable_durable_hooks(
+            prepared.variable_runtime.runtime_adapter,
+            prepared.variable_runtime.checkpoint_context_json,
         )
         interpreter = Interpreter(
             revision.definition,

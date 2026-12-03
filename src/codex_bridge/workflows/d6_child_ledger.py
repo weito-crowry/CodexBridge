@@ -188,6 +188,17 @@ class ChildInvocationRecordV1:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class ChildInvocationTreeSnapshotV1:
+    """One read transaction of every prepared invocation and persisted receipt."""
+
+    records: tuple[ChildInvocationRecordV1, ...] = field(repr=False)
+    receipts: tuple[ChildInvocationReceiptV1, ...] = field(repr=False)
+
+    def __repr__(self) -> str:
+        return "ChildInvocationTreeSnapshotV1(<verified>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _VerifiedChildOutputV1:
     invocation_sha256: str = field(repr=False)
     binding_sha256: str = field(repr=False)
@@ -310,6 +321,58 @@ class ChildInvocationLedgerV1:
             raise
         except Exception:
             raise D6ChildLedgerUnavailable() from None
+
+    def read_tree_snapshot(self) -> ChildInvocationTreeSnapshotV1:
+        """Read and verify all child bindings and receipts under one SQLite snapshot."""
+        connection: sqlite3.Connection | None = None
+        try:
+            _root, database = self._database_path(required=True)
+            connection = _read_connection(database)
+            connection.execute("BEGIN")
+            self._verify_database(connection)
+            self._verify_root_binding(connection)
+            rows = connection.execute(
+                "SELECT * FROM child_invocations ORDER BY created_at, invocation_sha256"
+            ).fetchall()
+            records: list[ChildInvocationRecordV1] = []
+            records_by_invocation: dict[str, ChildInvocationBindingV1] = {}
+            records_by_execution: dict[str, ChildInvocationBindingV1] = {}
+            for row in rows:
+                binding = self._decode_invocation_row(connection, row)
+                created_at = row["created_at"]
+                _parse_manifest_timestamp(created_at)
+                if (
+                    binding.invocation_sha256 in records_by_invocation
+                    or binding.child_execution_id in records_by_execution
+                ):
+                    raise D6ChildLedgerUnavailable()
+                records_by_invocation[binding.invocation_sha256] = binding
+                records_by_execution[binding.child_execution_id] = binding
+                records.append(ChildInvocationRecordV1(binding, created_at))
+
+            receipt_rows = connection.execute(
+                "SELECT * FROM child_receipts ORDER BY invocation_sha256"
+            ).fetchall()
+            receipts: list[ChildInvocationReceiptV1] = []
+            for row in receipt_rows:
+                receipt_binding = records_by_invocation.get(row["invocation_sha256"])
+                if receipt_binding is None:
+                    raise D6ChildLedgerUnavailable()
+                receipts.append(_decode_receipt_row(row, receipt_binding))
+
+            connection.execute("COMMIT")
+            return ChildInvocationTreeSnapshotV1(tuple(records), tuple(receipts))
+        except D6ChildLedgerError:
+            if connection is not None:
+                _rollback(connection)
+            raise
+        except Exception:
+            if connection is not None:
+                _rollback(connection)
+            raise D6ChildLedgerUnavailable() from None
+        finally:
+            if connection is not None:
+                connection.close()
 
     def prepare_child(
         self,
@@ -828,6 +891,7 @@ def _rollback(connection: sqlite3.Connection) -> None:
 __all__ = [
     "ChildInvocationLedgerV1",
     "ChildInvocationReceiptV1",
+    "ChildInvocationTreeSnapshotV1",
     "D6ChildLedgerConflict",
     "D6ChildLedgerError",
     "D6ChildLedgerUnavailable",

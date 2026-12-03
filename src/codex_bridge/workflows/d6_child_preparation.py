@@ -40,6 +40,10 @@ from .d6_child_snapshot import (
     D6PinnedSnapshotError,
     D6VerifiedPinnedSnapshotV1,
 )
+from .d6_variable_runtime import (
+    D6WorkflowVariableRuntimeAdapter,
+    d6_variable_checkpoint_context_json,
+)
 from .interpreter import (
     OwsError,
     _optional_expression,
@@ -49,7 +53,6 @@ from .interpreter import (
 from .strict_definitions import StrictDefinitionRevision
 from .strict_manifest import _MAX_MANIFEST_BYTES, _parse_manifest_timestamp
 from .strict_variable_mutations import StrictWorkflowVariableMutationStore
-from .strict_variable_runtime import StrictWorkflowVariableRuntimeAdapter
 from .strict_variables import (
     StrictWorkflowRunBindingInput,
     StrictWorkflowVariableStore,
@@ -193,13 +196,15 @@ class D6ChildVariableRuntimeV1:
                 strict_contract=contract,
             )
             scope_plan = loop_plan if loop_plan.is_d5_revision else None
-            self.runtime_adapter = StrictWorkflowVariableRuntimeAdapter(
+            identity = _child_checkpoint_identity(binding)
+            self.runtime_adapter = D6WorkflowVariableRuntimeAdapter(
                 directory,
                 contract,
                 mutation_store,
                 normalized_input=normalized_input,
                 pinned_definition=revision.definition,
                 scope_plan=scope_plan,
+                checkpoint_identity=identity,
             )
             self._snapshot = snapshot
             self._ledger = ledger
@@ -207,6 +212,7 @@ class D6ChildVariableRuntimeV1:
             self._parent = parent
             self._contract = contract
             self._created_at = created_at
+            self._checkpoint_identity_json = canonical_json(identity)
         except D6ChildPreparationError:
             raise
         except Exception:
@@ -214,26 +220,22 @@ class D6ChildVariableRuntimeV1:
 
     @property
     def checkpoint_identity(self) -> dict[str, object]:
-        binding = self._binding
-        return {
-            "execution_kind": "d6-child-v1",
-            "run_id": binding.child_execution_id,
-            "workflow_id": binding.child_workflow_id,
-            "child_execution_id": binding.child_execution_id,
-            "child_workflow_id": binding.child_workflow_id,
-            "definition_id": binding.child_definition_id,
-            "definition_revision": binding.child_definition_revision,
-            "source_sha256": binding.child_source_sha256,
-            "contract_sha256": binding.child_contract_sha256,
-            "binding_digest": binding.child_definition_binding_digest,
-            "normalized_input_sha256": binding.normalized_input_sha256,
-            "root_run_id": binding.root_run_id,
-            "root_workflow_id": binding.root_workflow_id,
-            "root_request_digest": binding.root_request_digest,
-            "graph_sha256": binding.graph_sha256,
-            "child_invocation_sha256": binding.invocation_sha256,
-            "child_binding_sha256": binding.binding_sha256,
-        }
+        value = parse_strict_json(self._checkpoint_identity_json)
+        if type(value) is not dict:
+            raise D6ChildPreparationError()
+        return value
+
+    @property
+    def checkpoint_context_json(self) -> str:
+        try:
+            return d6_variable_checkpoint_context_json(
+                root_directory=self._snapshot.directory.parent,
+                binding=_variable_binding(self._binding, self._created_at),
+                contract=self._contract,
+                checkpoint_identity=self.checkpoint_identity,
+            )
+        except Exception:
+            raise D6ChildPreparationError() from None
 
     def record_child_output(self, raw_output: object) -> dict[str, Any]:
         """Persist a D1-validated isolated result, without asserting DBOS success."""
@@ -797,6 +799,28 @@ def _variable_binding(
         run_format_version=2,
         store_schema_version=_VARIABLE_STORE_SCHEMA_VERSION,
     )
+
+
+def _child_checkpoint_identity(binding: ChildInvocationBindingV1) -> dict[str, Any]:
+    return {
+        "execution_kind": "d6-child-v1",
+        "run_id": binding.child_execution_id,
+        "workflow_id": binding.child_workflow_id,
+        "child_execution_id": binding.child_execution_id,
+        "child_workflow_id": binding.child_workflow_id,
+        "definition_id": binding.child_definition_id,
+        "definition_revision": binding.child_definition_revision,
+        "source_sha256": binding.child_source_sha256,
+        "contract_sha256": binding.child_contract_sha256,
+        "binding_digest": binding.child_definition_binding_digest,
+        "normalized_input_sha256": binding.normalized_input_sha256,
+        "root_run_id": binding.root_run_id,
+        "root_workflow_id": binding.root_workflow_id,
+        "root_request_digest": binding.root_request_digest,
+        "graph_sha256": binding.graph_sha256,
+        "child_invocation_sha256": binding.invocation_sha256,
+        "child_binding_sha256": binding.binding_sha256,
+    }
 
 
 def _list_child_files(directory: Path) -> set[str]:

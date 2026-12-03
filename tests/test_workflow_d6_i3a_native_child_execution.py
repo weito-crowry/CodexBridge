@@ -30,7 +30,10 @@ from codex_bridge.workflows.d6_child_bindings import (
 from codex_bridge.workflows.d6_child_ledger import ChildInvocationLedgerV1
 from codex_bridge.workflows.d6_child_preparation import D6ChildWorkflowPreparer
 from codex_bridge.workflows.d6_child_snapshot import D6PinnedRevisionSnapshot
-from codex_bridge.workflows.d6_native_executor import D6NativeExecutionError, _verify_child_result
+from codex_bridge.workflows.d6_native_executor import (
+    D6NativeExecutionError,
+    _verify_child_result,
+)
 from codex_bridge.workflows.strict_definitions import (
     StrictDefinitionRevision,
     _contract_binding,
@@ -39,6 +42,10 @@ from codex_bridge.workflows.strict_definitions import (
 from codex_bridge.workflows.strict_manifest import (
     StrictWorkflowManifestV2,
     strict_request_digest_v2,
+)
+from codex_bridge.workflows.strict_variables import (
+    StrictWorkflowRunBindingInput,
+    StrictWorkflowVariableStore,
 )
 
 ROOT_NAME = "i3a-root"
@@ -59,7 +66,17 @@ def _definition(name: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _contract(*, kind: str) -> dict[str, Any]:
+def _preserve_variable_task_inputs(tasks: list[dict[str, Any]]) -> None:
+    for task in tasks:
+        spec = next(iter(task.values()))
+        if spec.get("call") == "codexbridge-variable":
+            spec["output"] = {"as": "${ $input }"}
+        nested = spec.get("do")
+        if type(nested) is list:
+            _preserve_variable_task_inputs(nested)
+
+
+def _contract(*, kind: str, with_variables: bool = False) -> dict[str, Any]:
     object_schema: dict[str, Any] = {
         "$schema": DRAFT_2020_12,
         "type": "object",
@@ -77,6 +94,23 @@ def _contract(*, kind: str) -> dict[str, Any]:
             "required": ["accepted", "seen"],
             "additionalProperties": False,
         }
+        if with_variables:
+            variables = [
+                {
+                    "declaration_id": "count",
+                    "name": "count",
+                    "owner_scope": "workflow",
+                    "value_schema": {"type": "integer"},
+                    "sensitivity": "public",
+                },
+                {
+                    "declaration_id": "items",
+                    "name": "items",
+                    "owner_scope": "workflow",
+                    "value_schema": {"type": "array", "items": {"type": "string"}},
+                    "sensitivity": "public",
+                },
+            ]
     else:
         object_schema = {
             "$schema": DRAFT_2020_12,
@@ -88,15 +122,30 @@ def _contract(*, kind: str) -> dict[str, Any]:
             "required": ["item"],
             "additionalProperties": False,
         }
+        result_properties: dict[str, Any] = {
+            "accepted": {"type": "boolean"},
+            "item": {"type": "string"},
+            "optional": {"type": "string"},
+        }
+        result_required = ["accepted", "item", "optional"]
+        if kind == "child" and with_variables:
+            result_properties.update(
+                {
+                    "count": {"type": "integer"},
+                    "value": {"type": "integer"},
+                    "local_items": {"type": "array", "items": {"type": "string"}},
+                    "grandchild_count": {"type": "integer"},
+                    "grandchild_items": {"type": "array", "items": {"type": "string"}},
+                }
+            )
+            result_required.extend(
+                ["count", "value", "local_items", "grandchild_count", "grandchild_items"]
+            )
         result_schema = {
             "$schema": DRAFT_2020_12,
             "type": "object",
-            "properties": {
-                "accepted": {"type": "boolean"},
-                "item": {"type": "string"},
-                "optional": {"type": "string"},
-            },
-            "required": ["accepted", "item", "optional"],
+            "properties": result_properties,
+            "required": result_required,
             "additionalProperties": False,
         }
         variables = [
@@ -108,6 +157,49 @@ def _contract(*, kind: str) -> dict[str, Any]:
                 "sensitivity": "public",
                 "initial": 0,
             }
+        ]
+        if with_variables:
+            variables.extend(
+                [
+                    {
+                        "declaration_id": "count",
+                        "name": "count",
+                        "owner_scope": "workflow",
+                        "value_schema": {"type": "integer"},
+                        "sensitivity": "public",
+                    },
+                    {
+                        "declaration_id": "items",
+                        "name": "items",
+                        "owner_scope": "workflow",
+                        "value_schema": {"type": "array", "items": {"type": "string"}},
+                        "sensitivity": "public",
+                    },
+                ]
+            )
+    if kind == "grandchild" and with_variables:
+        result_properties.update(
+            {
+                "count": {"type": "integer"},
+                "local_items": {"type": "array", "items": {"type": "string"}},
+            }
+        )
+        result_required.extend(["count", "local_items"])
+        variables = [
+            {
+                "declaration_id": "count",
+                "name": "count",
+                "owner_scope": "workflow",
+                "value_schema": {"type": "integer"},
+                "sensitivity": "public",
+            },
+            {
+                "declaration_id": "items",
+                "name": "items",
+                "owner_scope": "workflow",
+                "value_schema": {"type": "array", "items": {"type": "string"}},
+                "sensitivity": "public",
+            },
         ]
     return {
         "contract_version": 1,
@@ -123,6 +215,7 @@ def _revision(
     *,
     kind: str,
     invalid_grandchild_output: bool = False,
+    with_variables: bool = False,
 ) -> StrictDefinitionRevision:
     if invalid_grandchild_output and kind == "grandchild":
         definition["do"][0]["result"]["set"]["accepted"] = "yes"
@@ -131,7 +224,7 @@ def _revision(
     canonical_sha256 = hashlib.sha256(
         (canonical_json(definition) + "\n").encode("utf-8")
     ).hexdigest()
-    contract = compile_contract(_contract(kind=kind))
+    contract = compile_contract(_contract(kind=kind, with_variables=with_variables))
     contract_sha256, binding_digest = _contract_binding(
         definition_id,
         1,
@@ -171,6 +264,7 @@ def _make_fixture(
     *,
     root_items: list[Any] | None = None,
     invalid_grandchild_output: bool = False,
+    with_variables: bool = False,
 ) -> tuple[str, str, str, str, dict[tuple[str, int], StrictDefinitionRevision]]:
     root_directory.mkdir()
     workspace = root_directory / "workspace"
@@ -179,9 +273,110 @@ def _make_fixture(
     root_workflow_id = str(uuid4())
     run_id = f"run-{uuid4().hex}"
 
-    root_definition = _definition(
-        ROOT_NAME,
-        [
+    root_tasks = [
+        {
+            "items_loop": {
+                "for": {"in": "${ .items }", "each": "item", "at": "index"},
+                "do": [
+                    {
+                        "invoke_child": {
+                            "call": "codexbridge-workflow",
+                            "with": {
+                                "definition_id": child_id,
+                                "revision": 1,
+                                "input": {"item": "${ $item }"},
+                            },
+                        }
+                    },
+                    {
+                        "invoke_child_again": {
+                            "call": "codexbridge-workflow",
+                            "with": {
+                                "definition_id": child_id,
+                                "revision": 1,
+                                "input": {"item": "${ $item }"},
+                            },
+                        }
+                    },
+                ],
+            }
+        },
+        {
+            "summarize": {
+                "set": {
+                    "accepted": '${ all(.[]; .accepted and .optional == "default") }',
+                    "seen": "${ length }",
+                }
+            }
+        },
+    ]
+    child_tasks = [
+        {
+            "invoke_grandchild": {
+                "call": "codexbridge-workflow",
+                "with": {
+                    "definition_id": grandchild_id,
+                    "revision": 1,
+                    "input": {"item": "${ .item }"},
+                },
+            }
+        },
+        {
+            "return_grandchild": {
+                "set": {
+                    "accepted": "${ .accepted }",
+                    "item": "${ .item }",
+                    "optional": "${ .optional }",
+                }
+            }
+        },
+    ]
+    grandchild_tasks = [
+        {
+            "result": {
+                "set": {
+                    "accepted": True,
+                    "item": "${ .item }",
+                    "optional": "${ .optional }",
+                }
+            }
+        }
+    ]
+    if with_variables:
+        root_tasks = [
+            {
+                "initialize_count": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "initialize",
+                        "declaration_id": "count",
+                        "scope": "workflow",
+                        "value": 0,
+                    },
+                }
+            },
+            {
+                "assign_count": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "assign",
+                        "declaration_id": "count",
+                        "scope": "workflow",
+                        "value": 0,
+                    },
+                }
+            },
+            {
+                "initialize_items": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "initialize",
+                        "declaration_id": "items",
+                        "scope": "workflow",
+                        "value": [],
+                    },
+                }
+            },
             {
                 "items_loop": {
                     "for": {"in": "${ .items }", "each": "item", "at": "index"},
@@ -197,6 +392,28 @@ def _make_fixture(
                             }
                         },
                         {
+                            "increment_from_child": {
+                                "call": "codexbridge-variable",
+                                "with": {
+                                    "operation": "increment",
+                                    "declaration_id": "count",
+                                    "scope": "workflow",
+                                    "by": 1,
+                                },
+                            }
+                        },
+                        {
+                            "append_from_child": {
+                                "call": "codexbridge-variable",
+                                "with": {
+                                    "operation": "append",
+                                    "declaration_id": "items",
+                                    "scope": "workflow",
+                                    "value": "${ .item }",
+                                },
+                            }
+                        },
+                        {
                             "invoke_child_again": {
                                 "call": "codexbridge-workflow",
                                 "with": {
@@ -206,22 +423,99 @@ def _make_fixture(
                                 },
                             }
                         },
+                        {
+                            "increment_from_child_again": {
+                                "call": "codexbridge-variable",
+                                "with": {
+                                    "operation": "increment",
+                                    "declaration_id": "count",
+                                    "scope": "workflow",
+                                    "by": 1,
+                                },
+                            }
+                        },
+                        {
+                            "append_from_child_again": {
+                                "call": "codexbridge-variable",
+                                "with": {
+                                    "operation": "append",
+                                    "declaration_id": "items",
+                                    "scope": "workflow",
+                                    "value": "${ .item }",
+                                },
+                            }
+                        },
                     ],
                 }
             },
             {
                 "summarize": {
                     "set": {
-                        "accepted": '${ all(.[]; .accepted and .optional == "default") }',
-                        "seen": "${ length }",
+                        "accepted": (
+                            "${ $cbvars.workflow.count == 4 and "
+                            '$cbvars.workflow.items == ["alpha", "alpha", "beta", "beta"] }'
+                        ),
+                        "seen": "${ $cbvars.workflow.count }",
                     }
                 }
             },
-        ],
-    )
-    child_definition = _definition(
-        CHILD_NAME,
-        [
+        ]
+        child_tasks = [
+            {
+                "initialize_count": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "initialize",
+                        "declaration_id": "count",
+                        "scope": "workflow",
+                        "value": 0,
+                    },
+                }
+            },
+            {
+                "assign_count": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "assign",
+                        "declaration_id": "count",
+                        "scope": "workflow",
+                        "value": 0,
+                    },
+                }
+            },
+            {
+                "initialize_items": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "initialize",
+                        "declaration_id": "items",
+                        "scope": "workflow",
+                        "value": [],
+                    },
+                }
+            },
+            {
+                "increment_count": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "increment",
+                        "declaration_id": "count",
+                        "scope": "workflow",
+                        "by": 1,
+                    },
+                }
+            },
+            {
+                "append_item": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "append",
+                        "declaration_id": "items",
+                        "scope": "workflow",
+                        "value": "${ .item }",
+                    },
+                }
+            },
             {
                 "invoke_grandchild": {
                     "call": "codexbridge-workflow",
@@ -238,32 +532,110 @@ def _make_fixture(
                         "accepted": "${ .accepted }",
                         "item": "${ .item }",
                         "optional": "${ .optional }",
+                        "count": "${ $cbvars.workflow.count }",
+                        "value": "${ $cbvars.workflow.count }",
+                        "local_items": "${ $cbvars.workflow.items }",
+                        "grandchild_count": "${ .count }",
+                        "grandchild_items": "${ .local_items }",
                     }
                 }
             },
-        ],
-    )
-    grandchild_definition = _definition(
-        GRANDCHILD_NAME,
-        [
+        ]
+        grandchild_tasks = [
+            {
+                "initialize_count": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "initialize",
+                        "declaration_id": "count",
+                        "scope": "workflow",
+                        "value": 0,
+                    },
+                }
+            },
+            {
+                "assign_count": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "assign",
+                        "declaration_id": "count",
+                        "scope": "workflow",
+                        "value": 0,
+                    },
+                }
+            },
+            {
+                "initialize_items": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "initialize",
+                        "declaration_id": "items",
+                        "scope": "workflow",
+                        "value": [],
+                    },
+                }
+            },
+            {
+                "increment_count": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "increment",
+                        "declaration_id": "count",
+                        "scope": "workflow",
+                        "by": 1,
+                    },
+                }
+            },
+            {
+                "append_item": {
+                    "call": "codexbridge-variable",
+                    "with": {
+                        "operation": "append",
+                        "declaration_id": "items",
+                        "scope": "workflow",
+                        "value": "${ .item }",
+                    },
+                }
+            },
             {
                 "result": {
                     "set": {
                         "accepted": True,
                         "item": "${ .item }",
                         "optional": "${ .optional }",
+                        "count": "${ $cbvars.workflow.count }",
+                        "local_items": "${ $cbvars.workflow.items }",
                     }
                 }
-            }
-        ],
+            },
+        ]
+
+    if with_variables:
+        for variable_tasks in (root_tasks, child_tasks, grandchild_tasks):
+            _preserve_variable_task_inputs(variable_tasks)
+
+    root_definition = _definition(
+        ROOT_NAME,
+        root_tasks,
     )
-    root_revision = _revision(root_id, root_definition, kind="root")
-    child_revision = _revision(child_id, child_definition, kind="child")
+    child_definition = _definition(
+        CHILD_NAME,
+        child_tasks,
+    )
+    grandchild_definition = _definition(
+        GRANDCHILD_NAME,
+        grandchild_tasks,
+    )
+    root_revision = _revision(root_id, root_definition, kind="root", with_variables=with_variables)
+    child_revision = _revision(
+        child_id, child_definition, kind="child", with_variables=with_variables
+    )
     grandchild_revision = _revision(
         grandchild_id,
         grandchild_definition,
         kind="grandchild",
         invalid_grandchild_output=invalid_grandchild_output,
+        with_variables=with_variables,
     )
     revisions = {
         (child_id, 1): child_revision,
@@ -338,6 +710,20 @@ def _make_fixture(
             for revision in (root_revision, *revisions.values())
         },
         root_input,
+    )
+    StrictWorkflowVariableStore(root_directory).initialize_new_database(
+        StrictWorkflowRunBindingInput(
+            run_id=manifest.run_id,
+            workflow_id=manifest.workflow_id,
+            definition_id=manifest.definition_id,
+            definition_revision=manifest.definition_revision,
+            contract_sha256=manifest.contract_sha256,
+            binding_digest=manifest.binding_digest,
+            normalized_input_sha256=manifest.normalized_input_sha256,
+            created_at=datetime.fromisoformat(manifest.created_at.replace("Z", "+00:00")),
+            run_format_version=2,
+            store_schema_version=manifest.variable_store_schema_version,
+        )
     )
     ChildInvocationLedgerV1(root_directory, context).initialize_new_database()
 
@@ -421,6 +807,32 @@ def _read_receipts(database: Path) -> list[tuple[str, str, str]]:
         ).fetchall()
 
 
+def _read_variable_state(database: Path, run_id: str) -> dict[str, Any]:
+    with sqlite3.connect(database) as connection:
+        rows = connection.execute(
+            "SELECT declaration_id, value_json FROM variable_states "
+            "WHERE run_id=? AND frame_id='workflow-root' ORDER BY declaration_id",
+            (run_id,),
+        ).fetchall()
+        count = connection.execute(
+            "SELECT count(*) FROM variable_mutations WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+    return {"values": {name: json.loads(value) for name, value in rows}, "mutation_count": count}
+
+
+def _reopen_snapshot_and_ledger(
+    root: Path, bootstrap_path: Path
+) -> tuple[D6PinnedRevisionSnapshot, ChildInvocationLedgerV1]:
+    bootstrap = json.loads(bootstrap_path.read_text(encoding="utf-8"))
+    snapshot = D6PinnedRevisionSnapshot.reopen_from_binding(
+        root,
+        bootstrap["manifest_json"],
+        bootstrap["anchor_json"],
+    )
+    ledger = ChildInvocationLedgerV1(root, snapshot.context)
+    return snapshot, ledger
+
+
 def _prepare_root_child(
     root_text: str,
     bootstrap_text: str,
@@ -451,7 +863,7 @@ def _prepare_root_child(
 
 def test_native_child_execution_replays_receipts_after_root_crash(tmp_path: Path) -> None:
     _run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
-        tmp_path / "run"
+        tmp_path / "run", with_variables=True
     )
     root = Path(root_text)
     marker = root / "crash-result.json"
@@ -460,7 +872,7 @@ def test_native_child_execution_replays_receipts_after_root_crash(tmp_path: Path
     assert first.returncode == 86, first.stdout + first.stderr
     expected = {
         "accepted": True,
-        "seen": 2,
+        "seen": 4,
     }
     assert json.loads(marker.read_text(encoding="utf-8")) == expected
 
@@ -473,14 +885,29 @@ def test_native_child_execution_replays_receipts_after_root_crash(tmp_path: Path
     assert len(bindings) == 8
     assert len({row["child_workflow_id"] for row in bindings}) == 8
     assert len(_read_receipts(root / "child-invocations.sqlite")) == 8
+    root_state_before = _read_variable_state(root / "variables.sqlite", _run_id)
+    assert root_state_before == {
+        "values": {"count": 4, "items": ["alpha", "alpha", "beta", "beta"]},
+        "mutation_count": 11,
+    }
     root_invocations = [row for row in bindings if row["parent_execution_id"] == _run_id]
     assert len({row["node_pointer"] for row in root_invocations}) == 2
     assert {tuple(row["iteration_vector"]) for row in root_invocations} == {(0,), (1,)}
+    child_variable_states: dict[str, dict[str, Any]] = {}
     for binding in bindings:
         child_row = before_by_id[binding["child_workflow_id"]]
         assert child_row[1] == "SUCCESS"
         assert child_row[2] == binding["parent_workflow_id"]
-        assert (root / "children" / binding["child_execution_id"] / "variables.sqlite").is_file()
+        child_directory = root / "children" / binding["child_execution_id"]
+        assert (child_directory / "variables.sqlite").is_file()
+        child_state = _read_variable_state(
+            child_directory / "variables.sqlite",
+            binding["child_execution_id"],
+        )
+        child_input = json.loads((child_directory / "input.json").read_text(encoding="utf-8"))
+        assert child_state["values"] == {"count": 1, "items": [child_input["item"]]}
+        assert child_state["mutation_count"] == 5
+        child_variable_states[binding["child_execution_id"]] = child_state
     child_operations = _read_operation_child_ids(database)
     assert len(child_operations) == 16
     assert set(child_operations) == {row["child_workflow_id"] for row in bindings}
@@ -497,6 +924,11 @@ def test_native_child_execution_replays_receipts_after_root_crash(tmp_path: Path
     assert all(row[1] == "SUCCESS" for row in after)
     assert _read_operation_child_ids(database) == child_operations
     assert _read_receipts(root / "child-invocations.sqlite") == receipts_before
+    assert _read_variable_state(root / "variables.sqlite", _run_id) == root_state_before
+    assert {
+        child_id: _read_variable_state(root / "children" / child_id / "variables.sqlite", child_id)
+        for child_id in child_variable_states
+    } == child_variable_states
 
 
 def test_invalid_child_input_fails_before_native_child_dispatch(tmp_path: Path) -> None:
