@@ -438,14 +438,24 @@ class D6RootReservationCoordinator:
                 or sha256_json(input_value) != manifest.normalized_input_sha256
             ):
                 raise D6ReservationError()
-            self._verify_root_variable_store(run_directory, manifest)
+            root_revision = snapshot.revision(
+                manifest.definition_id,
+                manifest.definition_revision,
+            )
+            if type(root_revision.contract) is not CompiledContract:
+                raise D6ReservationError()
+            self._verify_root_variable_store(run_directory, manifest, root_revision.contract)
             ChildInvocationLedgerV2(run_directory, context).verify_root_binding_readonly()
             authority_json = self._read_authority_artifact(
                 snapshot,
                 agent_config,
                 require_current_config=not historical_readonly,
             )
-            verify_d6_root_agent_ledger_v1(snapshot, authority_json)
+            verify_d6_root_agent_ledger_v1(
+                snapshot,
+                authority_json,
+                historical_readonly=historical_readonly,
+            )
             return D6ReservedRootV1(
                 reservation=reservation,
                 context=context,
@@ -614,7 +624,14 @@ class D6RootReservationCoordinator:
         if digest_payload != (digest + "\n").encode("ascii"):
             raise D6ReservationError()
         authority_json = payload.decode("utf-8", errors="strict")
-        if verify_d6_agent_authority_v1(snapshot, authority_json) is None:
+        if (
+            verify_d6_agent_authority_v1(
+                snapshot,
+                authority_json,
+                historical_readonly=not require_current_config,
+            )
+            is None
+        ):
             raise D6ReservationError()
         if require_current_config:
             self._verify_agent_admission(context.graph_plan, config)
@@ -654,26 +671,25 @@ class D6RootReservationCoordinator:
         self,
         run_directory: Path,
         manifest: D6RootManifestV3,
+        contract: CompiledContract,
     ) -> None:
         created_at = _parse_manifest_timestamp(manifest.created_at)
-        info = StrictWorkflowVariableStore(run_directory).inspect(
-            manifest.run_id,
-            manifest.workflow_id,
-            expected_definition_id=manifest.definition_id,
-            expected_definition_revision=manifest.definition_revision,
-            expected_contract_sha256=manifest.contract_sha256,
-            expected_binding_digest=manifest.binding_digest,
-            expected_normalized_input_sha256=manifest.normalized_input_sha256,
-            expected_created_at=created_at,
+        from .strict_variable_mutations import StrictWorkflowVariableMutationStore
+
+        binding = StrictWorkflowRunBindingInput(
+            run_id=manifest.run_id,
+            workflow_id=manifest.workflow_id,
+            definition_id=manifest.definition_id,
+            definition_revision=manifest.definition_revision,
+            contract_sha256=manifest.contract_sha256,
+            binding_digest=manifest.binding_digest,
+            normalized_input_sha256=manifest.normalized_input_sha256,
+            created_at=created_at,
+            run_format_version=2,
+            store_schema_version=manifest.variable_store_schema_version,
         )
-        if (
-            info.run_format_version != 2
-            or info.store_schema_version != 1
-            or info.frame_count != 1
-            or info.variable_state_count != 0
-            or info.variable_mutation_count != 0
-        ):
-            raise D6ReservationError()
+        variable_store = StrictWorkflowVariableMutationStore(run_directory, binding, contract)
+        variable_store.verify_complete_state_readonly()
 
     def _resolve_graph_revisions(
         self,

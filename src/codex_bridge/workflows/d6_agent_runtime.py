@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from functools import cache
@@ -182,8 +183,12 @@ def d6_child_agent_request_digest_v1(
 def verify_d6_agent_authority_v1(
     snapshot: D6VerifiedPinnedSnapshotV1,
     source: str | None,
+    *,
+    historical_readonly: bool = False,
 ) -> D6AgentAuthorityV1 | None:
     try:
+        if type(historical_readonly) is not bool:
+            raise D6AgentRuntimeError()
         if not snapshot.context.graph_plan.requires_agent:
             if source is not None:
                 raise D6AgentRuntimeError()
@@ -228,8 +233,15 @@ def verify_d6_agent_authority_v1(
             or authority.root_request_digest != manifest.request_digest
             or authority.graph_sha256 != manifest.graph_sha256
             or authority.workspace_root != manifest.workspace_root
-            or canonical_workspace(authority.allowed_roots, authority.workspace_root)
-            != authority.workspace_root
+            or not (
+                _recorded_workspace_is_allowed(
+                    authority.allowed_roots,
+                    authority.workspace_root,
+                )
+                if historical_readonly
+                else canonical_workspace(authority.allowed_roots, authority.workspace_root)
+                == authority.workspace_root
+            )
             or canonical_agent_target_context(authority.port, authority.workspace_root)
             != TargetContext(
                 "codex",
@@ -249,6 +261,37 @@ def verify_d6_agent_authority_v1(
         raise
     except Exception:
         raise D6AgentRuntimeError() from None
+
+
+def _recorded_workspace_is_allowed(
+    allowed_roots: tuple[str, ...],
+    workspace_root: str,
+) -> bool:
+    """Check pinned historical path containment without requiring it to exist now."""
+    try:
+        workspace_path = Path(workspace_root)
+        if not workspace_path.is_absolute():
+            return False
+        workspace_resolved = workspace_path.resolve(strict=False)
+        if os.path.normcase(os.fspath(workspace_resolved)) != os.path.normcase(workspace_root):
+            return False
+        for root in allowed_roots:
+            root_path = Path(root)
+            if not root_path.is_absolute():
+                continue
+            root_resolved = root_path.resolve(strict=False)
+            if os.path.normcase(os.fspath(root_resolved)) != os.path.normcase(root):
+                continue
+            try:
+                if os.path.normcase(os.path.commonpath((root, workspace_root))) == os.path.normcase(
+                    root
+                ):
+                    return True
+            except ValueError:
+                continue
+        return False
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def open_d6_agent_scope_v1(
@@ -386,10 +429,16 @@ def initialize_d6_root_agent_ledger_v1(
 def verify_d6_root_agent_ledger_v1(
     snapshot: D6VerifiedPinnedSnapshotV1,
     authority_json: str | None,
+    *,
+    historical_readonly: bool = False,
 ) -> None:
     """Read-only verify the root-local ledger when the root itself owns Agent calls."""
     try:
-        authority = verify_d6_agent_authority_v1(snapshot, authority_json)
+        authority = verify_d6_agent_authority_v1(
+            snapshot,
+            authority_json,
+            historical_readonly=historical_readonly,
+        )
         manifest = snapshot.context.manifest
         revision = snapshot.revision(manifest.definition_id, manifest.definition_revision)
         root = snapshot.directory.parent
@@ -543,6 +592,7 @@ def verify_d6_agent_evidence_v1(
     *,
     allow_missing_workflow_ids: frozenset[str] = frozenset(),
     allow_active_workflow_ids: frozenset[str] = frozenset(),
+    historical_readonly: bool = False,
 ) -> None:
     try:
         if (
@@ -550,9 +600,17 @@ def verify_d6_agent_evidence_v1(
             or any(type(value) is not str for value in allow_missing_workflow_ids)
             or type(allow_active_workflow_ids) is not frozenset
             or any(type(value) is not str for value in allow_active_workflow_ids)
+            or type(historical_readonly) is not bool
         ):
             raise D6AgentRuntimeError()
-        if verify_d6_agent_authority_v1(snapshot, authority_json) is None:
+        if (
+            verify_d6_agent_authority_v1(
+                snapshot,
+                authority_json,
+                historical_readonly=historical_readonly,
+            )
+            is None
+        ):
             return
         manifest = snapshot.context.manifest
         scopes: list[tuple[ChildInvocationBindingV1 | None, str]] = [(None, manifest.workflow_id)]
@@ -572,7 +630,12 @@ def verify_d6_agent_evidence_v1(
             if not _has_agent(revision):
                 continue
             try:
-                scope = _verify_existing_scope(snapshot, authority_json, binding)
+                scope = _verify_existing_scope(
+                    snapshot,
+                    authority_json,
+                    binding,
+                    historical_readonly=historical_readonly,
+                )
                 _verify_scope_records(scope, allow_active=workflow_id in allow_active_workflow_ids)
             except D6AgentRuntimeError:
                 directory = _scope_directory(snapshot, binding)
@@ -636,10 +699,18 @@ def inspect_d6_owned_agent_handles_v1(
     snapshot: D6VerifiedPinnedSnapshotV1,
     child_ledger: ChildInvocationLedgerV1,
     authority_json: str,
+    *,
+    historical_readonly: bool = False,
 ) -> D6OwnedAgentInventoryV1:
     """Read known owned handles while reporting uncertain scopes independently."""
     try:
-        authority = verify_d6_agent_authority_v1(snapshot, authority_json)
+        if type(historical_readonly) is not bool:
+            raise D6AgentRuntimeError()
+        authority = verify_d6_agent_authority_v1(
+            snapshot,
+            authority_json,
+            historical_readonly=historical_readonly,
+        )
         if authority is None:
             raise D6AgentRuntimeError()
         manifest = snapshot.context.manifest
@@ -656,44 +727,81 @@ def inspect_d6_owned_agent_handles_v1(
             (record.binding, record.binding.child_execution_id, record.binding.child_workflow_id)
             for record in records
         )
-        output: list[D6OwnedAgentHandleV1] = []
-        seen: set[tuple[str, str]] = set()
+        candidates: dict[tuple[str, str], list[D6OwnedAgentHandleV1]] = {}
         for binding, execution_id, workflow_id in scopes:
-            revision = (
-                snapshot.revision(manifest.definition_id, manifest.definition_revision)
-                if binding is None
-                else snapshot.revision(
-                    binding.child_definition_id,
-                    binding.child_definition_revision,
-                )
-            )
-            if not _has_agent(revision):
-                continue
-            if binding is not None:
-                directory = _scope_directory_for_inventory(snapshot, binding)
-                database = directory / "agent_invocations.sqlite"
-                if not database.exists() and not database.is_symlink():
-                    evidence = _workflow_has_agent_evidence(
-                        snapshot.directory.parent / "dbos.sqlite",
-                        workflow_id,
-                    )
-                    if evidence is False:
-                        continue
-                    uncertain.append(execution_id)
-                    continue
             try:
-                scope = _verify_existing_scope(snapshot, authority_json, binding)
-                _verify_scope_records(scope, allow_active=True)
+                revision = (
+                    snapshot.revision(manifest.definition_id, manifest.definition_revision)
+                    if binding is None
+                    else snapshot.revision(
+                        binding.child_definition_id,
+                        binding.child_definition_revision,
+                    )
+                )
+                if not _has_agent(revision):
+                    continue
+                if binding is not None:
+                    directory = _scope_directory_for_inventory(snapshot, binding)
+                    database = directory / "agent_invocations.sqlite"
+                    if not database.exists() and not database.is_symlink():
+                        evidence = _workflow_has_agent_evidence(
+                            snapshot.directory.parent / "dbos.sqlite",
+                            workflow_id,
+                        )
+                        if evidence is False:
+                            continue
+                        uncertain.append(execution_id)
+                        continue
+                scope = _verify_existing_scope(
+                    snapshot,
+                    authority_json,
+                    binding,
+                    historical_readonly=historical_readonly,
+                )
+                calls, plan = _scope_agent_plan(scope)
+                invocation_records = _all_invocations(scope.ledger)
+                owned_records = _all_owned_handles(scope.ledger)
             except Exception:
                 uncertain.append(execution_id)
                 continue
-            for handle in _all_owned_handles(scope.ledger):
-                key = (handle.target_identity_sha256, handle.handle_sha256)
-                if key in seen:
+
+            owned_by_invocation = {item.invocation_id: item for item in owned_records}
+            for record in invocation_records:
+                try:
+                    request, _call = _verify_scope_record_identity(
+                        scope,
+                        record,
+                        calls,
+                        plan,
+                    )
+                except Exception:
                     uncertain.append(execution_id)
                     continue
-                seen.add(key)
-                output.append(
+                if record.dispatch_state == "MAYBE_SENT":
+                    uncertain.append(execution_id)
+                    continue
+                try:
+                    _verify_scope_record_outcome(record, request, allow_active=True)
+                except Exception:
+                    # Outcome uncertainty does not erase a separately verified accepted owner.
+                    uncertain.append(execution_id)
+                if record.operation != "invoke" or record.dispatch_state != "ACCEPTED":
+                    continue
+                handle = owned_by_invocation.get(record.invocation_id)
+                if handle is None:
+                    uncertain.append(execution_id)
+                    continue
+                if (
+                    handle.provider != "codex"
+                    or handle.target_identity_sha256 != sha256_json(scope.context.to_dict())
+                    or set(handle.handle) != {"thread_id", "turn_id"}
+                    or type(handle.handle.get("thread_id")) is not str
+                    or type(handle.handle.get("turn_id")) is not str
+                ):
+                    uncertain.append(execution_id)
+                    continue
+                key = (handle.target_identity_sha256, handle.handle_sha256)
+                candidates.setdefault(key, []).append(
                     D6OwnedAgentHandleV1(
                         execution_id,
                         workflow_id,
@@ -702,6 +810,12 @@ def inspect_d6_owned_agent_handles_v1(
                         handle.handle,
                     )
                 )
+        output: list[D6OwnedAgentHandleV1] = []
+        for duplicate in candidates.values():
+            if len(duplicate) != 1:
+                uncertain.extend(item.execution_id for item in duplicate)
+                continue
+            output.append(duplicate[0])
         return D6OwnedAgentInventoryV1(
             handles=tuple(output),
             uncertain_execution_ids=tuple(dict.fromkeys(uncertain)),
@@ -898,9 +1012,15 @@ def _verify_existing_scope(
     snapshot: D6VerifiedPinnedSnapshotV1,
     authority_json: str | None,
     binding: ChildInvocationBindingV1 | None,
+    *,
+    historical_readonly: bool = False,
 ) -> _AgentScope:
     try:
-        authority = verify_d6_agent_authority_v1(snapshot, authority_json)
+        authority = verify_d6_agent_authority_v1(
+            snapshot,
+            authority_json,
+            historical_readonly=historical_readonly,
+        )
         if authority is None:
             raise D6AgentRuntimeError()
         manifest = snapshot.context.manifest
@@ -957,89 +1077,108 @@ def _verify_existing_scope(
 
 def _verify_scope_records(scope: _AgentScope, *, allow_active: bool = False) -> None:
     try:
-        from .structured_loops import compile_structured_loop_plan
-
         if type(allow_active) is not bool:
             raise D6AgentRuntimeError()
-        classification = classify_task_tree(scope.revision.definition, strict_contract=True)
-        calls = {call.node_pointer: call for call in classification.agent_calls}
-        plan = compile_structured_loop_plan(
-            scope.revision.definition,
-            strict_contract=scope.revision.contract,
-        )
+        calls, plan = _scope_agent_plan(scope)
         for record in _all_invocations(scope.ledger):
-            call = calls.get(record.node_pointer)
-            vector = record.iteration_vector
-            if (
-                call is None
-                or any(type(index) is not int or index < 0 for index in vector)
-                or (
-                    plan.is_d5_revision
-                    and not _valid_d5_agent_vector(plan, record.node_pointer, vector)
-                )
-                or (
-                    not plan.is_d5_revision
-                    and len(vector)
-                    != _ordinary_for_depth(scope.revision.definition, record.node_pointer)
-                )
-            ):
-                raise D6AgentRuntimeError()
-            request = record.request
-            context = TargetContext.from_dict(request.target_identity)
-            active_without_result = (
-                allow_active
-                and record.result_json is None
-                and (
-                    (
-                        record.operation in {"invoke", "interrupt"}
-                        and record.dispatch_state == "PREPARED"
-                    )
-                    or (
-                        record.operation == "invoke"
-                        and record.dispatch_state == "ACCEPTED"
-                        and request.wait is True
-                    )
-                    or (record.operation in {"observe", "wait"} and record.dispatch_state == "NONE")
-                )
-            )
-            if (
-                record.invocation_id != scope.ledger.invocation_id_for(record.node_pointer, vector)
-                or record.operation != call.task_spec.get("with", {}).get("operation")
-                or request.provider != "codex"
-                or request.target != "default"
-                or context != scope.context
-                or record.dispatch_state == "MAYBE_SENT"
-                or (record.result_json is None and not active_without_result)
-                or record.operation != request.operation
-            ):
-                raise D6AgentRuntimeError()
-            if active_without_result:
-                continue
-            result = AgentResult.from_json(record.result_json)
-            if (
-                result.invocation_id != record.invocation_id
-                or result.operation != record.operation
-                or result.provider != "codex"
-                or result.target != "default"
-                or result.status == "UNKNOWN"
-                or (
-                    result.status == "RUNNING"
-                    and request.operation not in {"observe", "wait"}
-                    and request.wait is not False
-                )
-                or (record.dispatch_state == "REJECTED" and result.status != "FAILED")
-                or (
-                    record.dispatch_state == "ACCEPTED"
-                    and request.operation == "invoke"
-                    and request.wait is False
-                    and (result.status != "ACCEPTED" or result.handle is None)
-                )
-            ):
-                raise D6AgentRuntimeError()
+            request, _call = _verify_scope_record_identity(scope, record, calls, plan)
+            _verify_scope_record_outcome(record, request, allow_active=allow_active)
     except D6AgentRuntimeError:
         raise
     except Exception:
         raise D6AgentRuntimeError() from None
+
+
+def _scope_agent_plan(scope: _AgentScope) -> tuple[dict[str, Any], Any]:
+    from .structured_loops import compile_structured_loop_plan
+
+    classification = classify_task_tree(scope.revision.definition, strict_contract=True)
+    calls = {call.node_pointer: call for call in classification.agent_calls}
+    plan = compile_structured_loop_plan(
+        scope.revision.definition,
+        strict_contract=scope.revision.contract,
+    )
+    return calls, plan
+
+
+def _verify_scope_record_identity(
+    scope: _AgentScope,
+    record: Any,
+    calls: dict[str, Any],
+    plan: Any,
+) -> tuple[Any, Any]:
+    call = calls.get(record.node_pointer)
+    vector = record.iteration_vector
+    if (
+        call is None
+        or any(type(index) is not int or index < 0 for index in vector)
+        or (plan.is_d5_revision and not _valid_d5_agent_vector(plan, record.node_pointer, vector))
+        or (
+            not plan.is_d5_revision
+            and len(vector) != _ordinary_for_depth(scope.revision.definition, record.node_pointer)
+        )
+    ):
+        raise D6AgentRuntimeError()
+    request = record.request
+    context = TargetContext.from_dict(request.target_identity)
+    if (
+        record.invocation_id != scope.ledger.invocation_id_for(record.node_pointer, vector)
+        or record.operation != call.task_spec.get("with", {}).get("operation")
+        or request.provider != "codex"
+        or request.target != "default"
+        or context != scope.context
+        or record.operation != request.operation
+    ):
+        raise D6AgentRuntimeError()
+    return request, call
+
+
+def _verify_scope_record_outcome(
+    record: Any,
+    request: Any,
+    *,
+    allow_active: bool,
+) -> None:
+    active_without_result = (
+        allow_active
+        and record.result_json is None
+        and (
+            (record.operation in {"invoke", "interrupt"} and record.dispatch_state == "PREPARED")
+            or (
+                record.operation == "invoke"
+                and record.dispatch_state == "ACCEPTED"
+                and request.wait is True
+            )
+            or (record.operation in {"observe", "wait"} and record.dispatch_state == "NONE")
+        )
+    )
+    if record.dispatch_state == "MAYBE_SENT" or (
+        record.result_json is None and not active_without_result
+    ):
+        raise D6AgentRuntimeError()
+    if active_without_result:
+        return
+    result = AgentResult.from_json(record.result_json)
+    if (
+        result.invocation_id != record.invocation_id
+        or result.operation != record.operation
+        or result.provider != "codex"
+        or result.target != "default"
+        or result.status == "UNKNOWN"
+        or (
+            result.status == "RUNNING"
+            and request.operation not in {"observe", "wait"}
+            and request.wait is not False
+        )
+        or (record.dispatch_state == "REJECTED" and result.status != "FAILED")
+        or (
+            record.dispatch_state == "ACCEPTED"
+            and request.operation == "invoke"
+            and request.wait is False
+            and (result.status != "ACCEPTED" or result.handle is None)
+        )
+    ):
+        raise D6AgentRuntimeError()
 
 
 def _scope_directory(

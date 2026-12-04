@@ -122,7 +122,7 @@ def classify_readonly(
             if user_version == 0:
                 _check_legacy_v0_metadata(connection)
                 request = _read_request_identity(connection, run_id)
-                if parsed_strict is not None:
+                if parsed_strict is not None or parsed_d6 is not None:
                     _fail()
                 _check_legacy_identity(
                     manifest_value,

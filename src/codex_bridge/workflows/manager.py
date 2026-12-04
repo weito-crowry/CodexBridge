@@ -954,7 +954,7 @@ class WorkflowWorkerManager:
             )
 
             agent_config = None
-            if not historical_readonly:
+            if not historical_readonly and codex_bridge_port is not None:
                 agent_config = D6AgentReservationConfigV1(
                     allowed_roots=self.allowed_roots,
                     port=(self._valid_bridge_port(codex_bridge_port)),
@@ -1204,6 +1204,7 @@ def _persisted_reserved_strict_agent_turns(
                                 reserved.snapshot,
                                 ChildInvocationLedgerV2(run_dir, reserved.context),
                                 authority_json,
+                                historical_readonly=True,
                             )
                             if not inventory.complete:
                                 complete = False

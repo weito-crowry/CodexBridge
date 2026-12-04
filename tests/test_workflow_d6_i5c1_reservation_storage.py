@@ -542,6 +542,141 @@ def test_private_d6_reservation_materializes_and_reopens_without_worker_start(
     assert len(_root_run_directories(state_root)) == 1
 
 
+def test_reserved_d6_root_reopens_after_valid_variable_mutation(tmp_path: Path) -> None:
+    from codex_bridge.workflows.d6_reservation import (
+        D6ReservationNeedsReconciliation,
+        D6RootReservationCoordinator,
+    )
+    from codex_bridge.workflows.d6_variable_runtime import open_d6_root_variable_runtime
+
+    state_root = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    child = definitions.create(
+        mutation_request_id="d6-i5c2-variable-child-01",
+        source_yaml=_definition("variable-child", [{"done": {"set": {"ok": True}}}]),
+        max_live_codex_jobs=1,
+        contract=_strict_contract(),
+    )
+    root_contract = _strict_contract()
+    root_contract["variables"] = [
+        {
+            "declaration_id": "count",
+            "name": "count",
+            "owner_scope": "workflow",
+            "value_schema": {"type": "integer"},
+            "sensitivity": "public",
+        }
+    ]
+    root = definitions.create_d6(
+        mutation_request_id="d6-i5c2-variable-root-01",
+        source_yaml=_definition(
+            "variable-root",
+            [
+                {
+                    "initialize_count": {
+                        "call": "codexbridge-variable",
+                        "with": {
+                            "operation": "initialize",
+                            "declaration_id": "count",
+                            "scope": "workflow",
+                            "value": 0,
+                        },
+                    }
+                },
+                {
+                    "invoke_child": {
+                        "call": "codexbridge-workflow",
+                        "with": {
+                            "definition_id": child.definition_id,
+                            "revision": 1,
+                            "input": {},
+                        },
+                    }
+                },
+            ],
+        ),
+        max_live_codex_jobs=1,
+        contract=root_contract,
+        resolver=definitions.get_d6_exact,
+    )
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(tmp_path),),
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18000,
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    try:
+        reserved = service._reserve_d6_root(
+            definition_id=root.definition_id,
+            revision=1,
+            client_request_id="d6-i5c2-variable-request-01",
+            input_data={},
+            workspace_root=str(workspace),
+        )
+        manifest = reserved.context.manifest
+        revision = reserved.snapshot.revision(root.definition_id, 1)
+        checkpoint_identity = {
+            "execution_kind": "d6-root-v1",
+            "run_id": manifest.run_id,
+            "workflow_id": manifest.workflow_id,
+            "definition_id": revision.definition_id,
+            "definition_revision": revision.revision,
+            "source_sha256": revision.source_sha256,
+            "canonical_sha256": revision.canonical_sha256,
+            "contract_sha256": revision.contract_sha256,
+            "binding_digest": revision.binding_digest,
+            "normalized_input_sha256": manifest.normalized_input_sha256,
+            "root_request_digest": manifest.request_digest,
+            "graph_sha256": manifest.graph_sha256,
+        }
+        runtime = open_d6_root_variable_runtime(
+            reserved.snapshot,
+            revision,
+            checkpoint_identity,
+        ).runtime_adapter
+        prepared = runtime.prepare_mutation(
+            {
+                "operation": "initialize",
+                "declaration_id": "count",
+                "scope": "workflow",
+                "value": 0,
+            },
+            node_id="/do/0/initialize_count",
+            iteration_vector=(),
+        )
+        assert runtime.apply_prepared(prepared) == {"present": True, "value": 0}
+
+        coordinator = D6RootReservationCoordinator(
+            state_root,
+            (str(tmp_path),),
+            definition_store=definitions,
+        )
+        try:
+            reopened = coordinator.verify_reserved_d6(manifest.run_id)
+        except D6ReservationNeedsReconciliation:
+            pytest.fail("valid D6 root variable progress was rejected during reservation reopen")
+        assert reopened.reservation == reserved.reservation
+
+        with sqlite3.connect(reserved.run_directory / "variables.sqlite") as connection:
+            connection.execute("UPDATE variable_mutations SET after_digest = ?", ("0" * 64,))
+        with pytest.raises(D6ReservationNeedsReconciliation):
+            coordinator.verify_reserved_d6(manifest.run_id)
+    finally:
+        import asyncio
+
+        asyncio.run(manager.shutdown())
+
+
 def test_agent_descendant_requires_trusted_root_authority_and_stores_no_provider(
     tmp_path: Path,
 ) -> None:
@@ -675,3 +810,104 @@ def test_reader_classifies_v3_only_with_matching_v2_reservation(tmp_path: Path) 
             expected_workflow_id=manifest.workflow_id,
             expected_request_digest=manifest.request_digest,
         )
+
+
+def test_reader_rejects_v3_manifest_against_matching_legacy_v0_identity(
+    tmp_path: Path,
+) -> None:
+    from codex_bridge.workflows.strict_reader_gate import (
+        StrictReaderGateError,
+        classify_readonly,
+    )
+
+    state_root = tmp_path / "state"
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    _definitions, root_id = _save_pure_d6_graph(state_root)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(workspace),),
+        enable_isolated_strict_runtime=True,
+    )
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18000,
+        enable_isolated_strict_runtime=True,
+    )
+    reserved = service._reserve_d6_root(
+        definition_id=root_id,
+        revision=1,
+        client_request_id="d6-i5c2-reader-0001",
+        input_data={},
+        workspace_root=str(workspace),
+    )
+    manifest = reserved.context.manifest
+
+    legacy_root = tmp_path / "legacy-state"
+    legacy_store = StrictWorkflowRequestStore(legacy_root)
+    legacy_store.initialize_new_database()
+    with sqlite3.connect(legacy_root / "requests.sqlite") as connection:
+        connection.execute("DROP TABLE workflow_request_contract_bindings")
+        connection.execute("PRAGMA user_version=0")
+        connection.execute(
+            "INSERT INTO workflow_requests (client_request_id, workflow_id, run_id, "
+            "request_digest, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "legacy-d6-v0-collision-0001",
+                manifest.workflow_id,
+                manifest.run_id,
+                manifest.request_digest,
+                "running",
+                "2026-12-04T00:00:00.000000Z",
+                "2026-12-04T00:00:00.000000Z",
+            ),
+        )
+
+    with pytest.raises(StrictReaderGateError):
+        classify_readonly(
+            legacy_root,
+            manifest.run_id,
+            (reserved.run_directory / "manifest.json").read_bytes(),
+            expected_workflow_id=manifest.workflow_id,
+            expected_request_digest=manifest.request_digest,
+        )
+
+
+def test_historical_d6_agent_verification_does_not_require_old_workspace_to_exist(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state"
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    _definitions, root_id = _save_agent_child_graph(state_root)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(workspace),),
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+        enable_strict_child_workflows=True,
+    )
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18000,
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+        enable_strict_child_workflows=True,
+    )
+    reserved = service._reserve_d6_root(
+        definition_id=root_id,
+        revision=1,
+        client_request_id="d6-i5c2-historical-workspace-01",
+        input_data={},
+        workspace_root=str(workspace),
+    )
+
+    workspace.rmdir()
+    reopened = manager._verify_d6_run(
+        reserved.run_directory,
+        historical_readonly=True,
+    )
+
+    assert reopened.context.manifest.run_id == reserved.reservation.run_id

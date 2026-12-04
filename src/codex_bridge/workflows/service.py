@@ -998,8 +998,9 @@ class WorkflowService:
                     reason_code="manager_start_failed",
                     exception_class=type(error).__name__,
                 )
+                failed_row = replace(row, state="failed_to_start")
                 raise WorkflowStartFailed(
-                    await self._snapshot_for_row(row, forced_state="failed_to_start")
+                    await self._snapshot_for_row(failed_row, forced_state="failed_to_start")
                 ) from None
             except BaseException as error:
                 await asyncio.shield(
@@ -3195,11 +3196,48 @@ def _inspect_d6_reserved_run(
             worker_state = str(entry_status["state"])
             updated_at = _latest_file_time(updated_at, status_path)
 
+        def refresh_entry_status() -> bool:
+            nonlocal entry_status, worker_state, updated_at
+            if not status_path.exists() and not status_path.is_symlink():
+                entry_status = None
+                worker_state = "not_started"
+                return True
+            try:
+                refreshed = _strict_json(_read_regular_file(status_path, limit=4096))
+            except Exception:
+                return False
+            if (
+                type(refreshed) is not dict
+                or set(refreshed) != {"state", "exit_code", "error_code"}
+                or refreshed.get("state") not in {"running", "completed", "failed"}
+                or (
+                    refreshed.get("exit_code") is not None
+                    and type(refreshed.get("exit_code")) is not int
+                )
+                or (
+                    refreshed.get("error_code") is not None
+                    and type(refreshed.get("error_code")) is not str
+                )
+            ):
+                return False
+            entry_status = refreshed
+            worker_state = str(refreshed["state"])
+            updated_at = _latest_file_time(updated_at, status_path)
+            return True
+
         worker_observation = _d6_root_worker_observation(
             run_dir,
             row,
             worker_status,
         )
+
+        def root_worker_is_live(observation: Any) -> bool:
+            return (observation.ownership_verified is True and observation.alive is True) or (
+                _is_live_worker_status(worker_status, row.run_id)
+                and worker_status is not None
+                and worker_status.workflow_id == row.workflow_id
+            )
+
         ledger = ChildInvocationLedgerV2(run_dir, reserved.context)
         authority_path = run_dir / "agent-authority.json"
         authority_json = (
@@ -3207,12 +3245,31 @@ def _inspect_d6_reserved_run(
             if authority_path.exists() or authority_path.is_symlink()
             else None
         )
+        if row.state == "failed_to_start" and _d6_prestart_failure_is_proven(
+            run_dir,
+            row,
+            worker_status,
+            ledger,
+        ):
+            return _RunInspection(
+                "failed_to_start",
+                worker_state,
+                None,
+                None,
+                None,
+                updated_at,
+                max_live_codex_jobs=max_live_codex_jobs,
+                _strict_verified=True,
+                _strict_candidate=True,
+                _strict_metadata=replace(metadata, reason_code="strict_execution_invalid"),
+            )
         projection = project_d6_tree_status(
             reserved.snapshot,
             ledger,
             run_dir / "dbos.sqlite",
             worker_observation,
             agent_authority_json=authority_json,
+            historical_readonly=True,
         )
         terminal_path = run_dir / "d6-terminal.json"
         terminal: dict[str, Any] | None = None
@@ -3253,6 +3310,7 @@ def _inspect_d6_reserved_run(
                 or terminal.get("workflow_id") != row.workflow_id
                 or terminal.get("request_digest") != manifest.request_digest
                 or terminal.get("graph_sha256") != manifest.graph_sha256
+                or (terminal_status == "succeeded" and terminal.get("reason_code") is not None)
                 or canonical_json(terminal.get("binding_identity"))
                 != canonical_json(binding_identity)
             ):
@@ -3260,6 +3318,41 @@ def _inspect_d6_reserved_run(
             updated_at = _latest_file_time(updated_at, terminal_path)
 
         if terminal is None:
+            if projection.status == "succeeded":
+                if (
+                    entry_status is None
+                    or entry_status.get("state") != "running"
+                    or entry_status.get("exit_code") is not None
+                    or entry_status.get("error_code") is not None
+                    or not root_worker_is_live(worker_observation)
+                    or not refresh_entry_status()
+                ):
+                    return reconciliation(worker_state)
+                refreshed_observation = _d6_root_worker_observation(
+                    run_dir,
+                    row,
+                    worker_status,
+                )
+                if (
+                    entry_status is None
+                    or entry_status.get("state") != "running"
+                    or entry_status.get("exit_code") is not None
+                    or entry_status.get("error_code") is not None
+                    or not root_worker_is_live(refreshed_observation)
+                ):
+                    return reconciliation(worker_state)
+                return _RunInspection(
+                    "running",
+                    worker_state,
+                    None,
+                    None,
+                    None,
+                    updated_at,
+                    max_live_codex_jobs=max_live_codex_jobs,
+                    _strict_verified=True,
+                    _strict_candidate=True,
+                    _strict_metadata=replace(metadata, reason_code=None),
+                )
             if projection.status in {"starting", "running"}:
                 if (
                     worker_observation.alive is True
@@ -3337,18 +3430,32 @@ def _inspect_d6_reserved_run(
                     )
                 )
             ):
-                return _RunInspection(
-                    "running",
-                    worker_state,
-                    None,
-                    None,
-                    None,
-                    updated_at,
-                    max_live_codex_jobs=max_live_codex_jobs,
-                    _strict_verified=True,
-                    _strict_candidate=True,
-                    _strict_metadata=replace(metadata, reason_code=None),
+                if not refresh_entry_status():
+                    return reconciliation(worker_state)
+                refreshed_observation = _d6_root_worker_observation(
+                    run_dir,
+                    row,
+                    worker_status,
                 )
+                if (
+                    entry_status is not None
+                    and entry_status.get("state") == "running"
+                    and entry_status.get("exit_code") is None
+                    and entry_status.get("error_code") is None
+                    and root_worker_is_live(refreshed_observation)
+                ):
+                    return _RunInspection(
+                        "running",
+                        worker_state,
+                        None,
+                        None,
+                        None,
+                        updated_at,
+                        max_live_codex_jobs=max_live_codex_jobs,
+                        _strict_verified=True,
+                        _strict_candidate=True,
+                        _strict_metadata=replace(metadata, reason_code=None),
+                    )
             if (
                 entry_status is None
                 or entry_status.get("state") != "completed"
@@ -3407,6 +3514,26 @@ def _inspect_d6_reserved_run(
         return reconciliation(worker_state)
     except Exception:
         return reconciliation("unknown", reason_code="run_integrity_invalid")
+
+
+def _d6_prestart_failure_is_proven(
+    run_dir: Path,
+    row: _RequestRow,
+    worker_status: WorkflowWorkerStatus | None,
+    ledger: Any,
+) -> bool:
+    if row.state != "failed_to_start" or _is_live_worker_status(worker_status, row.run_id):
+        return False
+    if _has_any_path(run_dir, _D6_PRESTART_ABSENT_FILES) or _has_any_matching_path(
+        run_dir,
+        ("*-worker-identity.json", "*.identity.json", "start-worker*", "recovery-worker*"),
+    ):
+        return False
+    try:
+        tree = ledger.read_tree_snapshot()
+    except Exception:
+        return False
+    return not tree.records and not tree.receipts
 
 
 def _d6_root_worker_observation(
@@ -4119,6 +4246,18 @@ def _pre_dbos_starting_evidence_is_consistent(
 
 
 _WORKER_ERROR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z", re.ASCII)
+_D6_PRESTART_ABSENT_FILES = (
+    "dbos.sqlite",
+    "dbos.sqlite-wal",
+    "dbos.sqlite-shm",
+    "dbos.sqlite-journal",
+    "d6-terminal.json",
+    "worker-entry-status.json",
+    "worker-entry-status.json.tmp",
+    "worker-lifecycle.jsonl",
+    "initial-worker-heartbeat.jsonl",
+    "task-events.jsonl",
+)
 _PRESTART_ABSENT_FILES = (
     "dbos.sqlite",
     "dbos.sqlite-wal",

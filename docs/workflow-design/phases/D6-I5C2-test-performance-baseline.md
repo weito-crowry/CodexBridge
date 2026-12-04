@@ -150,3 +150,89 @@ raw stdout/stderr、JUnit XML、phase JSONL、runner、summary JSONはcommitせ�
 `%LOCALAPPDATA%\Temp\codexbridge-d6-i5c2-profile-29594bc458e14939810782bef3048396`
 
 全体run artifacts: `full-pytest-final-20261204T104232011785Z.stdout.log`, `.stderr.log`, `full-pytest-junit.xml`, `full-pytest-phases.jsonl`, `full-pytest-summary.json`。raw出力をGitや製品ログへ複製していない。
+
+## 2026-12-04 follow-up failure classification
+
+The original full run remains **4,801 passed / 42 failed / 27 skipped, exit 1**. It was not rerun. All 42 failed nodeids from the original JUnit were reconciled against the earlier short-basetemp selection and the later 27-node C5 rerun:
+
+### 27 Phase C5 nodes: short-basetemp PASS
+
+Run c5-followup-20261204T115750Z completed all 27 selected nodes in 4.95s with exit 0. Artifacts remain at C:/Users/weito/AppData/Local/Temp/codexbridge-d6-c2-followup-20261204T115750Z (c5-junit.xml, c5-phases.jsonl, c5-run.json). These original full-run failures were recorded as path-length/path-resolution failures; this targeted result establishes that they pass under a short temp path, not that the original full run passed.
+
+- tests.test_phase_c5_isolated_readonly_projection::test_unique_candidate_match_is_readonly_and_exposes_only_request_states
+- tests.test_phase_c5_isolated_readonly_projection::test_zero_or_multiple_exact_candidates_block
+- tests.test_phase_c5_isolated_readonly_projection::test_duplicate_request_rows_do_not_match
+- tests.test_phase_c5_isolated_readonly_projection::test_nonmatching_and_nested_candidates_are_not_selected
+- tests.test_phase_c5_isolated_readonly_projection::test_reparse_candidate_is_excluded
+- tests.test_phase_c5_isolated_readonly_projection::test_reparse_run_file_blocks_before_product_calls
+- tests.test_phase_c5_isolated_readonly_projection::test_inspect_projects_c_raw_running_as_public_succeeded_without_leakage
+- tests.test_phase_c5_isolated_readonly_projection::test_event_page_is_capped_at_one_hundred
+- tests.test_phase_c5_isolated_readonly_projection::test_event_page_over_limit_is_blocked_by_safe_formatter
+- tests.test_phase_c5_isolated_readonly_projection::test_product_typeerrors_are_reported_by_fixed_stage_only[find_workflow-find_workflow]
+- tests.test_phase_c5_isolated_readonly_projection::test_product_typeerrors_are_reported_by_fixed_stage_only[inspect_run-inspect_run]
+- tests.test_phase_c5_isolated_readonly_projection::test_product_typeerrors_are_reported_by_fixed_stage_only[snapshot-snapshot]
+- tests.test_phase_c5_isolated_readonly_projection::test_product_typeerrors_are_reported_by_fixed_stage_only[tasks_projection-tasks_projection]
+- tests.test_phase_c5_isolated_readonly_projection::test_product_typeerrors_are_reported_by_fixed_stage_only[events_projection-events_projection]
+- tests.test_phase_c5_isolated_readonly_projection::test_safe_formatter_attribute_error_is_separate_from_product_errors
+- tests.test_phase_c5_isolated_readonly_projection::test_formatter_rejects_non_int_counts_and_bool_is_not_an_int
+- tests.test_phase_c5_isolated_readonly_projection::test_a_failure_stops_before_later_runs
+- tests.test_phase_c5_isolated_visible_review::test_synthetic_provenance_uses_a_single_readonly_matching_root
+- tests.test_phase_c5_isolated_visible_review::test_default_provenance_requires_the_reviewed_8_4_1_match
+- tests.test_phase_c5_isolated_visible_review::test_zero_and_duplicate_matching_roots_fail_closed
+- tests.test_phase_c5_isolated_visible_review::test_reparse_candidate_is_not_selected
+- tests.test_phase_c5_isolated_visible_review::test_inconsistent_projection_blocks_before_dialog_creation[partial-tasks_projection-task_projection_identity_invalid]
+- tests.test_phase_c5_isolated_visible_review::test_inconsistent_projection_blocks_before_dialog_creation[has_more-events_projection-event_projection_identity_invalid]
+- tests.test_phase_c5_isolated_visible_review::test_inconsistent_projection_blocks_before_dialog_creation[no_result-inspect_run-result_missing]
+- tests.test_phase_c5_isolated_visible_review::test_inconsistent_projection_blocks_before_dialog_creation[wrong_identity-tasks_projection-task_projection_identity_invalid]
+- tests.test_phase_c5_isolated_visible_review::test_inconsistent_projection_blocks_before_dialog_creation[wrong_status-snapshot-snapshot_success_contract_mismatch]
+- tests.test_phase_c5_isolated_visible_review::test_inconsistent_projection_blocks_before_dialog_creation[short_jobs-snapshot-job_snapshot_count_invalid]
+
+### 11 other nodes: short-basetemp PASS
+
+These nodes passed in the earlier 22-node short-basetemp selection or in the focused follow-up runs listed in the production integration record. Some C5 nodes also appeared in the earlier selection; these groups are disjoint classifications of the 42 original failures.
+
+- tests.test_workflow_d6_i2_child_snapshot::test_snapshot_missing_or_unknown_files_are_not_repaired
+- tests.test_workflow_d6_i3a_native_child_execution::test_native_d6_graph_executes_root_and_child_agent_calls_with_fake_provider
+- tests.test_workflow_d6_i3a_native_child_execution::test_d5_root_and_child_scopes_call_agents_with_fake_provider
+- tests.test_workflow_d6_i4_projection::test_missing_dbos_rejects_prepared_child_and_variable_history
+- tests.test_workflow_d6_i5c1_reservation_storage::test_private_d6_reservation_materializes_and_reopens_without_worker_start
+- tests.test_workflow_d6_i5c1_reservation_storage::test_agent_descendant_requires_trusted_root_authority_and_stores_no_provider
+- tests.test_workflow_d6_i5c1_reservation_storage::test_reader_classifies_v3_only_with_matching_v2_reservation
+- tests.test_workflow_d6_i5c2_production_integration::test_saved_d6_api_runs_native_worker_and_projects_terminal_result
+- tests.test_workflow_d6_i5c2_production_integration::test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_gates
+- tests.test_workflows_manager::test_shutdown_preserves_turns_from_durable_requests_after_manager_recreation
+- tests.test_workflows_service::test_lifecycle_log_tracks_reservation_state_and_replay_without_poll_records
+
+The D6 product e2e node was rerun once after fixing a test-only missing json import; the corrected run passed. Its exact run and adjacent targeted runs are recorded in the production integration follow-up section. The full-suite version of this test is therefore not an unresolved product failure.
+
+### 4 Console nodes: reproduced on the dev baseline
+
+The same four nodes failed on an archived source export of origin/dev at b706fc42156234df5eb8d33ad64cac455a023259; the import path was verified against that source tree. This shows the failures are present on that baseline but does not identify their root cause. The C2 branch makes no Console change, and no stale assertion or timeout was changed.
+
+- tests.test_console_main_window_history::test_health_poll_also_refreshes_bridge_status_and_recovers_without_refresh
+- tests.test_console_profile_readiness::test_stale_profile_job_cannot_replace_new_generation_profile
+- tests.test_console_profile_readiness::test_profile_install_succeeds_again_after_generation_advance
+- tests.test_console_profile_readiness::test_stale_profile_job_cannot_replace_profile_after_new_generation_fails
+
+The baseline comparison JUnit at C:/Users/weito/AppData/Local/Temp/codexbridge-d6-dev-compare-20261204T115841Z/console-dev-junit.xml reports these same four failures. The archived source export is at C:/Users/weito/AppData/Local/Temp/d6dev-20261204T115841Z. Neither artifact was modified by this follow-up.
+
+### Follow-up test/measurement records
+
+| selection | start ～ end (+09:00) | pytest time / command wall | result |
+|---|---|---:|---|
+| C5 path-sensitive nodes; run c5-followup-20261204T115750Z | 2026-12-04T20:57:50.908340+09:00 ～ 2026-12-04T20:57:57.861445+09:00 | 4.95s / 6.951s | 27 passed, exit 0; short basetemp. |
+| C2 native product e2e terminal stages and completed-root mode=recover | 2026-12-04T21:37:03+09:00 ～ 2026-12-04T21:37:27+09:00 | 22.61s / 24.41s | 1 passed, exit 0. |
+| C1 migration/v0-v3 collision/history, C2 prestart/admission/Agent inventory | 2026-12-04T21:38:09+09:00 ～ 2026-12-04T21:38:30+09:00 | 19.97s / 21.86s | 6 passed, exit 0. |
+| Final focused regression selection (10 unique nodes); run `d6c2-final-focused-20261204T220000+09` | 2026-12-04T22:03:18.916356+09:00 ～ 2026-12-04T22:04:11.705553+09:00 | 50.32s pytest / 52.786s wall | 9 passed; one v0/v3 fixture reservation setup failed with the longer basetemp. |
+| Same v0/v3 reader collision node, short basetemp `C:/Users/weito/AppData/Local/Temp/d6cf1` | 2026-12-04T22:06:49.903192+09:00 ～ 2026-12-04T22:06:58.555648+09:00 | 6.32s pytest / 8.647s wall | 1 passed; together the focused runs cover 10 unique nodes, all passing. |
+| Final static/module-size checks; run directory `C:/Users/weito/AppData/Local/Temp/d6c2-final-static2-20261204T221200+09` | 2026-12-04T22:08:51.715669+09:00 ～ 2026-12-04T22:09:04.466985+09:00 | 12.75s wall total | Ruff check/format, mypy (179 files), compileall, module-size (24 passed), and diff check all exit 0. |
+| I4 D6 tree-projection suite, 11 nodes; run `d6c2-i4-projection-focused` | 2026-12-04T22:10:44.592018+09:00 ～ 2026-12-04T22:15:00.874331+09:00 | 254.23s pytest / 256.276s wall | 11 passed. Raw data: `C:/Users/weito/AppData/Local/Temp/d6c2-i4-projection-focused`; short basetemp `C:/Users/weito/AppData/Local/Temp/d6ci4`. |
+| reserved v2 readers/manager plus managed legacy v0/v1 manager and worker gates | 2026-12-04T21:41:22+09:00 ～ 2026-12-04T21:41:33+09:00 | 7.72s / 10.25s | 7 passed, exit 0. |
+| static checks and module size after fixes | 2026-12-04T21:42:45+09:00 ～ 2026-12-04T21:44:16+09:00 | Ruff, format, mypy, compileall, module-size all exit 0 | Details are in D6-I5C2-production-integration.md; full-suite rerun not performed. |
+
+The 42 original failures are accounted for as 27 C5 nodes passing under short basetemp, 11 other nodes passing in focused short-basetemp reruns, and 4 Console nodes reproduced on the dev baseline. This does not convert the original full pytest exit 1 into a pass. All raw JUnit, stdout/stderr, and phase JSONL remain outside the repository. Original profile directory (preserved): C:/Users/weito/AppData/Local/Temp/codexbridge-d6-i5c2-profile-29594bc458e14939810782bef3048396. C5 follow-up and dev comparison artifacts remain in the separate Temp directories above. No full pytest or long D5 recipe was repeated.
+The follow-up also found and fixed a D6 root-variable reopen defect outside the original 42 failures: C1 reservation verification incorrectly required zero root variable state/mutations. The real D6 variable runtime/mutation store regression failed before the fix and passed after it, including rejection of a tampered mutation digest. Exact RED/GREEN and combined product-e2e times are in D6-I5C2-production-integration.md. The original 4,801/42/27 full-run counts remain unchanged; no full pytest was rerun.
+
+The final focused regression set covered the v0/v3 reader collision, v3 reservation classification, historical D6 authority after workspace removal, valid root variable-store reopen and tamper rejection, production D6 worker/API/DBOS result projection and completed-root `mode="recover"`, manager prestart/admission, D6 accepted-owner shutdown inventory, and existing v2 service/manager shutdown projections. Nine nodes passed in the first run; the v0/v3 node failed during fixture reservation with the longer basetemp, then passed in isolation with the short `C:/Users/weito/AppData/Local/Temp/d6cf1` basetemp. All ten unique nodes therefore passed across those two runs. The opaque D6 reservation error did not expose its inner fixture exception, so this is recorded as a path-sensitive invocation difference rather than a confirmed WinError cause. Focused JUnit/stdout/run metadata remain in `C:/Users/weito/AppData/Local/Temp/d6c2-final-focused-20261204T220000+09` and `C:/Users/weito/AppData/Local/Temp/d6c2-v0-reader-short-rerun`; no new full-suite run was made.
+
+The I4 tree-projection module was run once because the C2 changes touch D6 read-only projection. All 11 tests passed in 254.23s pytest / 256.276s driver wall. Nine nodes launched isolated DBOS worker fixtures; the slowest were `test_projection_can_accept_success_after_fresh_race_snapshot` 33.33s, `test_projection_revalidates_root_identity_after_terminal_reread` 32.24s, `test_projection_rereads_a_live_cross_database_child_publication_race_once` 30.76s, `test_root_completion_gate_checks_entry_name_and_active_state` 30.70s, and `test_root_completion_gate_rejects_an_already_terminal_root` 26.74s. The next four slowest were child output validation 25.41s, active child join rejection 22.72s, persistent unmatched child 20.43s, and failed root with active child 18.55s. This module's per-test call time is dominated by isolated worker setup/execution; the evidence does not decompose those tests' internal CPU or filesystem time. Its stdout/JUnit/run metadata are preserved outside Git at `C:/Users/weito/AppData/Local/Temp/d6c2-i4-projection-focused`.

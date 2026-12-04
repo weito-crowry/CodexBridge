@@ -106,6 +106,7 @@ def project_d6_tree_status(
     worker: D6RootWorkerObservationV1,
     *,
     agent_authority_json: str | None = None,
+    historical_readonly: bool = False,
 ) -> D6TreeStatusProjectionV1:
     """Project one verified D6 root tree without writing or dispatching work."""
     try:
@@ -122,6 +123,7 @@ def project_d6_tree_status(
                 ledger,
                 worker,
                 agent_authority_json,
+                historical_readonly=historical_readonly,
             )
         manifest = snapshot.context.manifest
         row_by_id = {row.workflow_id: row for row in workflow_rows}
@@ -162,6 +164,7 @@ def project_d6_tree_status(
             tree,
             workflow_rows,
             worker,
+            historical_readonly=historical_readonly,
         )
         if root_row.status in _FAILED_STATUSES:
             if any(item.active for item in children):
@@ -198,6 +201,7 @@ def project_d6_tree_status(
                 tree,
                 workflow_rows,
                 worker,
+                historical_readonly=historical_readonly,
             )
         if root_row.error is not None:
             raise D6TreeProjectionError()
@@ -350,11 +354,17 @@ def _project_pre_dbos_start(
     ledger: ChildInvocationLedgerV1,
     worker: D6RootWorkerObservationV1,
     agent_authority_json: str | None,
+    *,
+    historical_readonly: bool = False,
 ) -> D6TreeStatusProjectionV1:
     try:
         from .d6_agent_runtime import verify_d6_agent_authority_v1
 
-        verify_d6_agent_authority_v1(snapshot, agent_authority_json)
+        verify_d6_agent_authority_v1(
+            snapshot,
+            agent_authority_json,
+            historical_readonly=historical_readonly,
+        )
         if (snapshot.directory.parent / "agent_invocations.sqlite").exists():
             raise D6TreeProjectionError()
         if not _worker_live(worker):
@@ -378,6 +388,7 @@ def _verify_agent_evidence(
     worker: D6RootWorkerObservationV1,
     *,
     require_all: bool = False,
+    historical_readonly: bool = False,
 ) -> None:
     from .d6_agent_runtime import verify_d6_agent_evidence_v1
 
@@ -399,6 +410,7 @@ def _verify_agent_evidence(
         allow_active_workflow_ids=(
             frozenset() if require_all or not _worker_live(worker) else active
         ),
+        historical_readonly=historical_readonly,
     )
 
 
