@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .contracts import CompiledContract
-from .interpreter import OwsError, validate_workflow
+from .interpreter import OwsError, _validate_workflow_for_d6, validate_workflow
 
 _TASK_OPERATIONS = frozenset({"do", "set", "switch", "for", "call"})
 
@@ -47,6 +47,39 @@ def project_workflow_graph(
     strict_contract: CompiledContract | None = None,
 ) -> dict[str, Any]:
     """Project a validated OWS subset definition into a static JSON graph."""
+    return _project_workflow_graph(
+        definition,
+        codex_job_live=codex_job_live,
+        max_live_codex_jobs=max_live_codex_jobs,
+        strict_contract=strict_contract,
+        allow_d6_calls=False,
+    )
+
+
+def _project_workflow_graph_for_d6(
+    definition: Mapping[str, Any],
+    *,
+    max_live_codex_jobs: int,
+    strict_contract: CompiledContract,
+) -> dict[str, Any]:
+    """Project a repository-verified D6 revision without enabling its public validator."""
+    return _project_workflow_graph(
+        definition,
+        codex_job_live=False,
+        max_live_codex_jobs=max_live_codex_jobs,
+        strict_contract=strict_contract,
+        allow_d6_calls=True,
+    )
+
+
+def _project_workflow_graph(
+    definition: Mapping[str, Any],
+    *,
+    codex_job_live: bool,
+    max_live_codex_jobs: int,
+    strict_contract: CompiledContract | None,
+    allow_d6_calls: bool,
+) -> dict[str, Any]:
     if not isinstance(definition, Mapping):
         raise OwsError("workflow definition must be an object")
     if type(codex_job_live) is not bool:
@@ -59,12 +92,21 @@ def project_workflow_graph(
     if not isinstance(copied_definition, dict):
         raise OwsError("workflow definition must be an object")
 
-    validate_workflow(
-        copied_definition,
-        codex_job_live=codex_job_live,
-        max_live_codex_jobs=max_live_codex_jobs,
-        strict_contract=strict_contract,
-    )
+    if allow_d6_calls:
+        if strict_contract is None:
+            raise OwsError("D6 graph projection requires a strict contract")
+        _validate_workflow_for_d6(
+            copied_definition,
+            max_live_codex_jobs=max_live_codex_jobs,
+            strict_contract=strict_contract,
+        )
+    else:
+        validate_workflow(
+            copied_definition,
+            codex_job_live=codex_job_live,
+            max_live_codex_jobs=max_live_codex_jobs,
+            strict_contract=strict_contract,
+        )
 
     nodes: list[dict[str, Any]] = []
     scopes: list[_ScopeRecord] = []

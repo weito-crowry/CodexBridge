@@ -213,3 +213,14 @@ finally {
 - `uv run --no-sync ruff check src tests scripts`: exit 0。`ruff format --check`: 435 files formatted。`mypy src`: 179 source files, no issues。`tests/test_python_module_size.py`: 24 passed in 2.55s (`C:/Users/weito/AppData/Local/Temp/d6is7518b113`)。`compileall`と最終`git diff --check`も実行済みです。
 - 4つのPowerShell runbook blockはPowerShell parserでsyntax errorなしを確認しました。API/migration commandは実行していません。
 - 全pytest、実運用migration/config/state、Bridge restart、実Agent dispatchは実施していません。C2全体pytestの失敗記録と測定raw artifactsは変更していません。
+
+## 2026-12-05 I6 pure実機結果とgraph API修正
+
+- Console管理Bridgeの新しいI6試行では、pure rootは`accepted=true`, `seen=2`, `verdicts=["NG","OK"]`で成功し、root/childのDBOS SUCCESS、2 child receipt、4 native start/join link、root/child variable history、worker-entry completed/exit 0、terminal succeededを確認しました。既存runは再実行していません。
+- 認証済みdetail/result/listはHTTP 200でしたが、保存済みrootの`GET .../graph?revision=1`だけがHTTP 500 `internal`でした。helperは同じrequestのreplayもAgent startも送っていません。pure runのraw request rowが`running`でも、fresh verified projection・DBOS・worker-entry・terminal証拠は成功を示しています。
+- 原因はD6 repository getterがexact revisionとpinned graphを検証した後、graph APIが通常`project_workflow_graph`を呼び、通常validatorが`codexbridge-workflow`を拒否することでした。修正では認証・repository getter・revision/ETag・response schemaを維持し、D6有効かつD6対応repositoryから取得したchild-call revisionだけに専用の内部graph projectionを使用します。内部経路もstrict contract付き`_validate_workflow_for_d6`を実行し、`codex_job_live=False`を維持します。通常projector/default validatorは引き続きD6 callを拒否し、graph schema version 1と親revision内のcall node/pointer/scope/edgeをそのまま返します。
+- 回帰テストはtemp strict repositoryへI6 pure/Agent recipeを保存し、認証済みexact/latest pure graphとAgent graphを検証します。pinned child UUID/revision/input、D5 loop scope、node pointer、schema/ETagを確認し、unauthorized・D6 flag off・通常projectorを拒否します。GET前後のdefinitions row件数をread-only比較し、request DB/runを作らないことも確認します。
+- 運用保存済みpure revisionは新コードの`repository.get_d6`と同じ内部projectorでread-onlyに再検証でき、schema 1・11 task nodes・2 scopes・15 edges・child call 1件（`/do/2/repair-loop/do/1/repair-child`）を得ました。これは稼働BridgeのHTTP routeが更新された証拠ではありません。Bridgeはこの修正を含むdevへ統合・再起動後に、同じ保存revisionのexact/latest graph GETを再確認します。
+- 次の実機操作は、ChatGPTレビューとdev統合・通常のBridge再起動後、既存pure runのgraph GETをread-onlyで確認し、未実施の同一request replayを1回だけ行い、その後に承認済みAgent recipeを開始する順です。新しいpure runや不明なstartの再送は行いません。Agent試験は1 root run内の既定3 invocationです。
+- `tests/test_workflow_graph.py tests/test_workflow_definition_api.py tests/test_workflow_d6_i1a_child_graph.py tests/test_workflow_d6_i5c1_reservation_storage.py tests/test_workflow_d6_i6_graph_api.py`: **63 passed in 61.70s**。`tests/test_python_module_size.py`: **24 passed in 3.11s**。Ruff check/format、`mypy src`（179 source files）、compileallも成功しました。
+- `scripts/check_python_module_size.py --check`は45件の既存over-budget/baseline違反を報告してexit 1（未変更の既存module/script/test）。変更したPythonファイルはRuffとmodule-size testを通過しています。このcheckのrepo-wide違反は今回の限定修正では変更していません。
