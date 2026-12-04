@@ -1,0 +1,52 @@
+{
+  "contract_version": 1,
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "items": {
+        "type": "array",
+        "items": {"type": "string"},
+        "minItems": 2,
+        "maxItems": 2
+      }
+    },
+    "required": ["items"],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "accepted": {"type": "boolean"},
+      "seen": {"type": "integer"},
+      "verdicts": {"type": "array", "items": {"type": "string", "enum": ["NG", "OK"]}}
+    },
+    "required": ["accepted", "seen", "verdicts"],
+    "additionalProperties": false
+  },
+  "variables": [
+    {
+      "declaration_id": "count",
+      "name": "count",
+      "owner_scope": "workflow",
+      "value_schema": {"type": "integer"},
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "verdicts",
+      "name": "verdicts",
+      "owner_scope": "workflow",
+      "value_schema": {"type": "array", "items": {"type": "string"}},
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "attempt",
+      "name": "attempt",
+      "owner_scope": "/do/2/repair-loop",
+      "value_schema": {"type": "integer"},
+      "sensitivity": "public",
+      "initial": 0
+    }
+  ]
+}

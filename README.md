@@ -245,7 +245,9 @@ Strict child Workflow execution is opt-in through `[workflow] strict_runtime_ena
 `strict_child_workflows_enabled = true`; both defaults are `false`. Agent-bearing child graphs also
 require `strict_agent_enabled = true`. The request database v1-to-v2 migration is explicit and is
 not run at Bridge startup. See the [D6-I5-C2 integration record](docs/workflow-design/phases/D6-I5C2-production-integration.md)
-for the migration command and operational sequence.
+for the migration command and operational sequence. The prepared I6 pure/Agent recipe and operator
+runbook are in [D6-I6 operational preparation](docs/workflow-design/phases/D6-I6-operational-acceptance-preparation.md);
+no operational migration or Agent run has been performed by that preparation.
 
 `allowed_roots` is required at Bridge startup and every supplied or persisted working directory is
 validated as an absolute, existing, canonicalized directory inside one of those roots.

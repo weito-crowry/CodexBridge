@@ -3232,11 +3232,7 @@ def _inspect_d6_reserved_run(
         )
 
         def root_worker_is_live(observation: Any) -> bool:
-            return (observation.ownership_verified is True and observation.alive is True) or (
-                _is_live_worker_status(worker_status, row.run_id)
-                and worker_status is not None
-                and worker_status.workflow_id == row.workflow_id
-            )
+            return observation.ownership_verified is True and observation.alive is True
 
         ledger = ChildInvocationLedgerV2(run_dir, reserved.context)
         authority_path = run_dir / "agent-authority.json"
@@ -3421,14 +3417,7 @@ def _inspect_d6_reserved_run(
                 and entry_status.get("state") == "running"
                 and entry_status.get("exit_code") is None
                 and entry_status.get("error_code") is None
-                and (
-                    worker_observation.alive is True
-                    or (
-                        _is_live_worker_status(worker_status, row.run_id)
-                        and worker_status is not None
-                        and worker_status.workflow_id == row.workflow_id
-                    )
-                )
+                and root_worker_is_live(worker_observation)
             ):
                 if not refresh_entry_status():
                     return reconciliation(worker_state)

@@ -1,0 +1,89 @@
+document:
+  dsl: 1.0.3
+  namespace: codexbridge
+  name: d6-i6-pure-root-v1
+  version: 1.0.0
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - initialize-count:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: count
+        scope: workflow
+        value: 0
+      output:
+        as: ${ $input }
+  - initialize-items:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: verdicts
+        scope: workflow
+        value: []
+      output:
+        as: ${ $input }
+  - repair-loop:
+      metadata:
+        codexbridge-loop:
+          version: 1
+          mode: while
+          condition: ${ $cbvars.scopes["/do/2/repair-loop"]["attempt"] < 2 }
+          max_iterations: 2
+      do:
+        - increment-attempt:
+            call: codexbridge-variable
+            with:
+              operation: increment
+              declaration_id: attempt
+              scope: /do/2/repair-loop
+              by: 1
+            output:
+              as: ${ $input }
+        - repair-child:
+            call: codexbridge-workflow
+            with:
+              definition_id: __CHILD_DEFINITION_ID__
+              revision: 1
+              input:
+                item: ${ if $cbvars.scopes["/do/2/repair-loop"]["attempt"] == 1 then .items[0] else .items[1] end }
+                attempt: ${ $cbvars.scopes["/do/2/repair-loop"]["attempt"] }
+        - increment-count:
+            call: codexbridge-variable
+            with:
+              operation: increment
+              declaration_id: count
+              scope: workflow
+              by: 1
+            output:
+              as: ${ $input }
+        - append-verdict:
+            call: codexbridge-variable
+            with:
+              operation: append
+              declaration_id: verdicts
+              scope: workflow
+              value: ${ .verdict }
+            output:
+              as: ${ $input }
+        - route-verdict:
+            switch:
+              - retry-ng:
+                  when: ${ .verdict == "NG" }
+                  then: next-attempt
+              - stop-after-ok:
+                  then: break-now
+        - break-now:
+            call: codexbridge-loop-control
+            with:
+              operation: break
+        - next-attempt:
+            set:
+              continue: true
+  - summarize:
+      set:
+        accepted: ${ $cbvars.workflow.count == 2 and $cbvars.workflow.verdicts == ["NG", "OK"] }
+        seen: ${ $cbvars.workflow.count }
+        verdicts: ${ $cbvars.workflow.verdicts }

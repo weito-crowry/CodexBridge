@@ -1,0 +1,18 @@
+{
+  "repair_attempts": [
+    {"instruction": "Fix only the lower inclusive boundary; leave the upper boundary unchanged."},
+    {"instruction": "Use the remaining upper-boundary test failure and the prior NG report to finish the repair."}
+  ],
+  "fixture": {
+    "target_file": "src/bounds.py",
+    "allowed_changed_files": ["src/bounds.py"],
+    "test_command": "python -m unittest discover -s tests -v",
+    "diff_command": "git diff -- src/bounds.py tests/test_bounds.py",
+    "test_file_sha256": "<recorded after fixture baseline>",
+    "acceptance_criteria": ["Both inclusive boundary tests pass", "Only src/bounds.py changes", "Test file hash is unchanged"]
+  },
+  "agents": {
+    "repair": {"model": "<operator-selected model>", "reasoning_effort": "<operator-selected effort>", "timeout_seconds": 600},
+    "review": {"model": "<operator-selected model>", "reasoning_effort": "<operator-selected effort>", "timeout_seconds": 600}
+  }
+}

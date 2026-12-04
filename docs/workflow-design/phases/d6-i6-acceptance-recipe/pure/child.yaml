@@ -1,0 +1,35 @@
+document:
+  dsl: 1.0.3
+  namespace: codexbridge
+  name: d6-i6-pure-repair-child-v1
+  version: 1.0.0
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - initialize-child-counter:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: child_counter
+        scope: workflow
+        value: 0
+      output:
+        as: ${ $input }
+  - increment-child-counter:
+      call: codexbridge-variable
+      with:
+        operation: increment
+        declaration_id: child_counter
+        scope: workflow
+        by: 1
+      output:
+        as: ${ $input }
+  - result:
+      set:
+        accepted: ${ .item == "OK" }
+        verdict: ${ if .item == "OK" then "OK" else "NG" end }
+        item: ${ .item }
+        attempt: ${ .attempt }
+        child_count: ${ $cbvars.workflow.child_counter }
+        optional: ${ .optional }

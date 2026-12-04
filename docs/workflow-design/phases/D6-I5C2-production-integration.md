@@ -107,3 +107,7 @@ The final static/module-size commands were rerun after the latest source edits; 
 | `git diff --check` | `2026-12-04T22:09:04.266783+09:00` ～ `2026-12-04T22:09:04.466985+09:00` | 0.200s | exit 0 |
 
 Static command stdout and timing metadata are retained at `C:/Users/weito/AppData/Local/Temp/d6c2-final-static2-20261204T221200+09`.
+
+## I6 preparation follow-up
+
+The later I6 preparation change and the runbook are recorded in [D6-I6 operational preparation](D6-I6-operational-acceptance-preparation.md), with the saved recipes in [d6-i6-acceptance-recipe](d6-i6-acceptance-recipe/README.md). It replaces the small C2 product-e2e fixture with a D5 While root that calls its pinned child twice, records `NG` then `OK` in the root variable store, and Breaks on the second result. The same isolated product path checks root variable-store reopen after execution. The Agent variant is saved and statically graph-validated only in this preparation; it does not run an Agent. The prior full-pytest result, per-node classification, Console baseline comparison, and timing artifacts above are unchanged. No operational config/state or request migration was read or changed.

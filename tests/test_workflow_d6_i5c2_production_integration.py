@@ -9,6 +9,7 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2 as httpx
@@ -37,6 +38,24 @@ from codex_bridge.workflows.strict_requests import StrictWorkflowRequestStore
 _TOKEN = "d6-i5c2-test-token"
 _DEFINITIONS = "/ui-api/control/workflow-definitions"
 _WORKFLOWS = "/ui-api/control/workflows"
+_I6_RECIPE = (
+    Path(__file__).resolve().parents[1]
+    / "docs"
+    / "workflow-design"
+    / "phases"
+    / "d6-i6-acceptance-recipe"
+)
+
+
+def _i6_recipe_source(variant: str, filename: str, *, child_id: str | None = None) -> str:
+    source = (_I6_RECIPE / variant / filename).read_text(encoding="utf-8")
+    if child_id is not None:
+        source = source.replace("__CHILD_DEFINITION_ID__", child_id)
+    return source
+
+
+def _i6_recipe_contract(variant: str, filename: str) -> dict[str, Any]:
+    return json.loads((_I6_RECIPE / variant / filename).read_text(encoding="utf-8"))
 
 
 class _ReadyBridge:
@@ -248,14 +267,15 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 headers=_authorized(),
                 json={
                     "mutation_request_id": "d6-i5c2-child-create-01",
-                    "source_yaml": _child_yaml(),
+                    "source_yaml": _i6_recipe_source("pure", "child.yaml"),
                     "max_live_codex_jobs": 1,
-                    "contract": _contract(child=True),
+                    "contract": _i6_recipe_contract("pure", "child-contract.json"),
                 },
             )
             assert child_response.status_code == 201, child_response.text
             child_id = child_response.json()["definition_id"]
-            root_source = _root_yaml(child_id)
+            root_source = _i6_recipe_source("pure", "root.yaml", child_id=child_id)
+            root_contract = _i6_recipe_contract("pure", "root-contract.json")
             root_response = await client.post(
                 _DEFINITIONS,
                 headers=_authorized(),
@@ -263,7 +283,7 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                     "mutation_request_id": "d6-i5c2-root-create-01",
                     "source_yaml": root_source,
                     "max_live_codex_jobs": 1,
-                    "contract": _contract(),
+                    "contract": root_contract,
                 },
             )
             assert root_response.status_code == 201, root_response.text
@@ -275,9 +295,9 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 headers={**_authorized(), "if-match": root["etag"]},
                 json={
                     "mutation_request_id": "d6-i5c2-root-update-01",
-                    "source_yaml": _root_yaml(child_id, name="i5c2-root-v2"),
+                    "source_yaml": root_source.replace("i6-pure-root-v1", "i6-pure-root-v2"),
                     "max_live_codex_jobs": 1,
-                    "contract": _contract(),
+                    "contract": root_contract,
                 },
             )
             assert updated.status_code == 200, updated.text
@@ -347,7 +367,7 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                     "client_request_id": "d6-i5c2-native-run-0001",
                     "revision": 1,
                     "workspace_root": str(workspace),
-                    "input": {"items": ["alpha", "beta"]},
+                    "input": {"items": ["NG", "OK"]},
                 },
             )
             assert started.status_code == 202, started.text
@@ -367,7 +387,11 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             assert result_response is not None, "result endpoint was not queried"
             assert result_response.status_code == 200, result_response.text
             assert result_response.json()["status"] == "succeeded"
-            assert result_response.json()["result"] == {"accepted": True, "seen": 2}
+            assert result_response.json()["result"] == {
+                "accepted": True,
+                "seen": 2,
+                "verdicts": ["NG", "OK"],
+            }
 
             detail_run = await client.get(f"{_WORKFLOWS}/{workflow_id}", headers=_authorized())
             listed_runs = await client.get(_WORKFLOWS, headers=_authorized())
@@ -378,7 +402,7 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                     "client_request_id": "d6-i5c2-native-run-0001",
                     "revision": 1,
                     "workspace_root": str(workspace),
-                    "input": {"items": ["alpha", "beta"]},
+                    "input": {"items": ["NG", "OK"]},
                 },
             )
             assert detail_run.status_code == 200
@@ -395,13 +419,13 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 "SELECT workflow_uuid, status, parent_workflow_id "
                 "FROM workflow_status ORDER BY workflow_uuid"
             ).fetchall()
-        assert len(rows) == 5
+        assert len(rows) == 3
         root_rows = [row for row in rows if row[2] is None]
         assert len(root_rows) == 1 and root_rows[0][1] == "SUCCESS"
         assert all(row[1] == "SUCCESS" for row in rows)
         with sqlite3.connect(state_root / run_id / "child-invocations.sqlite") as connection:
             receipt_count = connection.execute("SELECT COUNT(*) FROM child_receipts").fetchone()[0]
-        assert receipt_count == 4
+        assert receipt_count == 2
 
         original_record = manager._records[run_id]
         assert original_record.exit_task is not None
@@ -430,6 +454,13 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             ).fetchone()[0]
         assert recovered_receipt_count == receipt_count
 
+        reopened_root = manager._verify_d6_run(
+            state_root / run_id,
+            historical_readonly=True,
+            codex_bridge_port=None,
+        )
+        assert reopened_root.context.manifest.run_id == run_id
+
         request_row = service_module._find_request_base(state_root, "d6-i5c2-native-run-0001")
         assert request_row is not None
         run_dir = state_root / run_id
@@ -457,6 +488,22 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 '{"state":"running","exit_code":null,"error_code":null}\n',
                 encoding="utf-8",
             )
+            physical_observation = service_module._d6_root_worker_observation(
+                run_dir,
+                request_row,
+                fake_live_manager_status,
+            )
+            assert physical_observation.ownership_verified is False
+            stale_status_inspection = service_module._inspect_d6_reserved_run(
+                state_root,
+                run_dir,
+                request_row,
+                (run_dir / "manifest.json").read_bytes(),
+                updated_at=request_row.updated_at,
+                worker_status=fake_live_manager_status,
+            )
+            assert stale_status_inspection.status == "needs_reconciliation"
+            assert stale_status_inspection.result is None
             with monkeypatch.context() as isolated_patch:
                 isolated_patch.setattr(
                     service_module,
@@ -533,7 +580,11 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             assert raced_success.result["workflow_id"] == workflow_id
             assert raced_success.result["run_id"] == run_id
             assert raced_success.result["status"] == "succeeded"
-            assert raced_success.result["result"] == {"accepted": True, "seen": 2}
+            assert raced_success.result["result"] == {
+                "accepted": True,
+                "seen": 2,
+                "verdicts": ["NG", "OK"],
+            }
             assert raced_success.result["run_format_version"] == 3
             assert raced_success._strict_metadata is not None
             assert raced_success._strict_metadata.reason_code is None
@@ -605,10 +656,119 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         finally:
             status_path.write_bytes(completed_status)
             terminal_path.write_bytes(terminal_bytes)
-        assert publication_window.status == "running"
+        assert publication_window.status == "needs_reconciliation"
         assert publication_window.result is None
     finally:
         await manager.shutdown()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process identity is part of the contract")
+def test_d6_root_worker_observation_requires_matching_live_process_identity(
+    tmp_path: Path,
+) -> None:
+    from codex_bridge.workflows.process_identity import get_process_identity
+    from codex_bridge.workflows.service import _d6_root_worker_observation
+
+    run_id = "run-11111111111111111111111111111111"
+    workflow_id = "22222222-3333-4333-8333-444444444444"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    child_pid_path = tmp_path / "child.pid"
+    stop_path = tmp_path / "stop-child"
+    child_stopped_path = tmp_path / "child.stopped"
+    current_identity = get_process_identity(os.getpid())
+    assert current_identity is not None
+    python_executable = current_identity["image_path"]
+    assert type(python_executable) is str
+    wrapper_code = (
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.argv[4], '-c', 'import time; time.sleep(30)'], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n"
+        "stop = pathlib.Path(sys.argv[2])\n"
+        "while not stop.exists():\n    time.sleep(0.01)\n"
+        "child.terminate()\n"
+        "child.wait(timeout=10)\n"
+        "pathlib.Path(sys.argv[3]).write_text('done')\n"
+        "time.sleep(30)\n"
+    )
+    manager_process = subprocess.Popen(
+        [
+            python_executable,
+            "-c",
+            wrapper_code,
+            str(child_pid_path),
+            str(stop_path),
+            str(child_stopped_path),
+            python_executable,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not child_pid_path.is_file() and manager_process.poll() is None:
+            if time.monotonic() >= deadline:
+                pytest.fail("isolated worker child did not start")
+            time.sleep(0.01)
+        child_pid = int(child_pid_path.read_text(encoding="utf-8"))
+        identity = get_process_identity(child_pid)
+        assert identity is not None
+        assert identity["active"] is True
+        assert identity["parent_pid"] == manager_process.pid
+        assert type(identity["creation_time_100ns"]) is int
+        assert type(identity["image_path"]) is str
+        row = SimpleNamespace(run_id=run_id, workflow_id=workflow_id)
+        status = WorkflowWorkerStatus(
+            run_id=run_id,
+            state="running",
+            pid=manager_process.pid,
+            returncode=None,
+            workflow_id=workflow_id,
+        )
+        marker = {
+            "mode": "start",
+            "pid": child_pid,
+            "parent_pid": manager_process.pid,
+            "run_dir": str(run_dir),
+            "workflow_id": workflow_id,
+            "creation_time_100ns": identity["creation_time_100ns"],
+            "image_path": identity["image_path"],
+        }
+        marker_path = run_dir / "start-worker.json"
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        live = _d6_root_worker_observation(run_dir, row, status)
+        assert live.ownership_verified is True
+        assert live.alive is True
+
+        marker["pid"] = child_pid + 1
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        mismatched = _d6_root_worker_observation(run_dir, row, status)
+        assert mismatched.ownership_verified is False
+        assert mismatched.alive is None
+
+        marker["pid"] = child_pid
+        marker["parent_pid"] = child_pid
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        wrong_parent = _d6_root_worker_observation(run_dir, row, status)
+        assert wrong_parent.ownership_verified is False
+        assert wrong_parent.alive is None
+
+        marker["parent_pid"] = manager_process.pid
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        stop_path.write_text("stop", encoding="utf-8")
+        deadline = time.monotonic() + 10
+        while not child_stopped_path.is_file() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert child_stopped_path.is_file()
+        stale_status = _d6_root_worker_observation(run_dir, row, status)
+        assert stale_status.ownership_verified is False
+        assert stale_status.alive is None
+    finally:
+        stop_path.write_text("stop", encoding="utf-8")
+        if manager_process.poll() is None:
+            manager_process.terminate()
+            manager_process.wait(timeout=10)
 
 
 def test_request_v2_migration_command_requires_explicit_stopped_confirmation(
@@ -816,6 +976,34 @@ async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_ga
         assert shutdown_report.owned_turns == frozenset()
     finally:
         await manager.shutdown()
+
+
+def test_i6_agent_recipe_is_static_validated_without_starting_a_worker(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state"
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    child = repository.create(
+        mutation_request_id="d6-i6-agent-child-static-01",
+        source_yaml=_i6_recipe_source("agent", "repair-child.yaml"),
+        max_live_codex_jobs=1,
+        contract=_i6_recipe_contract("agent", "repair-child-contract.json"),
+    )
+    root = repository.create_d6(
+        mutation_request_id="d6-i6-agent-root-static-01",
+        source_yaml=_i6_recipe_source("agent", "root.yaml", child_id=child.definition_id),
+        max_live_codex_jobs=1,
+        contract=_i6_recipe_contract("agent", "root-contract.json"),
+    )
+    saved = definitions.get_d6_exact(root.definition_id, root.revision)
+    from codex_bridge.workflows.child_workflow_graph import validate_d6_definition
+
+    plan = validate_d6_definition(saved, definitions.get_d6_exact)
+    assert plan.requires_agent is True
+    assert len(plan.edges) == 1
+    assert not [path for path in state_root.iterdir() if path.name.startswith("run-")]
 
 
 @pytest.mark.asyncio

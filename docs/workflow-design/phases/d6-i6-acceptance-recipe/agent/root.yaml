@@ -1,0 +1,174 @@
+document:
+  dsl: 1.0.3
+  namespace: codexbridge
+  name: d6-i6-agent-root-v1
+  version: 1.0.0
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - initialize-input-snapshot:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: input_snapshot
+        scope: workflow
+        value: ${ . }
+      output:
+        as: ${ $input }
+  - initialize-attempt-count:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: attempt_count
+        scope: workflow
+        value: 0
+      output:
+        as: ${ $input }
+  - initialize-verdicts:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: verdicts
+        scope: workflow
+        value: []
+      output:
+        as: ${ $input }
+  - repair-loop:
+      metadata:
+        codexbridge-loop:
+          version: 1
+          mode: while
+          condition: ${ $cbvars.scopes["/do/3/repair-loop"]["attempt"] < 2 }
+          max_iterations: 2
+      do:
+        - increment-attempt:
+            call: codexbridge-variable
+            with:
+              operation: increment
+              declaration_id: attempt
+              scope: /do/3/repair-loop
+              by: 1
+            output:
+              as: ${ $input }
+        - save-attempt-count:
+            call: codexbridge-variable
+            with:
+              operation: increment
+              declaration_id: attempt_count
+              scope: workflow
+              by: 1
+            output:
+              as: ${ $input }
+        - repair-child:
+            call: codexbridge-workflow
+            with:
+              definition_id: __CHILD_DEFINITION_ID__
+              revision: 1
+              input:
+                attempt: ${ $cbvars.scopes["/do/3/repair-loop"]["attempt"] }
+                instruction: ${ .repair_attempts[$cbvars.scopes["/do/3/repair-loop"]["attempt"] - 1].instruction }
+                fixture: ${ .fixture }
+                agents: ${ .agents }
+        - save-verdict:
+            call: codexbridge-variable
+            with:
+              operation: append
+              declaration_id: verdicts
+              scope: workflow
+              value: ${ .verdict }
+            output:
+              as: ${ $input }
+        - route-verdict:
+            switch:
+              - retry-ng:
+                  when: ${ .verdict == "NG" }
+                  then: next-attempt
+              - stop-after-ok-or-unknown:
+                  then: break-now
+        - break-now:
+            call: codexbridge-loop-control
+            with:
+              operation: break
+        - next-attempt:
+            set:
+              continue: true
+  - review-gate:
+      switch:
+        - review-only-after-ok:
+            when: ${ $cbvars.workflow.verdicts[-1] == "OK" }
+            then: review-result
+        - skip-review:
+            then: summarize
+  - review-result:
+      input:
+        from: '${ {fixture: $cbvars.workflow.input_snapshot.fixture, repair_verdicts: $cbvars.workflow.verdicts, attempts: $cbvars.workflow.attempt_count, agent: $cbvars.workflow.input_snapshot.agents.review} }'
+      call: codexbridge-agent
+      with:
+        operation: invoke
+        provider: codex
+        target: default
+        session:
+          mode: new
+        options:
+          model: ${ .agent.model }
+          reasoning_effort: ${ .agent.reasoning_effort }
+        timeout_seconds: ${ .agent.timeout_seconds }
+        prompt: >-
+          Independently review the isolated repair fixture. Execute the supplied
+          read-only diff command {{diff_command}} and inspect only the allowed
+          target file {{target_file}} and test evidence. The test file baseline
+          SHA-256 is {{test_file_sha256}}. Allowed changed files are
+          {{allowed_changed_files}}. Acceptance criteria are
+          {{acceptance_criteria}}. Repair-loop verdicts were {{repair_verdicts}}.
+          Do not modify files, run another Agent, access a network, or stage,
+          commit, or push. Return JSON only: version 1, verdict OK/NG/UNKNOWN,
+          reason, findings. A command or evidence failure is UNKNOWN. Verify that
+          the test file hash is unchanged and that the final repair meets the
+          supplied acceptance criteria.
+        bindings:
+          diff_command:
+            from: ${ .fixture.diff_command }
+            format: text
+          target_file:
+            from: ${ .fixture.target_file }
+            format: text
+          test_file_sha256:
+            from: ${ .fixture.test_file_sha256 }
+            format: text
+          allowed_changed_files:
+            from: ${ .fixture.allowed_changed_files }
+            format: json
+          acceptance_criteria:
+            from: ${ .fixture.acceptance_criteria }
+            format: json
+          repair_verdicts:
+            from: ${ .repair_verdicts }
+            format: json
+        response:
+          format: json
+          schema:
+            type: object
+            properties:
+              version:
+                type: integer
+                enum: [1]
+              verdict:
+                type: string
+                enum: [OK, NG, UNKNOWN]
+              reason:
+                type: string
+              findings:
+                type: array
+                items:
+                  type: string
+            required: [version, verdict, reason, findings]
+            additionalProperties: false
+      output:
+        as: ${ $input }
+  - summarize:
+      set:
+        accepted: ${ $cbvars.workflow.verdicts[-1] == "OK" and .status == "SUCCEEDED" and .error == null and .data.verdict == "OK" }
+        attempts: ${ $cbvars.workflow.attempt_count }
+        repair_verdicts: ${ $cbvars.workflow.verdicts }
+        review_verdict: ${ if .status == "SUCCEEDED" and .error == null then .data.verdict else "UNKNOWN" end }
