@@ -1,0 +1,38 @@
+{
+  "contract_version": 1,
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "item": {"type": "string"},
+      "attempt": {"type": "integer"},
+      "optional": {"type": "string", "default": "default"}
+    },
+    "required": ["item", "attempt"],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "accepted": {"type": "boolean"},
+      "verdict": {"type": "string", "enum": ["NG", "OK"]},
+      "item": {"type": "string"},
+      "attempt": {"type": "integer"},
+      "child_count": {"type": "integer"},
+      "optional": {"type": "string"}
+    },
+    "required": ["accepted", "verdict", "item", "attempt", "child_count", "optional"],
+    "additionalProperties": false
+  },
+  "variables": [
+    {
+      "declaration_id": "child_counter",
+      "name": "child_counter",
+      "owner_scope": "workflow",
+      "value_schema": {"type": "integer"},
+      "sensitivity": "public",
+      "initial": 0
+    }
+  ]
+}

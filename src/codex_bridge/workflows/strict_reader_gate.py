@@ -16,6 +16,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, NoReturn
 
+from .d6_child_bindings import D6RootManifestV3, parse_d6_root_manifest_v3
 from .strict_manifest import (
     StrictWorkflowManifestV2,
     StrictWorkflowSnapshotVerification,
@@ -64,6 +65,7 @@ class RunFormatVersion(Enum):
 
     LEGACY_V1 = "legacy-v1"
     STRICT_V2 = "strict-v2"
+    STRICT_V3 = "strict-v3"
 
 
 class StrictReaderGateError(RuntimeError):
@@ -103,11 +105,15 @@ def classify_readonly(
         manifest_value, manifest_bytes = _decode_manifest(manifest)
         has_version = "run_format_version" in manifest_value
         parsed_strict: StrictWorkflowManifestV2 | None = None
+        parsed_d6: D6RootManifestV3 | None = None
         if has_version:
             version = manifest_value["run_format_version"]
-            if type(version) is not int or version != 2:
+            if type(version) is not int or version not in {2, 3}:
                 _fail()
-            parsed_strict = parse_strict_manifest_v2(manifest_bytes)
+            if version == 2:
+                parsed_strict = parse_strict_manifest_v2(manifest_bytes)
+            else:
+                parsed_d6 = parse_d6_root_manifest_v3(manifest_bytes)
 
         root = _resolve_state_root(state_root)
         database = _request_database(root)
@@ -116,7 +122,7 @@ def classify_readonly(
             if user_version == 0:
                 _check_legacy_v0_metadata(connection)
                 request = _read_request_identity(connection, run_id)
-                if parsed_strict is not None:
+                if parsed_strict is not None or parsed_d6 is not None:
                     _fail()
                 _check_legacy_identity(
                     manifest_value,
@@ -127,12 +133,12 @@ def classify_readonly(
                 )
                 return RunFormatVersion.LEGACY_V1
 
-            if user_version != 1:
+            if user_version not in {1, 2}:
                 _fail()
 
             store = StrictWorkflowRequestStore(root)
             info = store.inspect()
-            if info.user_version != 1:
+            if info.user_version != user_version:
                 _fail()
 
             request = _read_request_identity(connection, run_id)
@@ -142,7 +148,7 @@ def classify_readonly(
             ).fetchone()
 
             if binding_row is None:
-                if parsed_strict is not None:
+                if parsed_strict is not None or parsed_d6 is not None:
                     _fail()
                 _check_legacy_identity(
                     manifest_value,
@@ -152,6 +158,22 @@ def classify_readonly(
                     request_digest=expected_request_digest,
                 )
                 return RunFormatVersion.LEGACY_V1
+
+            if parsed_d6 is not None:
+                if user_version != 2:
+                    _fail()
+                reservation = store.read_binding(run_id)
+                if reservation is None:
+                    _fail()
+                _check_d6_identity(
+                    parsed_d6,
+                    request,
+                    reservation,
+                    run_id=run_id,
+                    workflow_id=expected_workflow_id,
+                    request_digest=expected_request_digest,
+                )
+                return RunFormatVersion.STRICT_V3
 
             if parsed_strict is None:
                 _fail()
@@ -556,6 +578,37 @@ def _check_strict_identity(
         or manifest.contract_sha256 != reservation.contract_sha256
         or manifest.binding_digest != reservation.binding_digest
         or manifest.normalized_input_sha256 != reservation.normalized_input_sha256
+    ):
+        _fail()
+
+
+def _check_d6_identity(
+    manifest: D6RootManifestV3,
+    request: tuple[str, str, str],
+    reservation: Any,
+    *,
+    run_id: str,
+    workflow_id: str,
+    request_digest: str,
+) -> None:
+    if (
+        request != (workflow_id, run_id, request_digest)
+        or manifest.workflow_id != workflow_id
+        or manifest.run_id != run_id
+        or manifest.request_digest != request_digest
+        or reservation.workflow_id != workflow_id
+        or reservation.run_id != run_id
+        or reservation.request_digest != request_digest
+        or reservation.run_format_version != 3
+        or reservation.graph_sha256 != manifest.graph_sha256
+        or manifest.definition_id != reservation.definition_id
+        or manifest.definition_revision != reservation.definition_revision
+        or manifest.source_sha256 != reservation.source_sha256
+        or manifest.contract_version != reservation.contract_version
+        or manifest.contract_sha256 != reservation.contract_sha256
+        or manifest.binding_digest != reservation.binding_digest
+        or manifest.normalized_input_sha256 != reservation.normalized_input_sha256
+        or manifest.created_at != reservation.created_at
     ):
         _fail()
 

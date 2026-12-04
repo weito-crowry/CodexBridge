@@ -1,0 +1,1297 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx2 as httpx
+import pytest
+import yaml
+
+from codex_bridge.activity import ActivityStore
+from codex_bridge.config import BridgeConfig
+from codex_bridge.ui_api import create_ui_app
+from codex_bridge.workflows.manager import (
+    WorkflowManagerError,
+    WorkflowWorkerManager,
+    WorkflowWorkerStatus,
+)
+from codex_bridge.workflows.service import (
+    WorkflowConcurrencyConflict,
+    WorkflowService,
+    WorkflowStartFailed,
+)
+from codex_bridge.workflows.strict_definition_repository import (
+    StrictWorkflowDefinitionRepository,
+)
+from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
+from codex_bridge.workflows.strict_requests import StrictWorkflowRequestStore
+
+_TOKEN = "d6-i5c2-test-token"
+_DEFINITIONS = "/ui-api/control/workflow-definitions"
+_WORKFLOWS = "/ui-api/control/workflows"
+_I6_RECIPE = (
+    Path(__file__).resolve().parents[1]
+    / "docs"
+    / "workflow-design"
+    / "phases"
+    / "d6-i6-acceptance-recipe"
+)
+
+
+def _i6_recipe_source(variant: str, filename: str, *, child_id: str | None = None) -> str:
+    source = (_I6_RECIPE / variant / filename).read_text(encoding="utf-8")
+    if child_id is not None:
+        source = source.replace("__CHILD_DEFINITION_ID__", child_id)
+    return source
+
+
+def _i6_recipe_contract(variant: str, filename: str) -> dict[str, Any]:
+    return json.loads((_I6_RECIPE / variant / filename).read_text(encoding="utf-8"))
+
+
+class _ReadyBridge:
+    app_server_ready = True
+    app_server_os_pid = 12345
+
+
+def _contract(*, child: bool = False) -> dict[str, Any]:
+    from codex_bridge.workflows.contracts import DRAFT_2020_12
+
+    if child:
+        return {
+            "contract_version": 1,
+            "input_schema": {
+                "$schema": DRAFT_2020_12,
+                "type": "object",
+                "properties": {
+                    "item": {"type": "string"},
+                    "optional": {"type": "string", "default": "default"},
+                },
+                "required": ["item"],
+                "additionalProperties": False,
+            },
+            "output_schema": {
+                "$schema": DRAFT_2020_12,
+                "type": "object",
+                "properties": {
+                    "accepted": {"type": "boolean"},
+                    "item": {"type": "string"},
+                    "optional": {"type": "string"},
+                },
+                "required": ["accepted", "item", "optional"],
+                "additionalProperties": False,
+            },
+            "variables": [],
+        }
+    return {
+        "contract_version": 1,
+        "input_schema": {
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "properties": {"items": {"type": "array", "items": {"type": "string"}}},
+            "required": ["items"],
+            "additionalProperties": False,
+        },
+        "output_schema": {
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "properties": {"accepted": {"type": "boolean"}, "seen": {"type": "integer"}},
+            "required": ["accepted", "seen"],
+            "additionalProperties": False,
+        },
+        "variables": [],
+    }
+
+
+def _yaml(name: str, tasks: list[dict[str, Any]]) -> str:
+    return yaml.safe_dump(
+        {
+            "document": {
+                "dsl": "1.0.3",
+                "namespace": "codexbridge",
+                "name": name,
+                "version": "1.0.0",
+            },
+            "evaluate": {"language": "jq", "mode": "strict"},
+            "do": tasks,
+        },
+        sort_keys=False,
+        allow_unicode=True,
+    )
+
+
+def _child_yaml(name: str = "i5c2-child") -> str:
+    return _yaml(
+        name,
+        [
+            {
+                "result": {
+                    "set": {
+                        "accepted": True,
+                        "item": "${ .item }",
+                        "optional": "${ .optional }",
+                    }
+                }
+            }
+        ],
+    )
+
+
+def _root_yaml(child_id: str, *, name: str = "i5c2-root") -> str:
+    call = {
+        "call": "codexbridge-workflow",
+        "with": {
+            "definition_id": child_id,
+            "revision": 1,
+            "input": {"item": "${ $item }"},
+        },
+    }
+    return _yaml(
+        name,
+        [
+            {
+                "items_loop": {
+                    "for": {"in": "${ .items }", "each": "item", "at": "index"},
+                    "do": [
+                        {"invoke_child": call},
+                        {"invoke_child_again": call},
+                    ],
+                }
+            },
+            {
+                "summarize": {
+                    "set": {
+                        "accepted": '${ all(.[]; .accepted and .optional == "default") }',
+                        "seen": "${ length }",
+                    }
+                }
+            },
+        ],
+    )
+
+
+def _agent_task(name: str) -> dict[str, Any]:
+    return {
+        name: {
+            "call": "codexbridge-agent",
+            "with": {
+                "operation": "invoke",
+                "provider": "codex",
+                "target": "default",
+                "session": {"mode": "new"},
+                "prompt": f"Fake request for {name}.",
+                "bindings": {},
+                "options": {},
+                "response": {"format": "text"},
+                "wait": True,
+            },
+        }
+    }
+
+
+def _config(tmp_path: Path, *, enable_d6: bool) -> BridgeConfig:
+    config = BridgeConfig.from_sources(
+        explicit_allowed_roots=(str(tmp_path),),
+        environ={},
+        config_data={},
+    )
+    return replace(
+        config,
+        ui_port=18001,
+        control_token=_TOKEN,
+        workflow_strict_runtime_enabled=True,
+        workflow_strict_child_workflows_enabled=enable_d6,
+    )
+
+
+def _authorized() -> dict[str, str]:
+    return {"authorization": f"Bearer {_TOKEN}"}
+
+
+@pytest.mark.asyncio
+async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import d6_tree_projection as tree_projection_module
+    from codex_bridge.workflows import service as service_module
+    from codex_bridge.workflows.d6_tree_projection import (
+        D6RootWorkerObservationV1,
+        project_d6_tree_status,
+    )
+
+    state_root = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    state_root.mkdir()
+    workspace.mkdir()
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(tmp_path),),
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    app = create_ui_app(
+        _ReadyBridge(),
+        ActivityStore(),
+        _config(tmp_path, enable_d6=True),
+        workflow_service=service,
+        workflow_definitions=repository,
+    )
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 2345))
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://localhost",
+        ) as client:
+            child_response = await client.post(
+                _DEFINITIONS,
+                headers=_authorized(),
+                json={
+                    "mutation_request_id": "d6-i5c2-child-create-01",
+                    "source_yaml": _i6_recipe_source("pure", "child.yaml"),
+                    "max_live_codex_jobs": 1,
+                    "contract": _i6_recipe_contract("pure", "child-contract.json"),
+                },
+            )
+            assert child_response.status_code == 201, child_response.text
+            child_id = child_response.json()["definition_id"]
+            root_source = _i6_recipe_source("pure", "root.yaml", child_id=child_id)
+            root_contract = _i6_recipe_contract("pure", "root-contract.json")
+            root_response = await client.post(
+                _DEFINITIONS,
+                headers=_authorized(),
+                json={
+                    "mutation_request_id": "d6-i5c2-root-create-01",
+                    "source_yaml": root_source,
+                    "max_live_codex_jobs": 1,
+                    "contract": root_contract,
+                },
+            )
+            assert root_response.status_code == 201, root_response.text
+            root = root_response.json()
+            root_id = root["definition_id"]
+
+            updated = await client.put(
+                f"{_DEFINITIONS}/{root_id}",
+                headers={**_authorized(), "if-match": root["etag"]},
+                json={
+                    "mutation_request_id": "d6-i5c2-root-update-01",
+                    "source_yaml": root_source.replace("i6-pure-root-v1", "i6-pure-root-v2"),
+                    "max_live_codex_jobs": 1,
+                    "contract": root_contract,
+                },
+            )
+            assert updated.status_code == 200, updated.text
+            assert updated.json()["revision"] == 2
+
+            disabled_manager = WorkflowWorkerManager(
+                state_root=state_root,
+                allowed_roots=(str(tmp_path),),
+                enable_isolated_strict_runtime=True,
+                enable_strict_child_workflows=False,
+            )
+            disabled_service = WorkflowService(
+                disabled_manager,
+                codex_bridge_port=18001,
+                enable_isolated_strict_runtime=True,
+                enable_strict_child_workflows=False,
+            )
+            disabled_app = create_ui_app(
+                _ReadyBridge(),
+                ActivityStore(),
+                _config(tmp_path, enable_d6=False),
+                workflow_service=disabled_service,
+                workflow_definitions=repository,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=disabled_app, client=("127.0.0.1", 2345)),
+                base_url="http://localhost",
+            ) as disabled_client:
+                denied = await disabled_client.post(
+                    _DEFINITIONS,
+                    headers=_authorized(),
+                    json={
+                        "mutation_request_id": "d6-i5c2-default-deny",
+                        "source_yaml": _root_yaml(child_id, name="disabled-root"),
+                        "max_live_codex_jobs": 1,
+                        "contract": _contract(),
+                    },
+                )
+                assert denied.status_code == 400
+                disabled_start = await disabled_client.post(
+                    f"{_DEFINITIONS}/{root_id}/runs",
+                    headers=_authorized(),
+                    json={
+                        "client_request_id": "d6-i5c2-disabled-start-01",
+                        "revision": 1,
+                        "workspace_root": str(workspace),
+                        "input": {"items": ["must-not-run"]},
+                    },
+                )
+                assert disabled_start.status_code == 503, disabled_start.text
+                assert StrictWorkflowRequestStore(state_root).inspect().request_count == 0
+                assert len([p for p in state_root.iterdir() if p.name.startswith("run-")]) == 0
+            await disabled_manager.shutdown()
+
+            listed = await client.get(_DEFINITIONS, headers=_authorized())
+            detail = await client.get(f"{_DEFINITIONS}/{root_id}", headers=_authorized())
+            exact = await client.get(f"{_DEFINITIONS}/{root_id}/revisions/1", headers=_authorized())
+            assert listed.status_code == detail.status_code == exact.status_code == 200
+            assert len(listed.json()["definitions"]) == 2
+            assert detail.json()["revision"] == 2
+            assert exact.json()["revision"] == 1
+
+            started = await client.post(
+                f"{_DEFINITIONS}/{root_id}/runs",
+                headers=_authorized(),
+                json={
+                    "client_request_id": "d6-i5c2-native-run-0001",
+                    "revision": 1,
+                    "workspace_root": str(workspace),
+                    "input": {"items": ["NG", "OK"]},
+                },
+            )
+            assert started.status_code == 202, started.text
+            run = started.json()
+            workflow_id = run["workflow_id"]
+            run_id = run["run_id"]
+            result_response = None
+            deadline = time.monotonic() + 35
+            while time.monotonic() < deadline:
+                result_response = await client.get(
+                    f"{_WORKFLOWS}/{workflow_id}/result",
+                    headers=_authorized(),
+                )
+                if result_response.status_code != 202:
+                    break
+                await asyncio.sleep(0.1)
+            assert result_response is not None, "result endpoint was not queried"
+            assert result_response.status_code == 200, result_response.text
+            assert result_response.json()["status"] == "succeeded"
+            assert result_response.json()["result"] == {
+                "accepted": True,
+                "seen": 2,
+                "verdicts": ["NG", "OK"],
+            }
+
+            detail_run = await client.get(f"{_WORKFLOWS}/{workflow_id}", headers=_authorized())
+            listed_runs = await client.get(_WORKFLOWS, headers=_authorized())
+            replay = await client.post(
+                f"{_DEFINITIONS}/{root_id}/runs",
+                headers=_authorized(),
+                json={
+                    "client_request_id": "d6-i5c2-native-run-0001",
+                    "revision": 1,
+                    "workspace_root": str(workspace),
+                    "input": {"items": ["NG", "OK"]},
+                },
+            )
+            assert detail_run.status_code == 200
+            assert detail_run.json()["status"] == "succeeded"
+            assert any(
+                item["workflow_id"] == workflow_id for item in listed_runs.json()["workflows"]
+            )
+            assert replay.status_code == 202
+            assert replay.json()["run_id"] == run_id
+            assert len([p for p in state_root.iterdir() if p.name.startswith("run-")]) == 1
+
+        with sqlite3.connect(state_root / run_id / "dbos.sqlite") as connection:
+            rows = connection.execute(
+                "SELECT workflow_uuid, status, parent_workflow_id "
+                "FROM workflow_status ORDER BY workflow_uuid"
+            ).fetchall()
+        assert len(rows) == 3
+        root_rows = [row for row in rows if row[2] is None]
+        assert len(root_rows) == 1 and root_rows[0][1] == "SUCCESS"
+        assert all(row[1] == "SUCCESS" for row in rows)
+        with sqlite3.connect(state_root / run_id / "child-invocations.sqlite") as connection:
+            receipt_count = connection.execute("SELECT COUNT(*) FROM child_receipts").fetchone()[0]
+        assert receipt_count == 2
+
+        original_record = manager._records[run_id]
+        assert original_record.exit_task is not None
+        await asyncio.wait_for(asyncio.shield(original_record.exit_task), timeout=20)
+        recovered_handle = await manager.start_worker(
+            state_root / run_id,
+            mode="recover",
+            workspace_root=workspace,
+            max_live_codex_jobs=1,
+            strict_runtime=True,
+            strict_child_workflows=True,
+        )
+        recovered_status = await recovered_handle.wait(timeout_seconds=20)
+        assert recovered_status.state == "completed"
+        assert recovered_status.returncode == 0
+        assert (state_root / run_id / "recovery-worker.json").is_file()
+        with sqlite3.connect(state_root / run_id / "dbos.sqlite") as connection:
+            recovered_rows = connection.execute(
+                "SELECT workflow_uuid, status, parent_workflow_id "
+                "FROM workflow_status ORDER BY workflow_uuid"
+            ).fetchall()
+        assert recovered_rows == rows
+        with sqlite3.connect(state_root / run_id / "child-invocations.sqlite") as connection:
+            recovered_receipt_count = connection.execute(
+                "SELECT COUNT(*) FROM child_receipts"
+            ).fetchone()[0]
+        assert recovered_receipt_count == receipt_count
+
+        reopened_root = manager._verify_d6_run(
+            state_root / run_id,
+            historical_readonly=True,
+            codex_bridge_port=None,
+        )
+        assert reopened_root.context.manifest.run_id == run_id
+
+        request_row = service_module._find_request_base(state_root, "d6-i5c2-native-run-0001")
+        assert request_row is not None
+        run_dir = state_root / run_id
+        status_path = run_dir / "worker-entry-status.json"
+        terminal_path = run_dir / "d6-terminal.json"
+        completed_status = status_path.read_bytes()
+        terminal_bytes = terminal_path.read_bytes()
+        fake_live_manager_status = WorkflowWorkerStatus(
+            run_id=run_id,
+            state="running",
+            pid=os.getpid(),
+            returncode=None,
+            workflow_id=workflow_id,
+        )
+
+        def no_live_dbos_child(*_args: Any, **_kwargs: Any) -> D6RootWorkerObservationV1:
+            return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+
+        def live_root_worker(*_args: Any, **_kwargs: Any) -> D6RootWorkerObservationV1:
+            return D6RootWorkerObservationV1(ownership_verified=True, alive=True)
+
+        try:
+            terminal_path.unlink()
+            status_path.write_text(
+                '{"state":"running","exit_code":null,"error_code":null}\n',
+                encoding="utf-8",
+            )
+            physical_observation = service_module._d6_root_worker_observation(
+                run_dir,
+                request_row,
+                fake_live_manager_status,
+            )
+            assert physical_observation.ownership_verified is False
+            stale_status_inspection = service_module._inspect_d6_reserved_run(
+                state_root,
+                run_dir,
+                request_row,
+                (run_dir / "manifest.json").read_bytes(),
+                updated_at=request_row.updated_at,
+                worker_status=fake_live_manager_status,
+            )
+            assert stale_status_inspection.status == "needs_reconciliation"
+            assert stale_status_inspection.result is None
+            with monkeypatch.context() as isolated_patch:
+                isolated_patch.setattr(
+                    service_module,
+                    "_d6_root_worker_observation",
+                    live_root_worker,
+                )
+                dbos_success_window = service_module._inspect_d6_reserved_run(
+                    state_root,
+                    run_dir,
+                    request_row,
+                    (run_dir / "manifest.json").read_bytes(),
+                    updated_at=request_row.updated_at,
+                    worker_status=fake_live_manager_status,
+                )
+            assert dbos_success_window.status == "running"
+            assert dbos_success_window.result is None
+            assert dbos_success_window._strict_metadata is not None
+            assert dbos_success_window._strict_metadata.reason_code is None
+
+            terminal_path.write_bytes(terminal_bytes)
+            with monkeypatch.context() as isolated_patch:
+                isolated_patch.setattr(
+                    service_module,
+                    "_d6_root_worker_observation",
+                    live_root_worker,
+                )
+                terminal_published_window = service_module._inspect_d6_reserved_run(
+                    state_root,
+                    run_dir,
+                    request_row,
+                    (run_dir / "manifest.json").read_bytes(),
+                    updated_at=request_row.updated_at,
+                    worker_status=fake_live_manager_status,
+                )
+            assert terminal_published_window.status == "running"
+            assert terminal_published_window.result is None
+            assert terminal_published_window._strict_metadata is not None
+            assert terminal_published_window._strict_metadata.reason_code is None
+
+            terminal_path.unlink()
+            status_path.write_text(
+                '{"state":"running","exit_code":null,"error_code":null}\n',
+                encoding="utf-8",
+            )
+            project_tree = project_d6_tree_status
+
+            def publish_terminal_during_projection(*args: Any, **kwargs: Any) -> Any:
+                projection = project_tree(*args, **kwargs)
+                terminal_path.write_bytes(terminal_bytes)
+                status_path.write_bytes(completed_status)
+                return projection
+
+            with monkeypatch.context() as isolated_patch:
+                isolated_patch.setattr(
+                    service_module,
+                    "_d6_root_worker_observation",
+                    live_root_worker,
+                )
+                isolated_patch.setattr(
+                    tree_projection_module,
+                    "project_d6_tree_status",
+                    publish_terminal_during_projection,
+                )
+                raced_success = service_module._inspect_d6_reserved_run(
+                    state_root,
+                    run_dir,
+                    request_row,
+                    (run_dir / "manifest.json").read_bytes(),
+                    updated_at=request_row.updated_at,
+                    worker_status=fake_live_manager_status,
+                )
+            assert raced_success.status == "succeeded"
+            assert raced_success.result is not None
+            assert raced_success.result["workflow_id"] == workflow_id
+            assert raced_success.result["run_id"] == run_id
+            assert raced_success.result["status"] == "succeeded"
+            assert raced_success.result["result"] == {
+                "accepted": True,
+                "seen": 2,
+                "verdicts": ["NG", "OK"],
+            }
+            assert raced_success.result["run_format_version"] == 3
+            assert raced_success._strict_metadata is not None
+            assert raced_success._strict_metadata.reason_code is None
+
+            invalid_terminal = json.loads(terminal_bytes)
+            invalid_terminal["reason_code"] = "unexpected_failure_reason"
+            terminal_path.write_text(
+                json.dumps(invalid_terminal, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            with monkeypatch.context() as isolated_patch:
+                isolated_patch.setattr(
+                    service_module,
+                    "_d6_root_worker_observation",
+                    live_root_worker,
+                )
+                invalid_success_reason = service_module._inspect_d6_reserved_run(
+                    state_root,
+                    run_dir,
+                    request_row,
+                    (run_dir / "manifest.json").read_bytes(),
+                    updated_at=request_row.updated_at,
+                    worker_status=fake_live_manager_status,
+                )
+            assert invalid_success_reason.status == "needs_reconciliation"
+            assert invalid_success_reason.result is None
+            terminal_path.write_bytes(terminal_bytes)
+
+            terminal_path.unlink()
+            status_path.write_text(
+                '{"state":"running","exit_code":null,"error_code":null}\n',
+                encoding="utf-8",
+            )
+            with monkeypatch.context() as isolated_patch:
+                isolated_patch.setattr(
+                    service_module,
+                    "_d6_root_worker_observation",
+                    no_live_dbos_child,
+                )
+                dead_worker_window = service_module._inspect_d6_reserved_run(
+                    state_root,
+                    run_dir,
+                    request_row,
+                    (run_dir / "manifest.json").read_bytes(),
+                    updated_at=request_row.updated_at,
+                    worker_status=None,
+                )
+            assert dead_worker_window.status == "needs_reconciliation"
+            assert dead_worker_window.result is None
+
+            status_path.write_text(
+                '{"state":"running","exit_code":null,"error_code":null}\n',
+                encoding="utf-8",
+            )
+            with monkeypatch.context() as isolated_patch:
+                isolated_patch.setattr(
+                    service_module,
+                    "_d6_root_worker_observation",
+                    no_live_dbos_child,
+                )
+                publication_window = service_module._inspect_d6_reserved_run(
+                    state_root,
+                    run_dir,
+                    request_row,
+                    (run_dir / "manifest.json").read_bytes(),
+                    updated_at=request_row.updated_at,
+                    worker_status=fake_live_manager_status,
+                )
+        finally:
+            status_path.write_bytes(completed_status)
+            terminal_path.write_bytes(terminal_bytes)
+        assert publication_window.status == "needs_reconciliation"
+        assert publication_window.result is None
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process identity is part of the contract")
+def test_d6_root_worker_observation_requires_matching_live_process_identity(
+    tmp_path: Path,
+) -> None:
+    from codex_bridge.workflows.process_identity import get_process_identity
+    from codex_bridge.workflows.service import _d6_root_worker_observation
+
+    run_id = "run-11111111111111111111111111111111"
+    workflow_id = "22222222-3333-4333-8333-444444444444"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    child_pid_path = tmp_path / "child.pid"
+    stop_path = tmp_path / "stop-child"
+    child_stopped_path = tmp_path / "child.stopped"
+    current_identity = get_process_identity(os.getpid())
+    assert current_identity is not None
+    python_executable = current_identity["image_path"]
+    assert type(python_executable) is str
+    wrapper_code = (
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.argv[4], '-c', 'import time; time.sleep(30)'], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n"
+        "stop = pathlib.Path(sys.argv[2])\n"
+        "while not stop.exists():\n    time.sleep(0.01)\n"
+        "child.terminate()\n"
+        "child.wait(timeout=10)\n"
+        "pathlib.Path(sys.argv[3]).write_text('done')\n"
+        "time.sleep(30)\n"
+    )
+    manager_process = subprocess.Popen(
+        [
+            python_executable,
+            "-c",
+            wrapper_code,
+            str(child_pid_path),
+            str(stop_path),
+            str(child_stopped_path),
+            python_executable,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not child_pid_path.is_file() and manager_process.poll() is None:
+            if time.monotonic() >= deadline:
+                pytest.fail("isolated worker child did not start")
+            time.sleep(0.01)
+        child_pid = int(child_pid_path.read_text(encoding="utf-8"))
+        identity = get_process_identity(child_pid)
+        assert identity is not None
+        assert identity["active"] is True
+        assert identity["parent_pid"] == manager_process.pid
+        assert type(identity["creation_time_100ns"]) is int
+        assert type(identity["image_path"]) is str
+        row = SimpleNamespace(run_id=run_id, workflow_id=workflow_id)
+        status = WorkflowWorkerStatus(
+            run_id=run_id,
+            state="running",
+            pid=manager_process.pid,
+            returncode=None,
+            workflow_id=workflow_id,
+        )
+        marker = {
+            "mode": "start",
+            "pid": child_pid,
+            "parent_pid": manager_process.pid,
+            "run_dir": str(run_dir),
+            "workflow_id": workflow_id,
+            "creation_time_100ns": identity["creation_time_100ns"],
+            "image_path": identity["image_path"],
+        }
+        marker_path = run_dir / "start-worker.json"
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        live = _d6_root_worker_observation(run_dir, row, status)
+        assert live.ownership_verified is True
+        assert live.alive is True
+
+        marker["pid"] = child_pid + 1
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        mismatched = _d6_root_worker_observation(run_dir, row, status)
+        assert mismatched.ownership_verified is False
+        assert mismatched.alive is None
+
+        marker["pid"] = child_pid
+        marker["parent_pid"] = child_pid
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        wrong_parent = _d6_root_worker_observation(run_dir, row, status)
+        assert wrong_parent.ownership_verified is False
+        assert wrong_parent.alive is None
+
+        marker["parent_pid"] = manager_process.pid
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        stop_path.write_text("stop", encoding="utf-8")
+        deadline = time.monotonic() + 10
+        while not child_stopped_path.is_file() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert child_stopped_path.is_file()
+        stale_status = _d6_root_worker_observation(run_dir, row, status)
+        assert stale_status.ownership_verified is False
+        assert stale_status.alive is None
+    finally:
+        stop_path.write_text("stop", encoding="utf-8")
+        if manager_process.poll() is None:
+            manager_process.terminate()
+            manager_process.wait(timeout=10)
+
+
+def test_request_v2_migration_command_requires_explicit_stopped_confirmation(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "requests"
+    StrictWorkflowRequestStore(state_root).initialize_new_database()
+    backup = tmp_path / "requests-v1.backup"
+    script = Path(__file__).resolve().parents[1] / "scripts" / "migrate_workflow_requests_v2.py"
+    common = [
+        sys.executable,
+        str(script),
+        "--state-root",
+        str(state_root),
+        "--backup-path",
+        str(backup),
+    ]
+
+    denied = subprocess.run(common, capture_output=True, text=True, check=False)
+    assert denied.returncode == 2
+    assert StrictWorkflowRequestStore(state_root).inspect().user_version == 1
+
+    migrated = subprocess.run(
+        [*common, "--workers-stopped"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert migrated.returncode == 0, migrated.stderr
+    assert backup.is_file()
+    assert StrictWorkflowRequestStore(state_root).inspect().user_version == 2
+
+
+@pytest.mark.asyncio
+async def test_d6_manager_start_failure_remains_failed_to_start_in_status_projection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    state_root = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    child = repository.create(
+        mutation_request_id="d6-i5c2-start-failure-child-01",
+        source_yaml=_child_yaml("start-failure-child"),
+        max_live_codex_jobs=1,
+        contract=_contract(child=True),
+    )
+    root = repository.create_d6(
+        mutation_request_id="d6-i5c2-start-failure-root-01",
+        source_yaml=_root_yaml(child.definition_id, name="start-failure-root"),
+        max_live_codex_jobs=1,
+        contract=_contract(),
+    )
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(tmp_path),),
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+
+    async def fail_worker_start(*_args: Any, **_kwargs: Any) -> Any:
+        raise WorkflowManagerError("isolated start failure")
+
+    monkeypatch.setattr(manager, "start_worker", fail_worker_start)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    try:
+        with pytest.raises(WorkflowStartFailed) as failure:
+            await service.start_saved_workflow(
+                repository=repository,
+                definition_id=root.definition_id,
+                revision=1,
+                client_request_id="d6-i5c2-start-failure-request-01",
+                input_data={"items": ["one"]},
+                workspace_root=str(workspace),
+            )
+        assert failure.value.snapshot.status == "failed_to_start"
+        row = service_module._find_request_base(
+            state_root,
+            "d6-i5c2-start-failure-request-01",
+        )
+        assert row is not None
+        inspection = service_module._inspect_run(
+            state_root,
+            row,
+            allowed_roots=(str(tmp_path),),
+            worker_status=None,
+        )
+        assert inspection.status == "failed_to_start"
+        assert inspection.result is None
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_gates(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state"
+    workspaces = [tmp_path / f"workspace-{index}" for index in range(1, 4)]
+    for workspace in workspaces:
+        workspace.mkdir()
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    child = repository.create(
+        mutation_request_id="d6-i5c2-cap-child-01",
+        source_yaml=_child_yaml("capacity-child"),
+        max_live_codex_jobs=1,
+        contract=_contract(child=True),
+    )
+    root = repository.create_d6(
+        mutation_request_id="d6-i5c2-cap-root-01",
+        source_yaml=_root_yaml(child.definition_id, name="capacity-root"),
+        max_live_codex_jobs=1,
+        contract=_contract(),
+    )
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(tmp_path),),
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    try:
+        first = service._reserve_d6_root(
+            definition_id=root.definition_id,
+            revision=1,
+            client_request_id="d6-i5c2-cap-request-01",
+            input_data={"items": ["one"]},
+            workspace_root=str(workspaces[0]),
+        )
+        verified_without_agent_port = manager._verify_d6_run(
+            first.run_directory,
+            historical_readonly=False,
+            codex_bridge_port=None,
+        )
+        assert verified_without_agent_port.context.graph_plan.requires_agent is False
+        disabled_manager = WorkflowWorkerManager(
+            state_root=state_root,
+            allowed_roots=(str(tmp_path),),
+            enable_isolated_strict_runtime=True,
+            enable_strict_child_workflows=False,
+        )
+        with pytest.raises(WorkflowManagerError):
+            await disabled_manager.start_worker(
+                first.run_directory,
+                mode="start",
+                workspace_root=workspaces[0],
+                max_live_codex_jobs=1,
+                strict_runtime=True,
+                strict_child_workflows=True,
+            )
+        assert disabled_manager._records == {}
+        await disabled_manager.shutdown()
+
+        with pytest.raises(WorkflowConcurrencyConflict):
+            await service.start_saved_workflow(
+                repository=repository,
+                definition_id=root.definition_id,
+                revision=1,
+                client_request_id="d6-i5c2-cap-overlap-01",
+                input_data={"items": ["one"]},
+                workspace_root=str(workspaces[0]),
+            )
+
+        service._reserve_d6_root(
+            definition_id=root.definition_id,
+            revision=1,
+            client_request_id="d6-i5c2-cap-request-02",
+            input_data={"items": ["two"]},
+            workspace_root=str(workspaces[1]),
+        )
+        with pytest.raises(WorkflowConcurrencyConflict):
+            await service.start_saved_workflow(
+                repository=repository,
+                definition_id=root.definition_id,
+                revision=1,
+                client_request_id="d6-i5c2-cap-full-01",
+                input_data={"items": ["three"]},
+                workspace_root=str(workspaces[2]),
+            )
+
+        assert StrictWorkflowRequestStore(state_root).inspect().request_count == 2
+        assert len([path for path in state_root.iterdir() if path.name.startswith("run-")]) == 2
+        assert manager._records == {}
+        shutdown_report = await manager.shutdown()
+        assert shutdown_report.ownership_complete is True
+        assert shutdown_report.owned_turns == frozenset()
+    finally:
+        await manager.shutdown()
+
+
+def test_i6_agent_recipe_is_static_validated_without_starting_a_worker(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state"
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    child = repository.create(
+        mutation_request_id="d6-i6-agent-child-static-01",
+        source_yaml=_i6_recipe_source("agent", "repair-child.yaml"),
+        max_live_codex_jobs=1,
+        contract=_i6_recipe_contract("agent", "repair-child-contract.json"),
+    )
+    root = repository.create_d6(
+        mutation_request_id="d6-i6-agent-root-static-01",
+        source_yaml=_i6_recipe_source("agent", "root.yaml", child_id=child.definition_id),
+        max_live_codex_jobs=1,
+        contract=_i6_recipe_contract("agent", "root-contract.json"),
+    )
+    saved = definitions.get_d6_exact(root.definition_id, root.revision)
+    from codex_bridge.workflows.child_workflow_graph import validate_d6_definition
+
+    plan = validate_d6_definition(saved, definitions.get_d6_exact)
+    assert plan.requires_agent is True
+    assert len(plan.edges) == 1
+    assert not [path for path in state_root.iterdir() if path.name.startswith("run-")]
+
+
+@pytest.mark.asyncio
+async def test_d6_shutdown_keeps_verified_agent_owners_when_scope_has_uncertainty(
+    tmp_path: Path,
+) -> None:
+    from codex_bridge.workflows.agent_contracts import (
+        AgentError,
+        AgentRequest,
+        AgentResult,
+        DispatchReceipt,
+        PreparedProviderRequest,
+    )
+    from codex_bridge.workflows.agent_ledger import AgentInvocationLedger
+    from codex_bridge.workflows.agent_runtime import canonical_agent_target_context
+    from codex_bridge.workflows.d6_agent_runtime import (
+        _agent_ledger_identity,
+        d6_child_agent_request_digest_v1,
+    )
+    from codex_bridge.workflows.d6_child_ledger_v2 import ChildInvocationLedgerV2
+    from codex_bridge.workflows.d6_child_preparation import D6ChildWorkflowPreparer
+    from codex_bridge.workflows.task_tree import classify_task_tree
+
+    state_root = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    child = repository.create(
+        mutation_request_id="d6-i5c2-owner-child-01",
+        source_yaml=_yaml("owner-child", [_agent_task("child-agent")]),
+        max_live_codex_jobs=1,
+        contract=_contract(child=True),
+    )
+    tasks = [
+        _agent_task("owner-unique"),
+        _agent_task("owner-duplicate-a"),
+        _agent_task("owner-uncertain"),
+        _agent_task("owner-unknown-result"),
+        {
+            "invoke-child-materialized": {
+                "call": "codexbridge-workflow",
+                "with": {
+                    "definition_id": child.definition_id,
+                    "revision": 1,
+                    "input": {"item": "one"},
+                },
+            }
+        },
+        {
+            "invoke-child-corrupt-scope": {
+                "call": "codexbridge-workflow",
+                "with": {
+                    "definition_id": child.definition_id,
+                    "revision": 1,
+                    "input": {"item": "two"},
+                },
+            }
+        },
+        {
+            "invoke-child-unstarted": {
+                "call": "codexbridge-workflow",
+                "with": {
+                    "definition_id": child.definition_id,
+                    "revision": 1,
+                    "input": {"item": "three"},
+                },
+            }
+        },
+        {"summary": {"set": {"accepted": True, "seen": 1}}},
+    ]
+    root = repository.create_d6(
+        mutation_request_id="d6-i5c2-owner-root-01",
+        source_yaml=_yaml("owner-root", tasks),
+        max_live_codex_jobs=1,
+        contract=_contract(),
+    )
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(tmp_path),),
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+        enable_strict_child_workflows=True,
+    )
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+        enable_strict_child_workflows=True,
+    )
+    reserved = service._reserve_d6_root(
+        definition_id=root.definition_id,
+        revision=1,
+        client_request_id="d6-i5c2-owner-request-01",
+        input_data={"items": ["one"]},
+        workspace_root=str(workspace),
+    )
+    authority_json = (reserved.run_directory / "agent-authority.json").read_text(encoding="utf-8")
+    manifest = reserved.context.manifest
+    revision = reserved.snapshot.revision(root.definition_id, 1)
+    target_context = canonical_agent_target_context(18001, str(workspace))
+    agent_ledger = AgentInvocationLedger.open_existing(
+        reserved.run_directory,
+        _agent_ledger_identity(
+            manifest.run_id,
+            manifest.workflow_id,
+            manifest.request_digest,
+            revision,
+            manifest.normalized_input_sha256,
+        ),
+        target_context,
+    )
+    agent_calls = classify_task_tree(
+        reserved.snapshot.revision(root.definition_id, 1).definition,
+        strict_contract=True,
+    ).agent_calls
+    assert len(agent_calls) == 4
+
+    def prepare_agent_invocation(
+        ledger: AgentInvocationLedger,
+        call: Any,
+        target: Any,
+        prompt: str,
+    ) -> Any:
+        request = AgentRequest(
+            operation="invoke",
+            provider="codex",
+            target="default",
+            target_context=target,
+            session={"mode": "new"},
+            handle=None,
+            options={},
+            prompt=prompt,
+            response={"format": "text"},
+            wait=True,
+            timeout_seconds=None,
+        )
+        return ledger.prepare_invoke(
+            call.node_pointer,
+            [],
+            PreparedProviderRequest(request, target),
+        )
+
+    def accept(
+        ledger: AgentInvocationLedger,
+        call: Any,
+        target: Any,
+        prompt: str,
+        handle: dict[str, str],
+    ) -> None:
+        record = prepare_agent_invocation(ledger, call, target, prompt)
+        assert ledger.claim_dispatch(record.invocation_id, record.request_sha256)
+        ledger.save_dispatch_receipt(
+            record.invocation_id,
+            DispatchReceipt.accepted(handle=handle, remote_state="in_progress"),
+        )
+
+    accept(
+        agent_ledger,
+        agent_calls[0],
+        target_context,
+        "inventory unique owner",
+        {"thread_id": "thread-unique", "turn_id": "turn-unique"},
+    )
+    duplicate_handle = {"thread_id": "thread-duplicate", "turn_id": "turn-duplicate"}
+    accept(
+        agent_ledger,
+        agent_calls[1],
+        target_context,
+        "inventory duplicate owner",
+        duplicate_handle,
+    )
+    uncertain = prepare_agent_invocation(
+        agent_ledger,
+        agent_calls[2],
+        target_context,
+        "inventory uncertain same scope",
+    )
+    assert agent_ledger.claim_dispatch(uncertain.invocation_id, uncertain.request_sha256)
+    unknown = prepare_agent_invocation(
+        agent_ledger,
+        agent_calls[3],
+        target_context,
+        "inventory accepted owner with uncertain result",
+    )
+    assert agent_ledger.claim_dispatch(unknown.invocation_id, unknown.request_sha256)
+    unknown_handle = {"thread_id": "thread-unknown", "turn_id": "turn-unknown"}
+    agent_ledger.save_dispatch_receipt(
+        unknown.invocation_id,
+        DispatchReceipt.accepted(handle=unknown_handle, remote_state="in_progress"),
+    )
+    agent_ledger.save_result(
+        unknown.invocation_id,
+        AgentResult(
+            invocation_id=unknown.invocation_id,
+            operation="invoke",
+            provider="codex",
+            target="default",
+            status="UNKNOWN",
+            handle=unknown_handle,
+            remote_state="in_progress",
+            error=AgentError("observation_unavailable"),
+        ),
+    )
+
+    child_edges = reserved.context.graph_plan.edges
+    assert len(child_edges) == 3
+    child_ledger = ChildInvocationLedgerV2(reserved.run_directory, reserved.context)
+    prepared_child = D6ChildWorkflowPreparer(reserved.snapshot, child_ledger).prepare_child(
+        None,
+        child_edges[0].node_pointer,
+        (),
+        parent_eval_data={"items": ["one"]},
+        jq_variables={},
+    )
+    child_revision = reserved.snapshot.revision(
+        prepared_child.binding.child_definition_id,
+        prepared_child.binding.child_definition_revision,
+    )
+    child_agent_ledger = AgentInvocationLedger.initialize_new_database(
+        prepared_child.directory,
+        _agent_ledger_identity(
+            prepared_child.binding.child_execution_id,
+            prepared_child.binding.child_workflow_id,
+            d6_child_agent_request_digest_v1(manifest, prepared_child.binding),
+            child_revision,
+            prepared_child.binding.normalized_input_sha256,
+        ),
+        target_context,
+    )
+    child_agent_call = classify_task_tree(
+        child_revision.definition,
+        strict_contract=True,
+    ).agent_calls[0]
+    accept(
+        child_agent_ledger,
+        child_agent_call,
+        target_context,
+        "child duplicate owner",
+        duplicate_handle,
+    )
+
+    preparer = D6ChildWorkflowPreparer(reserved.snapshot, child_ledger)
+    corrupt_child = D6ChildWorkflowPreparer(reserved.snapshot, child_ledger).prepare_child(
+        None,
+        child_edges[1].node_pointer,
+        (),
+        parent_eval_data={"items": ["one"]},
+        jq_variables={},
+    )
+    (corrupt_child.directory / "agent_invocations.sqlite").write_bytes(b"not a database")
+    unstarted_child = preparer.prepare_child(
+        None,
+        child_edges[2].node_pointer,
+        (),
+        parent_eval_data={"items": ["one"]},
+        jq_variables={},
+    )
+
+    from codex_bridge.workflows.d6_agent_runtime import inspect_d6_owned_agent_handles_v1
+
+    inventory = inspect_d6_owned_agent_handles_v1(
+        reserved.snapshot,
+        child_ledger,
+        authority_json,
+    )
+    assert inventory.complete is False
+    assert {(item.handle["thread_id"], item.handle["turn_id"]) for item in inventory.handles} == {
+        ("thread-unique", "turn-unique"),
+        ("thread-unknown", "turn-unknown"),
+    }
+    assert set(inventory.uncertain_execution_ids) == {
+        manifest.run_id,
+        prepared_child.binding.child_execution_id,
+        corrupt_child.binding.child_execution_id,
+    }
+    assert unstarted_child.binding.child_execution_id not in inventory.uncertain_execution_ids
+
+    report = await manager.shutdown()
+
+    assert report.owned_turns == frozenset(
+        {
+            ("thread-unique", "turn-unique"),
+            ("thread-unknown", "turn-unknown"),
+        }
+    )
+    assert report.ownership_complete is False
+    assert "strict Agent turn ownership is incomplete" in report.errors

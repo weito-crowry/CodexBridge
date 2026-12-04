@@ -1,0 +1,102 @@
+{
+  "contract_version": 1,
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "repair_attempts": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": {
+          "type": "object",
+          "properties": {"instruction": {"type": "string", "minLength": 1}},
+          "required": ["instruction"],
+          "additionalProperties": false
+        }
+      },
+      "fixture": {
+        "type": "object",
+        "properties": {
+          "target_file": {"type": "string"},
+          "allowed_changed_files": {"type": "array", "items": {"type": "string"}},
+          "test_command": {"type": "string"},
+          "diff_command": {"type": "string"},
+          "test_file_sha256": {"type": "string"},
+          "acceptance_criteria": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["target_file", "allowed_changed_files", "test_command", "diff_command", "test_file_sha256", "acceptance_criteria"],
+        "additionalProperties": false
+      },
+      "agents": {
+        "type": "object",
+        "properties": {
+          "repair": {"$ref": "#/$defs/agent"},
+          "review": {"$ref": "#/$defs/agent"}
+        },
+        "required": ["repair", "review"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["repair_attempts", "fixture", "agents"],
+    "additionalProperties": false,
+    "$defs": {
+      "agent": {
+        "type": "object",
+        "properties": {
+          "model": {"type": "string", "minLength": 1},
+          "reasoning_effort": {"type": "string", "minLength": 1},
+          "timeout_seconds": {"type": "integer", "minimum": 1}
+        },
+        "required": ["model", "reasoning_effort", "timeout_seconds"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "accepted": {"type": "boolean"},
+      "attempts": {"type": "integer"},
+      "repair_verdicts": {"type": "array", "items": {"type": "string", "enum": ["NG", "OK", "UNKNOWN"]}},
+      "review_verdict": {"type": "string", "enum": ["OK", "NG", "UNKNOWN"]}
+    },
+    "required": ["accepted", "attempts", "repair_verdicts", "review_verdict"],
+    "additionalProperties": false
+  },
+  "variables": [
+    {
+      "declaration_id": "input_snapshot",
+      "name": "input_snapshot",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "attempt_count",
+      "name": "attempt_count",
+      "owner_scope": "workflow",
+      "value_schema": {"type": "integer"},
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "verdicts",
+      "name": "verdicts",
+      "owner_scope": "workflow",
+      "value_schema": {"type": "array", "items": {"type": "string"}},
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "attempt",
+      "name": "attempt",
+      "owner_scope": "/do/3/repair-loop",
+      "value_schema": {"type": "integer"},
+      "sensitivity": "public",
+      "initial": 0
+    }
+  ]
+}

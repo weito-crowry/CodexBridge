@@ -1,0 +1,28 @@
+{
+  "contract_version": 1,
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "attempt": {"type": "integer"},
+      "instruction": {"type": "string"},
+      "fixture": {"type": "object", "additionalProperties": true},
+      "agents": {"type": "object", "additionalProperties": true}
+    },
+    "required": ["attempt", "instruction", "fixture", "agents"],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "verdict": {"type": "string", "enum": ["NG", "OK", "UNKNOWN"]},
+      "attempt": {"type": "integer"},
+      "summary": {"type": "string"},
+      "changed_files": {"type": "array", "items": {"type": "string"}}
+    },
+    "required": ["verdict", "attempt", "summary", "changed_files"],
+    "additionalProperties": false
+  },
+  "variables": []
+}

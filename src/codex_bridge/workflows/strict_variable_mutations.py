@@ -541,6 +541,32 @@ class StrictWorkflowVariableMutationStore:
         finally:
             self._close_read_connection(connection)
 
+    def verify_complete_state_readonly(self) -> None:
+        """Freshly validate the binding, frames, and mutation history without writes."""
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = self._open_read_connection()
+            connection.execute("BEGIN")
+            frames = self._validate_database(connection)
+            root = frames.get("workflow-root")
+            if (
+                root is None
+                or root["parent_frame_id"] is not None
+                or root["scope_path"] != "workflow"
+                or root["status"] != "ACTIVE"
+                or _frames._decode_iteration_vector(root["iteration_vector_json"])
+            ):
+                raise StrictWorkflowVariableConflict()
+            _mutations, _state_count, current_bytes = self._audit_all(connection, frames)
+            if current_bytes > _MAX_STATE_BYTES:
+                raise StrictWorkflowVariableStorageUnavailable()
+        except (StrictWorkflowVariableError, StrictVariableLogicError):
+            raise
+        except Exception:
+            raise StrictWorkflowVariableStorageUnavailable() from None
+        finally:
+            self._close_read_connection(connection)
+
     def inspect_ledger(self) -> StrictWorkflowVariableLedgerInfo:
         """Perform an explicit full audit of all frames, states and mutations."""
         connection: sqlite3.Connection | None = None

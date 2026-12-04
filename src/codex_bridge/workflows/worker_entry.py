@@ -17,6 +17,7 @@ from .agent_runtime import (
 )
 from .http_client import CONTROL_TOKEN_ENV
 from .manager import missing_workflow_dependencies
+from .strict_definitions import StrictDefinitionRevision
 from .strict_manifest import StrictWorkflowSnapshotVerification, _is_symlink_or_junction
 from .strict_reader_gate import (
     RunFormatVersion,
@@ -95,10 +96,69 @@ def _run_validated_worker_entry(args: argparse.Namespace, run_dir: Path) -> int:
             else ()
         )
         worker_startup_stage(WorkerStartupStage.ENTRY_MANIFEST_READ)
-        manifest = _read_manifest(run_dir, allowed_roots=allowed_roots)
+        manifest = _read_manifest(run_dir, allowed_roots=allowed_roots, verify_d6=False)
         strict_execution_mode: str | None = None
+        d6_runtime = False
         codex_bridge_port: int | None = None
-        if manifest.get("run_format_version") == 2:
+        definition_revision: StrictDefinitionRevision | None = None
+        if manifest.get("run_format_version") == 3:
+            worker_startup_stage(WorkerStartupStage.ENTRY_STRICT_MANIFEST_REVALIDATION)
+            if (
+                config.get("version") != 3
+                or config.get("strict_runtime") is not True
+                or config.get("strict_child_workflows") is not True
+                or config.get("execution_mode") != "d6"
+                or os.environ.get("CODEXBRIDGE_WORKFLOW_STRICT_CHILD_WORKFLOWS_ENABLED") != "1"
+            ):
+                raise WorkflowWorkerEntryError("strict child Workflow runtime is not enabled")
+            from .d6_reservation import (
+                D6AgentReservationConfigV1,
+                D6RootReservationCoordinator,
+            )
+
+            raw_port = config.get("codex_bridge_port")
+            agent_enabled = config.get("strict_agent_enabled") is True
+            if agent_enabled:
+                if (
+                    type(raw_port) is not int
+                    or not 1 <= raw_port <= 65535
+                    or os.environ.get("CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED") != "1"
+                ):
+                    raise WorkflowWorkerEntryError("strict Agent runtime is not enabled")
+                codex_bridge_port = raw_port
+            elif raw_port is not None or config.get("strict_agent_enabled") is not False:
+                raise WorkflowWorkerEntryError("D6 worker config has invalid Agent settings")
+            agent_config = D6AgentReservationConfigV1(
+                allowed_roots=allowed_roots,
+                port=raw_port if type(raw_port) is int else 1,
+                strict_runtime_enabled=True,
+                strict_agent_enabled=agent_enabled,
+            )
+            try:
+                reserved = D6RootReservationCoordinator(
+                    run_dir.parent,
+                    allowed_roots,
+                ).verify_reserved_d6(
+                    run_dir.name,
+                    agent_config=agent_config,
+                )
+            except Exception:
+                raise WorkflowWorkerEntryError("D6 root reservation is invalid") from None
+            manifest = reserved.context.manifest.to_dict()
+            definition_revision = reserved.snapshot.revision(
+                reserved.context.manifest.definition_id,
+                reserved.context.manifest.definition_revision,
+            )
+            if agent_enabled != reserved.context.graph_plan.requires_agent:
+                raise WorkflowWorkerEntryError("D6 Agent mode does not match its graph")
+            raw_workspace = config.get("workspace_root")
+            if type(raw_workspace) is not str or os.path.normcase(
+                os.path.abspath(raw_workspace)
+            ) != os.path.normcase(os.path.abspath(reserved.context.manifest.workspace_root)):
+                raise WorkflowWorkerEntryError("workflow workspace does not match its manifest")
+            strict_execution_mode = "d6"
+            d6_runtime = True
+        elif manifest.get("run_format_version") == 2:
             worker_startup_stage(WorkerStartupStage.ENTRY_STRICT_MANIFEST_REVALIDATION)
             if config.get("version") != 2 or config.get("strict_runtime") is not True:
                 raise WorkflowWorkerEntryError("strict workflow runtime is not supported")
@@ -186,7 +246,10 @@ def _run_validated_worker_entry(args: argparse.Namespace, run_dir: Path) -> int:
                     f"manifest max_live_codex_jobs={max_live_codex_jobs} requires codex_job_live"
                 )
         else:
-            live = strict_execution_mode in {"authorized_codex", "authorized_agent"}
+            live = strict_execution_mode in {
+                "authorized_codex",
+                "authorized_agent",
+            } or (strict_execution_mode == "d6" and config.get("strict_agent_enabled") is True)
             raw_max_live_codex_jobs = manifest.get("max_live_codex_jobs")
             if type(raw_max_live_codex_jobs) is not int or raw_max_live_codex_jobs not in {
                 1,
@@ -197,8 +260,11 @@ def _run_validated_worker_entry(args: argparse.Namespace, run_dir: Path) -> int:
             max_live_codex_jobs = raw_max_live_codex_jobs
         worker_startup_stage(WorkerStartupStage.ENTRY_WORKER_ARGUMENTS_VALIDATION)
         worker_args = _validate_worker_configuration(run_dir, args.mode, config, live)
+        if d6_runtime:
+            worker_args.append("--d6-runtime")
         if strict_execution_mode is not None:
-            worker_args.extend(("--strict-runtime-mode", strict_execution_mode))
+            if strict_execution_mode != "d6":
+                worker_args.extend(("--strict-runtime-mode", strict_execution_mode))
             if codex_bridge_port is not None:
                 worker_args.extend(("--codex-bridge-port", str(codex_bridge_port)))
     except WorkflowWorkerEntryError as error:
@@ -290,6 +356,7 @@ def _read_manifest(
     run_dir: Path,
     *,
     allowed_roots: tuple[str, ...] = (),
+    verify_d6: bool = True,
 ) -> dict[str, object]:
     path = run_dir / "manifest.json"
     if _is_symlink_or_junction(path):
@@ -303,8 +370,37 @@ def _read_manifest(
     except Exception:
         raise WorkflowWorkerEntryError("workflow run manifest is invalid") from None
     if "run_format_version" in value:
-        if type(value.get("run_format_version")) is not int or value["run_format_version"] != 2:
+        run_format_version = value.get("run_format_version")
+        if type(run_format_version) is not int or run_format_version not in {2, 3}:
             raise WorkflowWorkerEntryError("workflow run format is unsupported")
+        if run_format_version == 3:
+            try:
+                from .d6_child_bindings import parse_d6_root_manifest_v3
+
+                manifest = parse_d6_root_manifest_v3(manifest_bytes)
+                run_format = classify_readonly(
+                    run_dir.parent,
+                    run_dir.name,
+                    manifest_bytes,
+                    expected_workflow_id=manifest.workflow_id,
+                    expected_request_digest=manifest.request_digest,
+                )
+                if run_format is not RunFormatVersion.STRICT_V3:
+                    raise ValueError
+                if verify_d6:
+                    from .d6_reservation import D6RootReservationCoordinator
+
+                    reserved = D6RootReservationCoordinator(
+                        run_dir.parent,
+                        allowed_roots,
+                    ).verify_reserved_d6(
+                        run_dir.name,
+                        historical_readonly=True,
+                    )
+                    return reserved.context.manifest.to_dict()
+                return manifest.to_dict()
+            except Exception:
+                raise WorkflowWorkerEntryError("workflow request binding is invalid") from None
         workflow_id = value.get("workflow_id")
         request_digest = value.get("request_digest")
         if type(workflow_id) is not str or type(request_digest) is not str:
@@ -386,33 +482,60 @@ def _read_config(config_path: Path, run_dir: Path, mode: str) -> dict[str, objec
         "codex_bridge_port",
     }
     agent_strict_keys = strict_keys | {"strict_agent_enabled"}
+    d6_keys = strict_keys | {"strict_child_workflows", "strict_agent_enabled"}
     if not isinstance(value, dict) or frozenset(value) not in {
         frozenset(legacy_keys),
         frozenset(strict_keys),
         frozenset(agent_strict_keys),
+        frozenset(d6_keys),
     }:
         raise WorkflowWorkerEntryError("workflow worker config has an invalid shape")
-    if type(value.get("version")) is not int or value["version"] not in {1, 2}:
+    if type(value.get("version")) is not int or value["version"] not in {1, 2, 3}:
         raise WorkflowWorkerEntryError("workflow worker config version is unsupported")
-    if (value["version"] == 1 and set(value) != legacy_keys) or (
-        value["version"] == 2
-        and (
-            value.get("strict_runtime") is not True
-            or type(value.get("execution_mode")) is not str
-            or value.get("execution_mode")
-            not in {"isolated", "authorized_codex", "authorized_agent"}
-            or (
-                value.get("execution_mode") == "authorized_agent"
-                and (
-                    set(value) != agent_strict_keys or value.get("strict_agent_enabled") is not True
+    if (
+        (value["version"] == 1 and set(value) != legacy_keys)
+        or (
+            value["version"] == 2
+            and (
+                value.get("strict_runtime") is not True
+                or type(value.get("execution_mode")) is not str
+                or value.get("execution_mode")
+                not in {"isolated", "authorized_codex", "authorized_agent"}
+                or (
+                    value.get("execution_mode") == "authorized_agent"
+                    and (
+                        set(value) != agent_strict_keys
+                        or value.get("strict_agent_enabled") is not True
+                    )
+                )
+                or (value.get("execution_mode") != "authorized_agent" and set(value) != strict_keys)
+                or (
+                    value.get("codex_bridge_port") is not None
+                    and (
+                        type(value.get("codex_bridge_port")) is not int
+                        or not 1 <= value["codex_bridge_port"] <= 65535
+                    )
                 )
             )
-            or (value.get("execution_mode") != "authorized_agent" and set(value) != strict_keys)
-            or (
-                value.get("codex_bridge_port") is not None
-                and (
-                    type(value.get("codex_bridge_port")) is not int
-                    or not 1 <= value["codex_bridge_port"] <= 65535
+        )
+        or (
+            value["version"] == 3
+            and (
+                set(value) != d6_keys
+                or value.get("strict_runtime") is not True
+                or value.get("strict_child_workflows") is not True
+                or value.get("execution_mode") != "d6"
+                or type(value.get("strict_agent_enabled")) is not bool
+                or (
+                    value.get("strict_agent_enabled")
+                    and (
+                        type(value.get("codex_bridge_port")) is not int
+                        or not 1 <= value["codex_bridge_port"] <= 65535
+                    )
+                )
+                or (
+                    not value.get("strict_agent_enabled")
+                    and value.get("codex_bridge_port") is not None
                 )
             )
         )

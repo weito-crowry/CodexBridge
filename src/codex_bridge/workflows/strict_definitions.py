@@ -37,6 +37,7 @@ from .definitions import (
     DefinitionRepositoryUnavailable,
     DefinitionRevision,
     DefinitionSummary,
+    DefinitionValidation,
     WorkflowContractRequired,
     WorkflowDefinitionRepository,
     _canonical_json,
@@ -53,6 +54,7 @@ from .definitions import (
     _validate_revision,
     _validate_source_fields,
 )
+from .interpreter import parse_workflow_text
 
 _STRICT_DATABASE_SCHEMA_VERSION = 2
 _BUSY_TIMEOUT_MS = 10_000
@@ -473,6 +475,43 @@ class StrictWorkflowDefinitionStore:
         max_live_codex_jobs: int,
         contract: object | None = None,
     ) -> StrictDefinitionRevision:
+        return self._create_revision(
+            mutation_request_id=mutation_request_id,
+            source_yaml=source_yaml,
+            max_live_codex_jobs=max_live_codex_jobs,
+            contract=contract,
+            d6_resolver=None,
+        )
+
+    def create_d6(
+        self,
+        *,
+        mutation_request_id: str,
+        source_yaml: str,
+        max_live_codex_jobs: int,
+        contract: object,
+        resolver: Any,
+    ) -> StrictDefinitionRevision:
+        """Save a statically verified D6 caller through the private opt-in path."""
+        if not callable(resolver):
+            raise DefinitionInvalid("D6 revision resolver is invalid")
+        return self._create_revision(
+            mutation_request_id=mutation_request_id,
+            source_yaml=source_yaml,
+            max_live_codex_jobs=max_live_codex_jobs,
+            contract=contract,
+            d6_resolver=resolver,
+        )
+
+    def _create_revision(
+        self,
+        *,
+        mutation_request_id: str,
+        source_yaml: str,
+        max_live_codex_jobs: int,
+        contract: object | None = None,
+        d6_resolver: Any | None,
+    ) -> StrictDefinitionRevision:
         request_id = _validate_mutation_request_id(mutation_request_id)
         compiled = _compile_request_contract(contract) if contract is not None else None
         try:
@@ -497,17 +536,27 @@ class StrictWorkflowDefinitionStore:
         except (TypeError, ValueError):
             raise DefinitionInvalid("mutation request is invalid") from None
 
-        replay = self._read_mutation_replay(request_id, "create", request_digest)
+        if d6_resolver is not None:
+            if compiled is None:
+                raise DefinitionInvalid("D6 definitions require a strict contract")
+            request_digest = _d6_mutation_digest(request_digest)
+
+        replay = self._read_mutation_replay(
+            request_id, "create", request_digest, allow_d6=d6_resolver is not None
+        )
         if replay is not None:
+            if d6_resolver is not None:
+                self._validate_d6_graph(replay, d6_resolver)
             return replay
         _validate_source_fields(source_yaml, max_live_codex_jobs)
-        validated = self._validator.validate(
-            source_yaml,
-            max_live_codex_jobs,
-            strict_contract=compiled,
-        )
         definition_id = str(uuid.uuid4())
         created_at = _utc_now()
+        validated = self._validate_source_for_save(
+            source_yaml,
+            max_live_codex_jobs,
+            compiled,
+            allow_d6=d6_resolver is not None,
+        )
         contract_values = (
             _contract_binding(
                 definition_id,
@@ -538,10 +587,29 @@ class StrictWorkflowDefinitionStore:
                 validated.max_live_codex_jobs,
             )
         )
+        if d6_resolver is not None:
+            candidate = _strict_revision_from_validation(
+                definition_id,
+                1,
+                created_at,
+                validated,
+                compiled,
+                contract_values,
+                etag,
+            )
+            self._validate_d6_graph(candidate, d6_resolver)
 
         with self._write_transaction() as connection:
-            replay = self._mutation_replay(connection, request_id, "create", request_digest)
+            replay = self._mutation_replay(
+                connection,
+                request_id,
+                "create",
+                request_digest,
+                allow_d6=d6_resolver is not None,
+            )
             if replay is not None:
+                if d6_resolver is not None:
+                    self._validate_d6_graph(replay, d6_resolver)
                 return replay
             connection.execute(
                 """
@@ -572,7 +640,9 @@ class StrictWorkflowDefinitionStore:
                 etag,
                 created_at,
             )
-            return self._get_revision(connection, definition_id, 1)
+            return self._get_revision(
+                connection, definition_id, 1, allow_d6_calls=d6_resolver is not None
+            )
 
     def update(
         self,
@@ -583,6 +653,51 @@ class StrictWorkflowDefinitionStore:
         source_yaml: str,
         max_live_codex_jobs: int,
         contract: object = _MISSING,
+    ) -> StrictDefinitionRevision:
+        return self._update_revision(
+            definition_id=definition_id,
+            expected_revision=expected_revision,
+            mutation_request_id=mutation_request_id,
+            source_yaml=source_yaml,
+            max_live_codex_jobs=max_live_codex_jobs,
+            contract=contract,
+            d6_resolver=None,
+        )
+
+    def update_d6(
+        self,
+        *,
+        definition_id: str,
+        expected_revision: int,
+        mutation_request_id: str,
+        source_yaml: str,
+        max_live_codex_jobs: int,
+        contract: object,
+        resolver: Any,
+    ) -> StrictDefinitionRevision:
+        """Update a D6 caller through the private pinned-graph validation path."""
+        if not callable(resolver):
+            raise DefinitionInvalid("D6 revision resolver is invalid")
+        return self._update_revision(
+            definition_id=definition_id,
+            expected_revision=expected_revision,
+            mutation_request_id=mutation_request_id,
+            source_yaml=source_yaml,
+            max_live_codex_jobs=max_live_codex_jobs,
+            contract=contract,
+            d6_resolver=resolver,
+        )
+
+    def _update_revision(
+        self,
+        *,
+        definition_id: str,
+        expected_revision: int,
+        mutation_request_id: str,
+        source_yaml: str,
+        max_live_codex_jobs: int,
+        contract: object = _MISSING,
+        d6_resolver: Any | None,
     ) -> StrictDefinitionRevision:
         request_id = _validate_mutation_request_id(mutation_request_id)
         has_contract = contract is not _MISSING and contract is not None
@@ -609,22 +724,32 @@ class StrictWorkflowDefinitionStore:
         except (TypeError, ValueError):
             raise DefinitionInvalid("mutation request is invalid") from None
 
-        replay = self._read_mutation_replay(request_id, "update", request_digest)
+        if d6_resolver is not None:
+            if compiled is None:
+                raise DefinitionInvalid("D6 definitions require a strict contract")
+            request_digest = _d6_mutation_digest(request_digest)
+
+        replay = self._read_mutation_replay(
+            request_id, "update", request_digest, allow_d6=d6_resolver is not None
+        )
         if replay is not None:
             if replay.is_strict and compiled is None:
                 raise DefinitionMutationConflict(
                     "mutation request ID was already used for a different request"
                 )
+            if d6_resolver is not None:
+                self._validate_d6_graph(replay, d6_resolver)
             return replay
 
         canonical_id = _validate_definition_id(definition_id)
         _validate_revision(expected_revision)
         _validate_source_fields(source_yaml, max_live_codex_jobs)
         try:
-            validated = self._validator.validate(
+            validated = self._validate_source_for_save(
                 source_yaml,
                 max_live_codex_jobs,
-                strict_contract=compiled,
+                compiled,
+                allow_d6=d6_resolver is not None,
             )
         except DefinitionInvalid as validation_error:
             if compiled is None:
@@ -642,12 +767,20 @@ class StrictWorkflowDefinitionStore:
         updated_at = _utc_now()
 
         with self._write_transaction() as connection:
-            replay = self._mutation_replay(connection, request_id, "update", request_digest)
+            replay = self._mutation_replay(
+                connection,
+                request_id,
+                "update",
+                request_digest,
+                allow_d6=d6_resolver is not None,
+            )
             if replay is not None:
                 if replay.is_strict and compiled is None:
                     raise DefinitionMutationConflict(
                         "mutation request ID was already used for a different request"
                     )
+                if d6_resolver is not None:
+                    self._validate_d6_graph(replay, d6_resolver)
                 return replay
             definition_row = connection.execute(
                 """
@@ -667,7 +800,12 @@ class StrictWorkflowDefinitionStore:
                     "workflow definition revision precondition failed"
                 )
 
-            current = self._get_revision(connection, canonical_id, latest_revision)
+            current = self._get_revision(
+                connection,
+                canonical_id,
+                latest_revision,
+                allow_d6_calls=d6_resolver is not None,
+            )
             if current.is_strict and compiled is None:
                 raise WorkflowContractRequired("workflow contract is required") from None
             if (
@@ -677,6 +815,8 @@ class StrictWorkflowDefinitionStore:
                 and (compiled is None or current.contract_sha256 == compiled.contract_sha256)
             ):
                 result = current
+                if d6_resolver is not None:
+                    self._validate_d6_graph(result, d6_resolver)
             else:
                 next_revision = latest_revision + 1
                 contract_values = (
@@ -709,6 +849,17 @@ class StrictWorkflowDefinitionStore:
                         validated.max_live_codex_jobs,
                     )
                 )
+                if d6_resolver is not None:
+                    candidate = _strict_revision_from_validation(
+                        canonical_id,
+                        next_revision,
+                        updated_at,
+                        validated,
+                        compiled,
+                        contract_values,
+                        next_etag,
+                    )
+                    self._validate_d6_graph(candidate, d6_resolver)
                 self._insert_revision(
                     connection,
                     canonical_id,
@@ -738,7 +889,12 @@ class StrictWorkflowDefinitionStore:
                     raise DefinitionPreconditionFailed(
                         "workflow definition revision precondition failed"
                     )
-                result = self._get_revision(connection, canonical_id, next_revision)
+                result = self._get_revision(
+                    connection,
+                    canonical_id,
+                    next_revision,
+                    allow_d6_calls=d6_resolver is not None,
+                )
                 if result.etag != next_etag:
                     raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
 
@@ -754,7 +910,71 @@ class StrictWorkflowDefinitionStore:
             )
             return result
 
-    def get(self, definition_id: str, revision: int | None = None) -> StrictDefinitionRevision:
+    def _validate_source_for_save(
+        self,
+        source_yaml: str,
+        max_live_codex_jobs: int,
+        compiled: CompiledContract | None,
+        *,
+        allow_d6: bool,
+    ) -> DefinitionValidation:
+        if not allow_d6:
+            return self._validator.validate(
+                source_yaml,
+                max_live_codex_jobs,
+                strict_contract=compiled,
+            )
+        if compiled is None:
+            raise DefinitionInvalid("D6 definitions require a strict contract")
+        source_bytes = _validate_source_fields(source_yaml, max_live_codex_jobs)
+        try:
+            definition = parse_workflow_text(source_yaml)
+        except Exception:
+            raise DefinitionInvalid("workflow definition is invalid") from None
+        try:
+            from .interpreter import _validate_workflow_for_d6
+
+            _validate_workflow_for_d6(
+                definition,
+                max_live_codex_jobs=max_live_codex_jobs,
+                strict_contract=compiled,
+            )
+            canonical_source = _canonical_json(definition)
+        except DefinitionError:
+            raise
+        except Exception:
+            raise DefinitionInvalid("workflow definition is invalid") from None
+        return DefinitionValidation(
+            source_yaml=source_yaml,
+            definition=definition,
+            source_sha256=hashlib.sha256(source_bytes).hexdigest(),
+            canonical_sha256=hashlib.sha256((canonical_source + "\n").encode("utf-8")).hexdigest(),
+            max_live_codex_jobs=max_live_codex_jobs,
+            contract_version=compiled.contract_version,
+            contract_sha256=compiled.contract_sha256,
+        )
+
+    @staticmethod
+    def _validate_d6_graph(
+        revision: StrictDefinitionRevision,
+        resolver: Any,
+    ) -> None:
+        from .child_workflow_graph import ChildWorkflowGraphError, validate_d6_definition
+
+        try:
+            plan = validate_d6_definition(revision, resolver)
+        except ChildWorkflowGraphError:
+            raise DefinitionInvalid("D6 child Workflow graph is invalid") from None
+        if not plan.edges:
+            raise DefinitionInvalid("D6 save requires at least one pinned child reference")
+
+    def get(
+        self,
+        definition_id: str,
+        revision: int | None = None,
+        *,
+        allow_d6_calls: bool = False,
+    ) -> StrictDefinitionRevision:
         canonical_id = _validate_definition_id(definition_id)
         if revision is not None:
             _validate_revision(revision)
@@ -779,7 +999,28 @@ class StrictWorkflowDefinitionStore:
                 connection,
                 revision_row,
                 contract_values=self._contract_values(contract_row),
+                allow_d6_calls=allow_d6_calls,
             )
+
+    def get_d6_exact(self, definition_id: str, revision: int) -> StrictDefinitionRevision:
+        """Read one exact strict revision for the private D6 graph resolver."""
+        canonical_id = _validate_definition_id(definition_id)
+        _validate_revision(revision)
+        with self._read_connection(required=False) as connection:
+            if connection is None:
+                raise DefinitionNotFound("workflow definition was not found")
+            revision_row, contract_row = self._read_exact_revision_rows(
+                connection, canonical_id, revision
+            )
+            result = self._revision_from_row(
+                connection,
+                revision_row,
+                contract_values=self._contract_values(contract_row),
+                allow_d6_calls=True,
+            )
+            if not result.is_strict or result.contract is None:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            return result
 
     def _get_strict_revision_with_identity(
         self,
@@ -896,7 +1137,13 @@ class StrictWorkflowDefinitionStore:
             raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
         return result
 
-    def revision_for_etag(self, definition_id: str, etag: str) -> int | None:
+    def revision_for_etag(
+        self,
+        definition_id: str,
+        etag: str,
+        *,
+        allow_d6_calls: bool = False,
+    ) -> int | None:
         """Resolve a recorded v1/v2 strong ETag through verified immutable rows."""
         canonical_id = _validate_definition_id(definition_id)
         if not isinstance(etag, str) or not (
@@ -933,12 +1180,23 @@ class StrictWorkflowDefinitionStore:
             if len(revisions) != 1:
                 raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
             revision = next(iter(revisions))
-            resolved = self._get_revision(connection, canonical_id, revision)
+            resolved = self._get_revision(
+                connection,
+                canonical_id,
+                revision,
+                allow_d6_calls=allow_d6_calls,
+            )
             if resolved.etag != etag:
                 raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
             return revision
 
-    def list(self, limit: int = 50, cursor: str | None = None) -> DefinitionPage:
+    def list(
+        self,
+        limit: int = 50,
+        cursor: str | None = None,
+        *,
+        allow_d6_calls: bool = False,
+    ) -> DefinitionPage:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise DefinitionInvalid("workflow definition list limit is invalid")
         after = _decode_cursor(cursor)
@@ -965,76 +1223,109 @@ class StrictWorkflowDefinitionStore:
                 LEFT JOIN workflow_definition_contracts AS c
                   ON c.definition_id = r.definition_id AND c.revision = r.revision
             """
-            if after is None:
-                rows = connection.execute(
-                    query + " ORDER BY d.created_at DESC, d.definition_id DESC LIMIT ?",
-                    (limit + 1,),
-                ).fetchall()
-            else:
-                last_created_at, last_definition_id = after
-                rows = connection.execute(
-                    query
-                    + """
-                    WHERE d.created_at < ?
-                       OR (d.created_at = ? AND d.definition_id < ?)
-                    ORDER BY d.created_at DESC, d.definition_id DESC
-                    LIMIT ?
-                    """,
-                    (last_created_at, last_created_at, last_definition_id, limit + 1),
-                ).fetchall()
-
-            has_more = len(rows) > limit
             items: list[DefinitionSummary] = []
-            for row in rows[:limit]:
-                if row["revision_definition_id"] is None:
-                    raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
-                latest = row["latest_revision"]
-                if type(latest) is not int or row["revision"] != latest:
-                    raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
-                contract_values = (
-                    (
-                        row["strict_contract_json_canonical"],
-                        row["strict_contract_sha256"],
-                        row["strict_binding_digest"],
-                        row["strict_contract_created_at"],
+            scan_after = after
+            batch_size = max(100, limit + 1)
+            while len(items) <= limit:
+                if scan_after is None:
+                    rows = connection.execute(
+                        query + " ORDER BY d.created_at DESC, d.definition_id DESC LIMIT ?",
+                        (batch_size,),
+                    ).fetchall()
+                else:
+                    last_created_at, last_definition_id = scan_after
+                    rows = connection.execute(
+                        query
+                        + """
+                        WHERE d.created_at < ?
+                           OR (d.created_at = ? AND d.definition_id < ?)
+                        ORDER BY d.created_at DESC, d.definition_id DESC
+                        LIMIT ?
+                        """,
+                        (last_created_at, last_created_at, last_definition_id, batch_size),
+                    ).fetchall()
+                if not rows:
+                    break
+
+                for row in rows:
+                    scan_after = (row["definition_created_at"], row["definition_id"])
+                    if row["revision_definition_id"] is None:
+                        raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+                    latest = row["latest_revision"]
+                    if type(latest) is not int or row["revision"] != latest:
+                        raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+                    contract_values = (
+                        (
+                            row["strict_contract_json_canonical"],
+                            row["strict_contract_sha256"],
+                            row["strict_binding_digest"],
+                            row["strict_contract_created_at"],
+                        )
+                        if row["strict_contract_definition_id"] is not None
+                        else None
                     )
-                    if row["strict_contract_definition_id"] is not None
-                    else None
-                )
-                revision = self._revision_from_row(connection, row, contract_values=contract_values)
-                document = revision.definition.get("document")
-                document_name = document.get("name") if isinstance(document, dict) else None
-                created_at = row["definition_created_at"]
-                updated_at = row["definition_updated_at"]
-                if (
-                    not isinstance(document_name, str)
-                    or not isinstance(created_at, str)
-                    or not _is_canonical_utc_timestamp(created_at)
-                    or not isinstance(updated_at, str)
-                ):
-                    raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
-                items.append(
-                    DefinitionSummary(
-                        definition_id=revision.definition_id,
-                        latest_revision=revision.revision,
-                        document_name=document_name,
-                        source_sha256=revision.source_sha256,
-                        canonical_sha256=revision.canonical_sha256,
-                        max_live_codex_jobs=revision.max_live_codex_jobs,
-                        created_at=created_at,
-                        updated_at=updated_at,
-                        etag=revision.etag,
-                        contract_version=(1 if revision.is_strict else None),
-                        contract_sha256=revision.contract_sha256,
-                        binding_digest=revision.binding_digest,
+                    try:
+                        revision = self._revision_from_row(
+                            connection,
+                            row,
+                            contract_values=contract_values,
+                            allow_d6_calls=allow_d6_calls,
+                        )
+                    except DefinitionRepositoryUnavailable:
+                        # Hide a valid D6 caller from the pre-C2 repository surface,
+                        # while keeping unrelated legacy rows listable.
+                        self._revision_from_row(
+                            connection,
+                            row,
+                            contract_values=contract_values,
+                            allow_d6_calls=True,
+                        )
+                        continue
+                    if allow_d6_calls:
+                        from .task_tree import definition_has_call_target
+
+                        if definition_has_call_target(revision.definition, "codexbridge-workflow"):
+                            self._validate_d6_graph(revision, self.get_d6_exact)
+                    document = revision.definition.get("document")
+                    document_name = document.get("name") if isinstance(document, dict) else None
+                    created_at = row["definition_created_at"]
+                    updated_at = row["definition_updated_at"]
+                    if (
+                        not isinstance(document_name, str)
+                        or not isinstance(created_at, str)
+                        or not _is_canonical_utc_timestamp(created_at)
+                        or not isinstance(updated_at, str)
+                    ):
+                        raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+                    items.append(
+                        DefinitionSummary(
+                            definition_id=revision.definition_id,
+                            latest_revision=revision.revision,
+                            document_name=document_name,
+                            source_sha256=revision.source_sha256,
+                            canonical_sha256=revision.canonical_sha256,
+                            max_live_codex_jobs=revision.max_live_codex_jobs,
+                            created_at=created_at,
+                            updated_at=updated_at,
+                            etag=revision.etag,
+                            contract_version=(1 if revision.is_strict else None),
+                            contract_sha256=revision.contract_sha256,
+                            binding_digest=revision.binding_digest,
+                        )
                     )
-                )
+                    if len(items) > limit:
+                        break
+                if len(rows) < batch_size or len(items) > limit:
+                    break
+
+            has_more = len(items) > limit
+            page_items = items[:limit]
             next_cursor = (
-                _encode_cursor(items[-1].created_at, items[-1].definition_id)
-                if has_more and items
+                _encode_cursor(page_items[-1].created_at, page_items[-1].definition_id)
+                if has_more and page_items
                 else None
             )
-            return DefinitionPage(items=tuple(items), next_cursor=next_cursor)
+            return DefinitionPage(items=tuple(page_items), next_cursor=next_cursor)
 
     def _revision_from_row(
         self,
@@ -1042,6 +1333,7 @@ class StrictWorkflowDefinitionStore:
         row: sqlite3.Row,
         *,
         contract_values: tuple[object, object, object, object] | None | object = _MISSING,
+        allow_d6_calls: bool = False,
     ) -> StrictDefinitionRevision:
         if contract_values is _MISSING:
             contract_row = connection.execute(
@@ -1105,7 +1397,9 @@ class StrictWorkflowDefinitionStore:
         try:
             base = self._validator._revision_from_row(row, strict_contract=compiled)
         except DefinitionError:
-            raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
+            if not allow_d6_calls:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
+            base = _d6_caller_revision_base(row, compiled)
         expected_binding = _binding_digest(
             base.definition_id,
             base.revision,
@@ -1290,12 +1584,23 @@ class StrictWorkflowDefinitionStore:
         return database
 
     def _read_mutation_replay(
-        self, request_id: str, operation: str, request_digest: str
+        self,
+        request_id: str,
+        operation: str,
+        request_digest: str,
+        *,
+        allow_d6: bool = False,
     ) -> StrictDefinitionRevision | None:
         with self._read_connection(required=False) as connection:
             if connection is None:
                 return None
-            return self._mutation_replay(connection, request_id, operation, request_digest)
+            return self._mutation_replay(
+                connection,
+                request_id,
+                operation,
+                request_digest,
+                allow_d6=allow_d6,
+            )
 
     def _mutation_replay(
         self,
@@ -1303,6 +1608,8 @@ class StrictWorkflowDefinitionStore:
         request_id: str,
         operation: str,
         request_digest: str,
+        *,
+        allow_d6: bool = False,
     ) -> StrictDefinitionRevision | None:
         row = connection.execute(
             """
@@ -1323,13 +1630,18 @@ class StrictWorkflowDefinitionStore:
         revision = row["result_revision"]
         if not _is_canonical_uuid(definition_id) or type(revision) is not int or revision < 1:
             raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
-        result = self._get_revision(connection, definition_id, revision)
+        result = self._get_revision(connection, definition_id, revision, allow_d6_calls=allow_d6)
         if row["result_etag"] != result.etag:
             raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
         return result
 
     def _get_revision(
-        self, connection: sqlite3.Connection, definition_id: str, revision: int
+        self,
+        connection: sqlite3.Connection,
+        definition_id: str,
+        revision: int,
+        *,
+        allow_d6_calls: bool = False,
     ) -> StrictDefinitionRevision:
         row = connection.execute(
             """
@@ -1342,7 +1654,11 @@ class StrictWorkflowDefinitionStore:
         ).fetchone()
         if row is None:
             raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
-        return self._revision_from_row(connection, row)
+        return self._revision_from_row(
+            connection,
+            row,
+            allow_d6_calls=allow_d6_calls,
+        )
 
 
 def _strict_revision(
@@ -1368,6 +1684,119 @@ def _strict_revision(
         contract_sha256=contract_sha256,
         binding_digest=binding_digest,
     )
+
+
+def _strict_revision_from_validation(
+    definition_id: str,
+    revision: int,
+    created_at: str,
+    validated: DefinitionValidation,
+    contract: CompiledContract | None,
+    contract_values: tuple[str, str] | None,
+    etag: str,
+) -> StrictDefinitionRevision:
+    if contract is None or contract_values is None:
+        raise DefinitionInvalid("D6 definitions require a strict contract")
+    base = DefinitionRevision(
+        definition_id=definition_id,
+        revision=revision,
+        source_yaml=validated.source_yaml,
+        source_sha256=validated.source_sha256,
+        canonical_sha256=validated.canonical_sha256,
+        max_live_codex_jobs=validated.max_live_codex_jobs,
+        created_at=created_at,
+        etag=etag,
+        definition=validated.definition,
+        contract_version=contract.contract_version,
+        contract_sha256=contract_values[0],
+        binding_digest=contract_values[1],
+        contract=parse_strict_json(contract.contract_json_canonical),
+    )
+    return _strict_revision(
+        base,
+        contract,
+        contract.contract_json_canonical,
+        contract_values[0],
+        contract_values[1],
+        etag,
+    )
+
+
+def _d6_caller_revision_base(
+    row: sqlite3.Row,
+    contract: CompiledContract,
+) -> DefinitionRevision:
+    try:
+        definition_id = _validate_definition_id(row["definition_id"])
+        revision = row["revision"]
+        source_yaml = row["source_yaml"]
+        source_sha256 = row["source_sha256"]
+        canonical_sha256 = row["canonical_sha256"]
+        max_live_codex_jobs = row["max_live_codex_jobs"]
+        created_at = row["created_at"]
+        if (
+            type(revision) is not int
+            or revision < 1
+            or type(source_yaml) is not str
+            or type(source_sha256) is not str
+            or not _SHA256.fullmatch(source_sha256)
+            or type(canonical_sha256) is not str
+            or not _SHA256.fullmatch(canonical_sha256)
+            or type(max_live_codex_jobs) is not int
+            or max_live_codex_jobs not in {1, 2, 3}
+            or type(created_at) is not str
+        ):
+            raise ValueError
+        source_bytes = _validate_source_fields(source_yaml, max_live_codex_jobs)
+        if hashlib.sha256(source_bytes).hexdigest() != source_sha256:
+            raise ValueError
+        definition = parse_workflow_text(source_yaml)
+        from .task_tree import classify_task_tree
+
+        classification = classify_task_tree(definition, strict_contract=True)
+        if not any(call.target == "codexbridge-workflow" for call in classification.calls):
+            raise ValueError
+        from .interpreter import _validate_workflow_for_d6
+
+        _validate_workflow_for_d6(
+            definition,
+            max_live_codex_jobs=max_live_codex_jobs,
+            strict_contract=contract,
+        )
+        canonical = _canonical_json(definition)
+        if hashlib.sha256((canonical + "\n").encode("utf-8")).hexdigest() != canonical_sha256:
+            raise ValueError
+        return DefinitionRevision(
+            definition_id=definition_id,
+            revision=revision,
+            source_yaml=source_yaml,
+            source_sha256=source_sha256,
+            canonical_sha256=canonical_sha256,
+            max_live_codex_jobs=max_live_codex_jobs,
+            created_at=created_at,
+            etag=_strong_etag(
+                definition_id,
+                revision,
+                source_sha256,
+                max_live_codex_jobs,
+            ),
+            definition=definition,
+        )
+    except DefinitionError:
+        raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
+    except Exception:
+        raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
+
+
+def _d6_mutation_digest(underlying_digest: str) -> str:
+    return hashlib.sha256(
+        canonical_json(
+            {
+                "domain": "codexbridge-workflow-definition-mutation-d6-v1",
+                "mutation_digest": underlying_digest,
+            }
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 def _compile_request_contract(raw: object) -> CompiledContract:

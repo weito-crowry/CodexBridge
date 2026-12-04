@@ -478,15 +478,28 @@ def _d5_checkpoint_body(
     action_identity: str,
     payload: dict[str, Any],
     payload_sha256: str,
+    *,
+    adapter_override: StrictWorkflowVariableRuntimeAdapter | None = None,
 ) -> dict[str, Any]:
     try:
-        adapter = _verified_d5_adapter(
-            state_root,
-            run_id,
-            allowed_roots,
-            expected_identity,
-            expected_plan_sha256,
-        )
+        if adapter_override is None:
+            adapter = _verified_d5_adapter(
+                state_root,
+                run_id,
+                allowed_roots,
+                expected_identity,
+                expected_plan_sha256,
+            )
+        else:
+            adapter = adapter_override
+            if (
+                adapter._scope_plan is None
+                or not adapter._scope_plan.is_d5_revision
+                or canonical_json(dict(expected_identity))
+                != canonical_json(adapter.checkpoint_identity)
+                or _d5_plan_sha256(adapter) != expected_plan_sha256
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
         if (
             type(action) is not str
             or type(action_identity) is not str
@@ -659,7 +672,9 @@ def _d5_checkpoint_body(
                 max_tasks=adapter.max_tasks,
                 max_live_codex_jobs=adapter.max_live_codex_jobs,
                 strict_variable_runtime=adapter,
+                _strict_contract_override=adapter.compiled_contract,
                 _structured_loop_plan=plan,
+                _allow_d6_calls=adapter_override is not None,
             )
             rewritten = interpreter._rewrite_d5_value(
                 node_id,
@@ -773,6 +788,30 @@ def _d5_checkpoint_body(
         raise _safe_execution_error(error) from None
 
 
+def _execute_d5_checkpoint_for_verified_adapter(
+    adapter: StrictWorkflowVariableRuntimeAdapter,
+    expected_identity: Mapping[str, Any],
+    expected_plan_sha256: str,
+    action: str,
+    action_identity: str,
+    payload: dict[str, Any],
+    payload_sha256: str,
+) -> dict[str, Any]:
+    """Reuse D5 checkpoint semantics for a separately verified D6 scope adapter."""
+    return _d5_checkpoint_body(
+        "",
+        "",
+        [],
+        dict(expected_identity),
+        expected_plan_sha256,
+        action,
+        action_identity,
+        payload,
+        payload_sha256,
+        adapter_override=adapter,
+    )
+
+
 @cache
 def _d5_checkpoint_step(action: str, action_identity: str) -> Any:
     return DBOS.step(name=_step_name(f"d5-{action}", action_identity))(_d5_checkpoint_body)
@@ -801,6 +840,8 @@ def _run_d5_checkpoint_step(
     plan_sha256: str,
     action: str,
     payload: dict[str, Any],
+    *,
+    checkpoint_runner: Callable[[str, str, dict[str, Any], str], Any] | None = None,
 ) -> Any:
     try:
         detached = parse_strict_json(canonical_json(payload))
@@ -819,22 +860,27 @@ def _run_d5_checkpoint_step(
                     "phase": detached.get("phase"),
                     "iteration_vector": detached.get("iteration_vector"),
                 },
+                checkpoint_runner=checkpoint_runner,
             )
             if type(timestamp) is not str:
                 raise StrictWorkflowExecutionError("strict_execution_uncertain")
             detached["timestamp"] = timestamp
         payload_sha256 = sha256_json(detached)
         action_identity = _d5_checkpoint_identity(action, detached)
-        checkpoint = _d5_checkpoint_step(action, action_identity)(
-            state_root,
-            run_id,
-            roots,
-            identity,
-            plan_sha256,
-            action,
-            action_identity,
-            detached,
-            payload_sha256,
+        checkpoint = (
+            _d5_checkpoint_step(action, action_identity)(
+                state_root,
+                run_id,
+                roots,
+                identity,
+                plan_sha256,
+                action,
+                action_identity,
+                detached,
+                payload_sha256,
+            )
+            if checkpoint_runner is None
+            else checkpoint_runner(action, action_identity, detached, payload_sha256)
         )
         checkpoint = _validate_envelope(
             checkpoint,
@@ -875,6 +921,7 @@ def _execute_d5_scoped_mutation(
     node_id: str,
     phase: str,
     iteration_vector: tuple[int, ...],
+    checkpoint_runner: Callable[[str, dict[str, Any]], Any] | None = None,
 ) -> dict[str, Any]:
     detached_arguments = parse_strict_json(canonical_json(dict(arguments)))
     arguments_sha256 = sha256_json(detached_arguments)
@@ -893,6 +940,11 @@ def _execute_d5_scoped_mutation(
         plan_sha256,
         "mutation_prepare",
         prepare_payload,
+        checkpoint_runner=(
+            None
+            if checkpoint_runner is None
+            else lambda action, _identity, value, _digest: checkpoint_runner(action, value)
+        ),
     )
     if (
         type(prepared_result) is not dict
@@ -947,6 +999,11 @@ def _execute_d5_scoped_mutation(
         plan_sha256,
         "mutation_apply",
         apply_payload,
+        checkpoint_runner=(
+            None
+            if checkpoint_runner is None
+            else lambda action, _identity, value, _digest: checkpoint_runner(action, value)
+        ),
     )
     if (
         type(applied_result) is not dict

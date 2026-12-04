@@ -4,6 +4,7 @@ import json
 import math
 import re
 import unicodedata
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,7 +20,7 @@ from jsonschema import Draft202012Validator
 
 from .agent_contracts import AgentContractError, codex_agent_i4b_registry, validate_agent_wire
 from .agent_prompt import collect_agent_operation_expressions
-from .contracts import CompiledContract, canonical_json
+from .contracts import CompiledContract, canonical_json, parse_strict_json
 from .job_adapter import JobRequestError, validate_mock_job_request
 from .strict_variable_logic import (
     MISSING,
@@ -110,6 +111,15 @@ class _WorkflowContext:
 
 
 StepRunner = Callable[[str, str, str, dict[str, Any], Any, dict[str, Any]], Any]
+D6ChildCallHandler = Callable[
+    [str, str, dict[str, Any], Any, dict[str, Any], str, tuple[int, ...]], Any
+]
+D6PureActionHandler = Callable[
+    [str, str, str, dict[str, Any], Any, dict[str, Any], str, tuple[int, ...]], Any
+]
+D6AgentActionHandler = Callable[
+    [str, str, dict[str, Any], Any, dict[str, Any], str, tuple[int, ...]], Any
+]
 
 
 def parse_workflow_text(text: str) -> dict[str, Any]:
@@ -190,6 +200,43 @@ def validate_workflow(
     max_live_codex_jobs: int = 1,
     strict_contract: CompiledContract | None = None,
 ) -> None:
+    _validate_workflow(
+        definition,
+        schema_path,
+        codex_job_live=codex_job_live,
+        max_live_codex_jobs=max_live_codex_jobs,
+        strict_contract=strict_contract,
+        _allow_d6_calls=False,
+    )
+
+
+def _validate_workflow_for_d6(
+    definition: Any,
+    schema_path: Path | Traversable | None = None,
+    *,
+    max_live_codex_jobs: int = 1,
+    strict_contract: CompiledContract,
+) -> None:
+    """Validate a static D6 definition without exposing the call to public save paths."""
+    _validate_workflow(
+        definition,
+        schema_path,
+        codex_job_live=False,
+        max_live_codex_jobs=max_live_codex_jobs,
+        strict_contract=strict_contract,
+        _allow_d6_calls=True,
+    )
+
+
+def _validate_workflow(
+    definition: Any,
+    schema_path: Path | Traversable | None = None,
+    *,
+    codex_job_live: bool = False,
+    max_live_codex_jobs: int = 1,
+    strict_contract: CompiledContract | None = None,
+    _allow_d6_calls: bool,
+) -> None:
     if strict_contract is not None and type(definition) is dict:
         from .structured_loops import (
             StructuredLoopError,
@@ -231,6 +278,7 @@ def validate_workflow(
                         strict_contract,
                         validation_contract,
                         schema_path=schema_path,
+                        allow_d6_calls=_allow_d6_calls,
                     )
                 else:
                     validation_view, validation_contract = (
@@ -245,6 +293,7 @@ def validate_workflow(
                         codex_job_live=codex_job_live,
                         max_live_codex_jobs=max_live_codex_jobs,
                         strict_contract=validation_contract,
+                        _allow_d6_calls=_allow_d6_calls,
                     )
                     validate_official_schema(validation_view, schema_path=schema_path)
                 return
@@ -256,6 +305,7 @@ def validate_workflow(
         codex_job_live=codex_job_live,
         max_live_codex_jobs=max_live_codex_jobs,
         strict_contract=strict_contract,
+        _allow_d6_calls=_allow_d6_calls,
     )
     validate_official_schema(definition, schema_path=schema_path)
     if strict_contract is not None and any(
@@ -272,6 +322,7 @@ def _validate_d5_agent_validation_view(
     validation_contract: CompiledContract,
     *,
     schema_path: Path | Traversable | None = None,
+    allow_d6_calls: bool = False,
 ) -> None:
     """Validate a normalized D5 view with permission for its pinned Agent calls only."""
     from .structured_loops import (
@@ -387,6 +438,7 @@ def _validate_d5_agent_validation_view(
         max_live_codex_jobs=1,
         strict_contract=validation_contract,
         _d5_agent_call_pointers=frozenset(allowed_agent_pointers),
+        _allow_d6_calls=allow_d6_calls,
     )
     validate_official_schema(validation_view, schema_path=schema_path)
 
@@ -699,7 +751,10 @@ def _validate_subset(
     max_live_codex_jobs: int = 1,
     strict_contract: CompiledContract | None = None,
     _d5_agent_call_pointers: frozenset[str] = frozenset(),
+    _allow_d6_calls: bool = False,
 ) -> None:
+    if type(_allow_d6_calls) is not bool:
+        raise OwsError("strict workflow validation context is invalid")
     if type(_d5_agent_call_pointers) is not frozenset or any(
         type(pointer) is not str for pointer in _d5_agent_call_pointers
     ):
@@ -796,6 +851,7 @@ def _validate_subset(
         codex_job_live=codex_job_live,
         max_live_codex_jobs=max_live_codex_jobs,
         strict_contract=strict_contract,
+        _allow_d6_calls=_allow_d6_calls,
     )
 
 
@@ -818,6 +874,7 @@ def _validate_task_list(
     codex_job_live: bool = False,
     max_live_codex_jobs: int = 1,
     strict_contract: CompiledContract | None = None,
+    _allow_d6_calls: bool = False,
 ) -> None:
     if not isinstance(tasks, list) or not tasks:
         raise OwsError(f"{scope_path} must be a non-empty task list")
@@ -904,6 +961,7 @@ def _validate_task_list(
             codex_job_live=codex_job_live,
             max_live_codex_jobs=max_live_codex_jobs,
             strict_contract=strict_contract,
+            _allow_d6_calls=_allow_d6_calls,
         )
         directive = task_spec.get("then")
         if directive is not None:
@@ -1044,9 +1102,20 @@ def _validate_action(
     codex_job_live: bool = False,
     max_live_codex_jobs: int = 1,
     strict_contract: CompiledContract | None = None,
+    _allow_d6_calls: bool = False,
 ) -> None:
     if operation == "call":
         target = action["call"]
+        if target == "codexbridge-workflow":
+            if not _allow_d6_calls:
+                raise OwsError("unsupported call target 'codexbridge-workflow'")
+            _validate_d6_workflow_call(
+                action.get("with"),
+                task_path,
+                jq_variables,
+                strict_contract,
+            )
+            return
         if target == "codexbridge-variable":
             if strict_contract is None:
                 raise OwsError("unsupported call target 'codexbridge-variable'")
@@ -1157,6 +1226,7 @@ def _validate_action(
             codex_job_live=codex_job_live,
             max_live_codex_jobs=max_live_codex_jobs,
             strict_contract=strict_contract,
+            _allow_d6_calls=_allow_d6_calls,
         )
         return
     if operation == "for":
@@ -1199,6 +1269,7 @@ def _validate_action(
             codex_job_live=codex_job_live,
             max_live_codex_jobs=max_live_codex_jobs,
             strict_contract=strict_contract,
+            _allow_d6_calls=_allow_d6_calls,
         )
         return
     if operation == "switch":
@@ -1375,6 +1446,61 @@ def _switch_targets(cases: Any, task_name: str) -> list[str]:
         if target not in SUPPORTED_DIRECTIVES:
             targets.append(target)
     return targets
+
+
+def _parse_d6_workflow_reference(wire: object) -> tuple[str, int]:
+    """Read the literal target from the private D6 call wire."""
+    if type(wire) is not dict or set(wire) != {"definition_id", "revision", "input"}:
+        raise OwsError("codexbridge-workflow with must contain definition_id, revision, and input")
+    definition_id = wire["definition_id"]
+    if type(definition_id) is not str:
+        raise OwsError("codexbridge-workflow definition_id must be a canonical UUID")
+    try:
+        if str(uuid.UUID(definition_id)) != definition_id:
+            raise ValueError
+    except (ValueError, AttributeError):
+        raise OwsError("codexbridge-workflow definition_id must be a canonical UUID") from None
+    revision = wire["revision"]
+    if type(revision) is not int or revision <= 0:
+        raise OwsError("codexbridge-workflow revision must be a positive integer")
+    return definition_id, revision
+
+
+def _validate_d6_workflow_call(
+    wire: object,
+    task_path: str,
+    jq_variables: frozenset[str],
+    strict_contract: CompiledContract | None,
+) -> None:
+    if type(strict_contract) is not CompiledContract:
+        raise OwsError("codexbridge-workflow requires a strict workflow contract")
+    _parse_d6_workflow_reference(wire)
+    assert type(wire) is dict
+    input_value = wire["input"]
+    input_path = f"{task_path}.with.input"
+    visible_variables = jq_variables.union({"context", "input"})
+    if type(input_value) is str:
+        _compile_required_expression(
+            input_value,
+            input_path,
+            visible_variables,
+            strict_contract=strict_contract,
+        )
+        return
+    if type(input_value) is not dict:
+        raise OwsError("codexbridge-workflow input must be an object template or jq expression")
+    try:
+        detached_input = parse_strict_json(canonical_json(input_value))
+    except Exception:
+        raise OwsError("codexbridge-workflow input template must be strict JSON") from None
+    if type(detached_input) is not dict:
+        raise OwsError("codexbridge-workflow input must be an object template")
+    _validate_set_value(
+        detached_input,
+        input_path,
+        visible_variables,
+        strict_contract=strict_contract,
+    )
 
 
 def _reject_jump_cycles(
@@ -1941,13 +2067,82 @@ class Interpreter:
         strict_variable_runtime: StrictWorkflowVariableRuntimeAdapter | None = None,
         _structured_loop_plan: Any | None = None,
         _strict_contract_override: CompiledContract | None = None,
+        _d6_child_call_handler: D6ChildCallHandler | None = None,
+        _d6_pure_action_handler: D6PureActionHandler | None = None,
+        _d6_agent_action_handler: D6AgentActionHandler | None = None,
+        _allow_d6_calls: bool = False,
     ) -> None:
         strict_contract = (
             strict_variable_runtime.compiled_contract
             if strict_variable_runtime is not None
             else _strict_contract_override
         )
-        if _structured_loop_plan is None:
+        if (
+            _d6_child_call_handler is not None
+            or _d6_pure_action_handler is not None
+            or _d6_agent_action_handler is not None
+        ):
+            if strict_contract is None:
+                raise OwsError("D6 private execution requires a strict contract")
+            if _structured_loop_plan is None:
+                runtime_plan = (
+                    strict_variable_runtime._scope_plan
+                    if strict_variable_runtime is not None
+                    else None
+                )
+                if runtime_plan is not None and runtime_plan.is_d5_revision:
+                    raise OwsError("D6 D5 execution requires its verified loop plan")
+                _validate_workflow_for_d6(
+                    definition,
+                    max_live_codex_jobs=max_live_codex_jobs,
+                    strict_contract=strict_contract,
+                )
+            else:
+                from .structured_loops import (
+                    StructuredLoopError,
+                    compile_structured_loop_plan,
+                    normalize_structured_loop_validation_view,
+                )
+
+                try:
+                    compiled_plan = compile_structured_loop_plan(
+                        definition,
+                        strict_contract=strict_contract,
+                    )
+                except StructuredLoopError:
+                    raise OwsError("D6 D5 execution plan is invalid") from None
+                if (
+                    not compiled_plan.is_d5_revision
+                    or compiled_plan != _structured_loop_plan
+                    or (
+                        strict_variable_runtime is not None
+                        and strict_variable_runtime._scope_plan != compiled_plan
+                    )
+                ):
+                    raise OwsError("D6 D5 execution plan does not match its runtime")
+                validation_view, validation_contract = normalize_structured_loop_validation_view(
+                    definition,
+                    compiled_plan,
+                    strict_contract,
+                )
+                if compiled_plan.agent_calls:
+                    if max_live_codex_jobs != 1:
+                        raise OwsError("D6 D5 Agent validation requires its sentinel")
+                    _validate_d5_agent_validation_view(
+                        definition,
+                        compiled_plan,
+                        validation_view,
+                        strict_contract,
+                        validation_contract,
+                        allow_d6_calls=_allow_d6_calls,
+                    )
+                else:
+                    _validate_workflow_for_d6(
+                        validation_view,
+                        max_live_codex_jobs=max_live_codex_jobs,
+                        strict_contract=validation_contract,
+                    )
+        elif _structured_loop_plan is None:
             validate_workflow(
                 definition,
                 codex_job_live=codex_job_live,
@@ -1991,14 +2186,22 @@ class Interpreter:
                     validation_view,
                     strict_contract,
                     validation_contract,
+                    allow_d6_calls=_allow_d6_calls,
                 )
             else:
-                validate_workflow(
-                    validation_view,
-                    codex_job_live=codex_job_live,
-                    max_live_codex_jobs=max_live_codex_jobs,
-                    strict_contract=validation_contract,
-                )
+                if _allow_d6_calls:
+                    _validate_workflow_for_d6(
+                        validation_view,
+                        max_live_codex_jobs=max_live_codex_jobs,
+                        strict_contract=validation_contract,
+                    )
+                else:
+                    validate_workflow(
+                        validation_view,
+                        codex_job_live=codex_job_live,
+                        max_live_codex_jobs=max_live_codex_jobs,
+                        strict_contract=validation_contract,
+                    )
         if strict_variable_runtime is not None:
             pinned = strict_variable_runtime.pinned_definition
             if pinned is None or canonical_json(definition) != canonical_json(pinned):
@@ -2013,6 +2216,9 @@ class Interpreter:
         self.strict_variable_runtime = strict_variable_runtime
         self._structured_loop_plan = _structured_loop_plan
         self._strict_contract_override = _strict_contract_override
+        self._d6_child_call_handler = _d6_child_call_handler
+        self._d6_pure_action_handler = _d6_pure_action_handler
+        self._d6_agent_action_handler = _d6_agent_action_handler
         self._d5_loops = (
             {loop.node_pointer: loop for loop in _structured_loop_plan.loops}
             if _structured_loop_plan is not None
@@ -3104,6 +3310,65 @@ class Interpreter:
         node_id: str,
         iteration_vector: tuple[int, ...],
     ) -> Any:
+        if operation == "call" and task_spec.get("call") == "codexbridge-agent":
+            if (
+                self._structured_loop_plan is not None
+                and self.strict_variable_runtime is not None
+                and self.strict_variable_runtime.has_durable_d5_checkpoint_provider
+            ):
+                return self._d5_checkpoint(
+                    "agent_action",
+                    identity,
+                    task_name,
+                    task_spec,
+                    input_data,
+                    variables,
+                    node_id,
+                    iteration_vector,
+                )
+            if self._d6_agent_action_handler is not None:
+                return self._d6_agent_action_handler(
+                    identity,
+                    task_name,
+                    task_spec,
+                    input_data,
+                    variables,
+                    node_id,
+                    iteration_vector,
+                )
+        if operation == "call" and task_spec.get("call") == "codexbridge-workflow":
+            if self._d6_child_call_handler is None:
+                raise OwsError("codexbridge-workflow requires a verified D6 runtime")
+            return self._d6_child_call_handler(
+                identity,
+                task_name,
+                task_spec,
+                input_data,
+                variables,
+                node_id,
+                iteration_vector,
+            )
+        if (
+            self._d6_pure_action_handler is not None
+            and self._structured_loop_plan is None
+            and operation
+            in {
+                "do",
+                "set",
+                "for",
+                "switch",
+            }
+        ):
+            return self._d6_pure_action_handler(
+                identity,
+                task_name,
+                operation,
+                task_spec,
+                input_data,
+                variables,
+                node_id,
+                iteration_vector,
+            )
         if operation == "call" and task_spec.get("call") == "codexbridge-variable":
             if self.strict_variable_runtime is None:
                 raise OwsError("codexbridge-variable requires a verified strict runtime")

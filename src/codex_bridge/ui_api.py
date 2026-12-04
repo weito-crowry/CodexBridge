@@ -685,6 +685,10 @@ def create_ui_app(
                 ui_port=config.ui_port,
                 authorize=_authorized_control_request,
                 ready=lambda: _app_server_ready(bridge),
+                enable_d6=(
+                    config.workflow_strict_child_workflows_enabled
+                    and config.workflow_strict_runtime_enabled
+                ),
             )
         )
     app = Starlette(routes=routes)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from .contracts import CompiledContract
@@ -32,6 +33,7 @@ class StrictWorkflowDefinitionRepository(WorkflowDefinitionRepository):
     """
 
     supports_contracts = True
+    supports_d6 = True
 
     def __init__(
         self,
@@ -58,6 +60,21 @@ class StrictWorkflowDefinitionRepository(WorkflowDefinitionRepository):
             source_yaml,
             max_live_codex_jobs,
             strict_contract=strict_contract,
+        )
+
+    def validate_d6(
+        self,
+        source_yaml: str,
+        max_live_codex_jobs: int,
+        *,
+        contract: object,
+    ) -> DefinitionValidation:
+        compiled = compile_definition_contract(contract)
+        return self._strict_store._validate_source_for_save(
+            source_yaml,
+            max_live_codex_jobs,
+            compiled,
+            allow_d6=True,
         )
 
     def create(
@@ -132,11 +149,114 @@ class StrictWorkflowDefinitionRepository(WorkflowDefinitionRepository):
     def get(self, definition_id: str, revision: int | None = None) -> DefinitionRevision:
         return _definition_revision(self._strict_store.get(definition_id, revision))
 
-    def revision_for_etag(self, definition_id: str, etag: str) -> int | None:
-        return self._strict_store.revision_for_etag(definition_id, etag)
+    def create_d6(
+        self,
+        *,
+        mutation_request_id: str,
+        source_yaml: str,
+        max_live_codex_jobs: int,
+        contract: object,
+    ) -> DefinitionRevision:
+        saved = self._strict_store.create_d6(
+            mutation_request_id=mutation_request_id,
+            source_yaml=source_yaml,
+            max_live_codex_jobs=max_live_codex_jobs,
+            contract=contract,
+            resolver=self._strict_store.get_d6_exact,
+        )
+        return _definition_revision(saved)
+
+    def update_d6(
+        self,
+        *,
+        definition_id: str,
+        expected_revision: int,
+        mutation_request_id: str,
+        source_yaml: str,
+        max_live_codex_jobs: int,
+        contract: object,
+    ) -> DefinitionRevision:
+        saved = self._strict_store.update_d6(
+            definition_id=definition_id,
+            expected_revision=expected_revision,
+            mutation_request_id=mutation_request_id,
+            source_yaml=source_yaml,
+            max_live_codex_jobs=max_live_codex_jobs,
+            contract=contract,
+            resolver=self._strict_store.get_d6_exact,
+        )
+        return _definition_revision(saved)
+
+    def get_d6(self, definition_id: str, revision: int | None = None) -> DefinitionRevision:
+        saved = self._strict_store.get(definition_id, revision, allow_d6_calls=True)
+        from .task_tree import definition_has_call_target
+
+        if definition_has_call_target(saved.definition, "codexbridge-workflow"):
+            self._strict_store._validate_d6_graph(saved, self._strict_store.get_d6_exact)
+        return _definition_revision(saved)
+
+    def get_d6_exact(self, definition_id: str, revision: int) -> DefinitionRevision:
+        return self.get_d6(definition_id, revision)
+
+    def _create_d6(
+        self,
+        *,
+        mutation_request_id: str,
+        source_yaml: str,
+        max_live_codex_jobs: int,
+        contract: object,
+        resolver: Callable[[str, int], StrictDefinitionRevision],
+    ) -> StrictDefinitionRevision:
+        return self._strict_store.create_d6(
+            mutation_request_id=mutation_request_id,
+            source_yaml=source_yaml,
+            max_live_codex_jobs=max_live_codex_jobs,
+            contract=contract,
+            resolver=resolver,
+        )
+
+    def _update_d6(
+        self,
+        *,
+        definition_id: str,
+        expected_revision: int,
+        mutation_request_id: str,
+        source_yaml: str,
+        max_live_codex_jobs: int,
+        contract: object,
+        resolver: Callable[[str, int], StrictDefinitionRevision],
+    ) -> StrictDefinitionRevision:
+        return self._strict_store.update_d6(
+            definition_id=definition_id,
+            expected_revision=expected_revision,
+            mutation_request_id=mutation_request_id,
+            source_yaml=source_yaml,
+            max_live_codex_jobs=max_live_codex_jobs,
+            contract=contract,
+            resolver=resolver,
+        )
+
+    def _get_d6_exact(self, definition_id: str, revision: int) -> StrictDefinitionRevision:
+        return self._strict_store.get_d6_exact(definition_id, revision)
+
+    def revision_for_etag(
+        self,
+        definition_id: str,
+        etag: str,
+        *,
+        allow_d6_calls: bool = False,
+    ) -> int | None:
+        return self._strict_store.revision_for_etag(
+            definition_id,
+            etag,
+            allow_d6_calls=allow_d6_calls,
+        )
 
     def list(self, limit: int = 50, cursor: str | None = None) -> DefinitionPage:
         return self._strict_store.list(limit, cursor)
+
+    def list_d6(self, limit: int = 50, cursor: str | None = None) -> DefinitionPage:
+        return self._strict_store.list(limit, cursor, allow_d6_calls=True)
 
 
 def _definition_revision(saved: StrictDefinitionRevision) -> DefinitionRevision:

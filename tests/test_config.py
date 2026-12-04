@@ -828,16 +828,19 @@ def test_strict_workflow_runtime_settings_default_off_and_parse_from_toml(tmp_pa
     default = BridgeConfig.from_sources(environ={}, config_data={})
     assert default.workflow_strict_runtime_enabled is False
     assert default.workflow_strict_codex_jobs_enabled is False
+    assert default.workflow_strict_child_workflows_enabled is False
 
     config_path = tmp_path / "strict-workflow.toml"
     config_path.write_text(
-        "[workflow]\nstrict_runtime_enabled = true\nstrict_codex_jobs_enabled = false\n",
+        "[workflow]\nstrict_runtime_enabled = true\nstrict_codex_jobs_enabled = false\n"
+        "strict_child_workflows_enabled = true\n",
         encoding="utf-8",
     )
     configured = BridgeConfig.from_sources(environ={"CODEX_BRIDGE_CONFIG": str(config_path)})
 
     assert configured.workflow_strict_runtime_enabled is True
     assert configured.workflow_strict_codex_jobs_enabled is False
+    assert configured.workflow_strict_child_workflows_enabled is True
 
 
 @pytest.mark.parametrize(
@@ -845,8 +848,13 @@ def test_strict_workflow_runtime_settings_default_off_and_parse_from_toml(tmp_pa
     [
         ({"strict_runtime_enabled": "true"}, "strict_runtime_enabled"),
         ({"strict_codex_jobs_enabled": 1}, "strict_codex_jobs_enabled"),
+        ({"strict_child_workflows_enabled": 1}, "strict_child_workflows_enabled"),
         (
             {"strict_codex_jobs_enabled": True},
+            "requires workflow.strict_runtime_enabled",
+        ),
+        (
+            {"strict_child_workflows_enabled": True},
             "requires workflow.strict_runtime_enabled",
         ),
     ],
@@ -864,6 +872,7 @@ def test_strict_workflow_settings_reject_bad_types_and_invalid_dependency(
         'strict_runtime_enabled = "true"',
         "strict_runtime_enabled = 1",
         'strict_codex_jobs_enabled = "false"',
+        'strict_child_workflows_enabled = "true"',
     ],
 )
 def test_strict_workflow_settings_require_toml_booleans(tmp_path: Path, setting: str) -> None:
@@ -884,8 +893,12 @@ def test_strict_workflow_settings_validate_direct_bridge_config_construction() -
         replace(base, workflow_strict_runtime_enabled=1)
     with pytest.raises(ConfigurationError, match="workflow.strict_codex_jobs_enabled"):
         replace(base, workflow_strict_codex_jobs_enabled=1)
+    with pytest.raises(ConfigurationError, match="workflow.strict_child_workflows_enabled"):
+        replace(base, workflow_strict_child_workflows_enabled=1)
     with pytest.raises(ConfigurationError, match="requires workflow.strict_runtime_enabled"):
         replace(base, workflow_strict_codex_jobs_enabled=True)
+    with pytest.raises(ConfigurationError, match="requires workflow.strict_runtime_enabled"):
+        replace(base, workflow_strict_child_workflows_enabled=True)
 
 
 @pytest.mark.parametrize(

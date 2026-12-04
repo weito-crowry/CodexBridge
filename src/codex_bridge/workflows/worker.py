@@ -1142,6 +1142,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--workspace-root", type=Path)
     parser.add_argument("--allowed-root", action="append", default=[])
     parser.add_argument("--shutdown-file", type=Path)
+    parser.add_argument("--d6-runtime", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--strict-runtime-mode",
         choices=("isolated", "authorized_codex", "authorized_agent"),
@@ -1258,6 +1259,74 @@ def _strict_failure_reason(error: BaseException) -> str:
     return "strict_execution_uncertain"
 
 
+def _verify_d6_worker_runtime(
+    args: argparse.Namespace,
+    run_dir: Path,
+) -> tuple[Any, str, str, str | None]:
+    if os.environ.get("CODEXBRIDGE_WORKFLOW_STRICT_CHILD_WORKFLOWS_ENABLED") != "1":
+        raise OwsError("strict child Workflow runtime is not enabled")
+    try:
+        from .d6_reservation import (
+            D6AgentReservationConfigV1,
+            D6RootReservationCoordinator,
+        )
+
+        agent_enabled = os.environ.get("CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED") == "1"
+        port = args.codex_bridge_port if type(args.codex_bridge_port) is int else 1
+        agent_config = D6AgentReservationConfigV1(
+            allowed_roots=tuple(args.allowed_root),
+            port=port,
+            strict_runtime_enabled=True,
+            strict_agent_enabled=agent_enabled,
+        )
+        reserved = D6RootReservationCoordinator(
+            run_dir.parent,
+            tuple(args.allowed_root),
+        ).verify_reserved_d6(
+            run_dir.name,
+            agent_config=agent_config,
+        )
+        if reserved.context.graph_plan.requires_agent != agent_enabled:
+            raise ValueError
+        if reserved.context.graph_plan.requires_agent and (
+            type(args.codex_bridge_port) is not int
+            or not 1 <= args.codex_bridge_port <= 65535
+            or not os.environ.get(CONTROL_TOKEN_ENV)
+        ):
+            raise ValueError
+        manifest_bytes = (run_dir / "manifest.json").read_bytes()
+        manifest_json = manifest_bytes.decode("utf-8", errors="strict")
+        anchor = reserved.context.root_anchor
+        anchor_json = canonical_json(
+            {
+                "version": anchor.version,
+                "client_request_id": anchor.client_request_id,
+                "workflow_id": anchor.workflow_id,
+                "run_id": anchor.run_id,
+                "request_digest": anchor.request_digest,
+                "definition_id": anchor.definition_id,
+                "definition_revision": anchor.definition_revision,
+                "source_sha256": anchor.source_sha256,
+                "run_format_version": anchor.run_format_version,
+                "contract_version": anchor.contract_version,
+                "contract_sha256": anchor.contract_sha256,
+                "binding_digest": anchor.binding_digest,
+                "normalized_input_sha256": anchor.normalized_input_sha256,
+                "created_at": anchor.created_at,
+                "graph_sha256": anchor.graph_sha256,
+            }
+        )
+        authority_path = run_dir / "agent-authority.json"
+        authority_json = (
+            authority_path.read_bytes().decode("utf-8", errors="strict")
+            if reserved.context.graph_plan.requires_agent
+            else None
+        )
+        return reserved, manifest_json, anchor_json, authority_json
+    except Exception:
+        raise OwsError("D6 root reservation is invalid") from None
+
+
 def _strict_terminal_envelope(
     adapter: StrictWorkflowVariableRuntimeAdapter,
     *,
@@ -1307,6 +1376,64 @@ def _write_strict_terminal(run_dir: Path, envelope: dict[str, Any]) -> None:
     _write_json(path, envelope)
 
 
+def _d6_terminal_envelope(
+    reserved: Any,
+    *,
+    status: str,
+    reason_code: str | None,
+    result: Any = None,
+) -> dict[str, Any]:
+    if status not in {"succeeded", "failed", "needs_reconciliation"}:
+        raise OwsError("D6 terminal status is invalid")
+    manifest = reserved.context.manifest
+    envelope: dict[str, Any] = {
+        "format_version": 1,
+        "status": status,
+        "reason_code": reason_code,
+        "run_id": manifest.run_id,
+        "workflow_id": manifest.workflow_id,
+        "request_digest": manifest.request_digest,
+        "graph_sha256": manifest.graph_sha256,
+        "binding_identity": {
+            "definition_id": manifest.definition_id,
+            "definition_revision": manifest.definition_revision,
+            "source_sha256": manifest.source_sha256,
+            "contract_version": manifest.contract_version,
+            "contract_sha256": manifest.contract_sha256,
+            "binding_digest": manifest.binding_digest,
+            "normalized_input_sha256": manifest.normalized_input_sha256,
+        },
+    }
+    if status == "succeeded":
+        if reason_code is not None:
+            raise OwsError("D6 terminal result is invalid")
+        revision = reserved.snapshot.revision(
+            manifest.definition_id,
+            manifest.definition_revision,
+        )
+        validated = validate_output(revision.contract, result)
+        envelope["result"] = validated
+        envelope["result_sha256"] = sha256_json(validated)
+    elif result is not None or type(reason_code) is not str:
+        raise OwsError("D6 terminal failure is invalid")
+    return envelope
+
+
+def _write_d6_terminal(run_dir: Path, envelope: dict[str, Any]) -> None:
+    path = run_dir / "d6-terminal.json"
+    if _is_symlink_or_junction(path):
+        raise OwsError("D6 terminal evidence is unavailable")
+    if path.exists():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            raise OwsError("D6 terminal evidence is unavailable") from None
+        if canonical_json(existing) != canonical_json(envelope):
+            raise OwsError("D6 terminal evidence conflicts with the DBOS result")
+        return
+    _write_json(path, envelope)
+
+
 def _wait_for_strict_result(
     database_path: Path,
     workflow_id: str,
@@ -1341,11 +1468,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     worker_startup_stage(WorkerStartupStage.MAIN_RUN_DIRECTORY_VERIFICATION)
     run_dir = args.run_dir.resolve()
     strict_adapter: StrictWorkflowVariableRuntimeAdapter | None = None
+    d6_reserved: Any | None = None
+    d6_manifest_json: str | None = None
+    d6_anchor_json: str | None = None
+    d6_authority_json: str | None = None
+    d6_root_workflow: Any | None = None
     strict_execution_mode = args.strict_runtime_mode
     manifest: dict[str, Any]
     definition_text: str
     input_data: Any
-    if strict_execution_mode is not None:
+    if args.d6_runtime:
+        if strict_execution_mode is not None:
+            raise OwsError("D6 and strict v2 worker modes cannot be combined")
+        from .d6_native_executor import execute_d6_native_root_workflow
+
+        d6_root_workflow = execute_d6_native_root_workflow
+        d6_reserved, d6_manifest_json, d6_anchor_json, d6_authority_json = (
+            _verify_d6_worker_runtime(args, run_dir)
+        )
+        manifest = d6_reserved.context.manifest.to_dict()
+        definition_text = ""
+        input_data = d6_reserved.snapshot.root_input
+    elif strict_execution_mode is not None:
         strict_adapter = _strict_worker_adapter(args, run_dir)
         if strict_execution_mode in {"authorized_codex", "authorized_agent"}:
             os.environ["CODEXBRIDGE_WORKFLOW_BRIDGE_PORT"] = str(args.codex_bridge_port)
@@ -1370,15 +1514,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError as error:
             raise OwsError("--startup-file must be inside the run directory") from error
     database_path = run_dir / "dbos.sqlite"
-    control = manifest.get("control", {}) if strict_adapter is None else {}
+    control = manifest.get("control", {}) if strict_adapter is None and d6_reserved is None else {}
     if not isinstance(control, dict):
         raise OwsError("manifest control must be an object")
-    if strict_adapter is not None:
+    workflow_id: str | None = None
+    if d6_reserved is not None:
+        codex_job_live = d6_reserved.context.graph_plan.requires_agent
+        workflow_id = d6_reserved.context.manifest.workflow_id
+    elif strict_adapter is not None:
         codex_job_live = strict_execution_mode in {"authorized_codex", "authorized_agent"}
         manifest_workflow_id = strict_adapter.checkpoint_identity.get("workflow_id")
-        workflow_id: str | None = (
-            manifest_workflow_id if isinstance(manifest_workflow_id, str) else None
-        )
+        workflow_id = manifest_workflow_id if isinstance(manifest_workflow_id, str) else None
     else:
         codex_job_live = control.get("codex_job_live", False)
         if not isinstance(codex_job_live, bool):
@@ -1389,7 +1535,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise OwsError("codex-job live mode is missing from manifest control")
         manifest_workflow_id = manifest.get("workflow_id")
         workflow_id = manifest_workflow_id if isinstance(manifest_workflow_id, str) else None
-    if codex_job_live and strict_adapter is None:
+    if d6_reserved is not None:
+        if codex_job_live:
+            if not isinstance(workflow_id, str) or not workflow_id:
+                raise OwsError("D6 requires a verified workflow ID")
+            if args.workspace_root is None or args.codex_bridge_port is None:
+                raise OwsError("D6 Agent workspace and target are unavailable")
+            if os.environ.get("CODEXBRIDGE_WORKFLOW_STRICT_CHILD_WORKFLOWS_ENABLED") != "1":
+                raise OwsError("D6 runtime is not enabled")
+            if os.environ.get("CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED") != "1":
+                raise OwsError("D6 Agent runtime is not enabled")
+            if not os.environ.get(CONTROL_TOKEN_ENV):
+                raise OwsError("D6 Agent runtime requires the Bridge control token")
+    elif codex_job_live and strict_adapter is None:
         if not isinstance(workflow_id, str) or not workflow_id:
             raise OwsError("codex-job live mode requires a pre-generated workflow_id")
         if args.workspace_root is not None:
@@ -1499,7 +1657,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             heartbeat_thread.start()
             stage = "workflow_start"
             worker_startup_stage(WorkerStartupStage.MAIN_WORKFLOW_START)
-            if strict_adapter is not None:
+            if d6_reserved is not None:
+                requested_workflow_id = str(workflow_id)
+                assert d6_root_workflow is not None
+                assert d6_manifest_json is not None and d6_anchor_json is not None
+                with SetWorkflowID(requested_workflow_id):
+                    handle = DBOS.start_workflow(
+                        d6_root_workflow,
+                        str(run_dir),
+                        d6_manifest_json,
+                        d6_anchor_json,
+                        d6_authority_json,
+                    )
+                if handle.workflow_id != requested_workflow_id:
+                    raise OwsError("DBOS workflow_id differs from the D6 root manifest ID")
+            elif strict_adapter is not None:
                 requested_workflow_id = str(workflow_id)
                 with SetWorkflowID(requested_workflow_id):
                     handle = DBOS.start_workflow(
@@ -1572,6 +1744,78 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         stage = "workflow_wait"
         try:
+            if d6_reserved is not None:
+                strict_result, failure_reason = _wait_for_strict_result(
+                    database_path,
+                    workflow_id,
+                    None if codex_job_live else args.timeout_seconds,
+                    shutdown_file,
+                )
+                if failure_reason is None:
+                    try:
+                        root_revision = d6_reserved.snapshot.revision(
+                            d6_reserved.context.manifest.definition_id,
+                            d6_reserved.context.manifest.definition_revision,
+                        )
+                        strict_result = validate_output(root_revision.contract, strict_result)
+                        from .d6_child_ledger_v2 import ChildInvocationLedgerV2
+                        from .d6_tree_projection import (
+                            D6RootWorkerObservationV1,
+                            project_d6_tree_status,
+                        )
+
+                        projected = project_d6_tree_status(
+                            d6_reserved.snapshot,
+                            ChildInvocationLedgerV2(run_dir, d6_reserved.context),
+                            database_path,
+                            D6RootWorkerObservationV1(
+                                ownership_verified=True,
+                                alive=True,
+                            ),
+                            agent_authority_json=d6_authority_json,
+                        )
+                        if (
+                            projected.status != "succeeded"
+                            or projected.result is None
+                            or canonical_json(projected.result) != canonical_json(strict_result)
+                        ):
+                            failure_reason = "strict_execution_uncertain"
+                    except ContractOutputInvalid:
+                        failure_reason = "output_contract_violation"
+                    except Exception:
+                        failure_reason = "strict_execution_uncertain"
+                if failure_reason is None:
+                    terminal = _d6_terminal_envelope(
+                        d6_reserved,
+                        status="succeeded",
+                        reason_code=None,
+                        result=strict_result,
+                    )
+                else:
+                    terminal_status = (
+                        "needs_reconciliation"
+                        if failure_reason == "strict_execution_uncertain"
+                        else "failed"
+                    )
+                    terminal = _d6_terminal_envelope(
+                        d6_reserved,
+                        status=terminal_status,
+                        reason_code=failure_reason,
+                    )
+                _write_d6_terminal(run_dir, terminal)
+                append_lifecycle_event(
+                    run_dir,
+                    source="worker",
+                    event="d6_terminal_persisted",
+                    run_id=run_dir.name,
+                    workflow_id=workflow_id,
+                    launch_id=launch_id,
+                    mode=args.mode,
+                    pid=worker_identity["pid"],
+                    state=terminal["status"],
+                    reason_code=terminal.get("reason_code"),
+                )
+                return 0 if terminal["status"] == "succeeded" else 1
             if strict_adapter is not None:
                 strict_result, failure_reason = _wait_for_strict_result(
                     database_path,

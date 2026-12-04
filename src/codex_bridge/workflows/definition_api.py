@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -65,6 +65,7 @@ def create_workflow_definition_routes(
     ui_port: int,
     authorize: Callable[[Request, str | None], bool],
     ready: Callable[[], bool] | None = None,
+    enable_d6: bool = False,
 ) -> list[Route]:
     """Create authenticated, read-only/definition-mutation Control routes."""
 
@@ -81,7 +82,12 @@ def create_workflow_definition_routes(
             query = _strict_query(request, {"limit", "cursor"})
             limit = _parse_positive_query_integer(query.get("limit", "50"), maximum=100)
             cursor = query.get("cursor")
-            page = await asyncio.to_thread(repository.list, limit, cursor)
+            list_method = (
+                getattr(repository, "list_d6", repository.list)
+                if enable_d6 and _supports_d6(repository)
+                else repository.list
+            )
+            page = await asyncio.to_thread(list_method, limit, cursor)
             return _bounded_json_response(
                 {
                     "definitions": [
@@ -107,6 +113,25 @@ def create_workflow_definition_routes(
             mutation_request_id, source_yaml, profile, contract_value = _mutation_fields(
                 payload, allow_contract=True
             )
+            if enable_d6 and _source_contains_d6_call(source_yaml):
+                if contract_value is CONTRACT_MISSING or contract_value is None:
+                    raise WorkflowContractRequired("D6 definitions require a strict contract")
+                if not _supports_d6(repository):
+                    raise WorkflowContractUnavailable(
+                        "D6 workflow definition storage is unavailable"
+                    )
+                created = await asyncio.to_thread(
+                    cast(Any, repository).create_d6,
+                    mutation_request_id=mutation_request_id,
+                    source_yaml=source_yaml,
+                    max_live_codex_jobs=profile,
+                    contract=contract_value,
+                )
+                return _bounded_json_response(
+                    _revision_metadata(created, include_contract=True),
+                    status_code=201,
+                    etag=created.etag,
+                )
             create_kwargs: dict[str, Any] = {}
             if contract_value is not CONTRACT_MISSING:
                 if not _supports_contracts(repository):
@@ -156,13 +181,28 @@ def create_workflow_definition_routes(
             source_yaml, profile = _source_fields(
                 payload.get("source_yaml"), payload.get("max_live_codex_jobs")
             )
-            validation = await asyncio.to_thread(
-                validate_definition_source,
-                repository,
-                source_yaml,
-                profile,
-                contract=(payload["contract"] if "contract" in payload else CONTRACT_MISSING),
-            )
+            contract_value = payload["contract"] if "contract" in payload else CONTRACT_MISSING
+            if enable_d6 and _source_contains_d6_call(source_yaml):
+                if contract_value is CONTRACT_MISSING or contract_value is None:
+                    raise WorkflowContractRequired("D6 definitions require a strict contract")
+                if not _supports_d6(repository):
+                    raise WorkflowContractUnavailable(
+                        "D6 workflow definition validation is unavailable"
+                    )
+                validation = await asyncio.to_thread(
+                    cast(Any, repository).validate_d6,
+                    source_yaml,
+                    profile,
+                    contract=contract_value,
+                )
+            else:
+                validation = await asyncio.to_thread(
+                    validate_definition_source,
+                    repository,
+                    source_yaml,
+                    profile,
+                    contract=contract_value,
+                )
             validation_json = {
                 "valid": True,
                 "source_sha256": validation.source_sha256,
@@ -272,7 +312,8 @@ def create_workflow_definition_routes(
             return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
         try:
             _strict_query(request, set())
-            revision = await asyncio.to_thread(repository.get, request.path_params["definition_id"])
+            get_method = _definition_getter(repository, enable_d6)
+            revision = await asyncio.to_thread(get_method, request.path_params["definition_id"])
             return _bounded_json_response(
                 _revision_detail_json(revision, include_contract=True), etag=revision.etag
             )
@@ -290,8 +331,9 @@ def create_workflow_definition_routes(
         try:
             _strict_query(request, set())
             revision_number = _parse_path_revision(request.path_params["revision"])
+            get_method = _definition_getter(repository, enable_d6)
             revision = await asyncio.to_thread(
-                repository.get,
+                get_method,
                 request.path_params["definition_id"],
                 revision_number,
             )
@@ -330,12 +372,16 @@ def create_workflow_definition_routes(
             definition_id = request.path_params["definition_id"]
 
             def update_from_etag() -> DefinitionRevision:
-                expected_revision = repository.revision_for_etag(definition_id, etag)
+                expected_revision = _definition_revision_for_etag(
+                    repository, definition_id, etag, enable_d6=enable_d6
+                )
                 if expected_revision is None:
                     raise DefinitionPreconditionFailed(
                         "workflow definition revision precondition failed"
                     )
-                original = repository.get(definition_id, expected_revision)
+                original = _definition_getter(repository, enable_d6)(
+                    definition_id, expected_revision
+                )
                 if original.etag != etag:
                     raise DefinitionPreconditionFailed(
                         "workflow definition revision precondition failed"
@@ -351,13 +397,25 @@ def create_workflow_definition_routes(
                                 "workflow contract storage is unavailable"
                             ) from None
                         update_kwargs["contract"] = contract_value
-                return repository.update(
+                update_method = repository.update
+                update_d6 = enable_d6 and (
+                    _source_contains_d6_call(source_yaml) or _revision_contains_d6_call(original)
+                )
+                if update_d6:
+                    if contract_value is CONTRACT_MISSING or contract_value is None:
+                        raise WorkflowContractRequired("D6 definitions require a strict contract")
+                    if not _supports_d6(repository):
+                        raise WorkflowContractUnavailable(
+                            "D6 workflow definition storage is unavailable"
+                        )
+                    update_method = cast(Any, repository).update_d6
+                return update_method(
                     definition_id=definition_id,
                     expected_revision=expected_revision,
                     mutation_request_id=mutation_request_id,
                     source_yaml=source_yaml,
                     max_live_codex_jobs=profile,
-                    **update_kwargs,
+                    **({"contract": contract_value} if update_d6 else update_kwargs),
                 )
 
             updated = await asyncio.to_thread(update_from_etag)
@@ -389,7 +447,7 @@ def create_workflow_definition_routes(
             definition_id = request.path_params["definition_id"]
 
             def project() -> tuple[DefinitionRevision, dict[str, Any]]:
-                revision = repository.get(definition_id, revision_number)
+                revision = _definition_getter(repository, enable_d6)(definition_id, revision_number)
                 graph = project_workflow_graph(
                     revision.definition,
                     codex_job_live=True,
@@ -453,6 +511,52 @@ def create_workflow_definition_routes(
 
 async def _request_json(request: Request) -> dict[str, Any]:
     return await _json_payload(request)
+
+
+def _supports_d6(repository: WorkflowDefinitionRepository) -> bool:
+    return bool(getattr(repository, "supports_d6", False)) and all(
+        callable(getattr(repository, name, None))
+        for name in ("create_d6", "update_d6", "get_d6", "list_d6", "validate_d6")
+    )
+
+
+def _definition_getter(
+    repository: WorkflowDefinitionRepository,
+    enable_d6: bool,
+) -> Callable[..., DefinitionRevision]:
+    getter = getattr(repository, "get_d6", None)
+    if enable_d6 and callable(getter):
+        return cast(Callable[..., DefinitionRevision], getter)
+    return repository.get
+
+
+def _definition_revision_for_etag(
+    repository: WorkflowDefinitionRepository,
+    definition_id: str,
+    etag: str,
+    *,
+    enable_d6: bool,
+) -> int | None:
+    method = repository.revision_for_etag
+    if enable_d6 and _supports_d6(repository):
+        return method(definition_id, etag, allow_d6_calls=True)  # type: ignore[call-arg]
+    return method(definition_id, etag)
+
+
+def _source_contains_d6_call(source_yaml: str) -> bool:
+    try:
+        from .interpreter import parse_workflow_text
+        from .task_tree import definition_has_call_target
+
+        return definition_has_call_target(parse_workflow_text(source_yaml), "codexbridge-workflow")
+    except Exception:
+        return False
+
+
+def _revision_contains_d6_call(revision: DefinitionRevision) -> bool:
+    from .task_tree import definition_has_call_target
+
+    return definition_has_call_target(revision.definition, "codexbridge-workflow")
 
 
 def _mutation_fields(
