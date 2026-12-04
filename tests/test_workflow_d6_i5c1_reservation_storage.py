@@ -616,3 +616,62 @@ def test_agent_descendant_requires_trusted_root_authority_and_stores_no_provider
             workspace_root=str(workspace),
         )
     assert StrictWorkflowRequestStore(state_root).inspect().request_count == 1
+
+
+def test_reader_classifies_v3_only_with_matching_v2_reservation(tmp_path: Path) -> None:
+    from codex_bridge.workflows.strict_reader_gate import (
+        RunFormatVersion,
+        StrictReaderGateError,
+        classify_readonly,
+    )
+
+    state_root = tmp_path / "state"
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    _definitions, root_id = _save_pure_d6_graph(state_root)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    worker_manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(workspace),),
+        enable_isolated_strict_runtime=True,
+    )
+    service = WorkflowService(
+        worker_manager,
+        codex_bridge_port=18000,
+        enable_isolated_strict_runtime=True,
+    )
+    reserved = service._reserve_d6_root(
+        definition_id=root_id,
+        revision=1,
+        client_request_id="d6-i5c2-reader-0001",
+        input_data={},
+        workspace_root=str(workspace),
+    )
+    manifest_path = reserved.run_directory / "manifest.json"
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = reserved.context.manifest
+
+    assert (
+        classify_readonly(
+            state_root,
+            reserved.reservation.run_id,
+            manifest_bytes,
+            expected_workflow_id=manifest.workflow_id,
+            expected_request_digest=manifest.request_digest,
+        )
+        is RunFormatVersion.STRICT_V3
+    )
+
+    with sqlite3.connect(state_root / "requests.sqlite") as connection:
+        connection.execute(
+            "UPDATE workflow_request_contract_bindings SET graph_sha256 = ? WHERE run_id = ?",
+            ("0" * 64, manifest.run_id),
+        )
+    with pytest.raises(StrictReaderGateError):
+        classify_readonly(
+            state_root,
+            manifest.run_id,
+            manifest_bytes,
+            expected_workflow_id=manifest.workflow_id,
+            expected_request_digest=manifest.request_digest,
+        )

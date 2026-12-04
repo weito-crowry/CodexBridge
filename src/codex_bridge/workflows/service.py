@@ -55,8 +55,10 @@ from .strict_manifest import (
     strict_request_digest_v2,
 )
 from .strict_reader_gate import (
+    RunFormatVersion,
     StrictReaderGateError,
     _reserve_prepared_strict_run,
+    classify_readonly,
     verify_strict_reserved_readonly,
 )
 from .strict_requests import StrictWorkflowRequestError, StrictWorkflowRequestStore
@@ -124,6 +126,7 @@ class WorkflowWorkerStarter(Protocol):
         workspace_root: Path | None = None,
         max_live_codex_jobs: int = 1,
         strict_runtime: bool = False,
+        strict_child_workflows: bool = False,
         codex_bridge_port: int | None = None,
     ) -> object: ...
 
@@ -315,6 +318,7 @@ class WorkflowService:
         enable_isolated_strict_runtime: bool = False,
         enable_isolated_strict_codex_jobs: bool = False,
         enable_strict_agent: bool = False,
+        enable_strict_child_workflows: bool = False,
     ) -> None:
         if type(codex_bridge_port) is not int or not 1 <= codex_bridge_port <= 65535:
             raise ValueError("workflow CodexBridge port is invalid")
@@ -332,6 +336,10 @@ class WorkflowService:
         )
         self._enable_strict_agent = bool(
             enable_strict_agent and getattr(worker_manager, "enable_strict_agent", False)
+        )
+        self._enable_strict_child_workflows = bool(
+            enable_strict_child_workflows
+            and getattr(worker_manager, "enable_strict_child_workflows", False)
         )
         self._start_lock = asyncio.Lock()
 
@@ -472,12 +480,48 @@ class WorkflowService:
         legacy_null_input_as_empty: bool = False,
     ) -> WorkflowSnapshot:
         """Start one explicitly selected immutable definition revision."""
-        try:
-            saved = await asyncio.to_thread(repository.get, definition_id, revision)
-        except DefinitionRepositoryUnavailable:
-            if bool(getattr(repository, "supports_contracts", False)):
-                raise WorkflowContractUnavailable() from None
-            raise
+        if self._enable_strict_child_workflows and bool(getattr(repository, "supports_d6", False)):
+            get_d6 = getattr(repository, "get_d6", None)
+            if callable(get_d6):
+                try:
+                    d6_candidate = await asyncio.to_thread(get_d6, definition_id, revision)
+                except DefinitionRepositoryUnavailable:
+                    if bool(getattr(repository, "supports_contracts", False)):
+                        raise WorkflowContractUnavailable() from None
+                    raise
+                if definition_has_call_target(
+                    getattr(d6_candidate, "definition", None), "codexbridge-workflow"
+                ):
+                    if not self._enable_isolated_strict_runtime:
+                        raise WorkflowServiceUnavailable(
+                            "strict child Workflow runtime is not available"
+                        )
+                    prepared_d6 = await asyncio.to_thread(
+                        self._prepare_strict_saved_run,
+                        d6_candidate,
+                        client_request_id,
+                        input_data,
+                        workspace_root,
+                    )
+                    return await self._admit_d6_saved_run(
+                        prepared_d6,
+                        client_request_id=client_request_id,
+                    )
+                saved = d6_candidate
+            else:
+                try:
+                    saved = await asyncio.to_thread(repository.get, definition_id, revision)
+                except DefinitionRepositoryUnavailable:
+                    if bool(getattr(repository, "supports_contracts", False)):
+                        raise WorkflowContractUnavailable() from None
+                    raise
+        else:
+            try:
+                saved = await asyncio.to_thread(repository.get, definition_id, revision)
+            except DefinitionRepositoryUnavailable:
+                if bool(getattr(repository, "supports_contracts", False)):
+                    raise WorkflowContractUnavailable() from None
+                raise
         strict_claim = (
             getattr(saved, "contract_version", None) is not None
             or getattr(saved, "is_strict", False)
@@ -752,6 +796,261 @@ class WorkflowService:
             client_request_id=client_request_id,
             agent_config=agent_config,
         )
+
+    async def _admit_d6_saved_run(
+        self,
+        prepared: _PreparedStrictSavedRun,
+        *,
+        client_request_id: str,
+    ) -> WorkflowSnapshot:
+        if not self._enable_strict_child_workflows:
+            raise WorkflowServiceUnavailable("strict child Workflow runtime is not available")
+        missing = await asyncio.to_thread(missing_workflow_dependencies)
+        if missing:
+            raise WorkflowServiceUnavailable("workflow dependencies are unavailable")
+        try:
+            request_info = await asyncio.to_thread(
+                StrictWorkflowRequestStore(self._state_root).inspect
+            )
+        except (StrictWorkflowRequestError, OSError, sqlite3.Error, ValueError):
+            raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
+        if request_info.user_version != 2:
+            raise WorkflowServiceUnavailable("strict child Workflow request schema v2 is required")
+
+        async with self._start_lock:
+            try:
+                existing = await asyncio.to_thread(
+                    _find_request_base,
+                    self._state_root,
+                    client_request_id,
+                )
+            except (OSError, sqlite3.Error, ValueError, WorkflowServiceUnavailable):
+                raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
+            if existing is not None:
+                if not await asyncio.to_thread(
+                    _strict_request_candidate, self._state_root, existing.run_id
+                ):
+                    raise WorkflowRequestConflict(
+                        "request ID is already bound to a different workflow mode"
+                    )
+                try:
+                    # Full v3 request, graph, and snapshot identity are compared by
+                    # the repository coordinator before the existing row is reused.
+                    reserved = await asyncio.to_thread(
+                        self._reserve_d6_root,
+                        definition_id=prepared.definition_id,
+                        revision=prepared.revision,
+                        client_request_id=client_request_id,
+                        input_data=prepared.normalized_input,
+                        workspace_root=prepared.workspace_root,
+                    )
+                except Exception as error:
+                    from .d6_reservation import D6ReservationConflict
+
+                    if isinstance(error, D6ReservationConflict):
+                        raise WorkflowRequestConflict(
+                            "request ID is already bound to different workflow content"
+                        ) from None
+                    raise WorkflowReconciliationRequired(
+                        _invalid_strict_snapshot(existing)
+                    ) from None
+                if not reserved.replayed:
+                    raise WorkflowReconciliationRequired(
+                        _invalid_strict_snapshot(existing)
+                    ) from None
+                if existing.state == "queued":
+                    await self._transition_strict_state(
+                        existing,
+                        "failed_to_start",
+                        verification=reserved,
+                    )
+                    return await self._snapshot_for_row(
+                        existing,
+                        forced_state="failed_to_start",
+                    )
+                inspection = await asyncio.to_thread(
+                    _inspect_run,
+                    self._state_root,
+                    existing,
+                    allowed_roots=self._allowed_roots,
+                    worker_status=self._worker_status_for_run(existing.run_id),
+                )
+                snapshot = _snapshot_from_inspection(existing, inspection)
+                if inspection.status == "needs_reconciliation":
+                    raise WorkflowReconciliationRequired(snapshot)
+                return snapshot
+
+            try:
+                await asyncio.to_thread(
+                    _assert_strict_admission_capacity,
+                    self._state_root,
+                    prepared.workspace_root,
+                    self._allowed_roots,
+                )
+            except WorkflowConcurrencyConflict:
+                raise
+            except Exception:
+                raise WorkflowServiceUnavailable(
+                    "workflow admission state is unavailable"
+                ) from None
+
+            try:
+                reserved = await asyncio.to_thread(
+                    self._reserve_d6_root,
+                    definition_id=prepared.definition_id,
+                    revision=prepared.revision,
+                    client_request_id=client_request_id,
+                    input_data=prepared.normalized_input,
+                    workspace_root=prepared.workspace_root,
+                )
+            except Exception as error:
+                from .d6_reservation import (
+                    D6ReservationConflict,
+                    D6ReservationError,
+                    D6ReservationNeedsReconciliation,
+                )
+
+                if isinstance(error, D6ReservationConflict):
+                    raise WorkflowRequestConflict(
+                        "request ID is already bound to different workflow content"
+                    ) from None
+                if isinstance(error, D6ReservationNeedsReconciliation):
+                    existing_row = await asyncio.to_thread(
+                        _find_request_base,
+                        self._state_root,
+                        client_request_id,
+                    )
+                    if existing_row is not None:
+                        raise WorkflowReconciliationRequired(
+                            _invalid_strict_snapshot(existing_row)
+                        ) from None
+                    raise WorkflowServiceUnavailable(
+                        "D6 workflow reservation requires reconciliation"
+                    ) from None
+                if isinstance(error, D6ReservationError):
+                    raise WorkflowContractUnavailable() from None
+                raise WorkflowServiceUnavailable("D6 workflow reservation is unavailable") from None
+            if reserved.replayed:
+                existing_row = await asyncio.to_thread(
+                    _find_request_base,
+                    self._state_root,
+                    client_request_id,
+                )
+                if existing_row is None:
+                    raise WorkflowServiceUnavailable(
+                        "D6 workflow reservation requires reconciliation"
+                    ) from None
+                raise WorkflowReconciliationRequired(
+                    _invalid_strict_snapshot(existing_row)
+                ) from None
+            try:
+                row = await asyncio.to_thread(
+                    _find_request_base,
+                    self._state_root,
+                    client_request_id,
+                )
+            except Exception:
+                raise WorkflowReconciliationRequired(_invalid_d6_snapshot(reserved)) from None
+            if (
+                row is None
+                or row.run_id != reserved.reservation.run_id
+                or row.workflow_id != reserved.reservation.workflow_id
+                or row.request_digest != reserved.reservation.request_digest
+            ):
+                raise WorkflowReconciliationRequired(_invalid_d6_snapshot(reserved)) from None
+
+            append_lifecycle_event(
+                reserved.run_directory,
+                source="bridge",
+                event="request_reserved",
+                run_id=row.run_id,
+                workflow_id=row.workflow_id,
+                request_digest=row.request_digest,
+            )
+            try:
+                await self._transition_strict_state(
+                    row,
+                    "starting",
+                    verification=reserved,
+                )
+                await self._worker_manager.start_worker(
+                    reserved.run_directory,
+                    mode="start",
+                    workspace_root=Path(reserved.context.manifest.workspace_root),
+                    max_live_codex_jobs=reserved.context.manifest.max_live_codex_jobs,
+                    strict_runtime=True,
+                    strict_child_workflows=True,
+                    codex_bridge_port=self._codex_bridge_port,
+                )
+            except WorkflowManagerError as error:
+                await self._transition_strict_state(
+                    row,
+                    "failed_to_start",
+                    verification=reserved,
+                )
+                append_lifecycle_event(
+                    reserved.run_directory,
+                    source="bridge",
+                    event="request_start_failed",
+                    run_id=row.run_id,
+                    workflow_id=row.workflow_id,
+                    state="failed_to_start",
+                    reason_code="manager_start_failed",
+                    exception_class=type(error).__name__,
+                )
+                raise WorkflowStartFailed(
+                    await self._snapshot_for_row(row, forced_state="failed_to_start")
+                ) from None
+            except BaseException as error:
+                await asyncio.shield(
+                    self._transition_strict_state(
+                        row,
+                        "needs_reconciliation",
+                        verification=reserved,
+                    )
+                )
+                append_lifecycle_event(
+                    reserved.run_directory,
+                    source="bridge",
+                    event="request_start_failed",
+                    run_id=row.run_id,
+                    workflow_id=row.workflow_id,
+                    state="needs_reconciliation",
+                    reason_code="unexpected_start_failure",
+                    exception_class=type(error).__name__,
+                )
+                raise WorkflowReconciliationRequired(
+                    await self._snapshot_for_row(row, forced_state="needs_reconciliation")
+                ) from None
+
+            inspection = await self._wait_for_worker_start(
+                row,
+                accept_starting_timeout=True,
+            )
+            if inspection.status in {"starting", "running", "succeeded", "failed"}:
+                await self._transition_strict_state(
+                    row,
+                    inspection.status,
+                    verification=reserved,
+                )
+                return await self._snapshot_for_row(row)
+            if inspection.status == "failed_to_start":
+                await self._transition_strict_state(
+                    row,
+                    "failed_to_start",
+                    verification=reserved,
+                )
+                raise WorkflowStartFailed(
+                    await self._snapshot_for_row(row, forced_state="failed_to_start")
+                )
+            await self._transition_strict_state(
+                row,
+                "needs_reconciliation",
+                verification=reserved,
+            )
+            raise WorkflowReconciliationRequired(
+                await self._snapshot_for_row(row, forced_state="needs_reconciliation")
+            )
 
     async def _admit_strict_saved_run(
         self,
@@ -2234,6 +2533,23 @@ def _verified_active_workspace(
     try:
         run_dir = _validated_run_directory(state_root, row.run_id)
         manifest_bytes = _read_regular_file(run_dir / "manifest.json", limit=32 * 1024)
+        manifest_claim = _strict_json(manifest_bytes)
+        if isinstance(manifest_claim, dict) and manifest_claim.get("run_format_version") == 3:
+            run_format = classify_readonly(
+                state_root,
+                row.run_id,
+                manifest_bytes,
+                expected_workflow_id=row.workflow_id,
+                expected_request_digest=row.request_digest,
+            )
+            if run_format is not RunFormatVersion.STRICT_V3:
+                raise ValueError("D6 workflow binding is invalid")
+            from .d6_reservation import D6RootReservationCoordinator
+
+            reserved = D6RootReservationCoordinator(state_root, allowed_roots).verify_reserved_d6(
+                row.run_id, historical_readonly=True
+            )
+            return Path(reserved.context.manifest.workspace_root)
         strict_verification = verify_strict_reserved_readonly(
             state_root,
             row.run_id,
@@ -2474,6 +2790,15 @@ def _inspect_run(
         strict_candidate = b'"run_format_version"' in manifest_bytes or (
             isinstance(manifest_claim, dict) and "run_format_version" in manifest_claim
         )
+        if isinstance(manifest_claim, dict) and manifest_claim.get("run_format_version") == 3:
+            return _inspect_d6_reserved_run(
+                state_root,
+                run_dir,
+                row,
+                manifest_bytes,
+                updated_at=base_updated,
+                worker_status=worker_status,
+            )
         strict_verification = verify_strict_reserved_readonly(
             state_root,
             row.run_id,
@@ -2778,6 +3103,369 @@ def _inspect_run(
     return _RunInspection(
         "needs_reconciliation", worker_state, job_id, thread_id, None, base_updated
     )
+
+
+def _inspect_d6_reserved_run(
+    state_root: Path,
+    run_dir: Path,
+    row: _RequestRow,
+    manifest_bytes: bytes,
+    *,
+    updated_at: str,
+    worker_status: WorkflowWorkerStatus | None,
+) -> _RunInspection:
+    """Project v3 roots from their reservation, native tree, and worker terminal."""
+    from .d6_child_ledger_v2 import ChildInvocationLedgerV2
+    from .d6_reservation import D6RootReservationCoordinator
+    from .d6_tree_projection import project_d6_tree_status
+
+    metadata = _StrictRunMetadata(
+        run_format_version=3,
+        reason_code="strict_execution_uncertain",
+    )
+    max_live_codex_jobs = 1
+
+    def reconciliation(
+        worker_state: str = "unknown",
+        *,
+        reason_code: str = "strict_execution_uncertain",
+        timestamp: str = updated_at,
+    ) -> _RunInspection:
+        return _RunInspection(
+            "needs_reconciliation",
+            worker_state,
+            None,
+            None,
+            None,
+            timestamp,
+            max_live_codex_jobs=max_live_codex_jobs,
+            _strict_verified=True,
+            _strict_candidate=True,
+            _strict_metadata=replace(metadata, reason_code=reason_code),
+        )
+
+    try:
+        run_format = classify_readonly(
+            state_root,
+            row.run_id,
+            manifest_bytes,
+            expected_workflow_id=row.workflow_id,
+            expected_request_digest=row.request_digest,
+        )
+        if run_format is not RunFormatVersion.STRICT_V3:
+            return reconciliation(reason_code="run_integrity_invalid")
+        reserved = D6RootReservationCoordinator(state_root, ()).verify_reserved_d6(
+            row.run_id, historical_readonly=True
+        )
+        manifest = reserved.context.manifest
+        max_live_codex_jobs = manifest.max_live_codex_jobs
+        if (
+            manifest.workflow_id != row.workflow_id
+            or manifest.run_id != row.run_id
+            or manifest.request_digest != row.request_digest
+        ):
+            return reconciliation(reason_code="run_integrity_invalid")
+        metadata = _StrictRunMetadata(
+            run_format_version=3,
+            contract_version=manifest.contract_version,
+            contract_sha256=manifest.contract_sha256,
+            binding_digest=manifest.binding_digest,
+            reason_code="strict_execution_uncertain",
+        )
+
+        worker_state = "not_started"
+        status_path = run_dir / "worker-entry-status.json"
+        entry_status: dict[str, Any] | None = None
+        if status_path.exists() or status_path.is_symlink():
+            entry_status = _strict_json(_read_regular_file(status_path, limit=4096))
+            if (
+                type(entry_status) is not dict
+                or set(entry_status) != {"state", "exit_code", "error_code"}
+                or entry_status.get("state") not in {"running", "completed", "failed"}
+                or (
+                    entry_status.get("exit_code") is not None
+                    and type(entry_status.get("exit_code")) is not int
+                )
+                or (
+                    entry_status.get("error_code") is not None
+                    and type(entry_status.get("error_code")) is not str
+                )
+            ):
+                return reconciliation()
+            worker_state = str(entry_status["state"])
+            updated_at = _latest_file_time(updated_at, status_path)
+
+        worker_observation = _d6_root_worker_observation(
+            run_dir,
+            row,
+            worker_status,
+        )
+        ledger = ChildInvocationLedgerV2(run_dir, reserved.context)
+        authority_path = run_dir / "agent-authority.json"
+        authority_json = (
+            _read_regular_file(authority_path, limit=16 * 1024).decode("utf-8", errors="strict")
+            if authority_path.exists() or authority_path.is_symlink()
+            else None
+        )
+        projection = project_d6_tree_status(
+            reserved.snapshot,
+            ledger,
+            run_dir / "dbos.sqlite",
+            worker_observation,
+            agent_authority_json=authority_json,
+        )
+        terminal_path = run_dir / "d6-terminal.json"
+        terminal: dict[str, Any] | None = None
+        if terminal_path.exists() or terminal_path.is_symlink():
+            terminal = _strict_json(_read_regular_file(terminal_path, limit=_MAX_RESULT_BYTES))
+            if type(terminal) is not dict:
+                return reconciliation(worker_state)
+            manifest = reserved.context.manifest
+            binding_identity = {
+                "definition_id": manifest.definition_id,
+                "definition_revision": manifest.definition_revision,
+                "source_sha256": manifest.source_sha256,
+                "contract_version": manifest.contract_version,
+                "contract_sha256": manifest.contract_sha256,
+                "binding_digest": manifest.binding_digest,
+                "normalized_input_sha256": manifest.normalized_input_sha256,
+            }
+            terminal_status = terminal.get("status")
+            expected_keys = {
+                "format_version",
+                "status",
+                "reason_code",
+                "run_id",
+                "workflow_id",
+                "request_digest",
+                "graph_sha256",
+                "binding_identity",
+            }
+            expected_keys |= (
+                {"result", "result_sha256"} if terminal_status == "succeeded" else set()
+            )
+            if (
+                set(terminal) != expected_keys
+                or type(terminal.get("format_version")) is not int
+                or terminal["format_version"] != 1
+                or terminal_status not in {"succeeded", "failed", "needs_reconciliation"}
+                or terminal.get("run_id") != row.run_id
+                or terminal.get("workflow_id") != row.workflow_id
+                or terminal.get("request_digest") != manifest.request_digest
+                or terminal.get("graph_sha256") != manifest.graph_sha256
+                or canonical_json(terminal.get("binding_identity"))
+                != canonical_json(binding_identity)
+            ):
+                return reconciliation(worker_state)
+            updated_at = _latest_file_time(updated_at, terminal_path)
+
+        if terminal is None:
+            if projection.status in {"starting", "running"}:
+                if (
+                    worker_observation.alive is True
+                    and entry_status is None
+                    and projection.status == "starting"
+                ) or (
+                    worker_observation.alive is True
+                    and entry_status is not None
+                    and entry_status["state"] == "running"
+                    and entry_status["exit_code"] is None
+                    and entry_status["error_code"] is None
+                ):
+                    return _RunInspection(
+                        projection.status,
+                        worker_state,
+                        None,
+                        None,
+                        None,
+                        updated_at,
+                        max_live_codex_jobs=max_live_codex_jobs,
+                        _strict_verified=True,
+                        _strict_candidate=True,
+                        _strict_metadata=replace(metadata, reason_code=None),
+                    )
+                return reconciliation(worker_state)
+            if projection.status == "failed" and worker_observation.alive is True:
+                if entry_status is not None and entry_status.get("state") == "running":
+                    return _RunInspection(
+                        "running",
+                        worker_state,
+                        None,
+                        None,
+                        None,
+                        updated_at,
+                        max_live_codex_jobs=max_live_codex_jobs,
+                        _strict_verified=True,
+                        _strict_candidate=True,
+                        _strict_metadata=replace(metadata, reason_code=None),
+                    )
+            return reconciliation(worker_state)
+
+        terminal_status = terminal["status"]
+        if terminal_status == "succeeded":
+            if projection.status != "succeeded" or type(projection.result) is not dict:
+                return reconciliation(worker_state)
+            from .contracts import CompiledContract
+
+            root_revision = reserved.snapshot.revision(
+                manifest.definition_id,
+                manifest.definition_revision,
+            )
+            if type(root_revision.contract) is not CompiledContract:
+                return reconciliation(worker_state)
+            result = validate_output(
+                root_revision.contract,
+                terminal["result"],
+            )
+            if (
+                canonical_json(result) != canonical_json(terminal["result"])
+                or canonical_json(result) != canonical_json(projection.result)
+                or terminal.get("result_sha256") != sha256_json(result)
+            ):
+                return reconciliation(worker_state)
+            if (
+                entry_status is not None
+                and entry_status.get("state") == "running"
+                and entry_status.get("exit_code") is None
+                and entry_status.get("error_code") is None
+                and (
+                    worker_observation.alive is True
+                    or (
+                        _is_live_worker_status(worker_status, row.run_id)
+                        and worker_status is not None
+                        and worker_status.workflow_id == row.workflow_id
+                    )
+                )
+            ):
+                return _RunInspection(
+                    "running",
+                    worker_state,
+                    None,
+                    None,
+                    None,
+                    updated_at,
+                    max_live_codex_jobs=max_live_codex_jobs,
+                    _strict_verified=True,
+                    _strict_candidate=True,
+                    _strict_metadata=replace(metadata, reason_code=None),
+                )
+            if (
+                entry_status is None
+                or entry_status.get("state") != "completed"
+                or entry_status.get("exit_code") != 0
+                or entry_status.get("error_code") is not None
+            ):
+                return reconciliation(worker_state)
+            envelope = {
+                "workflow_id": row.workflow_id,
+                "run_id": row.run_id,
+                "status": "succeeded",
+                "result": result,
+                "run_format_version": 3,
+                "contract_version": manifest.contract_version,
+                "contract_sha256": manifest.contract_sha256,
+                "binding_digest": manifest.binding_digest,
+            }
+            return _RunInspection(
+                "succeeded",
+                worker_state,
+                None,
+                None,
+                envelope,
+                updated_at,
+                max_live_codex_jobs=max_live_codex_jobs,
+                _strict_verified=True,
+                _strict_candidate=True,
+                _strict_metadata=replace(metadata, reason_code=None),
+            )
+
+        reason_code = terminal.get("reason_code")
+        if type(reason_code) is not str or reason_code not in _STRICT_TERMINAL_REASON_CODES:
+            return reconciliation(worker_state)
+        if terminal_status == "needs_reconciliation" or reason_code == "strict_execution_uncertain":
+            return reconciliation(worker_state, reason_code="strict_execution_uncertain")
+        if (
+            terminal_status == "failed"
+            and projection.status == "failed"
+            and entry_status is not None
+            and entry_status.get("state") == "failed"
+            and entry_status.get("exit_code") == 1
+            and entry_status.get("error_code") == "worker_exit_nonzero"
+        ):
+            return _RunInspection(
+                "failed",
+                worker_state,
+                None,
+                None,
+                None,
+                updated_at,
+                max_live_codex_jobs=max_live_codex_jobs,
+                _strict_verified=True,
+                _strict_candidate=True,
+                _strict_metadata=replace(metadata, reason_code=reason_code),
+            )
+        return reconciliation(worker_state)
+    except Exception:
+        return reconciliation("unknown", reason_code="run_integrity_invalid")
+
+
+def _d6_root_worker_observation(
+    run_dir: Path,
+    row: _RequestRow,
+    worker_status: WorkflowWorkerStatus | None,
+) -> Any:
+    from .d6_tree_projection import D6RootWorkerObservationV1
+
+    if (
+        not _is_live_worker_status(worker_status, row.run_id)
+        or worker_status is None
+        or worker_status.workflow_id != row.workflow_id
+    ):
+        return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    try:
+        for name, expected_mode in (
+            ("start-worker.json", "start"),
+            ("recovery-worker.json", "recover"),
+        ):
+            path = run_dir / name
+            if not path.exists() and not path.is_symlink():
+                continue
+            if _is_symlink_or_junction(path):
+                return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+            value = _strict_json(_read_regular_file(path, limit=32 * 1024))
+            if (
+                type(value) is not dict
+                or value.get("mode") != expected_mode
+                or value.get("run_dir") != str(run_dir)
+                or value.get("workflow_id") != row.workflow_id
+                or type(value.get("pid")) is not int
+                or type(value.get("parent_pid")) is not int
+                or type(value.get("creation_time_100ns")) is not int
+                or type(value.get("image_path")) is not str
+            ):
+                return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+            candidates.append((path.stat().st_mtime_ns, value))
+        if candidates:
+            _, latest = max(candidates, key=lambda item: item[0])
+            if latest["parent_pid"] != worker_status.pid:
+                return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+            from .process_identity import get_process_identity
+
+            actual = get_process_identity(latest["pid"])
+            alive = bool(
+                actual is not None
+                and actual["active"] is True
+                and actual["parent_pid"] == worker_status.pid
+                and actual["creation_time_100ns"] == latest["creation_time_100ns"]
+                and type(actual["image_path"]) is str
+                and os.path.normcase(actual["image_path"]) == os.path.normcase(latest["image_path"])
+            )
+            if not alive:
+                return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+    except Exception:
+        return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+    return D6RootWorkerObservationV1(ownership_verified=True, alive=True)
 
 
 def _two_job_task_identities(definition: Any) -> tuple[str, str]:
@@ -4509,6 +5197,27 @@ def _strict_reconciliation_snapshot(
     )
 
 
+def _invalid_d6_snapshot(reserved: Any) -> WorkflowSnapshot:
+    manifest = reserved.context.manifest
+    return WorkflowSnapshot(
+        workflow_id=manifest.workflow_id,
+        run_id=manifest.run_id,
+        status="needs_reconciliation",
+        created_at=manifest.created_at,
+        updated_at=manifest.created_at,
+        worker_state="unknown",
+        terminal=False,
+        max_live_codex_jobs=manifest.max_live_codex_jobs,
+        _strict_metadata=_StrictRunMetadata(
+            run_format_version=3,
+            contract_version=manifest.contract_version,
+            contract_sha256=manifest.contract_sha256,
+            binding_digest=manifest.binding_digest,
+            reason_code="run_integrity_invalid",
+        ),
+    )
+
+
 def _invalid_strict_snapshot(row: _RequestRow) -> WorkflowSnapshot:
     return WorkflowSnapshot(
         workflow_id=row.workflow_id,
@@ -4594,11 +5303,14 @@ def _strict_binding_claim(state_root: Path, run_id: str) -> bool:
 
             _check_legacy_v0_metadata(connection, allow_missing_request_sources=True)
             return False
-        if user_version[0] != 1:
+        if user_version[0] not in {1, 2}:
             return True
-        from .strict_requests import _check_v1_database
+        from .strict_requests import _check_request_database, _check_v1_database
 
-        _check_v1_database(connection)
+        if user_version[0] == 1:
+            _check_v1_database(connection)
+        else:
+            _check_request_database(connection)
         binding = connection.execute(
             "SELECT 1 FROM workflow_request_contract_bindings WHERE run_id = ?",
             (run_id,),

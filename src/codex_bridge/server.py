@@ -206,6 +206,7 @@ def build_runtime(
         enable_isolated_strict_runtime=config.workflow_strict_runtime_enabled,
         enable_isolated_strict_codex_jobs=config.workflow_strict_codex_jobs_enabled,
         enable_strict_agent=config.workflow_strict_agent_enabled,
+        enable_strict_child_workflows=config.workflow_strict_child_workflows_enabled,
     )
     workflow_definitions = select_workflow_definition_repository(workflow_manager.state_root)
     workflow_service = WorkflowService(
@@ -214,6 +215,7 @@ def build_runtime(
         enable_isolated_strict_runtime=config.workflow_strict_runtime_enabled,
         enable_isolated_strict_codex_jobs=config.workflow_strict_codex_jobs_enabled,
         enable_strict_agent=config.workflow_strict_agent_enabled,
+        enable_strict_child_workflows=config.workflow_strict_child_workflows_enabled,
     )
     ui_server = LocalUiServer(
         create_ui_app(

@@ -280,7 +280,7 @@ def _write_legacy_manifest(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["start", "recover"])
-@pytest.mark.parametrize("version", [2, 1, 3, True, None])
+@pytest.mark.parametrize("version", [2, 1, 4, True, None])
 async def test_manager_rejects_every_explicit_run_format_before_config_or_spawn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -588,7 +588,7 @@ def test_task_and_event_projection_reject_strict_or_invalid_run_sources_without_
         manifest.pop("run_format_version")
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     elif invalid_case == "unknown-version":
-        manifest["run_format_version"] = 3
+        manifest["run_format_version"] = 4
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     elif invalid_case == "missing-binding":
         with sqlite3.connect(requests_database) as connection:

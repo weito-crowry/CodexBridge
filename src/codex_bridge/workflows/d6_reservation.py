@@ -392,8 +392,14 @@ class D6RootReservationCoordinator:
         run_id: str,
         *,
         agent_config: D6AgentReservationConfigV1 | None = None,
+        historical_readonly: bool = False,
     ) -> D6ReservedRootV1:
-        """Freshly verify the global v3 row and all root-local C1 bindings."""
+        """Freshly verify the global v3 row and all root-local C1 bindings.
+
+        ``historical_readonly`` verifies the saved authority artifact as bound
+        evidence only. It is suitable for status projection and never grants
+        permission to start or recover a worker.
+        """
         try:
             if type(run_id) is not str or _RUN_ID.fullmatch(run_id) is None:
                 raise D6ReservationError()
@@ -421,7 +427,10 @@ class D6RootReservationCoordinator:
             )
             context = snapshot.context
             self._verify_reservation_matches_manifest(reservation, manifest)
-            self._validate_workspace(manifest.workspace_root, state_root)
+            if historical_readonly:
+                self._validate_recorded_workspace(manifest.workspace_root, state_root)
+            else:
+                self._validate_workspace(manifest.workspace_root, state_root)
             input_value = snapshot.root_input
             input_bytes = canonical_json(input_value).encode("utf-8", errors="strict")
             if (
@@ -431,7 +440,11 @@ class D6RootReservationCoordinator:
                 raise D6ReservationError()
             self._verify_root_variable_store(run_directory, manifest)
             ChildInvocationLedgerV2(run_directory, context).verify_root_binding_readonly()
-            authority_json = self._read_authority_artifact(snapshot, agent_config)
+            authority_json = self._read_authority_artifact(
+                snapshot,
+                agent_config,
+                require_current_config=not historical_readonly,
+            )
             verify_d6_root_agent_ledger_v1(snapshot, authority_json)
             return D6ReservedRootV1(
                 reservation=reservation,
@@ -513,6 +526,27 @@ class D6RootReservationCoordinator:
             raise D6ReservationError() from None
 
     @staticmethod
+    def _validate_recorded_workspace(workspace_root: object, state_root: Path) -> str:
+        if type(workspace_root) is not str:
+            raise D6ReservationError()
+        try:
+            workspace = Path(workspace_root)
+            if not workspace.is_absolute() or os.path.normcase(
+                os.fspath(workspace.resolve(strict=False))
+            ) != os.path.normcase(workspace_root):
+                raise D6ReservationError()
+            state = state_root.resolve(strict=True)
+            if (
+                os.path.normcase(os.fspath(state)) == os.path.normcase(workspace_root)
+                or state.is_relative_to(workspace)
+                or workspace.is_relative_to(state)
+            ):
+                raise D6ReservationError()
+            return workspace_root
+        except (OSError, ValueError):
+            raise D6ReservationError() from None
+
+    @staticmethod
     def _verify_agent_admission(
         plan: ChildWorkflowGraphPlan,
         config: D6AgentReservationConfigV1 | None,
@@ -559,6 +593,8 @@ class D6RootReservationCoordinator:
         self,
         snapshot: D6VerifiedPinnedSnapshotV1,
         config: D6AgentReservationConfigV1 | None,
+        *,
+        require_current_config: bool = True,
     ) -> str | None:
         run_directory = snapshot.directory.parent
         context = snapshot.context
@@ -572,24 +608,25 @@ class D6RootReservationCoordinator:
             ):
                 raise D6ReservationError()
             return None
-        self._verify_agent_admission(context.graph_plan, config)
-        if config is None:
-            raise D6ReservationError()
         payload = _read_regular_file(authority_path, 16 * 1024)
         digest_payload = _read_regular_file(digest_path, 128)
         digest = hashlib.sha256(payload).hexdigest()
         if digest_payload != (digest + "\n").encode("ascii"):
             raise D6ReservationError()
         authority_json = payload.decode("utf-8", errors="strict")
-        expected = create_d6_agent_authority_v1(
-            manifest,
-            allowed_roots=config.allowed_roots,
-            port=config.port,
-        )
-        if authority_json != expected.to_json():
-            raise D6ReservationError()
         if verify_d6_agent_authority_v1(snapshot, authority_json) is None:
             raise D6ReservationError()
+        if require_current_config:
+            self._verify_agent_admission(context.graph_plan, config)
+            if config is None:
+                raise D6ReservationError()
+            expected = create_d6_agent_authority_v1(
+                manifest,
+                allowed_roots=config.allowed_roots,
+                port=config.port,
+            )
+            if authority_json != expected.to_json():
+                raise D6ReservationError()
         return authority_json
 
     def _initialize_root_variable_store(

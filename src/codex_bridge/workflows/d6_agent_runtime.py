@@ -97,6 +97,19 @@ class D6OwnedAgentHandleV1:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class D6OwnedAgentInventoryV1:
+    handles: tuple[D6OwnedAgentHandleV1, ...] = field(repr=False)
+    uncertain_execution_ids: tuple[str, ...] = field(repr=False)
+
+    @property
+    def complete(self) -> bool:
+        return not self.uncertain_execution_ids
+
+    def __repr__(self) -> str:
+        return f"D6OwnedAgentInventoryV1(handles={len(self.handles)}, complete={self.complete})"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _AgentScope:
     execution_id: str = field(repr=False)
     workflow_id: str = field(repr=False)
@@ -428,6 +441,8 @@ def run_d6_agent_action_v1(
         if d5_plan is not None:
             if not _valid_d5_agent_vector(d5_plan, node_pointer, vector):
                 raise D6AgentRuntimeError()
+        elif len(vector) != _ordinary_for_depth(scope.revision.definition, node_pointer):
+            raise D6AgentRuntimeError()
         invocation_id = scope.ledger.invocation_id_for(node_pointer, vector)
         step_digest = sha256_json(
             {
@@ -611,17 +626,35 @@ def list_d6_owned_agent_handles_v1(
     child_ledger: ChildInvocationLedgerV1,
     authority_json: str,
 ) -> tuple[D6OwnedAgentHandleV1, ...]:
+    inventory = inspect_d6_owned_agent_handles_v1(snapshot, child_ledger, authority_json)
+    if not inventory.complete:
+        raise D6AgentRuntimeError()
+    return inventory.handles
+
+
+def inspect_d6_owned_agent_handles_v1(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    child_ledger: ChildInvocationLedgerV1,
+    authority_json: str,
+) -> D6OwnedAgentInventoryV1:
+    """Read known owned handles while reporting uncertain scopes independently."""
     try:
         authority = verify_d6_agent_authority_v1(snapshot, authority_json)
         if authority is None:
             raise D6AgentRuntimeError()
         manifest = snapshot.context.manifest
+        uncertain: list[str] = []
+        records: tuple[Any, ...] = ()
+        try:
+            records = child_ledger.read_tree_snapshot().records
+        except Exception:
+            uncertain.append("child-tree")
         scopes: list[tuple[ChildInvocationBindingV1 | None, str, str]] = [
             (None, manifest.run_id, manifest.workflow_id)
         ]
         scopes.extend(
             (record.binding, record.binding.child_execution_id, record.binding.child_workflow_id)
-            for record in child_ledger.read_tree_snapshot().records
+            for record in records
         )
         output: list[D6OwnedAgentHandleV1] = []
         seen: set[tuple[str, str]] = set()
@@ -636,12 +669,29 @@ def list_d6_owned_agent_handles_v1(
             )
             if not _has_agent(revision):
                 continue
-            scope = _verify_existing_scope(snapshot, authority_json, binding)
-            _verify_scope_records(scope)
+            if binding is not None:
+                directory = _scope_directory_for_inventory(snapshot, binding)
+                database = directory / "agent_invocations.sqlite"
+                if not database.exists() and not database.is_symlink():
+                    evidence = _workflow_has_agent_evidence(
+                        snapshot.directory.parent / "dbos.sqlite",
+                        workflow_id,
+                    )
+                    if evidence is False:
+                        continue
+                    uncertain.append(execution_id)
+                    continue
+            try:
+                scope = _verify_existing_scope(snapshot, authority_json, binding)
+                _verify_scope_records(scope, allow_active=True)
+            except Exception:
+                uncertain.append(execution_id)
+                continue
             for handle in _all_owned_handles(scope.ledger):
                 key = (handle.target_identity_sha256, handle.handle_sha256)
                 if key in seen:
-                    raise D6AgentRuntimeError()
+                    uncertain.append(execution_id)
+                    continue
                 seen.add(key)
                 output.append(
                     D6OwnedAgentHandleV1(
@@ -652,11 +702,77 @@ def list_d6_owned_agent_handles_v1(
                         handle.handle,
                     )
                 )
-        return tuple(output)
+        return D6OwnedAgentInventoryV1(
+            handles=tuple(output),
+            uncertain_execution_ids=tuple(dict.fromkeys(uncertain)),
+        )
     except D6AgentRuntimeError:
         raise
     except Exception:
         raise D6AgentRuntimeError() from None
+
+
+def _scope_directory_for_inventory(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    binding: ChildInvocationBindingV1,
+) -> Path:
+    root = snapshot.directory.parent
+    children = root / "children"
+    directory = children / binding.child_execution_id
+    if (
+        _is_symlink_or_junction(root)
+        or _is_symlink_or_junction(children)
+        or _is_symlink_or_junction(directory)
+    ):
+        raise D6AgentRuntimeError()
+    if children.exists() and not children.is_dir():
+        raise D6AgentRuntimeError()
+    if directory.exists() and (
+        not directory.is_dir()
+        or directory.resolve(strict=True).parent != children.resolve(strict=True)
+    ):
+        raise D6AgentRuntimeError()
+    return directory
+
+
+def _workflow_has_agent_evidence(database: Path, workflow_id: str) -> bool | None:
+    import sqlite3
+
+    if _is_symlink_or_junction(database):
+        return None
+    if not database.exists():
+        return False
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(database.resolve(strict=True).as_uri() + "?mode=ro", uri=True)
+        connection.execute("PRAGMA query_only=ON")
+        tables = {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        if "workflow_status" not in tables:
+            return None
+        row = connection.execute(
+            "SELECT 1 FROM workflow_status WHERE workflow_uuid=? LIMIT 1",
+            (workflow_id,),
+        ).fetchone()
+        if row is not None:
+            return True
+        if "operation_outputs" not in tables:
+            return None
+        columns = {item[1] for item in connection.execute("PRAGMA table_info(operation_outputs)")}
+        if "child_workflow_id" not in columns:
+            return None
+        row = connection.execute(
+            "SELECT 1 FROM operation_outputs WHERE child_workflow_id=? LIMIT 1",
+            (workflow_id,),
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return None
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 @cache
@@ -741,6 +857,8 @@ def _prepare_request_step_body(
                 )
 
             plan_digest = _plan_digest(plan)
+        elif len(iteration_vector) != _ordinary_for_depth(scope.revision.definition, node_pointer):
+            raise D6AgentRuntimeError()
         request_json, error_code = _prepare_agent_request_payload(
             task_spec.get("with"),
             scope.registry,
@@ -859,7 +977,11 @@ def _verify_scope_records(scope: _AgentScope, *, allow_active: bool = False) -> 
                     plan.is_d5_revision
                     and not _valid_d5_agent_vector(plan, record.node_pointer, vector)
                 )
-                or (not plan.is_d5_revision and vector)
+                or (
+                    not plan.is_d5_revision
+                    and len(vector)
+                    != _ordinary_for_depth(scope.revision.definition, record.node_pointer)
+                )
             ):
                 raise D6AgentRuntimeError()
             request = record.request
@@ -1002,6 +1124,36 @@ def _valid_d5_agent_vector(
     )
 
 
+def _ordinary_for_depth(definition: dict[str, Any], node_pointer: str) -> int:
+    tasks = definition.get("do")
+    if type(tasks) is not list:
+        raise D6AgentRuntimeError()
+
+    def find(task_list: list[Any], pointer: str, depth: int) -> int | None:
+        for index, task_item in enumerate(task_list):
+            if type(task_item) is not dict or len(task_item) != 1:
+                raise D6AgentRuntimeError()
+            task_name, task_spec = next(iter(task_item.items()))
+            if type(task_name) is not str or type(task_spec) is not dict:
+                raise D6AgentRuntimeError()
+            escaped_name = task_name.replace("~", "~0").replace("/", "~1")
+            current = f"{pointer}/{index}/{escaped_name}"
+            if current == node_pointer:
+                return depth
+            nested = task_spec.get("do")
+            if type(nested) is list:
+                nested_depth = depth + 1 if "for" in task_spec else depth
+                result = find(nested, f"{current}/do", nested_depth)
+                if result is not None:
+                    return result
+        return None
+
+    depth = find(tasks, "/do", 0)
+    if depth is None:
+        raise D6AgentRuntimeError()
+    return depth
+
+
 def _read_child_record(
     snapshot: D6VerifiedPinnedSnapshotV1,
     binding: ChildInvocationBindingV1,
@@ -1085,8 +1237,10 @@ __all__ = [
     "D6AgentAuthorityV1",
     "D6AgentRuntimeError",
     "D6OwnedAgentHandleV1",
+    "D6OwnedAgentInventoryV1",
     "create_d6_agent_authority_v1",
     "d6_child_agent_request_digest_v1",
+    "inspect_d6_owned_agent_handles_v1",
     "list_d6_owned_agent_handles_v1",
     "open_d6_agent_scope_v1",
     "run_d6_agent_action_v1",

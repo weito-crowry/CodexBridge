@@ -49,6 +49,7 @@ _SCHEMA: dict[str, dict[str, type[object]]] = {
         "strict_runtime_enabled": bool,
         "strict_codex_jobs_enabled": bool,
         "strict_agent_enabled": bool,
+        "strict_child_workflows_enabled": bool,
     },
     "mcp_events": {
         "enabled": bool,

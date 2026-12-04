@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 from ..paths import AllowedPathPolicy, PathPolicyError
 from ..runtime_mode import WORKFLOW_WORKER_FLAG
@@ -71,6 +71,7 @@ class WorkflowWorkerStatus:
     pid: int | None
     returncode: int | None
     error: str | None = None
+    workflow_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +137,7 @@ class WorkflowWorkerManager:
         enable_isolated_strict_runtime: bool = False,
         enable_isolated_strict_codex_jobs: bool = False,
         enable_strict_agent: bool = False,
+        enable_strict_child_workflows: bool = False,
     ) -> None:
         if not 0.05 <= graceful_shutdown_seconds <= 30:
             raise ValueError("workflow worker shutdown wait must be from 0.05 to 30 seconds")
@@ -150,6 +152,7 @@ class WorkflowWorkerManager:
         self.enable_isolated_strict_runtime = bool(enable_isolated_strict_runtime)
         self._enable_isolated_strict_codex_jobs = bool(enable_isolated_strict_codex_jobs)
         self.enable_strict_agent = bool(enable_strict_agent)
+        self.enable_strict_child_workflows = bool(enable_strict_child_workflows)
         self._accepting = True
         self._lifecycle_lock = asyncio.Lock()
         self._shutdown_report: WorkflowShutdownReport | None = None
@@ -189,6 +192,7 @@ class WorkflowWorkerManager:
         workspace_root: Path | None = None,
         max_live_codex_jobs: int = 1,
         strict_runtime: bool = False,
+        strict_child_workflows: bool = False,
         codex_bridge_port: int | None = None,
     ) -> WorkflowWorkerHandle:
         diagnostic = current_startup_diagnostic()
@@ -205,11 +209,46 @@ class WorkflowWorkerManager:
                 current = self._records.get(run_id)
                 if current is not None and current.state == "running":
                     raise WorkflowManagerError("a worker is already running for this workflow run")
-                manifest = self._read_manifest(canonical_run_dir)
+                manifest = self._read_manifest(canonical_run_dir, verify_d6=False)
                 strict_verification: StrictWorkflowSnapshotVerification | None = None
+                d6_verification: Any | None = None
                 strict_execution_mode: str | None = None
                 strict_agent_enabled = False
-                if manifest.get("run_format_version") == 2:
+                if manifest.get("run_format_version") == 3:
+                    if (
+                        not strict_runtime
+                        or not strict_child_workflows
+                        or not self.enable_isolated_strict_runtime
+                        or not self.enable_strict_child_workflows
+                    ):
+                        raise WorkflowManagerError("strict child Workflow runtime is not supported")
+                    d6_verification = self._verify_d6_run(
+                        canonical_run_dir,
+                        historical_readonly=False,
+                        codex_bridge_port=codex_bridge_port,
+                    )
+                    plan = d6_verification.context.graph_plan
+                    manifest_value = d6_verification.context.manifest
+                    has_agents = plan.requires_agent
+                    declared_jobs = manifest_value.max_live_codex_jobs
+                    if max_live_codex_jobs != declared_jobs:
+                        raise WorkflowManagerError("worker job limit does not match the manifest")
+                    if has_agents:
+                        if (
+                            declared_jobs != 1
+                            or not self.enable_strict_agent
+                            or not self._control_token
+                            or type(codex_bridge_port) is not int
+                            or not 1 <= codex_bridge_port <= 65535
+                        ):
+                            raise WorkflowManagerError("strict Agent runtime is not available")
+                        self._validate_d6_agent_targets(d6_verification, codex_bridge_port)
+                        live = True
+                        strict_agent_enabled = True
+                    else:
+                        live = False
+                    strict_execution_mode = "d6"
+                elif manifest.get("run_format_version") == 2:
                     if not strict_runtime or not self.enable_isolated_strict_runtime:
                         raise WorkflowManagerError("strict workflow runtime is not supported")
                     strict_verification = self._verify_strict_run(canonical_run_dir)
@@ -298,6 +337,14 @@ class WorkflowWorkerManager:
                         raise WorkflowManagerError(
                             "strict workspace does not match the verified manifest"
                         )
+                if d6_verification is not None:
+                    expected_workspace = Path(d6_verification.context.manifest.workspace_root)
+                    if canonical_workspace is None or os.path.normcase(
+                        os.fspath(canonical_workspace)
+                    ) != os.path.normcase(os.fspath(expected_workspace)):
+                        raise WorkflowManagerError(
+                            "strict workspace does not match the verified manifest"
+                        )
                 if live and not self._control_token:
                     raise WorkflowManagerError("live codex-job requires the Bridge control token")
                 if diagnostic is not None:
@@ -316,7 +363,22 @@ class WorkflowWorkerManager:
                     "allowed_roots": list(self.allowed_roots),
                     "shutdown_file": shutdown_file.name,
                 }
-                if strict_execution_mode is not None:
+                if strict_execution_mode == "d6":
+                    worker_config = {
+                        "version": 3,
+                        "mode": mode,
+                        "workspace_root": (
+                            None if canonical_workspace is None else str(canonical_workspace)
+                        ),
+                        "allowed_roots": list(self.allowed_roots),
+                        "shutdown_file": shutdown_file.name,
+                        "strict_runtime": True,
+                        "strict_child_workflows": True,
+                        "execution_mode": "d6",
+                        "strict_agent_enabled": strict_agent_enabled,
+                        "codex_bridge_port": codex_bridge_port if live else None,
+                    }
+                elif strict_execution_mode is not None:
                     worker_config = {
                         "version": 2,
                         "mode": mode,
@@ -358,6 +420,11 @@ class WorkflowWorkerManager:
                 elif strict_execution_mode == "authorized_agent":
                     environment["CODEXBRIDGE_WORKFLOW_BRIDGE_PORT"] = str(codex_bridge_port)
                     environment["CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED"] = "1"
+                elif strict_execution_mode == "d6":
+                    environment["CODEXBRIDGE_WORKFLOW_STRICT_CHILD_WORKFLOWS_ENABLED"] = "1"
+                    if strict_agent_enabled:
+                        environment["CODEXBRIDGE_WORKFLOW_BRIDGE_PORT"] = str(codex_bridge_port)
+                        environment["CODEXBRIDGE_WORKFLOW_STRICT_AGENT_ENABLED"] = "1"
                 if diagnostic is not None:
                     diagnostic.mark_worker_spawned(None)
                 append_lifecycle_event(
@@ -467,6 +534,7 @@ class WorkflowWorkerManager:
             pid=None if process is None else process.pid,
             returncode=returncode,
             error=record.error,
+            workflow_id=record.workflow_id,
         )
 
     async def shutdown(self) -> WorkflowShutdownReport:
@@ -641,6 +709,10 @@ class WorkflowWorkerManager:
             turns: set[tuple[str, str]]
             try:
                 persisted_manifest = self._read_manifest(run_dir)
+                if persisted_manifest.get("run_format_version") == 3:
+                    # D6 Agent ownership is inventoried from its verified root/child ledgers below.
+                    # D6 intentionally does not create the legacy codex_jobs.sqlite database.
+                    continue
                 if persisted_manifest.get("run_format_version") == 2:
                     verification = self._verify_strict_run(run_dir)
                     pinned = verification._definition
@@ -752,7 +824,12 @@ class WorkflowWorkerManager:
             )
         return canonical
 
-    def _read_manifest(self, run_dir: Path) -> dict[str, object]:
+    def _read_manifest(
+        self,
+        run_dir: Path,
+        *,
+        verify_d6: bool = True,
+    ) -> dict[str, object]:
         manifest_path = run_dir / "manifest.json"
         if manifest_path.is_symlink() or not manifest_path.is_file():
             raise WorkflowManagerError("workflow run manifest is unavailable")
@@ -767,8 +844,32 @@ class WorkflowWorkerManager:
         if not isinstance(value, dict):
             raise WorkflowManagerError("workflow run manifest must be an object")
         if "run_format_version" in value:
-            if type(value.get("run_format_version")) is not int or value["run_format_version"] != 2:
+            run_format_version = value.get("run_format_version")
+            if type(run_format_version) is not int or run_format_version not in {2, 3}:
                 raise WorkflowManagerError("workflow run format is unsupported")
+            if run_format_version == 3:
+                try:
+                    from .d6_child_bindings import parse_d6_root_manifest_v3
+
+                    manifest = parse_d6_root_manifest_v3(manifest_bytes)
+                    run_format = classify_readonly(
+                        run_dir.parent,
+                        run_dir.name,
+                        manifest_bytes,
+                        expected_workflow_id=manifest.workflow_id,
+                        expected_request_digest=manifest.request_digest,
+                    )
+                    if run_format is not RunFormatVersion.STRICT_V3:
+                        raise ValueError
+                    if verify_d6:
+                        verified = self._verify_d6_run(
+                            run_dir,
+                            historical_readonly=True,
+                        )
+                        return cast(dict[str, object], verified.context.manifest.to_dict())
+                    return manifest.to_dict()
+                except Exception:
+                    raise WorkflowManagerError("workflow request binding is invalid") from None
             workflow_id = value.get("workflow_id")
             request_digest = value.get("request_digest")
             if type(workflow_id) is not str or type(request_digest) is not str:
@@ -838,6 +939,65 @@ class WorkflowWorkerManager:
             return verification
         except Exception:
             raise WorkflowManagerError("workflow request binding is invalid") from None
+
+    def _verify_d6_run(
+        self,
+        run_dir: Path,
+        *,
+        historical_readonly: bool,
+        codex_bridge_port: int | None = None,
+    ) -> Any:
+        try:
+            from .d6_reservation import (
+                D6AgentReservationConfigV1,
+                D6RootReservationCoordinator,
+            )
+
+            agent_config = None
+            if not historical_readonly:
+                agent_config = D6AgentReservationConfigV1(
+                    allowed_roots=self.allowed_roots,
+                    port=(self._valid_bridge_port(codex_bridge_port)),
+                    strict_runtime_enabled=self.enable_isolated_strict_runtime,
+                    strict_agent_enabled=self.enable_strict_agent,
+                )
+            coordinator = D6RootReservationCoordinator(
+                self.state_root,
+                self.allowed_roots,
+            )
+            return coordinator.verify_reserved_d6(
+                run_dir.name,
+                agent_config=agent_config,
+                historical_readonly=historical_readonly,
+            )
+        except Exception:
+            raise WorkflowManagerError("D6 root reservation is invalid") from None
+
+    @staticmethod
+    def _valid_bridge_port(port: int | None) -> int:
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise WorkflowManagerError("D6 Agent target configuration is invalid")
+        return port
+
+    def _validate_d6_agent_targets(self, reserved: Any, port: int) -> None:
+        try:
+            from .agent_runtime import build_codex_agent_runtime, validate_pinned_agent_definition
+            from .task_tree import definition_has_call_target
+
+            _provider, registry, _context = build_codex_agent_runtime(
+                port=port,
+                allowed_roots=self.allowed_roots,
+                workspace_root=reserved.context.manifest.workspace_root,
+            )
+            for node in reserved.context.graph_plan.nodes:
+                revision = reserved.snapshot.revision(node.definition_id, node.revision)
+                if definition_has_call_target(
+                    revision.definition,
+                    "codexbridge-agent",
+                ):
+                    validate_pinned_agent_definition(revision.definition, registry)
+        except Exception:
+            raise WorkflowManagerError("D6 Agent target or pinned definition is invalid") from None
 
     def _validate_workspace(
         self,
@@ -1001,6 +1161,65 @@ def _persisted_reserved_strict_agent_turns(
                     ):
                         raise ValueError
                     manifest_bytes = manifest_path.read_bytes()
+                    try:
+                        manifest_claim = json.loads(
+                            manifest_bytes,
+                            object_pairs_hook=_unique_json_object,
+                        )
+                    except Exception:
+                        complete = False
+                        continue
+                    if (
+                        type(manifest_claim) is dict
+                        and manifest_claim.get("run_format_version") == 3
+                    ):
+                        from .d6_agent_runtime import inspect_d6_owned_agent_handles_v1
+                        from .d6_child_ledger_v2 import ChildInvocationLedgerV2
+                        from .d6_reservation import D6RootReservationCoordinator
+
+                        try:
+                            run_format = classify_readonly(
+                                canonical_root,
+                                run_id,
+                                manifest_bytes,
+                                expected_workflow_id=workflow_id,
+                                expected_request_digest=request_digest,
+                            )
+                            if run_format is not RunFormatVersion.STRICT_V3:
+                                raise ValueError
+                            reserved = D6RootReservationCoordinator(
+                                canonical_root,
+                                allowed_roots,
+                            ).verify_reserved_d6(
+                                run_id,
+                                historical_readonly=True,
+                            )
+                            if not reserved.context.graph_plan.requires_agent:
+                                continue
+                            authority_path = run_dir / "agent-authority.json"
+                            if authority_path.is_symlink() or not authority_path.is_file():
+                                raise ValueError
+                            authority_json = authority_path.read_text(encoding="utf-8")
+                            inventory = inspect_d6_owned_agent_handles_v1(
+                                reserved.snapshot,
+                                ChildInvocationLedgerV2(run_dir, reserved.context),
+                                authority_json,
+                            )
+                            if not inventory.complete:
+                                complete = False
+                            for d6_owned in inventory.handles:
+                                d6_handle = d6_owned.handle
+                                if (
+                                    set(d6_handle) != {"thread_id", "turn_id"}
+                                    or type(d6_handle.get("thread_id")) is not str
+                                    or type(d6_handle.get("turn_id")) is not str
+                                ):
+                                    complete = False
+                                    continue
+                                turns.add((d6_handle["thread_id"], d6_handle["turn_id"]))
+                        except Exception:
+                            complete = False
+                        continue
                     verification = verify_strict_reserved_readonly(
                         canonical_root,
                         run_id,
@@ -1176,6 +1395,36 @@ def _persisted_live_run_directories(
                 complete = False
                 continue
             manifest_bytes = manifest_path.read_bytes()
+            manifest_claim = json.loads(
+                manifest_bytes,
+                object_pairs_hook=_unique_json_object,
+            )
+            if (
+                type(manifest_claim) is dict
+                and type(manifest_claim.get("run_format_version")) is int
+                and manifest_claim.get("run_format_version") == 3
+            ):
+                run_format = classify_readonly(
+                    canonical_root,
+                    run_id,
+                    manifest_bytes,
+                    expected_workflow_id=workflow_id,
+                    expected_request_digest=request_digest,
+                )
+                if run_format is not RunFormatVersion.STRICT_V3:
+                    complete = False
+                    continue
+                from .d6_reservation import D6RootReservationCoordinator
+
+                D6RootReservationCoordinator(
+                    canonical_root,
+                    allowed_roots,
+                ).verify_reserved_d6(
+                    run_id,
+                    historical_readonly=True,
+                )
+                persisted.append(resolved)
+                continue
             verification = verify_strict_reserved_readonly(
                 canonical_root,
                 run_id,

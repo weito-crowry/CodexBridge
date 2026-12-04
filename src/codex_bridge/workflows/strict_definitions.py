@@ -968,7 +968,13 @@ class StrictWorkflowDefinitionStore:
         if not plan.edges:
             raise DefinitionInvalid("D6 save requires at least one pinned child reference")
 
-    def get(self, definition_id: str, revision: int | None = None) -> StrictDefinitionRevision:
+    def get(
+        self,
+        definition_id: str,
+        revision: int | None = None,
+        *,
+        allow_d6_calls: bool = False,
+    ) -> StrictDefinitionRevision:
         canonical_id = _validate_definition_id(definition_id)
         if revision is not None:
             _validate_revision(revision)
@@ -993,6 +999,7 @@ class StrictWorkflowDefinitionStore:
                 connection,
                 revision_row,
                 contract_values=self._contract_values(contract_row),
+                allow_d6_calls=allow_d6_calls,
             )
 
     def get_d6_exact(self, definition_id: str, revision: int) -> StrictDefinitionRevision:
@@ -1130,7 +1137,13 @@ class StrictWorkflowDefinitionStore:
             raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
         return result
 
-    def revision_for_etag(self, definition_id: str, etag: str) -> int | None:
+    def revision_for_etag(
+        self,
+        definition_id: str,
+        etag: str,
+        *,
+        allow_d6_calls: bool = False,
+    ) -> int | None:
         """Resolve a recorded v1/v2 strong ETag through verified immutable rows."""
         canonical_id = _validate_definition_id(definition_id)
         if not isinstance(etag, str) or not (
@@ -1167,12 +1180,23 @@ class StrictWorkflowDefinitionStore:
             if len(revisions) != 1:
                 raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
             revision = next(iter(revisions))
-            resolved = self._get_revision(connection, canonical_id, revision)
+            resolved = self._get_revision(
+                connection,
+                canonical_id,
+                revision,
+                allow_d6_calls=allow_d6_calls,
+            )
             if resolved.etag != etag:
                 raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
             return revision
 
-    def list(self, limit: int = 50, cursor: str | None = None) -> DefinitionPage:
+    def list(
+        self,
+        limit: int = 50,
+        cursor: str | None = None,
+        *,
+        allow_d6_calls: bool = False,
+    ) -> DefinitionPage:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise DefinitionInvalid("workflow definition list limit is invalid")
         after = _decode_cursor(cursor)
@@ -1242,7 +1266,10 @@ class StrictWorkflowDefinitionStore:
                     )
                     try:
                         revision = self._revision_from_row(
-                            connection, row, contract_values=contract_values
+                            connection,
+                            row,
+                            contract_values=contract_values,
+                            allow_d6_calls=allow_d6_calls,
                         )
                     except DefinitionRepositoryUnavailable:
                         # Hide a valid D6 caller from the pre-C2 repository surface,
@@ -1254,6 +1281,11 @@ class StrictWorkflowDefinitionStore:
                             allow_d6_calls=True,
                         )
                         continue
+                    if allow_d6_calls:
+                        from .task_tree import definition_has_call_target
+
+                        if definition_has_call_target(revision.definition, "codexbridge-workflow"):
+                            self._validate_d6_graph(revision, self.get_d6_exact)
                     document = revision.definition.get("document")
                     document_name = document.get("name") if isinstance(document, dict) else None
                     created_at = row["definition_created_at"]
