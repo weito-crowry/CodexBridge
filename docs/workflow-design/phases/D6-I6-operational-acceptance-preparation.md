@@ -221,9 +221,14 @@ finally {
 - 原因はD6 repository getterがexact revisionとpinned graphを検証した後、graph APIが通常`project_workflow_graph`を呼び、通常validatorが`codexbridge-workflow`を拒否することでした。修正では認証・repository getter・revision/ETag・response schemaを維持し、D6有効かつD6対応repositoryから取得したchild-call revisionだけに専用の内部graph projectionを使用します。内部経路もstrict contract付き`_validate_workflow_for_d6`を実行し、`codex_job_live=False`を維持します。通常projector/default validatorは引き続きD6 callを拒否し、graph schema version 1と親revision内のcall node/pointer/scope/edgeをそのまま返します。
 - 回帰テストはtemp strict repositoryへI6 pure/Agent recipeを保存し、認証済みexact/latest pure graphとAgent graphを検証します。pinned child UUID/revision/input、D5 loop scope、node pointer、schema/ETagを確認し、unauthorized・D6 flag off・通常projectorを拒否します。GET前後のdefinitions row件数をread-only比較し、request DB/runを作らないことも確認します。
 - 運用保存済みpure revisionは新コードの`repository.get_d6`と同じ内部projectorでread-onlyに再検証でき、schema 1・11 task nodes・2 scopes・15 edges・child call 1件（`/do/2/repair-loop/do/1/repair-child`）を得ました。これは稼働BridgeのHTTP routeが更新された証拠ではありません。Bridgeはこの修正を含むdevへ統合・再起動後に、同じ保存revisionのexact/latest graph GETを再確認します。
-- 次の実機操作は、ChatGPTレビューとdev統合・通常のBridge再起動後、既存pure runのgraph GETをread-onlyで確認し、未実施の同一request replayを1回だけ行い、その後に承認済みAgent recipeを開始する順です。新しいpure runや不明なstartの再送は行いません。Agent試験は1 root run内の既定3 invocationです。
+- 当時の次操作候補（graph GET、同一request replay）は後続のpure再受入で完了しました。pure runを再作成する必要はありません。Agent受入は別の新規recipe revision/requestで行います。
 - `tests/test_workflow_graph.py tests/test_workflow_definition_api.py tests/test_workflow_d6_i1a_child_graph.py tests/test_workflow_d6_i5c1_reservation_storage.py tests/test_workflow_d6_i6_graph_api.py`: **63 passed in 61.70s**。`tests/test_python_module_size.py`: **24 passed in 3.11s**。Ruff check/format、`mypy src`（179 source files）、compileallも成功しました。
 - `scripts/check_python_module_size.py --check`は45件の既存over-budget/baseline違反を報告してexit 1（未変更の既存module/script/test）。変更したPythonファイルはRuffとmodule-size testを通過しています。このcheckのrepo-wide違反は今回の限定修正では変更していません。
+
+## 2026-12-05 I6 pure再受入完了
+
+- PR #237統合後の稼働Bridgeに対し、保存済みpure graph exact/latest GETはHTTP 200でした。同一request `87823047e7354481883360ded3e0dd59`のreplayはHTTP 202を返し、既存run `run-c3a3882ecb0b46cd9f5ba0c687329371`とworkflow `d662528f-28b9-4842-be67-d6efc55d74fa`に一致しました。追加run/child/dispatchはなく、artifactも照合済みです。
+- pure受入を完了とし、再実行・再replayはしません。以降のI6作業はAgent recipeの修正を新しいchild/root revisionと新規requestで検証する範囲です。
 
 ## 2026-12-05 I6 Agent recipe mapping修正
 
