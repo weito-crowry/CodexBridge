@@ -410,6 +410,11 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             assert any(
                 item["workflow_id"] == workflow_id for item in listed_runs.json()["workflows"]
             )
+            no_agent_invocations = await client.get(
+                f"{_WORKFLOWS}/{workflow_id}/agent-invocations",
+                headers=_authorized(),
+            )
+            assert no_agent_invocations.status_code == 404, no_agent_invocations.text
             assert replay.status_code == 202
             assert replay.json()["run_id"] == run_id
             assert len([p for p in state_root.iterdir() if p.name.startswith("run-")]) == 1

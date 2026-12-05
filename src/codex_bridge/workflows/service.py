@@ -17,7 +17,12 @@ from typing import Any, Literal, Protocol
 
 from ..paths import AllowedPathPolicy, PathPolicyError
 from .agent_contracts import AgentResult, DispatchReceipt
-from .agent_ledger import AgentInvocationLedger, AgentLedgerIntegrityError
+from .agent_ledger import (
+    AgentInvocationLedger,
+    AgentLedgerIntegrityError,
+    _sqlite_timestamp,
+    _validate_invocation_id,
+)
 from .agent_runtime import (
     build_codex_agent_runtime,
     inspect_agent_ledger_binding,
@@ -305,6 +310,7 @@ class _RunInspection:
     _strict_verified: bool = False
     _strict_candidate: bool = False
     _strict_metadata: _StrictRunMetadata | None = None
+    _d6_agent_invocations: tuple[Any, ...] | None = field(default=None, repr=False, compare=False)
 
 
 class WorkflowService:
@@ -1673,23 +1679,28 @@ class WorkflowService:
             raise WorkflowRequestError("Agent invocation limit is invalid")
         normalized = _normalize_workflow_id(workflow_id)
         try:
-            row, ledger = await asyncio.to_thread(
+            lookup = await asyncio.to_thread(_find_workflow, self._state_root, normalized)
+            if lookup is None:
+                raise WorkflowNotFoundError("workflow was not found")
+            row, ledger, inspection = await asyncio.to_thread(
                 _open_readonly_agent_ledger_for_workflow,
                 self._state_root,
                 self._allowed_roots,
                 normalized,
-            )
-            inspection = await asyncio.to_thread(
-                _inspect_run,
-                self._state_root,
-                row,
-                allowed_roots=self._allowed_roots,
-                worker_status=self._worker_status_for_run(row.run_id),
+                worker_status=self._worker_status_for_run(lookup.run_id),
             )
             snapshot = _snapshot_from_inspection(row, inspection)
             if inspection.status == "needs_reconciliation":
                 raise WorkflowReconciliationRequired(snapshot)
-            records = await asyncio.to_thread(ledger.list_invocations, limit=limit, after=after)
+            if ledger is None:
+                verified_records = inspection._d6_agent_invocations
+                if verified_records is None:
+                    raise WorkflowNotFoundError(
+                        "Agent invocations are not available for this workflow"
+                    )
+                records = _page_verified_agent_invocations(verified_records, limit, after)
+            else:
+                records = await asyncio.to_thread(ledger.list_invocations, limit=limit, after=after)
             return {
                 "invocations": [_agent_invocation_json(record) for record in records],
                 "limit": limit,
@@ -1709,23 +1720,33 @@ class WorkflowService:
             raise WorkflowRequestError("Agent invocation ID is invalid")
         normalized = _normalize_workflow_id(workflow_id)
         try:
-            row, ledger = await asyncio.to_thread(
+            lookup = await asyncio.to_thread(_find_workflow, self._state_root, normalized)
+            if lookup is None:
+                raise WorkflowNotFoundError("workflow was not found")
+            row, ledger, inspection = await asyncio.to_thread(
                 _open_readonly_agent_ledger_for_workflow,
                 self._state_root,
                 self._allowed_roots,
                 normalized,
-            )
-            inspection = await asyncio.to_thread(
-                _inspect_run,
-                self._state_root,
-                row,
-                allowed_roots=self._allowed_roots,
-                worker_status=self._worker_status_for_run(row.run_id),
+                worker_status=self._worker_status_for_run(lookup.run_id),
             )
             snapshot = _snapshot_from_inspection(row, inspection)
             if inspection.status == "needs_reconciliation":
                 raise WorkflowReconciliationRequired(snapshot)
-            record = await asyncio.to_thread(ledger.get_invocation, invocation_id)
+            if ledger is None:
+                verified_records = inspection._d6_agent_invocations
+                if verified_records is None:
+                    raise WorkflowNotFoundError(
+                        "Agent invocations are not available for this workflow"
+                    )
+                record = next(
+                    (item for item in verified_records if item.invocation_id == invocation_id),
+                    None,
+                )
+                if record is None:
+                    raise WorkflowNotFoundError("Agent invocation was not found")
+            else:
+                record = await asyncio.to_thread(ledger.get_invocation, invocation_id)
             return _agent_invocation_json(record, include_digest=True)
         except (WorkflowNotFoundError, WorkflowReconciliationRequired, WorkflowRequestError):
             raise
@@ -3372,6 +3393,7 @@ def _inspect_d6_reserved_run(
                         _strict_verified=True,
                         _strict_candidate=True,
                         _strict_metadata=replace(metadata, reason_code=None),
+                        _d6_agent_invocations=projection.agent_invocations,
                     )
                 return reconciliation(worker_state)
             if projection.status == "failed" and worker_observation.alive is True:
@@ -3387,6 +3409,7 @@ def _inspect_d6_reserved_run(
                         _strict_verified=True,
                         _strict_candidate=True,
                         _strict_metadata=replace(metadata, reason_code=None),
+                        _d6_agent_invocations=projection.agent_invocations,
                     )
             return reconciliation(worker_state)
 
@@ -3444,6 +3467,7 @@ def _inspect_d6_reserved_run(
                         _strict_verified=True,
                         _strict_candidate=True,
                         _strict_metadata=replace(metadata, reason_code=None),
+                        _d6_agent_invocations=projection.agent_invocations,
                     )
             if (
                 entry_status is None
@@ -3473,6 +3497,7 @@ def _inspect_d6_reserved_run(
                 _strict_verified=True,
                 _strict_candidate=True,
                 _strict_metadata=replace(metadata, reason_code=None),
+                _d6_agent_invocations=projection.agent_invocations,
             )
 
         reason_code = terminal.get("reason_code")
@@ -3499,6 +3524,7 @@ def _inspect_d6_reserved_run(
                 _strict_verified=True,
                 _strict_candidate=True,
                 _strict_metadata=replace(metadata, reason_code=reason_code),
+                _d6_agent_invocations=projection.agent_invocations,
             )
         return reconciliation(worker_state)
     except Exception:
@@ -4567,14 +4593,28 @@ def _open_readonly_agent_ledger_for_workflow(
     state_root: Path,
     allowed_roots: tuple[str, ...],
     workflow_id: str,
-) -> tuple[_RequestRow, AgentInvocationLedger]:
+    *,
+    worker_status: WorkflowWorkerStatus | None,
+) -> tuple[_RequestRow, AgentInvocationLedger | None, _RunInspection]:
     row = _find_workflow(state_root, workflow_id)
     if row is None:
         raise WorkflowNotFoundError("workflow was not found")
     run_dir = _validated_run_directory(state_root, row.run_id)
-    inspection = _inspect_run(state_root, row, allowed_roots=allowed_roots)
+    inspection = _inspect_run(
+        state_root,
+        row,
+        allowed_roots=allowed_roots,
+        worker_status=worker_status,
+    )
     if inspection.status == "needs_reconciliation":
         raise WorkflowReconciliationRequired(_snapshot_from_inspection(row, inspection))
+    if (
+        inspection._strict_metadata is not None
+        and inspection._strict_metadata.run_format_version == 3
+    ):
+        if inspection._d6_agent_invocations is None:
+            raise WorkflowNotFoundError("Agent invocations are not available for this workflow")
+        return row, None, inspection
     manifest_path = run_dir / "manifest.json"
     manifest_bytes = _read_regular_file(manifest_path, limit=32 * 1024)
     verification = verify_strict_reserved_readonly(
@@ -4594,7 +4634,34 @@ def _open_readonly_agent_ledger_for_workflow(
     if classification.kind is not StrictTaskTreeKind.STRICT_AGENT:
         raise WorkflowNotFoundError("Agent invocations are not available for this workflow")
     ledger_binding, target_context = inspect_agent_ledger_binding(run_dir, verification.manifest)
-    return row, AgentInvocationLedger(run_dir, ledger_binding.binding_identity, target_context)
+    return (
+        row,
+        AgentInvocationLedger(run_dir, ledger_binding.binding_identity, target_context),
+        inspection,
+    )
+
+
+def _page_verified_agent_invocations(
+    records: tuple[Any, ...],
+    limit: int,
+    after: tuple[int, str] | None,
+) -> tuple[Any, ...]:
+    if after is None:
+        start = 0
+    else:
+        if type(after) is not tuple or len(after) != 2:
+            raise AgentLedgerIntegrityError("Agent invocation cursor is invalid")
+        timestamp = _sqlite_timestamp(after[0])
+        invocation_id = _validate_invocation_id(after[1])
+        start = next(
+            (
+                index
+                for index, record in enumerate(records)
+                if (record.created_ms, record.invocation_id) > (timestamp, invocation_id)
+            ),
+            len(records),
+        )
+    return records[start : start + limit]
 
 
 def _agent_invocation_json(record: Any, *, include_digest: bool = False) -> dict[str, Any]:
