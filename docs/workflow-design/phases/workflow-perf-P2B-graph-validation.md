@@ -99,3 +99,7 @@ P2-Cではxdistを有効にせず、まず適性を計測する。このLRUはpr
 - Ruff check / format、mypy `src`（179 files）、対象compileall、module-size gate（24 passed）、`git diff --check`は成功。全体pytest、D5長時間recipe、全体D6受入は未実施。
 - raw log、JUnit、runner、diagnostic wrapperはTemp配下のみで、生ログをrepositoryへ追加していない。
 - `.codexbridge-staging/`、`docs/.phase_c5_attempt_budgets/`、指定C5 acceptance md/json、`tmp/`の未追跡5資産は変更・削除・stageしていない。
+
+## ChatGPTレビュー後の最終採否
+
+計測・実験の成果は受入となったが、製品cacheは不採用となった。treeのcall wallは33.59秒から37.15秒、raceは27.59秒から39.76秒へ増え、前提としていた「全体wallの顕著な悪化がない」を満たさない。cacheがこの増加を引き起こしたとは断定しない。直接cold/warmの1.338秒から0.019秒という差には既存schema初期化も含まれ、cache単独の効果を分離できていない。このため、`child_workflow_graph.py` のcache実装とその追加テストをP2-A基点へ戻した。ここに記録した元の計測値・実験結果は保持する。
