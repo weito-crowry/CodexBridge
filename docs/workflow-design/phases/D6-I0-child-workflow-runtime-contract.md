@@ -98,3 +98,7 @@ Legacyおよび既存strict runの単一workflow-row検査は維持する。D6�
 - 子がpending中に親processが停止した境界での実DBOS recovery。I0 PoCは子の成功result永続化後、親return前のcrashを実測した。
 - DBOS multi-row reader、子terminal/receipt projection、Agent/D5、root全子孫cleanupは製品実装・検証前。
 - I0では製品コード、DB、設定、公開APIを変更していない。
+
+## I6 operational closeout
+
+D6-I6では、ユーザーがrequests schema v1→v2をverified backup付きで移行しBridgeを起動した後、記録したpure root/child実行、Agent root/child実行、および修正後のread-only Agent list/detail API範囲を受入済みとしました。Agent runの永続business resultは`accepted=false`/`review_verdict=UNKNOWN`であり、修正schemaを用いたoffline再評価とlive resultを区別します。recipe修正後の実Agent再実行とlive `accepted=true`は未確認です。詳細は[D6-I6 operational acceptance evidence](D6-I6-operational-acceptance-evidence.md)を参照してください。これはこのI0文書またはD6 formal designの最終承認ではなく、D6の状態は引き続きDRAFTです。
