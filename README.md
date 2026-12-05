@@ -741,26 +741,37 @@ Stopping or restarting a Bridge can interrupt active Codex turns.
 
 ## Tests
 
-Normal tests use fake streams/processes and do not invoke real Codex:
+Normal tests use fake streams/processes and do not invoke real Codex. On Windows, the wrapper is the
+recommended pytest entry point; it allocates and retains a unique short basetemp under the OS temp
+directory. Sync the locked test environment once when setting it up or after updating the checkout:
 
 ```powershell
-uv run pytest -q
-uv run ruff check .
-uv run ruff format --check .
-uv run mypy src
-uv run python -m compileall -q src tests scripts
+uv sync --locked --no-default-groups --extra dev --extra console --extra workflows
+.\scripts\test_windows.ps1 -PytestArgs @('-q')
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync mypy src
+uv run --no-sync python -m compileall -q src tests scripts
 ```
 
-For a focused multi-file selection, local pytest can run in parallel as an opt-in. Use a short,
-unique temporary directory for `--basetemp`; the measured 11-node selection was fastest with eight
-workers and `loadfile` distribution:
+The wrapper retains each pytest basetemp so failed runs can be inspected; these directories can
+accumulate under the OS temp directory. Ordinary `uv run pytest -q` remains available without the
+wrapper.
+
+For a small focused selection, xdist is opt-in and can use two workers:
 
 ```powershell
-$baseTemp = Join-Path $env:LOCALAPPDATA ("Temp\cb-xdist-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
-uv run pytest -n 8 --dist=loadfile --basetemp $baseTemp tests/test_workflow_d6_i1a_child_graph.py::test_static_dag_resolves_shared_revision_once_and_serializes_deterministically tests/test_workflow_d6_i4_projection.py::test_projection_rereads_a_live_cross_database_child_publication_race_once
+.\scripts\test_windows.ps1 -Workers 2 -PytestArgs @(
+  'tests/test_workflow_d6_i1a_child_graph.py::test_static_dag_resolves_shared_revision_once_and_serializes_deterministically',
+  'tests/test_workflow_d6_i4_projection.py::test_projection_rereads_a_live_cross_database_child_publication_race_once',
+  '-q'
+)
 ```
 
-Replace the node IDs with the focused selection being run. The serial command above remains the default. The exact measured selection, results, and limits are in
+`-Workers` accepts 2, 4, or 8. The wrapper owns `--basetemp`, `-n`/`--numprocesses`, and `--dist`;
+passing those options through `-PytestArgs` is rejected with exit code 2. Pass test files, node IDs,
+and other pytest flags through `-PytestArgs`. The P2-C 11-node profile was fastest with eight
+workers; smaller selections should use fewer workers. Details are in
 [the P2-C pytest parallel profile](docs/workflow-design/phases/workflow-perf-P2C-pytest-parallel.md).
 
 The explicit real integration smoke test uses a temporary workspace:
