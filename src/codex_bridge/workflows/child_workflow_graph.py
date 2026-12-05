@@ -7,11 +7,13 @@ import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import yaml
 
 from .contracts import (
+    MAX_CONTRACT_BYTES,
     CompiledContract,
     canonical_json,
     compile_contract,
@@ -22,13 +24,18 @@ from .interpreter import (
     OwsError,
     _parse_d6_workflow_reference,
     _validate_workflow_for_d6,
+    validate_official_schema,
     validate_workflow,
 )
 from .strict_definitions import StrictDefinitionRevision, _contract_binding
-from .structured_loops import StructuredLoopError, compile_structured_loop_plan
+from .structured_loops import (
+    StructuredLoopError,
+    _definition_has_jq_module_expression,
+    compile_structured_loop_plan,
+    normalize_structured_loop_validation_view,
+)
 from .task_tree import (
-    StrictTaskTreeClassification,
-    TaskCall,
+    StrictTaskTreeKind,
     TaskTreeClassificationError,
     classify_task_tree,
 )
@@ -41,6 +48,8 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 # business iterations or child execution time.
 MAX_CHILD_WORKFLOW_GRAPH_NODES = 256
 MAX_CHILD_WORKFLOW_GRAPH_EDGES = 8192
+_MAX_STATIC_DEFINITION_CACHE_BYTES = 64 * 1024
+_D6_STATIC_PREPARATION_MODE = "d6-graph-static-v1"
 
 
 class ChildWorkflowGraphError(ValueError):
@@ -85,14 +94,23 @@ class ChildWorkflowGraphPlan:
 
 @dataclass(frozen=True, slots=True)
 class _ResolvedCall:
-    call: TaskCall
+    node_pointer: str
     callee: WorkflowRevisionKey
+
+
+@dataclass(frozen=True, slots=True)
+class _StaticRevisionPreparation:
+    kind: StrictTaskTreeKind
+    has_agent_calls: bool
+    has_d5_schema_view: bool
+    calls: tuple[_ResolvedCall, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class _PendingRevision:
     key: WorkflowRevisionKey
-    classification: StrictTaskTreeClassification
+    kind: StrictTaskTreeKind
+    has_agent_calls: bool
     calls: tuple[_ResolvedCall, ...]
 
 
@@ -127,61 +145,31 @@ def validate_d6_definition(
         revision = revisions[key]
         definition = _validate_revision_identity(revision, key)
         contract, _contract_sha256, _binding_digest_value = _required_contract(revision)
-        try:
-            classification = classify_task_tree(definition, strict_contract=True)
-        except TaskTreeClassificationError as error:
-            raise ChildWorkflowGraphError("strict Workflow task tree is invalid") from error
-
-        if classification.codex_job_calls or classification.mock_job_calls:
-            raise ChildWorkflowGraphError("codex-job and mock-job are unsupported in a D6 graph")
-
-        try:
-            compile_structured_loop_plan(
-                definition,
-                strict_contract=contract,
-            )
-        except StructuredLoopError as error:
-            raise ChildWorkflowGraphError("strict Workflow loop plan is invalid") from error
-        has_child_calls = any(
-            call.target == "codexbridge-workflow" for call in classification.calls
+        definition_json = canonical_json(definition)
+        contract_json = contract.contract_json_canonical
+        cacheable = (
+            len(definition_json.encode("utf-8")) <= _MAX_STATIC_DEFINITION_CACHE_BYTES
+            and len(contract_json.encode("utf-8")) <= MAX_CONTRACT_BYTES
+            and not _definition_has_jq_module_expression(definition)
         )
-        try:
-            if has_child_calls:
-                _validate_workflow_for_d6(
-                    definition,
-                    max_live_codex_jobs=revision.max_live_codex_jobs,
-                    strict_contract=contract,
-                )
-            else:
-                validate_workflow(
-                    definition,
-                    max_live_codex_jobs=revision.max_live_codex_jobs,
-                    strict_contract=contract,
-                )
-        except OwsError as error:
-            raise ChildWorkflowGraphError("strict Workflow validation failed") from error
-
-        child_calls: list[_ResolvedCall] = []
-        for call in classification.calls:
-            if call.target != "codexbridge-workflow":
-                continue
-            try:
-                definition_id, child_revision = _parse_d6_workflow_reference(
-                    call.task_spec.get("with")
-                )
-            except OwsError as error:
-                raise ChildWorkflowGraphError("child Workflow reference is invalid") from error
-            child_calls.append(
-                _ResolvedCall(
-                    call=call,
-                    callee=WorkflowRevisionKey(definition_id, child_revision),
-                )
+        if cacheable:
+            hits_before = _prepare_revision_static_cached.cache_info().hits
+            static = _prepare_revision_static_cached(
+                definition_json,
+                contract_json,
+                revision.max_live_codex_jobs,
+                _D6_STATIC_PREPARATION_MODE,
             )
+            if _prepare_revision_static_cached.cache_info().hits > hits_before:
+                _validate_fresh_official_schema(definition, contract, static)
+        else:
+            static = _prepare_revision_static(definition, contract, revision.max_live_codex_jobs)
 
         return _PendingRevision(
             key=key,
-            classification=classification,
-            calls=tuple(child_calls),
+            kind=static.kind,
+            has_agent_calls=static.has_agent_calls,
+            calls=static.calls,
         )
 
     root_pending = prepare(root_key)
@@ -202,7 +190,7 @@ def validate_d6_definition(
         edges.append(
             ChildWorkflowGraphEdge(
                 caller=frame.pending.key,
-                node_pointer=resolved_call.call.node_pointer,
+                node_pointer=resolved_call.node_pointer,
                 callee=resolved_call.callee,
             )
         )
@@ -237,7 +225,7 @@ def validate_d6_definition(
         stack.append(_TraversalFrame(child_pending))
 
     if (
-        any(item.classification.agent_calls for item in prepared_by_key.values())
+        any(item.has_agent_calls for item in prepared_by_key.values())
         and root_revision.max_live_codex_jobs != 1
     ):
         raise ChildWorkflowGraphError(
@@ -257,7 +245,7 @@ def validate_d6_definition(
                 contract_sha256=contract_sha256,
                 binding_digest=binding_digest,
                 max_live_codex_jobs=revision.max_live_codex_jobs,
-                local_capability=prepared_by_key[key].classification.kind.value,
+                local_capability=prepared_by_key[key].kind.value,
             )
         )
     graph_nodes = tuple(
@@ -275,7 +263,7 @@ def validate_d6_definition(
             ),
         )
     )
-    requires_agent = any(item.classification.agent_calls for item in prepared_by_key.values())
+    requires_agent = any(item.has_agent_calls for item in prepared_by_key.values())
     graph_value = {
         "version": 1,
         "root": _key_value(root_key),
@@ -293,6 +281,106 @@ def validate_d6_definition(
         canonical_json=serialized,
         graph_sha256=digest,
     )
+
+
+@lru_cache(maxsize=128)
+def _prepare_revision_static_cached(
+    definition_json: str,
+    contract_json: str,
+    max_live_codex_jobs: int,
+    validation_mode: str,
+) -> _StaticRevisionPreparation:
+    """Prepare immutable graph-static metadata from detached canonical content only."""
+    if validation_mode != _D6_STATIC_PREPARATION_MODE:
+        raise ChildWorkflowGraphError("D6 graph static validation mode is unsupported")
+    definition = parse_strict_json(definition_json)
+    contract_value = parse_strict_json(contract_json)
+    if type(definition) is not dict or type(contract_value) is not dict:
+        raise ChildWorkflowGraphError("D6 static revision content is invalid")
+    contract = compile_contract(contract_value)
+    return _prepare_revision_static(definition, contract, max_live_codex_jobs)
+
+
+def _prepare_revision_static(
+    definition: dict[str, Any],
+    contract: CompiledContract,
+    max_live_codex_jobs: int,
+) -> _StaticRevisionPreparation:
+    try:
+        classification = classify_task_tree(definition, strict_contract=True)
+    except TaskTreeClassificationError as error:
+        raise ChildWorkflowGraphError("strict Workflow task tree is invalid") from error
+
+    if classification.codex_job_calls or classification.mock_job_calls:
+        raise ChildWorkflowGraphError("codex-job and mock-job are unsupported in a D6 graph")
+
+    try:
+        loop_plan = compile_structured_loop_plan(
+            definition,
+            strict_contract=contract,
+        )
+    except StructuredLoopError as error:
+        raise ChildWorkflowGraphError("strict Workflow loop plan is invalid") from error
+    has_child_calls = any(call.target == "codexbridge-workflow" for call in classification.calls)
+    try:
+        if has_child_calls:
+            _validate_workflow_for_d6(
+                definition,
+                max_live_codex_jobs=max_live_codex_jobs,
+                strict_contract=contract,
+            )
+        else:
+            validate_workflow(
+                definition,
+                max_live_codex_jobs=max_live_codex_jobs,
+                strict_contract=contract,
+            )
+    except OwsError as error:
+        raise ChildWorkflowGraphError("strict Workflow validation failed") from error
+
+    child_calls: list[_ResolvedCall] = []
+    for call in classification.calls:
+        if call.target != "codexbridge-workflow":
+            continue
+        try:
+            definition_id, child_revision = _parse_d6_workflow_reference(call.task_spec.get("with"))
+        except OwsError as error:
+            raise ChildWorkflowGraphError("child Workflow reference is invalid") from error
+        child_calls.append(
+            _ResolvedCall(
+                node_pointer=call.node_pointer,
+                callee=WorkflowRevisionKey(definition_id, child_revision),
+            )
+        )
+
+    return _StaticRevisionPreparation(
+        kind=classification.kind,
+        has_agent_calls=bool(classification.agent_calls),
+        has_d5_schema_view=loop_plan.is_d5_revision,
+        calls=tuple(child_calls),
+    )
+
+
+def _validate_fresh_official_schema(
+    definition: dict[str, Any],
+    contract: CompiledContract,
+    static: _StaticRevisionPreparation,
+) -> None:
+    validation_view = definition
+    if static.has_d5_schema_view:
+        try:
+            plan = compile_structured_loop_plan(definition, strict_contract=contract)
+            validation_view, _validation_contract = normalize_structured_loop_validation_view(
+                definition,
+                plan,
+                contract,
+            )
+        except StructuredLoopError as error:
+            raise ChildWorkflowGraphError("strict Workflow loop plan is invalid") from error
+    try:
+        validate_official_schema(validation_view)
+    except OwsError as error:
+        raise ChildWorkflowGraphError("strict Workflow validation failed") from error
 
 
 def _revision_key(revision: StrictDefinitionRevision) -> WorkflowRevisionKey:
