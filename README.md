@@ -751,6 +751,18 @@ uv run mypy src
 uv run python -m compileall -q src tests scripts
 ```
 
+For a focused multi-file selection, local pytest can run in parallel as an opt-in. Use a short,
+unique temporary directory for `--basetemp`; the measured 11-node selection was fastest with eight
+workers and `loadfile` distribution:
+
+```powershell
+$baseTemp = Join-Path $env:LOCALAPPDATA ("Temp\cb-xdist-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+uv run pytest -n 8 --dist=loadfile --basetemp $baseTemp tests/test_workflow_d6_i1a_child_graph.py::test_static_dag_resolves_shared_revision_once_and_serializes_deterministically tests/test_workflow_d6_i4_projection.py::test_projection_rereads_a_live_cross_database_child_publication_race_once
+```
+
+Replace the node IDs with the focused selection being run. The serial command above remains the default. The exact measured selection, results, and limits are in
+[the P2-C pytest parallel profile](docs/workflow-design/phases/workflow-perf-P2C-pytest-parallel.md).
+
 The explicit real integration smoke test uses a temporary workspace:
 
 ```powershell
