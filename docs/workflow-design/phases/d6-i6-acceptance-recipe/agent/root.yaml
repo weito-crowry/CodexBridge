@@ -67,9 +67,9 @@ do:
               revision: 1
               input:
                 attempt: ${ $cbvars.scopes["/do/3/repair-loop"]["attempt"] }
-                instruction: ${ .repair_attempts[$cbvars.scopes["/do/3/repair-loop"]["attempt"] - 1].instruction }
-                fixture: ${ .fixture }
-                agents: ${ .agents }
+                instruction: ${ $cbvars.workflow.input_snapshot.repair_attempts[$cbvars.scopes["/do/3/repair-loop"]["attempt"] - 1].instruction }
+                fixture: ${ $cbvars.workflow.input_snapshot.fixture }
+                agents: ${ $cbvars.workflow.input_snapshot.agents }
         - save-verdict:
             call: codexbridge-variable
             with:
@@ -165,7 +165,7 @@ do:
             required: [version, verdict, reason, findings]
             additionalProperties: false
       output:
-        as: ${ $input }
+        as: ${ . }
   - summarize:
       set:
         accepted: ${ $cbvars.workflow.verdicts[-1] == "OK" and .status == "SUCCEEDED" and .error == null and .data.verdict == "OK" }

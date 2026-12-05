@@ -27,12 +27,14 @@ def _install_fake_agent_provider(
     crash_after_dispatch_receipt: bool = False,
     block_preflight_directory: str | None = None,
     block_observation_directory: str | None = None,
+    recipe_response_mode: str | None = None,
 ) -> None:
     from codex_bridge.workflows import d6_agent_runtime, strict_executor
     from codex_bridge.workflows.agent_contracts import (
         AgentRequest,
         DispatchReceipt,
         Observation,
+        OptionCapability,
         PreparedProviderRequest,
         ProviderCapabilities,
         ProviderRegistry,
@@ -49,6 +51,27 @@ def _install_fake_agent_provider(
     )
 
     class FakeAgentProvider:
+        def __init__(self) -> None:
+            self.structured_responses: dict[str, str | None] = {}
+
+        def _recipe_response(self, dispatch_index: int) -> dict[str, Any]:
+            if recipe_response_mode is None:
+                raise ValueError("structured recipe response mode is not enabled")
+            repair_passed = dispatch_index == 2 and recipe_response_mode != "review-skip"
+            if dispatch_index <= 2:
+                return {
+                    "version": 1,
+                    "tests_passed": repair_passed,
+                    "summary": "Fake structured repair result",
+                    "changed_files": ["src/bounds.py"],
+                }
+            return {
+                "version": 1,
+                "verdict": "OK",
+                "reason": "The repaired fixture meets the acceptance criteria.",
+                "findings": [],
+            }
+
         def capabilities(self, target: str) -> ProviderCapabilities:
             if target != "default":
                 raise ValueError("unsupported test target")
@@ -57,6 +80,14 @@ def _install_fake_agent_provider(
                 target="default",
                 operations=("invoke", "observe", "wait", "interrupt"),
                 session_modes=("new", "continue"),
+                option_rules=(
+                    (
+                        OptionCapability("model", ("new", "continue"), ("string",)),
+                        OptionCapability("reasoning_effort", ("new", "continue"), ("string",)),
+                    )
+                    if recipe_response_mode is not None
+                    else ()
+                ),
                 endpoint=context.endpoint,
                 workspace=context.workspace,
             )
@@ -99,6 +130,9 @@ def _install_fake_agent_provider(
                     "(attempt_id INTEGER PRIMARY KEY AUTOINCREMENT, "
                     "client_request_id TEXT NOT NULL)"
                 )
+                dispatch_index = (
+                    connection.execute("SELECT count(*) FROM dispatch_attempts").fetchone()[0] + 1
+                )
                 connection.execute(
                     "INSERT INTO dispatch_attempts (client_request_id) VALUES (?)",
                     (client_request_id,),
@@ -113,8 +147,15 @@ def _install_fake_agent_provider(
                     (
                         client_request_id,
                         json.dumps(handle, sort_keys=True),
-                        prepared.prompt,
+                        "[structured-recipe-test]"
+                        if recipe_response_mode is not None
+                        else prepared.prompt,
                     ),
+                )
+            if recipe_response_mode is not None:
+                self.structured_responses[handle["thread_id"]] = json.dumps(
+                    self._recipe_response(dispatch_index),
+                    separators=(",", ":"),
                 )
             if uncertain:
                 return DispatchReceipt.uncertain()
@@ -146,7 +187,7 @@ def _install_fake_agent_provider(
                 "COMPLETED",
                 handle=handle,
                 remote_state="completed",
-                final_text="fake-complete",
+                final_text=self.structured_responses.get(handle["thread_id"], "fake-complete"),
             )
 
         def interrupt(
@@ -305,6 +346,8 @@ def _main() -> None:
         "start-agent-crash-after-receipt",
         "start-agent-blocked",
         "start-agent-observe-blocked",
+        "start-agent-recipe",
+        "start-agent-recipe-review-skip",
         "recover-agent",
     }:
         if not extra:
@@ -314,6 +357,13 @@ def _main() -> None:
             bootstrap["agent_authority_json"],
             uncertain=mode == "start-agent-uncertain",
             crash_after_dispatch_receipt=mode == "start-agent-crash-after-receipt",
+            recipe_response_mode=(
+                "review-skip"
+                if mode == "start-agent-recipe-review-skip"
+                else "repair-review"
+                if mode == "start-agent-recipe"
+                else None
+            ),
             block_preflight_directory=extra[1]
             if mode == "start-agent-blocked" and len(extra) > 1
             else None,
@@ -339,6 +389,8 @@ def _main() -> None:
             "start-agent-crash-after-receipt",
             "start-agent-blocked",
             "start-agent-observe-blocked",
+            "start-agent-recipe",
+            "start-agent-recipe-review-skip",
             "start-crash",
             "start-crash-prepared",
             "start-crash-mutation",

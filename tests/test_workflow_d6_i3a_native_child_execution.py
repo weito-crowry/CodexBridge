@@ -678,6 +678,10 @@ def _make_fixture(
         return revisions[(definition_id, revision)]
 
     graph_plan = validate_d6_definition(root_revision, resolver)
+    graph_revision_keys = {(node.definition_id, node.revision) for node in graph_plan.nodes}
+    pinned_revisions = {
+        key: revision for key, revision in revisions.items() if key in graph_revision_keys
+    }
     root_input = (
         root_input_override
         if root_input_override is not None
@@ -743,7 +747,7 @@ def _make_fixture(
     snapshot.materialize(
         {
             (revision.definition_id, revision.revision): revision
-            for revision in (root_revision, *revisions.values())
+            for revision in (root_revision, *pinned_revisions.values())
         },
         root_input,
     )
