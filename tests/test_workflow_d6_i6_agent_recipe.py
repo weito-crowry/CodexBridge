@@ -1,14 +1,28 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import sqlite3
 import sys
 from collections import Counter
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+import httpx2 as httpx
+import pytest
 import yaml
+
+from codex_bridge.activity import ActivityStore
+from codex_bridge.config import BridgeConfig
+from codex_bridge.ui_api import create_ui_app
+from codex_bridge.workflows.manager import WorkflowWorkerManager
+from codex_bridge.workflows.service import WorkflowService
+from codex_bridge.workflows.strict_definition_repository import StrictWorkflowDefinitionRepository
+from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
+from codex_bridge.workflows.strict_requests import StrictWorkflowRequestStore
 
 _NATIVE_HELPER_NAME = "d6_i3a_native_child_test_helpers"
 _NATIVE_HELPER_SPEC = importlib.util.spec_from_file_location(
@@ -30,6 +44,33 @@ RECIPE_DIRECTORY = (
     / "d6-i6-acceptance-recipe"
     / "agent"
 )
+_CONTROL_TOKEN = "d6-i6-agent-read-api-test-token"
+_AGENT_ROUTE = "/ui-api/control/workflows/{workflow_id}/agent-invocations"
+
+
+class _ReadyBridge:
+    app_server_ready = True
+    app_server_os_pid = 12345
+
+
+def _api_config(tmp_path: Path) -> BridgeConfig:
+    config = BridgeConfig.from_sources(
+        explicit_allowed_roots=(str(tmp_path),),
+        environ={},
+        config_data={},
+    )
+    return replace(
+        config,
+        ui_port=18001,
+        control_token=_CONTROL_TOKEN,
+        workflow_strict_runtime_enabled=True,
+        workflow_strict_agent_enabled=True,
+        workflow_strict_child_workflows_enabled=True,
+    )
+
+
+def _authorized_headers() -> dict[str, str]:
+    return {"authorization": f"Bearer {_CONTROL_TOKEN}"}
 
 
 def _replace_child_id(value: Any, child_id: str) -> Any:
@@ -79,7 +120,13 @@ def _recipe_contracts() -> dict[str, dict[str, Any]]:
     }
 
 
-def _run_recipe(tmp_path: Path, *, review_skip: bool) -> tuple[Any, Path, str, Path]:
+def _run_recipe(
+    tmp_path: Path,
+    *,
+    review_skip: bool,
+    review_invalid: bool = False,
+) -> tuple[Any, Path, str, Path]:
+    assert not (review_skip and review_invalid)
     root_input = json.loads((RECIPE_DIRECTORY / "input.example.json").read_text(encoding="utf-8"))
     run_id, root_workflow_id, root_text, bootstrap_text, _ = native._make_fixture(
         tmp_path / "run",
@@ -91,7 +138,13 @@ def _run_recipe(tmp_path: Path, *, review_skip: bool) -> tuple[Any, Path, str, P
     bootstrap_path = Path(bootstrap_text)
     authority_json = native._write_d6_agent_authority(bootstrap_path)
     fake_state_path = str(root_directory / "fake-agent-state.sqlite")
-    worker_mode = "start-agent-recipe-review-skip" if review_skip else "start-agent-recipe"
+    worker_mode = (
+        "start-agent-recipe-review-skip"
+        if review_skip
+        else "start-agent-recipe-invalid-review"
+        if review_invalid
+        else "start-agent-recipe"
+    )
 
     result = native._run_worker(
         root_text,
@@ -157,6 +210,13 @@ def _run_recipe(tmp_path: Path, *, review_skip: bool) -> tuple[Any, Path, str, P
             "repair_verdicts": ["NG", "NG"],
             "review_verdict": "UNKNOWN",
         }
+    elif review_invalid:
+        assert result_value == {
+            "accepted": False,
+            "attempts": 2,
+            "repair_verdicts": ["NG", "OK"],
+            "review_verdict": "UNKNOWN",
+        }
     else:
         assert result_value == {
             "accepted": True,
@@ -191,8 +251,13 @@ def _run_recipe(tmp_path: Path, *, review_skip: bool) -> tuple[Any, Path, str, P
         state, raw_result = root_agent_rows[0]
         agent_result = json.loads(raw_result)
         assert state == "ACCEPTED"
-        assert agent_result["status"] == "SUCCEEDED"
-        assert agent_result["data"]["verdict"] == "OK"
+        if review_invalid:
+            assert agent_result["status"] == "FAILED"
+            assert agent_result["error"]["code"] == "output_invalid"
+            assert agent_result["data"] is None
+        else:
+            assert agent_result["status"] == "SUCCEEDED"
+            assert agent_result["data"]["verdict"] == "OK"
     for binding in root_children:
         agent_database = (
             root_directory / "children" / binding["child_execution_id"] / "agent_invocations.sqlite"
@@ -234,3 +299,252 @@ def test_saved_i6_agent_recipe_skips_review_and_reports_unknown(
         "repair_verdicts": ["NG", "NG"],
         "review_verdict": "UNKNOWN",
     }
+
+
+def test_saved_i6_review_schema_declares_structured_finding_strings() -> None:
+    root = yaml.safe_load((RECIPE_DIRECTORY / "root.yaml").read_text(encoding="utf-8"))
+    task = next(item["review-result"] for item in root["do"] if "review-result" in item)
+    prompt = task["with"]["prompt"]
+    schema = task["with"]["response"]["schema"]
+    finding_schema = schema["properties"]["findings"]["items"]
+
+    assert finding_schema == {
+        "type": "object",
+        "properties": {
+            "check": {"type": "string"},
+            "result": {"type": "string"},
+            "evidence": {"type": "string"},
+        },
+        "required": ["check", "result", "evidence"],
+        "additionalProperties": False,
+    }
+    assert all(value in prompt for value in ("check", "result", "evidence"))
+    assert "exactly three string fields" in prompt
+    assert '"findings":[{"check":"independent tests"' in prompt
+    assert '"result":"all tests passed"' in prompt
+    assert '"evidence":"5 tests passed and the test hash is unchanged"' in prompt
+
+
+def test_saved_i6_structured_review_invalid_finding_type_stays_unknown(
+    tmp_path: Path,
+) -> None:
+    result, _root, _run_id, _bootstrap_path = _run_recipe(
+        tmp_path,
+        review_skip=False,
+        review_invalid=True,
+    )
+
+    assert result == {
+        "accepted": False,
+        "attempts": 2,
+        "repair_verdicts": ["NG", "OK"],
+        "review_verdict": "UNKNOWN",
+    }
+
+
+@pytest.mark.asyncio
+async def test_saved_d6_agent_api_reads_root_and_child_ledgers_readonly(
+    tmp_path: Path,
+) -> None:
+    from codex_bridge.workflows.contracts import canonical_json
+    from codex_bridge.workflows.worker import _d6_terminal_envelope, _write_d6_terminal
+    from codex_bridge.workflows.worker_entry import _write_status
+
+    state_root = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    state_root.mkdir()
+    workspace.mkdir()
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    child_source = (RECIPE_DIRECTORY / "repair-child.yaml").read_text(encoding="utf-8")
+    child = repository.create(
+        mutation_request_id="d6-i6-api-child-create-01",
+        source_yaml=child_source,
+        max_live_codex_jobs=1,
+        contract=_recipe_contracts()["child"],
+    )
+    root_definition, _child_definition, _unused = _recipe_definitions(
+        str(uuid4()), child.definition_id, str(uuid4())
+    )
+    root_source = yaml.safe_dump(root_definition, sort_keys=False, allow_unicode=True)
+    root = repository.create_d6(
+        mutation_request_id="d6-i6-api-root-create-01",
+        source_yaml=root_source,
+        max_live_codex_jobs=1,
+        contract=_recipe_contracts()["root"],
+    )
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(tmp_path),),
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+        enable_strict_child_workflows=True,
+    )
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+        enable_strict_child_workflows=True,
+    )
+    reserved = service._reserve_d6_root(
+        definition_id=root.definition_id,
+        revision=1,
+        client_request_id="d6-i6-api-agent-request-01",
+        input_data=json.loads((RECIPE_DIRECTORY / "input.example.json").read_text()),
+        workspace_root=str(workspace.resolve()),
+    )
+    run_directory = reserved.run_directory
+    bootstrap_path = tmp_path / "agent-api-bootstrap.json"
+    bootstrap_path.write_text(
+        canonical_json(
+            {
+                "manifest_json": canonical_json(reserved.context.manifest.to_dict()),
+                "anchor_json": canonical_json(asdict(reserved.context.root_anchor)),
+                "agent_authority_json": (run_directory / "agent-authority.json").read_text(
+                    encoding="utf-8"
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake_state = str(tmp_path / "fake-agent-state.sqlite")
+    worker_result = native._run_worker(
+        str(run_directory),
+        str(bootstrap_path),
+        "start-agent-recipe",
+        agent_state_path=fake_state,
+    )
+    assert worker_result.returncode == 0, worker_result.stdout + worker_result.stderr
+    result_line = next(
+        line for line in worker_result.stdout.splitlines() if line.startswith("D6_I3A_RESULT=")
+    )
+    root_result = json.loads(result_line.partition("=")[2])
+    assert root_result == {
+        "accepted": True,
+        "attempts": 2,
+        "repair_verdicts": ["NG", "OK"],
+        "review_verdict": "OK",
+    }
+    _write_d6_terminal(
+        run_directory,
+        _d6_terminal_envelope(
+            reserved,
+            status="succeeded",
+            reason_code=None,
+            result=root_result,
+        ),
+    )
+    _write_status(run_directory, state="completed", exit_code=0, error_code=None)
+
+    app = create_ui_app(
+        _ReadyBridge(),
+        ActivityStore(),
+        _api_config(tmp_path),
+        workflow_service=service,
+        workflow_definitions=repository,
+    )
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 2345))
+    root_rows = native._read_dbos_rows(run_directory / "dbos.sqlite")
+    child_bindings = native._read_child_bindings(run_directory / "child-invocations.sqlite")
+    assert len(root_rows) == 3 and all(row[1] == "SUCCESS" for row in root_rows)
+    assert len(child_bindings) == 2
+    agent_databases = [run_directory / "agent_invocations.sqlite"] + [
+        run_directory / "children" / item["child_execution_id"] / "agent_invocations.sqlite"
+        for item in child_bindings
+    ]
+    assert all(path.is_file() for path in agent_databases)
+    stable_paths = [
+        state_root / "requests.sqlite",
+        run_directory / "manifest.json",
+        run_directory / "child-invocations.sqlite",
+        run_directory / "dbos.sqlite",
+        run_directory / "variables.sqlite",
+        run_directory / "d6-terminal.json",
+        run_directory / "worker-entry-status.json",
+        *agent_databases,
+    ]
+    before = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in stable_paths}
+    prefix = _AGENT_ROUTE.format(workflow_id=reserved.context.manifest.workflow_id)
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://localhost",
+        ) as client:
+            denied = await client.get(prefix)
+            assert denied.status_code in {401, 403}
+
+            first_two = await client.get(f"{prefix}?limit=2", headers=_authorized_headers())
+            assert first_two.status_code == 200, first_two.text
+            assert len(first_two.json()["invocations"]) == 2
+            cursor = first_two.json()["next_cursor"]
+            assert type(cursor) is str and cursor
+            last = await client.get(
+                f"{prefix}?limit=2&cursor={cursor}",
+                headers=_authorized_headers(),
+            )
+            assert last.status_code == 200, last.text
+            assert len(last.json()["invocations"]) == 1
+            all_records = first_two.json()["invocations"] + last.json()["invocations"]
+            assert len({record["invocation_id"] for record in all_records}) == 3
+            assert [
+                (record["created_ms"], record["invocation_id"]) for record in all_records
+            ] == sorted((record["created_ms"], record["invocation_id"]) for record in all_records)
+
+            single = await client.get(f"{prefix}?limit=1", headers=_authorized_headers())
+            assert single.status_code == 200, single.text
+            assert len(single.json()["invocations"]) == 1
+            assert single.json()["next_cursor"] is not None
+            single_pages = [single.json()["invocations"][0]]
+            single_cursor = single.json()["next_cursor"]
+            while single_cursor is not None and len(single_pages) < len(all_records):
+                page = await client.get(
+                    f"{prefix}?limit=1&cursor={single_cursor}",
+                    headers=_authorized_headers(),
+                )
+                assert page.status_code == 200, page.text
+                assert len(page.json()["invocations"]) == 1
+                single_pages.extend(page.json()["invocations"])
+                single_cursor = page.json()["next_cursor"]
+            assert [item["invocation_id"] for item in single_pages] == [
+                item["invocation_id"] for item in all_records
+            ]
+            for record in all_records:
+                detail = await client.get(
+                    f"{prefix}/{record['invocation_id']}",
+                    headers=_authorized_headers(),
+                )
+                assert detail.status_code == 200, detail.text
+                assert detail.json()["invocation_id"] == record["invocation_id"]
+                assert "result_digest" in detail.json()
+                assert "Independently review the isolated repair fixture" not in detail.text
+                assert "Fake request for" not in detail.text
+
+            missing_detail = await client.get(f"{prefix}/{'a' * 64}", headers=_authorized_headers())
+            missing_workflow = await client.get(
+                _AGENT_ROUTE.format(workflow_id=str(uuid4())),
+                headers=_authorized_headers(),
+            )
+            assert missing_detail.status_code == 404
+            assert missing_workflow.status_code == 404
+
+        after = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in stable_paths}
+        assert before == after
+
+        damaged_path = agent_databases[1]
+        original_bytes = damaged_path.read_bytes()
+        try:
+            damaged_path.write_bytes(b"not a database")
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://localhost",
+            ) as client:
+                damaged = await client.get(prefix, headers=_authorized_headers())
+            assert damaged.status_code == 409, damaged.text
+            assert damaged.json()["error"] == "workflow_needs_reconciliation"
+        finally:
+            damaged_path.write_bytes(original_bytes)
+    finally:
+        await manager.shutdown()

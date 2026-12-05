@@ -29,7 +29,7 @@ from .agent_runtime import (
 )
 from .contracts import canonical_json, parse_strict_json, sha256_json
 from .d6_child_bindings import ChildInvocationBindingV1, D6RootManifestV3
-from .d6_child_ledger import ChildInvocationLedgerV1
+from .d6_child_ledger import ChildInvocationLedgerV1, ChildInvocationTreeSnapshotV1
 from .d6_child_snapshot import D6VerifiedPinnedSnapshotV1
 from .strict_definitions import StrictDefinitionRevision
 from .strict_variables import _is_symlink_or_junction
@@ -595,30 +595,62 @@ def verify_d6_agent_evidence_v1(
     historical_readonly: bool = False,
 ) -> None:
     try:
+        read_d6_agent_invocations_v1(
+            snapshot,
+            child_ledger,
+            authority_json,
+            allow_missing_workflow_ids=allow_missing_workflow_ids,
+            allow_active_workflow_ids=allow_active_workflow_ids,
+            historical_readonly=historical_readonly,
+        )
+    except D6AgentRuntimeError:
+        raise
+    except Exception:
+        raise D6AgentRuntimeError() from None
+
+
+def read_d6_agent_invocations_v1(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    child_ledger: ChildInvocationLedgerV1,
+    authority_json: str | None,
+    *,
+    allow_missing_workflow_ids: frozenset[str] = frozenset(),
+    allow_active_workflow_ids: frozenset[str] = frozenset(),
+    tree_snapshot: ChildInvocationTreeSnapshotV1 | None = None,
+    historical_readonly: bool = False,
+) -> tuple[bool, tuple[Any, ...]]:
+    """Return every invocation after the same strict verification as tree projection."""
+    try:
         if (
             type(allow_missing_workflow_ids) is not frozenset
             or any(type(value) is not str for value in allow_missing_workflow_ids)
             or type(allow_active_workflow_ids) is not frozenset
             or any(type(value) is not str for value in allow_active_workflow_ids)
+            or (
+                tree_snapshot is not None
+                and type(tree_snapshot) is not ChildInvocationTreeSnapshotV1
+            )
             or type(historical_readonly) is not bool
         ):
             raise D6AgentRuntimeError()
-        if (
-            verify_d6_agent_authority_v1(
-                snapshot,
-                authority_json,
-                historical_readonly=historical_readonly,
-            )
-            is None
-        ):
-            return
-        manifest = snapshot.context.manifest
-        scopes: list[tuple[ChildInvocationBindingV1 | None, str]] = [(None, manifest.workflow_id)]
-        scopes.extend(
-            (record.binding, record.binding.child_workflow_id)
-            for record in child_ledger.read_tree_snapshot().records
+        authority = verify_d6_agent_authority_v1(
+            snapshot,
+            authority_json,
+            historical_readonly=historical_readonly,
         )
-        for binding, workflow_id in scopes:
+        if authority is None:
+            return False, ()
+        manifest = snapshot.context.manifest
+        tree = tree_snapshot if tree_snapshot is not None else child_ledger.read_tree_snapshot()
+        scopes: list[tuple[ChildInvocationBindingV1 | None, str, Any | None]] = [
+            (None, manifest.workflow_id, None)
+        ]
+        scopes.extend(
+            (record.binding, record.binding.child_workflow_id, record) for record in tree.records
+        )
+        collected: list[Any] = []
+        invocation_ids: set[str] = set()
+        for binding, workflow_id, child_record in scopes:
             revision = (
                 snapshot.revision(manifest.definition_id, manifest.definition_revision)
                 if binding is None
@@ -628,23 +660,38 @@ def verify_d6_agent_evidence_v1(
                 )
             )
             if not _has_agent(revision):
-                continue
-            try:
-                scope = _verify_existing_scope(
-                    snapshot,
-                    authority_json,
-                    binding,
-                    historical_readonly=historical_readonly,
-                )
-                _verify_scope_records(scope, allow_active=workflow_id in allow_active_workflow_ids)
-            except D6AgentRuntimeError:
-                directory = _scope_directory(snapshot, binding)
-                if (
-                    workflow_id in allow_missing_workflow_ids
-                    and not (directory / "agent_invocations.sqlite").exists()
-                ):
+                directory = _existing_scope_directory(snapshot, binding)
+                if directory is None:
                     continue
-                raise
+                database = directory / "agent_invocations.sqlite"
+                if _is_symlink_or_junction(database) or database.exists():
+                    raise D6AgentRuntimeError()
+                continue
+            directory = _scope_directory(snapshot, binding)
+            database = directory / "agent_invocations.sqlite"
+            if _is_symlink_or_junction(database):
+                raise D6AgentRuntimeError()
+            if not database.is_file():
+                if workflow_id in allow_missing_workflow_ids and not database.exists():
+                    continue
+                raise D6AgentRuntimeError()
+            scope = _verify_existing_scope(
+                snapshot,
+                authority_json,
+                binding,
+                child_record=child_record,
+                historical_readonly=historical_readonly,
+            )
+            for record in _verified_scope_records(
+                scope,
+                allow_active=workflow_id in allow_active_workflow_ids,
+            ):
+                if record.invocation_id in invocation_ids:
+                    raise D6AgentRuntimeError()
+                invocation_ids.add(record.invocation_id)
+                collected.append(record)
+        collected.sort(key=lambda item: (item.created_ms, item.invocation_id))
+        return True, tuple(collected)
     except D6AgentRuntimeError:
         raise
     except Exception:
@@ -1013,6 +1060,7 @@ def _verify_existing_scope(
     authority_json: str | None,
     binding: ChildInvocationBindingV1 | None,
     *,
+    child_record: Any | None = None,
     historical_readonly: bool = False,
 ) -> _AgentScope:
     try:
@@ -1030,7 +1078,15 @@ def _verify_existing_scope(
             request_digest = manifest.request_digest
             input_sha256 = manifest.normalized_input_sha256
         else:
-            if _read_child_record(snapshot, binding).binding != binding:
+            if child_record is None:
+                checked_child_record = _read_child_record(snapshot, binding)
+            else:
+                from .d6_child_ledger import ChildInvocationRecordV1
+
+                if type(child_record) is not ChildInvocationRecordV1:
+                    raise D6AgentRuntimeError()
+                checked_child_record = child_record
+            if checked_child_record.binding != binding:
                 raise D6AgentRuntimeError()
             revision = snapshot.revision(
                 binding.child_definition_id,
@@ -1079,14 +1135,24 @@ def _verify_scope_records(scope: _AgentScope, *, allow_active: bool = False) -> 
     try:
         if type(allow_active) is not bool:
             raise D6AgentRuntimeError()
-        calls, plan = _scope_agent_plan(scope)
-        for record in _all_invocations(scope.ledger):
-            request, _call = _verify_scope_record_identity(scope, record, calls, plan)
-            _verify_scope_record_outcome(record, request, allow_active=allow_active)
+        _verified_scope_records(scope, allow_active=allow_active)
     except D6AgentRuntimeError:
         raise
     except Exception:
         raise D6AgentRuntimeError() from None
+
+
+def _verified_scope_records(
+    scope: _AgentScope,
+    *,
+    allow_active: bool,
+) -> tuple[Any, ...]:
+    calls, plan = _scope_agent_plan(scope)
+    records = _all_invocations(scope.ledger)
+    for record in records:
+        request, _call = _verify_scope_record_identity(scope, record, calls, plan)
+        _verify_scope_record_outcome(record, request, allow_active=allow_active)
+    return records
 
 
 def _scope_agent_plan(scope: _AgentScope) -> tuple[dict[str, Any], Any]:
@@ -1199,6 +1265,29 @@ def _scope_directory(
         or _is_symlink_or_junction(directory)
         or not directory.is_dir()
         or directory.resolve(strict=True).parent != children.resolve(strict=True)
+    ):
+        raise D6AgentRuntimeError()
+    return directory
+
+
+def _existing_scope_directory(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    binding: ChildInvocationBindingV1 | None,
+) -> Path | None:
+    root_candidate = snapshot.directory.parent
+    if _is_symlink_or_junction(root_candidate):
+        raise D6AgentRuntimeError()
+    root = root_candidate.resolve(strict=True)
+    if binding is None:
+        return root
+    children = root / "children"
+    directory = children / binding.child_execution_id
+    if _is_symlink_or_junction(children) or _is_symlink_or_junction(directory):
+        raise D6AgentRuntimeError()
+    if not directory.exists():
+        return None
+    if not directory.is_dir() or directory.resolve(strict=True).parent != children.resolve(
+        strict=True
     ):
         raise D6AgentRuntimeError()
     return directory
@@ -1382,6 +1471,7 @@ __all__ = [
     "inspect_d6_owned_agent_handles_v1",
     "list_d6_owned_agent_handles_v1",
     "open_d6_agent_scope_v1",
+    "read_d6_agent_invocations_v1",
     "run_d6_agent_action_v1",
     "verify_d6_agent_authority_v1",
     "verify_d6_agent_evidence_v1",

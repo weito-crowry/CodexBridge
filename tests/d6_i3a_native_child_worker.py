@@ -65,11 +65,30 @@ def _install_fake_agent_provider(
                     "summary": "Fake structured repair result",
                     "changed_files": ["src/bounds.py"],
                 }
+            if recipe_response_mode == "review-invalid":
+                return {
+                    "version": 1,
+                    "verdict": "OK",
+                    "reason": "The repaired fixture meets the acceptance criteria.",
+                    "findings": [
+                        {
+                            "check": "independent tests",
+                            "result": "all tests passed",
+                            "evidence": 5,
+                        }
+                    ],
+                }
             return {
                 "version": 1,
                 "verdict": "OK",
                 "reason": "The repaired fixture meets the acceptance criteria.",
-                "findings": [],
+                "findings": [
+                    {
+                        "check": "independent tests",
+                        "result": "all tests passed",
+                        "evidence": "5 tests passed; test hash unchanged",
+                    }
+                ],
             }
 
         def capabilities(self, target: str) -> ProviderCapabilities:
@@ -348,6 +367,7 @@ def _main() -> None:
         "start-agent-observe-blocked",
         "start-agent-recipe",
         "start-agent-recipe-review-skip",
+        "start-agent-recipe-invalid-review",
         "recover-agent",
     }:
         if not extra:
@@ -360,6 +380,8 @@ def _main() -> None:
             recipe_response_mode=(
                 "review-skip"
                 if mode == "start-agent-recipe-review-skip"
+                else "review-invalid"
+                if mode == "start-agent-recipe-invalid-review"
                 else "repair-review"
                 if mode == "start-agent-recipe"
                 else None
@@ -391,6 +413,7 @@ def _main() -> None:
             "start-agent-observe-blocked",
             "start-agent-recipe",
             "start-agent-recipe-review-skip",
+            "start-agent-recipe-invalid-review",
             "start-crash",
             "start-crash-prepared",
             "start-crash-mutation",

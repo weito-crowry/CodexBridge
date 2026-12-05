@@ -122,10 +122,15 @@ do:
           {{allowed_changed_files}}. Acceptance criteria are
           {{acceptance_criteria}}. Repair-loop verdicts were {{repair_verdicts}}.
           Do not modify files, run another Agent, access a network, or stage,
-          commit, or push. Return JSON only: version 1, verdict OK/NG/UNKNOWN,
-          reason, findings. A command or evidence failure is UNKNOWN. Verify that
-          the test file hash is unchanged and that the final repair meets the
-          supplied acceptance criteria.
+          commit, or push. Return JSON only with version 1, verdict OK/NG/UNKNOWN,
+          a string reason, and a findings array. Every findings item must be an
+          object with exactly three string fields: check, result, and evidence.
+          Example: {"version":1,"verdict":"OK","reason":"Checks passed",
+          "findings":[{"check":"independent tests","result":"all tests
+          passed","evidence":"5 tests passed and the test hash is unchanged"}]}.
+          A command or evidence failure is UNKNOWN. Verify that the test file hash
+          is unchanged and that the final repair meets the supplied acceptance
+          criteria.
         bindings:
           diff_command:
             from: ${ .fixture.diff_command }
@@ -161,7 +166,16 @@ do:
               findings:
                 type: array
                 items:
-                  type: string
+                  type: object
+                  properties:
+                    check:
+                      type: string
+                    result:
+                      type: string
+                    evidence:
+                      type: string
+                  required: [check, result, evidence]
+                  additionalProperties: false
             required: [version, verdict, reason, findings]
             additionalProperties: false
       output:
