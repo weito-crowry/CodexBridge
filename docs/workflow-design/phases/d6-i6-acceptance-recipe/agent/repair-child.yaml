@@ -24,8 +24,8 @@ do:
         prompt: >-
           Repair only the requested source file in the isolated fixture. Never edit
           or weaken tests. Attempt 1 must fix only the lower boundary and leave the
-          upper boundary for the next attempt. Attempt 2 must use the previous
-          findings to fix the remaining upper boundary. Run the exact supplied
+          Use only the supplied repair instruction for this attempt.
+          Do not assume findings or context from any earlier attempt.
           test command after the change. Do not delegate, use a network, commit, or
           push. Return JSON only with version 1, tests_passed, summary, and
           changed_files. Report tests_passed from the actual command exit code.
@@ -73,10 +73,10 @@ do:
             required: [version, tests_passed, summary, changed_files]
             additionalProperties: false
       output:
-        as: ${ $input }
+        as: '${ {attempt: $input.attempt, status: .status, error: .error, data: .data} }'
   - classify-repair:
       set:
-        verdict: ${ if .status != "SUCCEEDED" or .error != null or .data.tests_passed == null then "UNKNOWN" elif .data.tests_passed == true then "OK" else "NG" end }
-        attempt: ${ $input.attempt }
-        summary: ${ .data.summary }
-        changed_files: ${ .data.changed_files }
+        verdict: '${ if .status == "SUCCEEDED" and .error == null and (.data | type) == "object" and (.data.tests_passed | type) == "boolean" then (if .data.tests_passed then "OK" else "NG" end) else "UNKNOWN" end }'
+        attempt: '${ .attempt }'
+        summary: '${ if (.data | type) == "object" and (.data.summary | type) == "string" then .data.summary else "Agent result is UNKNOWN." end }'
+        changed_files: '${ if (.data | type) == "object" and (.data.changed_files | type) == "array" and all(.data.changed_files[]; type == "string") then .data.changed_files else [] end }'
