@@ -20,7 +20,7 @@ from jsonschema import Draft202012Validator
 
 from .agent_contracts import AgentContractError, codex_agent_i4b_registry, validate_agent_wire
 from .agent_prompt import collect_agent_operation_expressions
-from .contracts import CompiledContract, canonical_json, parse_strict_json
+from .contracts import MAX_INPUT_BYTES, CompiledContract, canonical_json, parse_strict_json
 from .job_adapter import JobRequestError, validate_mock_job_request
 from .strict_variable_logic import (
     MISSING,
@@ -42,6 +42,7 @@ SUPPORTED_TASKS = frozenset({"do", "set", "switch", "for", "call"})
 SUPPORTED_DIRECTIVES = frozenset({"continue", "exit"})
 _JQ_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _GIT_BASE_OID = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z", re.ASCII)
+_GIT_INDEX_FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 # Retained as the Phase 5E-0 fixture and historical evidence, not as a live allowlist.
 SAFE_CODEX_JOB_PROMPT = (
     "2+2を計算し、外部ツール・コマンド・ファイル操作・Git操作・ネットワーク操作を行わず、"
@@ -1121,7 +1122,7 @@ def _validate_action(
         if target == "codexbridge-git":
             if not _allow_d6_calls:
                 raise OwsError("unsupported call target 'codexbridge-git'")
-            _validate_d6_git_observation_call(
+            _validate_d6_git_call(
                 action.get("with"),
                 task_path,
                 jq_variables.union({"context", "input"}),
@@ -1515,7 +1516,43 @@ def _validate_d6_workflow_call(
     )
 
 
-def _validate_d6_git_observation_call(
+def _compile_git_argument_expression(
+    value: object,
+    path: str,
+    jq_variables: frozenset[str],
+    strict_contract: CompiledContract,
+) -> bool:
+    if type(value) is not str:
+        raise OwsError(f"codexbridge-git argument at {path} must be a literal or jq expression")
+    expression = _optional_expression(value, path)
+    if expression is None:
+        return False
+    _compile_required_expression(
+        value,
+        path,
+        jq_variables,
+        strict_contract=strict_contract,
+    )
+    return True
+
+
+def _valid_git_relative_path(value: str) -> bool:
+    if (
+        not value
+        or value.startswith("/")
+        or "\\" in value
+        or ":" in value
+        or "\x00" in value
+        or any(part in {"", ".", ".."} for part in value.split("/"))
+    ):
+        return False
+    try:
+        return len(value.encode("utf-8", errors="strict")) <= 4096
+    except UnicodeEncodeError:
+        return False
+
+
+def _validate_d6_git_call(
     wire: object,
     task_path: str,
     jq_variables: frozenset[str],
@@ -1523,27 +1560,133 @@ def _validate_d6_git_observation_call(
 ) -> None:
     if type(strict_contract) is not CompiledContract:
         raise OwsError("codexbridge-git requires a strict workflow contract")
-    if type(wire) is not dict or set(wire) != {"operation", "base_commit"}:
-        raise OwsError("codexbridge-git with must contain operation and base_commit")
-    if wire["operation"] != "observe":
-        raise OwsError("codexbridge-git operation must be 'observe'")
-    base_commit = wire["base_commit"]
-    if base_commit is None:
+    if type(wire) is not dict or type(wire.get("operation")) is not str:
+        raise OwsError("codexbridge-git with must be an operation object")
+    operation = wire["operation"]
+    if operation == "observe":
+        if set(wire) != {"operation", "base_commit"}:
+            raise OwsError("codexbridge-git observe requires operation and base_commit")
+        base_commit = wire["base_commit"]
+        if base_commit is None:
+            return
+        if type(base_commit) is not str:
+            raise OwsError(
+                "codexbridge-git base_commit must be null, a full OID, or a jq expression"
+            )
+        base_path = f"{task_path}.with.base_commit"
+        expression = _optional_expression(base_commit, base_path)
+        if expression is not None:
+            _compile_required_expression(
+                base_commit,
+                base_path,
+                jq_variables,
+                strict_contract=strict_contract,
+            )
+            return
+        if _GIT_BASE_OID.fullmatch(base_commit) is None:
+            raise OwsError(
+                "codexbridge-git base_commit must be null, a full OID, or a jq expression"
+            )
         return
-    if type(base_commit) is not str:
-        raise OwsError("codexbridge-git base_commit must be null, a full OID, or a jq expression")
-    base_path = f"{task_path}.with.base_commit"
-    expression = _optional_expression(base_commit, base_path)
-    if expression is not None:
-        _compile_required_expression(
-            base_commit,
-            base_path,
-            jq_variables,
-            strict_contract=strict_contract,
-        )
+    if operation == "inspect_index":
+        if set(wire) != {"operation"}:
+            raise OwsError("codexbridge-git inspect_index accepts only operation")
         return
-    if _GIT_BASE_OID.fullmatch(base_commit) is None:
-        raise OwsError("codexbridge-git base_commit must be null, a full OID, or a jq expression")
+    if operation != "commit_staged":
+        raise OwsError("codexbridge-git operation is unsupported")
+    required = {
+        "operation",
+        "branch_ref",
+        "expected_head",
+        "index_fingerprint",
+        "staged_paths",
+        "message",
+    }
+    if set(wire) != required:
+        raise OwsError("codexbridge-git commit_staged arguments are invalid")
+
+    branch_ref = wire["branch_ref"]
+    branch_expression = _compile_git_argument_expression(
+        branch_ref,
+        f"{task_path}.with.branch_ref",
+        jq_variables,
+        strict_contract,
+    )
+    if not branch_expression:
+        if (
+            type(branch_ref) is not str
+            or not branch_ref.startswith("refs/heads/")
+            or any(part in {"", ".", ".."} for part in branch_ref.split("/"))
+            or any(character in branch_ref for character in " ~^:?*[\\")
+            or branch_ref.endswith((".", ".lock", "/"))
+            or ".." in branch_ref
+            or "@{" in branch_ref
+        ):
+            raise OwsError(
+                "codexbridge-git branch_ref must be a full local branch ref or jq expression"
+            )
+
+    expected_head = wire["expected_head"]
+    if not _compile_git_argument_expression(
+        expected_head,
+        f"{task_path}.with.expected_head",
+        jq_variables,
+        strict_contract,
+    ) and (type(expected_head) is not str or _GIT_BASE_OID.fullmatch(expected_head) is None):
+        raise OwsError("codexbridge-git expected_head must be a full OID or jq expression")
+
+    index_fingerprint = wire["index_fingerprint"]
+    if not _compile_git_argument_expression(
+        index_fingerprint,
+        f"{task_path}.with.index_fingerprint",
+        jq_variables,
+        strict_contract,
+    ) and (
+        type(index_fingerprint) is not str
+        or _GIT_INDEX_FINGERPRINT.fullmatch(index_fingerprint) is None
+    ):
+        raise OwsError("codexbridge-git index_fingerprint must be SHA-256 or jq expression")
+
+    staged_paths = wire["staged_paths"]
+    if type(staged_paths) is list:
+        literal_paths: list[str] = []
+        for index, path_value in enumerate(staged_paths):
+            path_is_expression = _compile_git_argument_expression(
+                path_value,
+                f"{task_path}.with.staged_paths[{index}]",
+                jq_variables,
+                strict_contract,
+            )
+            if not path_is_expression:
+                if type(path_value) is not str or not _valid_git_relative_path(path_value):
+                    raise OwsError("codexbridge-git staged_paths contains an invalid path")
+                literal_paths.append(path_value)
+        if literal_paths and len(literal_paths) == len(staged_paths):
+            if literal_paths != sorted(set(literal_paths)):
+                raise OwsError("codexbridge-git staged_paths must be sorted and unique")
+    elif not _compile_git_argument_expression(
+        staged_paths,
+        f"{task_path}.with.staged_paths",
+        jq_variables,
+        strict_contract,
+    ):
+        raise OwsError("codexbridge-git staged_paths must be an array or jq expression")
+
+    message = wire["message"]
+    if not _compile_git_argument_expression(
+        message,
+        f"{task_path}.with.message",
+        jq_variables,
+        strict_contract,
+    ):
+        if type(message) is not str or not message or "\x00" in message:
+            raise OwsError("codexbridge-git message must be nonempty UTF-8 or jq expression")
+        try:
+            message_bytes = message.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise OwsError("codexbridge-git message must be valid UTF-8") from None
+        if len(message_bytes) > MAX_INPUT_BYTES:
+            raise OwsError("codexbridge-git message exceeds the Workflow input limit")
 
 
 def _reject_jump_cycles(

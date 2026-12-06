@@ -722,6 +722,44 @@ def _validate_prepared(
     return prepared
 
 
+def verify_prepared_commit_binding(
+    prepared: object,
+    workspace_root: str,
+    *,
+    allowed_roots: tuple[str, ...],
+    operation_identity_digest: str,
+    branch_ref: object,
+    expected_head: object,
+    index_fingerprint: object,
+    staged_paths: object,
+    message: object,
+) -> dict[str, object]:
+    """Validate a sealed receipt and bind it to the original evaluated request."""
+    operation_identity_digest = _validate_identity_digest(operation_identity_digest)
+    canonical_workspace, _repository_root = _workspace_and_repo(workspace_root, allowed_roots)
+    sealed = _validate_prepared(
+        prepared,
+        canonical_workspace=canonical_workspace,
+        operation_identity_digest=operation_identity_digest,
+    )
+    if type(message) is not str or "\x00" in message:
+        raise _CommitPrimitiveFailure("prepared_request_mismatch")
+    try:
+        message_bytes = message.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise _CommitPrimitiveFailure("prepared_request_mismatch") from None
+    message_digest = hashlib.sha256(_MESSAGE_DOMAIN + message_bytes).hexdigest()
+    if (
+        sealed.get("branch_ref") != branch_ref
+        or sealed.get("expected_head") != expected_head
+        or sealed.get("index_fingerprint") != index_fingerprint
+        or sealed.get("staged_paths") != staged_paths
+        or sealed.get("message_digest") != message_digest
+    ):
+        raise _CommitPrimitiveFailure("prepared_request_mismatch")
+    return dict(sealed)
+
+
 def _read_current_ref_and_head(*, cwd: str) -> tuple[str, str]:
     return _branch_ref(cwd=cwd), _read_oid("HEAD^{commit}", cwd=cwd, failure_reason="unborn_head")
 
