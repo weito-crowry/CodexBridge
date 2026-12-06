@@ -14,6 +14,7 @@ from codex_bridge.workflows.d6_git_commit_runtime import (
     _make_envelope,
     _operation_identity_digest,
     _prepare_step_body,
+    _verify_apply_result,
 )
 from codex_bridge.workflows.git_commit import inspect_staged_index
 from codex_bridge.workflows.interpreter import (
@@ -281,6 +282,23 @@ def test_checkpoint_replay_preserves_apply_success_and_unknown_and_rejects_tampe
                 operation_identity_digest=context["operation_identity_digest"],
                 prepared=prepared,
             )
+
+
+@pytest.mark.parametrize("ok", [0, 1, None, "true"])
+def test_apply_result_rejects_non_boolean_ok(ok: object) -> None:
+    prepared = {
+        "prepared_digest": "2" * 64,
+        "candidate_oid": "3" * 40,
+        "tree_oid": "4" * 40,
+        "branch_ref": "refs/heads/main",
+        "expected_head": "f" * 40,
+    }
+    with pytest.raises(D6GitCommitRuntimeError):
+        _verify_apply_result(
+            {"version": 1, "ok": ok, "status": "applied", "error": None},
+            prepared,
+            "5" * 64,
+        )
 
 
 def test_prepare_failure_is_checkpointed_without_running_apply(

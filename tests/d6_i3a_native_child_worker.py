@@ -323,9 +323,12 @@ def _install_fault_injection(
         "start-crash-after-receipt",
         "start-git-checkpoint-crash",
         "start-git-commit-crash-after-apply",
+        "start-git-stage-crash-after-apply",
     }:
-        if not isinstance(bootstrap.get("git_observation_test"), dict) and not isinstance(
-            bootstrap.get("git_commit_test"), dict
+        if (
+            not isinstance(bootstrap.get("git_observation_test"), dict)
+            and not isinstance(bootstrap.get("git_commit_test"), dict)
+            and not isinstance(bootstrap.get("git_stage_test"), dict)
         ):
             return
     marker = Path(marker_path)
@@ -551,6 +554,61 @@ def _install_fault_injection(
         d6_git_commit_runtime.prepare_staged_commit = prepare_and_record
         d6_git_commit_runtime.apply_prepared_commit = apply_and_record
 
+    stage_test = bootstrap.get("git_stage_test")
+    if isinstance(stage_test, dict):
+        from codex_bridge.workflows import d6_git_stage_runtime
+
+        event_path = root_directory / "git-stage-step-events.jsonl"
+        original_prepare_stage = d6_git_stage_runtime.prepare_stage_paths
+        original_apply_stage = d6_git_stage_runtime.apply_prepared_stage
+        apply_calls = 0
+
+        def record_stage(event: dict[str, Any]) -> None:
+            with event_path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+
+        def prepare_stage_and_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = original_prepare_stage(*args, **kwargs)
+            record_stage(
+                {
+                    "phase": "prepare",
+                    "ok": result.get("ok"),
+                    "status": result.get("status"),
+                    "prepared_digest": result.get("prepared_digest"),
+                    "after_index_fingerprint": result.get("after_index_fingerprint"),
+                }
+            )
+            return result
+
+        def apply_stage_and_record(prepared: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal apply_calls
+            result = original_apply_stage(prepared, *args, **kwargs)
+            apply_calls += 1
+            record_stage(
+                {
+                    "phase": "apply",
+                    "ok": result.get("ok"),
+                    "status": result.get("status"),
+                    "prepared_digest": prepared.get("prepared_digest")
+                    if isinstance(prepared, dict)
+                    else None,
+                }
+            )
+            if (
+                mode == "start-git-stage-crash-after-apply"
+                and stage_test.get("crash_after_first_apply") is True
+                and apply_calls == 1
+                and result.get("ok") is True
+            ):
+                Path(marker_path).write_text(
+                    "index-updated-before-apply-step-checkpoint", encoding="ascii"
+                )
+                os._exit(86)
+            return result
+
+        d6_git_stage_runtime.prepare_stage_paths = prepare_stage_and_record
+        d6_git_stage_runtime.apply_prepared_stage = apply_stage_and_record
+
 
 def _read_bootstrap(path: Path) -> tuple[str, str]:
     value = json.loads(path.read_text(encoding="utf-8"))
@@ -639,6 +697,7 @@ def _main() -> None:
             "start-crash-after-receipt",
             "start-git-checkpoint-crash",
             "start-git-commit-crash-after-apply",
+            "start-git-stage-crash-after-apply",
             "start-wrong-root-id",
         }:
             requested_root_id = manifest["workflow_id"]

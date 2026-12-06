@@ -614,6 +614,7 @@ def _verify_prepare_result(
         type(value) is not dict
         or type(value.get("version")) is not int
         or value.get("version") != 1
+        or type(value.get("ok")) is not bool
     ):
         raise D6GitCommitRuntimeError()
     if value.get("ok") is False:
@@ -651,6 +652,7 @@ def _verify_apply_result(
         type(value) is not dict
         or type(value.get("version")) is not int
         or value.get("version") != 1
+        or type(value.get("ok")) is not bool
     ):
         raise D6GitCommitRuntimeError()
     if value.get("ok") is False:

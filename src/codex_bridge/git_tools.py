@@ -32,6 +32,7 @@ def _run_git(
     output_limit: int = MAX_GIT_OUTPUT_BYTES,
     unset_env: tuple[str, ...] = (),
     env_overrides: dict[str, str] | None = None,
+    stdin_file: BinaryIO | None = None,
 ) -> _GitOutput:
     env = os.environ.copy()
     for name in unset_env:
@@ -51,7 +52,7 @@ def _run_git(
             ],
             cwd=cwd,
             env=env,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if stdin_file is None else stdin_file,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             shell=False,

@@ -8,7 +8,7 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
 from ..git_tools import MAX_GIT_OUTPUT_BYTES, _GitOutput, _run_git
 from .contracts import MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, canonical_json
@@ -22,7 +22,7 @@ from .git_observation import (
     _repo_root,
 )
 
-_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", re.ASCII)
+_OID = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z", re.ASCII)
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _INDEX_DOMAIN = b"codexbridge.workflow.git-staged-index.v1\0"
 _PREPARED_DOMAIN = b"codexbridge.workflow.git-prepared-commit.v1\0"
@@ -75,6 +75,7 @@ def _run(
     cwd: str,
     output_limit: int = MAX_GIT_OUTPUT_BYTES,
     env_overrides: dict[str, str] | None = None,
+    stdin_file: BinaryIO | None = None,
 ) -> _GitOutput:
     environment = dict(_NO_NETWORK_ENV)
     if env_overrides is not None:
@@ -85,6 +86,7 @@ def _run(
         output_limit=output_limit,
         unset_env=_GIT_REDIRECT_ENV,
         env_overrides=environment,
+        stdin_file=stdin_file,
     )
 
 
@@ -200,10 +202,11 @@ def _validate_repo_path(path: object) -> str:
     return path
 
 
-def _parse_index_entries(raw: bytes) -> None:
+def _parse_index_entries(raw: bytes) -> tuple[tuple[str, str, str], ...]:
     if raw and not raw.endswith(b"\0"):
         raise _CommitPrimitiveFailure("output_invalid")
     seen: set[tuple[str, int]] = set()
+    entries: list[tuple[str, str, str]] = []
     for record in raw[:-1].split(b"\0") if raw else ():
         metadata, separator, path_bytes = record.partition(b"\t")
         fields = metadata.split(b" ")
@@ -232,6 +235,8 @@ def _parse_index_entries(raw: bytes) -> None:
         if entry in seen:
             raise _CommitPrimitiveFailure("output_invalid")
         seen.add(entry)
+        entries.append((path, mode.decode("ascii"), oid.decode("ascii")))
+    return tuple(entries)
 
 
 def _capture_staged_index(
@@ -742,6 +747,7 @@ def verify_prepared_commit_binding(
         canonical_workspace=canonical_workspace,
         operation_identity_digest=operation_identity_digest,
     )
+    expected_head = _validate_oid(expected_head, reason="head_invalid")
     if type(message) is not str or "\x00" in message:
         raise _CommitPrimitiveFailure("prepared_request_mismatch")
     try:

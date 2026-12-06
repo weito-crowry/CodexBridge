@@ -76,6 +76,33 @@ def _apply(repo: Path, prepared: dict[str, object]) -> dict[str, object]:
     )
 
 
+def test_prepared_commit_binding_normalizes_an_uppercase_expected_head(tmp_path: Path) -> None:
+    repo, head = _repo(tmp_path)
+    path = "uppercase oid.txt"
+    (repo / path).write_text("staged\n", encoding="utf-8")
+    _git(repo, "add", "--", path)
+    evidence = _commit_api().inspect_staged_index(
+        os.fspath(repo), allowed_roots=(os.fspath(repo.parent),)
+    )
+    message = "uppercase expected head\n"
+    prepared = _prepare(repo, head, evidence, [path], message)
+    assert prepared["ok"] is True
+
+    bound = git_commit.verify_prepared_commit_binding(
+        prepared,
+        os.fspath(repo),
+        allowed_roots=(os.fspath(repo.parent),),
+        operation_identity_digest="a" * 64,
+        branch_ref="refs/heads/main",
+        expected_head=head.upper(),
+        index_fingerprint=evidence["index_fingerprint"],
+        staged_paths=[path],
+        message=message,
+    )
+
+    assert bound == prepared
+
+
 def _reseal(prepared: dict[str, object], **changes: object) -> dict[str, object]:
     payload = {key: value for key, value in prepared.items() if key != "prepared_digest"}
     payload.update(changes)

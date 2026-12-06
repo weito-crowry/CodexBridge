@@ -1552,6 +1552,12 @@ def _valid_git_relative_path(value: str) -> bool:
         return False
 
 
+def _valid_git_stage_path(value: str) -> bool:
+    return _valid_git_relative_path(value) and all(
+        part.casefold() != ".git" for part in value.split("/")
+    )
+
+
 def _validate_d6_git_call(
     wire: object,
     task_path: str,
@@ -1592,18 +1598,25 @@ def _validate_d6_git_call(
         if set(wire) != {"operation"}:
             raise OwsError("codexbridge-git inspect_index accepts only operation")
         return
-    if operation != "commit_staged":
+    if operation not in {"commit_staged", "stage_paths"}:
         raise OwsError("codexbridge-git operation is unsupported")
-    required = {
-        "operation",
-        "branch_ref",
-        "expected_head",
-        "index_fingerprint",
-        "staged_paths",
-        "message",
-    }
+    if operation == "commit_staged":
+        required = {
+            "operation",
+            "branch_ref",
+            "expected_head",
+            "index_fingerprint",
+            "staged_paths",
+            "message",
+        }
+        paths_key = "staged_paths"
+        path_validator = _valid_git_relative_path
+    else:
+        required = {"operation", "branch_ref", "expected_head", "index_fingerprint", "paths"}
+        paths_key = "paths"
+        path_validator = _valid_git_stage_path
     if set(wire) != required:
-        raise OwsError("codexbridge-git commit_staged arguments are invalid")
+        raise OwsError(f"codexbridge-git {operation} arguments are invalid")
 
     branch_ref = wire["branch_ref"]
     branch_expression = _compile_git_argument_expression(
@@ -1647,46 +1660,49 @@ def _validate_d6_git_call(
     ):
         raise OwsError("codexbridge-git index_fingerprint must be SHA-256 or jq expression")
 
-    staged_paths = wire["staged_paths"]
+    staged_paths = wire[paths_key]
     if type(staged_paths) is list:
+        if not staged_paths:
+            raise OwsError("codexbridge-git paths must not be empty")
         literal_paths: list[str] = []
         for index, path_value in enumerate(staged_paths):
             path_is_expression = _compile_git_argument_expression(
                 path_value,
-                f"{task_path}.with.staged_paths[{index}]",
+                f"{task_path}.with.{paths_key}[{index}]",
                 jq_variables,
                 strict_contract,
             )
             if not path_is_expression:
-                if type(path_value) is not str or not _valid_git_relative_path(path_value):
-                    raise OwsError("codexbridge-git staged_paths contains an invalid path")
+                if type(path_value) is not str or not path_validator(path_value):
+                    raise OwsError(f"codexbridge-git {paths_key} contains an invalid path")
                 literal_paths.append(path_value)
         if literal_paths and len(literal_paths) == len(staged_paths):
             if literal_paths != sorted(set(literal_paths)):
-                raise OwsError("codexbridge-git staged_paths must be sorted and unique")
+                raise OwsError(f"codexbridge-git {paths_key} must be sorted and unique")
     elif not _compile_git_argument_expression(
         staged_paths,
         f"{task_path}.with.staged_paths",
         jq_variables,
         strict_contract,
     ):
-        raise OwsError("codexbridge-git staged_paths must be an array or jq expression")
+        raise OwsError(f"codexbridge-git {paths_key} must be an array or jq expression")
 
-    message = wire["message"]
-    if not _compile_git_argument_expression(
-        message,
-        f"{task_path}.with.message",
-        jq_variables,
-        strict_contract,
-    ):
-        if type(message) is not str or not message or "\x00" in message:
-            raise OwsError("codexbridge-git message must be nonempty UTF-8 or jq expression")
-        try:
-            message_bytes = message.encode("utf-8", errors="strict")
-        except UnicodeEncodeError:
-            raise OwsError("codexbridge-git message must be valid UTF-8") from None
-        if len(message_bytes) > MAX_INPUT_BYTES:
-            raise OwsError("codexbridge-git message exceeds the Workflow input limit")
+    if operation == "commit_staged":
+        message = wire["message"]
+        if not _compile_git_argument_expression(
+            message,
+            f"{task_path}.with.message",
+            jq_variables,
+            strict_contract,
+        ):
+            if type(message) is not str or not message or "\x00" in message:
+                raise OwsError("codexbridge-git message must be nonempty UTF-8 or jq expression")
+            try:
+                message_bytes = message.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                raise OwsError("codexbridge-git message must be valid UTF-8") from None
+            if len(message_bytes) > MAX_INPUT_BYTES:
+                raise OwsError("codexbridge-git message exceeds the Workflow input limit")
 
 
 def _reject_jump_cycles(
