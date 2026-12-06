@@ -48,6 +48,10 @@ _REASON_CODES = frozenset(
         "manager_start_failed",
         "worker_failed_before_ready",
         "readiness_unconfirmed",
+        "readiness_timeout",
+        "strict_execution_uncertain",
+        "strict_execution_invalid",
+        "run_integrity_invalid",
         "request_start_cancelled",
         "unexpected_start_failure",
         "readiness_wait_failed",
@@ -80,6 +84,21 @@ _BRIDGE_FIELDS: dict[str, frozenset[str]] = {
     "request_conflict": frozenset({"state", "reason_code", "request_digest"}),
     "workflow_state_changed": frozenset({"previous_state", "state", "reason_code"}),
     "request_start_failed": frozenset({"state", "reason_code", "exception_class"}),
+    "worker_readiness_deadline": frozenset(
+        {
+            "launch_id",
+            "pid",
+            "state",
+            "reason_code",
+            "worker_state",
+            "request_state",
+            "elapsed_ms",
+            "same_launch",
+            "same_request_generation",
+            "worker_live",
+            "inspection_reason",
+        }
+    ),
     "worker_launch_requested": frozenset({"launch_id", "mode"}),
     "worker_spawn_succeeded": frozenset({"launch_id", "mode", "pid"}),
     "worker_spawn_failed": frozenset({"launch_id", "mode", "reason_code", "exception_class"}),
@@ -113,6 +132,19 @@ _REQUIRED_FIELDS: dict[str, dict[str, frozenset[str]]] = {
         "request_conflict": frozenset({"workflow_id", "state", "reason_code"}),
         "workflow_state_changed": frozenset({"workflow_id", "state"}),
         "request_start_failed": frozenset({"workflow_id", "state", "reason_code"}),
+        "worker_readiness_deadline": frozenset(
+            {
+                "workflow_id",
+                "state",
+                "reason_code",
+                "worker_state",
+                "request_state",
+                "elapsed_ms",
+                "same_launch",
+                "same_request_generation",
+                "worker_live",
+            }
+        ),
         "worker_launch_requested": frozenset({"launch_id", "mode"}),
         "worker_spawn_succeeded": frozenset({"launch_id", "mode", "pid"}),
         "worker_spawn_failed": frozenset({"launch_id", "mode", "reason_code", "exception_class"}),
@@ -167,6 +199,13 @@ def append_lifecycle_event(
     thread_id: object = None,
     turn_id: object = None,
     request_digest: object = None,
+    worker_state: object = None,
+    request_state: object = None,
+    elapsed_ms: object = None,
+    same_launch: object = None,
+    same_request_generation: object = None,
+    worker_live: object = None,
+    inspection_reason: object = None,
 ) -> bool:
     """Append one bounded, allowlisted diagnostic event without affecting its caller."""
     try:
@@ -189,6 +228,13 @@ def append_lifecycle_event(
             thread_id=thread_id,
             turn_id=turn_id,
             request_digest=request_digest,
+            worker_state=worker_state,
+            request_state=request_state,
+            elapsed_ms=elapsed_ms,
+            same_launch=same_launch,
+            same_request_generation=same_request_generation,
+            worker_live=worker_live,
+            inspection_reason=inspection_reason,
         )
         if payload is None:
             _warn_write_failure()
@@ -351,6 +397,13 @@ def _event_payload(
     thread_id: object,
     turn_id: object,
     request_digest: object,
+    worker_state: object,
+    request_state: object,
+    elapsed_ms: object,
+    same_launch: object,
+    same_request_generation: object,
+    worker_live: object,
+    inspection_reason: object,
 ) -> dict[str, object] | None:
     if source == "bridge":
         event_fields = _BRIDGE_FIELDS.get(event)
@@ -385,6 +438,13 @@ def _event_payload(
         "thread_id": thread_id,
         "turn_id": turn_id,
         "request_digest": request_digest,
+        "worker_state": worker_state,
+        "request_state": request_state,
+        "elapsed_ms": elapsed_ms,
+        "same_launch": same_launch,
+        "same_request_generation": same_request_generation,
+        "worker_live": worker_live,
+        "inspection_reason": inspection_reason,
     }
     common_fields = frozenset({"workflow_id", "mode"})
     for name, value in values.items():
@@ -408,9 +468,9 @@ def _safe_value(name: str, value: object) -> str | int | bool | None:
         return value if isinstance(value, str) and _LAUNCH_ID.fullmatch(value) else None
     if name == "mode":
         return value if isinstance(value, str) and value in _MODES else None
-    if name in {"state", "previous_state"}:
+    if name in {"state", "previous_state", "worker_state", "request_state"}:
         return value if isinstance(value, str) and value in _STATES else None
-    if name == "reason_code":
+    if name in {"reason_code", "inspection_reason"}:
         return value if isinstance(value, str) and value in _REASON_CODES else None
     if name == "exception_class":
         return value if isinstance(value, str) and _EXCEPTION_CLASS.fullmatch(value) else None
@@ -422,8 +482,15 @@ def _safe_value(name: str, value: object) -> str | int | bool | None:
         return value if type(value) is int and 0 < value <= 2**31 - 1 else None
     if name == "returncode":
         return value if type(value) is int and -(2**31) <= value < 2**31 else None
-    if name == "shutdown_requested":
+    if name in {
+        "shutdown_requested",
+        "same_launch",
+        "same_request_generation",
+        "worker_live",
+    }:
         return value if type(value) is bool else None
+    if name == "elapsed_ms":
+        return value if type(value) is int and 0 <= value <= 86_400_000 else None
     return None
 
 

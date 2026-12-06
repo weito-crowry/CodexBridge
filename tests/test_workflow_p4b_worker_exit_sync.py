@@ -4,11 +4,13 @@ import asyncio
 import hashlib
 import sqlite3
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from codex_bridge.workflows.manager import (
+    WorkflowManagerError,
     WorkflowWorkerManager,
     _ManagedWorker,
     _WorkerLifecycleEvent,
@@ -16,6 +18,7 @@ from codex_bridge.workflows.manager import (
 from codex_bridge.workflows.service import (
     WorkflowService,
     _initialize_write_connection,
+    _request_row_generation,
     _RequestRow,
     _RunInspection,
 )
@@ -355,6 +358,161 @@ async def test_recovery_lifecycle_notification_precedes_worker_spawn(
     assert order == ["recovery-state-cas", "spawn"]
     process.finish(0)
     await handle.wait(timeout_seconds=1)
+
+
+@pytest.mark.asyncio
+async def test_recovery_cas_noop_refuses_spawn_and_restores_previous_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "state"
+    row = _legacy_request_row(state_root)
+    manager = WorkflowWorkerManager(
+        state_root=state_root, python_executable=sys.executable, frozen=False
+    )
+    previous = _ManagedWorker(
+        run_dir=state_root / row.run_id,
+        mode="start",
+        live=False,
+        shutdown_file=state_root / row.run_id / "shutdown.request",
+        launch_id="7" * 32,
+        workflow_id=row.workflow_id,
+        request_digest=row.request_digest,
+        state="failed",
+        returncode=1,
+    )
+    manager._records[row.run_id] = previous
+    service = WorkflowService(manager, codex_bridge_port=18001)
+
+    async def reject_activation(*_args: object, **_kwargs: object) -> bool:
+        return False
+
+    spawn_calls: list[bool] = []
+
+    async def create_process(*_args: object, **_kwargs: object) -> _FakeProcess:
+        spawn_calls.append(True)
+        return _FakeProcess()
+
+    monkeypatch.setattr(service, "_transition_request_row", reject_activation)
+    monkeypatch.setattr(
+        "codex_bridge.workflows.manager.asyncio.create_subprocess_exec", create_process
+    )
+
+    with pytest.raises(WorkflowManagerError):
+        await manager.start_worker(state_root / row.run_id, mode="recover")
+
+    assert spawn_calls == []
+    assert manager._records[row.run_id] is previous
+    with sqlite3.connect(state_root / "requests.sqlite") as connection:
+        state = connection.execute(
+            "SELECT state FROM workflow_requests WHERE run_id = ?", (row.run_id,)
+        ).fetchone()[0]
+    assert state == row.state
+
+
+@pytest.mark.asyncio
+async def test_terminal_projection_cas_rejects_a_newer_ledger_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    state_root = tmp_path / "state"
+    row = _legacy_request_row(state_root)
+    manager = WorkflowWorkerManager(state_root=state_root)
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    current_row = replace(row, updated_at="2026-12-06T04:01:00+00:00")
+    monkeypatch.setattr(
+        service_module,
+        "_find_request_lifecycle_by_run_id",
+        lambda *_args: (current_row, 0),
+    )
+
+    async def worker_generation_is_current(*_args: object) -> bool:
+        return True
+
+    monkeypatch.setattr(service, "_worker_generation_is_current", worker_generation_is_current)
+    promote_calls: list[bool] = []
+    monkeypatch.setattr(
+        service_module,
+        "_promote_inspected_terminal_state",
+        lambda *_args, **_kwargs: promote_calls.append(True) or True,
+    )
+    inspection = _RunInspection(
+        "succeeded",
+        "completed",
+        None,
+        None,
+        None,
+        "projection-file-mtime",
+        _strict_verified=True,
+        _request_generation=_request_row_generation(row),
+    )
+
+    changed = await service._transition_request_row(
+        row,
+        "succeeded",
+        require_binding=False,
+        inspection=inspection,
+    )
+
+    assert changed is False
+    assert promote_calls == []
+    with sqlite3.connect(state_root / "requests.sqlite") as connection:
+        state = connection.execute(
+            "SELECT state FROM workflow_requests WHERE run_id = ?", (row.run_id,)
+        ).fetchone()[0]
+    assert state == "running"
+
+
+@pytest.mark.asyncio
+async def test_terminal_projection_uses_ledger_generation_not_projection_mtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    state_root = tmp_path / "state"
+    row = _legacy_request_row(state_root)
+    manager = WorkflowWorkerManager(state_root=state_root)
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    calls: list[tuple[_RequestRow, _RunInspection, int]] = []
+
+    async def worker_generation_is_current(*_args: object) -> bool:
+        return True
+
+    def promote(
+        _root: Path,
+        observed_row: _RequestRow,
+        inspection: _RunInspection,
+        *,
+        expected_user_version: int,
+    ) -> bool:
+        calls.append((observed_row, inspection, expected_user_version))
+        return True
+
+    monkeypatch.setattr(service, "_worker_generation_is_current", worker_generation_is_current)
+    monkeypatch.setattr(service_module, "_promote_inspected_terminal_state", promote)
+    inspection = _RunInspection(
+        "succeeded",
+        "completed",
+        None,
+        None,
+        None,
+        "projection-file-mtime",
+        _strict_verified=True,
+        _request_generation=_request_row_generation(row),
+    )
+
+    changed = await service._transition_request_row(
+        row,
+        "succeeded",
+        require_binding=False,
+        inspection=inspection,
+    )
+
+    assert changed is True
+    assert calls == [(row, inspection, 0)]
 
 
 @pytest.mark.asyncio

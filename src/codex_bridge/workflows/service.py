@@ -127,6 +127,7 @@ _STRICT_TERMINAL_REASON_CODES = frozenset(
         "output_contract_violation",
     }
 )
+_REQUEST_ROW_GENERATION = tuple[str, str, str, str, str, str, str]
 
 
 class WorkflowWorkerStarter(Protocol):
@@ -328,6 +329,9 @@ class _RunInspection:
         default=None, repr=False, compare=False
     )
     _worker_generation: tuple[str | None, int | None, int | None, str] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _request_generation: _REQUEST_ROW_GENERATION | None = field(
         default=None, repr=False, compare=False
     )
 
@@ -998,22 +1002,35 @@ class WorkflowService:
                 workflow_id=row.workflow_id,
                 request_digest=row.request_digest,
             )
+            diagnostic = WorkflowStartupDiagnostic(
+                row.workflow_id,
+                row.run_id,
+                reserved.run_directory,
+            )
+            diagnostic.begin(WorkflowStartupStage.REQUEST_RESERVED)
+            diagnostic.complete_if_active(WorkflowStartupStage.REQUEST_RESERVED)
             try:
+                diagnostic.begin(WorkflowStartupStage.STARTING_STATE_PERSISTED)
                 await self._transition_strict_state(
                     row,
                     "starting",
                     verification=reserved,
                 )
-                await self._worker_manager.start_worker(
-                    reserved.run_directory,
-                    mode="start",
-                    workspace_root=Path(reserved.context.manifest.workspace_root),
-                    max_live_codex_jobs=reserved.context.manifest.max_live_codex_jobs,
-                    strict_runtime=True,
-                    strict_child_workflows=True,
-                    codex_bridge_port=self._codex_bridge_port,
-                )
+                diagnostic.complete_if_active(WorkflowStartupStage.STARTING_STATE_PERSISTED)
+                diagnostic.begin(WorkflowStartupStage.MANAGER_VALIDATION)
+                with startup_diagnostic_scope(diagnostic):
+                    await self._worker_manager.start_worker(
+                        reserved.run_directory,
+                        mode="start",
+                        workspace_root=Path(reserved.context.manifest.workspace_root),
+                        max_live_codex_jobs=reserved.context.manifest.max_live_codex_jobs,
+                        strict_runtime=True,
+                        strict_child_workflows=True,
+                        codex_bridge_port=self._codex_bridge_port,
+                    )
+                diagnostic.complete_if_active(WorkflowStartupStage.MANAGER_VALIDATION)
             except WorkflowManagerError as error:
+                diagnostic.fail(error, reason=WorkflowStartupFailureReason.WORKER_FAILED)
                 await self._transition_strict_state(
                     row,
                     "failed_to_start",
@@ -1034,6 +1051,7 @@ class WorkflowService:
                     await self._snapshot_for_row(failed_row, forced_state="failed_to_start")
                 ) from None
             except BaseException as error:
+                diagnostic.fail(error)
                 await asyncio.shield(
                     self._transition_strict_state(
                         row,
@@ -1055,11 +1073,18 @@ class WorkflowService:
                     await self._snapshot_for_row(row, forced_state="needs_reconciliation")
                 ) from None
 
-            inspection = await self._wait_for_worker_start(
-                row,
-                accept_starting_timeout=True,
-            )
+            diagnostic.begin(WorkflowStartupStage.WORKER_READINESS_WAIT)
+            try:
+                with startup_diagnostic_scope(diagnostic):
+                    inspection = await self._wait_for_worker_start(
+                        row,
+                        accept_starting_timeout=True,
+                    )
+            except BaseException as error:
+                diagnostic.fail(error)
+                raise
             if inspection.status in {"starting", "running", "succeeded", "failed"}:
+                diagnostic.complete_if_active(WorkflowStartupStage.WORKER_READINESS_WAIT)
                 await self._transition_strict_state(
                     row,
                     inspection.status,
@@ -1069,6 +1094,7 @@ class WorkflowService:
                 )
                 return await self._snapshot_for_row(row)
             if inspection.status == "failed_to_start":
+                diagnostic.fail(None, reason=WorkflowStartupFailureReason.WORKER_FAILED)
                 await self._transition_strict_state(
                     row,
                     "failed_to_start",
@@ -1079,6 +1105,7 @@ class WorkflowService:
                 raise WorkflowStartFailed(
                     await self._snapshot_for_row(row, forced_state="failed_to_start")
                 )
+            diagnostic.fail(None, reason=WorkflowStartupFailureReason.READINESS_UNCONFIRMED)
             await self._transition_strict_state(
                 row,
                 "needs_reconciliation",
@@ -1412,13 +1439,15 @@ class WorkflowService:
             strict_run = event.run_format_version in {2, 3}
             if strict_run and (not event.strict_run_verified or version not in {1, 2}):
                 raise WorkflowManagerError("workflow recovery snapshot is not verified")
-            await self._transition_request_row(
+            activated = await self._transition_request_row(
                 row,
                 "starting",
                 require_binding=strict_run,
                 allow_terminal_reactivation=True,
                 refresh_generation=True,
             )
+            if not activated:
+                raise WorkflowManagerError("workflow recovery request generation changed")
         except WorkflowConcurrencyConflict as error:
             raise WorkflowManagerError("workflow recovery state changed") from error
         except (StrictWorkflowRequestError, OSError, sqlite3.Error, ValueError):
@@ -1493,6 +1522,10 @@ class WorkflowService:
             raise WorkflowServiceUnavailable("workflow request identity is unavailable")
         if version not in {0, 1, 2}:
             raise WorkflowServiceUnavailable("workflow request ledger is unavailable")
+        if inspection is not None and inspection._request_generation != _request_row_generation(
+            current
+        ):
+            return False
         if expected_state is not None and current.state != expected_state:
             return False
         if current.state in _TERMINAL_STATES and not allow_terminal_reactivation:
@@ -1502,8 +1535,6 @@ class WorkflowService:
         if require_binding and version not in {1, 2}:
             raise WorkflowServiceUnavailable("strict workflow binding is unavailable")
         if inspection is not None and inspection.status in _TERMINAL_STATES:
-            if inspection.updated_at != current.updated_at:
-                return False
             write_task = asyncio.create_task(
                 asyncio.to_thread(
                     _promote_inspected_terminal_state,
@@ -2034,22 +2065,38 @@ class WorkflowService:
         accept_starting_timeout: bool = False,
     ) -> _RunInspection:
         diagnostic = current_startup_diagnostic()
-        deadline = time.monotonic() + _WORKER_START_TIMEOUT_SECONDS
+        started_at = time.monotonic()
+        deadline = started_at + _WORKER_START_TIMEOUT_SECONDS
+        observed_worker: WorkflowWorkerStatus | None = None
+        observed_row: _RequestRow | None = None
+        last_inspection: _RunInspection | None = None
         while True:
             worker_status = self._worker_status_for_run(row.run_id)
             try:
+                current_row, version = await asyncio.to_thread(
+                    _find_request_lifecycle_by_run_id,
+                    self._state_root,
+                    row.run_id,
+                )
+                if (
+                    current_row is None
+                    or version not in {0, 1, 2}
+                    or not _same_request_identity(row, current_row)
+                ):
+                    raise WorkflowServiceUnavailable("workflow request identity is unavailable")
                 inspection = await asyncio.to_thread(
                     _inspect_run,
                     self._state_root,
-                    row,
+                    current_row,
                     allowed_roots=self._allowed_roots,
                     worker_status=worker_status,
                 )
                 inspection = replace(
                     inspection,
                     _worker_generation=_worker_generation(worker_status),
+                    _request_generation=_request_row_generation(current_row),
                 )
-            except (OSError, sqlite3.Error, ValueError) as error:
+            except (OSError, sqlite3.Error, ValueError, WorkflowServiceUnavailable) as error:
                 if diagnostic is not None:
                     diagnostic.fail(
                         error,
@@ -2058,6 +2105,9 @@ class WorkflowService:
                 return _RunInspection(
                     "needs_reconciliation", "unknown", None, None, None, row.updated_at
                 )
+            observed_worker = worker_status
+            observed_row = current_row
+            last_inspection = inspection
             if inspection.status in {"running", "succeeded", "failed", "failed_to_start"}:
                 return inspection
             if inspection.status == "needs_reconciliation" and inspection.worker_state == "failed":
@@ -2065,23 +2115,146 @@ class WorkflowService:
                     diagnostic.fail(None, reason=WorkflowStartupFailureReason.WORKER_FAILED)
                 return inspection
             if time.monotonic() >= deadline:
-                final_worker_status = self._worker_status_for_run(row.run_id)
-                if (
-                    accept_starting_timeout
-                    and inspection.status == "starting"
-                    and inspection._strict_verified
-                    and _is_live_worker_status(final_worker_status, row.run_id)
-                    and worker_status is not None
-                    and final_worker_status is not None
-                    and final_worker_status.pid == worker_status.pid
-                ):
-                    if diagnostic is not None:
-                        diagnostic.complete_if_active(WorkflowStartupStage.WORKER_READINESS_WAIT)
-                    return inspection
+                if observed_row is None or last_inspection is None:
+                    return _RunInspection(
+                        "needs_reconciliation", "unknown", None, None, None, row.updated_at
+                    )
+                return await self._final_worker_start_inspection(
+                    row,
+                    observed_row=observed_row,
+                    observed_worker=observed_worker,
+                    last_inspection=last_inspection,
+                    accept_starting_timeout=accept_starting_timeout,
+                    diagnostic=diagnostic,
+                    started_at=started_at,
+                )
+            await asyncio.sleep(0.05)
+
+    async def _final_worker_start_inspection(
+        self,
+        row: _RequestRow,
+        *,
+        observed_row: _RequestRow,
+        observed_worker: WorkflowWorkerStatus | None,
+        last_inspection: _RunInspection,
+        accept_starting_timeout: bool,
+        diagnostic: WorkflowStartupDiagnostic | None,
+        started_at: float,
+    ) -> _RunInspection:
+        final_worker = self._worker_status_for_run(row.run_id)
+        same_launch = (
+            _same_worker_launch_generation(observed_worker, final_worker)
+            and final_worker is not None
+            and final_worker.workflow_id == row.workflow_id
+        )
+        try:
+            final_row, version = await asyncio.to_thread(
+                _find_request_lifecycle_by_run_id,
+                self._state_root,
+                row.run_id,
+            )
+        except (OSError, sqlite3.Error, ValueError, WorkflowServiceUnavailable):
+            final_row, version = None, -1
+
+        final_inspection: _RunInspection | None = None
+        if (
+            same_launch
+            and final_worker is not None
+            and final_row is not None
+            and version in {0, 1, 2}
+            and _same_request_identity(row, final_row)
+        ):
+            try:
+                final_inspection = await asyncio.to_thread(
+                    _inspect_run,
+                    self._state_root,
+                    final_row,
+                    allowed_roots=self._allowed_roots,
+                    worker_status=final_worker,
+                )
+            except (OSError, sqlite3.Error, ValueError, WorkflowServiceUnavailable):
+                final_inspection = None
+            if final_inspection is not None:
+                final_inspection = replace(
+                    final_inspection,
+                    _worker_generation=_worker_generation(final_worker),
+                    _request_generation=_request_row_generation(final_row),
+                )
+
+        current_worker = self._worker_status_for_run(row.run_id)
+        try:
+            current_row, current_version = await asyncio.to_thread(
+                _find_request_lifecycle_by_run_id,
+                self._state_root,
+                row.run_id,
+            )
+        except (OSError, sqlite3.Error, ValueError, WorkflowServiceUnavailable):
+            current_row, current_version = None, -1
+        same_request_generation = (
+            observed_row is not None
+            and final_row is not None
+            and current_row is not None
+            and _request_row_generation(observed_row) == _request_row_generation(final_row)
+            and _request_row_generation(final_row) == _request_row_generation(current_row)
+        )
+        request_row_matches_projection = (
+            final_row is not None
+            and current_row is not None
+            and _request_row_generation(final_row) == _request_row_generation(current_row)
+        )
+        final_generation_is_fresh = (
+            final_inspection is not None
+            and _worker_generation(final_worker) == _worker_generation(current_worker)
+            and final_row is not None
+            and request_row_matches_projection
+            and current_version == version
+        )
+
+        if final_generation_is_fresh and final_inspection is not None:
+            if final_inspection.status in {"running", "succeeded", "failed", "failed_to_start"}:
+                if diagnostic is not None:
+                    diagnostic.complete_if_active(WorkflowStartupStage.WORKER_READINESS_WAIT)
+                result = final_inspection
+            elif (
+                accept_starting_timeout
+                and final_inspection.status == "starting"
+                and final_inspection._strict_verified
+                and final_inspection._strict_candidate
+                and final_inspection._strict_metadata is not None
+                and final_inspection._strict_metadata.run_format_version in {2, 3}
+                and final_row is not None
+                and final_row.state == "starting"
+                and _is_live_worker_status(final_worker, row.run_id)
+            ):
+                if diagnostic is not None:
+                    diagnostic.complete_if_active(WorkflowStartupStage.WORKER_READINESS_WAIT)
+                result = final_inspection
+            elif final_inspection.status == "needs_reconciliation":
                 if diagnostic is not None:
                     diagnostic.fail(None, reason=WorkflowStartupFailureReason.READINESS_TIMEOUT)
-                return replace(inspection, status="needs_reconciliation")
-            await asyncio.sleep(0.05)
+                result = final_inspection
+            else:
+                if diagnostic is not None:
+                    diagnostic.fail(None, reason=WorkflowStartupFailureReason.READINESS_TIMEOUT)
+                result = replace(final_inspection, status="needs_reconciliation")
+        else:
+            if diagnostic is not None:
+                diagnostic.fail(None, reason=WorkflowStartupFailureReason.READINESS_TIMEOUT)
+            result = replace(last_inspection, status="needs_reconciliation")
+
+        _record_readiness_deadline(
+            run_dir=self._run_directory(row.run_id),
+            row=row,
+            inspection=(final_inspection or result),
+            worker_status=final_worker,
+            request_state=(None if final_row is None else final_row.state),
+            elapsed_ms=max(0, int((time.monotonic() - started_at) * 1000)),
+            same_launch=same_launch and final_generation_is_fresh,
+            same_request_generation=same_request_generation,
+            live=_is_live_worker_status(final_worker, row.run_id),
+            reason_code=_readiness_deadline_reason(result, final_inspection),
+        )
+        return result
 
     async def _snapshot_for_row(
         self,
@@ -2571,6 +2744,85 @@ def _same_request_identity(expected: _RequestRow, current: _RequestRow) -> bool:
             "created_at",
         )
     )
+
+
+def _same_worker_launch_generation(
+    expected: WorkflowWorkerStatus | None,
+    current: WorkflowWorkerStatus | None,
+) -> bool:
+    return (
+        isinstance(expected, WorkflowWorkerStatus)
+        and isinstance(current, WorkflowWorkerStatus)
+        and expected.run_id == current.run_id
+        and expected.workflow_id is not None
+        and expected.workflow_id == current.workflow_id
+        and expected.launch_id is not None
+        and expected.launch_id == current.launch_id
+        and expected.pid is not None
+        and expected.pid == current.pid
+    )
+
+
+def _request_row_generation(row: _RequestRow) -> _REQUEST_ROW_GENERATION:
+    return (
+        row.client_request_id,
+        row.workflow_id,
+        row.run_id,
+        row.request_digest,
+        row.created_at,
+        row.state,
+        row.updated_at,
+    )
+
+
+def _record_readiness_deadline(
+    *,
+    run_dir: Path,
+    row: _RequestRow,
+    inspection: _RunInspection,
+    worker_status: WorkflowWorkerStatus | None,
+    request_state: str | None,
+    elapsed_ms: int,
+    same_launch: bool,
+    same_request_generation: bool,
+    live: bool,
+    reason_code: str,
+) -> None:
+    metadata = inspection._strict_metadata
+    append_lifecycle_event(
+        run_dir,
+        source="bridge",
+        event="worker_readiness_deadline",
+        run_id=row.run_id,
+        workflow_id=row.workflow_id,
+        launch_id=None if worker_status is None else worker_status.launch_id,
+        pid=None if worker_status is None else worker_status.pid,
+        state=inspection.status,
+        reason_code=reason_code,
+        worker_state=("unknown" if worker_status is None else worker_status.state),
+        request_state=request_state or "unknown",
+        elapsed_ms=elapsed_ms,
+        same_launch=same_launch,
+        same_request_generation=same_request_generation,
+        worker_live=live,
+        inspection_reason=None if metadata is None else metadata.reason_code,
+    )
+
+
+def _readiness_deadline_reason(
+    result: _RunInspection,
+    final_inspection: _RunInspection | None,
+) -> str:
+    if result.status != "needs_reconciliation":
+        return "readiness_timeout"
+    metadata = None if final_inspection is None else final_inspection._strict_metadata
+    if metadata is not None and metadata.reason_code in {
+        "strict_execution_uncertain",
+        "strict_execution_invalid",
+        "run_integrity_invalid",
+    }:
+        return metadata.reason_code
+    return "strict_execution_uncertain"
 
 
 def _worker_generation(

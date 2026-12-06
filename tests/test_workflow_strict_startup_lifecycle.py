@@ -19,7 +19,7 @@ from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
 from codex_bridge.server import create_app
 from codex_bridge.ui_api import create_ui_app
-from codex_bridge.workflows.diagnostic_log import append_lifecycle_event
+from codex_bridge.workflows.diagnostic_log import append_lifecycle_event, read_lifecycle_events
 from codex_bridge.workflows.manager import WorkflowWorkerStatus
 from codex_bridge.workflows.service import (
     WorkflowService,
@@ -27,6 +27,7 @@ from codex_bridge.workflows.service import (
     _inspect_run,
     _RequestRow,
     _RunInspection,
+    _StrictRunMetadata,
 )
 from codex_bridge.workflows.strict_definition_repository import (
     StrictWorkflowDefinitionRepository,
@@ -115,7 +116,12 @@ class _ControlledWorkerManager:
             encoding="utf-8",
         )
         self._statuses[run_dir.name] = WorkflowWorkerStatus(
-            run_id=run_dir.name, state="running", pid=25371, returncode=None
+            run_id=run_dir.name,
+            state="running",
+            pid=25371,
+            returncode=None,
+            workflow_id=manifest["workflow_id"],
+            launch_id=launch_id,
         )
         if self.initial_dbos_state == "empty_schema":
             with sqlite3.connect(run_dir / "dbos.sqlite"):
@@ -429,6 +435,8 @@ async def test_startup_wait_never_promotes_failure_or_uncertain_inspection(
         state="failed" if worker_state == "failed" else "running",
         pid=25371,
         returncode=1 if worker_state == "failed" else None,
+        workflow_id="11111111-2222-4333-8444-555555555555",
+        launch_id="1" * 32,
     )
     service = WorkflowService(manager, codex_bridge_port=18001)
     row = _RequestRow(
@@ -455,10 +463,380 @@ async def test_startup_wait_never_promotes_failure_or_uncertain_inspection(
         )
 
     monkeypatch.setattr(service_module, "_inspect_run", inspect)
+    monkeypatch.setattr(
+        service_module,
+        "_find_request_lifecycle_by_run_id",
+        lambda *_args: (row, 1),
+    )
 
     result = await service._wait_for_worker_start(row, accept_starting_timeout=True)
 
     assert result.status != "starting"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change_on_read", "expected_status", "expected_updated_at", "expected_reason"),
+    [
+        (2, "running", "ledger-generation-2", "readiness_timeout"),
+        (3, "needs_reconciliation", "ledger-generation-1", "strict_execution_uncertain"),
+    ],
+)
+async def test_readiness_deadline_reprojects_request_generation_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change_on_read: int,
+    expected_status: str,
+    expected_updated_at: str,
+    expected_reason: str,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "_WORKER_START_TIMEOUT_SECONDS", 0.0)
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    manager = _ControlledWorkerManager(state_root, workspace)
+    row = _RequestRow(
+        client_request_id="readiness-generation-request-0001",
+        workflow_id="11111111-2222-4333-8444-555555555555",
+        run_id="run-" + "b" * 32,
+        request_digest="b" * 64,
+        state="starting",
+        created_at="2026-12-06T00:00:00Z",
+        updated_at="ledger-generation-1",
+    )
+    changed_row = replace(row, updated_at="ledger-generation-2")
+    run_dir = state_root / row.run_id
+    run_dir.mkdir()
+    launch = WorkflowWorkerStatus(
+        run_id=row.run_id,
+        state="running",
+        pid=25371,
+        returncode=None,
+        workflow_id=row.workflow_id,
+        launch_id="a" * 32,
+    )
+    manager._statuses[row.run_id] = launch
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    row_reads = 0
+    projected_rows: list[_RequestRow] = []
+
+    def read_row(*_args: object) -> tuple[_RequestRow, int]:
+        nonlocal row_reads
+        row_reads += 1
+        return (changed_row if row_reads >= change_on_read else row), 2
+
+    def inspect(_root: Path, candidate: _RequestRow, **_kwargs: object) -> _RunInspection:
+        projected_rows.append(candidate)
+        state = "starting" if len(projected_rows) == 1 else "running"
+        return _RunInspection(
+            state,
+            "running",
+            None,
+            None,
+            None,
+            "projection-file-time",
+            _strict_verified=True,
+            _strict_candidate=True,
+            _strict_metadata=_StrictRunMetadata(run_format_version=2),
+        )
+
+    monkeypatch.setattr(service_module, "_find_request_lifecycle_by_run_id", read_row)
+    monkeypatch.setattr(service_module, "_inspect_run", inspect)
+
+    result = await service._wait_for_worker_start(row, accept_starting_timeout=True)
+
+    assert result.status == expected_status
+    assert [candidate.updated_at for candidate in projected_rows] == [
+        row.updated_at,
+        expected_updated_at,
+    ]
+    events = read_lifecycle_events(run_dir, source="bridge", expected_run_id=row.run_id)
+    assert events is not None
+    assert events[-1]["reason_code"] == expected_reason
+    assert events[-1]["same_request_generation"] is False
+
+
+@pytest.mark.asyncio
+async def test_readiness_deadline_accepts_fresh_verified_live_starting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "_WORKER_START_TIMEOUT_SECONDS", 0.0)
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    manager = _ControlledWorkerManager(state_root, workspace)
+    row = _RequestRow(
+        client_request_id="readiness-starting-request-0001",
+        workflow_id="11111111-2222-4333-8444-555555555555",
+        run_id="run-" + "c" * 32,
+        request_digest="c" * 64,
+        state="starting",
+        created_at="2026-12-06T00:00:00Z",
+        updated_at="ledger-generation-1",
+    )
+    (state_root / row.run_id).mkdir()
+    manager._statuses[row.run_id] = WorkflowWorkerStatus(
+        run_id=row.run_id,
+        state="running",
+        pid=25371,
+        returncode=None,
+        workflow_id=row.workflow_id,
+        launch_id="c" * 32,
+    )
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    monkeypatch.setattr(
+        service_module,
+        "_find_request_lifecycle_by_run_id",
+        lambda *_args: (row, 2),
+    )
+    inspected = 0
+
+    def inspect(_root: Path, _candidate: _RequestRow, **_kwargs: object) -> _RunInspection:
+        nonlocal inspected
+        inspected += 1
+        return _RunInspection(
+            "starting",
+            "running",
+            None,
+            None,
+            None,
+            "projection-file-time",
+            _strict_verified=True,
+            _strict_candidate=True,
+            _strict_metadata=_StrictRunMetadata(run_format_version=3),
+        )
+
+    monkeypatch.setattr(service_module, "_inspect_run", inspect)
+
+    result = await service._wait_for_worker_start(row, accept_starting_timeout=True)
+
+    assert result.status == "starting"
+    assert inspected == 2
+
+
+@pytest.mark.asyncio
+async def test_readiness_deadline_uses_fresh_terminal_projection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "_WORKER_START_TIMEOUT_SECONDS", 0.0)
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    manager = _ControlledWorkerManager(state_root, workspace)
+    row = _RequestRow(
+        client_request_id="readiness-terminal-request-0001",
+        workflow_id="11111111-2222-4333-8444-555555555555",
+        run_id="run-" + "e" * 32,
+        request_digest="e" * 64,
+        state="starting",
+        created_at="2026-12-06T00:00:00Z",
+        updated_at="ledger-generation-1",
+    )
+    (state_root / row.run_id).mkdir()
+    running = WorkflowWorkerStatus(
+        run_id=row.run_id,
+        state="running",
+        pid=25371,
+        returncode=None,
+        workflow_id=row.workflow_id,
+        launch_id="e" * 32,
+    )
+    completed = replace(running, state="completed", returncode=0)
+    manager._statuses[row.run_id] = running
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    worker_statuses = iter((running, completed, completed))
+    monkeypatch.setattr(
+        service,
+        "_worker_status_for_run",
+        lambda _run_id: next(worker_statuses),
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_find_request_lifecycle_by_run_id",
+        lambda *_args: (row, 2),
+    )
+    inspected = 0
+
+    def inspect(_root: Path, _candidate: _RequestRow, **_kwargs: object) -> _RunInspection:
+        nonlocal inspected
+        inspected += 1
+        return _RunInspection(
+            "starting" if inspected == 1 else "succeeded",
+            "running" if inspected == 1 else "completed",
+            None,
+            None,
+            {} if inspected == 2 else None,
+            "projection-file-time",
+            _strict_verified=True,
+            _strict_candidate=True,
+            _strict_metadata=_StrictRunMetadata(run_format_version=2),
+        )
+
+    monkeypatch.setattr(service_module, "_inspect_run", inspect)
+
+    result = await service._wait_for_worker_start(row, accept_starting_timeout=True)
+
+    assert result.status == "succeeded"
+    assert inspected == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason_code", ["strict_execution_invalid", "run_integrity_invalid"])
+async def test_readiness_deadline_keeps_final_integrity_failure_uncertain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason_code: str,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "_WORKER_START_TIMEOUT_SECONDS", 0.0)
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    manager = _ControlledWorkerManager(state_root, workspace)
+    row = _RequestRow(
+        client_request_id="readiness-integrity-request-0001",
+        workflow_id="11111111-2222-4333-8444-555555555555",
+        run_id="run-" + "f" * 32,
+        request_digest="f" * 64,
+        state="starting",
+        created_at="2026-12-06T00:00:00Z",
+        updated_at="ledger-generation-1",
+    )
+    run_dir = state_root / row.run_id
+    run_dir.mkdir()
+    manager._statuses[row.run_id] = WorkflowWorkerStatus(
+        run_id=row.run_id,
+        state="running",
+        pid=25371,
+        returncode=None,
+        workflow_id=row.workflow_id,
+        launch_id="f" * 32,
+    )
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    monkeypatch.setattr(
+        service_module,
+        "_find_request_lifecycle_by_run_id",
+        lambda *_args: (row, 2),
+    )
+    inspected = 0
+
+    def inspect(_root: Path, _candidate: _RequestRow, **_kwargs: object) -> _RunInspection:
+        nonlocal inspected
+        inspected += 1
+        if inspected == 1:
+            return _RunInspection(
+                "starting",
+                "running",
+                None,
+                None,
+                None,
+                "projection-file-time",
+                _strict_verified=True,
+                _strict_candidate=True,
+                _strict_metadata=_StrictRunMetadata(run_format_version=2),
+            )
+        return _RunInspection(
+            "needs_reconciliation",
+            "running",
+            None,
+            None,
+            None,
+            "projection-file-time",
+            _strict_metadata=_StrictRunMetadata(
+                run_format_version=2,
+                reason_code=reason_code,
+            ),
+        )
+
+    monkeypatch.setattr(service_module, "_inspect_run", inspect)
+
+    result = await service._wait_for_worker_start(row, accept_starting_timeout=True)
+
+    assert result.status == "needs_reconciliation"
+    assert inspected == 2
+    events = read_lifecycle_events(run_dir, source="bridge", expected_run_id=row.run_id)
+    assert events is not None
+    assert events[-1]["reason_code"] == reason_code
+    assert events[-1]["inspection_reason"] == reason_code
+
+
+@pytest.mark.asyncio
+async def test_readiness_deadline_rejects_a_different_worker_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "_WORKER_START_TIMEOUT_SECONDS", 0.0)
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    manager = _ControlledWorkerManager(state_root, workspace)
+    row = _RequestRow(
+        client_request_id="readiness-launch-request-0001",
+        workflow_id="11111111-2222-4333-8444-555555555555",
+        run_id="run-" + "d" * 32,
+        request_digest="d" * 64,
+        state="starting",
+        created_at="2026-12-06T00:00:00Z",
+        updated_at="ledger-generation-1",
+    )
+    (state_root / row.run_id).mkdir()
+    first_launch = WorkflowWorkerStatus(
+        run_id=row.run_id,
+        state="running",
+        pid=25371,
+        returncode=None,
+        workflow_id=row.workflow_id,
+        launch_id="d" * 32,
+    )
+    second_launch = replace(first_launch, pid=25372, launch_id="e" * 32)
+    manager._statuses[row.run_id] = first_launch
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    status_reads = iter((first_launch, second_launch, second_launch))
+    monkeypatch.setattr(service, "_worker_status_for_run", lambda _run_id: next(status_reads))
+    monkeypatch.setattr(
+        service_module,
+        "_find_request_lifecycle_by_run_id",
+        lambda *_args: (row, 2),
+    )
+    inspections = 0
+
+    def inspect(_root: Path, _candidate: _RequestRow, **_kwargs: object) -> _RunInspection:
+        nonlocal inspections
+        inspections += 1
+        return _RunInspection(
+            "starting",
+            "running",
+            None,
+            None,
+            None,
+            "projection-file-time",
+            _strict_verified=True,
+            _strict_candidate=True,
+            _strict_metadata=_StrictRunMetadata(run_format_version=2),
+        )
+
+    monkeypatch.setattr(service_module, "_inspect_run", inspect)
+
+    result = await service._wait_for_worker_start(row, accept_starting_timeout=True)
+
+    assert result.status == "needs_reconciliation"
+    assert inspections == 1
 
 
 @pytest.mark.parametrize("ledger_signal", ["invocation", "owned_handle"])

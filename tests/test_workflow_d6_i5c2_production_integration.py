@@ -891,6 +891,11 @@ async def test_d6_manager_start_failure_remains_failed_to_start_in_status_projec
         )
         assert inspection.status == "failed_to_start"
         assert inspection.result is None
+        diagnostic = json.loads(
+            (state_root / row.run_id / "startup-diagnostic.json").read_text(encoding="utf-8")
+        )
+        assert diagnostic["failure"]["stage"] == "manager_validation"
+        assert diagnostic["failure"]["reason"] == "worker_failed"
     finally:
         await manager.shutdown()
 

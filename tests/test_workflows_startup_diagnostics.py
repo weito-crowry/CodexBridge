@@ -114,14 +114,14 @@ async def test_starting_state_exception_is_saved_without_secret_text_or_retry(
     workspace.mkdir()
     manager = _FakeWorkerManager(tmp_path / "state", workspace)
     service = WorkflowService(manager, codex_bridge_port=18001)
-    original_set_state = service._set_state
+    original_transition_state = service._transition_state
 
-    async def fail_starting_state(run_id: str, state: str) -> None:
+    async def fail_starting_state(run_id: str, state: str, **kwargs: object) -> None:
         if state == "starting":
             raise RuntimeError(f"{_SECRET_MARKER} {workspace}")
-        await original_set_state(run_id, state)
+        await original_transition_state(run_id, state, **kwargs)
 
-    monkeypatch.setattr(service, "_set_state", fail_starting_state)
+    monkeypatch.setattr(service, "_transition_state", fail_starting_state)
     request = {
         "client_request_id": "workflow409-start-state-0001",
         "workflow_yaml": _workflow_yaml(),
@@ -159,7 +159,7 @@ async def test_starting_state_exception_is_saved_without_secret_text_or_retry(
         for event in lifecycle_events
         if event["event"] == "workflow_state_changed" and event["state"] == "needs_reconciliation"
     )
-    assert "previous_state" not in reconciliation_transition
+    assert reconciliation_transition["previous_state"] == "queued"
     assert _SECRET_MARKER not in lifecycle_text
     assert str(workspace) not in lifecycle_text
 
