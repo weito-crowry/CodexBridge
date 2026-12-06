@@ -1,9 +1,10 @@
 # D7-I0: 複数IssueのWorkflow集約とGit連携（DRAFT）
 
-- **文書状態:** D7 formal design DRAFT。I0の設計記録とI1のpure composition隔離実証を記録する。
+- **文書状態:** D7 formal design DRAFT。I0設計、I1 pure composition、I2 fake-provider compositionの隔離実証を記録する。
 - **基点:** `b67441b5102a0c348028754e6341e643561cfa86`（P5-B document PR #246 merge後のdev）
 - **前提:** [基本仕様](../requirements.md)、[現行実装とターゲット構成](../architecture.md)、D4/D5の単一Issue相当recipe、D6のpinned child Workflow契約。
 - **I1証跡・recipe:** [D7-I1 pure composition](d7-i1-multi-issue-pure-recipe/README.md)
+- **I2証跡・recipe:** [D7-I2 Agent repair composition](d7-i2-multi-issue-agent-recipe/README.md)
 
 ## 1. 目的と境界
 
@@ -25,7 +26,7 @@ I1の正確なinput/output schemaとvariable declarationsは[保存済みroot/ch
 
 ### Single-Issue child
 
-rootのFor loopは入力順に1 itemずつ処理する。child definition IDとrevisionはroot YAMLに固定し、実行時にlatest revisionへ解決し直さない。childへは現在のIssueと共通`max_attempts`のみを渡す。childは既存D5 Repeat-Untilでattemptを有界実行する。
+rootのFor loopは入力順に1 itemずつ処理する。child definition IDとrevisionはroot YAMLに固定し、実行時にlatest revisionへ解決し直さない。childへは現在のIssue、共通`max_attempts`、repair/verification/reviewのAgent設定を渡す。childは既存D5 Repeat-Untilでattemptを有界実行する。
 
 - `OK`はそのIssueを`ACCEPTED`にする。
 - `NG`は同じchild/Issue内の`ng_attempt_findings`へattempt番号付きで保持して次attemptへ進む。
@@ -49,7 +50,7 @@ I1ではroot結果projectionを`do`末尾のpure `set`で作り、`output`はそ
 | --- | --- |
 | **I0** | 本文書に参照recipeのwire、input/output契約、状態/stop/replay意味、D7 slice境界を記録する。 |
 | **I1** | pure fixture verdictによるroot For + pinned child Repeat-Until compositionを隔離実証する。Agent/CodexとGit mutationは使わない。[I1 README/evidence](d7-i1-multi-issue-pure-recipe/README.md)参照。 |
-| **I2** | D5-I5から単一Issue repair childを抽出し、既存D4/D5のAgent/repair wireへ接続する。隔離fake providerで確認する。I2設計・実装は今回行わない。 |
+| **I2** | D5-I5の単一Issue repair loopをpinned childとして抽出し、既存D4/D5 Agent wireを隔離fake providerで確認する。[I2 recipe/evidence](d7-i2-multi-issue-agent-recipe/README.md)。 |
 | **I3** | 既存のread-only `git_status`/`git_diff`機能を再利用し、まずstatus/diff/HEAD/baseおよび変更集合の確認を行う汎用Workflow Git adapterを設計・実装する。read-only境界と実コマンド差分を確認する。local commit/pushが必要なら明示操作、durable evidence/reconciliation、重複・応答喪失条件を別sliceで設計する。Agentの申告だけでmutation成功と扱わない。defaultでpush/mergeしない。force/reset/cleanを禁止し、branch policyはrecipe/inputで与える。同一workspaceを逐次処理し、既存未commit差分を保持する。I3以降は今回行わない。 |
 | **I4** | multi-issue recipeの隔離縦断・複合条件を検証する。 |
 | **I5** | 合意した限定scopeの実機受入とcloseout。 |
@@ -60,4 +61,4 @@ I1ではroot結果projectionを`do`末尾のpure `set`で作り、`output`はそ
 
 I1はchildを先に固定revisionとして登録し、rootがその正確なdefinition ID/revisionを呼ぶ構成を検証した。2 Issue all-accepted（A: NG→OK、B: OK）、REJECTED/UNKNOWNでのsuffix停止、重複ID・短いfixtureのpreflight、output/receipt/variable scope、same-request replay、およびcompleted native runの代表recoverをTemp隔離stateで確認した。テストと結果の詳細は[I1 evidence](d7-i1-multi-issue-pure-recipe/README.md)に記録する。
 
-I1では実Agent/Codex、実Git連携・mutation、GitHub Issue API、実運用Bridge/worker/state、production POST/GETを使っていない。I2以降のrecipe分割、Agent inputs/settings、Gitの具体的なcommand/data contract、mutation authorization/reconciliation、実機multi-issue acceptanceは未実施であり、別sliceで設計する。formal D7 design statusはDRAFTのままとする。
+I1では実Agent/Codex、実Git連携・mutation、GitHub Issue API、実運用Bridge/worker/state、production POST/GETを使っていない。I2はD5 Agent wireとtyped child receiptsをfake providerで確認しただけで、test commandやGit diffを実行していない。I3の汎用read-only Git evidence、後続のmutation authorization/reconciliation、I4の隔離multi-issue縦断、I5の限定実機受入は別sliceとする。formal D7 design statusはDRAFTのままとする。

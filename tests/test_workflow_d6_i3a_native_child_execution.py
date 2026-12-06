@@ -1059,6 +1059,7 @@ def _run_worker(
     prepared_path: str | None = None,
     wrong_workflow_id: str | None = None,
     agent_state_path: str | None = None,
+    timeout_seconds: float = 120,
 ) -> subprocess.CompletedProcess[str]:
     repository_root = Path(__file__).resolve().parents[1]
     environment = os.environ.copy()
@@ -1086,7 +1087,7 @@ def _run_worker(
         env=environment,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=timeout_seconds,
         check=False,
     )
 

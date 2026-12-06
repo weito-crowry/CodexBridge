@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -54,9 +55,70 @@ def _install_fake_agent_provider(
         def __init__(self) -> None:
             self.structured_responses: dict[str, str | None] = {}
 
-        def _recipe_response(self, dispatch_index: int) -> dict[str, Any]:
+        def _recipe_response(
+            self,
+            dispatch_index: int,
+            prompt: str | None = None,
+        ) -> dict[str, Any]:
             if recipe_response_mode is None:
                 raise ValueError("structured recipe response mode is not enabled")
+            if recipe_response_mode.startswith("d7-i2"):
+                if prompt is None:
+                    raise ValueError("D7-I2 fake response requires its rendered prompt")
+                role_match = re.search(
+                    r"^Operation: (repair|verification|review)$", prompt, re.MULTILINE
+                )
+                issue_match = re.search(r"^Issue ID: ([a-z0-9-]+)$", prompt, re.MULTILINE)
+                attempt_match = re.search(r"^Attempt number: ([0-9]+)$", prompt, re.MULTILINE)
+                if role_match is None or issue_match is None or attempt_match is None:
+                    raise ValueError("D7-I2 fake prompt is missing operation identity")
+                role = role_match.group(1)
+                issue_id = issue_match.group(1)
+                attempt = int(attempt_match.group(1))
+                if role == "repair":
+                    return {
+                        "version": 1,
+                        "summary": "Synthetic fake-provider repair report; no source was changed.",
+                        "changed_files": [],
+                        "test_files_changed": False,
+                    }
+                if role == "verification":
+                    command_match = re.search(r"^Exact command: (.+)$", prompt, re.MULTILINE)
+                    command_id_match = re.search(r"^Command ID: (.+)$", prompt, re.MULTILINE)
+                    if command_match is None or command_id_match is None:
+                        raise ValueError("D7-I2 fake verification prompt lacks command identity")
+                    is_unknown = recipe_response_mode.endswith("unknown") and issue_id == "issue-a"
+                    return {
+                        "version": 1,
+                        "executed": not is_unknown,
+                        "command_id": command_id_match.group(1),
+                        "command": command_match.group(1),
+                        "exit_code": None
+                        if is_unknown
+                        else int(issue_id == "issue-a" and attempt == 1),
+                        "summary": (
+                            "Synthetic fake-provider verification report; command was not run."
+                        ),
+                        "evidence_ref": f"fake-provider:verification:{issue_id}:{attempt}",
+                        "unverifiable_reason": "synthetic uncertainty" if is_unknown else None,
+                    }
+                is_unknown = recipe_response_mode.endswith("unknown") and issue_id == "issue-a"
+                return {
+                    "version": 1,
+                    "verdict": "UNKNOWN" if is_unknown else "OK",
+                    "reason": "Synthetic fake-provider review report; no Git diff was inspected.",
+                    "findings": (
+                        [
+                            {
+                                "code": "FAKE_REVIEW_UNCERTAIN",
+                                "message": "The fake provider marks this review uncertain.",
+                                "evidence_ref": f"fake-provider:review:{issue_id}:{attempt}",
+                            }
+                        ]
+                        if is_unknown
+                        else []
+                    ),
+                }
             repair_passed = dispatch_index == 2 and recipe_response_mode != "review-skip"
             if dispatch_index <= 2:
                 return {
@@ -166,14 +228,17 @@ def _install_fake_agent_provider(
                     (
                         client_request_id,
                         json.dumps(handle, sort_keys=True),
-                        "[structured-recipe-test]"
+                        prepared.prompt
+                        if recipe_response_mode is not None
+                        and recipe_response_mode.startswith("d7-i2")
+                        else "[structured-recipe-test]"
                         if recipe_response_mode is not None
                         else prepared.prompt,
                     ),
                 )
             if recipe_response_mode is not None:
                 self.structured_responses[handle["thread_id"]] = json.dumps(
-                    self._recipe_response(dispatch_index),
+                    self._recipe_response(dispatch_index, prepared.prompt),
                     separators=(",", ":"),
                 )
             if uncertain:
@@ -368,6 +433,8 @@ def _main() -> None:
         "start-agent-recipe",
         "start-agent-recipe-review-skip",
         "start-agent-recipe-invalid-review",
+        "start-agent-d7-i2",
+        "start-agent-d7-i2-unknown",
         "recover-agent",
     }:
         if not extra:
@@ -384,6 +451,10 @@ def _main() -> None:
                 if mode == "start-agent-recipe-invalid-review"
                 else "repair-review"
                 if mode == "start-agent-recipe"
+                else "d7-i2-unknown"
+                if mode == "start-agent-d7-i2-unknown"
+                else "d7-i2"
+                if mode == "start-agent-d7-i2"
                 else None
             ),
             block_preflight_directory=extra[1]
@@ -414,6 +485,8 @@ def _main() -> None:
             "start-agent-recipe",
             "start-agent-recipe-review-skip",
             "start-agent-recipe-invalid-review",
+            "start-agent-d7-i2",
+            "start-agent-d7-i2-unknown",
             "start-crash",
             "start-crash-prepared",
             "start-crash-mutation",
