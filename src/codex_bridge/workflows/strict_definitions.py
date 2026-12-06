@@ -965,7 +965,11 @@ class StrictWorkflowDefinitionStore:
             plan = validate_d6_definition(revision, resolver)
         except ChildWorkflowGraphError:
             raise DefinitionInvalid("D6 child Workflow graph is invalid") from None
-        if not plan.edges:
+        from .task_tree import definition_has_call_target
+
+        if not plan.edges and definition_has_call_target(
+            revision.definition, "codexbridge-workflow"
+        ):
             raise DefinitionInvalid("D6 save requires at least one pinned child reference")
 
     def get(
@@ -1282,9 +1286,9 @@ class StrictWorkflowDefinitionStore:
                         )
                         continue
                     if allow_d6_calls:
-                        from .task_tree import definition_has_call_target
+                        from .task_tree import definition_has_d6_runtime_call
 
-                        if definition_has_call_target(revision.definition, "codexbridge-workflow"):
+                        if definition_has_d6_runtime_call(revision.definition):
                             self._validate_d6_graph(revision, self.get_d6_exact)
                     document = revision.definition.get("document")
                     document_name = document.get("name") if isinstance(document, dict) else None
@@ -1751,10 +1755,9 @@ def _d6_caller_revision_base(
         if hashlib.sha256(source_bytes).hexdigest() != source_sha256:
             raise ValueError
         definition = parse_workflow_text(source_yaml)
-        from .task_tree import classify_task_tree
+        from .task_tree import definition_has_d6_runtime_call
 
-        classification = classify_task_tree(definition, strict_contract=True)
-        if not any(call.target == "codexbridge-workflow" for call in classification.calls):
+        if not definition_has_d6_runtime_call(definition):
             raise ValueError
         from .interpreter import _validate_workflow_for_d6
 

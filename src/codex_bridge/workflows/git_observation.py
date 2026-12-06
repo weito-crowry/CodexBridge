@@ -30,6 +30,7 @@ _OID = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z", re.ASCII)
 _STATUS_CHARS = frozenset(" MADRCUT")
 _CONFLICT_CODES = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
 _OBSERVATION_DOMAIN = b"codexbridge.workflow.git-observation.v1\0"
+_GIT_NETWORK_DISABLED_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
 
 
 class _ObservationFailure(Exception):
@@ -52,6 +53,7 @@ def _run(
         cwd=cwd,
         output_limit=output_limit,
         unset_env=_GIT_REDIRECT_ENV,
+        env_overrides=_GIT_NETWORK_DISABLED_ENV,
     )
     if output.timed_out:
         raise _ObservationFailure("git_timeout")

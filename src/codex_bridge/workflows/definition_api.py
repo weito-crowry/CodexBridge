@@ -558,17 +558,17 @@ def _definition_revision_for_etag(
 def _source_contains_d6_call(source_yaml: str) -> bool:
     try:
         from .interpreter import parse_workflow_text
-        from .task_tree import definition_has_call_target
+        from .task_tree import definition_has_d6_runtime_call
 
-        return definition_has_call_target(parse_workflow_text(source_yaml), "codexbridge-workflow")
+        return definition_has_d6_runtime_call(parse_workflow_text(source_yaml))
     except Exception:
         return False
 
 
 def _revision_contains_d6_call(revision: DefinitionRevision) -> bool:
-    from .task_tree import definition_has_call_target
+    from .task_tree import definition_has_d6_runtime_call
 
-    return definition_has_call_target(revision.definition, "codexbridge-workflow")
+    return definition_has_d6_runtime_call(revision.definition)
 
 
 def _mutation_fields(

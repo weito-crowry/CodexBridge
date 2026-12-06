@@ -86,6 +86,7 @@ from .task_tree import (
     TaskTreeClassificationError,
     classify_task_tree,
     definition_has_call_target,
+    definition_has_d6_runtime_call,
 )
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{7,99}\Z", re.ASCII)
@@ -521,9 +522,12 @@ class WorkflowService:
                     if bool(getattr(repository, "supports_contracts", False)):
                         raise WorkflowContractUnavailable() from None
                     raise
-                if definition_has_call_target(
-                    getattr(d6_candidate, "definition", None), "codexbridge-workflow"
-                ):
+                candidate_definition = getattr(d6_candidate, "definition", None)
+                if definition_has_d6_runtime_call(candidate_definition):
+                    if not definition_has_call_target(candidate_definition, "codexbridge-workflow"):
+                        raise WorkflowServiceUnavailable(
+                            "standalone D6 definition cannot start without a pinned child edge"
+                        )
                     if not self._enable_isolated_strict_runtime:
                         raise WorkflowServiceUnavailable(
                             "strict child Workflow runtime is not available"

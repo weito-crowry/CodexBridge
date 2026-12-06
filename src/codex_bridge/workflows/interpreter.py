@@ -41,6 +41,7 @@ SCHEMA_PATH: Traversable = files("codex_bridge.workflows").joinpath("schema", "w
 SUPPORTED_TASKS = frozenset({"do", "set", "switch", "for", "call"})
 SUPPORTED_DIRECTIVES = frozenset({"continue", "exit"})
 _JQ_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_GIT_BASE_OID = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z", re.ASCII)
 # Retained as the Phase 5E-0 fixture and historical evidence, not as a live allowlist.
 SAFE_CODEX_JOB_PROMPT = (
     "2+2を計算し、外部ツール・コマンド・ファイル操作・Git操作・ネットワーク操作を行わず、"
@@ -120,6 +121,7 @@ D6PureActionHandler = Callable[
 D6AgentActionHandler = Callable[
     [str, str, dict[str, Any], Any, dict[str, Any], str, tuple[int, ...]], Any
 ]
+D6GitActionHandler = Callable[[str, str, dict[str, Any], dict[str, Any], str, tuple[int, ...]], Any]
 
 
 def parse_workflow_text(text: str) -> dict[str, Any]:
@@ -1116,6 +1118,16 @@ def _validate_action(
                 strict_contract,
             )
             return
+        if target == "codexbridge-git":
+            if not _allow_d6_calls:
+                raise OwsError("unsupported call target 'codexbridge-git'")
+            _validate_d6_git_observation_call(
+                action.get("with"),
+                task_path,
+                jq_variables.union({"context", "input"}),
+                strict_contract,
+            )
+            return
         if target == "codexbridge-variable":
             if strict_contract is None:
                 raise OwsError("unsupported call target 'codexbridge-variable'")
@@ -1501,6 +1513,37 @@ def _validate_d6_workflow_call(
         visible_variables,
         strict_contract=strict_contract,
     )
+
+
+def _validate_d6_git_observation_call(
+    wire: object,
+    task_path: str,
+    jq_variables: frozenset[str],
+    strict_contract: CompiledContract | None,
+) -> None:
+    if type(strict_contract) is not CompiledContract:
+        raise OwsError("codexbridge-git requires a strict workflow contract")
+    if type(wire) is not dict or set(wire) != {"operation", "base_commit"}:
+        raise OwsError("codexbridge-git with must contain operation and base_commit")
+    if wire["operation"] != "observe":
+        raise OwsError("codexbridge-git operation must be 'observe'")
+    base_commit = wire["base_commit"]
+    if base_commit is None:
+        return
+    if type(base_commit) is not str:
+        raise OwsError("codexbridge-git base_commit must be null, a full OID, or a jq expression")
+    base_path = f"{task_path}.with.base_commit"
+    expression = _optional_expression(base_commit, base_path)
+    if expression is not None:
+        _compile_required_expression(
+            base_commit,
+            base_path,
+            jq_variables,
+            strict_contract=strict_contract,
+        )
+        return
+    if _GIT_BASE_OID.fullmatch(base_commit) is None:
+        raise OwsError("codexbridge-git base_commit must be null, a full OID, or a jq expression")
 
 
 def _reject_jump_cycles(
@@ -2070,6 +2113,7 @@ class Interpreter:
         _d6_child_call_handler: D6ChildCallHandler | None = None,
         _d6_pure_action_handler: D6PureActionHandler | None = None,
         _d6_agent_action_handler: D6AgentActionHandler | None = None,
+        _d6_git_action_handler: D6GitActionHandler | None = None,
         _allow_d6_calls: bool = False,
     ) -> None:
         strict_contract = (
@@ -2081,6 +2125,7 @@ class Interpreter:
             _d6_child_call_handler is not None
             or _d6_pure_action_handler is not None
             or _d6_agent_action_handler is not None
+            or _d6_git_action_handler is not None
         ):
             if strict_contract is None:
                 raise OwsError("D6 private execution requires a strict contract")
@@ -2219,6 +2264,7 @@ class Interpreter:
         self._d6_child_call_handler = _d6_child_call_handler
         self._d6_pure_action_handler = _d6_pure_action_handler
         self._d6_agent_action_handler = _d6_agent_action_handler
+        self._d6_git_action_handler = _d6_git_action_handler
         self._d5_loops = (
             {loop.node_pointer: loop for loop in _structured_loop_plan.loops}
             if _structured_loop_plan is not None
@@ -3345,6 +3391,33 @@ class Interpreter:
                 task_spec,
                 input_data,
                 variables,
+                node_id,
+                iteration_vector,
+            )
+        if operation == "call" and task_spec.get("call") == "codexbridge-git":
+            if self._d6_git_action_handler is None:
+                raise OwsError("codexbridge-git requires a verified D6 runtime")
+            evaluated = self._rewrite_d5_value(
+                node_id,
+                "operation",
+                task_spec["with"],
+                variables,
+            )
+            evaluated_arguments = _evaluate_set_value(
+                evaluated,
+                input_data,
+                variables,
+                strict_contract=(
+                    None if self._structured_loop_plan is not None else self._strict_contract
+                ),
+            )
+            if type(evaluated_arguments) is not dict:
+                raise OwsError("codexbridge-git arguments must be an object")
+            return self._d6_git_action_handler(
+                identity,
+                task_name,
+                task_spec,
+                evaluated_arguments,
                 node_id,
                 iteration_vector,
             )

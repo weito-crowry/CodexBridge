@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -306,7 +307,13 @@ def _install_fake_agent_provider(
         strict_executor.AgentInvocationExecutor = CrashAfterDispatchReceipt
 
 
-def _install_fault_injection(mode: str, marker_path: str) -> None:
+def _install_fault_injection(
+    mode: str,
+    marker_path: str,
+    *,
+    bootstrap: dict[str, Any],
+    root_directory: Path,
+) -> None:
     if mode not in {
         "start-crash",
         "start-crash-prepared",
@@ -314,8 +321,10 @@ def _install_fault_injection(mode: str, marker_path: str) -> None:
         "start-crash-mutation",
         "start-crash-receipt",
         "start-crash-after-receipt",
+        "start-git-checkpoint-crash",
     }:
-        return
+        if not isinstance(bootstrap.get("git_observation_test"), dict):
+            return
     marker = Path(marker_path)
 
     if mode in {"start-crash", "start-crash-prepared", "recover-count-prepared"}:
@@ -411,6 +420,66 @@ def _install_fault_injection(mode: str, marker_path: str) -> None:
 
         d6_native_executor._receipt_step = crash_after_receipt
 
+    git_test = bootstrap.get("git_observation_test")
+    if isinstance(git_test, dict):
+        from codex_bridge.workflows import d6_git_runtime
+
+        calls_path = root_directory / "git-observation-call-count.txt"
+        mutation_marker = root_directory / "git-observation-mutated.txt"
+        workspace = Path(json.loads(bootstrap["manifest_json"])["workspace_root"])
+        original_observe = d6_git_runtime.observe_git_state
+
+        def observe_and_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = original_observe(*args, **kwargs)
+            count = int(calls_path.read_text(encoding="ascii")) if calls_path.exists() else 0
+            count += 1
+            calls_path.write_text(str(count), encoding="ascii")
+            if git_test.get("commit_after_first_observation") is True and count == 1:
+                (workspace / "after-first-observation.txt").write_text(
+                    "committed after first observation\n", encoding="utf-8"
+                )
+                subprocess.run(
+                    ["git", "add", "--", "after-first-observation.txt"],
+                    cwd=workspace,
+                    check=True,
+                    capture_output=True,
+                    shell=False,
+                )
+                subprocess.run(
+                    ["git", "commit", "--quiet", "-m", "after first observation"],
+                    cwd=workspace,
+                    check=True,
+                    capture_output=True,
+                    shell=False,
+                )
+                mutation_marker.write_text("committed", encoding="ascii")
+            return result
+
+        d6_git_runtime.observe_git_state = observe_and_record
+
+        if (
+            mode == "start-git-checkpoint-crash"
+            and git_test.get("crash_after_first_checkpoint") is True
+            and not marker.exists()
+        ):
+            original_execute_step = d6_native_executor.Interpreter._execute_step
+
+            def crash_after_git_checkpoint(self: Any, *args: Any, **kwargs: Any) -> Any:
+                result = original_execute_step(self, *args, **kwargs)
+                operation = args[2] if len(args) > 2 else kwargs.get("operation")
+                task_spec = args[3] if len(args) > 3 else kwargs.get("task_spec")
+                if (
+                    operation == "call"
+                    and isinstance(task_spec, dict)
+                    and task_spec.get("call") == "codexbridge-git"
+                    and not marker.exists()
+                ):
+                    marker.write_text("checkpoint returned", encoding="ascii")
+                    os._exit(86)
+                return result
+
+            d6_native_executor.Interpreter._execute_step = crash_after_git_checkpoint
+
 
 def _read_bootstrap(path: Path) -> tuple[str, str]:
     value = json.loads(path.read_text(encoding="utf-8"))
@@ -469,7 +538,12 @@ def _main() -> None:
         if mode == "start-agent-observe-blocked" and len(extra) < 2:
             raise ValueError("fake observation gate directory is required")
     database = root_directory / "dbos.sqlite"
-    _install_fault_injection(mode, extra[0] if extra else "")
+    _install_fault_injection(
+        mode,
+        extra[0] if extra else "",
+        bootstrap=bootstrap,
+        root_directory=root_directory,
+    )
     DBOS(config=_dbos_config(database))
     try:
         DBOS.launch()
@@ -492,6 +566,7 @@ def _main() -> None:
             "start-crash-mutation",
             "start-crash-receipt",
             "start-crash-after-receipt",
+            "start-git-checkpoint-crash",
             "start-wrong-root-id",
         }:
             requested_root_id = manifest["workflow_id"]
@@ -499,13 +574,19 @@ def _main() -> None:
                 if not extra:
                     raise ValueError("wrong workflow id is required")
                 requested_root_id = extra[0]
+            root_arguments = (
+                str(root_directory),
+                manifest_json,
+                anchor_json,
+                bootstrap.get("agent_authority_json"),
+            )
+            allowed_roots = bootstrap.get("allowed_roots")
+            if type(allowed_roots) is list:
+                root_arguments += (allowed_roots,)
             with SetWorkflowID(requested_root_id):
                 handle = DBOS.start_workflow(
                     execute_d6_native_root_workflow,
-                    str(root_directory),
-                    manifest_json,
-                    anchor_json,
-                    bootstrap.get("agent_authority_json"),
+                    *root_arguments,
                 )
             if handle.workflow_id != requested_root_id:
                 raise RuntimeError("DBOS returned an unexpected root workflow ID")

@@ -1,11 +1,12 @@
 # D7-I0: 複数IssueのWorkflow集約とGit連携（DRAFT）
 
-- **文書状態:** D7 formal design DRAFT。I0設計、I1 pure composition、I2 fake-provider compositionの隔離実証を記録する。
+- **文書状態:** D7 formal design DRAFT。I0設計、I1 pure composition、I2 fake-provider composition、I3-B Git observation runtimeの隔離実証を記録する。
 - **基点:** `b67441b5102a0c348028754e6341e643561cfa86`（P5-B document PR #246 merge後のdev）
 - **前提:** [基本仕様](../requirements.md)、[現行実装とターゲット構成](../architecture.md)、D4/D5の単一Issue相当recipe、D6のpinned child Workflow契約。
 - **I1証跡・recipe:** [D7-I1 pure composition](d7-i1-multi-issue-pure-recipe/README.md)
 - **I2証跡・recipe:** [D7-I2 Agent repair composition](d7-i2-multi-issue-agent-recipe/README.md)
-- **I3-A証跡:** [汎用Git read-only observationとI3-B wire設計](D7-I3A-git-observation.md)
+- **I3-A証跡:** [汎用Git read-only observation](D7-I3A-git-observation.md)
+- **I3-B証跡:** [D6 v3 Git observation runtime](D7-I3B-git-runtime.md)
 
 ## 1. 目的と境界
 
@@ -53,7 +54,7 @@ I1ではroot結果projectionを`do`末尾のpure `set`で作り、`output`はそ
 | **I1** | pure fixture verdictによるroot For + pinned child Repeat-Until compositionを隔離実証する。Agent/CodexとGit mutationは使わない。[I1 README/evidence](d7-i1-multi-issue-pure-recipe/README.md)参照。 |
 | **I2** | D5-I5の単一Issue repair loopをpinned childとして抽出し、既存D4/D5 Agent wireを隔離fake providerで確認する。[I2 recipe/evidence](d7-i2-multi-issue-agent-recipe/README.md)。 |
 | **I3-A** | Workflow向けgeneric Git read-only observation primitiveとDTOを作り、D6 v3/DBOS接続点を設計記録する。[I3-A evidence](D7-I3A-git-observation.md)。Workflow runtimeにはまだ接続しない。 |
-| **I3-B** | `codexbridge-git` observe wireをverified D6 v3 root/childへ限定接続し、node/iteration identityを含む既存DBOS durable step/checkpointで観測結果を固定する。新schema/ledgerは要件が判明した場合だけ検討する。 |
+| **I3-B** | `codexbridge-git` observe wireをverified D6 v3 root/childへ限定接続し、node/iteration identityを含む既存DBOS durable step/checkpointで観測結果を固定する。新schema/ledgerは要件が判明した場合だけ検討する。[I3-B evidence](D7-I3B-git-runtime.md)。 |
 | **I3-C** | 必要なGit mutationをexpected HEAD/index/worktree、commit identity、reconciliationとともに別設計する。Agent申告だけで成功扱いせず、push/remoteは明示操作とする。 |
 | **I4** | multi-issue recipeの隔離縦断・複合条件を検証する。 |
 | **I5** | 合意した限定scopeの実機受入とcloseout。 |
@@ -64,4 +65,4 @@ I1ではroot結果projectionを`do`末尾のpure `set`で作り、`output`はそ
 
 I1はchildを先に固定revisionとして登録し、rootがその正確なdefinition ID/revisionを呼ぶ構成を検証した。2 Issue all-accepted（A: NG→OK、B: OK）、REJECTED/UNKNOWNでのsuffix停止、重複ID・短いfixtureのpreflight、output/receipt/variable scope、same-request replay、およびcompleted native runの代表recoverをTemp隔離stateで確認した。テストと結果の詳細は[I1 evidence](d7-i1-multi-issue-pure-recipe/README.md)に記録する。
 
-I1では実Agent/Codex、実Git連携・mutation、GitHub Issue API、実運用Bridge/worker/state、production POST/GETを使っていない。I2はD5 Agent wireとtyped child receiptsをfake providerで確認しただけで、test commandやGit diffを実行していない。I3-Aはread-only observation primitiveとI3-B接続案を実装・文書化したが、D6 graph/interpreter/native executor/DBOS runtimeからは呼び出せない。I3-Bのruntime connection、I3-C mutation、I4の隔離multi-issue縦断、I5の限定実機受入は未実施である。formal D7 design statusはDRAFTのままとする。
+I1では実Agent/Codex、実Git連携・mutation、GitHub Issue API、実運用Bridge/worker/state、production POST/GETを使っていない。I2はD5 Agent wireとtyped child receiptsをfake providerで確認しただけで、test commandやGit diffを実行していない。I3-Aのread-only primitiveは[I3-A evidence](D7-I3A-git-observation.md)、verified D6 v3 runtime接続・DBOS checkpoint replayは[I3-B evidence](D7-I3B-git-runtime.md)に記録した。I3-Bも隔離native Git fixtureとfake-free D6 runtimeに限り、実運用Git、Agent/Codex、production API/stateは使っていない。I3-C mutation、I4の隔離multi-issue縦断、I5の限定実機受入は未実施である。formal D7 design statusはDRAFTのままとする。

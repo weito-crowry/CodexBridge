@@ -18,6 +18,9 @@ class TaskTreeClassificationError(ValueError):
     """A task tree cannot be classified or mixes external call families."""
 
 
+_D6_RUNTIME_CALL_TARGETS = frozenset({"codexbridge-workflow", "codexbridge-git"})
+
+
 @dataclass(frozen=True, slots=True)
 class TaskCall:
     target: str
@@ -115,6 +118,16 @@ def definition_has_call_target(definition: object, target: str) -> bool:
         return False
 
 
+def definition_has_d6_runtime_call(definition: object) -> bool:
+    try:
+        return any(
+            call.target in _D6_RUNTIME_CALL_TARGETS
+            for call in classify_task_tree(definition, strict_contract=False).calls
+        )
+    except TaskTreeClassificationError:
+        return False
+
+
 __all__ = [
     "StrictTaskTreeClassification",
     "StrictTaskTreeKind",
@@ -122,4 +135,5 @@ __all__ = [
     "TaskTreeClassificationError",
     "classify_task_tree",
     "definition_has_call_target",
+    "definition_has_d6_runtime_call",
 ]

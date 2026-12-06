@@ -31,6 +31,7 @@ from .task_tree import (
     TaskCall,
     TaskTreeClassificationError,
     classify_task_tree,
+    definition_has_d6_runtime_call,
 )
 
 _GRAPH_DOMAIN = "codexbridge-child-workflow-graph-v1"
@@ -142,11 +143,9 @@ def validate_d6_definition(
             )
         except StructuredLoopError as error:
             raise ChildWorkflowGraphError("strict Workflow loop plan is invalid") from error
-        has_child_calls = any(
-            call.target == "codexbridge-workflow" for call in classification.calls
-        )
+        has_d6_runtime_calls = definition_has_d6_runtime_call(definition)
         try:
-            if has_child_calls:
+            if has_d6_runtime_calls:
                 _validate_workflow_for_d6(
                     definition,
                     max_live_codex_jobs=revision.max_live_codex_jobs,

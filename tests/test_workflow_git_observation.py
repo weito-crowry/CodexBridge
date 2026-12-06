@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import codex_bridge.git_tools as git_tools
 import codex_bridge.workflows.git_observation as observation
 from codex_bridge.git_tools import _GitOutput
 from codex_bridge.workflows.contracts import MAX_OUTPUT_BYTES, canonical_json
@@ -275,6 +276,30 @@ def test_observe_ignores_git_repository_redirect_environment(
     assert result["branch"] == "main"
 
 
+def test_observation_disables_lazy_fetch_and_git_transports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _head = _repo(tmp_path)
+    original_popen = git_tools.subprocess.Popen
+    environments: list[dict[str, str]] = []
+
+    def inspect_environment(*args: object, **kwargs: object):
+        environment = kwargs.get("env")
+        assert isinstance(environment, dict)
+        environments.append(environment)
+        return original_popen(*args, **kwargs)
+
+    monkeypatch.setattr(git_tools.subprocess, "Popen", inspect_environment)
+
+    result = _observe(repo)
+
+    assert result["ok"] is True
+    assert environments
+    assert all(environment.get("GIT_NO_LAZY_FETCH") == "1" for environment in environments)
+    assert all(environment.get("GIT_ALLOW_PROTOCOL") == "" for environment in environments)
+
+
 def test_observe_does_not_write_head_or_index(tmp_path: Path) -> None:
     repo, base = _repo(tmp_path)
     (repo / "staged.txt").write_text("staged\n", encoding="utf-8")
@@ -317,6 +342,7 @@ def test_observe_fails_closed_for_runner_and_porcelain_failures(
         cwd: str,
         output_limit: int,
         unset_env: tuple[str, ...],
+        env_overrides: dict[str, str] | None = None,
     ) -> _GitOutput:
         if args[:2] == ["--no-pager", "status"]:
             if fault == "truncated":
@@ -327,7 +353,13 @@ def test_observe_fails_closed_for_runner_and_porcelain_failures(
                 return _stdout_output(b"??bad\0")
             if fault == "path_encoding":
                 return _stdout_output(b"?? \xff\0")
-        return real_run(args, cwd=cwd, output_limit=output_limit, unset_env=unset_env)
+        return real_run(
+            args,
+            cwd=cwd,
+            output_limit=output_limit,
+            unset_env=unset_env,
+            env_overrides=env_overrides,
+        )
 
     monkeypatch.setattr(observation, "_run_git", injected)
 
@@ -350,10 +382,17 @@ def test_observe_rejects_oversize_result_without_truncating_paths(
         cwd: str,
         output_limit: int,
         unset_env: tuple[str, ...],
+        env_overrides: dict[str, str] | None = None,
     ) -> _GitOutput:
         if args[:2] == ["--no-pager", "status"]:
             return _stdout_output(raw)
-        return real_run(args, cwd=cwd, output_limit=output_limit, unset_env=unset_env)
+        return real_run(
+            args,
+            cwd=cwd,
+            output_limit=output_limit,
+            unset_env=unset_env,
+            env_overrides=env_overrides,
+        )
 
     monkeypatch.setattr(observation, "_run_git", oversized_status)
 
@@ -377,6 +416,7 @@ def test_observe_rechecks_head_before_returning_success(
         cwd: str,
         output_limit: int,
         unset_env: tuple[str, ...],
+        env_overrides: dict[str, str] | None = None,
     ) -> _GitOutput:
         nonlocal head_reads
         if (
@@ -386,7 +426,13 @@ def test_observe_rechecks_head_before_returning_success(
             head_reads += 1
             if head_reads == 2:
                 return _stdout_output((original_head + "\n").encode("ascii"))
-        return real_run(args, cwd=cwd, output_limit=output_limit, unset_env=unset_env)
+        return real_run(
+            args,
+            cwd=cwd,
+            output_limit=output_limit,
+            unset_env=unset_env,
+            env_overrides=env_overrides,
+        )
 
     monkeypatch.setattr(observation, "_run_git", change_head_on_final_read)
 
@@ -407,13 +453,20 @@ def test_observe_rechecks_branch_before_returning_success(
         cwd: str,
         output_limit: int,
         unset_env: tuple[str, ...],
+        env_overrides: dict[str, str] | None = None,
     ) -> _GitOutput:
         nonlocal branch_reads
         if args[:2] == ["--no-pager", "symbolic-ref"]:
             branch_reads += 1
             if branch_reads == 2:
                 return _stdout_output(b"changed-branch\n")
-        return real_run(args, cwd=cwd, output_limit=output_limit, unset_env=unset_env)
+        return real_run(
+            args,
+            cwd=cwd,
+            output_limit=output_limit,
+            unset_env=unset_env,
+            env_overrides=env_overrides,
+        )
 
     monkeypatch.setattr(observation, "_run_git", change_branch_on_final_read)
 

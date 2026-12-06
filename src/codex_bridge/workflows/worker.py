@@ -1473,6 +1473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     d6_anchor_json: str | None = None
     d6_authority_json: str | None = None
     d6_root_workflow: Any | None = None
+    d6_git_allowed_roots: list[str] | None = None
     strict_execution_mode = args.strict_runtime_mode
     manifest: dict[str, Any]
     definition_text: str
@@ -1480,13 +1481,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.d6_runtime:
         if strict_execution_mode is not None:
             raise OwsError("D6 and strict v2 worker modes cannot be combined")
-        from .d6_native_executor import execute_d6_native_root_workflow
+        from .d6_native_executor import _snapshot_uses_git, execute_d6_native_root_workflow
 
         d6_root_workflow = execute_d6_native_root_workflow
         d6_reserved, d6_manifest_json, d6_anchor_json, d6_authority_json = (
             _verify_d6_worker_runtime(args, run_dir)
         )
         manifest = d6_reserved.context.manifest.to_dict()
+        if _snapshot_uses_git(d6_reserved.snapshot):
+            d6_git_allowed_roots = list(args.allowed_root)
         definition_text = ""
         input_data = d6_reserved.snapshot.root_input
     elif strict_execution_mode is not None:
@@ -1661,13 +1664,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 requested_workflow_id = str(workflow_id)
                 assert d6_root_workflow is not None
                 assert d6_manifest_json is not None and d6_anchor_json is not None
+                d6_root_arguments: tuple[Any, ...] = (
+                    str(run_dir),
+                    d6_manifest_json,
+                    d6_anchor_json,
+                    d6_authority_json,
+                )
+                if d6_git_allowed_roots is not None:
+                    d6_root_arguments += (d6_git_allowed_roots,)
                 with SetWorkflowID(requested_workflow_id):
                     handle = DBOS.start_workflow(
                         d6_root_workflow,
-                        str(run_dir),
-                        d6_manifest_json,
-                        d6_anchor_json,
-                        d6_authority_json,
+                        *d6_root_arguments,
                     )
                 if handle.workflow_id != requested_workflow_id:
                     raise OwsError("DBOS workflow_id differs from the D6 root manifest ID")
