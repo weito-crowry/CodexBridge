@@ -13,12 +13,21 @@
 - **D6-I5-C2** では、明示opt-inのproduction execution pathとtemp stateのAPI-to-worker縦断を検証します。全体pytest・計測条件・結果は [I5-C2 evidence](phases/D6-I5C2-production-integration.md) を参照してください。運用migration/Bridge変更/実Agentは本工程の対象外です。
 - 現行実装と将来案の差分は [architecture.md](architecture.md) に記載します。
 
+## Workflow性能改善の完了範囲
+
+Issue #241のP0–P5B性能調査・限定改善・受入は記録済みで、#241はclose済みです。各段階の入口は[P0/P1](phases/workflow-perf-P0P1-test-profile.md)、[P2-A](phases/workflow-perf-P2A-result-wait.md)、[P2-B](phases/workflow-perf-P2B-graph-validation.md)、[P2-C](phases/workflow-perf-P2C-pytest-parallel.md)、[P2-D](phases/workflow-perf-P2D-windows-test-path.md)、[P3-A](phases/workflow-perf-P3A-admission-profile.md)、[P3-B](phases/workflow-perf-P3B-admission-candidates.md)、[P4-A](phases/workflow-perf-P4A-terminal-admission-sync.md)、[P4-B](phases/workflow-perf-P4B-worker-exit-sync.md)、[P4-C](phases/workflow-perf-P4C-readiness-race.md)、[P5-A](phases/workflow-perf-P5A-integrated-test-acceptance.md)、[P5-B実運用限定受入](phases/workflow-perf-P5B-operational-acceptance.md)です。
+
+この完了範囲はWorkflow全体の受入ではありません。formal D1–D6 design statusは引き続きDRAFTです。D7は再開可能で、P3-C readiness/GET高速化は実運用で効果を確認するまで保留です。残課題は#242（definition一覧GET timeout）、#243（不確定raw v3 running候補）、#221（readiness/terminal raceの歴史的原因は未確定）、#245（v3 tasks/task-events read API）で追跡します。
+
+P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 skip、pytest/driver exit 1でした。4件は既知Console failureです。全体Ruffもexit 1（check 95件、format 10 files）、module-size gateは既存46件でexit 1でした。これらの記録はP5-Bで変更していません。詳細と静的検査結果は各段階の証跡を参照してください。
+
 ## 文書目次
 
 | 文書 | 状態 | 内容 |
 | --- | --- | --- |
 | [基本仕様 v0.2](requirements.md) | 合意済み | Workflowの構造、修正反復、判定、変数、契約、実行履歴、操作面 |
 | [現行実装とターゲット構成](architecture.md) | 現状記録 / 将来構成案 | OWS、DBOS、保存定義、request ledger、MCP、Consoleの現状と拡張境界 |
+| [Workflow性能改善 P0–P5B](phases/workflow-perf-P5B-operational-acceptance.md) | #241 close済み（限定scope）。関連open issueは個別追跡 | 計測、限定改善、P5-A総合テストとP5-B実運用限定受入の入口。formal D1–D6設計承認を意味しない |
 | [ADR 0001: 構造化ループ](decisions/0001-structured-loops.md) | Accepted（基本方針） | 新規修正ループに任意ジャンプを使わない方針と互換性 |
 | [ADR 0002: contractのrevision保存と正規化](decisions/0002-contract-storage-and-normalization.md) | Proposed（レビュー待ち） | contract revision保存、hash binding、strict input normalizationの設計候補 |
 | [ADR 0003: run-local変数DBとmanifest v2](decisions/0003-run-local-variable-store-and-manifest-v2.md) | Proposed（レビュー待ち） | run別変数DB、DB移行、request binding、strict v2回復・replayの設計候補 |
