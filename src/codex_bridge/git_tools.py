@@ -25,8 +25,16 @@ class _GitOutput:
     launch_failed: bool = False
 
 
-def _run_git(args: list[str], *, cwd: str, output_limit: int = MAX_GIT_OUTPUT_BYTES) -> _GitOutput:
+def _run_git(
+    args: list[str],
+    *,
+    cwd: str,
+    output_limit: int = MAX_GIT_OUTPUT_BYTES,
+    unset_env: tuple[str, ...] = (),
+) -> _GitOutput:
     env = os.environ.copy()
+    for name in unset_env:
+        env.pop(name, None)
     env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat"})
     try:
         process = subprocess.Popen(
