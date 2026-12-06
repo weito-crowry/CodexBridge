@@ -22,6 +22,9 @@ from codex_bridge.workflows.service import (
     _verified_active_workspace,
 )
 from codex_bridge.workflows.strict_binding import StrictWorkflowBindingVerifier
+from codex_bridge.workflows.strict_definition_repository import (
+    StrictWorkflowDefinitionRepository,
+)
 from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
 from codex_bridge.workflows.strict_manifest import (
     StrictWorkflowSnapshotWriter,
@@ -484,12 +487,206 @@ def test_strict_v2_admission_reuses_only_fresh_verified_workspace(
                 str(requested_workspace.resolve()),
                 allowed_roots,
             )
+        with pytest.raises(WorkflowConcurrencyConflict):
+            service_module._assert_strict_admission_capacity(
+                fixture.state_root,
+                str(requested_workspace.resolve()),
+                allowed_roots,
+                promote_terminal_states=True,
+                request_schema_version=1,
+            )
     finally:
         definition_path.write_bytes(definition_bytes)
 
-    assert inspect_calls == 4
-    assert active_workspace_calls == 1
+    assert inspect_calls == 5
+    assert active_workspace_calls == 2
     assert database.read_bytes() == database_bytes
+
+
+def test_post_capacity_scan_persists_authoritative_v2_prestart_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _strict_fixture(tmp_path)
+    requests = StrictWorkflowRequestStore(fixture.state_root)
+    requests.update_state(_RUN_ID, "running")
+    (fixture.run_directory / "worker-entry-status.json").write_text(
+        '{"state":"failed","exit_code":1,"error_code":"missing_workflows_extra"}',
+        encoding="utf-8",
+    )
+    row = replace(_strict_row(fixture), state="running")
+    projected = _inspect_run(
+        fixture.state_root,
+        row,
+        allowed_roots=(str(tmp_path.resolve()),),
+    )
+    assert projected.status == "failed_to_start"
+    assert projected._strict_verified is True
+    assert projected._verified_request_binding is not None
+
+    requested_workspace = tmp_path / "requested-workspace"
+    requested_workspace.mkdir()
+    calls = 0
+    original_inspect = service_module._inspect_run
+
+    def count_inspections(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return original_inspect(*args, **kwargs)
+
+    monkeypatch.setattr(service_module, "_inspect_run", count_inspections)
+
+    service_module._assert_strict_admission_capacity(
+        fixture.state_root,
+        str(requested_workspace),
+        (str(tmp_path.resolve()),),
+    )
+    assert requests.read_binding(_RUN_ID).state == "running"
+
+    service_module._assert_strict_admission_capacity(
+        fixture.state_root,
+        str(requested_workspace),
+        (str(tmp_path.resolve()),),
+        promote_terminal_states=True,
+        request_schema_version=1,
+    )
+    assert requests.read_binding(_RUN_ID).state == "failed_to_start"
+    assert calls == 2
+
+    service_module._assert_strict_admission_capacity(
+        fixture.state_root,
+        str(requested_workspace),
+        (str(tmp_path.resolve()),),
+        promote_terminal_states=True,
+        request_schema_version=1,
+    )
+    assert calls == 2
+
+
+def test_post_capacity_scan_does_not_promote_when_allowed_root_verification_fails(
+    tmp_path: Path,
+) -> None:
+    fixture = _strict_fixture(tmp_path)
+    requests = StrictWorkflowRequestStore(fixture.state_root)
+    requests.update_state(_RUN_ID, "running")
+    requested_workspace = tmp_path / "requested-workspace"
+    requested_workspace.mkdir()
+
+    with pytest.raises(WorkflowConcurrencyConflict):
+        service_module._assert_strict_admission_capacity(
+            fixture.state_root,
+            str(requested_workspace),
+            (),
+            promote_terminal_states=True,
+            request_schema_version=1,
+        )
+
+    assert requests.read_binding(_RUN_ID).state == "running"
+
+
+@pytest.mark.asyncio
+async def test_strict_saved_post_uses_terminal_sync_inside_new_request_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _strict_fixture(tmp_path)
+    requests = StrictWorkflowRequestStore(fixture.state_root)
+    requests.update_state(_RUN_ID, "running")
+    (fixture.run_directory / "worker-entry-status.json").write_text(
+        '{"state":"failed","exit_code":1,"error_code":"missing_workflows_extra"}',
+        encoding="utf-8",
+    )
+    requested_workspace = tmp_path / "requested-workspace"
+    requested_workspace.mkdir()
+    manager = _WorkerManager(fixture.state_root, fixture.workspace)
+    manager.allowed_roots = (str(tmp_path.resolve()),)
+    manager.enable_isolated_strict_runtime = True
+    manager._enable_isolated_strict_codex_jobs = True
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_isolated_strict_codex_jobs=True,
+    )
+    capacity_options: list[dict[str, Any]] = []
+    original_capacity_check = service_module._assert_strict_admission_capacity
+
+    def stop_after_capacity_check(*args: Any, **kwargs: Any) -> None:
+        capacity_options.append(dict(kwargs))
+        original_capacity_check(*args, **kwargs)
+        raise WorkflowConcurrencyConflict("test stops before new run allocation")
+
+    monkeypatch.setattr(
+        service_module,
+        "_assert_strict_admission_capacity",
+        stop_after_capacity_check,
+    )
+
+    with pytest.raises(WorkflowConcurrencyConflict):
+        await service.start_saved_workflow(
+            repository=StrictWorkflowDefinitionRepository(fixture.state_root),
+            definition_id=fixture.manifest.definition_id,
+            revision=fixture.manifest.definition_revision,
+            client_request_id="p4a-strict-new-request-0001",
+            input_data={},
+            workspace_root=str(requested_workspace.resolve()),
+        )
+
+    assert capacity_options == [
+        {
+            "promote_terminal_states": True,
+            "request_schema_version": 1,
+            "worker_manager": manager,
+        }
+    ]
+    assert requests.read_binding(_RUN_ID).state == "failed_to_start"
+    assert manager.start_calls == []
+
+
+@pytest.mark.asyncio
+async def test_existing_strict_request_replay_skips_admission_writer_and_worker_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _strict_fixture(tmp_path)
+    requests = StrictWorkflowRequestStore(fixture.state_root)
+    requests.update_state(_RUN_ID, "running")
+    (fixture.run_directory / "worker-entry-status.json").write_text(
+        '{"state":"failed","exit_code":1,"error_code":"missing_workflows_extra"}',
+        encoding="utf-8",
+    )
+    manager = _WorkerManager(fixture.state_root, fixture.workspace)
+    manager.allowed_roots = (str(tmp_path.resolve()),)
+    manager.enable_isolated_strict_runtime = True
+    manager._enable_isolated_strict_codex_jobs = True
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_isolated_strict_codex_jobs=True,
+    )
+
+    def admission_writer_must_not_run(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("an existing request replay must not enter new-request admission")
+
+    monkeypatch.setattr(
+        service_module,
+        "_assert_strict_admission_capacity",
+        admission_writer_must_not_run,
+    )
+    replayed = await service.start_saved_workflow(
+        repository=StrictWorkflowDefinitionRepository(fixture.state_root),
+        definition_id=fixture.manifest.definition_id,
+        revision=fixture.manifest.definition_revision,
+        client_request_id="i5b1-request-create-0001",
+        input_data={},
+        workspace_root=str(fixture.workspace.resolve()),
+    )
+
+    assert replayed.run_id == _RUN_ID
+    assert replayed.status == "failed_to_start"
+    assert requests.read_binding(_RUN_ID).state == "running"
+    assert manager.start_calls == []
 
 
 def test_inconsistent_strict_snapshot_keeps_workspace_conflict(tmp_path: Path) -> None:

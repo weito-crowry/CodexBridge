@@ -66,7 +66,12 @@ from .strict_reader_gate import (
     classify_readonly,
     verify_strict_reserved_readonly,
 )
-from .strict_requests import StrictWorkflowRequestError, StrictWorkflowRequestStore
+from .strict_requests import (
+    StrictWorkflowRequestConflict,
+    StrictWorkflowRequestError,
+    StrictWorkflowRequestReservation,
+    StrictWorkflowRequestStore,
+)
 from .strict_variable_runtime import checkpoint_identity_from_manifest
 from .strict_variables import StrictWorkflowRunBindingInput, StrictWorkflowVariableStore
 from .task_tree import (
@@ -312,6 +317,9 @@ class _RunInspection:
     _strict_metadata: _StrictRunMetadata | None = None
     _d6_agent_invocations: tuple[Any, ...] | None = field(default=None, repr=False, compare=False)
     _verified_workspace: Path | None = field(default=None, repr=False, compare=False)
+    _verified_request_binding: StrictWorkflowRequestReservation | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 class WorkflowService:
@@ -893,6 +901,9 @@ class WorkflowService:
                     self._state_root,
                     prepared.workspace_root,
                     self._allowed_roots,
+                    promote_terminal_states=True,
+                    request_schema_version=request_info.user_version,
+                    worker_manager=self._worker_manager,
                 )
             except WorkflowConcurrencyConflict:
                 raise
@@ -1070,7 +1081,9 @@ class WorkflowService:
         if missing:
             raise WorkflowServiceUnavailable("workflow dependencies are unavailable")
         try:
-            await asyncio.to_thread(StrictWorkflowRequestStore(self._state_root).inspect)
+            request_info = await asyncio.to_thread(
+                StrictWorkflowRequestStore(self._state_root).inspect
+            )
         except (StrictWorkflowRequestError, OSError, sqlite3.Error, ValueError):
             raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
 
@@ -1079,6 +1092,9 @@ class WorkflowService:
             self._state_root,
             prepared.workspace_root,
             self._allowed_roots,
+            promote_terminal_states=True,
+            request_schema_version=request_info.user_version,
+            worker_manager=self._worker_manager,
         )
         try:
             run_dir = Path(await asyncio.to_thread(self._worker_manager.create_run_directory))
@@ -2293,7 +2309,13 @@ def _assert_strict_admission_capacity(
     state_root: Path,
     workspace_root: str,
     allowed_roots: tuple[str, ...],
+    *,
+    promote_terminal_states: bool = False,
+    request_schema_version: int | None = None,
+    worker_manager: WorkflowWorkerStarter | None = None,
 ) -> None:
+    if promote_terminal_states and request_schema_version not in {1, 2}:
+        raise WorkflowServiceUnavailable("workflow request ledger is unavailable")
     root = _ensure_state_root(state_root, create=False)
     if root is None:
         raise WorkflowServiceUnavailable("workflow request ledger is unavailable")
@@ -2316,8 +2338,27 @@ def _assert_strict_admission_capacity(
     active_workspaces: list[Path] = []
     for candidate_sql in candidates:
         candidate = _row_from_sql(candidate_sql)
-        inspection = _inspect_run(state_root, candidate, allowed_roots=allowed_roots)
+        worker_status = (
+            _manager_worker_status(worker_manager, candidate.run_id)
+            if promote_terminal_states
+            else None
+        )
+        inspection = _inspect_run(
+            state_root,
+            candidate,
+            allowed_roots=allowed_roots,
+            worker_status=worker_status,
+        )
         if inspection.status in _TERMINAL_STATES:
+            if promote_terminal_states:
+                if _is_managed_worker_in_progress(worker_status, candidate.run_id):
+                    raise WorkflowConcurrencyConflict("workflow capacity is occupied")
+                _promote_inspected_terminal_state(
+                    root,
+                    candidate,
+                    inspection,
+                    expected_user_version=request_schema_version,
+                )
             continue
         if inspection.status not in _ACTIVE_STATES:
             raise WorkflowConcurrencyConflict("workflow capacity is occupied")
@@ -2340,6 +2381,58 @@ def _assert_strict_admission_capacity(
         active_workspaces.append(active_workspace)
     if len(active_workspaces) >= _MAX_ACTIVE_WORKFLOWS:
         raise WorkflowConcurrencyConflict("workflow capacity is occupied")
+
+
+def _promote_inspected_terminal_state(
+    state_root: Path,
+    row: _RequestRow,
+    inspection: _RunInspection,
+    *,
+    expected_user_version: int | None,
+) -> None:
+    expected_binding = inspection._verified_request_binding
+    if inspection._strict_candidate:
+        metadata = inspection._strict_metadata
+        if (
+            inspection._strict_verified is not True
+            or metadata is None
+            or expected_binding is None
+            or metadata.run_format_version != expected_binding.run_format_version
+            or expected_binding.run_format_version not in {2, 3}
+            or expected_binding.state != row.state
+        ):
+            raise WorkflowConcurrencyConflict("workflow admission state changed")
+    elif inspection._strict_metadata is not None or expected_binding is not None:
+        raise WorkflowConcurrencyConflict("workflow admission state changed")
+
+    try:
+        promoted = StrictWorkflowRequestStore(state_root).promote_terminal_state(
+            client_request_id=row.client_request_id,
+            workflow_id=row.workflow_id,
+            run_id=row.run_id,
+            request_digest=row.request_digest,
+            created_at=row.created_at,
+            observed_state=row.state,
+            observed_updated_at=row.updated_at,
+            terminal_state=inspection.status,
+            expected_user_version=expected_user_version if expected_user_version is not None else 0,
+            expected_binding=expected_binding,
+        )
+        if promoted:
+            append_lifecycle_event(
+                state_root / row.run_id,
+                source="bridge",
+                event="workflow_state_changed",
+                run_id=row.run_id,
+                workflow_id=row.workflow_id,
+                previous_state=row.state,
+                state=inspection.status,
+                reason_code=None,
+            )
+    except StrictWorkflowRequestConflict:
+        raise WorkflowConcurrencyConflict("workflow admission state changed") from None
+    except (StrictWorkflowRequestError, OSError, sqlite3.Error, ValueError):
+        raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
 
 
 def _find_workflow(state_root: Path, workflow_id: str) -> _RequestRow | None:
@@ -2796,6 +2889,18 @@ def _is_live_worker_status(
     )
 
 
+def _is_managed_worker_in_progress(
+    status: WorkflowWorkerStatus | None,
+    run_id: str,
+) -> bool:
+    return (
+        isinstance(status, WorkflowWorkerStatus)
+        and status.run_id == run_id
+        and status.state == "running"
+        and status.returncode is None
+    )
+
+
 def _inspect_run(
     state_root: Path,
     row: _RequestRow,
@@ -2848,9 +2953,17 @@ def _inspect_run(
                 and manifest.run_id == row.run_id
                 and manifest.request_digest == row.request_digest
             ):
+                request_binding = None
+                if (
+                    inspection.status in _TERMINAL_STATES
+                    and inspection._strict_verified
+                    and inspection._strict_candidate
+                ):
+                    request_binding = _request_reservation_from_v2_manifest(row, manifest)
                 return replace(
                     inspection,
                     _verified_workspace=Path(manifest.workspace_root),
+                    _verified_request_binding=request_binding,
                 )
             return inspection
         manifest_value = _strict_json(manifest_bytes)
@@ -3151,6 +3264,36 @@ def _inspect_d6_reserved_run(
     updated_at: str,
     worker_status: WorkflowWorkerStatus | None,
 ) -> _RunInspection:
+    verified_bindings: list[StrictWorkflowRequestReservation] = []
+    inspection = _inspect_d6_reserved_run_impl(
+        state_root,
+        run_dir,
+        row,
+        manifest_bytes,
+        updated_at=updated_at,
+        worker_status=worker_status,
+        verified_bindings=verified_bindings,
+    )
+    if (
+        inspection.status in _TERMINAL_STATES
+        and inspection._strict_verified
+        and inspection._strict_candidate
+        and len(verified_bindings) == 1
+    ):
+        return replace(inspection, _verified_request_binding=verified_bindings[0])
+    return inspection
+
+
+def _inspect_d6_reserved_run_impl(
+    state_root: Path,
+    run_dir: Path,
+    row: _RequestRow,
+    manifest_bytes: bytes,
+    *,
+    updated_at: str,
+    worker_status: WorkflowWorkerStatus | None,
+    verified_bindings: list[StrictWorkflowRequestReservation],
+) -> _RunInspection:
     """Project v3 roots from their reservation, native tree, and worker terminal."""
     from .d6_child_ledger_v2 import ChildInvocationLedgerV2
     from .d6_reservation import D6RootReservationCoordinator
@@ -3204,6 +3347,7 @@ def _inspect_d6_reserved_run(
             or manifest.request_digest != row.request_digest
         ):
             return reconciliation(reason_code="run_integrity_invalid")
+        verified_bindings.append(reserved.reservation)
         # historical_readonly validates the recorded root in both paths, not current allowed_roots.
         verified_workspace = Path(manifest.workspace_root)
         metadata = _StrictRunMetadata(
@@ -5395,6 +5539,29 @@ def _strict_metadata_from_verification(
         contract_sha256=manifest.contract_sha256,
         binding_digest=manifest.binding_digest,
         reason_code=reason_code,
+    )
+
+
+def _request_reservation_from_v2_manifest(
+    row: _RequestRow,
+    manifest: Any,
+) -> StrictWorkflowRequestReservation:
+    return StrictWorkflowRequestReservation(
+        client_request_id=row.client_request_id,
+        workflow_id=manifest.workflow_id,
+        run_id=manifest.run_id,
+        request_digest=manifest.request_digest,
+        state=row.state,
+        created_at=row.created_at,
+        definition_id=manifest.definition_id,
+        definition_revision=manifest.definition_revision,
+        source_sha256=manifest.source_sha256,
+        run_format_version=manifest.run_format_version,
+        contract_version=manifest.contract_version,
+        contract_sha256=manifest.contract_sha256,
+        binding_digest=manifest.binding_digest,
+        normalized_input_sha256=manifest.normalized_input_sha256,
+        graph_sha256=None,
     )
 
 

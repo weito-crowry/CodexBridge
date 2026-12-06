@@ -998,6 +998,20 @@ async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_ga
         assert disabled_manager._records == {}
         await disabled_manager.shutdown()
 
+        capacity_options: list[dict[str, Any]] = []
+        original_capacity_check = service_module._assert_strict_admission_capacity
+
+        def record_capacity_options(*args: Any, **kwargs: Any) -> None:
+            if kwargs.get("promote_terminal_states") is True:
+                capacity_options.append(dict(kwargs))
+            original_capacity_check(*args, **kwargs)
+
+        monkeypatch.setattr(
+            service_module,
+            "_assert_strict_admission_capacity",
+            record_capacity_options,
+        )
+
         with pytest.raises(WorkflowConcurrencyConflict):
             await service.start_saved_workflow(
                 repository=repository,
@@ -1041,6 +1055,10 @@ async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_ga
                 workspace_root=str(workspaces[2]),
             )
 
+        assert len(capacity_options) == 2
+        assert all(option["promote_terminal_states"] is True for option in capacity_options)
+        assert all(option["request_schema_version"] == 2 for option in capacity_options)
+        assert all(option["worker_manager"] is manager for option in capacity_options)
         assert StrictWorkflowRequestStore(state_root).inspect().request_count == 2
         assert len([path for path in state_root.iterdir() if path.name.startswith("run-")]) == 2
         assert manager._records == {}

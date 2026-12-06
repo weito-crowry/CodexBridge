@@ -690,6 +690,70 @@ class StrictWorkflowRequestStore:
             if connection is not None:
                 connection.close()
 
+    def promote_terminal_state(
+        self,
+        *,
+        client_request_id: str,
+        workflow_id: str,
+        run_id: str,
+        request_digest: str,
+        created_at: str,
+        observed_state: str,
+        observed_updated_at: str,
+        terminal_state: str,
+        expected_user_version: int,
+        expected_binding: StrictWorkflowRequestReservation | None,
+    ) -> bool:
+        """CAS a freshly projected terminal state without changing the schema."""
+        if (
+            not isinstance(client_request_id, str)
+            or _REQUEST_ID.fullmatch(client_request_id) is None
+            or not _is_canonical_uuid(workflow_id)
+            or not isinstance(run_id, str)
+            or _RUN_ID.fullmatch(run_id) is None
+            or not _is_sha256(request_digest)
+            or not isinstance(created_at, str)
+            or not isinstance(observed_updated_at, str)
+            or observed_state not in {"queued", "starting", "running", "needs_reconciliation"}
+            or terminal_state not in {"succeeded", "failed", "failed_to_start"}
+            or type(expected_user_version) is not int
+            or expected_user_version not in {1, 2}
+            or (
+                expected_binding is not None
+                and not isinstance(expected_binding, StrictWorkflowRequestReservation)
+            )
+        ):
+            raise StrictWorkflowRequestError(_INVALID_REQUEST)
+        if expected_binding is not None and any(
+            actual != expected
+            for actual, expected in (
+                (expected_binding.client_request_id, client_request_id),
+                (expected_binding.workflow_id, workflow_id),
+                (expected_binding.run_id, run_id),
+                (expected_binding.request_digest, request_digest),
+                (expected_binding.created_at, created_at),
+                (expected_binding.state, observed_state),
+            )
+        ):
+            raise StrictWorkflowRequestConflict(_CONFLICT)
+
+        database = self._database_path(required=True)
+        from .strict_request_terminal import _promote_terminal_state_cas
+
+        return _promote_terminal_state_cas(
+            database,
+            client_request_id=client_request_id,
+            workflow_id=workflow_id,
+            run_id=run_id,
+            request_digest=request_digest,
+            created_at=created_at,
+            observed_state=observed_state,
+            observed_updated_at=observed_updated_at,
+            terminal_state=terminal_state,
+            expected_user_version=expected_user_version,
+            expected_binding=expected_binding,
+        )
+
     def _resolve_state_root(self, *, create: bool) -> Path:
         candidate = self._state_root.expanduser()
         if candidate.is_symlink():
