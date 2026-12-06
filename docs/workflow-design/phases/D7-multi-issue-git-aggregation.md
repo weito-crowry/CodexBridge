@@ -1,0 +1,63 @@
+# D7-I0: 複数IssueのWorkflow集約とGit連携（DRAFT）
+
+- **文書状態:** D7 formal design DRAFT。I0の設計記録とI1のpure composition隔離実証を記録する。
+- **基点:** `b67441b5102a0c348028754e6341e643561cfa86`（P5-B document PR #246 merge後のdev）
+- **前提:** [基本仕様](../requirements.md)、[現行実装とターゲット構成](../architecture.md)、D4/D5の単一Issue相当recipe、D6のpinned child Workflow契約。
+- **I1証跡・recipe:** [D7-I1 pure composition](d7-i1-multi-issue-pure-recipe/README.md)
+
+## 1. 目的と境界
+
+D7は、対応付け済みの複数Issue入力を順序どおりに処理し、単一Issue用repair Workflowを静的pinned childとして呼び出し、batch結果を集約する参照recipeと、必要な汎用Git連携を扱う。
+
+方針は **Policy = Workflow、Mechanism = Bridge**。Issue固有の業務判定、attempt専用製品型、固定回数をコアruntimeへ追加せず、既存のtyped input/output contract、D5構造化loop、D6 child、variable scope、DBOS receipt/replayを組み合わせる。GitHub Issueの取得・更新は入力提供側の責務であり、D7入口では対応付け済みのordered inputを受け取る。
+
+この記録はformal D1–D6 designの承認を意味しない。P5-Bの実運用受入範囲も変更しない。I1は決定的なfixture verdictを使うpure recipeの隔離実証で、実Agent/Codex、Git変更、運用stateや稼働workerを使わない。D8のUI/MCP、#245のv3 tasks/task-events read API、#242のdefinition一覧GET timeout、#243のraw v3 running候補、#221の歴史的readiness原因は別工程である。
+
+## 2. 入力・child・結果契約
+
+### Batch root input
+
+root inputは非空の順序付き`issues`配列と明示的なbatch共通`max_attempts`を持つ。各Issue itemは安定一意の`issue_id`、`repair_request`、`repair_design`、非空の`acceptance_criteria`を持つ。`max_attempts`は既存D5契約に合わせてbatch単位で指定し、子ごとに同じ上限を渡す。追加のD7専用global capは設けず、D1/D6の既存runtime resource limitsを適用する。既存D1のinput/value制約とserialized output上限64 KiBも適用し、rootには集約に必要な小さな結果・findingsだけを返す。childの大きなreportを全複製しない。
+
+I1では、判定を決定的に再現する`fixture_attempts`配列を各Issueへ加える。これはI1専用fixture入力であり、後続のAgent repair recipeの業務入力や製品のIssue/Attempt型ではない。空batch、欠落・不正な`max_attempts`等のcontract違反は開始前に拒否する。異なるobject同士の重複`issue_id`はJSON Schemaの`uniqueItems`だけでは検出できないため、rootのpure jq preflightでID集合を確認する。fixture配列が`max_attempts`より短い場合もpreflightで`INVALID_INPUT`とし、childを呼び出さない。
+
+I1の正確なinput/output schemaとvariable declarationsは[保存済みroot/child contract](d7-i1-multi-issue-pure-recipe/README.md#contracts)が正本である。schema内の`fixture_attempts`はI1に限る。
+
+### Single-Issue child
+
+rootのFor loopは入力順に1 itemずつ処理する。child definition IDとrevisionはroot YAMLに固定し、実行時にlatest revisionへ解決し直さない。childへは現在のIssueと共通`max_attempts`のみを渡す。childは既存D5 Repeat-Untilでattemptを有界実行する。
+
+- `OK`はそのIssueを`ACCEPTED`にする。
+- `NG`は同じchild/Issue内の`ng_attempt_findings`へattempt番号付きで保持して次attemptへ進む。
+- 上限まで`NG`なら`REJECTED`。
+- `UNKNOWN`はその時点でchildを終了し、同じ論理処理を再送・追加attemptしない。
+- child runtime failure、reconciliation、invalid receiptは既存D6 runtime状態として扱い、成功outputや偽のbusiness `UNKNOWN` receiptを生成しない。有効なchild outputとして`UNKNOWN`が返った場合のみbatch集約を継続する。
+
+childのworkflow-scoped変数はchild executionごとに分離する。attempt固有値はloop body scopeに保存し、別Issueの修正所見を共有しない。
+
+### Batch結果
+
+childの有効なreturn receiptをroot variableの`issue_results`へ一度だけappendする。既存D6 invocation identityとDBOS replayで同一logical append/child callの重複を避ける。結果は入力順で、各Issueの`issue_id`、attempt count、business status、loop termination、直近verdict/findings、同一IssueのNG findingsを持つ。
+
+childが`ACCEPTED`なら次のIssueへ進む。`REJECTED`または`UNKNOWN`ならForをbreakし、後続suffixは入力順を保った`NOT_STARTED`、`attempt_count=0`として出力する。suffixは実行済みrun/child/receiptとして記録しない。集約結果はreceived/started/accepted/rejected/unknown/not_started counts、stop issue/reason、batch business statusを含む。`ACCEPTED`/`REJECTED`/`UNKNOWN`/`INVALID_INPUT`はbusiness statusであり、DBOS workflowの`SUCCESS`/`ERROR`と区別する。
+
+I1ではroot結果projectionを`do`末尾のpure `set`で作り、`output`はその値を返す。`/output`の`workflow_output` projectionを使わない。隔離実行でこの形式のD5 scope planが当該projectionを扱わないことを確認したためである。
+
+## 3. D7実装スライス
+
+| Slice | 目的と受入範囲 |
+| --- | --- |
+| **I0** | 本文書に参照recipeのwire、input/output契約、状態/stop/replay意味、D7 slice境界を記録する。 |
+| **I1** | pure fixture verdictによるroot For + pinned child Repeat-Until compositionを隔離実証する。Agent/CodexとGit mutationは使わない。[I1 README/evidence](d7-i1-multi-issue-pure-recipe/README.md)参照。 |
+| **I2** | D5-I5から単一Issue repair childを抽出し、既存D4/D5のAgent/repair wireへ接続する。隔離fake providerで確認する。I2設計・実装は今回行わない。 |
+| **I3** | 既存のread-only `git_status`/`git_diff`機能を再利用し、まずstatus/diff/HEAD/baseおよび変更集合の確認を行う汎用Workflow Git adapterを設計・実装する。read-only境界と実コマンド差分を確認する。local commit/pushが必要なら明示操作、durable evidence/reconciliation、重複・応答喪失条件を別sliceで設計する。Agentの申告だけでmutation成功と扱わない。defaultでpush/mergeしない。force/reset/cleanを禁止し、branch policyはrecipe/inputで与える。同一workspaceを逐次処理し、既存未commit差分を保持する。I3以降は今回行わない。 |
+| **I4** | multi-issue recipeの隔離縦断・複合条件を検証する。 |
+| **I5** | 合意した限定scopeの実機受入とcloseout。 |
+
+全sliceで新しいgeneric DBOS mechanism、schema migration、Issue専用core node、固定business判定を先取りしない。既存機能で実現できない場合は既存runtimeと失敗境界を特定し、必要な最小修正を別レビュー可能な変更として提案する。
+
+## 4. I1の隔離証跡と残件
+
+I1はchildを先に固定revisionとして登録し、rootがその正確なdefinition ID/revisionを呼ぶ構成を検証した。2 Issue all-accepted（A: NG→OK、B: OK）、REJECTED/UNKNOWNでのsuffix停止、重複ID・短いfixtureのpreflight、output/receipt/variable scope、same-request replay、およびcompleted native runの代表recoverをTemp隔離stateで確認した。テストと結果の詳細は[I1 evidence](d7-i1-multi-issue-pure-recipe/README.md)に記録する。
+
+I1では実Agent/Codex、実Git連携・mutation、GitHub Issue API、実運用Bridge/worker/state、production POST/GETを使っていない。I2以降のrecipe分割、Agent inputs/settings、Gitの具体的なcommand/data contract、mutation authorization/reconciliation、実機multi-issue acceptanceは未実施であり、別sliceで設計する。formal D7 design statusはDRAFTのままとする。

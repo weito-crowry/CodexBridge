@@ -1,0 +1,25 @@
+{
+  "max_attempts": 2,
+  "issues": [
+    {
+      "issue_id": "sample-rejected-issue",
+      "repair_request": "Pure I1 fixture: exhaust the attempt limit with NG.",
+      "repair_design": "Return NG for both permitted attempts.",
+      "acceptance_criteria": ["No further attempt starts after the limit."],
+      "fixture_attempts": [
+        {"verdict": "NG", "findings": ["rejected-attempt-one"]},
+        {"verdict": "NG", "findings": ["rejected-attempt-two"]}
+      ]
+    },
+    {
+      "issue_id": "must-not-start-after-rejection",
+      "repair_request": "This issue is a deterministic unstarted suffix.",
+      "repair_design": "It must not be invoked after the preceding rejection.",
+      "acceptance_criteria": ["The result is NOT_STARTED with zero attempts."],
+      "fixture_attempts": [
+        {"verdict": "OK", "findings": []},
+        {"verdict": "OK", "findings": []}
+      ]
+    }
+  ]
+}

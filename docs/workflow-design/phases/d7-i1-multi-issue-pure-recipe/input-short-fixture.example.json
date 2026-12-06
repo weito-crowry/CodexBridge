@@ -1,0 +1,14 @@
+{
+  "max_attempts": 2,
+  "issues": [
+    {
+      "issue_id": "short-fixture-sequence",
+      "repair_request": "No child should start when a pure fixture cannot satisfy the bound.",
+      "repair_design": "Pure I1 input validation detects this before child dispatch.",
+      "acceptance_criteria": ["The root returns INVALID_INPUT with no child invocation."],
+      "fixture_attempts": [
+        {"verdict": "NG", "findings": ["only-one-fixture-attempt"]}
+      ]
+    }
+  ]
+}

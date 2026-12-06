@@ -9,6 +9,7 @@
 - **D2** のformal design statusは **DRAFT** のままです。D2-I0〜I6の実装と今回のoperational main pathは留保付きで受入済みです。対象範囲、未解決事項、未実施項目は[D2-I6-C closeout / I6-B live acceptance evidence](phases/D2-I6B-live-acceptance-evidence.md)を参照してください。これは全設計ケース、全実機シナリオ、full suiteのPASSを意味しません。D3はI1/I2のrecipe・隔離検証とI3 closeoutを記録し、isolated composition scopeを留保付きで受入済みです。formal designはDRAFT、実機D3合成は未実施です。D4はformal design DRAFTを維持し、I1資材を用いたI2実機受入を13/13 PASSとして記録し、I3の文書closeoutを完了しました。この受入は記録した単一runとoperator条件に限定され、formal design全体の承認ではありません。[D3詳細設計とI3証跡](phases/D3-judgment-review.md)、[D4設計とI3受入証跡](phases/D4-single-repair-vertical.md)、[D4-I3 evidence](phases/D4-I3-acceptance-evidence.md)を参照してください。
 - **D5** のformal design statusは引き続き **DRAFT** です。I5のrecipe・隔離検証と、I6の単一実機runによる正常系operational scopeの受入は別々に記録します。I6受入の範囲・証跡・未実施項目は[D5-I6 operational acceptance evidence](phases/D5-I6-operational-acceptance-evidence.md)を参照してください。これはD5 formal design全体、recovery、性能、一般的なproduction rolloutの承認ではありません。D5 formal designの状態と受入範囲に変更はありません。
 - **D6** は詳細設計 **DRAFT** です。I0〜I5-C2の実装・隔離検証後、ユーザー実施のrequests schema v1→v2 migrationとBridge再起動を経て、I6でpure root/childの実機受入、Agent root+childの実行、修正後の認証済みread-only Agent list/detail API確認を行いました。記録したruntime scopeは受入済みですが、Agent runの保存済みbusiness resultは`accepted=false`/`review_verdict=UNKNOWN`のままです。保存済みreview応答を修正schemaでoffline再評価すると期待値になりますが、recipe修正後の実Agent再実行やlive `accepted=true`は未確認です。証拠と限界は[D6-I6 operational acceptance evidence](phases/D6-I6-operational-acceptance-evidence.md)に記録し、手順・経緯は[D6-I6 preparation](phases/D6-I6-operational-acceptance-preparation.md)と[recipe](phases/d6-i6-acceptance-recipe/README.md)を参照してください。`strict_child_workflows_enabled`のdefault OFFを維持します。I6の受入は全設計ケースや一般的なrolloutの承認ではなく、formal designもDRAFTのままです。I0 runtime contract、I0 PoC、I1-A/B、I2、I3-A/B、I4、I5-A/B/C1/C2の設計・証跡文書は各リンク先を参照してください。#232 P4の単一実機性能受入は[P4 evidence](phases/issue232-P4-operational-performance.md)に記録済みです。#221のstartup/terminal timing、raw request stateとの不一致は未解決事項としてI6 evidenceに記録しています。
+- **D7** はformal design **DRAFT** です。[D7-I0設計記録](phases/D7-multi-issue-git-aggregation.md)にmulti-issue root/pinned childの契約とI0–I5境界を記録し、[D7-I1 pure composition recipe/evidence](phases/d7-i1-multi-issue-pure-recipe/README.md)でfixture-onlyのnative DBOS隔離実証を行いました。I2のAgent wire、I3の汎用read-only Git連携、実運用受入は未実施です。Git mutationを含むI3以降をI1の証拠と混同しません。
 - **D6-I5-C1** では、D6用のprivate saved-definition経路、明示的requests v1→v2 migration、graph-bound root manifest v3とreadonly reservation verificationを実装し、隔離stateで検証しました。migrationの運用実行、public save/start、worker/admission/status projectionはC2以降であり、実運用では未使用です。[I5-C1 evidence](phases/D6-I5C1-reservation-and-storage.md) を参照してください。
 - **D6-I5-C2** では、明示opt-inのproduction execution pathとtemp stateのAPI-to-worker縦断を検証します。全体pytest・計測条件・結果は [I5-C2 evidence](phases/D6-I5C2-production-integration.md) を参照してください。運用migration/Bridge変更/実Agentは本工程の対象外です。
 - 現行実装と将来案の差分は [architecture.md](architecture.md) に記載します。
@@ -17,7 +18,7 @@
 
 Issue #241のP0–P5B性能調査・限定改善・受入は記録済みで、#241はclose済みです。各段階の入口は[P0/P1](phases/workflow-perf-P0P1-test-profile.md)、[P2-A](phases/workflow-perf-P2A-result-wait.md)、[P2-B](phases/workflow-perf-P2B-graph-validation.md)、[P2-C](phases/workflow-perf-P2C-pytest-parallel.md)、[P2-D](phases/workflow-perf-P2D-windows-test-path.md)、[P3-A](phases/workflow-perf-P3A-admission-profile.md)、[P3-B](phases/workflow-perf-P3B-admission-candidates.md)、[P4-A](phases/workflow-perf-P4A-terminal-admission-sync.md)、[P4-B](phases/workflow-perf-P4B-worker-exit-sync.md)、[P4-C](phases/workflow-perf-P4C-readiness-race.md)、[P5-A](phases/workflow-perf-P5A-integrated-test-acceptance.md)、[P5-B実運用限定受入](phases/workflow-perf-P5B-operational-acceptance.md)です。
 
-この完了範囲はWorkflow全体の受入ではありません。formal D1–D6 design statusは引き続きDRAFTです。D7は再開可能で、P3-C readiness/GET高速化は実運用で効果を確認するまで保留です。残課題は#242（definition一覧GET timeout）、#243（不確定raw v3 running候補）、#221（readiness/terminal raceの歴史的原因は未確定）、#245（v3 tasks/task-events read API）で追跡します。
+この完了範囲はWorkflow全体の受入ではありません。formal D1–D7 design statusは引き続きDRAFTです。D7-I0/I1を開始・隔離実証しました。P3-C readiness/GET高速化は実運用で効果を確認するまで保留です。残課題は#242（definition一覧GET timeout）、#243（不確定raw v3 running候補）、#221（readiness/terminal raceの歴史的原因は未確定）、#245（v3 tasks/task-events read API）で追跡します。
 
 P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 skip、pytest/driver exit 1でした。4件は既知Console failureです。全体Ruffもexit 1（check 95件、format 10 files）、module-size gateは既存46件でexit 1でした。これらの記録はP5-Bで変更していません。詳細と静的検査結果は各段階の証跡を参照してください。
 
@@ -27,7 +28,9 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 | --- | --- | --- |
 | [基本仕様 v0.2](requirements.md) | 合意済み | Workflowの構造、修正反復、判定、変数、契約、実行履歴、操作面 |
 | [現行実装とターゲット構成](architecture.md) | 現状記録 / 将来構成案 | OWS、DBOS、保存定義、request ledger、MCP、Consoleの現状と拡張境界 |
-| [Workflow性能改善 P0–P5B](phases/workflow-perf-P5B-operational-acceptance.md) | #241 close済み（限定scope）。関連open issueは個別追跡 | 計測、限定改善、P5-A総合テストとP5-B実運用限定受入の入口。formal D1–D6設計承認を意味しない |
+| [Workflow性能改善 P0–P5B](phases/workflow-perf-P5B-operational-acceptance.md) | #241 close済み（限定scope）。関連open issueは個別追跡 | 計測、限定改善、P5-A総合テストとP5-B実運用限定受入の入口。formal D1–D7設計承認を意味しない |
+| [D7-I0: 複数Issue Workflow集約とGit連携](phases/D7-multi-issue-git-aggregation.md) | DRAFT（I0記録、I1 pure isolated composition実証） | ordered batch contract、pinned single-Issue child、stop/replay semantics、I0–I5境界。Git mutation未実装 |
+| [D7-I1 pure recipe/evidence](phases/d7-i1-multi-issue-pure-recipe/README.md) | I1 isolated scope tested | root/child YAML/contracts、samples、native DBOS testと受入範囲 |
 | [ADR 0001: 構造化ループ](decisions/0001-structured-loops.md) | Accepted（基本方針） | 新規修正ループに任意ジャンプを使わない方針と互換性 |
 | [ADR 0002: contractのrevision保存と正規化](decisions/0002-contract-storage-and-normalization.md) | Proposed（レビュー待ち） | contract revision保存、hash binding、strict input normalizationの設計候補 |
 | [ADR 0003: run-local変数DBとmanifest v2](decisions/0003-run-local-variable-store-and-manifest-v2.md) | Proposed（レビュー待ち） | run別変数DB、DB移行、request binding、strict v2回復・replayの設計候補 |
@@ -66,7 +69,7 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 | D4 | 単一Issue相当の修正要求・1回修正・実test検証・review・受入の縦断実証 | **DRAFT（formal design。I1資材を用いたI2 operational acceptance 13/13 PASS、I3文書closeout済み）** |
 | D5 | While / Repeat-Until / Break / Continue、有界反復 | **DRAFT（formal design。I6の記録済み単一正常系operational scopeは留保付き受入済み。recovery/performance/general rolloutは未受入）** |
 | D6 | サブWorkflow呼び出し・親子永続化・引数戻り値 | **DRAFT（opt-in production pathを統合。ユーザーによるmigration後に記録済みI6 runtime scopeを受入。Agent live business resultはaccepted=falseのまま、recipe修正後のreal rerunなし、一般rollout/recovery/performance未受入）** |
-| D7 | 複数Issue For・Git連携・結果集計 | **PLANNED** |
+| D7 | 複数Issue For・Git連携・結果集計 | **DRAFT（I0設計記録、I1 pure isolated composition tested。I2以降・Git未実施）** |
 | D8 | GUI編集・実行表示・MCP管理拡充 | **PLANNED** |
 
 ## 用語と状態

@@ -1,0 +1,25 @@
+{
+  "max_attempts": 2,
+  "issues": [
+    {
+      "issue_id": "duplicate-id",
+      "repair_request": "No child should start for duplicate issue identities.",
+      "repair_design": "Pure I1 input validation must reject this batch.",
+      "acceptance_criteria": ["The root returns INVALID_INPUT before invoking a child."],
+      "fixture_attempts": [
+        {"verdict": "OK", "findings": []},
+        {"verdict": "OK", "findings": []}
+      ]
+    },
+    {
+      "issue_id": "duplicate-id",
+      "repair_request": "No child should start for duplicate issue identities.",
+      "repair_design": "Pure I1 input validation must reject this batch.",
+      "acceptance_criteria": ["The root returns INVALID_INPUT before invoking a child."],
+      "fixture_attempts": [
+        {"verdict": "OK", "findings": []},
+        {"verdict": "OK", "findings": []}
+      ]
+    }
+  ]
+}

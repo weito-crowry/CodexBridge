@@ -1,0 +1,137 @@
+document:
+  dsl: 1.0.3
+  namespace: codexbridge
+  name: d7-i1-pure-repair-child-v1
+  version: 1.0.0
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - initialize-child-input:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: input_snapshot
+        scope: workflow
+        value: ${ . }
+      output:
+        as: ${ $input }
+  - initialize-attempt-count:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: attempt_count
+        scope: workflow
+        value: 0
+      output:
+        as: ${ $input }
+  - initialize-complete:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: complete
+        scope: workflow
+        value: false
+      output:
+        as: ${ $input }
+  - initialize-business-status:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: business_status
+        scope: workflow
+        value: REPAIRING
+      output:
+        as: ${ $input }
+  - initialize-last-attempt:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: last_attempt
+        scope: workflow
+        value:
+          attempt_number: 0
+          verdict: UNKNOWN
+          findings: []
+      output:
+        as: ${ $input }
+  - initialize-ng-attempt-findings:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: ng_attempt_findings
+        scope: workflow
+        value: []
+      output:
+        as: ${ $input }
+  - attempt-loop:
+      input:
+        from: ${ $cbvars.workflow.input_snapshot }
+      metadata:
+        codexbridge-loop:
+          version: 1
+          mode: repeat-until
+          condition: ${ $cbvars.workflow.complete == true }
+          max_iterations: ${ .max_attempts }
+          at: attempt_index
+      do:
+        - select-fixture-attempt:
+            set: '${ {attempt_number: $attempt_index + 1, verdict: .issue.fixture_attempts[$attempt_index].verdict, findings: .issue.fixture_attempts[$attempt_index].findings} }'
+        - save-attempt-scope:
+            call: codexbridge-variable
+            with:
+              operation: assign
+              declaration_id: current_attempt
+              scope: /do/6/attempt-loop/do
+              value: ${ . }
+            output:
+              as: ${ $input }
+        - evaluate-fixture-verdict:
+            set: '${ {business_status: (if .verdict == "OK" then "ACCEPTED" elif .verdict == "UNKNOWN" then "UNKNOWN" else "REPAIRING" end), complete: (.verdict == "OK" or .verdict == "UNKNOWN")} }'
+        - save-last-attempt:
+            call: codexbridge-variable
+            with:
+              operation: assign
+              declaration_id: last_attempt
+              scope: workflow
+              value: ${ $cbvars.scopes["/do/6/attempt-loop/do"]["current_attempt"] }
+            output:
+              as: ${ $input }
+        - save-business-status:
+            call: codexbridge-variable
+            with:
+              operation: assign
+              declaration_id: business_status
+              scope: workflow
+              value: ${ .business_status }
+            output:
+              as: ${ $input }
+        - save-complete:
+            call: codexbridge-variable
+            with:
+              operation: assign
+              declaration_id: complete
+              scope: workflow
+              value: ${ .complete }
+            output:
+              as: ${ $input }
+        - carry-ng-findings:
+            call: codexbridge-variable
+            with:
+              operation: assign
+              declaration_id: ng_attempt_findings
+              scope: workflow
+              value: '${ if $cbvars.workflow.last_attempt.verdict == "NG" then $cbvars.workflow.ng_attempt_findings + [{attempt_number: $cbvars.workflow.last_attempt.attempt_number, findings: $cbvars.workflow.last_attempt.findings}] else $cbvars.workflow.ng_attempt_findings end }'
+            output:
+              as: ${ $input }
+  - project-issue-result:
+      set: >-
+        ${ {
+          issue_id: $cbvars.workflow.input_snapshot.issue.issue_id,
+          attempt_count: .iterations,
+          business_status: (if .termination == "limit" and $cbvars.workflow.last_attempt.verdict == "NG" then "REJECTED" else $cbvars.workflow.business_status end),
+          termination: .termination,
+          last_verdict: $cbvars.workflow.last_attempt.verdict,
+          last_findings: $cbvars.workflow.last_attempt.findings,
+          ng_attempt_findings: $cbvars.workflow.ng_attempt_findings
+        } }

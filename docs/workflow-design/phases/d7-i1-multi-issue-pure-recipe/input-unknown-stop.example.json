@@ -1,0 +1,25 @@
+{
+  "max_attempts": 2,
+  "issues": [
+    {
+      "issue_id": "sample-unknown-issue",
+      "repair_request": "Pure I1 fixture: stop immediately on UNKNOWN.",
+      "repair_design": "Return UNKNOWN on the first attempt.",
+      "acceptance_criteria": ["No retry or later issue starts after UNKNOWN."],
+      "fixture_attempts": [
+        {"verdict": "UNKNOWN", "findings": ["dispatch-state-not-proven"]},
+        {"verdict": "OK", "findings": []}
+      ]
+    },
+    {
+      "issue_id": "must-not-start-after-unknown",
+      "repair_request": "This issue is a deterministic unstarted suffix.",
+      "repair_design": "It must not be invoked after the preceding UNKNOWN.",
+      "acceptance_criteria": ["The result is NOT_STARTED with zero attempts."],
+      "fixture_attempts": [
+        {"verdict": "OK", "findings": []},
+        {"verdict": "OK", "findings": []}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "max_attempts": 2,
+  "issues": [
+    {
+      "issue_id": "sample-issue-a",
+      "repair_request": "Pure I1 fixture: produce a known NG then OK sequence.",
+      "repair_design": "Return the next fixed fixture verdict for each attempt.",
+      "acceptance_criteria": ["The second attempt returns OK."],
+      "fixture_attempts": [
+        {"verdict": "NG", "findings": ["sample-a-first-attempt"]},
+        {"verdict": "OK", "findings": []}
+      ]
+    },
+    {
+      "issue_id": "sample-issue-b",
+      "repair_request": "Pure I1 fixture: accept on the first attempt.",
+      "repair_design": "Return the first fixed fixture verdict.",
+      "acceptance_criteria": ["The first attempt returns OK."],
+      "fixture_attempts": [
+        {"verdict": "OK", "findings": []},
+        {"verdict": "OK", "findings": []}
+      ]
+    }
+  ]
+}
