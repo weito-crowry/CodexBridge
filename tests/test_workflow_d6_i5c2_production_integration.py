@@ -435,6 +435,15 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         original_record = manager._records[run_id]
         assert original_record.exit_task is not None
         await asyncio.wait_for(asyncio.shield(original_record.exit_task), timeout=20)
+        initial_sync_tasks = tuple(manager._lifecycle_sync_tasks)
+        if initial_sync_tasks:
+            await asyncio.wait_for(asyncio.gather(*initial_sync_tasks), timeout=30)
+        with sqlite3.connect(state_root / "requests.sqlite") as connection:
+            initial_request_state = connection.execute(
+                "SELECT state FROM workflow_requests WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
+        assert initial_request_state == "succeeded"
+
         recovered_handle = await manager.start_worker(
             state_root / run_id,
             mode="recover",
@@ -447,6 +456,14 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         assert recovered_status.state == "completed"
         assert recovered_status.returncode == 0
         assert (state_root / run_id / "recovery-worker.json").is_file()
+        recovery_sync_tasks = tuple(manager._lifecycle_sync_tasks)
+        if recovery_sync_tasks:
+            await asyncio.wait_for(asyncio.gather(*recovery_sync_tasks), timeout=30)
+        with sqlite3.connect(state_root / "requests.sqlite") as connection:
+            recovered_request_state = connection.execute(
+                "SELECT state FROM workflow_requests WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
+        assert recovered_request_state == "succeeded"
         with sqlite3.connect(state_root / run_id / "dbos.sqlite") as connection:
             recovered_rows = connection.execute(
                 "SELECT workflow_uuid, status, parent_workflow_id "

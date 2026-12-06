@@ -717,11 +717,12 @@ class StrictWorkflowRequestStore:
             or observed_state not in {"queued", "starting", "running", "needs_reconciliation"}
             or terminal_state not in {"succeeded", "failed", "failed_to_start"}
             or type(expected_user_version) is not int
-            or expected_user_version not in {1, 2}
+            or expected_user_version not in {0, 1, 2}
             or (
                 expected_binding is not None
                 and not isinstance(expected_binding, StrictWorkflowRequestReservation)
             )
+            or (expected_user_version == 0 and expected_binding is not None)
         ):
             raise StrictWorkflowRequestError(_INVALID_REQUEST)
         if expected_binding is not None and any(

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import sqlite3
 import sys
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -43,6 +44,9 @@ from .task_tree import (
 
 WorkerMode = Literal["start", "recover"]
 _RUN_ID_RE = re.compile(r"^run-[0-9a-f]{32}$")
+_LIFECYCLE_SYNC_DRAIN_SECONDS = 1.0
+_LIFECYCLE_WRITE_DRAIN_SECONDS = 10.5
+_LOGGER = logging.getLogger(__name__)
 _WORKFLOW_DEPENDENCIES = ("dbos", "jq", "jsonschema", "yaml")
 _CHILD_ENVIRONMENT_KEYS = (
     "PATH",
@@ -72,6 +76,26 @@ class WorkflowWorkerStatus:
     returncode: int | None
     error: str | None = None
     workflow_id: str | None = None
+    launch_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkerLifecycleEvent:
+    phase: Literal["recovering", "exited"]
+    run_dir: Path = field(repr=False)
+    run_id: str
+    workflow_id: str | None
+    request_digest: str | None = field(repr=False)
+    run_format_version: int | None
+    strict_run_verified: bool
+    launch_id: str
+    pid: int | None
+    returncode: int | None
+    state: Literal["running", "completed", "failed", "stopped", "shutdown_failed"]
+
+
+_WorkerLifecycleHandler = Callable[[_WorkerLifecycleEvent], Awaitable[None]]
+_WorkerLifecycleOperation = Callable[[], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +113,9 @@ class _ManagedWorker:
     shutdown_file: Path
     launch_id: str
     workflow_id: str | None
+    request_digest: str | None = None
+    run_format_version: int | None = None
+    strict_run_verified: bool = False
     process: asyncio.subprocess.Process | None = None
     exit_task: asyncio.Task[int] | None = None
     state: Literal["running", "completed", "failed", "stopped", "shutdown_failed"] = "running"
@@ -158,6 +185,103 @@ class WorkflowWorkerManager:
         self._shutdown_report: WorkflowShutdownReport | None = None
         self._shutdown_task: asyncio.Task[WorkflowShutdownReport] | None = None
         self._records: dict[str, _ManagedWorker] = {}
+        self._lifecycle_handler: _WorkerLifecycleHandler | None = None
+        self._lifecycle_sync_tasks: set[asyncio.Task[None]] = set()
+        self._lifecycle_sync_closing = False
+
+    def set_lifecycle_handler(self, handler: _WorkerLifecycleHandler) -> None:
+        """Attach the owning service's private request-lifecycle observer."""
+        self._lifecycle_handler = handler
+
+    async def sync_if_current_exit(
+        self,
+        event: _WorkerLifecycleEvent,
+        operation: _WorkerLifecycleOperation,
+    ) -> bool:
+        """Run a short CAS only while the observed worker launch is current."""
+        async with self._lifecycle_lock:
+            record = self._records.get(event.run_id)
+            if (
+                record is None
+                or record.launch_id != event.launch_id
+                or record.workflow_id != event.workflow_id
+                or record.process is None
+                or record.process.pid != event.pid
+                or record.returncode != event.returncode
+                or record.state != event.state
+            ):
+                return False
+            await operation()
+            return True
+
+    def _lifecycle_event(
+        self,
+        record: _ManagedWorker,
+        phase: Literal["recovering", "exited"],
+        manifest: Mapping[str, object] | None = None,
+    ) -> _WorkerLifecycleEvent:
+        status = self.get_status(record.run_dir.name)
+        if status is None:
+            raise WorkflowManagerError("managed worker status is unavailable")
+        request_digest = (
+            record.request_digest if manifest is None else manifest.get("request_digest")
+        )
+        run_format_version = (
+            record.run_format_version if manifest is None else manifest.get("run_format_version")
+        )
+        return _WorkerLifecycleEvent(
+            phase=phase,
+            run_dir=record.run_dir,
+            run_id=record.run_dir.name,
+            workflow_id=record.workflow_id,
+            request_digest=request_digest if isinstance(request_digest, str) else None,
+            run_format_version=(run_format_version if type(run_format_version) is int else None),
+            strict_run_verified=record.strict_run_verified,
+            launch_id=record.launch_id,
+            pid=status.pid,
+            returncode=status.returncode,
+            state=status.state,
+        )
+
+    def _schedule_lifecycle_sync(self, event: _WorkerLifecycleEvent) -> None:
+        if self._lifecycle_sync_closing or self._lifecycle_handler is None:
+            return
+        task = asyncio.create_task(self._run_lifecycle_handler(event))
+        self._lifecycle_sync_tasks.add(task)
+        task.add_done_callback(self._consume_lifecycle_task)
+
+    async def _run_lifecycle_handler(self, event: _WorkerLifecycleEvent) -> None:
+        handler = self._lifecycle_handler
+        if handler is None:
+            return
+        try:
+            await handler(event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            _LOGGER.warning("workflow worker lifecycle sync failed (%s)", type(error).__name__)
+
+    def _consume_lifecycle_task(self, task: asyncio.Task[None]) -> None:
+        self._lifecycle_sync_tasks.discard(task)
+        if task.cancelled():
+            return
+        try:
+            error = task.exception()
+        except asyncio.CancelledError:
+            return
+        if error is not None:
+            _LOGGER.warning("workflow worker lifecycle task failed (%s)", type(error).__name__)
+
+    async def _drain_lifecycle_sync_tasks(self) -> bool:
+        pending = set(self._lifecycle_sync_tasks)
+        if not pending:
+            return True
+        _done, pending = await asyncio.wait(pending, timeout=_LIFECYCLE_SYNC_DRAIN_SECONDS)
+        for task in pending:
+            task.cancel()
+        if pending:
+            _done, pending = await asyncio.wait(pending, timeout=_LIFECYCLE_WRITE_DRAIN_SECONDS)
+        return not pending
 
     def __repr__(self) -> str:
         return (
@@ -401,6 +525,16 @@ class WorkflowWorkerManager:
                 workflow_id = (
                     manifest_workflow_id if isinstance(manifest_workflow_id, str) else None
                 )
+                manifest_request_digest = manifest.get("request_digest")
+                request_digest = (
+                    manifest_request_digest if isinstance(manifest_request_digest, str) else None
+                )
+                manifest_run_format_version = manifest.get("run_format_version")
+                run_format_version = (
+                    manifest_run_format_version
+                    if type(manifest_run_format_version) is int
+                    else None
+                )
                 record = _ManagedWorker(
                     run_dir=canonical_run_dir,
                     mode=mode,
@@ -408,6 +542,15 @@ class WorkflowWorkerManager:
                     shutdown_file=shutdown_file,
                     launch_id=launch_id,
                     workflow_id=workflow_id,
+                    request_digest=request_digest,
+                    run_format_version=run_format_version,
+                    strict_run_verified=(
+                        d6_verification is not None
+                        or (
+                            strict_verification is not None
+                            and strict_verification.reservation_verified is True
+                        )
+                    ),
                 )
                 self._records[run_id] = record
                 command = self._command(mode, canonical_run_dir, config_path)
@@ -436,6 +579,24 @@ class WorkflowWorkerManager:
                     launch_id=launch_id,
                     mode=mode,
                 )
+                if mode == "recover" and self._lifecycle_handler is not None:
+                    try:
+                        await self._lifecycle_handler(
+                            self._lifecycle_event(record, "recovering", manifest)
+                        )
+                    except BaseException as error:
+                        if self._records.get(run_id) is record:
+                            if current is None:
+                                self._records.pop(run_id, None)
+                            else:
+                                self._records[run_id] = current
+                        if isinstance(error, asyncio.CancelledError):
+                            raise
+                        if isinstance(error, WorkflowManagerError):
+                            raise
+                        raise WorkflowManagerError(
+                            "workflow recovery request state could not be prepared"
+                        ) from None
                 try:
                     process = await asyncio.create_subprocess_exec(
                         *command,
@@ -535,6 +696,7 @@ class WorkflowWorkerManager:
             returncode=returncode,
             error=record.error,
             workflow_id=record.workflow_id,
+            launch_id=record.launch_id,
         )
 
     async def shutdown(self) -> WorkflowShutdownReport:
@@ -688,9 +850,15 @@ class WorkflowWorkerManager:
                     reason_code="worker_did_not_exit",
                 )
 
+        self._lifecycle_sync_closing = True
+        lifecycle_sync_drained = await self._drain_lifecycle_sync_tasks()
+
         owned_turns: set[tuple[str, str]] = set()
         ownership_complete = True
         errors: list[str] = []
+        if not lifecycle_sync_drained:
+            ownership_complete = False
+            errors.append("worker lifecycle sync did not drain")
         ownership_runs: dict[Path, bool] = {record.run_dir: record.live for record in records}
         persisted_runs, persisted_complete = _persisted_live_run_directories(
             self.state_root,
@@ -801,6 +969,8 @@ class WorkflowWorkerManager:
             shutdown_requested=record.shutdown_requested,
             state=record.state,
         )
+        if not self._lifecycle_sync_closing:
+            self._schedule_lifecycle_sync(self._lifecycle_event(record, "exited"))
         return returncode
 
     def _validate_run_directory(self, run_dir: Path) -> Path:
