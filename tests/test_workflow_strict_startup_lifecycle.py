@@ -660,7 +660,10 @@ def _agent_input(input_example: dict[str, object], ordinal: int) -> dict[str, ob
 
 def test_two_verified_strict_agent_prestart_failures_release_capacity_read_only(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from codex_bridge.workflows import service as service_module
+
     state_root, workspace, _repository, revision, input_example = _strict_state(tmp_path)
     saved_allowed_roots = [str(workspace.resolve())]
     for index in range(6):
@@ -692,6 +695,11 @@ def test_two_verified_strict_agent_prestart_failures_release_capacity_read_only(
         assert inspection.status == "failed_to_start"
         assert inspection._strict_metadata is not None
         assert inspection._strict_metadata.reason_code == "strict_execution_invalid"
+    monkeypatch.setattr(
+        service_module,
+        "_verified_active_workspace",
+        lambda *_args, **_kwargs: pytest.fail("terminal candidates must not be reverified"),
+    )
     _assert_strict_admission_capacity(
         state_root,
         str(workspace.resolve()),

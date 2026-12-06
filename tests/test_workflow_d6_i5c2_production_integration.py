@@ -881,7 +881,11 @@ async def test_d6_manager_start_failure_remains_failed_to_start_in_status_projec
 @pytest.mark.asyncio
 async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_gates(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from codex_bridge.workflows import service as service_module
+    from codex_bridge.workflows.d6_reservation import D6RootReservationCoordinator
+
     state_root = tmp_path / "state"
     workspaces = [tmp_path / f"workspace-{index}" for index in range(1, 4)]
     for workspace in workspaces:
@@ -922,6 +926,54 @@ async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_ga
             input_data={"items": ["one"]},
             workspace_root=str(workspaces[0]),
         )
+        first_row = service_module._find_request_base(
+            state_root,
+            "d6-i5c2-cap-request-01",
+        )
+        assert first_row is not None
+        first_inspection = service_module._inspect_run(
+            state_root,
+            first_row,
+            allowed_roots=manager.allowed_roots,
+        )
+        assert first_inspection._verified_workspace == workspaces[0].resolve()
+        invalid_identity = service_module._inspect_run(
+            state_root,
+            replace(first_row, request_digest="f" * 64),
+            allowed_roots=manager.allowed_roots,
+        )
+        assert invalid_identity._verified_workspace is None
+
+        request_database = state_root / "requests.sqlite"
+        request_database_bytes = request_database.read_bytes()
+        verification_calls = 0
+        verify_reserved_d6 = D6RootReservationCoordinator.verify_reserved_d6
+
+        def count_reserved_verification(
+            coordinator: D6RootReservationCoordinator,
+            run_id: str,
+            **kwargs: Any,
+        ) -> Any:
+            nonlocal verification_calls
+            verification_calls += 1
+            return verify_reserved_d6(coordinator, run_id, **kwargs)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                D6RootReservationCoordinator,
+                "verify_reserved_d6",
+                count_reserved_verification,
+            )
+            for expected_calls in (1, 2):
+                with pytest.raises(WorkflowConcurrencyConflict):
+                    service_module._assert_strict_admission_capacity(
+                        state_root,
+                        str(workspaces[0]),
+                        manager.allowed_roots,
+                    )
+                assert verification_calls == expected_calls
+        assert request_database.read_bytes() == request_database_bytes
+
         verified_without_agent_port = manager._verify_d6_run(
             first.run_directory,
             historical_readonly=False,
@@ -963,6 +1015,22 @@ async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_ga
             input_data={"items": ["two"]},
             workspace_root=str(workspaces[1]),
         )
+        request_database_bytes = request_database.read_bytes()
+        verification_calls = 0
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                D6RootReservationCoordinator,
+                "verify_reserved_d6",
+                count_reserved_verification,
+            )
+            with pytest.raises(WorkflowConcurrencyConflict):
+                service_module._assert_strict_admission_capacity(
+                    state_root,
+                    str(workspaces[2]),
+                    manager.allowed_roots,
+                )
+            assert verification_calls == 2
+        assert request_database.read_bytes() == request_database_bytes
         with pytest.raises(WorkflowConcurrencyConflict):
             await service.start_saved_workflow(
                 repository=repository,

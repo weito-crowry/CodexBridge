@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from codex_bridge.workflows import service as service_module
 from codex_bridge.workflows.contracts import DRAFT_2020_12
 from codex_bridge.workflows.diagnostic_log import append_lifecycle_event
 from codex_bridge.workflows.manager import WorkflowWorkerStatus
@@ -254,6 +255,14 @@ async def test_legacy_v0_and_migrated_v1_keep_service_status_and_response(tmp_pa
         accepted_v0.updated_at,
     )
     assert (
+        service_module._inspect_run(
+            state_v0,
+            row_v0,
+            allowed_roots=(str(workspace_v0),),
+        )._verified_workspace
+        is None
+    )
+    assert (
         _verified_active_workspace(state_v0, row_v0, (str(workspace_v0),)) == workspace_v0.resolve()
     )
     snapshot_v0 = await service_v0.get_workflow(accepted_v0.workflow_id)
@@ -390,6 +399,97 @@ async def test_strict_v2_service_status_and_verified_active_workspace(tmp_path: 
             workspace_root=str(fixture.workspace),
         )
     assert manager.start_calls == []
+
+
+def test_strict_v2_admission_reuses_only_fresh_verified_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _strict_fixture(tmp_path)
+    row = _strict_row(fixture)
+    allowed_roots = (str(tmp_path.resolve()),)
+    database = fixture.state_root / "requests.sqlite"
+    database_bytes = database.read_bytes()
+
+    inspection = service_module._inspect_run(
+        fixture.state_root,
+        row,
+        allowed_roots=allowed_roots,
+    )
+    assert inspection._verified_workspace == fixture.workspace.resolve()
+    assert inspection.status in service_module._ACTIVE_STATES
+
+    without_allowed_root = service_module._inspect_run(
+        fixture.state_root,
+        row,
+        allowed_roots=(),
+    )
+    assert without_allowed_root._verified_workspace is None
+
+    requested_workspace = tmp_path / "requested-workspace"
+    requested_workspace.mkdir()
+    inspect_calls = 0
+    active_workspace_calls = 0
+    original_inspect = service_module._inspect_run
+    original_verify_workspace = service_module._verified_active_workspace
+
+    def count_inspections(*args: Any, **kwargs: Any) -> Any:
+        nonlocal inspect_calls
+        inspect_calls += 1
+        return original_inspect(*args, **kwargs)
+
+    def count_workspace_fallback(*args: Any, **kwargs: Any) -> Path:
+        nonlocal active_workspace_calls
+        active_workspace_calls += 1
+        return original_verify_workspace(*args, **kwargs)
+
+    monkeypatch.setattr(service_module, "_inspect_run", count_inspections)
+    monkeypatch.setattr(
+        service_module,
+        "_verified_active_workspace",
+        count_workspace_fallback,
+    )
+
+    service_module._assert_strict_admission_capacity(
+        fixture.state_root,
+        str(requested_workspace.resolve()),
+        allowed_roots,
+    )
+    assert inspect_calls == 1
+    assert active_workspace_calls == 0
+    assert database.read_bytes() == database_bytes
+
+    service_module._assert_strict_admission_capacity(
+        fixture.state_root,
+        str(requested_workspace.resolve()),
+        allowed_roots,
+    )
+    assert inspect_calls == 2
+    assert active_workspace_calls == 0
+    assert database.read_bytes() == database_bytes
+
+    definition_path = fixture.run_directory / "workflow.yaml"
+    definition_bytes = definition_path.read_bytes()
+    try:
+        definition_path.write_bytes(definition_bytes + b"\n# tampered\n")
+        tampered = service_module._inspect_run(
+            fixture.state_root,
+            row,
+            allowed_roots=allowed_roots,
+        )
+        assert tampered._verified_workspace is None
+        with pytest.raises(WorkflowConcurrencyConflict):
+            service_module._assert_strict_admission_capacity(
+                fixture.state_root,
+                str(requested_workspace.resolve()),
+                allowed_roots,
+            )
+    finally:
+        definition_path.write_bytes(definition_bytes)
+
+    assert inspect_calls == 4
+    assert active_workspace_calls == 1
+    assert database.read_bytes() == database_bytes
 
 
 def test_inconsistent_strict_snapshot_keeps_workspace_conflict(tmp_path: Path) -> None:

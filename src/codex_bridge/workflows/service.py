@@ -311,6 +311,7 @@ class _RunInspection:
     _strict_candidate: bool = False
     _strict_metadata: _StrictRunMetadata | None = None
     _d6_agent_invocations: tuple[Any, ...] | None = field(default=None, repr=False, compare=False)
+    _verified_workspace: Path | None = field(default=None, repr=False, compare=False)
 
 
 class WorkflowService:
@@ -2320,16 +2321,18 @@ def _assert_strict_admission_capacity(
             continue
         if inspection.status not in _ACTIVE_STATES:
             raise WorkflowConcurrencyConflict("workflow capacity is occupied")
-        try:
-            active_workspace = _verified_active_workspace(
-                state_root,
-                candidate,
-                allowed_roots,
-            )
-        except WorkflowServiceUnavailable:
-            raise WorkflowConcurrencyConflict(
-                "active workflow workspace cannot be verified"
-            ) from None
+        active_workspace = inspection._verified_workspace
+        if active_workspace is None:
+            try:
+                active_workspace = _verified_active_workspace(
+                    state_root,
+                    candidate,
+                    allowed_roots,
+                )
+            except WorkflowServiceUnavailable:
+                raise WorkflowConcurrencyConflict(
+                    "active workflow workspace cannot be verified"
+                ) from None
         if any(_paths_overlap(active_workspace, active) for active in active_workspaces):
             raise WorkflowConcurrencyConflict("workflow workspace is already occupied")
         if _paths_overlap(active_workspace, requested_workspace):
@@ -2830,7 +2833,7 @@ def _inspect_run(
             allowed_roots=allowed_roots,
         )
         if strict_verification is not None:
-            return _inspect_strict_reserved_run(
+            inspection = _inspect_strict_reserved_run(
                 run_dir,
                 row,
                 strict_verification,
@@ -2838,6 +2841,18 @@ def _inspect_run(
                 allowed_roots=allowed_roots,
                 worker_status=worker_status,
             )
+            manifest = strict_verification.manifest
+            if (
+                strict_verification.reservation_verified is True
+                and manifest.workflow_id == row.workflow_id
+                and manifest.run_id == row.run_id
+                and manifest.request_digest == row.request_digest
+            ):
+                return replace(
+                    inspection,
+                    _verified_workspace=Path(manifest.workspace_root),
+                )
+            return inspection
         manifest_value = _strict_json(manifest_bytes)
         if not isinstance(manifest_value, dict):
             raise ValueError("manifest is invalid")
@@ -3146,6 +3161,7 @@ def _inspect_d6_reserved_run(
         reason_code="strict_execution_uncertain",
     )
     max_live_codex_jobs = 1
+    verified_workspace: Path | None = None
 
     def reconciliation(
         worker_state: str = "unknown",
@@ -3164,6 +3180,7 @@ def _inspect_d6_reserved_run(
             _strict_verified=True,
             _strict_candidate=True,
             _strict_metadata=replace(metadata, reason_code=reason_code),
+            _verified_workspace=verified_workspace,
         )
 
     try:
@@ -3187,6 +3204,8 @@ def _inspect_d6_reserved_run(
             or manifest.request_digest != row.request_digest
         ):
             return reconciliation(reason_code="run_integrity_invalid")
+        # historical_readonly validates the recorded root in both paths, not current allowed_roots.
+        verified_workspace = Path(manifest.workspace_root)
         metadata = _StrictRunMetadata(
             run_format_version=3,
             contract_version=manifest.contract_version,
@@ -3279,6 +3298,7 @@ def _inspect_d6_reserved_run(
                 _strict_verified=True,
                 _strict_candidate=True,
                 _strict_metadata=replace(metadata, reason_code="strict_execution_invalid"),
+                _verified_workspace=verified_workspace,
             )
         projection = project_d6_tree_status(
             reserved.snapshot,
@@ -3369,6 +3389,7 @@ def _inspect_d6_reserved_run(
                     _strict_verified=True,
                     _strict_candidate=True,
                     _strict_metadata=replace(metadata, reason_code=None),
+                    _verified_workspace=verified_workspace,
                 )
             if projection.status in {"starting", "running"}:
                 if (
@@ -3394,6 +3415,7 @@ def _inspect_d6_reserved_run(
                         _strict_candidate=True,
                         _strict_metadata=replace(metadata, reason_code=None),
                         _d6_agent_invocations=projection.agent_invocations,
+                        _verified_workspace=verified_workspace,
                     )
                 return reconciliation(worker_state)
             if projection.status == "failed" and worker_observation.alive is True:
@@ -3410,6 +3432,7 @@ def _inspect_d6_reserved_run(
                         _strict_candidate=True,
                         _strict_metadata=replace(metadata, reason_code=None),
                         _d6_agent_invocations=projection.agent_invocations,
+                        _verified_workspace=verified_workspace,
                     )
             return reconciliation(worker_state)
 
@@ -3468,6 +3491,7 @@ def _inspect_d6_reserved_run(
                         _strict_candidate=True,
                         _strict_metadata=replace(metadata, reason_code=None),
                         _d6_agent_invocations=projection.agent_invocations,
+                        _verified_workspace=verified_workspace,
                     )
             if (
                 entry_status is None
@@ -3498,6 +3522,7 @@ def _inspect_d6_reserved_run(
                 _strict_candidate=True,
                 _strict_metadata=replace(metadata, reason_code=None),
                 _d6_agent_invocations=projection.agent_invocations,
+                _verified_workspace=verified_workspace,
             )
 
         reason_code = terminal.get("reason_code")
@@ -3525,6 +3550,7 @@ def _inspect_d6_reserved_run(
                 _strict_candidate=True,
                 _strict_metadata=replace(metadata, reason_code=reason_code),
                 _d6_agent_invocations=projection.agent_invocations,
+                _verified_workspace=verified_workspace,
             )
         return reconciliation(worker_state)
     except Exception:
