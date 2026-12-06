@@ -56,6 +56,46 @@ def test_lifecycle_events_are_bounded_allowlisted_and_append_in_order(tmp_path: 
     assert not (tmp_path / "worker-lifecycle.jsonl").exists()
 
 
+def test_readiness_deadline_event_records_bounded_uncertainty_fields(tmp_path: Path) -> None:
+    assert diagnostic_log.append_lifecycle_event(
+        tmp_path,
+        source="bridge",
+        event="worker_readiness_deadline",
+        run_id=RUN_ID,
+        workflow_id=WORKFLOW_ID,
+        launch_id=LAUNCH_ID,
+        pid=1234,
+        state="needs_reconciliation",
+        reason_code="strict_execution_uncertain",
+        worker_state="running",
+        request_state="starting",
+        elapsed_ms=10_125,
+        same_launch=True,
+        same_request_generation=True,
+        worker_live=True,
+        inspection_reason="strict_execution_uncertain",
+    )
+
+    events = diagnostic_log.read_lifecycle_events(
+        tmp_path,
+        source="bridge",
+        expected_run_id=RUN_ID,
+    )
+
+    assert events is not None
+    assert len(events) == 1
+    event = events[0]
+    assert event["event"] == "worker_readiness_deadline"
+    assert event["reason_code"] == "strict_execution_uncertain"
+    assert event["inspection_reason"] == "strict_execution_uncertain"
+    assert event["worker_state"] == "running"
+    assert event["request_state"] == "starting"
+    assert event["elapsed_ms"] == 10_125
+    assert event["same_launch"] is True
+    assert event["same_request_generation"] is True
+    assert event["worker_live"] is True
+
+
 def test_lifecycle_reader_returns_only_complete_validated_events(tmp_path: Path) -> None:
     assert (
         diagnostic_log.read_lifecycle_events(tmp_path, source="bridge", expected_run_id=RUN_ID)

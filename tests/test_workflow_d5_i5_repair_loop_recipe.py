@@ -798,12 +798,14 @@ async def test_saved_recipe_runs_repair_and_initial_ok_through_standard_dbos(
 
     class FakeWorkerProcess:
         pid = 100_005
+        returncode: int | None = None
 
         def __init__(self) -> None:
             self._finished = asyncio.Event()
 
         async def wait(self) -> int:
             await self._finished.wait()
+            self.returncode = 0
             return 0
 
         def terminate(self) -> None:

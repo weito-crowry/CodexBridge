@@ -361,12 +361,14 @@ async def test_saved_d5_agent_uses_standard_admission_worker_adapter_and_dbos_en
 
     class FakeWorkerProcess:
         pid = 100_001
+        returncode: int | None = None
 
         def __init__(self) -> None:
             self._finished = asyncio.Event()
 
         async def wait(self) -> int:
             await self._finished.wait()
+            self.returncode = 0
             return 0
 
         def terminate(self) -> None:

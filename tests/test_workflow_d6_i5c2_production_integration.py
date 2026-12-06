@@ -435,6 +435,15 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         original_record = manager._records[run_id]
         assert original_record.exit_task is not None
         await asyncio.wait_for(asyncio.shield(original_record.exit_task), timeout=20)
+        initial_sync_tasks = tuple(manager._lifecycle_sync_tasks)
+        if initial_sync_tasks:
+            await asyncio.wait_for(asyncio.gather(*initial_sync_tasks), timeout=30)
+        with sqlite3.connect(state_root / "requests.sqlite") as connection:
+            initial_request_state = connection.execute(
+                "SELECT state FROM workflow_requests WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
+        assert initial_request_state == "succeeded"
+
         recovered_handle = await manager.start_worker(
             state_root / run_id,
             mode="recover",
@@ -447,6 +456,14 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         assert recovered_status.state == "completed"
         assert recovered_status.returncode == 0
         assert (state_root / run_id / "recovery-worker.json").is_file()
+        recovery_sync_tasks = tuple(manager._lifecycle_sync_tasks)
+        if recovery_sync_tasks:
+            await asyncio.wait_for(asyncio.gather(*recovery_sync_tasks), timeout=30)
+        with sqlite3.connect(state_root / "requests.sqlite") as connection:
+            recovered_request_state = connection.execute(
+                "SELECT state FROM workflow_requests WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
+        assert recovered_request_state == "succeeded"
         with sqlite3.connect(state_root / run_id / "dbos.sqlite") as connection:
             recovered_rows = connection.execute(
                 "SELECT workflow_uuid, status, parent_workflow_id "
@@ -874,6 +891,11 @@ async def test_d6_manager_start_failure_remains_failed_to_start_in_status_projec
         )
         assert inspection.status == "failed_to_start"
         assert inspection.result is None
+        diagnostic = json.loads(
+            (state_root / row.run_id / "startup-diagnostic.json").read_text(encoding="utf-8")
+        )
+        assert diagnostic["failure"]["stage"] == "manager_validation"
+        assert diagnostic["failure"]["reason"] == "worker_failed"
     finally:
         await manager.shutdown()
 
@@ -881,7 +903,11 @@ async def test_d6_manager_start_failure_remains_failed_to_start_in_status_projec
 @pytest.mark.asyncio
 async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_gates(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from codex_bridge.workflows import service as service_module
+    from codex_bridge.workflows.d6_reservation import D6RootReservationCoordinator
+
     state_root = tmp_path / "state"
     workspaces = [tmp_path / f"workspace-{index}" for index in range(1, 4)]
     for workspace in workspaces:
@@ -922,6 +948,54 @@ async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_ga
             input_data={"items": ["one"]},
             workspace_root=str(workspaces[0]),
         )
+        first_row = service_module._find_request_base(
+            state_root,
+            "d6-i5c2-cap-request-01",
+        )
+        assert first_row is not None
+        first_inspection = service_module._inspect_run(
+            state_root,
+            first_row,
+            allowed_roots=manager.allowed_roots,
+        )
+        assert first_inspection._verified_workspace == workspaces[0].resolve()
+        invalid_identity = service_module._inspect_run(
+            state_root,
+            replace(first_row, request_digest="f" * 64),
+            allowed_roots=manager.allowed_roots,
+        )
+        assert invalid_identity._verified_workspace is None
+
+        request_database = state_root / "requests.sqlite"
+        request_database_bytes = request_database.read_bytes()
+        verification_calls = 0
+        verify_reserved_d6 = D6RootReservationCoordinator.verify_reserved_d6
+
+        def count_reserved_verification(
+            coordinator: D6RootReservationCoordinator,
+            run_id: str,
+            **kwargs: Any,
+        ) -> Any:
+            nonlocal verification_calls
+            verification_calls += 1
+            return verify_reserved_d6(coordinator, run_id, **kwargs)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                D6RootReservationCoordinator,
+                "verify_reserved_d6",
+                count_reserved_verification,
+            )
+            for expected_calls in (1, 2):
+                with pytest.raises(WorkflowConcurrencyConflict):
+                    service_module._assert_strict_admission_capacity(
+                        state_root,
+                        str(workspaces[0]),
+                        manager.allowed_roots,
+                    )
+                assert verification_calls == expected_calls
+        assert request_database.read_bytes() == request_database_bytes
+
         verified_without_agent_port = manager._verify_d6_run(
             first.run_directory,
             historical_readonly=False,
@@ -946,6 +1020,20 @@ async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_ga
         assert disabled_manager._records == {}
         await disabled_manager.shutdown()
 
+        capacity_options: list[dict[str, Any]] = []
+        original_capacity_check = service_module._assert_strict_admission_capacity
+
+        def record_capacity_options(*args: Any, **kwargs: Any) -> None:
+            if kwargs.get("promote_terminal_states") is True:
+                capacity_options.append(dict(kwargs))
+            original_capacity_check(*args, **kwargs)
+
+        monkeypatch.setattr(
+            service_module,
+            "_assert_strict_admission_capacity",
+            record_capacity_options,
+        )
+
         with pytest.raises(WorkflowConcurrencyConflict):
             await service.start_saved_workflow(
                 repository=repository,
@@ -963,6 +1051,22 @@ async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_ga
             input_data={"items": ["two"]},
             workspace_root=str(workspaces[1]),
         )
+        request_database_bytes = request_database.read_bytes()
+        verification_calls = 0
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                D6RootReservationCoordinator,
+                "verify_reserved_d6",
+                count_reserved_verification,
+            )
+            with pytest.raises(WorkflowConcurrencyConflict):
+                service_module._assert_strict_admission_capacity(
+                    state_root,
+                    str(workspaces[2]),
+                    manager.allowed_roots,
+                )
+            assert verification_calls == 2
+        assert request_database.read_bytes() == request_database_bytes
         with pytest.raises(WorkflowConcurrencyConflict):
             await service.start_saved_workflow(
                 repository=repository,
@@ -973,6 +1077,10 @@ async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_ga
                 workspace_root=str(workspaces[2]),
             )
 
+        assert len(capacity_options) == 2
+        assert all(option["promote_terminal_states"] is True for option in capacity_options)
+        assert all(option["request_schema_version"] == 2 for option in capacity_options)
+        assert all(option["worker_manager"] is manager for option in capacity_options)
         assert StrictWorkflowRequestStore(state_root).inspect().request_count == 2
         assert len([path for path in state_root.iterdir() if path.name.startswith("run-")]) == 2
         assert manager._records == {}
