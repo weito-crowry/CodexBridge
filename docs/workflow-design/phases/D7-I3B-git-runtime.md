@@ -62,12 +62,12 @@ scripts/test_windows.ps1 -PytestArgs @(
 - native D6 root + pinned child + child内D5 loop。最初のobservation後、isolated fixtureだけに追加commitを作ってnative workerをcrash/recoverした。recoveryでは最初のlogical observation checkpointを再利用し、次iterationは更新後HEADをfreshに観測し、評価後の不正baseは`base_invalid` DTOとして返る。既存D6 non-Git child receipt crash/replay testも同runでpassした。
 - Runtimeはfake providerを設定せず、Agent/Codexは起動していない。Git mutationはtest harnessが専用Temp fixtureの回復条件を作るためだけに実施し、observation自体はHEAD/index/repo stateへ書き込まない。
 
-このtest bundleはrequested static checksとは別である。Ruff、mypy、compileall、module-size新規違反、diff/link checkの結果はcloseout時に追記する。全pytest、長いD5 recipe、I2の9 Agent dispatch、production API/state、実Agent/Codex、実運用Git observationは実施していない。
+I3-B closeout時のstatic checkは、変更した15 Python filesのRuff check/format、`mypy src`（182 source files）、`compileall -q src tests scripts`、`git diff --check`がpassだった。module-size reportは既存46 findingsのみで、新I3-B source/test fileの違反はなかった。全pytest、長いD5 recipe、I2の9 Agent dispatch、production API/state、実Agent/Codex、実運用Git observationは実施していない。
 
 ## 5. 未対応・次段階
 
 - I3-Aと同様、Git path setは同時点の完全なatomic repository snapshotやfile-content proofではない。
 - Git-only leafをstandalone rootとして実行するv3拡張は未実装。
 - v3 task/task-event projectionは#245の対象で、今回は追加していない。
-- Git mutation、local commit、push、remote操作はI3-Cの別設計・明示操作に残す。multi-issue Git policy/Agent report照合はI4で扱う。
+- local commitのprepare/apply primitiveとdurable契約は[I3-C1](D7-I3C1-local-commit.md)を参照。Workflow runtime接続と明示stage操作はI3-C2、push/remote操作はI3-C3の別設計に残す。multi-issue Git policy/Agent report照合はI4で扱う。
 - D7-I4/I5、D8、#242の性能課題は未実施。実運用変更やreal Agent/Codex受入は含まない。
