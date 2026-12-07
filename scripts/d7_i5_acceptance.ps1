@@ -354,7 +354,10 @@ if ($Action -eq 'Submit') {
         ConvertFrom-Json -AsHashtable
     }
     $childResponse = Invoke-Control -Method POST -Path '/ui-api/control/workflow-definitions' -Headers $headers -Body $childBody
-    if ($childResponse.StatusCode -ne 201 -or -not $childResponse.Body.definition_id) {
+    if ($childResponse.StatusCode -ne 201 -or
+        $childResponse.Body.definition_id -isnot [string] -or -not $childResponse.Body.definition_id -or
+        $childResponse.Body.revision -ne 1 -or
+        $childResponse.Body.source_sha256 -isnot [string]) {
       throw "Child definition POST returned HTTP $($childResponse.StatusCode); reconcile read-only and do not resend."
     }
     $journal.child_definition_id = [string]$childResponse.Body.definition_id
@@ -383,7 +386,10 @@ if ($Action -eq 'Submit') {
         ConvertFrom-Json -AsHashtable
     }
     $rootResponse = Invoke-Control -Method POST -Path '/ui-api/control/workflow-definitions' -Headers $headers -Body $rootBody
-    if ($rootResponse.StatusCode -ne 201 -or -not $rootResponse.Body.definition_id) {
+    if ($rootResponse.StatusCode -ne 201 -or
+        $rootResponse.Body.definition_id -isnot [string] -or -not $rootResponse.Body.definition_id -or
+        $rootResponse.Body.revision -ne 1 -or
+        $rootResponse.Body.source_sha256 -isnot [string]) {
       throw "Root definition POST returned HTTP $($rootResponse.StatusCode); reconcile read-only and do not resend."
     }
     $journal.root_definition_id = [string]$rootResponse.Body.definition_id
@@ -396,28 +402,45 @@ if ($Action -eq 'Submit') {
     $journal.updated_at_utc = (Get-Date).ToUniversalTime().ToString('o')
     Save-Journal $journal
 
+    $childRevisionPath = "/ui-api/control/workflow-definitions/$($journal.child_definition_id)/revisions/1"
+    $rootRevisionPath = "/ui-api/control/workflow-definitions/$($journal.root_definition_id)/revisions/1"
+    $childRevisionResponse = Invoke-Control -Method GET -Path $childRevisionPath -Headers $headers -Body $null
+    $rootRevisionResponse = Invoke-Control -Method GET -Path $rootRevisionPath -Headers $headers -Body $null
+    foreach ($saved in @(
+      @{ response = $childRevisionResponse; id = $journal.child_definition_id; source = $childSource; sha = $journal.child_source_sha256 },
+      @{ response = $rootRevisionResponse; id = $journal.root_definition_id; source = $rootSource; sha = $journal.root_source_sha256 }
+    )) {
+      $body = $saved.response.Body
+      if ($saved.response.StatusCode -ne 200 -or
+          $body.definition_id -isnot [string] -or
+          $body.definition_id -ne $saved.id -or $body.revision -ne 1 -or
+          $body.source_sha256 -isnot [string] -or $body.source_sha256 -ne $saved.sha -or
+          $body.source_yaml -isnot [string] -or $body.source_yaml -cne $saved.source) {
+        throw 'Saved definition revision identity/source did not match the posted source; run start was not sent.'
+      }
+    }
+
     $graphPath = "/ui-api/control/workflow-definitions/$($journal.root_definition_id)/graph?revision=1"
     $graphResponse = Invoke-Control -Method GET -Path $graphPath -Headers $headers -Body $null
-    if ($graphResponse.StatusCode -ne 200) {
-      throw "Pinned graph read returned HTTP $($graphResponse.StatusCode); run start was not sent."
+    if ($graphResponse.StatusCode -ne 200 -or
+        $graphResponse.Body.definition_id -ne $journal.root_definition_id -or
+        $graphResponse.Body.revision -ne 1 -or
+        $null -eq $graphResponse.Body.graph -or
+        $null -eq $graphResponse.Body.graph.nodes) {
+      throw 'Workflow task graph read returned an invalid response; run start was not sent.'
     }
-    $nodes = @($graphResponse.Body.graph.nodes)
-    $edges = @($graphResponse.Body.graph.edges)
-    $childNode = $nodes | Where-Object {
-      $_.definition_id -eq $journal.child_definition_id -and $_.revision -eq 1
-    } | Select-Object -First 1
-    $rootNode = $nodes | Where-Object {
-      $_.definition_id -eq $journal.root_definition_id -and $_.revision -eq 1
-    } | Select-Object -First 1
-    $edge = $edges | Where-Object {
-      $_.callee.definition_id -eq $journal.child_definition_id -and $_.callee.revision -eq 1
-    } | Select-Object -First 1
-    if ($graphResponse.Body.revision -ne 1 -or -not $childNode -or -not $rootNode -or -not $edge -or
-        $childNode.source_sha256 -ne $journal.child_source_sha256 -or
-        $rootNode.source_sha256 -ne $journal.root_source_sha256) {
-      throw 'Saved source identities or pinned child revision 1 did not match; run start was not sent.'
+    $childCallNodes = @($graphResponse.Body.graph.nodes | Where-Object {
+      $_.operation -eq 'call' -and
+      $_.attributes.call -eq 'codexbridge-workflow' -and
+      $_.attributes.with.definition_id -eq $journal.child_definition_id -and
+      $_.attributes.with.revision -eq 1
+    })
+    if ($childCallNodes.Count -ne 1) {
+      throw 'The saved root task graph did not contain exactly one call to the pinned child revision; run start was not sent.'
     }
-    $journal.graph_verified = $true
+    $journal.pinned_child_call_node_id = [string]$childCallNodes[0].node_id
+    $journal.revisions_verified = $true
+    $journal.task_graph_verified = $true
     $journal.phase = 'graph_verified'
     $journal.updated_at_utc = (Get-Date).ToUniversalTime().ToString('o')
     Save-Journal $journal
@@ -427,32 +450,59 @@ if ($Action -eq 'Submit') {
       revision = 1
       workspace_root = $plan.fixture_path
       input = $plan.input
-      max_live_codex_jobs = 1
     }
     $journal.phase = 'start_post_sent'
     $journal.updated_at_utc = (Get-Date).ToUniversalTime().ToString('o')
     Save-Journal $journal
     $startPath = "/ui-api/control/workflow-definitions/$($journal.root_definition_id)/runs"
     $runResponse = Invoke-Control -Method POST -Path $startPath -Headers $headers -Body $startBody
-    if ($runResponse.StatusCode -ne 202 -or -not $runResponse.Body.workflow_id) {
+    if ($runResponse.StatusCode -ne 202) {
       throw "Workflow start returned HTTP $($runResponse.StatusCode); use Observe and never resend."
     }
-    $journal.workflow_id = [string]$runResponse.Body.workflow_id
-    $journal.run_id = [string]$runResponse.Body.run_id
-    $journal.start_status = [string]$runResponse.Body.status
-    $journal.phase = 'started'
+    if ($runResponse.Body.workflow_id -is [string] -and $runResponse.Body.workflow_id) {
+      $journal.workflow_id = [string]$runResponse.Body.workflow_id
+    }
+    if ($runResponse.Body.run_id -is [string] -and $runResponse.Body.run_id) {
+      $journal.run_id = [string]$runResponse.Body.run_id
+    }
+    if ($runResponse.Body.status -is [string]) {
+      $journal.start_status = [string]$runResponse.Body.status
+    }
+    $journal.start_worker_state = [string]$runResponse.Body.worker_state
+    $journal.start_terminal = $runResponse.Body.terminal
+    $startResponseValid = (
+      $journal.workflow_id -and $journal.run_id -and $journal.start_status -and
+      $runResponse.Body.definition_id -eq $journal.root_definition_id -and
+      $runResponse.Body.revision -eq 1 -and
+      $runResponse.Body.worker_state -is [string] -and
+      $runResponse.Body.terminal -is [bool] -and
+      ($runResponse.Body.created_at -is [string] -or
+        $runResponse.Body.created_at -is [datetime] -or
+        $runResponse.Body.created_at -is [datetimeoffset]) -and
+      ($runResponse.Body.updated_at -is [string] -or
+        $runResponse.Body.updated_at -is [datetime] -or
+        $runResponse.Body.updated_at -is [datetimeoffset])
+    )
+    $journal.phase = if ($startResponseValid) { 'started' } else { 'start_response_incomplete' }
     $journal.updated_at_utc = (Get-Date).ToUniversalTime().ToString('o')
     Save-Journal $journal
+    if (-not $startResponseValid) {
+      throw 'Workflow start response fields were incomplete or invalid; use Observe and never resend.'
+    }
     Write-Output ([pscustomobject]@{
       child_definition_id = $journal.child_definition_id
       child_revision = $journal.child_revision
       root_definition_id = $journal.root_definition_id
       root_revision = $journal.root_revision
-      pinned_graph_verified = $journal.graph_verified
+      pinned_child_call_node_id = $journal.pinned_child_call_node_id
+      definition_revisions_verified = $journal.revisions_verified
+      task_graph_verified = $journal.task_graph_verified
       client_request_id = $journal.client_request_id
       run_id = $journal.run_id
       workflow_id = $journal.workflow_id
       status = $journal.start_status
+      worker_state = $journal.start_worker_state
+      terminal = $journal.start_terminal
       journal_path = $script:journalPath
     } | ConvertTo-Json -Depth 5)
   } finally { $headers.Clear() }
@@ -509,10 +559,16 @@ if ($Action -eq 'Observe') {
     $agentResponse = Invoke-Control -Method GET -Path $agentPath -Headers $headers -Body $null
     $detail = $detailResponse.Body
     $business = $resultResponse.Body
-    if ($business -and $business.result) { $business = $business.result }
     $listEntry = @($listResponse.Body.workflows) |
       Where-Object { $_.workflow_id -eq $journal.workflow_id } | Select-Object -First 1
     $agentItems = @($agentResponse.Body.invocations)
+    $agentSummary = @($agentItems | Group-Object -Property operation, status | ForEach-Object {
+      [ordered]@{
+        operation = [string]$_.Group[0].operation
+        status = [string]$_.Group[0].status
+        count = $_.Count
+      }
+    })
     $issueSummaries = @($business.results | ForEach-Object {
       [ordered]@{
         issue_id = $_.issue_id
@@ -535,7 +591,20 @@ if ($Action -eq 'Observe') {
       workflow_status = $detail.status
       worker_state = $detail.worker_state
       terminal = $detail.terminal
+      detail_identity_valid = (
+        $detailResponse.StatusCode -eq 200 -and
+        $detail.workflow_id -eq $journal.workflow_id -and
+        $detail.run_id -eq $journal.run_id -and
+        $detail.status -is [string] -and
+        $detail.worker_state -is [string] -and
+        $detail.terminal -is [bool]
+      )
       result_http = $resultResponse.StatusCode
+      result_shape_valid = (
+        $resultResponse.StatusCode -eq 200 -and
+        $business.business_status -is [string] -and
+        $business.results -is [array]
+      )
       business_status = $business.business_status
       termination = $business.termination
       received_issue_count = $business.received_issue_count
@@ -549,8 +618,12 @@ if ($Action -eq 'Observe') {
       list_http = $listResponse.StatusCode
       list_identity_found = ($null -ne $listEntry)
       list_workflow_id = $listEntry.workflow_id
+      list_shape_valid = ($listResponse.StatusCode -eq 200 -and $listResponse.Body.workflows -is [array])
       agent_invocations_http = $agentResponse.StatusCode
+      agent_invocation_shape_valid = ($agentResponse.StatusCode -eq 200 -and $agentResponse.Body.invocations -is [array])
       agent_invocation_count = $agentItems.Count
+      agent_invocation_operation_status_counts = $agentSummary
+      agent_invocation_reader_scope = 'root-and-pinned-child-tree'
       raw_request_state = $journal.raw_request_state
       root_definition_id = $journal.root_definition_id
       child_definition_id = $journal.child_definition_id

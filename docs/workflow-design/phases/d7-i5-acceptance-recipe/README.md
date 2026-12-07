@@ -33,3 +33,11 @@ Workflow is independent of Agent reports.
 The I5-A-created fixture path, baseline SHA, remote path, test hashes, IDs and
 logs are recorded in the separate Temp run plan/evidence. No fixture state or
 Agent output is committed here.
+
+Before its single saved-run POST, Submit reads both exact saved revision
+resources and checks the root task graph's pinned child call node. The graph
+endpoint is a task projection, not the D6 pinned revision graph. The saved-run
+body contains only the API-supported request ID, revision, workspace root and
+input fields. `Observe` consumes the direct business result, bounded workflow
+list and root-projected Agent invocation list; after an ambiguous start, it is
+read-only and `Submit` must not be repeated.
