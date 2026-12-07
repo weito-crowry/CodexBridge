@@ -688,6 +688,16 @@ def _main() -> None:
     manifest_json = bootstrap["manifest_json"]
     anchor_json = bootstrap["anchor_json"]
     manifest = json.loads(manifest_json)
+    if mode in {"start-agent-d7-i4", "start-agent-d7-i4-unauthorized"}:
+        if not extra:
+            raise ValueError("D7-I4 fake provider state path is required")
+        from d7_i4_fake_agent import install_d7_i4_fake_agent_provider
+
+        install_d7_i4_fake_agent_provider(
+            extra[0],
+            bootstrap["agent_authority_json"],
+            unauthorized_issue_b=mode == "start-agent-d7-i4-unauthorized",
+        )
     if mode in {
         "start-agent",
         "start-agent-uncertain",
@@ -756,6 +766,8 @@ def _main() -> None:
             "start-agent-recipe-invalid-review",
             "start-agent-d7-i2",
             "start-agent-d7-i2-unknown",
+            "start-agent-d7-i4",
+            "start-agent-d7-i4-unauthorized",
             "start-crash",
             "start-crash-prepared",
             "start-crash-mutation",

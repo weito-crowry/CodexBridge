@@ -49,6 +49,7 @@ _ERRORS = frozenset(
         "prepared_invalid",
         "prepared_request_mismatch",
         "remote_configuration_changed",
+        "remote_configuration_changed_after_push",
         "remote_configuration_unsupported",
         "remote_head_changed",
         "remote_head_invalid",

@@ -39,6 +39,7 @@ _UNCERTAIN_REASONS = frozenset(
         "git_unavailable",
         "output_truncated",
         "push_failed",
+        "remote_configuration_changed_after_push",
         "remote_head_changed",
         "remote_response_invalid",
         "remote_unavailable",
@@ -221,7 +222,7 @@ def _read_remote_head(remote: str, branch_ref: str, *, cwd: str, oid_length: int
     if output.returncode != 0:
         raise _PushFailure("remote_unavailable")
     try:
-        text = output.stdout.decode("ascii", errors="strict")
+        text = output.stdout.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         raise _PushFailure("remote_response_invalid") from None
     if not text.endswith("\n") or text.count("\n") != 1:
@@ -558,6 +559,8 @@ def apply_prepared_push(
             remote, branch_ref, cwd=repository_root, oid_length=len(candidate_oid)
         )
         if current_remote_head == candidate_oid:
+            if _resolve_remote(remote, cwd=repository_root) != remote_url_digest:
+                raise _PushFailure("remote_configuration_changed")
             return _push_success_result(sealed, "already_applied")
         if current_remote_head != sealed["observed_remote_head"]:
             raise _PushFailure("remote_head_changed")
@@ -567,6 +570,8 @@ def apply_prepared_push(
             candidate_oid=candidate_oid,
             cwd=repository_root,
         )
+        if _resolve_remote(remote, cwd=repository_root) != remote_url_digest:
+            raise _PushFailure("remote_configuration_changed")
 
         push = _run(
             [
@@ -588,6 +593,8 @@ def apply_prepared_push(
             remote, branch_ref, cwd=repository_root, oid_length=len(candidate_oid)
         )
         if remote_after == candidate_oid:
+            if _resolve_remote(remote, cwd=repository_root) != remote_url_digest:
+                raise _PushFailure("remote_configuration_changed_after_push")
             return _push_success_result(
                 sealed,
                 "applied" if push_error is None and push.returncode == 0 else "already_applied",

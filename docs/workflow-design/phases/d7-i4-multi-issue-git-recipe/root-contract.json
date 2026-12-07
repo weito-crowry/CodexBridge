@@ -1,0 +1,1240 @@
+{
+  "contract_version": 1,
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "issues": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "$ref": "#/$defs/issue"
+        }
+      },
+      "max_attempts": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "agents": {
+        "type": "object",
+        "properties": {
+          "repair": {
+            "$ref": "#/$defs/agent"
+          },
+          "verification": {
+            "$ref": "#/$defs/agent"
+          },
+          "review": {
+            "$ref": "#/$defs/agent"
+          }
+        },
+        "required": [
+          "repair",
+          "verification",
+          "review"
+        ],
+        "additionalProperties": false
+      },
+      "expected_branch_ref": {
+        "type": "string",
+        "minLength": 11
+      },
+      "expected_initial_head": {
+        "type": "string",
+        "minLength": 40,
+        "maxLength": 64
+      },
+      "push_enabled": {
+        "type": "boolean"
+      },
+      "remote": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "expected_remote_head": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 40,
+        "maxLength": 64
+      }
+    },
+    "required": [
+      "issues",
+      "max_attempts",
+      "agents",
+      "expected_branch_ref",
+      "expected_initial_head",
+      "push_enabled",
+      "remote",
+      "expected_remote_head"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+      "issue": {
+        "type": "object",
+        "properties": {
+          "repair_request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "repair_design": {
+            "type": "string",
+            "minLength": 1
+          },
+          "acceptance_criteria": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "expected_change": {
+            "type": "string",
+            "minLength": 1
+          },
+          "fixture": {
+            "$ref": "#/$defs/fixture"
+          },
+          "allowed_changed_files": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "command_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "command": {
+            "type": "string",
+            "minLength": 1
+          },
+          "diff_command": {
+            "type": "string",
+            "minLength": 1
+          },
+          "issue_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "commit_message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "issue_id",
+          "repair_request",
+          "repair_design",
+          "acceptance_criteria",
+          "expected_change",
+          "fixture",
+          "allowed_changed_files",
+          "command_id",
+          "command",
+          "diff_command",
+          "commit_message"
+        ],
+        "additionalProperties": false
+      },
+      "fixture": {
+        "type": "object",
+        "properties": {
+          "fixture_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "operator_workspace_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Operator-matched identifier; Runtime does not compare it to manifest.workspace_root."
+          },
+          "seed_path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Repository-relative fixture seed path; Runtime workspace root comes from the run manifest."
+          }
+        },
+        "required": [
+          "fixture_id",
+          "operator_workspace_id",
+          "seed_path"
+        ],
+        "additionalProperties": false
+      },
+      "agent": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reasoning_effort": {
+            "type": "string",
+            "minLength": 1
+          },
+          "timeout_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          }
+        },
+        "required": [
+          "model",
+          "reasoning_effort",
+          "timeout_seconds"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "business_status": {
+        "type": "string",
+        "enum": [
+          "ACCEPTED",
+          "REJECTED",
+          "UNKNOWN",
+          "INVALID_INPUT"
+        ]
+      },
+      "termination": {
+        "type": "string",
+        "enum": [
+          "all_accepted",
+          "stopped_on_rejection",
+          "stopped_on_unknown",
+          "invalid_input"
+        ]
+      },
+      "stop_issue_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "stop_reason": {
+        "type": "string",
+        "enum": [
+          "all_accepted",
+          "rejected",
+          "unknown",
+          "invalid_input"
+        ]
+      },
+      "received_issue_count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "started_issue_count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "accepted_count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "rejected_count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "unknown_count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "not_started_count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "input_errors": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "duplicate_issue_id"
+          ]
+        }
+      },
+      "results": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/issue_result"
+        }
+      },
+      "push": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "candidate_oid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "branch_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "error",
+          "candidate_oid",
+          "branch_ref"
+        ],
+        "additionalProperties": false
+      },
+      "initial_git_valid": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "business_status",
+      "termination",
+      "stop_issue_id",
+      "stop_reason",
+      "received_issue_count",
+      "started_issue_count",
+      "accepted_count",
+      "rejected_count",
+      "unknown_count",
+      "not_started_count",
+      "input_errors",
+      "results",
+      "push",
+      "initial_git_valid"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+      "issue_result": {
+        "type": "object",
+        "properties": {
+          "result_contract_version": {
+            "type": "string",
+            "const": "d7-i4.issue-result.v1"
+          },
+          "issue_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "attempt_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "business_status": {
+            "type": "string",
+            "enum": [
+              "ACCEPTED",
+              "REJECTED",
+              "UNKNOWN",
+              "NOT_STARTED"
+            ]
+          },
+          "termination": {
+            "type": "string",
+            "enum": [
+              "break",
+              "limit",
+              "not_started"
+            ]
+          },
+          "last_machine_verdict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "OK",
+              "NG",
+              "UNKNOWN",
+              null
+            ]
+          },
+          "last_review_verdict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "OK",
+              "NG",
+              "UNKNOWN",
+              null
+            ]
+          },
+          "last_verdict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "OK",
+              "NG",
+              "UNKNOWN",
+              null
+            ]
+          },
+          "last_findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "evidence_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "evidence_ref"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "command_evidence": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "command_id": {
+                "type": "string"
+              },
+              "exit_code": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "evidence_ref": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "command_id",
+              "exit_code",
+              "evidence_ref"
+            ],
+            "additionalProperties": false
+          },
+          "previous_head": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "branch_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path_evidence_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commit_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "result_contract_version",
+          "issue_id",
+          "attempt_count",
+          "business_status",
+          "termination",
+          "last_machine_verdict",
+          "last_review_verdict",
+          "last_verdict",
+          "last_findings",
+          "command_evidence",
+          "previous_head",
+          "commit_sha",
+          "branch_ref",
+          "path_evidence_digest",
+          "commit_status"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "variables": [
+    {
+      "declaration_id": "input_snapshot",
+      "name": "input_snapshot",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "issues": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/issue"
+            }
+          },
+          "max_attempts": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "agents": {
+            "type": "object",
+            "properties": {
+              "repair": {
+                "$ref": "#/$defs/agent"
+              },
+              "verification": {
+                "$ref": "#/$defs/agent"
+              },
+              "review": {
+                "$ref": "#/$defs/agent"
+              }
+            },
+            "required": [
+              "repair",
+              "verification",
+              "review"
+            ],
+            "additionalProperties": false
+          },
+          "expected_branch_ref": {
+            "type": "string",
+            "minLength": 11
+          },
+          "expected_initial_head": {
+            "type": "string",
+            "minLength": 40,
+            "maxLength": 64
+          },
+          "push_enabled": {
+            "type": "boolean"
+          },
+          "remote": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_remote_head": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 40,
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "issues",
+          "max_attempts",
+          "agents",
+          "expected_branch_ref",
+          "expected_initial_head",
+          "push_enabled",
+          "remote",
+          "expected_remote_head"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "issue": {
+            "type": "object",
+            "properties": {
+              "repair_request": {
+                "type": "string",
+                "minLength": 1
+              },
+              "repair_design": {
+                "type": "string",
+                "minLength": 1
+              },
+              "acceptance_criteria": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "expected_change": {
+                "type": "string",
+                "minLength": 1
+              },
+              "fixture": {
+                "$ref": "#/$defs/fixture"
+              },
+              "allowed_changed_files": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "command_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "command": {
+                "type": "string",
+                "minLength": 1
+              },
+              "diff_command": {
+                "type": "string",
+                "minLength": 1
+              },
+              "issue_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "commit_message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              }
+            },
+            "required": [
+              "issue_id",
+              "repair_request",
+              "repair_design",
+              "acceptance_criteria",
+              "expected_change",
+              "fixture",
+              "allowed_changed_files",
+              "command_id",
+              "command",
+              "diff_command",
+              "commit_message"
+            ],
+            "additionalProperties": false
+          },
+          "fixture": {
+            "type": "object",
+            "properties": {
+              "fixture_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "operator_workspace_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Operator-matched identifier; Runtime does not compare it to manifest.workspace_root."
+              },
+              "seed_path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Repository-relative fixture seed path; Runtime workspace root comes from the run manifest."
+              }
+            },
+            "required": [
+              "fixture_id",
+              "operator_workspace_id",
+              "seed_path"
+            ],
+            "additionalProperties": false
+          },
+          "agent": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "reasoning_effort": {
+                "type": "string",
+                "minLength": 1
+              },
+              "timeout_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              }
+            },
+            "required": [
+              "model",
+              "reasoning_effort",
+              "timeout_seconds"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "batch_validation",
+      "name": "batch_validation",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": "object",
+        "properties": {
+          "duplicate_issue_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "valid": {
+            "type": "boolean"
+          },
+          "input_errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "duplicate_issue_ids",
+          "valid",
+          "input_errors"
+        ],
+        "additionalProperties": false
+      },
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "issues_to_process",
+      "name": "issues_to_process",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "repair_request": {
+              "type": "string",
+              "minLength": 1
+            },
+            "repair_design": {
+              "type": "string",
+              "minLength": 1
+            },
+            "acceptance_criteria": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "expected_change": {
+              "type": "string",
+              "minLength": 1
+            },
+            "fixture": {
+              "$ref": "#/$defs/fixture"
+            },
+            "allowed_changed_files": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "command_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "command": {
+              "type": "string",
+              "minLength": 1
+            },
+            "diff_command": {
+              "type": "string",
+              "minLength": 1
+            },
+            "issue_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "commit_message": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "issue_id",
+            "repair_request",
+            "repair_design",
+            "acceptance_criteria",
+            "expected_change",
+            "fixture",
+            "allowed_changed_files",
+            "command_id",
+            "command",
+            "diff_command",
+            "commit_message"
+          ],
+          "additionalProperties": false
+        },
+        "$defs": {
+          "issue": {
+            "type": "object",
+            "properties": {
+              "repair_request": {
+                "type": "string",
+                "minLength": 1
+              },
+              "repair_design": {
+                "type": "string",
+                "minLength": 1
+              },
+              "acceptance_criteria": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "expected_change": {
+                "type": "string",
+                "minLength": 1
+              },
+              "fixture": {
+                "$ref": "#/$defs/fixture"
+              },
+              "allowed_changed_files": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "command_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "command": {
+                "type": "string",
+                "minLength": 1
+              },
+              "diff_command": {
+                "type": "string",
+                "minLength": 1
+              },
+              "issue_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "commit_message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              }
+            },
+            "required": [
+              "issue_id",
+              "repair_request",
+              "repair_design",
+              "acceptance_criteria",
+              "expected_change",
+              "fixture",
+              "allowed_changed_files",
+              "command_id",
+              "command",
+              "diff_command",
+              "commit_message"
+            ],
+            "additionalProperties": false
+          },
+          "fixture": {
+            "type": "object",
+            "properties": {
+              "fixture_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "operator_workspace_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Operator-matched identifier; Runtime does not compare it to manifest.workspace_root."
+              },
+              "seed_path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Repository-relative fixture seed path; Runtime workspace root comes from the run manifest."
+              }
+            },
+            "required": [
+              "fixture_id",
+              "operator_workspace_id",
+              "seed_path"
+            ],
+            "additionalProperties": false
+          },
+          "agent": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "reasoning_effort": {
+                "type": "string",
+                "minLength": 1
+              },
+              "timeout_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              }
+            },
+            "required": [
+              "model",
+              "reasoning_effort",
+              "timeout_seconds"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "issue_results",
+      "name": "issue_results",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "result_contract_version": {
+              "type": "string",
+              "const": "d7-i4.issue-result.v1"
+            },
+            "issue_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "attempt_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "business_status": {
+              "type": "string",
+              "enum": [
+                "ACCEPTED",
+                "REJECTED",
+                "UNKNOWN",
+                "NOT_STARTED"
+              ]
+            },
+            "termination": {
+              "type": "string",
+              "enum": [
+                "break",
+                "limit",
+                "not_started"
+              ]
+            },
+            "last_machine_verdict": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "OK",
+                "NG",
+                "UNKNOWN",
+                null
+              ]
+            },
+            "last_review_verdict": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "OK",
+                "NG",
+                "UNKNOWN",
+                null
+              ]
+            },
+            "last_verdict": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "OK",
+                "NG",
+                "UNKNOWN",
+                null
+              ]
+            },
+            "last_findings": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "evidence_ref": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message",
+                  "evidence_ref"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "command_evidence": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "command_id": {
+                  "type": "string"
+                },
+                "exit_code": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "evidence_ref": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "command_id",
+                "exit_code",
+                "evidence_ref"
+              ],
+              "additionalProperties": false
+            },
+            "previous_head": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "commit_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "branch_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path_evidence_digest": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "commit_status": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "result_contract_version",
+            "issue_id",
+            "attempt_count",
+            "business_status",
+            "termination",
+            "last_machine_verdict",
+            "last_review_verdict",
+            "last_verdict",
+            "last_findings",
+            "command_evidence",
+            "previous_head",
+            "commit_sha",
+            "branch_ref",
+            "path_evidence_digest",
+            "commit_status"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "sensitivity": "public",
+      "initial": []
+    },
+    {
+      "declaration_id": "next_issue_index",
+      "name": "next_issue_index",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "sensitivity": "public",
+      "initial": 0
+    },
+    {
+      "declaration_id": "batch_business_status",
+      "name": "batch_business_status",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": "string",
+        "enum": [
+          "ACCEPTED",
+          "REJECTED",
+          "UNKNOWN"
+        ]
+      },
+      "sensitivity": "public",
+      "initial": "ACCEPTED"
+    },
+    {
+      "declaration_id": "stop_issue_id",
+      "name": "stop_issue_id",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "sensitivity": "public",
+      "initial": null
+    },
+    {
+      "declaration_id": "stop_reason",
+      "name": "stop_reason",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": "string",
+        "enum": [
+          "all_accepted",
+          "rejected",
+          "unknown"
+        ]
+      },
+      "sensitivity": "public",
+      "initial": "all_accepted"
+    },
+    {
+      "declaration_id": "initial_observation",
+      "name": "initial_observation",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": true
+      },
+      "sensitivity": "public",
+      "initial": {}
+    },
+    {
+      "declaration_id": "initial_index",
+      "name": "initial_index",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": true
+      },
+      "sensitivity": "public",
+      "initial": {}
+    },
+    {
+      "declaration_id": "initial_git_state",
+      "name": "initial_git_state",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": true
+      },
+      "sensitivity": "public",
+      "initial": {}
+    },
+    {
+      "declaration_id": "push_result",
+      "name": "push_result",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": true
+      },
+      "sensitivity": "public",
+      "initial": {}
+    },
+    {
+      "declaration_id": "expected_next_head",
+      "name": "expected_next_head",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "string"
+      },
+      "sensitivity": "public",
+      "initial": "0000000000000000000000000000000000000000"
+    }
+  ]
+}

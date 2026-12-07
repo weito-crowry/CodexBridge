@@ -300,3 +300,86 @@ def test_prepare_classifies_remote_read_timeout_as_unknown(
         "error": "git_timeout",
     }
     assert _git(remote, "rev-parse", "refs/heads/main") == base
+
+
+def test_push_reads_back_utf8_branch_ref(tmp_path: Path) -> None:
+    repo, remote, base = _fixture(tmp_path)
+    branch_ref = "refs/heads/機能/修正"
+    _git(repo, "branch", "-m", "機能/修正")
+    _git(repo, "push", "--quiet", "origin", f"{base}:{branch_ref}")
+    candidate, _before, _after, _status = _candidate(repo)
+    prepared = _push_api().prepare_push_commit(
+        os.fspath(repo),
+        allowed_roots=(os.fspath(repo.parent),),
+        operation_identity_digest="a" * 64,
+        remote="origin",
+        branch_ref=branch_ref,
+        expected_head=candidate,
+        expected_remote_head=base,
+    )
+
+    assert prepared["ok"] is True, prepared
+    result = _apply(repo, prepared)
+
+    assert result["ok"] is True
+    assert result["status"] == "applied"
+    assert _git(remote, "rev-parse", branch_ref) == candidate
+
+
+def test_apply_rechecks_remote_url_immediately_before_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = _push_api()
+    repo, remote, base = _fixture(tmp_path)
+    candidate, _before, _after, _status = _candidate(repo)
+    prepared = _prepare(repo, candidate, base)
+    replacement = tmp_path / "replacement.git"
+    _git(tmp_path, "init", "--bare", "--quiet", os.fspath(replacement))
+    original_run = api._run
+    changed = False
+
+    def change_url_after_remote_read(args: list[str], **kwargs: object) -> _GitOutput:
+        nonlocal changed
+        result = original_run(args, **kwargs)
+        if args and args[0] == "ls-remote" and not changed:
+            _git(repo, "remote", "set-url", "origin", os.fspath(replacement))
+            changed = True
+        return result
+
+    monkeypatch.setattr(api, "_run", change_url_after_remote_read)
+    result = _apply(repo, prepared)
+
+    assert changed
+    assert result["ok"] is False
+    assert result["status"] == "precondition_failed"
+    assert result["error"] == "remote_configuration_changed"
+    assert _git(remote, "rev-parse", "refs/heads/main") == base
+    assert _git(replacement, "for-each-ref", "--format=%(refname)") == ""
+
+
+def test_apply_reports_unknown_if_remote_url_changes_after_push_readback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = _push_api()
+    repo, remote, base = _fixture(tmp_path)
+    candidate, _before, _after, _status = _candidate(repo)
+    prepared = _prepare(repo, candidate, base)
+    original_run = api._run
+    changed = False
+
+    def change_url_after_push(args: list[str], **kwargs: object) -> _GitOutput:
+        nonlocal changed
+        result = original_run(args, **kwargs)
+        if args and args[0] == "push" and result.returncode == 0:
+            _git(repo, "remote", "set-url", "origin", remote.as_uri())
+            changed = True
+        return result
+
+    monkeypatch.setattr(api, "_run", change_url_after_push)
+    result = _apply(repo, prepared)
+
+    assert changed
+    assert _git(remote, "rev-parse", "refs/heads/main") == candidate
+    assert result["ok"] is False
+    assert result["status"] == "unknown"
+    assert result["error"] == "remote_configuration_changed_after_push"
