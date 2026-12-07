@@ -43,6 +43,7 @@ SUPPORTED_DIRECTIVES = frozenset({"continue", "exit"})
 _JQ_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _GIT_BASE_OID = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z", re.ASCII)
 _GIT_INDEX_FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+_GIT_REMOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z", re.ASCII)
 # Retained as the Phase 5E-0 fixture and historical evidence, not as a live allowlist.
 SAFE_CODEX_JOB_PROMPT = (
     "2+2を計算し、外部ツール・コマンド・ファイル操作・Git操作・ネットワーク操作を行わず、"
@@ -1597,6 +1598,76 @@ def _validate_d6_git_call(
     if operation == "inspect_index":
         if set(wire) != {"operation"}:
             raise OwsError("codexbridge-git inspect_index accepts only operation")
+        return
+    if operation == "push_commit":
+        required = {
+            "operation",
+            "remote",
+            "branch_ref",
+            "expected_head",
+            "expected_remote_head",
+        }
+        if set(wire) != required:
+            raise OwsError("codexbridge-git push_commit arguments are invalid")
+        remote = wire["remote"]
+        if not _compile_git_argument_expression(
+            remote,
+            f"{task_path}.with.remote",
+            jq_variables,
+            strict_contract,
+        ) and (
+            type(remote) is not str
+            or _GIT_REMOTE_NAME.fullmatch(remote) is None
+            or remote in {".", ".."}
+            or remote.endswith(".")
+            or ".." in remote
+        ):
+            raise OwsError(
+                "codexbridge-git remote must be a registered remote name or jq expression"
+            )
+        branch_ref = wire["branch_ref"]
+        if not _compile_git_argument_expression(
+            branch_ref,
+            f"{task_path}.with.branch_ref",
+            jq_variables,
+            strict_contract,
+        ) and (
+            type(branch_ref) is not str
+            or not branch_ref.startswith("refs/heads/")
+            or any(part in {"", ".", ".."} for part in branch_ref.split("/"))
+            or any(character in branch_ref for character in " ~^:?*[\\")
+            or branch_ref.endswith((".", ".lock", "/"))
+            or ".." in branch_ref
+            or "@{" in branch_ref
+        ):
+            raise OwsError(
+                "codexbridge-git branch_ref must be a full local branch ref or jq expression"
+            )
+        expected_head = wire["expected_head"]
+        if not _compile_git_argument_expression(
+            expected_head,
+            f"{task_path}.with.expected_head",
+            jq_variables,
+            strict_contract,
+        ) and (type(expected_head) is not str or _GIT_BASE_OID.fullmatch(expected_head) is None):
+            raise OwsError("codexbridge-git expected_head must be a full OID or jq expression")
+        expected_remote_head = wire["expected_remote_head"]
+        if (
+            expected_remote_head is not None
+            and not _compile_git_argument_expression(
+                expected_remote_head,
+                f"{task_path}.with.expected_remote_head",
+                jq_variables,
+                strict_contract,
+            )
+            and (
+                type(expected_remote_head) is not str
+                or _GIT_BASE_OID.fullmatch(expected_remote_head) is None
+            )
+        ):
+            raise OwsError(
+                "codexbridge-git expected_remote_head must be null, a full OID, or jq expression"
+            )
         return
     if operation not in {"commit_staged", "stage_paths"}:
         raise OwsError("codexbridge-git operation is unsupported")

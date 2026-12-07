@@ -1,6 +1,6 @@
 # D7-I0: 複数IssueのWorkflow集約とGit連携（DRAFT）
 
-- **文書状態:** D7 formal design DRAFT。I0設計、I1 pure composition、I2 fake-provider composition、I3-B Git observation runtime、I3-C1 local commit primitive、I3-C2-A/B runtimeの隔離実証を記録する。
+- **文書状態:** D7 formal design DRAFT。I0設計、I1 pure composition、I2 fake-provider composition、I3-B Git observation runtime、I3-C1 local commit primitive、I3-C2-A/B、I3-C3 runtimeの隔離実証を記録する。
 - **基点:** `b67441b5102a0c348028754e6341e643561cfa86`（P5-B document PR #246 merge後のdev）
 - **前提:** [基本仕様](../requirements.md)、[現行実装とターゲット構成](../architecture.md)、D4/D5の単一Issue相当recipe、D6のpinned child Workflow契約。
 - **I1証跡・recipe:** [D7-I1 pure composition](d7-i1-multi-issue-pure-recipe/README.md)
@@ -10,6 +10,7 @@
 - **I3-C1証跡:** [local commit primitiveとprepare/apply契約](D7-I3C1-local-commit.md)
 - **I3-C2-A証跡:** [D6 v3 commit runtimeとcrash/recovery](D7-I3C2A-commit-runtime.md)
 - **I3-C2-B証跡:** [D6 v3 explicit stage runtimeとcrash/recovery](D7-I3C2B-stage-runtime.md)
+- **I3-C3証跡:** [D6 v3 ordinary push runtimeとcrash/recovery](D7-I3C3-push-runtime.md)
 
 ## 1. 目的と境界
 
@@ -61,7 +62,7 @@ I1ではroot結果projectionを`do`末尾のpure `set`で作り、`output`はそ
 | **I3-C1** | 現在のindexに明示stageされた内容をlocal commit candidateへprepareし、同一candidateをbranch ref CASでapplyする汎用primitiveとdurable実行契約を設計・隔離実証する。[I3-C1 evidence](D7-I3C1-local-commit.md)。Workflow runtimeへは接続しない。 |
 | **I3-C2-A** | `inspect_index` / `commit_staged`をverified D6 v3 root/child nodeへ接続し、prepare/applyを別々のdurable DBOS stepとして隔離fixtureでcrash/recovery検証する。[I3-C2-A evidence](D7-I3C2A-commit-runtime.md)。 |
 | **I3-C2-B** | `stage_paths`をD6 v3 root/childへ接続し、既存indexを上書きせず、prepare/applyを別durable stepとして検証する。[I3-C2-B evidence](D7-I3C2B-stage-runtime.md)。 |
-| **I3-C3** | remote pushの明示wire、remote ref/expected OID/lease、応答喪失後のreconciliationを設計・隔離実証する。 |
+| **I3-C3** | 通常(nonforce) pushを明示wireでD6 v3 root/childへ接続し、期待remote OID、prepare/apply DBOS checkpoint、応答喪失後のexact ref readbackを隔離実証する。[I3-C3 evidence](D7-I3C3-push-runtime.md)。厳密なremote CASは提供しない。 |
 | **I4** | multi-issue recipeの隔離縦断・複合条件を検証する。 |
 | **I5** | 合意した限定scopeの実機受入とcloseout。 |
 
@@ -71,4 +72,4 @@ I1ではroot結果projectionを`do`末尾のpure `set`で作り、`output`はそ
 
 I1はchildを先に固定revisionとして登録し、rootがその正確なdefinition ID/revisionを呼ぶ構成を検証した。2 Issue all-accepted（A: NG→OK、B: OK）、REJECTED/UNKNOWNでのsuffix停止、重複ID・短いfixtureのpreflight、output/receipt/variable scope、same-request replay、およびcompleted native runの代表recoverをTemp隔離stateで確認した。テストと結果の詳細は[I1 evidence](d7-i1-multi-issue-pure-recipe/README.md)に記録する。
 
-I1では実Agent/Codex、実Git連携・mutation、GitHub Issue API、実運用Bridge/worker/state、production POST/GETを使っていない。I2はD5 Agent wireとtyped child receiptsをfake providerで確認しただけで、test commandやGit diffを実行していない。I3-Aのread-only primitiveは[I3-A evidence](D7-I3A-git-observation.md)、verified D6 v3 runtime接続・DBOS checkpoint replayは[I3-B evidence](D7-I3B-git-runtime.md)に記録した。I3-Bも隔離native Git fixtureとfake-free D6 runtimeに限り、実運用Git、Agent/Codex、production API/stateは使っていない。I3-C1ではTemp fixture内だけでlocal candidate prepare/ref CASを実証し、I3-C2-Aではroot `inspect_index`からchild `commit_staged`へつなぐ隔離native crash/recoveryを実証した。I3-C2-Bではroot `inspect_index`からchild `stage_paths`、続いて`commit_staged`へ接続し、Git Temp fixture内で明示stageとDBOS apply前crash/recoveryを実証した。push、実運用Git、I3-C3、I4の隔離multi-issue縦断、I5の限定実機受入は未実施である。formal D7 design statusはDRAFTのままとする。
+I1では実Agent/Codex、実Git連携・mutation、GitHub Issue API、実運用Bridge/worker/state、production POST/GETを使っていない。I2はD5 Agent wireとtyped child receiptsをfake providerで確認しただけで、test commandやGit diffを実行していない。I3-Aのread-only primitiveは[I3-A evidence](D7-I3A-git-observation.md)、verified D6 v3 runtime接続・DBOS checkpoint replayは[I3-B evidence](D7-I3B-git-runtime.md)に記録した。I3-Bも隔離native Git fixtureとfake-free D6 runtimeに限り、実運用Git、Agent/Codex、production API/stateは使っていない。I3-C1ではTemp fixture内だけでlocal candidate prepare/ref CASを実証し、I3-C2-Aではroot `inspect_index`からchild `commit_staged`へつなぐ隔離native crash/recoveryを実証した。I3-C2-Bではroot `inspect_index`からchild `stage_paths`、続いて`commit_staged`へ接続し、Git Temp fixture内で明示stageとDBOS apply前crash/recoveryを実証した。I3-C3ではTemp local bare remoteだけを使い、rootからpinned childの`push_commit`へ接続して通常push後・apply checkpoint前crashをrecoverし、exact remote refのreadbackと同一candidateのalready-appliedを実証する。実運用Git、外部remote、GitHub、Agent/Codex、I4の隔離multi-issue縦断、I5の限定実機受入は未実施である。formal D7 design statusはDRAFTのままとする。

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import threading
@@ -33,7 +34,11 @@ def _run_git(
     unset_env: tuple[str, ...] = (),
     env_overrides: dict[str, str] | None = None,
     stdin_file: BinaryIO | None = None,
+    timeout_seconds: float | None = None,
 ) -> _GitOutput:
+    timeout = GIT_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Git timeout must be a positive finite value")
     env = os.environ.copy()
     for name in unset_env:
         env.pop(name, None)
@@ -87,7 +92,7 @@ def _run_git(
     )
     stdout_thread.start()
     stderr_thread.start()
-    deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
+    deadline = time.monotonic() + timeout
     timed_out = False
     while process.poll() is None:
         if truncated.is_set():
