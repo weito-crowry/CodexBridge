@@ -20,7 +20,7 @@ do:
       operation: initialize
       declaration_id: commit_evidence
       scope: workflow
-      value: '${ {commit_sha: null, previous_head: null, branch_ref: null, path_evidence_digest: null, commit_status: null} }'
+      value: "${ {commit_sha: null, candidate_oid: null, previous_head: null, branch_ref: null, path_evidence_digest: null, commit_status: \"not_attempted\", stage_status: \"not_attempted\", git_error: null} }"
 - observe-issue-start:
     call: codexbridge-git
     with:
@@ -49,15 +49,7 @@ do:
     output:
       as: ${ $input }
 - evaluate-initial-git-gate:
-    set: '${
-
-      {valid:($cbvars.workflow.initial_observation.ok==true and $cbvars.workflow.initial_index.ok==true
-      and $cbvars.workflow.initial_observation.head==$cbvars.workflow.input_snapshot.expected_head and
-      $cbvars.workflow.initial_observation.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub("^refs/heads/";""))
-      and $cbvars.workflow.initial_index.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref
-      and $cbvars.workflow.initial_observation.clean==true and $cbvars.workflow.initial_index.staged_paths==[])}
-
-      }'
+    set: "${($cbvars.workflow.initial_observation) as $o|($cbvars.workflow.initial_index) as $i|{valid:($o.ok==true and $i.ok==true and $o.head==$cbvars.workflow.input_snapshot.expected_head and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $i.head==$cbvars.workflow.input_snapshot.expected_head and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $o.clean==true and $o.base_to_head_paths==[] and $o.base_to_worktree_paths==[] and $o.staged_paths==[] and $o.unstaged_paths==[] and $o.untracked_paths==[] and $o.conflicted_paths==[] and $i.staged_paths==[]),error:($o.error//$i.error//\"git_precondition_failed\")}}"
 - initialize-initial_git_gate:
     call: codexbridge-variable
     with:
@@ -75,11 +67,7 @@ do:
     - invalid:
         then: initial-git-failed
 - initial-git-failed:
-    set: '${
-
-      {"result_contract_version":"d7-i4.issue-result.v1","issue_id":$cbvars.workflow.input_snapshot.issue.issue_id,"attempt_count":0,"business_status":"UNKNOWN","termination":"initial_git_unavailable","last_machine_verdict":null,"last_review_verdict":null,"last_verdict":null,"last_findings":[],"command_evidence":null,"previous_head":null,"commit_sha":null,"branch_ref":$cbvars.workflow.input_snapshot.expected_branch_ref,"path_evidence_digest":null,"commit_status":null}
-
-      }'
+    set: "${\n{\"result_contract_version\":\"d7-i4.issue-result.v1\",\"issue_id\":$cbvars.workflow.input_snapshot.issue.issue_id,\"attempt_count\":0,\"business_status\":\"UNKNOWN\",\"termination\":\"initial_git_unavailable\",\"last_machine_verdict\":null,\"last_review_verdict\":null,\"last_verdict\":null,\"last_findings\":[],\"command_evidence\":null,\"previous_head\":null,\"commit_sha\":null,\"candidate_oid\":null,\"branch_ref\":$cbvars.workflow.input_snapshot.expected_branch_ref,\"path_evidence_digest\":null,\"commit_status\":\"not_attempted\",\"stage_status\":\"not_attempted\",\"git_error\":($cbvars.workflow.initial_git_gate.error//\"git_precondition_failed\")}\n}"
     then: exit
 - repair_loop:
     input:
@@ -121,15 +109,7 @@ do:
         output:
           as: ${ $input }
     - evaluate-before-repair-git-gate:
-        set: '${
-
-          {valid:($cbvars.scopes["/do/10/repair_loop/do"]["before_observation"]["ok"]==true and $cbvars.scopes["/do/10/repair_loop/do"]["before_index"]["ok"]==true
-          and $cbvars.scopes["/do/10/repair_loop/do"]["before_observation"]["head"]==$cbvars.workflow.input_snapshot.expected_head
-          and $cbvars.scopes["/do/10/repair_loop/do"]["before_observation"]["branch"]==($cbvars.workflow.input_snapshot.expected_branch_ref|sub("^refs/heads/";""))
-          and $cbvars.scopes["/do/10/repair_loop/do"]["before_observation"]["base_to_head_paths"]==[] and
-          $cbvars.scopes["/do/10/repair_loop/do"]["before_observation"]["conflicted_paths"]==[] and $cbvars.scopes["/do/10/repair_loop/do"]["before_index"]["staged_paths"]==[])}
-
-          }'
+        set: "${def vo($o):$o.ok==true and all([$o.base_to_worktree_paths,$o.staged_paths,$o.unstaged_paths,$o.untracked_paths,$o.conflicted_paths,$o.base_to_head_paths][];type==\"array\");def vi($i):$i.ok==true and all([$i.head,$i.branch_ref,$i.index_fingerprint][];type==\"string\") and ($i.staged_paths|type)==\"array\";($cbvars.scopes[\"/do/10/repair_loop/do\"][\"before_observation\"]) as $o|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"before_index\"]) as $i|if (vo($o)|not) or (vi($i)|not) then {valid:false,actual_paths:[],path_evidence_digest:null,error:($o.error//$i.error//\"git_observation_unavailable\")} else ([ $o.base_to_worktree_paths[],$o.staged_paths[],$o.unstaged_paths[],$o.untracked_paths[] ]|unique|sort) as $p|(all($p[];. as $x|($cbvars.workflow.input_snapshot.issue.allowed_changed_files|index($x))!=null)) as $allowed|($o.head==$cbvars.workflow.input_snapshot.expected_head and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $i.head==$cbvars.workflow.input_snapshot.expected_head and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $o.base_to_head_paths==[] and $o.conflicted_paths==[] and $i.staged_paths==[] and $allowed and ($attempt_index!=0 or ($p|length)==0)) as $v|{valid:$v,actual_paths:$p,path_evidence_digest:$o.observation_digest,error:(if $v then null else $o.error//$i.error//\"git_precondition_failed\" end)} end}"
     - route-before-repair:
         switch:
         - repair:
@@ -326,20 +306,7 @@ do:
         output:
           as: ${ $input }
     - evaluate-after-repair-git-gate:
-        set: "${\n([ $cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_observation\"][\"base_to_worktree_paths\"\
-          ][],\n   $cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_observation\"][\"staged_paths\"][],\n\
-          \   $cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_observation\"][\"unstaged_paths\"][],\n\
-          \   $cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_observation\"][\"untracked_paths\"][] ]|unique|sort)\
-          \ as $paths\n| {valid:($cbvars.scopes[\"/do/10/repair_loop/do\"][\"repair_gate\"][\"accepted\"\
-          ]==true\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_observation\"][\"ok\"]==true\
-          \ and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_index\"][\"ok\"]==true\n   and $cbvars.scopes[\"\
-          /do/10/repair_loop/do\"][\"after_observation\"][\"head\"]==$cbvars.workflow.input_snapshot.expected_head\n\
-          \   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_observation\"][\"base_to_head_paths\"\
-          ]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_observation\"][\"conflicted_paths\"\
-          ]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_index\"][\"staged_paths\"]==[]\n\
-          \   and ($paths|length)>0\n   and all($paths[];. as $p|($cbvars.workflow.input_snapshot.issue.allowed_changed_files|index($p))!=null)),\n\
-          \   actual_paths:$paths,path_evidence_digest:$cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_observation\"\
-          ][\"observation_digest\"]}\n}"
+        set: "${def vo($o):$o.ok==true and all([$o.base_to_worktree_paths,$o.staged_paths,$o.unstaged_paths,$o.untracked_paths,$o.conflicted_paths,$o.base_to_head_paths][];type==\"array\");def vi($i):$i.ok==true and all([$i.head,$i.branch_ref,$i.index_fingerprint][];type==\"string\") and ($i.staged_paths|type)==\"array\";($cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_observation\"]) as $o|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_index\"]) as $i|if (vo($o)|not) or (vi($i)|not) then {valid:false,actual_paths:[],path_evidence_digest:null,error:($o.error//$i.error//\"git_observation_unavailable\")} else ([ $o.base_to_worktree_paths[],$o.staged_paths[],$o.unstaged_paths[],$o.untracked_paths[] ]|unique|sort) as $p|(all($p[];. as $x|($cbvars.workflow.input_snapshot.issue.allowed_changed_files|index($x))!=null)) as $allowed|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"repair_gate\"][\"accepted\"]==true and $o.head==$cbvars.workflow.input_snapshot.expected_head and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $i.head==$cbvars.workflow.input_snapshot.expected_head and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $o.base_to_head_paths==[] and $o.conflicted_paths==[] and $i.staged_paths==[] and ($p|length)>0 and $allowed) as $v|{valid:$v,actual_paths:$p,path_evidence_digest:$o.observation_digest,error:(if $v then null else $o.error//$i.error//\"git_precondition_failed\" end)} end}"
     - assign-after_repair_git:
         call: codexbridge-variable
         with:
@@ -857,20 +824,7 @@ do:
         output:
           as: ${ $input }
     - evaluate-post-review-git-gate:
-        set: "${\n([ $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_observation\"][\"base_to_worktree_paths\"\
-          ][],\n   $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_observation\"][\"staged_paths\"\
-          ][],\n   $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_observation\"][\"unstaged_paths\"\
-          ][],\n   $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_observation\"][\"untracked_paths\"\
-          ][] ]|unique|sort) as $paths\n| {valid:($paths==$cbvars.scopes[\"/do/10/repair_loop/do\"][\"\
-          after_repair_git\"][\"actual_paths\"]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_observation\"\
-          ][\"ok\"]==true\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_observation\"\
-          ][\"head\"]==$cbvars.workflow.input_snapshot.expected_head\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"\
-          ][\"post_review_observation\"][\"branch\"]==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"\
-          ^refs/heads/\";\"\"))\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_observation\"\
-          ][\"base_to_head_paths\"]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_observation\"\
-          ][\"conflicted_paths\"]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_index\"\
-          ][\"ok\"]==true\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_index\"][\"staged_paths\"\
-          ]==[])}\n}"
+        set: "${def vo($o):$o.ok==true and all([$o.base_to_worktree_paths,$o.staged_paths,$o.unstaged_paths,$o.untracked_paths,$o.conflicted_paths,$o.base_to_head_paths][];type==\"array\");def vi($i):$i.ok==true and all([$i.head,$i.branch_ref,$i.index_fingerprint][];type==\"string\") and ($i.staged_paths|type)==\"array\";($cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_observation\"]) as $o|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_index\"]) as $i|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"][\"actual_paths\"]) as $want|if (vo($o)|not) or (vi($i)|not) or ($want|type)!=\"array\" then {valid:false,actual_paths:[],path_evidence_digest:null,error:($o.error//$i.error//\"git_observation_unavailable\")} else ([ $o.base_to_worktree_paths[],$o.staged_paths[],$o.unstaged_paths[],$o.untracked_paths[] ]|unique|sort) as $p|($p==$want and $o.head==$cbvars.workflow.input_snapshot.expected_head and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $i.head==$cbvars.workflow.input_snapshot.expected_head and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $o.base_to_head_paths==[] and $o.conflicted_paths==[] and $o.staged_paths==[] and $i.staged_paths==[]) as $v|{valid:$v,actual_paths:$p,path_evidence_digest:$o.observation_digest,error:(if $v then null else $o.error//$i.error//\"git_review_state_changed\" end)} end}"
     - record-post-review-gate:
         call: codexbridge-variable
         with:
@@ -974,20 +928,7 @@ do:
         output:
           as: ${ $input }
     - evaluate-pre-stage-git-gate:
-        set: "${\n([ $cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_observation\"][\"base_to_worktree_paths\"\
-          ][],\n   $cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_observation\"][\"staged_paths\"\
-          ][],\n   $cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_observation\"][\"unstaged_paths\"\
-          ][],\n   $cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_observation\"][\"untracked_paths\"\
-          ][] ]|unique|sort) as $paths\n| {valid:($cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_observation\"\
-          ][\"ok\"]==true\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_index\"][\"ok\"\
-          ]==true\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_observation\"][\"head\"\
-          ]==$cbvars.workflow.input_snapshot.expected_head\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"\
-          ][\"pre_stage_observation\"][\"branch\"]==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"\
-          ^refs/heads/\";\"\"))\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_observation\"\
-          ][\"base_to_head_paths\"]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_observation\"\
-          ][\"conflicted_paths\"]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_index\"\
-          ][\"staged_paths\"]==[]\n   and $paths==$cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"\
-          ][\"actual_paths\"])}\n}"
+        set: "${def vo($o):$o.ok==true and all([$o.base_to_worktree_paths,$o.staged_paths,$o.unstaged_paths,$o.untracked_paths,$o.conflicted_paths,$o.base_to_head_paths][];type==\"array\");def vi($i):$i.ok==true and all([$i.head,$i.branch_ref,$i.index_fingerprint][];type==\"string\") and ($i.staged_paths|type)==\"array\";($cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_observation\"]) as $o|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_index\"]) as $i|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"][\"actual_paths\"]) as $want|if (vo($o)|not) or (vi($i)|not) or ($want|type)!=\"array\" then {valid:false,actual_paths:[],path_evidence_digest:null,error:($o.error//$i.error//\"git_observation_unavailable\")} else ([ $o.base_to_worktree_paths[],$o.staged_paths[],$o.unstaged_paths[],$o.untracked_paths[] ]|unique|sort) as $p|($p==$want and $o.head==$cbvars.workflow.input_snapshot.expected_head and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $i.head==$cbvars.workflow.input_snapshot.expected_head and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $o.base_to_head_paths==[] and $o.conflicted_paths==[] and $o.staged_paths==[] and $i.staged_paths==[]) as $v|{valid:$v,actual_paths:$p,path_evidence_digest:$o.observation_digest,error:(if $v then null else $o.error//$i.error//\"git_precondition_failed\" end)} end}"
     - assign-pre_stage_git:
         call: codexbridge-variable
         with:
@@ -1057,19 +998,7 @@ do:
         output:
           as: ${ $input }
     - evaluate-post-stage-git-gate:
-        set: "${\n{valid:($cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_result\"][\"ok\"]==true\n \
-          \  and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_stage_observation\"][\"ok\"]==true\n\
-          \   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_index\"][\"ok\"]==true\n   and $cbvars.scopes[\"\
-          /do/10/repair_loop/do\"][\"post_stage_observation\"][\"head\"]==$cbvars.workflow.input_snapshot.expected_head\n\
-          \   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_stage_observation\"][\"branch\"]==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"\
-          ^refs/heads/\";\"\"))\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_stage_observation\"\
-          ][\"base_to_head_paths\"]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_stage_observation\"\
-          ][\"staged_paths\"]==$cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"][\"actual_paths\"\
-          ]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_index\"][\"staged_paths\"]==$cbvars.scopes[\"\
-          /do/10/repair_loop/do\"][\"after_repair_git\"][\"actual_paths\"]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"\
-          ][\"post_stage_observation\"][\"unstaged_paths\"]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"\
-          ][\"post_stage_observation\"][\"untracked_paths\"]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"\
-          ][\"post_stage_observation\"][\"conflicted_paths\"]==[])}\n}"
+        set: "${\n($cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_result\"]) as $s\n| ($cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_stage_observation\"]) as $o\n| ($cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_index\"]) as $i\n| ($cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"][\"actual_paths\"]) as $paths\n| {valid:(($s|type)==\"object\" and $s.ok==true and ($s.status==\"applied\" or $s.status==\"already_applied\")\n   and $s.head==$cbvars.workflow.input_snapshot.expected_head\n   and $s.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref\n   and ($s.index_fingerprint|type)==\"string\" and ($s.staged_paths|type)==\"array\"\n   and $s.staged_paths==$paths\n   and $o.ok==true and $o.head==$cbvars.workflow.input_snapshot.expected_head\n   and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true\n   and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\"))\n   and $o.base_to_head_paths==[] and $o.staged_paths==$paths\n   and $o.unstaged_paths==[] and $o.untracked_paths==[] and $o.conflicted_paths==[]\n   and $i.ok==true and $i.head==$cbvars.workflow.input_snapshot.expected_head\n   and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref\n   and $i.index_fingerprint==$s.index_fingerprint and $i.staged_paths==$paths),\n   error:(if $s.error!=null then $s.error elif $o.error!=null then $o.error elif $i.error!=null then $i.error else \"git_precondition_failed\" end)}\n}"
     - assign-post_stage_git:
         call: codexbridge-variable
         with:
@@ -1092,10 +1021,8 @@ do:
           operation: commit_staged
           branch_ref: ${ $cbvars.workflow.input_snapshot.expected_branch_ref }
           expected_head: ${ $cbvars.workflow.input_snapshot.expected_head }
-          index_fingerprint: ${ $cbvars.scopes["/do/10/repair_loop/do"]["stage_index"]["index_fingerprint"]
-            }
-          staged_paths: ${ $cbvars.scopes["/do/10/repair_loop/do"]["after_repair_git"]["actual_paths"]
-            }
+          index_fingerprint: "${ $cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_result\"][\"index_fingerprint\"] }"
+          staged_paths: "${ $cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_result\"][\"staged_paths\"] }"
           message: '${ "D7-I4 "+$cbvars.workflow.input_snapshot.issue.issue_id+": "+$cbvars.workflow.input_snapshot.issue.commit_message
             }'
     - assign-commit_result:
@@ -1135,28 +1062,7 @@ do:
         output:
           as: ${ $input }
     - evaluate-issue-finalization:
-        set: "${\nif $cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_stage_git\"][\"valid\"]==true\n \
-          \  and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"commit_result\"][\"ok\"]==true\n   and $cbvars.scopes[\"\
-          /do/10/repair_loop/do\"][\"final_observation\"][\"ok\"]==true\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"\
-          ][\"final_observation\"][\"head\"]==$cbvars.scopes[\"/do/10/repair_loop/do\"][\"commit_result\"\
-          ][\"candidate_oid\"]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"final_observation\"\
-          ][\"branch\"]==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\"\
-          ))\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"][\"final_observation\"][\"base_to_head_paths\"\
-          ]==$cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"][\"actual_paths\"]\n   and\
-          \ $cbvars.scopes[\"/do/10/repair_loop/do\"][\"final_index\"][\"ok\"]==true\n   and $cbvars.scopes[\"\
-          /do/10/repair_loop/do\"][\"final_index\"][\"staged_paths\"]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"\
-          ][\"final_observation\"][\"unstaged_paths\"]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"\
-          ][\"final_observation\"][\"untracked_paths\"]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"\
-          ][\"final_observation\"][\"conflicted_paths\"]==[]\n   and $cbvars.scopes[\"/do/10/repair_loop/do\"\
-          ][\"final_observation\"][\"clean\"]==true\nthen {business_status:\"ACCEPTED\",commit_sha:$cbvars.scopes[\"\
-          /do/10/repair_loop/do\"][\"commit_result\"][\"candidate_oid\"],\n  previous_head:$cbvars.workflow.input_snapshot.expected_head,branch_ref:$cbvars.workflow.input_snapshot.expected_branch_ref,\n\
-          \  path_evidence_digest:$cbvars.scopes[\"/do/10/repair_loop/do\"][\"final_observation\"][\"observation_digest\"\
-          ],\n  commit_status:$cbvars.scopes[\"/do/10/repair_loop/do\"][\"commit_result\"][\"status\"],error:null}\n\
-          else {business_status:\"UNKNOWN\",commit_sha:($cbvars.scopes[\"/do/10/repair_loop/do\"][\"commit_result\"\
-          ][\"candidate_oid\"]//null),\n  previous_head:$cbvars.workflow.input_snapshot.expected_head,branch_ref:$cbvars.workflow.input_snapshot.expected_branch_ref,\n\
-          \  path_evidence_digest:($cbvars.scopes[\"/do/10/repair_loop/do\"][\"final_observation\"][\"\
-          observation_digest\"]//null),\n  commit_status:($cbvars.scopes[\"/do/10/repair_loop/do\"][\"\
-          commit_result\"][\"status\"]//null),error:\"git_finalization_failed\"}\nend\n}"
+        set: "${def oid($v):($v|type)==\"string\" and ($v|test(\"^(?:[0-9a-f]{40}|[0-9a-f]{64})$\"));def vo($o):$o.ok==true and all([$o.base_to_worktree_paths,$o.staged_paths,$o.unstaged_paths,$o.untracked_paths,$o.conflicted_paths,$o.base_to_head_paths][];type==\"array\");def vi($i):$i.ok==true and all([$i.head,$i.branch_ref,$i.index_fingerprint][];type==\"string\") and ($i.staged_paths|type)==\"array\";($cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_stage_git\"]) as $g|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_result\"]) as $t|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"commit_result\"]) as $c|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"final_observation\"]) as $o|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"final_index\"]) as $i|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"][\"actual_paths\"]) as $paths|(($paths|type)==\"array\" and $g.valid==true and $t.ok==true and ($t.status==\"applied\" or $t.status==\"already_applied\") and $c.ok==true and ($c.status==\"applied\" or $c.status==\"already_applied\") and oid($c.candidate_oid) and vo($o) and vi($i) and $o.head==$c.candidate_oid and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $o.base_to_head_paths==$paths and $o.staged_paths==[] and $o.unstaged_paths==[] and $o.untracked_paths==[] and $o.conflicted_paths==[] and $o.clean==true and $i.head==$c.candidate_oid and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $i.staged_paths==[]) as $ok|{business_status:(if $ok then \"ACCEPTED\" else \"UNKNOWN\" end),commit_sha:(if $ok then $c.candidate_oid else null end),candidate_oid:(if oid($c.candidate_oid) then $c.candidate_oid else null end),previous_head:$cbvars.workflow.input_snapshot.expected_head,branch_ref:$cbvars.workflow.input_snapshot.expected_branch_ref,path_evidence_digest:(if ($o.observation_digest|type)==\"string\" then $o.observation_digest else null end),commit_status:(if ($c.status|type)==\"string\" then $c.status else \"not_attempted\" end),stage_status:(if ($t.status|type)==\"string\" then $t.status else \"not_attempted\" end),git_error:(if $ok then null elif ($c.error|type)==\"string\" then $c.error elif ($o.error|type)==\"string\" then $o.error elif ($i.error|type)==\"string\" then $i.error elif ($g.error|type)==\"string\" then $g.error else \"git_finalization_failed\" end),error:(if $ok then null elif ($c.error|type)==\"string\" then $c.error elif ($o.error|type)==\"string\" then $o.error elif ($i.error|type)==\"string\" then $i.error else \"git_finalization_failed\" end)}}"
     - record-finalization-result:
         call: codexbridge-variable
         with:
@@ -1172,25 +1078,19 @@ do:
             when: ${ .business_status=="ACCEPTED" }
             then: save-commit-evidence
         - failed:
-            then: prepare_loop_decision_input
+            then: save-commit-evidence
     - save-commit-evidence:
         call: codexbridge-variable
         with:
           operation: assign
           declaration_id: commit_evidence
           scope: workflow
-          value: ${ . }
+          value: "${ $cbvars.scopes[\"/do/10/repair_loop/do\"][\"finalization_result\"] }"
         output:
           as: ${ $input }
         then: prepare_loop_decision_input
     - record-finalization-failure:
-        set: '${
-
-          {business_status:"UNKNOWN",error:(.error//$cbvars.scopes["/do/10/repair_loop/do"]["stage_result"]["error"]//"git_precondition_failed"),commit_sha:null,previous_head:$cbvars.workflow.input_snapshot.expected_head,branch_ref:$cbvars.workflow.input_snapshot.expected_branch_ref,path_evidence_digest:($cbvars.scopes["/do/10/repair_loop/do"]["post_stage_observation"]["observation_digest"]//$cbvars.scopes["/do/10/repair_loop/do"]["pre_stage_observation"]["observation_digest"]//$cbvars.scopes["/do/10/repair_loop/do"]["after_repair_git"]["path_evidence_digest"]//null),commit_status:(if
-          $cbvars.scopes["/do/10/repair_loop/do"]["stage_result"]["ok"]==true then "staged_uncommitted"
-          else "not_committed" end)}
-
-          }'
+        set: "${def oid($v):($v|type)==\"string\" and ($v|test(\"^(?:[0-9a-f]{40}|[0-9a-f]{64})$\"));($cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_result\"]) as $t|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"commit_result\"]) as $c|(if (.error|type)==\"string\" then .error elif ($c.error|type)==\"string\" then $c.error elif ($t.error|type)==\"string\" then $t.error else \"git_precondition_failed\" end) as $e|{business_status:\"UNKNOWN\",error:$e,git_error:$e,commit_sha:null,candidate_oid:(if oid($c.candidate_oid) then $c.candidate_oid else null end),previous_head:$cbvars.workflow.input_snapshot.expected_head,branch_ref:$cbvars.workflow.input_snapshot.expected_branch_ref,path_evidence_digest:($cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_stage_observation\"][\"observation_digest\"]//$cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_observation\"][\"observation_digest\"]//$cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"][\"path_evidence_digest\"]//null),commit_status:(if ($c.status|type)==\"string\" then $c.status elif $t.ok==true then \"staged_uncommitted\" else \"not_attempted\" end),stage_status:(if ($t.status|type)==\"string\" then $t.status else \"not_attempted\" end)}}"
         then: save-finalization-failure
     - save-finalization-failure:
         call: codexbridge-variable
@@ -1201,7 +1101,7 @@ do:
           value: ${ . }
         output:
           as: ${ $input }
-        then: prepare_loop_decision_input
+        then: save-commit-evidence
     - prepare_loop_decision_input:
         set: '${ {repair_state: $cbvars.scopes["/do/10/repair_loop/do"]["repair_state"], repair_gate: $cbvars.scopes["/do/10/repair_loop/do"]["repair_gate"],
           verification_state: $cbvars.scopes["/do/10/repair_loop/do"]["verification_state"], machine_result:
@@ -1304,14 +1204,4 @@ do:
         with:
           operation: continue
 - project_issue_result:
-    set: "${\n  ($cbvars.workflow.latest_result) as $last\n  | {\n      result_contract_version: \"d7-i4.issue-result.v1\"\
-      ,\n      issue_id: $cbvars.workflow.input_snapshot.issue.issue_id,\n      attempt_count: .iterations,\n\
-      \      business_status: (if .termination == \"limit\" and $last.combined_result.verdict == \"NG\"\
-      \ then \"REJECTED\" else $last.business_status end),\n      termination: .termination,\n      last_machine_verdict:\
-      \ $last.machine_result.verdict,\n      last_review_verdict: $last.review_state.judgment.verdict,\n\
-      \      last_verdict: $last.combined_result.verdict,\n      last_findings: $last.combined_result.findings,\n\
-      \      previous_head:$cbvars.workflow.commit_evidence.previous_head,commit_sha:$cbvars.workflow.commit_evidence.commit_sha,branch_ref:$cbvars.workflow.commit_evidence.branch_ref,path_evidence_digest:$cbvars.workflow.commit_evidence.path_evidence_digest,commit_status:$cbvars.workflow.commit_evidence.commit_status,command_evidence:\
-      \ {\n        command_id: $cbvars.workflow.input_snapshot.issue.command_id,\n        exit_code: $last.verification_state.report.exit_code,\n\
-      \        evidence_ref: $last.verification_state.report.evidence_ref\n      }\n    }\n}"
-output:
-  as: ${ . }
+    set: "${\n($cbvars.workflow.latest_result) as $last\n| {\n  result_contract_version:\"d7-i4.issue-result.v1\",\n  issue_id:$cbvars.workflow.input_snapshot.issue.issue_id,\n  attempt_count:.iterations,\n  business_status:(if .termination==\"limit\" and $last.combined_result.verdict==\"NG\" then \"REJECTED\" else $last.business_status end),\n  termination:.termination,\n  last_machine_verdict:$last.machine_result.verdict,\n  last_review_verdict:$last.review_state.judgment.verdict,\n  last_verdict:$last.combined_result.verdict,\n  last_findings:$last.combined_result.findings,\n  previous_head:$cbvars.workflow.commit_evidence.previous_head,\n  commit_sha:$cbvars.workflow.commit_evidence.commit_sha,\n  candidate_oid:$cbvars.workflow.commit_evidence.candidate_oid,\n  branch_ref:$cbvars.workflow.commit_evidence.branch_ref,\n  path_evidence_digest:$cbvars.workflow.commit_evidence.path_evidence_digest,\n  commit_status:$cbvars.workflow.commit_evidence.commit_status,\n  stage_status:$cbvars.workflow.commit_evidence.stage_status,\n  git_error:$cbvars.workflow.commit_evidence.git_error,\n  command_evidence:{command_id:$cbvars.workflow.input_snapshot.issue.command_id,\n    exit_code:$last.verification_state.report.exit_code,\n    evidence_ref:$last.verification_state.report.evidence_ref}\n}\n}"

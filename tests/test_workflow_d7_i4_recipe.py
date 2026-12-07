@@ -218,6 +218,60 @@ def test_i4_actual_jq_gates_stop_before_agent_or_mutation() -> None:
         },
     )
     assert dirty_gate["valid"] is False
+    for observation, index in (
+        ({**valid_observation, "base_is_ancestor": False}, clean_index),
+        (valid_observation, {**clean_index, "head": "e" * 40}),
+    ):
+        initial_pair = evaluate_jq(
+            initial_gate,
+            initial_input,
+            {
+                "cbvars": {
+                    "workflow": {
+                        **root_variables["cbvars"]["workflow"],
+                        "initial_observation": observation,
+                        "initial_index": index,
+                    }
+                }
+            },
+        )
+        assert initial_pair["valid"] is False
+
+    child_initial_gate = _task_spec(child, "evaluate-initial-git-gate")["set"]
+    child_initial = evaluate_jq(
+        child_initial_gate,
+        {},
+        {
+            "cbvars": {
+                "workflow": {
+                    "initial_observation": valid_observation,
+                    "initial_index": clean_index,
+                    "input_snapshot": {
+                        "expected_head": "a" * 40,
+                        "expected_branch_ref": "refs/heads/main",
+                    },
+                }
+            }
+        },
+    )
+    assert child_initial["valid"] is True
+    child_initial_mismatch = evaluate_jq(
+        child_initial_gate,
+        {},
+        {
+            "cbvars": {
+                "workflow": {
+                    "initial_observation": valid_observation,
+                    "initial_index": {**clean_index, "branch_ref": "refs/heads/other"},
+                    "input_snapshot": {
+                        "expected_head": "a" * 40,
+                        "expected_branch_ref": "refs/heads/main",
+                    },
+                }
+            }
+        },
+    )
+    assert child_initial_mismatch["valid"] is False
 
     repair_gate = _task_spec(child, "evaluate-after-repair-git-gate")["set"]
     child_scope = "/do/10/repair_loop/do"
@@ -322,7 +376,8 @@ def test_i4_actual_jq_gates_stop_before_agent_or_mutation() -> None:
         },
     )
     assert commit_failure["business_status"] == "UNKNOWN"
-    assert commit_failure["commit_sha"] == candidate_oid
+    assert commit_failure["commit_sha"] is None
+    assert commit_failure["candidate_oid"] == candidate_oid
     assert commit_failure["commit_status"] == "unknown"
 
     push_gate = _task_spec(root, "summarize-batch")["set"]
@@ -494,11 +549,446 @@ def test_i4_unknown_child_projection_has_initialized_commit_evidence() -> None:
         strict_contract=contract,
     )
     assert result["business_status"] == "UNKNOWN"
-    assert result["commit_status"] is None
+    assert result["commit_status"] == "not_attempted"
     assert result["commit_sha"] is None
+    assert result["candidate_oid"] is None
+    assert result["stage_status"] == "not_attempted"
+    assert result["git_error"] is None
     assert result["previous_head"] is None
     assert result["command_evidence"] == {
         "command_id": "verify-1",
         "exit_code": None,
         "evidence_ref": None,
     }
+
+
+def _i4_observation(**updates: Any) -> dict[str, Any]:
+    value: dict[str, Any] = {
+        "version": 1,
+        "ok": True,
+        "error": None,
+        "head": "a" * 40,
+        "branch": "main",
+        "base_commit": "a" * 40,
+        "base_is_ancestor": True,
+        "staged_paths": [],
+        "unstaged_paths": [],
+        "untracked_paths": [],
+        "conflicted_paths": [],
+        "base_to_head_paths": [],
+        "base_to_worktree_paths": [],
+        "clean": True,
+        "observation_digest": "b" * 64,
+    }
+    value.update(updates)
+    return value
+
+
+def _i4_index(**updates: Any) -> dict[str, Any]:
+    value: dict[str, Any] = {
+        "version": 1,
+        "ok": True,
+        "error": None,
+        "branch_ref": "refs/heads/main",
+        "head": "a" * 40,
+        "index_fingerprint": "c" * 64,
+        "staged_paths": [],
+        "unstaged_paths": [],
+    }
+    value.update(updates)
+    return value
+
+
+def _evaluate_child_gate(
+    child: dict[str, Any],
+    gate_name: str,
+    values: dict[str, Any],
+    *,
+    allowed_paths: list[str] | None = None,
+    attempt_index: int = 0,
+) -> Any:
+    return evaluate_jq(
+        _task_spec(child, gate_name)["set"],
+        {},
+        {
+            "cbvars": {
+                "workflow": {
+                    "input_snapshot": {
+                        "expected_head": "a" * 40,
+                        "expected_branch_ref": "refs/heads/main",
+                        "issue": {"allowed_changed_files": allowed_paths or ["src/allowed.py"]},
+                    }
+                },
+                "scopes": {"/do/10/repair_loop/do": values},
+            },
+            "attempt_index": attempt_index,
+        },
+    )
+
+
+def test_i4_git_failure_dtos_short_circuit_path_arrays() -> None:
+    child = parse_workflow_text(_source("child.yaml"))
+    failure = {"version": 1, "ok": False, "error": "observation_unavailable"}
+    cases = (
+        (
+            "evaluate-after-repair-git-gate",
+            {
+                "repair_gate": {"accepted": True},
+                "after_observation": failure,
+                "after_index": failure,
+            },
+        ),
+        (
+            "evaluate-post-review-git-gate",
+            {
+                "after_repair_git": {"actual_paths": ["src/allowed.py"]},
+                "post_review_observation": failure,
+                "post_review_index": failure,
+            },
+        ),
+        (
+            "evaluate-pre-stage-git-gate",
+            {
+                "after_repair_git": {"actual_paths": ["src/allowed.py"]},
+                "pre_stage_observation": failure,
+                "pre_stage_index": failure,
+            },
+        ),
+    )
+    for gate_name, values in cases:
+        result = _evaluate_child_gate(child, gate_name, values)
+        assert result["valid"] is False
+
+
+def test_i4_before_and_after_repair_require_allowed_and_matching_git_identity() -> None:
+    child = parse_workflow_text(_source("child.yaml"))
+    allowed = "src/allowed.py"
+    unauthorized = "src/other.py"
+    before = _evaluate_child_gate(
+        child,
+        "evaluate-before-repair-git-gate",
+        {
+            "before_observation": _i4_observation(
+                clean=False,
+                base_to_worktree_paths=[unauthorized],
+                unstaged_paths=[unauthorized],
+            ),
+            "before_index": _i4_index(),
+        },
+        allowed_paths=[allowed],
+        attempt_index=1,
+    )
+    assert before["valid"] is False
+    first_attempt_dirty = _evaluate_child_gate(
+        child,
+        "evaluate-before-repair-git-gate",
+        {
+            "before_observation": _i4_observation(
+                clean=False,
+                base_to_worktree_paths=[allowed],
+                unstaged_paths=[allowed],
+            ),
+            "before_index": _i4_index(),
+        },
+        allowed_paths=[allowed],
+        attempt_index=0,
+    )
+    assert first_attempt_dirty["valid"] is False
+    next_attempt_allowed = _evaluate_child_gate(
+        child,
+        "evaluate-before-repair-git-gate",
+        {
+            "before_observation": _i4_observation(
+                clean=False,
+                base_to_worktree_paths=[allowed],
+                unstaged_paths=[allowed],
+            ),
+            "before_index": _i4_index(),
+        },
+        allowed_paths=[allowed],
+        attempt_index=1,
+    )
+    assert next_attempt_allowed["valid"] is True
+
+    after_values = {
+        "repair_gate": {"accepted": True, "report": {"version": 1}},
+        "after_observation": _i4_observation(
+            clean=False,
+            base_to_worktree_paths=[allowed],
+            unstaged_paths=[allowed],
+        ),
+        "after_index": _i4_index(),
+    }
+    for observation, index in (
+        (_i4_observation(branch="other"), _i4_index()),
+        (_i4_observation(), _i4_index(branch_ref="refs/heads/other")),
+        (_i4_observation(), _i4_index(head="e" * 40)),
+        (_i4_observation(base_is_ancestor=False), _i4_index()),
+    ):
+        result = _evaluate_child_gate(
+            child,
+            "evaluate-after-repair-git-gate",
+            {**after_values, "after_observation": observation, "after_index": index},
+        )
+        assert result["valid"] is False
+
+    for gate_name, observation_key, index_key in (
+        (
+            "evaluate-post-review-git-gate",
+            "post_review_observation",
+            "post_review_index",
+        ),
+        ("evaluate-pre-stage-git-gate", "pre_stage_observation", "pre_stage_index"),
+    ):
+        for observation, index in (
+            (_i4_observation(branch="other"), _i4_index()),
+            (_i4_observation(), _i4_index(branch_ref="refs/heads/other")),
+            (_i4_observation(), _i4_index(head="e" * 40)),
+            (_i4_observation(base_is_ancestor=False), _i4_index()),
+        ):
+            result = _evaluate_child_gate(
+                child,
+                gate_name,
+                {
+                    "after_repair_git": {"actual_paths": [allowed]},
+                    observation_key: observation,
+                    index_key: index,
+                },
+            )
+            assert result["valid"] is False
+
+
+def test_i4_stage_fingerprint_and_final_index_must_match() -> None:
+    child = parse_workflow_text(_source("child.yaml"))
+    path = "src/allowed.py"
+    stage_result = {
+        "version": 1,
+        "ok": True,
+        "status": "applied",
+        "error": None,
+        "branch_ref": "refs/heads/main",
+        "head": "a" * 40,
+        "index_fingerprint": "d" * 64,
+        "staged_paths": [path],
+    }
+    values = {
+        "after_repair_git": {"actual_paths": [path]},
+        "stage_result": stage_result,
+        "post_stage_observation": _i4_observation(
+            clean=False,
+            staged_paths=[path],
+            base_to_worktree_paths=[path],
+        ),
+        "stage_index": _i4_index(
+            index_fingerprint="e" * 64,
+            staged_paths=[path],
+        ),
+    }
+    assert _evaluate_child_gate(child, "evaluate-post-stage-git-gate", values)["valid"] is False
+    values["stage_index"] = _i4_index(
+        index_fingerprint="d" * 64,
+        staged_paths=[path],
+    )
+    assert _evaluate_child_gate(child, "evaluate-post-stage-git-gate", values)["valid"] is True
+    commit_wire = _task_spec(child, "commit-issue-staged-paths")["with"]
+    assert "stage_result" in commit_wire["index_fingerprint"]
+    assert "stage_index" not in commit_wire["index_fingerprint"]
+
+    candidate = "f" * 40
+    finalization = _task_spec(child, "evaluate-issue-finalization")["set"]
+    final_context = {
+        "cbvars": {
+            "workflow": {
+                "input_snapshot": {
+                    "expected_head": "a" * 40,
+                    "expected_branch_ref": "refs/heads/main",
+                }
+            },
+            "scopes": {
+                "/do/10/repair_loop/do": {
+                    "post_stage_git": {"valid": True},
+                    "stage_result": stage_result,
+                    "commit_result": {
+                        "ok": True,
+                        "status": "applied",
+                        "error": None,
+                        "candidate_oid": candidate,
+                    },
+                    "final_observation": _i4_observation(
+                        head=candidate,
+                        base_commit="a" * 40,
+                        base_to_head_paths=[path],
+                        base_to_worktree_paths=[path],
+                        clean=True,
+                    ),
+                    "final_index": _i4_index(head="a" * 40, staged_paths=[]),
+                    "after_repair_git": {"actual_paths": [path]},
+                }
+            },
+        }
+    }
+    result = evaluate_jq(finalization, {}, final_context)
+    assert result["business_status"] == "UNKNOWN"
+    assert result["commit_sha"] is None
+    assert result["candidate_oid"] == candidate
+
+
+def test_i4_unknown_git_operation_survives_finalization_save_and_projection() -> None:
+    child = parse_workflow_text(_source("child.yaml"))
+    contract_doc = _json("child-contract.json")
+    contract = compile_contract(contract_doc)
+    candidate = "f" * 40
+    scope = "/do/10/repair_loop/do"
+    unknown_commit = {
+        "post_stage_git": {"valid": True},
+        "stage_result": {"ok": True, "status": "applied", "error": None},
+        "commit_result": {
+            "ok": False,
+            "status": "unknown",
+            "error": "git_timeout",
+            "candidate_oid": candidate,
+        },
+        "final_observation": {"ok": False, "error": "repo_unavailable"},
+        "final_index": {"ok": False, "error": "repo_unavailable"},
+        "after_repair_git": {"actual_paths": ["src/allowed.py"]},
+    }
+    result = evaluate_jq(
+        _task_spec(child, "evaluate-issue-finalization")["set"],
+        {},
+        {
+            "cbvars": {
+                "workflow": {
+                    "input_snapshot": {
+                        "expected_head": "a" * 40,
+                        "expected_branch_ref": "refs/heads/main",
+                    }
+                },
+                "scopes": {scope: unknown_commit},
+            }
+        },
+    )
+    assert result["business_status"] == "UNKNOWN"
+    assert result["commit_sha"] is None
+    assert result["candidate_oid"] == candidate
+    assert result["commit_status"] == "unknown"
+
+    route = _task_spec(child, "route-finalization-result")["switch"]
+    assert {next(iter(case.values()))["then"] for case in route} == {"save-commit-evidence"}
+    assert _task_spec(child, "save-commit-evidence")["with"]["scope"] == "workflow"
+    assert _task_spec(child, "save-finalization-failure")["then"] == "save-commit-evidence"
+
+    latest = {
+        "business_status": "UNKNOWN",
+        "machine_result": {"verdict": "UNKNOWN"},
+        "review_state": {"judgment": {"verdict": "UNKNOWN"}},
+        "combined_result": {"verdict": "UNKNOWN", "findings": []},
+        "verification_state": {"report": None},
+    }
+    projected = evaluate_jq(
+        _task_spec(child, "project_issue_result")["set"],
+        {"iterations": 1, "termination": "break"},
+        {
+            "cbvars": {
+                "workflow": {
+                    "input_snapshot": {"issue": {"issue_id": "issue-a", "command_id": "verify-1"}},
+                    "latest_result": latest,
+                    "commit_evidence": result,
+                },
+                "scopes": {},
+            }
+        },
+        strict_contract=contract,
+    )
+    assert projected["commit_sha"] is None
+    assert projected["candidate_oid"] == candidate
+    assert projected["commit_status"] == "unknown"
+    assert projected["stage_status"] == "applied"
+    assert projected["git_error"] == "git_timeout"
+    root_contract = _json("root-contract.json")
+    issue_results_schema = next(
+        item["value_schema"]
+        for item in root_contract["variables"]
+        if item["declaration_id"] == "issue_results"
+    )
+    Draft202012Validator(issue_results_schema["items"]).validate(projected)
+
+    stage_failure = evaluate_jq(
+        _task_spec(child, "record-finalization-failure")["set"],
+        {"ok": False, "status": "unknown", "error": "git_timeout"},
+        {
+            "cbvars": {
+                "workflow": {
+                    "input_snapshot": {
+                        "expected_head": "a" * 40,
+                        "expected_branch_ref": "refs/heads/main",
+                    }
+                },
+                "scopes": {
+                    scope: {
+                        "stage_result": {"ok": False, "status": "unknown", "error": "git_timeout"}
+                    }
+                },
+            }
+        },
+    )
+    assert stage_failure["business_status"] == "UNKNOWN"
+    assert stage_failure["stage_status"] == "unknown"
+    assert stage_failure["commit_status"] == "not_attempted"
+    assert stage_failure["git_error"] == "git_timeout"
+    projected_stage_failure = evaluate_jq(
+        _task_spec(child, "project_issue_result")["set"],
+        {"iterations": 1, "termination": "break"},
+        {
+            "cbvars": {
+                "workflow": {
+                    "input_snapshot": {"issue": {"issue_id": "issue-a", "command_id": "verify-1"}},
+                    "latest_result": latest,
+                    "commit_evidence": stage_failure,
+                },
+                "scopes": {},
+            }
+        },
+        strict_contract=contract,
+    )
+    assert projected_stage_failure["stage_status"] == "unknown"
+    assert projected_stage_failure["commit_status"] == "not_attempted"
+    assert projected_stage_failure["commit_sha"] is None
+    assert projected_stage_failure["git_error"] == "git_timeout"
+
+
+def test_i4_root_requires_lowercase_oids_and_matching_child_issue_id() -> None:
+    root = parse_workflow_text(_source("root.yaml", child_id=_CHILD_ID))
+    contract = compile_contract(_json("root-contract.json"))
+    invalid = _json("input-all-accepted.example.json")
+    invalid["expected_initial_head"] = "A" + "a" * 39
+    validation = evaluate_jq(
+        _task_spec(root, "validate-batch-input")["set"],
+        invalid,
+        strict_contract=contract,
+    )
+    assert validation["valid"] is False
+    assert "initial_head_invalid" in validation["input_errors"]
+
+    accepted = {
+        "result_contract_version": "d7-i4.issue-result.v1",
+        "issue_id": "wrong-issue",
+        "business_status": "ACCEPTED",
+        "previous_head": "a" * 40,
+        "commit_sha": "b" * 40,
+        "branch_ref": "refs/heads/main",
+    }
+    chain = evaluate_jq(
+        _task_spec(root, "validate-child-commit-chain")["set"],
+        accepted,
+        {
+            "cbvars": {
+                "workflow": {
+                    "expected_next_head": "a" * 40,
+                    "input_snapshot": {"expected_branch_ref": "refs/heads/main"},
+                }
+            },
+            "issue": {"issue_id": "issue-a"},
+        },
+    )
+    assert chain["chain_valid"] is False
+    assert chain["result"]["business_status"] == "UNKNOWN"

@@ -358,7 +358,8 @@
             "enum": [
               "break",
               "limit",
-              "not_started"
+              "not_started",
+              "initial_git_unavailable"
             ]
           },
           "last_machine_verdict": {
@@ -478,6 +479,28 @@
               "string",
               "null"
             ]
+          },
+          "candidate_oid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage_status": {
+            "type": "string",
+            "enum": [
+              "applied",
+              "already_applied",
+              "precondition_failed",
+              "unknown",
+              "not_attempted"
+            ]
+          },
+          "git_error": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -495,7 +518,10 @@
           "commit_sha",
           "branch_ref",
           "path_evidence_digest",
-          "commit_status"
+          "commit_status",
+          "candidate_oid",
+          "stage_status",
+          "git_error"
         ],
         "additionalProperties": false
       }
@@ -978,7 +1004,8 @@
               "enum": [
                 "break",
                 "limit",
-                "not_started"
+                "not_started",
+                "initial_git_unavailable"
               ]
             },
             "last_machine_verdict": {
@@ -1098,6 +1125,28 @@
                 "string",
                 "null"
               ]
+            },
+            "candidate_oid": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "stage_status": {
+              "type": "string",
+              "enum": [
+                "applied",
+                "already_applied",
+                "precondition_failed",
+                "unknown",
+                "not_attempted"
+              ]
+            },
+            "git_error": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1115,7 +1164,10 @@
             "commit_sha",
             "branch_ref",
             "path_evidence_digest",
-            "commit_status"
+            "commit_status",
+            "candidate_oid",
+            "stage_status",
+            "git_error"
           ],
           "additionalProperties": false
         }

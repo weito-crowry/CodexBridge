@@ -17,18 +17,7 @@ do:
     output:
       as: ${ $input }
 - validate-batch-input:
-    set: "${\n. as $batch\n| ($batch.issues | map(.issue_id)) as $ids\n| ($ids | group_by(.) | map(select(length\
-      \ > 1) | .[0])) as $duplicates\n| [\n    if ($duplicates|length)>0 then \"duplicate_issue_id\" else\
-      \ empty end,\n    if ($batch.expected_branch_ref|test(\"^refs/heads/[A-Za-z0-9._/-]+$\")\n     \
-      \   and ($batch.expected_branch_ref|contains(\"..\")|not)\n        and ($batch.expected_branch_ref|contains(\"\
-      //\")|not)) then empty else \"branch_ref_invalid\" end,\n    if ($batch.expected_initial_head|test(\"\
-      ^([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$\")) then empty else \"initial_head_invalid\" end,\n    if $batch.push_enabled\
-      \ then\n      (if (($batch.remote|type)==\"string\") and ($batch.remote|test(\"^[A-Za-z0-9][A-Za-z0-9._/-]*$\"\
-      ))\n          and (($batch.remote|startswith(\"-\")|not)) then empty else \"remote_invalid\" end),\n\
-      \      (if $batch.expected_remote_head==null or ($batch.expected_remote_head|test(\"^([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$\"\
-      )) then empty else \"remote_head_invalid\" end)\n    else\n      (if $batch.remote==null and $batch.expected_remote_head==null\
-      \ then empty else \"push_inputs_unused\" end)\n    end\n  ] as $errors\n| {duplicate_issue_ids:$duplicates,input_errors:$errors,valid:($errors|length)==0}\n\
-      }"
+    set: "${\n. as $batch\n| ($batch.issues | map(.issue_id)) as $ids\n| ($ids | group_by(.) | map(select(length > 1) | .[0])) as $duplicates\n| [\n    if ($duplicates|length)>0 then \"duplicate_issue_id\" else empty end,\n    if ($batch.expected_branch_ref|test(\"^refs/heads/[A-Za-z0-9._/-]+$\")\n        and ($batch.expected_branch_ref|contains(\"..\")|not)\n        and ($batch.expected_branch_ref|contains(\"//\")|not)) then empty else \"branch_ref_invalid\" end,\n    if ($batch.expected_initial_head|test(\"^([0-9a-f]{40}|[0-9a-f]{64})$\")) then empty else \"initial_head_invalid\" end,\n    if $batch.push_enabled then\n      (if (($batch.remote|type)==\"string\") and ($batch.remote|test(\"^[A-Za-z0-9][A-Za-z0-9._/-]*$\"))\n          and (($batch.remote|startswith(\"-\")|not)) then empty else \"remote_invalid\" end),\n      (if $batch.expected_remote_head==null or ($batch.expected_remote_head|test(\"^([0-9a-f]{40}|[0-9a-f]{64})$\")) then empty else \"remote_head_invalid\" end)\n    else\n      (if $batch.remote==null and $batch.expected_remote_head==null then empty else \"push_inputs_unused\" end)\n    end\n  ] as $errors\n| {duplicate_issue_ids:$duplicates,input_errors:$errors,valid:($errors|length)==0}\n}"
 - save-batch-validation:
     call: codexbridge-variable
     with:
@@ -66,12 +55,7 @@ do:
     output:
       as: ${ $input }
 - evaluate-initial-git-gate:
-    set: "${\n{valid:($cbvars.workflow.initial_observation.ok==true and $cbvars.workflow.initial_index.ok==true\n\
-      \ and $cbvars.workflow.initial_observation.head==$cbvars.workflow.input_snapshot.expected_initial_head\n\
-      \ and $cbvars.workflow.initial_observation.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"\
-      ^refs/heads/\";\"\"))\n and $cbvars.workflow.initial_index.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref\n\
-      \ and $cbvars.workflow.initial_observation.clean==true\n and $cbvars.workflow.initial_index.staged_paths==[]),\n\
-      \ error:($cbvars.workflow.initial_observation.error//$cbvars.workflow.initial_index.error)}\n}"
+    set: "${($cbvars.workflow.initial_observation) as $o|($cbvars.workflow.initial_index) as $i|{valid:($o.ok==true and $i.ok==true and $o.head==$cbvars.workflow.input_snapshot.expected_initial_head and $o.base_commit==$cbvars.workflow.input_snapshot.expected_initial_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $i.head==$cbvars.workflow.input_snapshot.expected_initial_head and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $o.clean==true and $o.base_to_head_paths==[] and $o.base_to_worktree_paths==[] and $o.staged_paths==[] and $o.unstaged_paths==[] and $o.untracked_paths==[] and $o.conflicted_paths==[] and $i.staged_paths==[]),error:($o.error//$i.error//\"git_precondition_failed\")}}"
 - initialize-initial_git_state:
     call: codexbridge-variable
     with:
@@ -182,12 +166,7 @@ do:
             expected_branch_ref: ${ $cbvars.workflow.input_snapshot.expected_branch_ref }
             expected_head: ${ $cbvars.workflow.expected_next_head }
     - validate-child-commit-chain:
-        set: "${\nif type!=\"object\" then {chain_valid:false,result:(. + {business_status:\"UNKNOWN\"\
-          ,termination:\"child_result_invalid\"})}\nelif .business_status!=\"ACCEPTED\" then {chain_valid:true,result:.}\n\
-          elif .previous_head==$cbvars.workflow.expected_next_head\n  and .branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref\n\
-          \  and (.commit_sha|type)==\"string\"\n  and (.commit_sha|test(\"^(?:[0-9a-f]{40}|[0-9a-f]{64})$\"\
-          )) then {chain_valid:true,result:.}\nelse {chain_valid:false,result:(.+{business_status:\"UNKNOWN\"\
-          ,termination:\"commit_chain_mismatch\"})}\nend\n}"
+        set: "${\nif type!=\"object\" then {chain_valid:false,result:(. + {business_status:\"UNKNOWN\",termination:\"child_result_invalid\"})}\nelif .business_status!=\"ACCEPTED\" then {chain_valid:true,result:.}\nelif .issue_id==$issue.issue_id\n  and .previous_head==$cbvars.workflow.expected_next_head\n  and .branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref\n  and (.commit_sha|type)==\"string\"\n  and (.commit_sha|test(\"^(?:[0-9a-f]{40}|[0-9a-f]{64})$\"))\nthen {chain_valid:true,result:.}\nelse {chain_valid:false,result:(.+{business_status:\"UNKNOWN\",termination:\"commit_chain_mismatch\"})}\nend\n}"
     - append-issue-result:
         call: codexbridge-variable
         with:
@@ -304,31 +283,4 @@ do:
     output:
       as: ${ $input }
 - summarize-batch:
-    set: "${\n($cbvars.workflow.input_snapshot.issues) as $all | ($cbvars.workflow.issue_results) as $done\n\
-      | ($cbvars.workflow.next_issue_index) as $next | ($cbvars.workflow.push_result) as $push\n| ($cbvars.workflow.batch_validation.valid)\
-      \ as $valid | ($cbvars.workflow.initial_git_state.valid) as $git\n| {business_status:(if ($valid|not)\
-      \ then \"INVALID_INPUT\" elif ($git|not) then \"UNKNOWN\"\n   elif $cbvars.workflow.batch_business_status!=\"\
-      ACCEPTED\" then $cbvars.workflow.batch_business_status\n   elif $cbvars.workflow.input_snapshot.push_enabled\
-      \ and $push.status!=\"applied\" and $push.status!=\"already_applied\" then \"UNKNOWN\" else \"ACCEPTED\"\
-      \ end),\n  termination:(if ($valid|not) then \"invalid_input\" elif ($git|not) then \"initial_git_unavailable\"\
-      \n   elif $cbvars.workflow.batch_business_status==\"REJECTED\" then \"stopped_on_rejection\"\n \
-      \  elif $cbvars.workflow.batch_business_status==\"UNKNOWN\" then \"stopped_on_unknown\"\n   elif\
-      \ $cbvars.workflow.input_snapshot.push_enabled!=true then \"all_accepted\"\n   elif $push.status==\"\
-      applied\" or $push.status==\"already_applied\" then \"all_accepted\"\n   elif $push.status==\"unknown\"\
-      \ then \"push_unknown\" else \"push_failed\" end),\n  stop_issue_id:(if $valid and $git then $cbvars.workflow.stop_issue_id\
-      \ else null end),\n  stop_reason:(if ($valid|not) then \"invalid_input\" elif ($git|not) then \"\
-      initial_git_unavailable\"\n   elif $cbvars.workflow.batch_business_status!=\"ACCEPTED\" then $cbvars.workflow.stop_reason\n\
-      \   elif $cbvars.workflow.input_snapshot.push_enabled!=true then \"push_not_requested\"\n   elif\
-      \ $push.status==\"applied\" or $push.status==\"already_applied\" then \"all_accepted\" else ($push.error//\"\
-      push_failed\") end),\n  received_issue_count:($all|length),started_issue_count:(if $valid and $git\
-      \ then $next else 0 end),\n  accepted_count:([$done[]|select(.business_status==\"ACCEPTED\")]|length),\n\
-      \  rejected_count:([$done[]|select(.business_status==\"REJECTED\")]|length),\n  unknown_count:([$done[]|select(.business_status==\"\
-      UNKNOWN\")]|length),\n  not_started_count:(if $valid then (($all|length)-$next) else ($all|length)\
-      \ end),\n  input_errors:$cbvars.workflow.batch_validation.input_errors,\n  initial_git_valid:$git,push:{status:$push.status,error:$push.error,candidate_oid:$push.candidate_oid,branch_ref:($push.branch_ref//$cbvars.workflow.input_snapshot.expected_branch_ref)},\n\
-      \  results:(if $valid then $done+($all[$next:]|map({result_contract_version:\"d7-i4.issue-result.v1\"\
-      ,\n    issue_id:.issue_id,attempt_count:0,business_status:\"NOT_STARTED\",termination:\"not_started\"\
-      ,\n    last_machine_verdict:null,last_review_verdict:null,last_verdict:null,last_findings:[],command_evidence:null,\n\
-      \    previous_head:null,commit_sha:null,branch_ref:$cbvars.workflow.input_snapshot.expected_branch_ref,\n\
-      \    path_evidence_digest:null,commit_status:null})) else [] end)}\n}"
-output:
-  as: ${ . }
+    set: "${\n($cbvars.workflow.input_snapshot.issues) as $all | ($cbvars.workflow.issue_results) as $done\n| ($cbvars.workflow.next_issue_index) as $next | ($cbvars.workflow.push_result) as $push\n| ($cbvars.workflow.batch_validation.valid) as $valid | ($cbvars.workflow.initial_git_state.valid) as $git\n| {business_status:(if ($valid|not) then \"INVALID_INPUT\" elif ($git|not) then \"UNKNOWN\"\n   elif $cbvars.workflow.batch_business_status!=\"ACCEPTED\" then $cbvars.workflow.batch_business_status\n   elif $cbvars.workflow.input_snapshot.push_enabled and $push.status!=\"applied\" and $push.status!=\"already_applied\" then \"UNKNOWN\" else \"ACCEPTED\" end),\n  termination:(if ($valid|not) then \"invalid_input\" elif ($git|not) then \"initial_git_unavailable\"\n   elif $cbvars.workflow.batch_business_status==\"REJECTED\" then \"stopped_on_rejection\"\n   elif $cbvars.workflow.batch_business_status==\"UNKNOWN\" then \"stopped_on_unknown\"\n   elif $cbvars.workflow.input_snapshot.push_enabled!=true then \"all_accepted\"\n   elif $push.status==\"applied\" or $push.status==\"already_applied\" then \"all_accepted\"\n   elif $push.status==\"unknown\" then \"push_unknown\" else \"push_failed\" end),\n  stop_issue_id:(if $valid and $git then $cbvars.workflow.stop_issue_id else null end),\n  stop_reason:(if ($valid|not) then \"invalid_input\" elif ($git|not) then \"initial_git_unavailable\"\n   elif $cbvars.workflow.batch_business_status!=\"ACCEPTED\" then $cbvars.workflow.stop_reason\n   elif $cbvars.workflow.input_snapshot.push_enabled!=true then \"push_not_requested\"\n   elif $push.status==\"applied\" or $push.status==\"already_applied\" then \"all_accepted\" else ($push.error//\"push_failed\") end),\n  received_issue_count:($all|length),started_issue_count:(if $valid and $git then $next else 0 end),\n  accepted_count:([$done[]|select(.business_status==\"ACCEPTED\")]|length),\n  rejected_count:([$done[]|select(.business_status==\"REJECTED\")]|length),\n  unknown_count:([$done[]|select(.business_status==\"UNKNOWN\")]|length),\n  not_started_count:(if $valid then (($all|length)-$next) else ($all|length) end),\n  input_errors:$cbvars.workflow.batch_validation.input_errors,\n  initial_git_valid:$git,push:{status:$push.status,error:$push.error,candidate_oid:$push.candidate_oid,branch_ref:($push.branch_ref//$cbvars.workflow.input_snapshot.expected_branch_ref)},\n  results:(if $valid then $done+($all[$next:]|map({result_contract_version:\"d7-i4.issue-result.v1\",\n    issue_id:.issue_id,attempt_count:0,business_status:\"NOT_STARTED\",termination:\"not_started\",\n    last_machine_verdict:null,last_review_verdict:null,last_verdict:null,last_findings:[],command_evidence:null,\n    previous_head:null,commit_sha:null,branch_ref:$cbvars.workflow.input_snapshot.expected_branch_ref,\n    path_evidence_digest:null,commit_status:\"not_attempted\",candidate_oid:null,stage_status:\"not_attempted\",git_error:null})) else [] end)}\n}"

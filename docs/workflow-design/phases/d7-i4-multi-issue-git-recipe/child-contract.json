@@ -188,7 +188,7 @@
       },
       "attempt_count": {
         "type": "integer",
-        "minimum": 1
+        "minimum": 0
       },
       "business_status": {
         "type": "string",
@@ -202,7 +202,8 @@
         "type": "string",
         "enum": [
           "break",
-          "limit"
+          "limit",
+          "initial_git_unavailable"
         ]
       },
       "last_machine_verdict": {
@@ -265,7 +266,10 @@
         }
       },
       "command_evidence": {
-        "type": "object",
+        "type": [
+          "object",
+          "null"
+        ],
         "properties": {
           "command_id": {
             "type": "string"
@@ -319,6 +323,28 @@
           "string",
           "null"
         ]
+      },
+      "candidate_oid": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "stage_status": {
+        "type": "string",
+        "enum": [
+          "applied",
+          "already_applied",
+          "precondition_failed",
+          "unknown",
+          "not_attempted"
+        ]
+      },
+      "git_error": {
+        "type": [
+          "string",
+          "null"
+        ]
       }
     },
     "required": [
@@ -336,7 +362,10 @@
       "commit_sha",
       "branch_ref",
       "path_evidence_digest",
-      "commit_status"
+      "commit_status",
+      "candidate_oid",
+      "stage_status",
+      "git_error"
     ],
     "additionalProperties": false
   },
@@ -1455,10 +1484,13 @@
       "sensitivity": "public",
       "initial": {
         "commit_sha": null,
+        "candidate_oid": null,
         "previous_head": null,
         "branch_ref": null,
         "path_evidence_digest": null,
-        "commit_status": null
+        "commit_status": "not_attempted",
+        "stage_status": "not_attempted",
+        "git_error": null
       }
     }
   ]
