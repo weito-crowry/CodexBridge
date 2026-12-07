@@ -1,0 +1,73 @@
+{
+  "issues": [
+    {
+      "issue_id": "D7-I5-A",
+      "repair_request": "Fix the lower-bound behavior in lower_bound.py so values below minimum return minimum while values at or above minimum are preserved.",
+      "repair_design": "Change only lower_bound.py. The correct implementation is the lower-bound operation; do not change public names or unrelated behavior.",
+      "acceptance_criteria": [
+        "clamp_min(-2, 0) returns 0",
+        "clamp_min(3, 0) returns 3",
+        "Only lower_bound.py changes and tests/test_lower_bound.py remains unchanged"
+      ],
+      "expected_change": "Correct the lower-bound comparison in one source file.",
+      "fixture": {
+        "fixture_id": "d7-i5-lower-bound",
+        "operator_workspace_id": "REPLACE_WITH_FIXTURE_LABEL",
+        "seed_path": "."
+      },
+      "allowed_changed_files": [
+        "lower_bound.py"
+      ],
+      "command_id": "d7-i5-verify-lower-bound",
+      "command": "python -B -m unittest discover -s tests -p test_lower_bound.py",
+      "diff_command": "git diff -- lower_bound.py",
+      "commit_message": "D7-I5: fix lower-bound behavior"
+    },
+    {
+      "issue_id": "D7-I5-B",
+      "repair_request": "Fix the upper-bound behavior in upper_bound.py so values above maximum return maximum while values at or below maximum are preserved.",
+      "repair_design": "Change only upper_bound.py. The correct implementation is the upper-bound operation; do not change public names or unrelated behavior.",
+      "acceptance_criteria": [
+        "clamp_max(12, 10) returns 10",
+        "clamp_max(7, 10) returns 7",
+        "Only upper_bound.py changes and tests/test_upper_bound.py remains unchanged"
+      ],
+      "expected_change": "Correct the upper-bound comparison in one source file.",
+      "fixture": {
+        "fixture_id": "d7-i5-upper-bound",
+        "operator_workspace_id": "REPLACE_WITH_FIXTURE_LABEL",
+        "seed_path": "."
+      },
+      "allowed_changed_files": [
+        "upper_bound.py"
+      ],
+      "command_id": "d7-i5-verify-upper-bound",
+      "command": "python -B -m unittest discover -s tests -p test_upper_bound.py",
+      "diff_command": "git diff -- upper_bound.py",
+      "commit_message": "D7-I5: fix upper-bound behavior"
+    }
+  ],
+  "max_attempts": 2,
+  "agents": {
+    "repair": {
+      "model": "gpt-6-luna",
+      "reasoning_effort": "medium",
+      "timeout_seconds": 300
+    },
+    "verification": {
+      "model": "gpt-6-luna",
+      "reasoning_effort": "medium",
+      "timeout_seconds": 300
+    },
+    "review": {
+      "model": "gpt-6-luna",
+      "reasoning_effort": "medium",
+      "timeout_seconds": 300
+    }
+  },
+  "expected_branch_ref": "refs/heads/main",
+  "expected_initial_head": "REPLACE_WITH_FIXTURE_BASELINE_OID",
+  "push_enabled": true,
+  "remote": "origin",
+  "expected_remote_head": "REPLACE_WITH_FIXTURE_BASELINE_OID"
+}

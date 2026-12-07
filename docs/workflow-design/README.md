@@ -29,7 +29,7 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 | [基本仕様 v0.2](requirements.md) | 合意済み | Workflowの構造、修正反復、判定、変数、契約、実行履歴、操作面 |
 | [現行実装とターゲット構成](architecture.md) | 現状記録 / 将来構成案 | OWS、DBOS、保存定義、request ledger、MCP、Consoleの現状と拡張境界 |
 | [Workflow性能改善 P0–P5B](phases/workflow-perf-P5B-operational-acceptance.md) | #241 close済み（限定scope）。関連open issueは個別追跡 | 計測、限定改善、P5-A総合テストとP5-B実運用限定受入の入口。formal D1–D7設計承認を意味しない |
-| [D7-I0: 複数Issue Workflow集約とGit連携](phases/D7-multi-issue-git-aggregation.md) | DRAFT（I0–I4設計/実装/隔離実証） | ordered batch contract、pinned single-Issue child、D6 v3 Git integrationとI4参照recipe。I5実機受入は未実施 |
+| [D7-I0: 複数Issue Workflow集約とGit連携](phases/D7-multi-issue-git-aggregation.md) | DRAFT（I0–I4設計/実装/隔離実証、I5-A準備/回帰を記録） | ordered batch contract、pinned single-Issue child、D6 v3 Git integrationとI4参照recipe。I5-B実機受入は未実施 |
 | [D7-I1 pure recipe/evidence](phases/d7-i1-multi-issue-pure-recipe/README.md) | I1 isolated scope tested | root/child YAML/contracts、samples、native DBOS testと受入範囲 |
 | [D7-I3-B Git runtime evidence](phases/D7-I3B-git-runtime.md) | I3-B isolated scope tested | verified D6 v3 root/child Git observation、DBOS durable-step replay、制約と未実施範囲 |
 | [D7-I3-C1 local commit evidence](phases/D7-I3C1-local-commit.md) | I3-C1 isolated scope tested | staged-index fingerprint、unreachable candidate prepare、exact candidate/ref CAS applyと再適用reconciliation。runtime/stage/pushなし |
@@ -37,6 +37,7 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 | [D7-I3-C2-B stage runtime evidence](phases/D7-I3C2B-stage-runtime.md) | I3-C2-B isolated scope tested | D6 v3 root inspect_index→child stage_paths→commit_staged、分離DBOS prepare/applyとindex apply後crash recovery。pushなし |
 | [D7-I3-C3 push runtime evidence](phases/D7-I3C3-push-runtime.md) | I3-C3 isolated scope tested | D6 v3 root→pinned child push_commit、通常nonforce push、DBOS apply checkpoint前crash recoveryをTemp bare remoteで検証。I4/I5なし |
 | [D7-I4 Agent+Git recipe/evidence](phases/d7-i4-multi-issue-git-recipe/README.md) | I4 isolated scope tested | D5 Agent wire、observed path policy、明示stage/local commit、batch-level ordinary pushをTemp DBOS/Git/local bare remoteで検証。実運用I5は未実施 |
+| [D7-I5-A operational acceptance preparation](phases/D7-I5-operational-acceptance-preparation.md) | 準備・統合前回帰を記録 | allowed-root配下の専用Git fixture、I5-B用operator helper、8 worker統合suiteと失敗nodeのserial再確認。実Agent/production runなし |
 | [ADR 0001: 構造化ループ](decisions/0001-structured-loops.md) | Accepted（基本方針） | 新規修正ループに任意ジャンプを使わない方針と互換性 |
 | [ADR 0002: contractのrevision保存と正規化](decisions/0002-contract-storage-and-normalization.md) | Proposed（レビュー待ち） | contract revision保存、hash binding、strict input normalizationの設計候補 |
 | [ADR 0003: run-local変数DBとmanifest v2](decisions/0003-run-local-variable-store-and-manifest-v2.md) | Proposed（レビュー待ち） | run別変数DB、DB移行、request binding、strict v2回復・replayの設計候補 |
@@ -75,7 +76,7 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 | D4 | 単一Issue相当の修正要求・1回修正・実test検証・review・受入の縦断実証 | **DRAFT（formal design。I1資材を用いたI2 operational acceptance 13/13 PASS、I3文書closeout済み）** |
 | D5 | While / Repeat-Until / Break / Continue、有界反復 | **DRAFT（formal design。I6の記録済み単一正常系operational scopeは留保付き受入済み。recovery/performance/general rolloutは未受入）** |
 | D6 | サブWorkflow呼び出し・親子永続化・引数戻り値 | **DRAFT（opt-in production pathを統合。ユーザーによるmigration後に記録済みI6 runtime scopeを受入。Agent live business resultはaccepted=falseのまま、recipe修正後のreal rerunなし、一般rollout/recovery/performance未受入）** |
-| D7 | 複数Issue For・Git連携・結果集計 | **DRAFT（I0設計、I1 pure、I2 fake-provider、I3-A/B、I3-C1、I3-C2-A/B、I3-C3、I4を隔離検証。I5実機受入未実施）** |
+| D7 | 複数Issue For・Git連携・結果集計 | **DRAFT（I0設計、I1 pure、I2 fake-provider、I3-A/B、I3-C1、I3-C2-A/B、I3-C3、I4 isolated、I5-A準備/回帰を記録。I5-B実機受入未実施）** |
 | D8 | GUI編集・実行表示・MCP管理拡充 | **PLANNED** |
 
 ## 用語と状態

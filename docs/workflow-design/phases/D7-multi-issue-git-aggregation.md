@@ -12,6 +12,7 @@
 - **I3-C2-B証跡:** [D6 v3 explicit stage runtimeとcrash/recovery](D7-I3C2B-stage-runtime.md)
 - **I3-C3証跡:** [D6 v3 ordinary push runtimeとcrash/recovery](D7-I3C3-push-runtime.md)
 - **I4 recipe/evidence:** [multi-issue Agent+Git参照recipe](d7-i4-multi-issue-git-recipe/README.md) / [isolated acceptance](d7-i4-multi-issue-git-recipe/acceptance-evidence.md)
+- **I5-A preparation/evidence:** [実機受入準備・統合前回帰](D7-I5-operational-acceptance-preparation.md)
 
 ## 1. 目的と境界
 
