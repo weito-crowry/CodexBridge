@@ -56,6 +56,8 @@ class NetworkManagerLike(Protocol):
 
     def post(self, request: QNetworkRequest, body: bytes) -> Any: ...
 
+    def put(self, request: QNetworkRequest, body: bytes) -> Any: ...
+
 
 def parse_json_reply(status_code: int, body: bytes) -> object:
     if status_code == 404:
@@ -433,6 +435,27 @@ class ApiClient(QObject):
             payload=payload,
             if_match=etag,
             success_statuses=frozenset({200, 201}),
+        )
+
+    def post_control_saved_workflow(
+        self,
+        definition_id: str,
+        token: str,
+        payload: Mapping[str, object],
+        *,
+        key: str,
+    ) -> bool:
+        safe_id = self._workflow_path_id(definition_id)
+        if safe_id is None:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "POST",
+            self._url(f"/ui-api/control/workflow-definitions/{safe_id}/runs"),
+            token,
+            key=key,
+            payload=payload,
+            success_statuses=frozenset({202}),
         )
 
     def _start_workflow_definition_request(

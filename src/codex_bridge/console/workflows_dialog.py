@@ -193,6 +193,7 @@ class WorkflowManagementDialog(QDialog):
     result_requested = Signal()
     graph_visibility_changed = Signal(bool)
     saved_definitions_requested = Signal()
+    saved_definitions_close_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -201,6 +202,7 @@ class WorkflowManagementDialog(QDialog):
         self.resize(900, 760)
         self._current_workflow_id: str | None = None
         self._graph_tab_active = False
+        self._saved_definitions_open = False
 
         root = QVBoxLayout(self)
         self.bridge_state_label = QLabel(tr("Bridge unavailable"), self)
@@ -342,6 +344,9 @@ class WorkflowManagementDialog(QDialog):
 
     def set_definitions_enabled(self, enabled: bool) -> None:
         self.saved_definitions_button.setEnabled(enabled)
+
+    def set_saved_definitions_open(self, opened: bool) -> None:
+        self._saved_definitions_open = opened
 
     def set_message(self, message: str) -> None:
         self.status_label.setText(message)
@@ -569,6 +574,19 @@ class WorkflowManagementDialog(QDialog):
             return
         application.clipboard().setText(self._current_workflow_id)
         self.set_message(tr("Full workflow ID copied"))
+
+    def reject(self) -> None:
+        if self._saved_definitions_open:
+            self.saved_definitions_close_requested.emit()
+            return
+        super().reject()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._saved_definitions_open:
+            event.ignore()
+            self.saved_definitions_close_requested.emit()
+            return
+        super().closeEvent(event)
 
 
 def workflow_error_message(code: str) -> str:

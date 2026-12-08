@@ -45,6 +45,7 @@ class WorkflowManagementController(QObject):
         self._definitions_controller = WorkflowDefinitionController(
             window,
             client,
+            allowed_roots=allowed_roots,
             parent=self._dialog,
         )
         self._dialog.refresh_requested.connect(self.refresh)
@@ -54,9 +55,11 @@ class WorkflowManagementController(QObject):
         self._dialog.workflow_selected.connect(self._select_workflow)
         self._dialog.selection_cleared.connect(self._clear_workflow_selection)
         self._dialog.graph_visibility_changed.connect(self._on_graph_visibility_changed)
+        self._dialog.saved_definitions_close_requested.connect(self._close_after_definitions)
         self._dialog.finished.connect(self._on_dialog_closed)
         self._definitions_controller.opened.connect(self._on_definitions_opened)
         self._definitions_controller.closed.connect(self._on_definitions_closed)
+        self._definitions_controller.saved_run_accepted.connect(self._on_saved_run_accepted)
         self._signal_connections: list[tuple[Any, Any]] = []
         self._timer = QTimer(self)
         self._timer.setInterval(3_000)
@@ -76,6 +79,7 @@ class WorkflowManagementController(QObject):
         self._graph_event_cursor = 0
         self._graph_run_id: str | None = None
         self._shutdown = False
+        self._parent_close_pending = False
 
     @property
     def dialog(self) -> WorkflowManagementDialog:
@@ -368,6 +372,7 @@ class WorkflowManagementController(QObject):
             and isinstance(token, str)
             and token == self._availability[1]
             and self._auth_blocked_token != token
+            and not self._definitions_controller.is_open
         )
 
     def _request_is_current(self, request: _WorkflowRequest) -> bool:
@@ -375,6 +380,7 @@ class WorkflowManagementController(QObject):
         if (
             self._shutdown
             or not self._dialog.isVisible()
+            or self._definitions_controller.is_open
             or not ready
             or token != request.token
             or request.epoch != self._epoch
@@ -574,14 +580,32 @@ class WorkflowManagementController(QObject):
         self._definitions_controller.open()
 
     def _on_definitions_opened(self) -> None:
+        self._dialog.set_saved_definitions_open(True)
         self._timer.stop()
         if self._inflight is not None and self._inflight.kind != "start":
             self._cancel_inflight()
         self._update_buttons()
 
     def _on_definitions_closed(self) -> None:
+        self._dialog.set_saved_definitions_open(False)
+        if self._parent_close_pending:
+            self._parent_close_pending = False
+            self._dialog.close()
+            return
         self._sync_timer()
         self._update_buttons()
+
+    def _on_saved_run_accepted(self, workflow_id: str) -> None:
+        self._pending_selected_workflow_id = workflow_id
+        self._definitions_controller.close()
+        if self._dialog.isVisible():
+            self._request_list()
+
+    def _close_after_definitions(self) -> None:
+        if not self._definitions_controller.is_open or self._parent_close_pending:
+            return
+        self._parent_close_pending = True
+        self._definitions_controller.close()
 
     def _submit_workflow(self, request_id: str, payload: object) -> None:
         dialog = self._active_start_dialog
@@ -685,7 +709,6 @@ class WorkflowManagementController(QObject):
 
     def _on_dialog_closed(self, _result: int) -> None:
         self._timer.stop()
-        self._definitions_controller.close(force=True)
         self._disconnect_client_signals()
         self._epoch += 1
         self._cancel_inflight()

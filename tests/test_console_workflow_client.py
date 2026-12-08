@@ -349,6 +349,111 @@ def test_workflow_definition_create_update_use_json_put_and_safe_http_errors() -
     assert failures == [("update", 412, "precondition_failed")]
 
 
+def test_saved_workflow_client_posts_fixed_revision_input_and_accepts_only_202() -> None:
+    _app()
+    definition_id = "00000000-0000-4000-8000-000000000001"
+    response = {
+        "definition_id": definition_id,
+        "revision": 2,
+        "workflow_id": "00000000-0000-4000-8000-000000000002",
+        "run_id": "run-" + "a" * 32,
+        "status": "starting",
+    }
+    reply = FakeReply(json.dumps(response).encode("utf-8"), 202)
+    manager = FakeManager([reply])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    successes: list[tuple[str, int, object]] = []
+    client.workflow_succeeded.connect(lambda *args: successes.append(args))
+    payload = {
+        "client_request_id": "00000000-0000-4000-8000-000000000003",
+        "revision": 2,
+        "workspace_root": "C:\\work\\fixture",
+        "input": {"items": ["one"]},
+    }
+
+    assert client.post_control_saved_workflow(
+        definition_id, "safe-token", payload, key="saved-start"
+    )
+    request = manager.requests[0]
+    assert request.url().toString().endswith(f"/workflow-definitions/{definition_id}/runs")
+    assert json.loads(manager.post_bodies[0]) == payload
+    reply.finished.emit()
+
+    assert successes == [("saved-start", 202, response)]
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (400, b'{"error":"workflow_input_invalid"}', "workflow_input_invalid"),
+        (403, b'{"error":"forbidden"}', "forbidden"),
+        (409, b'{"error":"request_id_conflict"}', "request_id_conflict"),
+        (503, b'{"error":"workflow_worker_not_ready"}', "workflow_worker_not_ready"),
+    ],
+)
+def test_saved_workflow_client_preserves_safe_http_errors(
+    status: int, body: bytes, expected: str
+) -> None:
+    _app()
+    reply = FakeReply(body, status)
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert client.post_control_saved_workflow(
+        "00000000-0000-4000-8000-000000000001",
+        "safe-token",
+        {"client_request_id": "request", "revision": 1, "workspace_root": "C:\\work"},
+        key="saved-start",
+    )
+    reply.finished.emit()
+
+    assert failures == [("saved-start", status, expected)]
+
+
+def test_saved_workflow_client_stops_an_oversized_accepted_response() -> None:
+    _app()
+    reply = FakeReply(b"x" * (1024 * 1024 + 1), 202)
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert client.post_control_saved_workflow(
+        "00000000-0000-4000-8000-000000000001",
+        "safe-token",
+        {"client_request_id": "request", "revision": 1, "workspace_root": "C:\\work"},
+        key="saved-start",
+    )
+    reply.readyRead.emit()
+
+    assert failures == [("saved-start", 202, "response_too_large")]
+    assert reply.aborted and reply.deleted
+
+
+def test_saved_workflow_client_rejects_an_oversized_request_before_network_send() -> None:
+    _app()
+    manager = FakeManager([])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    accepted = client.post_control_saved_workflow(
+        "00000000-0000-4000-8000-000000000001",
+        "safe-token",
+        {
+            "client_request_id": "request",
+            "revision": 1,
+            "workspace_root": "C:\\work",
+            "input": {"value": "x" * (128 * 1024)},
+        },
+        key="saved-start",
+    )
+
+    assert not accepted
+    assert manager.requests == []
+    assert failures == [("saved-start", 0, "request_too_large")]
+
+
 @pytest.mark.parametrize(
     ("kind", "limit"),
     [("detail", 4 * 1024), ("result", 64 * 1024)],

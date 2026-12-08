@@ -124,6 +124,35 @@ def test_saved_definition_revision_is_read_only_and_contract_cannot_be_removed()
     dialog.force_close()
 
 
+def test_saved_revision_run_button_requires_clean_loaded_revision_and_ready_bridge() -> None:
+    _app()
+    dialog = WorkflowDefinitionsDialog()
+    definition_id = "00000000-0000-4000-8000-000000000001"
+    dialog.set_saved_run_availability(bridge_ready=True, busy=False)
+    assert not dialog.run_saved_revision_button.isEnabled()
+    assert dialog.load_revision(
+        _revision_payload(definition_id, 2),
+        definition_id=definition_id,
+        latest_revision=2,
+        selected_revision=2,
+    )
+    assert dialog.run_saved_revision_button.isEnabled()
+    dialog.yaml_editor.appendPlainText("# draft")
+    assert dialog.is_dirty
+    assert not dialog.run_saved_revision_button.isEnabled()
+    dialog.yaml_editor.setPlainText("document:\n  name: original\n")
+    assert dialog.run_saved_revision_button.isEnabled()
+    dialog.set_definition_busy(True)
+    assert not dialog.run_saved_revision_button.isEnabled()
+    dialog.set_definition_busy(False)
+    dialog.set_mutation_state(in_flight=True)
+    assert not dialog.run_saved_revision_button.isEnabled()
+    dialog.clear_mutation_state()
+    dialog.set_saved_run_availability(bridge_ready=False, busy=False)
+    assert not dialog.run_saved_revision_button.isEnabled()
+    dialog.force_close()
+
+
 def test_saved_definition_validation_fingerprint_becomes_stale_after_edit() -> None:
     _app()
     dialog = WorkflowDefinitionsDialog()

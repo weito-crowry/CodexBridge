@@ -96,6 +96,12 @@ class FakeWorkflowClient:
         self.calls.append(("definition_update", key, token, (definition_id, payload, etag)))
         return True
 
+    def post_control_saved_workflow(
+        self, definition_id: str, token: str, payload: object, *, key: str
+    ) -> bool:
+        self.calls.append(("saved_start", key, token, (definition_id, payload)))
+        return True
+
     def abort_workflow_request(self, key: str) -> None:
         self.aborted.append(key)
 
@@ -277,12 +283,36 @@ def test_saved_definition_dialog_pauses_run_polling_and_excludes_new_run(
     assert not controller.timer.isActive()
     assert not controller.dialog.start_button.isEnabled()
     assert client.calls[-1][0] == "definitions_list"
+    calls_during_definitions = len(client.calls)
+    assert not controller._can_request()
+    controller.refresh()
+    assert len(client.calls) == calls_during_definitions
     controller._start_new_workflow()
     assert controller._active_start_dialog is None
 
     controller._definitions_controller.close(force=True)
     assert not controller._definitions_controller.is_open
     assert controller.timer.isActive()
+
+
+def test_parent_close_cannot_discard_dirty_saved_definition_without_confirmation(
+    managed_controller: ControllerFactory, monkeypatch
+) -> None:
+    _window, client, controller = managed_controller()
+    controller.dialog.saved_definitions_button.click()
+    client.succeed(client.calls[-1], 200, {"definitions": [], "next_cursor": None})
+    definitions_dialog = controller._definitions_controller.dialog
+    definitions_dialog.begin_new_draft()
+    source = "document:\n  name: keep this draft\n"
+    definitions_dialog.yaml_editor.setPlainText(source)
+    monkeypatch.setattr(definitions_dialog, "confirm_discard", lambda _action: False)
+
+    controller.dialog.close_button.click()
+
+    assert controller.dialog.isVisible()
+    assert definitions_dialog.isVisible()
+    assert definitions_dialog.yaml_editor.toPlainText() == source
+    assert controller._definitions_controller.is_open
 
 
 def test_workflow_controller_polls_graph_only_when_visible_and_pages_one_event_batch_per_tick(
@@ -1013,3 +1043,80 @@ def test_workflow_controller_can_close_unknown_start_without_posting_again(
     assert client.calls[-1][0] == "list"
     assert sum(call[0] == "start" for call in client.calls) == 1
     controller.shutdown()
+
+
+def test_saved_run_acceptance_closes_definitions_and_selects_the_new_workflow(
+    managed_controller: ControllerFactory, tmp_path: Path
+) -> None:
+    _window, client, controller = managed_controller()
+    assert client.calls[-1][0] == "list"
+    controller._open_saved_definitions()
+    definitions_list = client.calls[-1]
+    assert definitions_list[0] == "definitions_list"
+    definition_id = "00000000-0000-4000-8000-000000000021"
+    client.succeed(
+        definitions_list,
+        200,
+        {
+            "definitions": [
+                {
+                    "definition_id": definition_id,
+                    "latest_revision": 1,
+                    "document_name": "Saved recipe",
+                    "source_sha256": "a" * 64,
+                    "canonical_sha256": "b" * 64,
+                    "max_live_codex_jobs": 1,
+                    "created_at": "2026-12-01T00:00:00+00:00",
+                    "updated_at": "2026-12-02T00:00:00+00:00",
+                    "etag": '"workflow-definition-v2-' + "c" * 64 + '"',
+                }
+            ],
+            "next_cursor": None,
+        },
+    )
+    detail_call = client.calls[-1]
+    assert detail_call[0] == "definition_detail"
+    client.succeed(
+        detail_call,
+        200,
+        {
+            "definition_id": definition_id,
+            "revision": 1,
+            "etag": '"workflow-definition-v2-' + "d" * 64 + '"',
+            "source_yaml": "document:\n  name: Saved recipe\n",
+            "max_live_codex_jobs": 1,
+            "document_name": "Saved recipe",
+            "created_at": "2026-12-01T00:00:00+00:00",
+            "source_sha256": "a" * 64,
+            "canonical_sha256": "b" * 64,
+        },
+    )
+    definitions = controller._definitions_controller
+    definitions.dialog.run_saved_revision_button.click()
+    run_dialog = definitions._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.input_editor.setPlainText("{}")
+    run_dialog.start_button.click()
+    saved_start = client.calls[-1]
+    assert saved_start[0] == "saved_start"
+    workflow_id = "00000000-0000-4000-8000-000000000022"
+    client.succeed(
+        saved_start,
+        202,
+        {
+            "definition_id": definition_id,
+            "revision": 1,
+            "workflow_id": workflow_id,
+            "run_id": "run-" + "e" * 32,
+            "status": "starting",
+        },
+    )
+
+    run_list = client.calls[-1]
+    assert run_list[0] == "list"
+    assert controller._pending_selected_workflow_id == workflow_id
+    assert not definitions.is_open
+    client.succeed(run_list, 200, _list_payload(workflow_id))
+    assert controller.dialog.selected_workflow_id == workflow_id
+    assert client.calls[-1][0] == "detail"

@@ -72,13 +72,13 @@ D8では既存の保存定義・Workflow実行・read-only状態取得を土台�
 | I2-C3 | journal readerとprivate evidence接続 | [I2-C3実装・受入記録](D8-I2C3-node-observation-reader.md)。schema 1/2をread-only検証し、verified scopeのattempt/eventをpartial evidenceへ接続 |
 | I2-D | public API/MCPとpagination | [I2-D実装・受入記録](D8-I2D-execution-projection-api.md)。既存tasks/events schema 2をHTTP/MCPに公開。legacy/STRICT_V2はschema 1へfallbackし、#245はopen維持 |
 | I3-A | 保存済みdefinition管理GUI | [I3-A実装・受入記録](D8-I3A-saved-definition-management.md)。一覧、revision/YAML/contract参照編集、validate/create/update、ETag競合と同一mutation再試行をfocused検証済み |
-| I3-B | saved run start | revision固定、input JSON、workspace、idempotencyとrun画面連携 |
+| I3-B | saved run start | [I3-B実装・受入記録](D8-I3B-saved-run-start.md)。選択revision固定、input JSON、workspace、idempotency、run list連携をfocused検証済み。実機GUI受入はI7 |
 | I4 | graphical editor | node/edge/property/structured scope、未対応構造のlossless退避、round-trip |
 | I5 | execution GUI | status/iteration/tree/drilldown、pinned revision表示、可視時refresh、stale response抑止 |
 | I6 | 既存MCPの不足分とHTTP parity | 既存tool/APIを先に再利用し、不足が確認されたtoolだけ補う。permission/cap/error互換を確認 |
 | I7 | 統合検証と限定実機受入 | D7 recipeの代表構造、legacy/v2/v3、tamper、revision pin、read-only、secret/cap、GUI stale responseを確認 |
 
-I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2、I2-C3、I2-D、I3-Aはそれぞれ個別に承認された範囲で実装済みである。I2-B2はD8範囲から除外し、pickle本文を読む実装はない。I2-Dは既存tasks/events APIへ限定的に接続し、実行GUIはI5へ残す。I3-Aの定義管理は保存定義の編集までで、saved run startはI3-Bに残る。完了sliceはD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
+I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2、I2-C3、I2-D、I3-A、I3-Bはそれぞれ個別に承認された範囲で実装済みである。I2-B2はD8範囲から除外し、pickle本文を読む実装はない。I2-Dは既存tasks/events APIへ限定的に接続し、execution GUIはI5へ残す。I3-A/Bは保存定義管理と選択したimmutable revisionの実行開始までであり、I3 GUIの実機受入、I4 graphical editor、I5 execution GUIは未完了である。完了sliceはD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
 
 ## 5. focused testと受入の概略
 
@@ -92,6 +92,7 @@ I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2、I2-C3、I2-D、I3-Aはそれぞれ�
 - **I2-B2:** pure/Git observe候補本文が実fixtureで全て`py_pickle`だったため保留し、C/D後にGit mutation prepare/apply、variable/D5 checkpointのportable readerが必要か再評価する。
 - **I2-D:** [I2-D実装・受入記録](D8-I2D-execution-projection-api.md)に記す通り、version 2 wireのHTTP/MCP parity、legacy/v2 fallback、caps、journal cursor barrier、read-only性をfocused testで確認する。private dataclassを無条件serializeせず、明示allowlistで投影する。
 - **I3-A:** [I3-A実装・受入記録](D8-I3A-saved-definition-management.md)の通り、保存定義の一覧・revision参照・raw YAML/contract編集・server validate・create/updateを確認する。mutation outcome不明時は同一UUID/body/ETagでのみ再試行し、saved run startはI3-Bに分離する。
+- **I3-B:** [I3-B実装・受入記録](D8-I3B-saved-run-start.md)の通り、選択revision固定、JSON/workspace入力、idempotencyの同一request retry、確定失敗とunknownの区別、成功後のrun list選択をfocused検証する。manual GUI dogfoodはI7に残す。
 - **I3/I4:** server validationとcontract、immutable revision、ETag競合時の非上書き、GUI編集round-trip、未知/未対応YAMLの保持、定義読み書きとexecute permissionの分離を確認する。
 - **I5:** run/revision固定、選択変更後のstale response除外、hidden tabでの不要poll抑止、single-inflight、event cursor/page cap、unknown/skippedの区別を確認する。
 - **I6:** tools/listと実行時認可のread/write/execute、既存cap、応答上限、error互換、HTTP/MCP parityをtoolごとに確認する。個別確認前にMCP全体のD6対応を断定しない。

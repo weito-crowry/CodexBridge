@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import tr
+from .workflow_saved_run_dialog import SavedWorkflowRevision
 
 _MAX_SOURCE_YAML_BYTES = 64 * 1024
 _MAX_HTTP_REQUEST_BYTES = 128 * 1024
@@ -80,6 +81,7 @@ class WorkflowDefinitionsDialog(QDialog):
     retry_requested = Signal()
     discard_pending_requested = Signal()
     close_requested = Signal()
+    run_saved_revision_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -101,6 +103,10 @@ class WorkflowDefinitionsDialog(QDialog):
         self._mutation_in_flight = False
         self._unknown_mutation = False
         self._definition_busy = False
+        self._bridge_ready = False
+        self._saved_start_busy = False
+        self._document_name: str | None = None
+        self._input_schema_json: str | None = None
         self._force_close = False
 
         root = QVBoxLayout(self)
@@ -204,6 +210,12 @@ class WorkflowDefinitionsDialog(QDialog):
         self.validation_label = QLabel(tr("Not validated"), right)
         self.validation_label.setWordWrap(True)
         right_layout.addWidget(self.validation_label)
+        run_row = QHBoxLayout()
+        self.run_saved_revision_button = QPushButton(tr("Run saved revision"), right)
+        self.run_saved_revision_button.clicked.connect(self.run_saved_revision_requested.emit)
+        run_row.addWidget(self.run_saved_revision_button)
+        run_row.addStretch(1)
+        right_layout.addLayout(run_row)
         actions = QHBoxLayout()
         self.validate_button = QPushButton(tr("Validate"), right)
         self.validate_button.clicked.connect(self.validate_requested.emit)
@@ -353,6 +365,8 @@ class WorkflowDefinitionsDialog(QDialog):
         self._contract_is_saved = False
         self._selected_revision_read_only = False
         self._latest_available = False
+        self._document_name = None
+        self._input_schema_json = None
         self._baseline = ("", 1, False, "")
         self._suppress_changes = True
         self._clear_editor()
@@ -398,6 +412,20 @@ class WorkflowDefinitionsDialog(QDialog):
         self._contract_is_saved = has_contract
         self._selected_revision_read_only = selected_revision < latest_revision
         self._latest_available = False
+        document_name = payload.get("document_name")
+        self._document_name = document_name if isinstance(document_name, str) else None
+        contract_value = payload.get("contract")
+        input_schema = (
+            contract_value.get("input_schema") if isinstance(contract_value, Mapping) else None
+        )
+        try:
+            self._input_schema_json = (
+                json.dumps(input_schema, ensure_ascii=False, indent=2, allow_nan=False)
+                if input_schema is not None
+                else None
+            )
+        except (TypeError, ValueError, RecursionError):
+            self._input_schema_json = None
         self._baseline = (source, profile, has_contract, contract_text)
         self._suppress_changes = True
         self.definition_id_label.setText(definition_id)
@@ -434,6 +462,33 @@ class WorkflowDefinitionsDialog(QDialog):
         self._definition_busy = busy
         self._update_editor_state()
 
+    def set_saved_run_availability(self, *, bridge_ready: bool, busy: bool) -> None:
+        self._bridge_ready = bridge_ready
+        self._saved_start_busy = busy
+        self._update_editor_state()
+
+    def saved_run_revision(self) -> SavedWorkflowRevision | None:
+        if (
+            self._draft_kind != "loaded"
+            or self._current_definition_id is None
+            or self._selected_revision < 1
+            or self._document_name is None
+            or self.is_dirty
+            or self.mutation_locked
+            or self._definition_busy
+            or not self._bridge_ready
+            or self._saved_start_busy
+        ):
+            return None
+        return SavedWorkflowRevision(
+            definition_id=self._current_definition_id,
+            revision=self._selected_revision,
+            document_name=self._document_name,
+            has_contract=self._contract_is_saved,
+            max_live_codex_jobs=self.job_count_spin.value(),
+            input_schema_json=self._input_schema_json,
+        )
+
     def restore_revision_selector(self) -> None:
         self._suppress_changes = True
         if self._selected_revision > 0:
@@ -466,6 +521,8 @@ class WorkflowDefinitionsDialog(QDialog):
             self._etag = None
             self._selected_revision_read_only = False
             self._contract_is_saved = False
+            self._document_name = None
+            self._input_schema_json = None
             self.definition_id_label.setText(tr("Not available"))
             self.latest_revision_label.setText(tr("Not available"))
             self._set_metadata(None)
@@ -752,6 +809,7 @@ class WorkflowDefinitionsDialog(QDialog):
             and not self._definition_busy
         )
         self.load_more_button.setEnabled(self._has_more and not self.mutation_locked)
+        self.run_saved_revision_button.setEnabled(self.saved_run_revision() is not None)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._force_close:

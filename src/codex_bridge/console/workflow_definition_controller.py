@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +15,11 @@ from .workflow_definitions_dialog import (
     WorkflowDefinitionsDialog,
     workflow_definition_error_message,
 )
+from .workflow_saved_run_dialog import (
+    SavedWorkflowRevision,
+    SavedWorkflowRunDialog,
+    saved_workflow_run_error_message,
+)
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
@@ -22,6 +27,19 @@ if TYPE_CHECKING:
 _SAFE_ETAG = re.compile(r'^"workflow-definition-v[12]-[0-9a-f]{64}"\Z', re.ASCII)
 _SAFE_SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _SAFE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.ASCII)
+_SAFE_RUN_ID = re.compile(r"run-[0-9a-f]{32}\Z", re.ASCII)
+_WORKFLOW_STATES = frozenset(
+    {
+        "queued",
+        "starting",
+        "running",
+        "succeeded",
+        "failed",
+        "failed_to_start",
+        "needs_reconciliation",
+        "unknown",
+    }
+)
 _UNKNOWN_CODES = frozenset(
     {"timeout", "network_error", "invalid_response", "invalid_json", "http_error"}
 )
@@ -49,16 +67,19 @@ class WorkflowDefinitionController(QObject):
 
     opened = Signal()
     closed = Signal()
+    saved_run_accepted = Signal(str)
 
     def __init__(
         self,
         window: MainWindow | QWidget,
         client: Any,
+        allowed_roots: Sequence[str] = (),
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent or window)
         self._window = window
         self._client = client
+        self._allowed_roots = tuple(allowed_roots)
         self._dialog = WorkflowDefinitionsDialog(parent or window)
         self._dialog.refresh_requested.connect(self.refresh)
         self._dialog.load_more_requested.connect(self.load_more)
@@ -72,6 +93,7 @@ class WorkflowDefinitionController(QObject):
         self._dialog.retry_requested.connect(self._retry_pending_mutation)
         self._dialog.discard_pending_requested.connect(self._discard_pending_mutation)
         self._dialog.close_requested.connect(self._on_close_requested)
+        self._dialog.run_saved_revision_requested.connect(self._open_saved_run_dialog)
         self._dialog.finished.connect(self._on_dialog_finished)
         self._signal_connections: list[tuple[Any, Any]] = []
         self._connect_client_signals()
@@ -85,6 +107,9 @@ class WorkflowDefinitionController(QObject):
         self._next_cursor: str | None = None
         self._auth_blocked_token: str | None = None
         self._pending_mutation: _DefinitionRequest | None = None
+        self._pending_saved_run: _DefinitionRequest | None = None
+        self._saved_revision: SavedWorkflowRevision | None = None
+        self._saved_run_dialog: SavedWorkflowRunDialog | None = None
         self._reload_after_save = False
         self._shutdown = False
 
@@ -100,6 +125,10 @@ class WorkflowDefinitionController(QObject):
     def has_inflight_mutation(self) -> bool:
         return self._inflight is not None and self._inflight.kind in {"create", "update"}
 
+    @property
+    def has_pending_saved_run(self) -> bool:
+        return self._pending_saved_run is not None
+
     def open(self) -> None:
         if self._shutdown:
             return
@@ -113,6 +142,7 @@ class WorkflowDefinitionController(QObject):
         self._dialog.raise_()
         self._dialog.activateWindow()
         self.opened.emit()
+        self._update_saved_run_availability()
         if self._pending_mutation is None:
             self.refresh()
         else:
@@ -125,6 +155,7 @@ class WorkflowDefinitionController(QObject):
             return
         snapshot = self._readiness_snapshot()
         if snapshot == self._availability:
+            self._update_saved_run_availability()
             return
         old_token = self._availability[1]
         self._availability = snapshot
@@ -137,7 +168,13 @@ class WorkflowDefinitionController(QObject):
         self._dialog.set_status(
             tr("Bridge ready for saved definitions") if snapshot[0] else tr("Bridge unavailable")
         )
-        if snapshot[0] and self.is_open and old_token != snapshot[1]:
+        self._update_saved_run_availability()
+        if (
+            snapshot[0]
+            and self.is_open
+            and old_token != snapshot[1]
+            and self._pending_saved_run is None
+        ):
             self._request_list(append=False, cursor=None)
 
     def refresh(self) -> None:
@@ -203,6 +240,26 @@ class WorkflowDefinitionController(QObject):
             and token == self._availability[1]
             and self._auth_blocked_token != token
         )
+
+    def _update_saved_run_availability(self) -> None:
+        ready, token = self._readiness_snapshot()
+        can_start = (
+            ready
+            and isinstance(token, str)
+            and token == self._availability[1]
+            and self._auth_blocked_token != token
+        )
+        busy = (
+            self._saved_run_dialog is not None
+            or self._pending_saved_run is not None
+            or (self._inflight is not None and self._inflight.kind == "saved_start")
+            or self._selected_definition_id != self._dialog.current_definition_id
+        )
+        self._dialog.set_saved_run_availability(bridge_ready=can_start, busy=busy)
+        if self._saved_run_dialog is not None:
+            self._saved_run_dialog.set_retry_allowed(
+                can_start and self._pending_saved_run is not None
+            )
 
     def _request_list(self, *, append: bool, cursor: str | None) -> None:
         self._send_request(
@@ -398,6 +455,162 @@ class WorkflowDefinitionController(QObject):
             ),
         )
 
+    def _open_saved_run_dialog(self) -> None:
+        self.notify_readiness_changed()
+        if self._saved_run_dialog is not None:
+            self._saved_run_dialog.raise_()
+            self._saved_run_dialog.activateWindow()
+            return
+        if self._pending_saved_run is not None:
+            self._dialog.set_status(
+                tr("Resolve or explicitly discard the pending saved run before starting another.")
+            )
+            return
+        if self._pending_mutation is not None or self.has_inflight_mutation:
+            self._dialog.set_status(tr("Save or resolve the pending definition change first"))
+            return
+        revision = self._dialog.saved_run_revision()
+        if revision is None:
+            self._dialog.set_status(
+                tr("Load a saved revision with no draft changes before running it")
+            )
+            return
+        if not self._can_request():
+            self._dialog.set_status(tr("Bridge unavailable"))
+            return
+        if self._inflight is not None:
+            if self._inflight.kind in {"list", "validate"}:
+                self._cancel_inflight()
+            else:
+                self._dialog.set_status(tr("A saved definition request is already in progress"))
+                return
+        run_dialog = SavedWorkflowRunDialog(revision, self._allowed_roots, self._dialog)
+        self._saved_revision = revision
+        self._saved_run_dialog = run_dialog
+        run_dialog.submitted.connect(self._submit_saved_run)
+        run_dialog.retry_requested.connect(self._retry_pending_saved_run)
+        run_dialog.unknown_discard_requested.connect(self._discard_pending_saved_run)
+        run_dialog.closed.connect(
+            lambda dialog=run_dialog: self._on_saved_run_dialog_finished(dialog)
+        )
+        self._update_saved_run_availability()
+        run_dialog.show()
+        run_dialog.raise_()
+        run_dialog.activateWindow()
+
+    def _submit_saved_run(self, collected: object) -> None:
+        run_dialog = self._saved_run_dialog
+        revision = self._saved_revision
+        if run_dialog is None or revision is None or not isinstance(collected, Mapping):
+            return
+        if self._pending_saved_run is not None or self._inflight is not None:
+            run_dialog.set_failure("invalid_request")
+            return
+        workspace = collected.get("workspace_root")
+        input_value = collected.get("input")
+        if not isinstance(workspace, str) or type(input_value) is not dict:
+            run_dialog.set_failure("invalid_request")
+            return
+        if not self._can_request():
+            run_dialog.set_failure("bridge_not_ready")
+            return
+        client_request_id = str(uuid.uuid4())
+        payload: dict[str, object] = {
+            "client_request_id": client_request_id,
+            "revision": revision.revision,
+            "workspace_root": workspace,
+            "input": copy.deepcopy(input_value),
+        }
+        frozen = _DefinitionRequest(
+            key="",
+            kind="saved_start",
+            epoch=self._epoch,
+            token=self._availability[1] or "",
+            selection_generation=self._selection_generation,
+            definition_id=revision.definition_id,
+            revision=revision.revision,
+            payload=copy.deepcopy(payload),
+            mutation_id=client_request_id,
+        )
+        self._send_saved_start(frozen)
+
+    def _send_saved_start(self, frozen: _DefinitionRequest) -> None:
+        run_dialog = self._saved_run_dialog
+        if run_dialog is None or frozen.payload is None or frozen.definition_id is None:
+            return
+        if not self._can_request():
+            if self._pending_saved_run is not None:
+                self._mark_saved_run_unknown(
+                    self._pending_saved_run,
+                    "network_error",
+                    retry_allowed=False,
+                )
+            else:
+                run_dialog.set_failure("bridge_not_ready")
+            return
+        if self._inflight is not None:
+            if self._inflight.kind in {"list", "validate"}:
+                self._cancel_inflight()
+            else:
+                run_dialog.set_unknown(
+                    retry_allowed=False,
+                    message=saved_workflow_run_error_message("network_error"),
+                )
+                return
+        self._request_number += 1
+        key = f"workflow_definitions:saved_start:{self._request_number}"
+        request = _DefinitionRequest(
+            key=key,
+            kind="saved_start",
+            epoch=self._epoch,
+            token=self._availability[1] or "",
+            selection_generation=self._selection_generation,
+            definition_id=frozen.definition_id,
+            revision=frozen.revision,
+            payload=copy.deepcopy(frozen.payload),
+            mutation_id=frozen.mutation_id,
+        )
+        self._inflight = request
+        self._pending_saved_run = request
+        run_dialog.set_submitting()
+        self._update_saved_run_availability()
+        accepted = self._client.post_control_saved_workflow(
+            request.definition_id,
+            request.token,
+            request.payload,
+            key=request.key,
+        )
+        if not accepted and self._inflight == request:
+            self._inflight = None
+            self._pending_saved_run = None
+            run_dialog.set_failure("invalid_request")
+            self._update_saved_run_availability()
+
+    def _retry_pending_saved_run(self) -> None:
+        if self._pending_saved_run is None or self._inflight is not None:
+            return
+        if not self._can_request():
+            if self._saved_run_dialog is not None:
+                self._saved_run_dialog.set_retry_allowed(False)
+            return
+        self._send_saved_start(self._pending_saved_run)
+
+    def _discard_pending_saved_run(self) -> None:
+        if self._pending_saved_run is None:
+            return
+        self._pending_saved_run = None
+        self._dialog.set_status(
+            tr("Saved run outcome may be unknown. Check the run list before starting another.")
+        )
+        self._update_saved_run_availability()
+
+    def _on_saved_run_dialog_finished(self, dialog: SavedWorkflowRunDialog) -> None:
+        if self._saved_run_dialog is dialog:
+            self._saved_run_dialog = None
+            self._saved_revision = None
+            self._update_saved_run_availability()
+        dialog.deleteLater()
+
     def _save_draft(self) -> None:
         if (
             self._pending_mutation is not None
@@ -528,6 +741,8 @@ class WorkflowDefinitionController(QObject):
             if request.kind in {"create", "update"}:
                 self._pending_mutation = request
                 self._dialog.set_mutation_state(unknown=True, retry_allowed=True)
+            elif request.kind == "saved_start":
+                self._mark_saved_run_unknown(request, "invalid_response")
             return
         if request.kind == "list":
             self._apply_list_response(request, payload)
@@ -538,6 +753,8 @@ class WorkflowDefinitionController(QObject):
             self._dialog.set_validation_result(payload, fingerprint=request.fingerprint or "")
         elif request.kind in {"create", "update"}:
             self._apply_mutation_response(request, status_code, payload)
+        elif request.kind == "saved_start":
+            self._apply_saved_start_response(request, status_code, payload)
 
     def _apply_list_response(self, request: _DefinitionRequest, payload: object) -> None:
         if not isinstance(payload, Mapping):
@@ -663,6 +880,51 @@ class WorkflowDefinitionController(QObject):
         self._reload_after_save = True
         self._request_detail(definition_id, revision=revision, latest_revision=revision)
 
+    def _apply_saved_start_response(
+        self, request: _DefinitionRequest, status_code: int, payload: object
+    ) -> None:
+        if not isinstance(payload, Mapping):
+            self._mark_saved_run_unknown(request, "invalid_response")
+            return
+        workflow_id = payload.get("workflow_id")
+        run_id = payload.get("run_id")
+        status = payload.get("status")
+        if (
+            status_code != 202
+            or payload.get("definition_id") != request.definition_id
+            or type(payload.get("revision")) is not int
+            or payload.get("revision") != request.revision
+            or not isinstance(workflow_id, str)
+            or _SAFE_ID.fullmatch(workflow_id) is None
+            or not isinstance(run_id, str)
+            or _SAFE_RUN_ID.fullmatch(run_id) is None
+            or not isinstance(status, str)
+            or status not in _WORKFLOW_STATES
+        ):
+            self._mark_saved_run_unknown(request, "invalid_response")
+            return
+        self._pending_saved_run = None
+        if self._saved_run_dialog is not None:
+            self._saved_run_dialog.accept_run()
+        self._update_saved_run_availability()
+        self.saved_run_accepted.emit(workflow_id)
+
+    def _mark_saved_run_unknown(
+        self,
+        request: _DefinitionRequest,
+        code: str,
+        *,
+        retry_allowed: bool | None = None,
+    ) -> None:
+        self._pending_saved_run = request
+        can_retry = self._can_request() if retry_allowed is None else retry_allowed
+        message = saved_workflow_run_error_message(code)
+        if code in {"workflow_needs_reconciliation", "workflow_worker_not_ready"}:
+            message = tr("{p0}. The run may still exist; retry only the same request.", p0=message)
+        if self._saved_run_dialog is not None:
+            self._saved_run_dialog.set_unknown(retry_allowed=can_retry, message=message)
+        self._update_saved_run_availability()
+
     def _on_workflow_failed(self, key: str, status_code: int, code: str) -> None:
         request = self._inflight
         if request is None or request.key != key:
@@ -672,6 +934,33 @@ class WorkflowDefinitionController(QObject):
             return
         if code == "forbidden" or status_code == 403:
             self._auth_blocked_token = request.token
+        if request.kind == "saved_start":
+            is_4xx = 400 <= status_code < 500
+            unknown_codes = {
+                "timeout",
+                "network_error",
+                "invalid_json",
+                "invalid_response",
+                "response_too_large",
+                "workflow_needs_reconciliation",
+                "workflow_worker_not_ready",
+                "workflow_service_unavailable",
+            }
+            local_rejections = {"request_too_large", "invalid_request"}
+            outcome_unknown = (
+                code in {"workflow_needs_reconciliation", "workflow_worker_not_ready"}
+                or status_code >= 500
+                or (status_code == 0 and code not in local_rejections)
+                or (not is_4xx and code in unknown_codes)
+            )
+            if outcome_unknown:
+                self._mark_saved_run_unknown(request, code)
+            else:
+                self._pending_saved_run = None
+                if self._saved_run_dialog is not None:
+                    self._saved_run_dialog.set_failure(code)
+                self._update_saved_run_availability()
+            return
         if request.kind in {"create", "update"}:
             outcome_unknown = code in _UNKNOWN_CODES or status_code == 0 or status_code >= 500
             if outcome_unknown:
@@ -712,6 +1001,14 @@ class WorkflowDefinitionController(QObject):
             if request.kind == "detail" and request.definition_id != self._selected_definition_id:
                 return False
             return request.selection_generation == self._selection_generation
+        if request.kind == "saved_start":
+            return (
+                self._pending_saved_run is request
+                and self._saved_run_dialog is not None
+                and request.selection_generation == self._selection_generation
+                and request.definition_id == self._saved_run_dialog.definition.definition_id
+                and request.revision == self._saved_run_dialog.definition.revision
+            )
         return True
 
     def _cancel_inflight(self, *, mark_mutation_unknown: bool = False) -> None:
@@ -729,6 +1026,9 @@ class WorkflowDefinitionController(QObject):
             self._dialog.set_validation_error("network_error")
         elif request.kind == "detail":
             self._dialog.set_definition_busy(False)
+        elif request.kind == "saved_start":
+            self._mark_saved_run_unknown(request, "network_error", retry_allowed=False)
+        self._update_saved_run_availability()
 
     def _on_close_requested(self) -> None:
         if self._inflight is not None:
@@ -770,6 +1070,13 @@ class WorkflowDefinitionController(QObject):
         )
 
     def close(self, *, force: bool = False) -> None:
+        if self._saved_run_dialog is not None:
+            if force:
+                self._saved_run_dialog.force_close()
+            else:
+                self._saved_run_dialog.close()
+                if self._saved_run_dialog is not None and self._saved_run_dialog.isVisible():
+                    return
         if self._dialog.isVisible():
             if force:
                 if self._inflight is not None:
@@ -785,5 +1092,7 @@ class WorkflowDefinitionController(QObject):
         self._epoch += 1
         if self._inflight is not None:
             self._cancel_inflight(mark_mutation_unknown=True)
+        if self._saved_run_dialog is not None:
+            self._saved_run_dialog.force_close()
         self._dialog.force_close()
         self._disconnect_client_signals()

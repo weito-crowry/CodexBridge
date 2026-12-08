@@ -5,7 +5,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from codex_bridge.console.workflow_definition_controller import WorkflowDefinitionController
 
@@ -66,6 +66,12 @@ class FakeDefinitionClient:
         self.calls.append(("update", key, token, (definition_id, payload, etag)))
         return True
 
+    def post_control_saved_workflow(
+        self, definition_id: str, token: str, payload: object, *, key: str
+    ) -> bool:
+        self.calls.append(("saved_start", key, token, (definition_id, payload)))
+        return True
+
     def abort_workflow_request(self, key: str) -> None:
         self.aborted.append(key)
 
@@ -106,9 +112,13 @@ def _summary(definition_id: str, revision: int = 2) -> dict[str, object]:
 
 
 def _detail(
-    definition_id: str, revision: int, source: str = "document:\n  name: Recipe\n"
+    definition_id: str,
+    revision: int,
+    source: str = "document:\n  name: Recipe\n",
+    *,
+    contract: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "definition_id": definition_id,
         "revision": revision,
         "etag": '"workflow-definition-v2-' + "d" * 64 + '"',
@@ -119,6 +129,12 @@ def _detail(
         "source_sha256": "a" * 64,
         "canonical_sha256": "b" * 64,
     }
+    if contract is not None:
+        payload["contract"] = contract
+        payload["contract_version"] = 2
+        payload["contract_sha256"] = "c" * 64
+        payload["binding_digest"] = "d" * 64
+    return payload
 
 
 def _controller() -> tuple[FakeWindow, FakeDefinitionClient, WorkflowDefinitionController]:
@@ -312,3 +328,239 @@ def test_definitions_controller_token_change_does_not_retry_mutation_and_close_a
     controller.dialog.force_close()
     assert controller.is_open is False
     assert mutation[1] in client.aborted
+
+
+def _open_saved_run_dialog(
+    client: FakeDefinitionClient,
+    controller: WorkflowDefinitionController,
+    *,
+    definition_id: str = "00000000-0000-4000-8000-000000000001",
+    latest_revision: int = 3,
+    selected_revision: int = 2,
+) -> None:
+    client.succeed(
+        client.calls[-1],
+        200,
+        {"definitions": [_summary(definition_id, latest_revision)], "next_cursor": None},
+    )
+    detail_call = client.calls[-1]
+    client.succeed(detail_call, 200, _detail(definition_id, latest_revision))
+    controller.dialog.revision_spin.setValue(selected_revision)
+    revision_call = client.calls[-1]
+    assert revision_call[0] == "detail"
+    assert revision_call[3] == (definition_id, selected_revision)
+    client.succeed(
+        revision_call,
+        200,
+        _detail(
+            definition_id,
+            selected_revision,
+            contract={
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"x": {"type": "integer"}},
+                }
+            },
+        ),
+    )
+    assert controller.dialog.run_saved_revision_button.isEnabled()
+    controller.dialog.run_saved_revision_button.click()
+    assert controller._saved_run_dialog is not None
+
+
+def test_definitions_controller_runs_the_selected_historical_revision_and_emits_workflow(
+    managed_controller: Any, tmp_path: Any
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000005"
+    _open_saved_run_dialog(client, controller, definition_id=definition_id)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    assert run_dialog.definition.revision == 2
+    assert run_dialog.contract_schema_view.toPlainText().startswith("{")
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.input_editor.setPlainText('{"x": 7}')
+
+    accepted: list[str] = []
+    controller.saved_run_accepted.connect(accepted.append)
+    run_dialog.start_button.click()
+    call = client.calls[-1]
+    assert call[0] == "saved_start"
+    assert call[2] == "token-one"
+    sent_id, sent_payload = call[3]
+    assert sent_id == definition_id
+    assert sent_payload == {
+        "client_request_id": sent_payload["client_request_id"],
+        "revision": 2,
+        "workspace_root": str(tmp_path.resolve()),
+        "input": {"x": 7},
+    }
+    assert set(sent_payload) == {"client_request_id", "revision", "workspace_root", "input"}
+    assert str(UUID(sent_payload["client_request_id"])) == sent_payload["client_request_id"]
+
+    client.succeed(
+        call,
+        202,
+        {
+            "definition_id": definition_id,
+            "revision": 2,
+            "workflow_id": "00000000-0000-4000-8000-000000000006",
+            "run_id": "run-" + "f" * 32,
+            "status": "starting",
+        },
+    )
+    assert accepted == ["00000000-0000-4000-8000-000000000006"]
+    assert controller.has_pending_saved_run is False
+
+
+def test_definitions_controller_retries_unknown_saved_start_with_frozen_request_after_token_change(
+    managed_controller: Any, tmp_path: Any
+) -> None:
+    window, client, controller = managed_controller()
+    _open_saved_run_dialog(client, controller)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.input_editor.setPlainText('{"seed": 1}')
+    run_dialog.start_button.click()
+    first = client.calls[-1]
+    first_payload = first[3][1]
+    client.fail(first, 0, "timeout")
+    assert controller.has_pending_saved_run
+    assert run_dialog.retry_button.isVisible()
+
+    window._control_token = "token-two"
+    controller.notify_readiness_changed()
+    run_dialog.retry_button.click()
+    retry = client.calls[-1]
+    assert retry[0] == "saved_start"
+    assert retry[2] == "token-two"
+    assert retry[3] == first[3]
+    assert retry[3][1] == first_payload
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (409, "workflow_needs_reconciliation"),
+        (503, "workflow_worker_not_ready"),
+        (500, "http_error"),
+    ],
+)
+def test_definitions_controller_keeps_unknown_saved_run_outcome_for_same_request_retry(
+    managed_controller: Any, tmp_path: Any, status: int, code: str
+) -> None:
+    _window, client, controller = managed_controller()
+    _open_saved_run_dialog(client, controller)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.start_button.click()
+    original = client.calls[-1]
+    client.fail(original, status, code)
+    assert controller.has_pending_saved_run
+    assert run_dialog.retry_button.isVisible()
+    assert run_dialog.start_button.isEnabled() is False
+
+    run_dialog.retry_button.click()
+    retry = client.calls[-1]
+    assert retry[0] == "saved_start"
+    assert retry[3] == original[3]
+
+
+def test_definitions_controller_definite_validation_failure_allows_corrected_new_request(
+    managed_controller: Any, tmp_path: Any
+) -> None:
+    _window, client, controller = managed_controller()
+    _open_saved_run_dialog(client, controller)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.start_button.click()
+    first = client.calls[-1]
+    client.fail(first, 400, "workflow_input_invalid")
+    assert not controller.has_pending_saved_run
+    assert run_dialog.input_editor.isReadOnly() is False
+
+    run_dialog.input_editor.setPlainText('{"corrected": true}')
+    run_dialog.start_button.click()
+    second = client.calls[-1]
+    assert second[0] == "saved_start"
+    assert second[3][1]["client_request_id"] != first[3][1]["client_request_id"]
+    assert second[3][1]["input"] == {"corrected": True}
+
+
+def test_definitions_controller_mismatched_accepted_response_remains_unknown(
+    managed_controller: Any, tmp_path: Any
+) -> None:
+    _window, client, controller = managed_controller()
+    _open_saved_run_dialog(client, controller)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.start_button.click()
+    call = client.calls[-1]
+    client.succeed(
+        call,
+        202,
+        {
+            "definition_id": call[3][0],
+            "revision": 3,
+            "workflow_id": "00000000-0000-4000-8000-000000000006",
+            "run_id": "run-" + "f" * 32,
+            "status": "starting",
+        },
+    )
+    assert controller.has_pending_saved_run
+    assert run_dialog.retry_button.isVisible()
+
+
+def test_definitions_controller_preserves_inflight_saved_run_when_normally_closed(
+    managed_controller: Any, tmp_path: Any
+) -> None:
+    _window, client, controller = managed_controller()
+    _open_saved_run_dialog(client, controller)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.start_button.click()
+    call = client.calls[-1]
+
+    controller.close()
+
+    assert controller.is_open
+    assert run_dialog.isVisible()
+    assert call[1] not in client.aborted
+
+
+def test_definitions_controller_requires_explicit_confirmation_to_discard_unknown_saved_run(
+    managed_controller: Any,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _window, client, controller = managed_controller()
+    _open_saved_run_dialog(client, controller)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.start_button.click()
+    call = client.calls[-1]
+    client.fail(call, 0, "timeout")
+    assert controller.has_pending_saved_run
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.No,
+    )
+    run_dialog.close_button.click()
+    assert controller.has_pending_saved_run
+    assert run_dialog.isVisible()
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    run_dialog.close_button.click()
+    assert not controller.has_pending_saved_run
+    assert controller._saved_run_dialog is None

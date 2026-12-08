@@ -5,6 +5,8 @@
 - **対象:** 既存Workflow管理画面から開く保存定義一覧・revision参照・YAML/contract編集・validate/create/update。
 - **範囲外:** saved run start、graphical editor、execution graphの変更、I6の他MCP parity、I7統合/実機受入。
 
+I3-Aの後続sliceとして、保存済みrevisionのrun startとrun管理画面への接続を[I3-B実装・受入記録](D8-I3B-saved-run-start.md)に記録した。I3-BはI3-Aのdefinition editing機能を変更せず、D8 formal designは引き続きDRAFTである。
+
 ## 1. 画面と編集モデル
 
 既存`WorkflowManagementDialog`に「Saved definitions」入口を追加し、専用のnonmodal `WorkflowDefinitionsDialog`とcontrollerを開く。画面は左右`QSplitter`で、一覧側にdocument name、latest revision、definition ID、更新時刻、手動更新、cursorによるLoad more、New definitionを置く。詳細側はID、latest/selected revision、readonly metadata、ETag（画面外で保持）、max live Codex jobs、YAML source、optional contract JSONを表示・編集する。revision selectorで過去revisionを参照し、過去revisionはreadonly。更新draftは最新revisionを基準にする。
@@ -31,7 +33,7 @@ I2-Dに隣接して次の2件もfocused回帰とともに修正した。極端�
 
 ## 4. 残件
 
-- **I3-B:** saved run start（revision固定、input JSON、workspace、idempotency）とrun画面連携。
+- **I3-B:** [saved run start](D8-I3B-saved-run-start.md)はfocused verification済み。manual GUI dogfoodはI7に残る。
 - **I4:** graphical editor、構造を損失しないscope/property表現とround-trip。
 - **I5:** execution graph/iteration/tree/drilldown UIとI2-D schema 2 opt-in。
 - **I6/I7:** 他MCP tool不足の確認、統合・限定実機受入。
@@ -41,5 +43,6 @@ I2-Dに隣接して次の2件もfocused回帰とともに修正した。極端�
 ## 5. 参照
 
 - [D8-I0初期設計](D8-I0-gui-mcp-management.md)
+- [I3-B saved run start](D8-I3B-saved-run-start.md)
 - [I2-D execution evidence API](D8-I2D-execution-projection-api.md)
 - [Workflow定義API](../../../tests/test_workflow_definition_api.py)
