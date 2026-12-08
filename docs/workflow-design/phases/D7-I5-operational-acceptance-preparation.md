@@ -1,6 +1,6 @@
 # D7-I5-A: 実機受入準備と統合前回帰
 
-- **状態:** I5-A準備・統合前回帰を記録。実Agent/production Workflow runは未実施。D7 formal designはDRAFTのまま。
+- **状態:** I5-A準備・統合前回帰とI5-Bの事前手順を記録。I5-Bの単一実機batchは [別証跡](D7-I5-operational-acceptance-evidence.md) に記録済みで、限定scopeは受入済み。D7 formal designはDRAFTのまま。
 - **base:** 46d76b439152c14b2e525c5487a7a162e7e8d675 (codex/workflow-d7-i0-i1-composition)
 - **recipe:** [D7-I4 multi-issue Git recipe](d7-i4-multi-issue-git-recipe/README.md)
 - **fixture seed/input/helper:** [D7-I5 acceptance recipe](d7-i5-acceptance-recipe/README.md), [input template](d7-i5-acceptance-recipe/input-template.json), [operator helper](../../../scripts/d7_i5_acceptance.ps1)
@@ -54,7 +54,9 @@ The Temp plan contains preallocated child/root definition mutation IDs and a uni
 
 An unused partial workspace D:/CodexBridge-WorkflowTests/d7i5-cc558966 remains from initial seed tuning; it is not in the run plan and will not be used by I5-B. The active fixture is only d7i5-665658d4.
 
-## I5-B operator acceptance
+## I5-B operator acceptance procedure (completed once)
+
+以下はI5-Bに先立つoperator手順の記録であり、再実行しない。実行済みrun、read-only確認、独立fixture testの結果は[I5-B operational evidence](D7-I5-operational-acceptance-evidence.md)を参照。
 
 1. Confirm the ChatGPT-reviewed feature branch and exact SHA. Do not infer the running code SHA from its PID.
 2. Through the normal Console shutdown, stop Bridge and its Workflow workers; confirm no old worker remains. Switch the checkout to the reviewed feature SHA and start Console/Bridge by the usual method. Do not force-kill.
@@ -65,7 +67,7 @@ An unused partial workspace D:/CodexBridge-WorkflowTests/d7i5-cc558966 remains f
 7. For that one root run, check its two child DBOS states, two child receipts, root-projected Agent dispatch records, terminal and worker-entry completion/exit, projected and raw request states, and business result from canonical records/GET. The UI result route returns the business result object directly; an MCP tool envelope, if used separately, carries that value under `result`.
 8. After the single batch is terminal, the operator independently runs `python -B -m unittest discover -s tests`, compares test hashes, checks the two-commit parent chain and exact paths, reads the local bare `refs/heads/main`, and confirms clean status.
 
-Expected outcome is two accepted Issues, two local commits in order, the final bare remote ref at the second commit, all fixture tests passing and both test hashes unchanged. These are I5-B criteria, not I5-A results. Do not treat Agent self-report as independent test evidence. GitHub/other external remotes, credential helpers and hooks are outside the fixture acceptance. Do not repair or delete an uncertain run.
+The one I5-B run met the recorded limited acceptance criteria: two accepted Issues, two local commits in order, the final bare remote ref at the second commit, all fixture tests passing and both test hashes unchanged. The exact outcome is in the linked evidence. Do not treat Agent self-report as independent test evidence. GitHub/other external remotes, credential helpers and hooks remain outside the acceptance. Do not repair or delete an uncertain run.
 
 ## Integrated regression
 

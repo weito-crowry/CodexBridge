@@ -1,6 +1,6 @@
 # D7-I0: 複数IssueのWorkflow集約とGit連携（DRAFT）
 
-- **文書状態:** D7 formal design DRAFT。I0–I3-C3に加え、I4のmulti-issue Agent+Git参照recipeと隔離縦断を記録する。I5実機受入は未実施。
+- **文書状態:** D7 formal design DRAFT。I0–I4の設計・隔離実証に加え、I5-A準備/回帰とI5-Bの単一batch限定実機受入を記録する。今回の限定operational scopeは受入済みであり、formal D7 design全体や一般的なrolloutの承認ではない。
 - **基点:** `b67441b5102a0c348028754e6341e643561cfa86`（P5-B document PR #246 merge後のdev）
 - **前提:** [基本仕様](../requirements.md)、[現行実装とターゲット構成](../architecture.md)、D4/D5の単一Issue相当recipe、D6のpinned child Workflow契約。
 - **I1証跡・recipe:** [D7-I1 pure composition](d7-i1-multi-issue-pure-recipe/README.md)
@@ -13,6 +13,7 @@
 - **I3-C3証跡:** [D6 v3 ordinary push runtimeとcrash/recovery](D7-I3C3-push-runtime.md)
 - **I4 recipe/evidence:** [multi-issue Agent+Git参照recipe](d7-i4-multi-issue-git-recipe/README.md) / [isolated acceptance](d7-i4-multi-issue-git-recipe/acceptance-evidence.md)
 - **I5-A preparation/evidence:** [実機受入準備・統合前回帰](D7-I5-operational-acceptance-preparation.md)
+- **I5-B operational evidence:** [実機限定受入証跡](D7-I5-operational-acceptance-evidence.md)
 
 ## 1. 目的と境界
 
@@ -54,19 +55,20 @@ I1ではroot結果projectionを`do`末尾のpure `set`で作り、`output`はそ
 
 ## 3. D7実装スライス
 
-| Slice | 目的と受入範囲 |
-| --- | --- |
-| **I0** | 本文書に参照recipeのwire、input/output契約、状態/stop/replay意味、D7 slice境界を記録する。 |
-| **I1** | pure fixture verdictによるroot For + pinned child Repeat-Until compositionを隔離実証する。Agent/CodexとGit mutationは使わない。[I1 README/evidence](d7-i1-multi-issue-pure-recipe/README.md)参照。 |
-| **I2** | D5-I5の単一Issue repair loopをpinned childとして抽出し、既存D4/D5 Agent wireを隔離fake providerで確認する。[I2 recipe/evidence](d7-i2-multi-issue-agent-recipe/README.md)。 |
-| **I3-A** | Workflow向けgeneric Git read-only observation primitiveとDTOを作り、D6 v3/DBOS接続点を設計記録する。[I3-A evidence](D7-I3A-git-observation.md)。Workflow runtimeにはまだ接続しない。 |
-| **I3-B** | `codexbridge-git` observe wireをverified D6 v3 root/childへ限定接続し、node/iteration identityを含む既存DBOS durable step/checkpointで観測結果を固定する。新schema/ledgerは要件が判明した場合だけ検討する。[I3-B evidence](D7-I3B-git-runtime.md)。 |
-| **I3-C1** | 現在のindexに明示stageされた内容をlocal commit candidateへprepareし、同一candidateをbranch ref CASでapplyする汎用primitiveとdurable実行契約を設計・隔離実証する。[I3-C1 evidence](D7-I3C1-local-commit.md)。Workflow runtimeへは接続しない。 |
-| **I3-C2-A** | `inspect_index` / `commit_staged`をverified D6 v3 root/child nodeへ接続し、prepare/applyを別々のdurable DBOS stepとして隔離fixtureでcrash/recovery検証する。[I3-C2-A evidence](D7-I3C2A-commit-runtime.md)。 |
-| **I3-C2-B** | `stage_paths`をD6 v3 root/childへ接続し、既存indexを上書きせず、prepare/applyを別durable stepとして検証する。[I3-C2-B evidence](D7-I3C2B-stage-runtime.md)。 |
-| **I3-C3** | 通常(nonforce) pushを明示wireでD6 v3 root/childへ接続し、期待remote OID、prepare/apply DBOS checkpoint、応答喪失後のexact ref readbackを隔離実証する。[I3-C3 evidence](D7-I3C3-push-runtime.md)。厳密なremote CASは提供しない。 |
-| **I4** | I2 repair childとI3 Git observe/stage/commit/pushを合成する参照recipeを追加し、accepted batchとUNKNOWN stopをTemp Git repository/local bare remoteおよびfake providerで隔離縦断する。[I4 recipe/evidence](d7-i4-multi-issue-git-recipe/README.md)参照。 |
-| **I5** | 合意した限定scopeの実機受入とcloseout。 |
+| Slice | 状態 | 実施範囲と受入境界 |
+| --- | --- | --- |
+| **I0** | 文書化済み / formal DRAFT | 参照recipeのwire、input/output、state/stop/replay、slice境界を記録。formal D7 design全体の承認ではない。 |
+| **I1** | isolated scope受入済み | Pure fixture verdictによるroot For + pinned child Repeat-Until、集計・stop/replayを検証。実AgentとGit mutationなし。[I1 evidence](d7-i1-multi-issue-pure-recipe/README.md)。 |
+| **I2** | isolated scope受入済み | D5単一Issue repair loopとD4/D5 Agent wireをfake providerで検証。実Agent、独立test実行、Git証跡の検証ではない。[I2 evidence](d7-i2-multi-issue-agent-recipe/README.md)。 |
+| **I3-A** | primitive/wire受入済み | Generic read-only Git observation DTOとprimitiveをTemp repositoryで検証。Workflow runtimeには未接続。[I3-A evidence](D7-I3A-git-observation.md)。 |
+| **I3-B** | isolated scope受入済み | Observe wireをverified D6 v3 root/childへ接続し、DBOS durable step/checkpoint replayを検証。実運用Git/APIなし。[I3-B evidence](D7-I3B-git-runtime.md)。 |
+| **I3-C1** | isolated scope受入済み | Explicitly staged indexからlocal commit candidate prepareとbranch ref CAS applyを検証。C1時点ではWorkflow runtime未接続。[I3-C1 evidence](D7-I3C1-local-commit.md)。 |
+| **I3-C2-A** | isolated scope受入済み | `inspect_index` / `commit_staged`をverified D6 v3 root/childへ接続し、prepare/apply分割とcrash recoveryを検証。[I3-C2-A evidence](D7-I3C2A-commit-runtime.md)。 |
+| **I3-C2-B** | isolated scope受入済み | `stage_paths`から`commit_staged`を接続し、既存index保護とapply前crash recoveryを検証。[I3-C2-B evidence](D7-I3C2B-stage-runtime.md)。 |
+| **I3-C3** | isolated scope受入済み | Explicit ordinary nonforce pushとcheckpoint前crash recoveryをTemp local bare remoteで検証。厳密remote CASなし。[I3-C3 evidence](D7-I3C3-push-runtime.md)。 |
+| **I4** | isolated scope受入済み | Fake provider・固定fixture verification・read-only Git review・local bare remoteでmulti-issue accepted/UNKNOWN stopを検証。実Agent/外部remoteなし。[I4 evidence](d7-i4-multi-issue-git-recipe/acceptance-evidence.md)。 |
+| **I5-A** | 準備/回帰記録済み | Full suiteはexit 1。failure-only serialは15 pass・4既知Console failでexit 1、parallelと`PYTHONPATH`原因は未分離。[I5-A evidence](D7-I5-operational-acceptance-preparation.md)。 |
+| **I5-B** | 今回の限定operational scope受入済み | 一度のsaved batchで実Agent、2 Issue accepted、independent unittest 4/4、exact commit chainとlocal bare remote readbackを確認。一般rollout/外部remote/formal design全体の承認ではない。[I5-B evidence](D7-I5-operational-acceptance-evidence.md)。 |
 
 全sliceで新しいgeneric DBOS mechanism、schema migration、Issue専用core node、固定business判定を先取りしない。既存機能で実現できない場合は既存runtimeと失敗境界を特定し、必要な最小修正を別レビュー可能な変更として提案する。
 
@@ -74,4 +76,10 @@ I1ではroot結果projectionを`do`末尾のpure `set`で作り、`output`はそ
 
 I1はchildを先に固定revisionとして登録し、rootがその正確なdefinition ID/revisionを呼ぶ構成を検証した。2 Issue all-accepted（A: NG→OK、B: OK）、REJECTED/UNKNOWNでのsuffix停止、重複ID・短いfixtureのpreflight、output/receipt/variable scope、same-request replay、およびcompleted native runの代表recoverをTemp隔離stateで確認した。テストと結果の詳細は[I1 evidence](d7-i1-multi-issue-pure-recipe/README.md)に記録する。
 
-I1では実Agent/Codex、実Git連携・mutation、GitHub Issue API、実運用Bridge/worker/state、production POST/GETを使っていない。I2はD5 Agent wireとtyped child receiptsをfake providerで確認しただけで、test commandやGit diffを実行していない。I3-Aのread-only primitiveは[I3-A evidence](D7-I3A-git-observation.md)、verified D6 v3 runtime接続・DBOS checkpoint replayは[I3-B evidence](D7-I3B-git-runtime.md)に記録した。I3-Bも隔離native Git fixtureとfake-free D6 runtimeに限り、実運用Git、Agent/Codex、production API/stateは使っていない。I3-C1ではTemp fixture内だけでlocal candidate prepare/ref CASを実証し、I3-C2-Aではroot `inspect_index`からchild `commit_staged`へつなぐ隔離native crash/recoveryを実証した。I3-C2-Bではroot `inspect_index`からchild `stage_paths`、続いて`commit_staged`へ接続し、Git Temp fixture内で明示stageとDBOS apply前crash/recoveryを実証した。I3-C3ではTemp local bare remoteだけを使い、rootからpinned childの`push_commit`へ接続して通常push後・apply checkpoint前crashをrecoverし、exact remote refのreadbackと同一candidateのalready-appliedを実証した。I4ではI2のD5 Agent wireとGit observe/stage/local commit/ordinary pushを一つの参照recipeに合成し、fake provider・固定fixture verification・read-only Git review・Temp bare remoteで2 Issue accepted batchとunauthorized-path stopを確認した。I4は実Agent/Codex、実運用repository/remote、GitHub API、production API/stateを使っていない。[I4 evidence](d7-i4-multi-issue-git-recipe/acceptance-evidence.md)に結果と未確定範囲を記録する。I5の限定実機受入は未実施で、formal D7 design statusはDRAFTのままとする。
+I1では実Agent/Codex、実Git連携・mutation、GitHub Issue API、実運用Bridge/worker/state、production POST/GETを使っていない。I2はD5 Agent wireとtyped child receiptsをfake providerで確認しただけで、test commandやGit diffを実行していない。I3-Aのread-only primitiveは[I3-A evidence](D7-I3A-git-observation.md)、verified D6 v3 runtime接続・DBOS checkpoint replayは[I3-B evidence](D7-I3B-git-runtime.md)に記録した。I3-Bも隔離native Git fixtureとfake-free D6 runtimeに限り、実運用Git、Agent/Codex、production API/stateは使っていない。I3-C1ではTemp fixture内だけでlocal candidate prepare/ref CASを実証し、I3-C2-Aではroot `inspect_index`からchild `commit_staged`へつなぐ隔離native crash/recoveryを実証した。I3-C2-Bではroot `inspect_index`からchild `stage_paths`、続いて`commit_staged`へ接続し、Git Temp fixture内で明示stageとDBOS apply前crash/recoveryを実証した。I3-C3ではTemp local bare remoteだけを使い、rootからpinned childの`push_commit`へ接続して通常push後・apply checkpoint前crashをrecoverし、exact remote refのreadbackと同一candidateのalready-appliedを実証した。I4ではI2のD5 Agent wireとGit observe/stage/local commit/ordinary pushを一つの参照recipeに合成し、fake provider・固定fixture verification・read-only Git review・Temp bare remoteで2 Issue accepted batchとunauthorized-path stopを確認した。[I4 evidence](d7-i4-multi-issue-git-recipe/acceptance-evidence.md)を参照。I5-Bでは保存済みroot/child revisionから一度だけ実行した2 Issue batchがbusiness `ACCEPTED`となり、2 child receipt、6 successful Agent invocations、独立4-test pass、二段commit chain、local bare remoteの最終refを確認した。詳細と境界は[I5-B evidence](D7-I5-operational-acceptance-evidence.md)に記録する。この受入は一回の正常系と専用fixtureに限り、外部remote/credentials/hooks/GitHub、一般rollout、formal D7 design全体を承認しない。
+
+### I5-B受入と残る制約
+
+I5-Bの受入対象は、記録したcode SHAでの単一operator-run batchである。raw requestとauthoritative projectionはともに`succeeded`、workerは`completed`/exit 0、DBOS rootと2 childは`SUCCESS`、business resultは2 Issue各1 attemptの`ACCEPTED`だった。I5-A full suiteは5,052件収集、5,006 passed・19 failed・27 skippedでexit 1。failure-only serial実行は19件中15 passed・4 failed・0 skipped、exit 1であり、4件は既知Console failuresだった。並列条件とchild process用`PYTHONPATH`が同時に変わったため、元のfailure群のxdist固有原因は未確定。既存module-size 46件はbaselineのままである。
+
+I4 child sourceは63,737 bytesで64 KiB上限に近い。外部remote/credential helper/hooks/GitHubは未検証で、通常nonforce pushは厳密remote CASを提供しない。#242 definition list GET timeout、#243の他のraw v3状態、#221の歴史的readiness原因、#245 v3 tasks/task-events APIは別のopen課題として継続する。I5-Bのterminal同期観測は当該runのみであり、#243全体の完了ではない。P3-C readiness/GET高速化は保留、D8 UI/MCPは未実施。D7 formal design statusは引き続きDRAFTである。
