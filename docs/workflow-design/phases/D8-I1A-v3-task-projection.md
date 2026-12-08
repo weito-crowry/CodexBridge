@@ -50,9 +50,13 @@ read-only digest比較を全state fileへ広げた途中の一回でchild ledger
 - read-only GETはreservation、migration、DB write、worker start/recovery、repair、再実行を起こさない。I1-AはGUI editor、definition MCP graph parity、#221/#242/#243を変更しない。
 - formal D8承認、D7全体受入、production rollout、Issue #245 closeを意味しない。
 
-## 5. 次slice
+## 5. I1-Bと次slice
 
-I1-Bでは`definition_mcp.py::workflow_graph_get`とHTTP definition graph GETのD6対応差を個別に解消し、tool/API単位でpermission、error、capとrevision parityを確認する。I2はrun/child/iteration/node identityとAgent/Git証跡のprojectionを別設計する。
+I1-Bでは`definition_mcp.py::workflow_graph_get`とHTTP definition graph GETのD6対応差を解消し、tool/API単位でpermission、error、capとrevision parityを確認した。詳細は[I1-B実装・受入記録](D8-I1B-definition-graph-parity.md)を参照する。次のI2ではrun/child/iteration/node identityとAgent/Git証跡のprojectionを別設計する。
+
+## 6. I1-B実施時のv2互換修正
+
+I1-AのGitHub reviewで指摘されたstrict v2互換をI1-Bと同時に修正した。strict v2のtasks/eventsは従来どおり`coverage_reason=workflow_not_confirmed`を返し、inspection由来の`reason_code` metadataは維持する。strict v3のreasonとlegacyの結果は変更していない。tasks/eventsそれぞれでnon-nullの`strict_execution_uncertain`を与える回帰testを追加し、2件ともpassした。変更・検証の全記録は[I1-B実装・受入記録](D8-I1B-definition-graph-parity.md)を参照する。
 
 ## 参照
 

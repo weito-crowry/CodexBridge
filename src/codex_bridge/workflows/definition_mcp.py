@@ -10,11 +10,15 @@ from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from ..config import BridgeConfig
-from .definition_api import _revision_detail_json, _revision_metadata, _summary_json
+from .definition_api import (
+    _project_definition_graph,
+    _revision_detail_json,
+    _revision_metadata,
+    _summary_json,
+)
 from .definition_contract import (
     CONTRACT_MISSING,
     compile_definition_contract,
-    compiled_contract_for_revision,
     validate_definition_source,
 )
 from .definitions import (
@@ -24,13 +28,11 @@ from .definitions import (
     DefinitionNotFound,
     DefinitionPreconditionFailed,
     DefinitionRepositoryUnavailable,
-    DefinitionRevision,
     WorkflowContractInvalid,
     WorkflowContractRequired,
     WorkflowContractUnavailable,
     WorkflowDefinitionRepository,
 )
-from .graph import project_workflow_graph
 
 _MAX_DEFINITION_RESPONSE_BYTES = 256 * 1024
 _CONTRACT_ARGUMENT_FIELD: Any = Field(default_factory=lambda: CONTRACT_MISSING)
@@ -131,18 +133,17 @@ def register_workflow_definition_tools(
                 return {"error": "invalid_revision"}
             assert repository is not None
             try:
-
-                def project() -> tuple[DefinitionRevision, dict[str, Any]]:
-                    saved = repository.get(definition_id, revision)
-                    graph = project_workflow_graph(
-                        saved.definition,
-                        codex_job_live=True,
-                        max_live_codex_jobs=saved.max_live_codex_jobs,
-                        strict_contract=compiled_contract_for_revision(saved),
-                    )
-                    return saved, graph
-
-                saved, graph = await asyncio.to_thread(project)
+                enable_d6 = (
+                    config.workflow_strict_child_workflows_enabled
+                    and config.workflow_strict_runtime_enabled
+                )
+                saved, graph = await asyncio.to_thread(
+                    _project_definition_graph,
+                    repository,
+                    definition_id,
+                    revision,
+                    enable_d6=enable_d6,
+                )
                 response = {
                     "definition_id": saved.definition_id,
                     "revision": saved.revision,

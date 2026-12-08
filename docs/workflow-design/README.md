@@ -13,7 +13,7 @@
 - **D6-I5-C1** では、D6用のprivate saved-definition経路、明示的requests v1→v2 migration、graph-bound root manifest v3とreadonly reservation verificationを実装し、隔離stateで検証しました。migrationの運用実行、public save/start、worker/admission/status projectionはC2以降であり、実運用では未使用です。[I5-C1 evidence](phases/D6-I5C1-reservation-and-storage.md) を参照してください。
 - **D6-I5-C2** では、明示opt-inのproduction execution pathとtemp stateのAPI-to-worker縦断を検証します。全体pytest・計測条件・結果は [I5-C2 evidence](phases/D6-I5C2-production-integration.md) を参照してください。運用migration/Bridge変更/実Agentは本工程の対象外です。
 - 現行実装と将来案の差分は [architecture.md](architecture.md) に記載します。
-- **D8** はformal design **DRAFT**です。I0の初期設計文書と、今回承認されたI1-Aの#245 v3 tasks/task-events read-only projectionを実装・focused検証済みです。I1-B definition graph HTTP/MCP parityとI2実行証跡拡充は未着手で、その他のD8製品実装は未承認です。[D8-I0初期設計](phases/D8-I0-gui-mcp-management.md)と[I1-A実装・受入記録](phases/D8-I1A-v3-task-projection.md)を参照してください。
+- **D8** はformal design **DRAFT**です。I0の初期設計、I1-Aの#245 v3 tasks/task-events read-only projectionとレビュー後のv2互換修正、I1-Bのdefinition graph HTTP/MCP parityを限定scopeで実装・focused検証済みです。I2実行証跡拡充とその他のD8製品実装は未着手です。[D8-I0初期設計](phases/D8-I0-gui-mcp-management.md)、[I1-A実装・受入記録](phases/D8-I1A-v3-task-projection.md)、[I1-B実装・受入記録](phases/D8-I1B-definition-graph-parity.md)を参照してください。
 
 ## Workflow性能改善の完了範囲
 
@@ -31,8 +31,9 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 | [現行実装とターゲット構成](architecture.md) | 現状記録 / 将来構成案 | OWS、DBOS、保存定義、request ledger、MCP、Consoleの現状と拡張境界 |
 | [Workflow性能改善 P0–P5B](phases/workflow-perf-P5B-operational-acceptance.md) | #241 close済み（限定scope）。関連open issueは個別追跡 | 計測、限定改善、P5-A総合テストとP5-B実運用限定受入の入口。formal D1–D7設計承認を意味しない |
 | [D7-I0: 複数Issue Workflow集約とGit連携](phases/D7-multi-issue-git-aggregation.md) | DRAFT（I0–I4隔離実証、I5-A準備/回帰、I5-B限定実機scope受入） | ordered batch contract、pinned single-Issue child、D6 v3 Git integrationとI4参照recipe。formal D7 design/一般rolloutの承認ではない |
-| [D8-I0: Workflow GUI管理・実行表示とMCP拡充](phases/D8-I0-gui-mcp-management.md) | DRAFT（初期設計。I1-Aの実装状態を追記） | GUI定義編集と実行graph、D6 v3 read-only projection、MCP/HTTP parityの初期境界 |
-| [D8-I1-A: v3 tasks/task-events read-only projection](phases/D8-I1A-v3-task-projection.md) | 限定scopeを実装・focused検証済み。D8 formal designはDRAFT | pinned root graphからのpartial tasks、空events cursor、tamper時のunavailable、既存制約とfocused test記録 |
+| [D8-I0: Workflow GUI管理・実行表示とMCP拡充](phases/D8-I0-gui-mcp-management.md) | DRAFT（初期設計。I1-A/I1-Bの限定実装状態を追記） | GUI定義編集と実行graph、D6 v3 read-only projection、MCP/HTTP parityの初期境界 |
+| [D8-I1-A: v3 tasks/task-events read-only projection](phases/D8-I1A-v3-task-projection.md) | 限定scopeを実装・focused検証済み。D8 formal designはDRAFT | pinned root graphからのpartial tasks、空events cursor、tamper時のunavailable、v2 coverage理由の互換修正 |
+| [D8-I1-B: definition graph HTTP/MCP parity](phases/D8-I1B-definition-graph-parity.md) | 限定scopeを実装・focused検証済み。D8 formal designはDRAFT | 既存projectorの共通化、D6 capability/flag経路、exact/latest revisionとadapter契約の照合 |
 | [D7-I1 pure recipe/evidence](phases/d7-i1-multi-issue-pure-recipe/README.md) | I1 isolated scope tested | root/child YAML/contracts、samples、native DBOS testと受入範囲 |
 | [D7-I3-B Git runtime evidence](phases/D7-I3B-git-runtime.md) | I3-B isolated scope tested | verified D6 v3 root/child Git observation、DBOS durable-step replay、制約と未実施範囲 |
 | [D7-I3-C1 local commit evidence](phases/D7-I3C1-local-commit.md) | I3-C1 isolated scope tested | staged-index fingerprint、unreachable candidate prepare、exact candidate/ref CAS applyと再適用reconciliation。runtime/stage/pushなし |

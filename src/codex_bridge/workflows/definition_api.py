@@ -446,29 +446,13 @@ def create_workflow_definition_routes(
             )
             definition_id = request.path_params["definition_id"]
 
-            def project() -> tuple[DefinitionRevision, dict[str, Any]]:
-                revision = _definition_getter(repository, enable_d6)(definition_id, revision_number)
-                strict_contract = compiled_contract_for_revision(revision)
-                if enable_d6 and _supports_d6(repository) and _revision_contains_d6_call(revision):
-                    if strict_contract is None:
-                        raise WorkflowContractUnavailable(
-                            "workflow contract storage is unavailable"
-                        )
-                    graph = _project_workflow_graph_for_d6(
-                        revision.definition,
-                        max_live_codex_jobs=revision.max_live_codex_jobs,
-                        strict_contract=strict_contract,
-                    )
-                else:
-                    graph = project_workflow_graph(
-                        revision.definition,
-                        codex_job_live=True,
-                        max_live_codex_jobs=revision.max_live_codex_jobs,
-                        strict_contract=strict_contract,
-                    )
-                return revision, graph
-
-            revision, graph = await asyncio.to_thread(project)
+            revision, graph = await asyncio.to_thread(
+                _project_definition_graph,
+                repository,
+                definition_id,
+                revision_number,
+                enable_d6=enable_d6,
+            )
             return _bounded_json_response(
                 {
                     "definition_id": revision.definition_id,
@@ -540,6 +524,33 @@ def _definition_getter(
     if enable_d6 and callable(getter):
         return cast(Callable[..., DefinitionRevision], getter)
     return repository.get
+
+
+def _project_definition_graph(
+    repository: WorkflowDefinitionRepository,
+    definition_id: str,
+    revision_number: int | None,
+    *,
+    enable_d6: bool,
+) -> tuple[DefinitionRevision, dict[str, Any]]:
+    revision = _definition_getter(repository, enable_d6)(definition_id, revision_number)
+    strict_contract = compiled_contract_for_revision(revision)
+    if enable_d6 and _supports_d6(repository) and _revision_contains_d6_call(revision):
+        if strict_contract is None:
+            raise WorkflowContractUnavailable("workflow contract storage is unavailable")
+        graph = _project_workflow_graph_for_d6(
+            revision.definition,
+            max_live_codex_jobs=revision.max_live_codex_jobs,
+            strict_contract=strict_contract,
+        )
+    else:
+        graph = project_workflow_graph(
+            revision.definition,
+            codex_job_live=True,
+            max_live_codex_jobs=revision.max_live_codex_jobs,
+            strict_contract=strict_contract,
+        )
+    return revision, graph
 
 
 def _definition_revision_for_etag(

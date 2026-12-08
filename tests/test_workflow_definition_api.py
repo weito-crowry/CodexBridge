@@ -445,12 +445,22 @@ async def test_http_get_preserves_database_and_classifies_corruption_and_large_r
         detail = await client.get(f"{_BASE}/{created.json()['definition_id']}", headers=_auth())
         assert detail.status_code == 200
         assert database.read_bytes() == original_bytes
+        graph = await client.get(
+            f"{_BASE}/{created.json()['definition_id']}/graph", headers=_auth()
+        )
+        assert graph.status_code == 200
+        assert database.read_bytes() == original_bytes
 
         monkeypatch.setattr(api_module, "_MAX_HTTP_RESPONSE_BYTES", 1)
         oversized = await client.get(f"{_BASE}/{created.json()['definition_id']}", headers=_auth())
+        oversized_graph = await client.get(
+            f"{_BASE}/{created.json()['definition_id']}/graph", headers=_auth()
+        )
 
     assert oversized.status_code == 413
     assert oversized.json() == {"error": "response_too_large"}
+    assert oversized_graph.status_code == 413
+    assert oversized_graph.json() == {"error": "response_too_large"}
 
     corrupt_root = tmp_path / "corrupt"
     corrupt_root.mkdir()

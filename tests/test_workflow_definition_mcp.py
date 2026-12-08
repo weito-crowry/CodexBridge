@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -187,6 +188,9 @@ async def test_http_and_mcp_share_one_repository_for_create_get_update_history_a
                 "max_live_codex_jobs": 1,
             },
         )
+        projected_latest = await client.call_tool(
+            "workflow_graph_get", {"definition_id": definition_id}
+        )
         assert fetched.structured_content["source_yaml"] == source_one
         assert "private-shared-prompt-one" not in str(listing.structured_content)
         assert "source_yaml" not in listing.structured_content["definitions"][0]
@@ -215,11 +219,25 @@ async def test_http_and_mcp_share_one_repository_for_create_get_update_history_a
             f"{_HTTP_BASE}/{definition_id}/graph?revision=2",
             headers={"authorization": f"Bearer {_TOKEN}"},
         )
+        graph_revision_one = await client.get(
+            f"{_HTTP_BASE}/{definition_id}/graph?revision=1",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+        )
 
-    assert history.status_code == graph.status_code == mcp_created_detail.status_code == 200
+    assert (
+        history.status_code
+        == graph.status_code
+        == graph_revision_one.status_code
+        == mcp_created_detail.status_code
+        == 200
+    )
     assert history.json()["source_yaml"] == source_two
     assert mcp_created_detail.json()["revision"] == 1
     assert graph.json()["revision"] == 2
+    assert graph.json() == projected_latest.structured_content
+    assert graph_revision_one.json() == projected.structured_content
+    assert graph.headers["etag"] == graph.json()["etag"]
+    assert graph_revision_one.headers["etag"] == graph_revision_one.json()["etag"]
     assert "private-shared-prompt-two" in graph.text
     assert not (state_root / "requests.sqlite").exists()
     assert runtime.start_count == runtime.shutdown_count == 1
@@ -284,7 +302,224 @@ async def test_definition_mcp_reports_unavailable_and_enforces_response_limit(
         oversized = await client.call_tool(
             "workflow_definition_get", {"definition_id": created.definition_id}
         )
+        oversized_graph = await client.call_tool(
+            "workflow_graph_get", {"definition_id": created.definition_id, "revision": 1}
+        )
     assert oversized.structured_content == {"error": "response_too_large"}
+    assert oversized_graph.structured_content == {"error": "response_too_large"}
+
+
+@pytest.mark.asyncio
+async def test_definition_graph_mcp_matches_http_for_strict_revisions_and_respects_gates(
+    tmp_path,
+) -> None:
+    from codex_bridge.workflows.strict_definition_repository import (
+        StrictWorkflowDefinitionRepository,
+    )
+    from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
+    from tests import test_workflow_d6_i6_graph_api as d6_graph
+
+    state_root = tmp_path / "state"
+    store = StrictWorkflowDefinitionStore(state_root)
+    store.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=store)
+    ui_app = d6_graph._app(tmp_path, repository, enable_d6=True)
+    async with httpx.AsyncClient(
+        transport=_http_transport(ui_app), base_url="http://localhost"
+    ) as http:
+        pure_child = await http.post(
+            _HTTP_BASE,
+            headers=d6_graph._auth(),
+            json={
+                "mutation_request_id": "mcp-d6-pure-child",
+                "source_yaml": d6_graph._recipe_source("pure", "child.yaml"),
+                "max_live_codex_jobs": 1,
+                "contract": d6_graph._recipe_contract("pure", "child-contract.json"),
+            },
+        )
+        assert pure_child.status_code == 201, pure_child.text
+        pure_source = d6_graph._recipe_source(
+            "pure", "root.yaml", child_id=pure_child.json()["definition_id"]
+        )
+        pure_root = await http.post(
+            _HTTP_BASE,
+            headers=d6_graph._auth(),
+            json={
+                "mutation_request_id": "mcp-d6-pure-root",
+                "source_yaml": pure_source,
+                "max_live_codex_jobs": 1,
+                "contract": d6_graph._recipe_contract("pure", "root-contract.json"),
+            },
+        )
+        assert pure_root.status_code == 201, pure_root.text
+        pure_id = pure_root.json()["definition_id"]
+        pure_v2_source = pure_source.replace("name: d6-i6-pure-root-v1", "name: d6-i6-pure-root-v2")
+        pure_v2 = repository.update_d6(
+            definition_id=pure_id,
+            expected_revision=1,
+            mutation_request_id="mcp-d6-pure-root-revision-two",
+            source_yaml=pure_v2_source,
+            max_live_codex_jobs=1,
+            contract=d6_graph._recipe_contract("pure", "root-contract.json"),
+        )
+        assert pure_v2.revision == 2
+
+        agent_child = await http.post(
+            _HTTP_BASE,
+            headers=d6_graph._auth(),
+            json={
+                "mutation_request_id": "mcp-d6-agent-child",
+                "source_yaml": d6_graph._recipe_source("agent", "repair-child.yaml"),
+                "max_live_codex_jobs": 1,
+                "contract": d6_graph._recipe_contract("agent", "repair-child-contract.json"),
+            },
+        )
+        assert agent_child.status_code == 201, agent_child.text
+        agent_source = d6_graph._recipe_source(
+            "agent", "root.yaml", child_id=agent_child.json()["definition_id"]
+        )
+        agent_root = await http.post(
+            _HTTP_BASE,
+            headers=d6_graph._auth(),
+            json={
+                "mutation_request_id": "mcp-d6-agent-root",
+                "source_yaml": agent_source,
+                "max_live_codex_jobs": 1,
+                "contract": d6_graph._recipe_contract("agent", "root-contract.json"),
+            },
+        )
+        assert agent_root.status_code == 201, agent_root.text
+        agent_id = agent_root.json()["definition_id"]
+
+        strict_v2 = repository.create(
+            mutation_request_id="mcp-v2-static-definition",
+            source_yaml=d6_graph._recipe_source("pure", "child.yaml"),
+            max_live_codex_jobs=1,
+            contract=d6_graph._recipe_contract("pure", "child-contract.json"),
+        )
+        before_projection = d6_graph._definition_row_snapshot(state_root)
+        http_graphs = {}
+        for key, definition_id, revision in (
+            ("pure_exact", pure_id, 1),
+            ("pure_latest", pure_id, None),
+            ("agent_exact", agent_id, 1),
+            ("agent_latest", agent_id, None),
+            ("v2_exact", strict_v2.definition_id, 1),
+            ("v2_latest", strict_v2.definition_id, None),
+        ):
+            suffix = f"?revision={revision}" if revision is not None else ""
+            response = await http.get(
+                f"{d6_graph._BASE}/{definition_id}/graph{suffix}",
+                headers=d6_graph._auth(),
+            )
+            assert response.status_code == 200, response.text
+            http_graphs[key] = response.json()
+            assert response.headers["etag"] == response.json()["etag"]
+        missing_http = await http.get(
+            f"{d6_graph._BASE}/{pure_id}/graph?revision=99",
+            headers=d6_graph._auth(),
+        )
+
+    mcp_settings = replace(
+        _config(tmp_path, ("read",)),
+        workflow_strict_runtime_enabled=True,
+        workflow_strict_child_workflows_enabled=True,
+    )
+    mcp_app = create_app(
+        mcp_settings,
+        runtime_factory=lambda _: FakeRuntime(repository),
+    )
+    async with _mcp_client(mcp_app) as client:
+        mcp_graphs = {}
+        for key, definition_id, revision in (
+            ("pure_exact", pure_id, 1),
+            ("pure_latest", pure_id, None),
+            ("agent_exact", agent_id, 1),
+            ("agent_latest", agent_id, None),
+            ("v2_exact", strict_v2.definition_id, 1),
+            ("v2_latest", strict_v2.definition_id, None),
+        ):
+            arguments = {"definition_id": definition_id}
+            if revision is not None:
+                arguments["revision"] = revision
+            result = await client.call_tool("workflow_graph_get", arguments)
+            assert result.structured_content is not None
+            mcp_graphs[key] = result.structured_content
+
+        missing = await client.call_tool(
+            "workflow_graph_get", {"definition_id": pure_id, "revision": 99}
+        )
+        extra_argument = await client.call_tool(
+            "workflow_graph_get",
+            {"definition_id": pure_id, "revision": 1, "unexpected": True},
+        )
+
+    assert mcp_graphs == http_graphs
+    assert mcp_graphs["pure_exact"]["revision"] == 1
+    assert mcp_graphs["pure_latest"]["revision"] == 2
+    assert mcp_graphs["agent_exact"]["graph"]["nodes"]
+    assert mcp_graphs["v2_exact"]["contract_version"] == 1
+    assert missing_http.status_code == 404
+    assert missing_http.json() == {"error": "not_found"}
+    assert missing.structured_content == {"error": "workflow_definition_not_found"}
+    assert extra_argument.structured_content == {"error": "workflow_definition_invalid"}
+    assert d6_graph._definition_row_snapshot(state_root) == before_projection
+    assert not (state_root / "requests.sqlite").exists()
+    assert not [path for path in state_root.iterdir() if path.name.startswith("run-")]
+
+    for runtime_enabled in (True, False):
+        if runtime_enabled:
+            disabled_settings = replace(
+                mcp_settings,
+                workflow_strict_runtime_enabled=True,
+                workflow_strict_child_workflows_enabled=False,
+            )
+        else:
+            # BridgeConfig rejects child workflows without strict runtime; exercise the
+            # MCP conjunction independently after constructing a valid test config.
+            disabled_settings = replace(
+                mcp_settings,
+                workflow_strict_runtime_enabled=False,
+                workflow_strict_child_workflows_enabled=False,
+            )
+            object.__setattr__(disabled_settings, "workflow_strict_child_workflows_enabled", True)
+        disabled_app = create_app(
+            disabled_settings,
+            runtime_factory=lambda _: FakeRuntime(repository),
+        )
+        async with _mcp_client(disabled_app) as disabled_client:
+            denied = await disabled_client.call_tool(
+                "workflow_graph_get", {"definition_id": pure_id, "revision": 1}
+            )
+        assert denied.structured_content == {"error": "workflow_definition_service_unavailable"}
+
+    with sqlite3.connect(state_root / "definitions.sqlite") as connection:
+        connection.execute(
+            """
+            UPDATE workflow_definition_contracts
+            SET contract_json_canonical = contract_json_canonical || ' '
+            WHERE definition_id = ? AND revision = 1
+            """,
+            (pure_id,),
+        )
+    tampered_app = create_app(
+        mcp_settings,
+        runtime_factory=lambda _: FakeRuntime(repository),
+    )
+    async with _mcp_client(tampered_app) as client:
+        tampered = await client.call_tool(
+            "workflow_graph_get", {"definition_id": pure_id, "revision": 1}
+        )
+    async with httpx.AsyncClient(
+        transport=_http_transport(ui_app), base_url="http://localhost"
+    ) as http:
+        http_tampered = await http.get(
+            f"{d6_graph._BASE}/{pure_id}/graph?revision=1",
+            headers=d6_graph._auth(),
+        )
+    assert tampered.structured_content == {"error": "workflow_definition_service_unavailable"}
+    assert http_tampered.status_code == 503
+    assert http_tampered.json() == {"error": "repository_unavailable"}
 
 
 @pytest.mark.asyncio

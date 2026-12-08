@@ -218,6 +218,8 @@ def project_workflow_tasks(
         return _attach_snapshot_version(base, snapshot, None, ())
 
     if strict_v2 or strict_v3:
+        if strict_v2:
+            return _project_strict_static_tasks(base, snapshot, static_nodes, static_edges)
         return _project_strict_static_tasks(
             base,
             snapshot,
@@ -644,7 +646,7 @@ def project_workflow_task_events(
         _validate_static_graph(nodes, edges)
         if strict_v2 or strict_v3:
             base["coverage"] = "partial"
-            base["coverage_reason"] = projection_reason
+            base["coverage_reason"] = "workflow_not_confirmed" if strict_v2 else projection_reason
             return base
         events, latest = _read_journal(run_dir, row, {node["node_id"] for node in nodes})
     except _ProjectionIssue as issue:
