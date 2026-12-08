@@ -1,6 +1,6 @@
 # D8-I0: Workflow GUI管理・実行表示とMCP拡充（初期設計）
 
-- **文書状態:** D8のformal designは **DRAFT**。このI0は承認済み基本設計を初期設計として記録する文書作業であり、製品実装の承認ではない。製品コードへの実装は未着手・未承認。
+- **文書状態:** D8のformal designは **DRAFT**。I0は承認済み基本設計を初期設計として記録した文書作業であり、その時点では製品実装を承認していなかった。後続の承認済みI1-Aは限定scopeで実装・focused検証済み。I1-B/I2とその他のD8製品実装は未着手。
 - **調査基点:** `dev` / `a358177c21f87d2b989750be14670ddb7e5911ee`。
 - **前提:** [Workflow基本仕様 v0.2](../requirements.md)、[現行実装とターゲット構成](../architecture.md)、現行HTTP/MCP/Consoleの公開契約。
 - **課題:** [#245: D6 v3 Workflowのtasks/task-events read-only projection対応](https://github.com/weito-crowry/CodexBridge/issues/245)。#221/#242/#243は既存のopen課題として扱い、本書では状態を変更しない。
@@ -61,8 +61,9 @@ D8では既存の保存定義・Workflow実行・read-only状態取得を土台�
 
 | Slice | 境界 | 受入の中心 |
 | --- | --- | --- |
-| I0 | 現状棚卸しと初期設計。本書と索引の更新のみ | 文書リンク・scope・statusが一致し、D8 formal DRAFT / 実装未着手を保つ |
-| I1 | #245のv3 read-only参照とHTTP/MCP definition graph parity | valid v3のpartial/coverage reason、tamper検出、legacy/v2互換、HTTP/MCP graph差分 |
+| I0 | 現状棚卸しと初期設計。本書と索引の更新のみ | 完了。D8 formal DRAFTと実装境界を記録 |
+| I1-A | #245のv3 tasks/task-events read-only projection | [I1-A実装・受入記録](D8-I1A-v3-task-projection.md)。限定scopeを実装・focused検証済み |
+| I1-B | HTTP/MCP definition graph parity | 未着手。I1-Aとは別slice |
 | I2 | node/iteration/parent-child/Agent/Git実行証跡projection | identity、欠落理由、pagination、証跡sourceを検証。必要な場合だけ最小durable evidenceを設計 |
 | I3 | definition管理GUI | list/revision/YAML/contract/validate/create/update/saved start、ETag競合、未知項目保持 |
 | I4 | graphical editor | node/edge/property/structured scope、未対応構造のlossless退避、round-trip |
@@ -70,18 +71,19 @@ D8では既存の保存定義・Workflow実行・read-only状態取得を土台�
 | I6 | 既存MCPの不足分とHTTP parity | 既存tool/APIを先に再利用し、不足が確認されたtoolだけ補う。permission/cap/error互換を確認 |
 | I7 | 統合検証と限定実機受入 | D7 recipeの代表構造、legacy/v2/v3、tamper、revision pin、read-only、secret/cap、GUI stale responseを確認 |
 
-I1以降の実装範囲、具体wire、詳細な受入条件は各slice開始時にChatGPTが決める。ここに記したI0–I7は初期の分割案であり、D8製品実装の承認やIssue closeを意味しない。
+I1-B以降の実装範囲、具体wire、詳細な受入条件は各slice開始時にChatGPTが決める。I1-Aは個別に承認された範囲で実装済みであり、I1-B/I2以降やD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
 
 ## 5. focused testと受入の概略
 
-- **I1:** legacy/STRICT_V2/STRICT_V3の互換回帰、valid v3の正しいpartialと理由、manifest/pinned graph/tree/receipt改変検出、HTTP/MCP definition graph parity。read-only経路で状態を書き換えないことを確認する。
+- **I1-A:** legacy/STRICT_V2/STRICT_V3互換、valid v3のpartialと理由、manifest/pinned graph/pinned revision/binding改変時のunavailable、tree receipt不整合時のuncertainty、read-only保持をfocused testで確認する。詳細結果は[I1-A実装・受入記録](D8-I1A-v3-task-projection.md)を参照。
+- **I1-B:** HTTP/MCP definition graph parityと既存permission/error/cap互換をtool/APIごとに確認する。I1-Aでは未実施。
 - **I2:** pinned revisionとnode pointer、child invocation、iteration vectorの対応、欠落証跡の明示、page/cursor/identity、DBOS/Agent/Git/child receipt sourceとの整合をfocused testで確認する。durable evidence追加が必要なら、その最小scopeと旧runへの適用不可を別記する。
 - **I3/I4:** server validationとcontract、immutable revision、ETag競合時の非上書き、GUI編集round-trip、未知/未対応YAMLの保持、定義読み書きとexecute permissionの分離を確認する。
 - **I5:** run/revision固定、選択変更後のstale response除外、hidden tabでの不要poll抑止、single-inflight、event cursor/page cap、unknown/skippedの区別を確認する。
 - **I6:** tools/listと実行時認可のread/write/execute、既存cap、応答上限、error互換、HTTP/MCP parityをtoolごとに確認する。個別確認前にMCP全体のD6対応を断定しない。
 - **I7:** 上記回帰を統合し、D7 recipeの代表的な定義構造を使う。D7の既存実機runは再実行しない。D8の実運用確認が必要な場合は専用runを用い、実運用の最終確認は一回を原則とする。実機確認の対象runtime/SHAと限定scopeは証跡へ記録する。
 
-このI0文書化では製品テスト、実機run、Bridge再起動を行わない。I1以降に必要な検証を各sliceの確定設計に合わせて実施する。
+I0時点の文書化では製品テスト、実機run、Bridge再起動を行わなかった。後続I1-Aのfocused testと結果は専用記録に記す。D7実機runとBridge再起動はI1-Aで行っていない。
 
 ## 6. D7受入記録との境界
 

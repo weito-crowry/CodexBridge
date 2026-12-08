@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .codex_job_adapter import CodexJobAdapter
 from .graph import project_workflow_graph
@@ -161,7 +161,7 @@ def project_workflow_tasks(
     }
     try:
         run_dir, definition, max_jobs, strict_verification = _verified_run_source(
-            state_root, row, allowed_roots=allowed_roots
+            state_root, row, inspection, allowed_roots=allowed_roots
         )
     except _ProjectionIssue as issue:
         base["coverage_reason"] = issue.reason
@@ -172,8 +172,20 @@ def project_workflow_tasks(
         )
         return _attach_snapshot_version(base, snapshot, None, ())
 
-    strict_v2 = strict_verification is not None
-    if strict_verification is not None:
+    strict_v3 = _is_d6_projection_verification(strict_verification)
+    strict_v2 = strict_verification is not None and not strict_v3
+    projection_reason = "workflow_not_confirmed"
+    if strict_v3:
+        d6_verification = cast(Any, strict_verification)
+        projection_reason = d6_verification.reason_code
+        base.update(
+            strict_verification_metadata_json(
+                d6_verification,
+                reason_code=projection_reason,
+            )
+        )
+        strict_contract = d6_verification.contract
+    elif strict_verification is not None:
         projection_reason = (
             inspection._strict_metadata.reason_code
             if inspection._strict_metadata is not None
@@ -196,12 +208,7 @@ def project_workflow_tasks(
         strict_contract = None
 
     try:
-        graph = project_workflow_graph(
-            definition,
-            codex_job_live=True,
-            max_live_codex_jobs=max_jobs,
-            strict_contract=strict_contract,
-        )
+        graph = _project_static_graph(definition, max_jobs, strict_verification, strict_contract)
         static_nodes = graph["nodes"]
         static_edges = graph["edges"]
         _validate_static_graph(static_nodes, static_edges)
@@ -210,8 +217,14 @@ def project_workflow_tasks(
         base["coverage_reason"] = "graph_invalid"
         return _attach_snapshot_version(base, snapshot, None, ())
 
-    if strict_v2:
-        return _project_strict_static_tasks(base, snapshot, static_nodes, static_edges)
+    if strict_v2 or strict_v3:
+        return _project_strict_static_tasks(
+            base,
+            snapshot,
+            static_nodes,
+            static_edges,
+            coverage_reason=projection_reason,
+        )
 
     node_ids = {node["node_id"] for node in static_nodes}
     journal_reason: str | None = None
@@ -523,6 +536,8 @@ def _project_strict_static_tasks(
     snapshot: Any,
     static_nodes: list[dict[str, Any]],
     static_edges: list[dict[str, Any]],
+    *,
+    coverage_reason: str = "workflow_not_confirmed",
 ) -> dict[str, Any]:
     nodes = [
         {
@@ -545,7 +560,7 @@ def _project_strict_static_tasks(
     result = {
         **base,
         "coverage": "partial",
-        "coverage_reason": "workflow_not_confirmed",
+        "coverage_reason": coverage_reason,
         "latest_event_id": 0,
         "truncated": len(static_nodes) > _MAX_STATIC_NODES or len(static_edges) > _MAX_EDGES,
         "nodes": nodes,
@@ -558,7 +573,7 @@ def _project_strict_static_tasks(
     }
     fitted = _fit_task_response(result)
     fitted["coverage"] = "partial"
-    fitted["coverage_reason"] = "workflow_not_confirmed"
+    fitted["coverage_reason"] = coverage_reason
     return _attach_snapshot_version(fitted, snapshot, None, ())
 
 
@@ -586,11 +601,25 @@ def project_workflow_task_events(
         "latest_event_id": 0,
         "coverage": "unavailable",
     }
+    snapshot = _snapshot_from_inspection(row, inspection)
     try:
         run_dir, definition, max_jobs, strict_verification = _verified_run_source(
-            state_root, row, allowed_roots=allowed_roots
+            state_root, row, inspection, allowed_roots=allowed_roots
         )
-        if strict_verification is not None:
+        strict_v3 = _is_d6_projection_verification(strict_verification)
+        strict_v2 = strict_verification is not None and not strict_v3
+        projection_reason = "workflow_not_confirmed"
+        if strict_v3:
+            d6_verification = cast(Any, strict_verification)
+            projection_reason = d6_verification.reason_code
+            base.update(
+                strict_verification_metadata_json(
+                    d6_verification,
+                    reason_code=projection_reason,
+                )
+            )
+            strict_contract = d6_verification.contract
+        elif strict_verification is not None:
             projection_reason = (
                 inspection._strict_metadata.reason_code
                 if inspection._strict_metadata is not None
@@ -609,25 +638,20 @@ def project_workflow_task_events(
             strict_contract = pinned_definition.contract
         else:
             strict_contract = None
-        graph = project_workflow_graph(
-            definition,
-            codex_job_live=True,
-            max_live_codex_jobs=max_jobs,
-            strict_contract=strict_contract,
-        )
+        graph = _project_static_graph(definition, max_jobs, strict_verification, strict_contract)
         nodes = graph["nodes"]
         edges = graph["edges"]
         _validate_static_graph(nodes, edges)
-        if strict_verification is not None:
+        if strict_v2 or strict_v3:
             base["coverage"] = "partial"
-            base["coverage_reason"] = "workflow_not_confirmed"
+            base["coverage_reason"] = projection_reason
             return base
         events, latest = _read_journal(run_dir, row, {node["node_id"] for node in nodes})
     except _ProjectionIssue as issue:
         base["coverage_reason"] = issue.reason
         base.update(
             strict_run_metadata_json(
-                _snapshot_from_inspection(row, inspection),
+                snapshot,
                 reason_only=True,
                 reason_code="run_integrity_invalid",
             )
@@ -715,6 +739,7 @@ def project_workflow_task_events(
 def _verified_run_source(
     state_root: Path,
     row: _RequestRow,
+    inspection: _RunInspection,
     *,
     allowed_roots: tuple[str, ...] = (),
 ) -> tuple[Path, dict[str, Any], int, Any | None]:
@@ -732,6 +757,31 @@ def _verified_run_source(
         if _is_reparse_point(manifest_path):
             raise _ProjectionIssue("run_integrity_invalid")
         manifest_bytes = _read_regular_file(manifest_path, limit=32 * 1024)
+        inspection_metadata = inspection._strict_metadata
+        if inspection_metadata is not None and inspection_metadata.run_format_version == 3:
+            from .d6_task_projection import verify_d6_task_projection_source
+
+            verification = verify_d6_task_projection_source(
+                root,
+                row,
+                inspection,
+                manifest_bytes,
+            )
+            if _is_reparse_point(verification.run_directory):
+                raise _ProjectionIssue("run_integrity_invalid")
+            try:
+                verified_directory = verification.run_directory.resolve(strict=True)
+                validated_directory = run_dir.resolve(strict=True)
+            except OSError:
+                raise _ProjectionIssue("run_integrity_invalid") from None
+            if verified_directory != validated_directory:
+                raise _ProjectionIssue("run_integrity_invalid")
+            return (
+                run_dir,
+                verification.definition,
+                verification.manifest.max_live_codex_jobs,
+                verification,
+            )
         strict_verification = verify_strict_reserved_readonly(
             root,
             row.run_id,
@@ -836,6 +886,37 @@ def _verified_run_source(
         raise
     except Exception:
         raise _ProjectionIssue("run_integrity_invalid") from None
+
+
+def _project_static_graph(
+    definition: dict[str, Any],
+    max_jobs: int,
+    strict_verification: Any | None,
+    strict_contract: Any | None,
+) -> dict[str, Any]:
+    if _is_d6_projection_verification(strict_verification):
+        from .graph import _project_workflow_graph_for_d6
+
+        d6_verification = cast(Any, strict_verification)
+        return _project_workflow_graph_for_d6(
+            definition,
+            max_live_codex_jobs=max_jobs,
+            strict_contract=d6_verification.contract,
+        )
+    return project_workflow_graph(
+        definition,
+        codex_job_live=True,
+        max_live_codex_jobs=max_jobs,
+        strict_contract=strict_contract,
+    )
+
+
+def _is_d6_projection_verification(value: Any | None) -> bool:
+    manifest = getattr(value, "manifest", None)
+    return (
+        getattr(manifest, "run_format_version", None) == 3
+        and type(getattr(value, "reason_code", None)) is str
+    )
 
 
 def _validate_static_graph(nodes: Any, edges: Any) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
@@ -228,6 +229,10 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         D6RootWorkerObservationV1,
         project_d6_tree_status,
     )
+    from codex_bridge.workflows.task_projection import (
+        project_workflow_task_events,
+        project_workflow_tasks,
+    )
 
     state_root = tmp_path / "state"
     workspace = tmp_path / "workspace"
@@ -295,7 +300,9 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 headers={**_authorized(), "if-match": root["etag"]},
                 json={
                     "mutation_request_id": "d6-i5c2-root-update-01",
-                    "source_yaml": root_source.replace("i6-pure-root-v1", "i6-pure-root-v2"),
+                    "source_yaml": root_source.replace(
+                        "i6-pure-root-v1", "i6-pure-root-v2"
+                    ).replace("summarize:", "summarize_revision_two:"),
                     "max_live_codex_jobs": 1,
                     "contract": root_contract,
                 },
@@ -443,6 +450,72 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 "SELECT state FROM workflow_requests WHERE run_id = ?", (run_id,)
             ).fetchone()[0]
         assert initial_request_state == "succeeded"
+
+        def projection_file_digests() -> dict[str, str]:
+            paths = [path for path in state_root.rglob("*") if path.is_file()]
+            return {
+                path.relative_to(state_root).as_posix(): hashlib.sha256(
+                    path.read_bytes()
+                ).hexdigest()
+                for path in paths
+            }
+
+        files_before_projection = projection_file_digests()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 2345)),
+            base_url="http://localhost",
+        ) as task_client:
+            tasks_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/tasks",
+                headers=_authorized(),
+            )
+            files_after_first_tasks = projection_file_digests()
+            repeated_tasks_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/tasks",
+                headers=_authorized(),
+            )
+            files_after_second_tasks = projection_file_digests()
+            events_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/task-events?after_id=9&limit=7",
+                headers=_authorized(),
+            )
+            files_after_events = projection_file_digests()
+
+        assert tasks_response.status_code == 200, tasks_response.text
+        assert repeated_tasks_response.status_code == 200, repeated_tasks_response.text
+        assert events_response.status_code == 200, events_response.text
+        assert files_after_first_tasks == files_before_projection
+        assert files_after_second_tasks == files_before_projection
+        assert files_after_events == files_before_projection
+        tasks = tasks_response.json()
+        assert tasks["schema_version"] == 1
+        assert tasks["coverage"] == "partial"
+        assert tasks["coverage_reason"] == "workflow_not_confirmed"
+        assert tasks["run_format_version"] == 3
+        assert tasks["contract_version"] == 1
+        assert tasks["reason_code"] == "workflow_not_confirmed"
+        assert tasks["nodes"] and tasks["edges"]
+        assert "/do/3/summarize" in {node["node_id"] for node in tasks["nodes"]}
+        assert "/do/3/summarize_revision_two" not in {node["node_id"] for node in tasks["nodes"]}
+        assert all(
+            node["state"] == "unknown"
+            and node["completion_observed"] is False
+            and node["executions"] == []
+            for node in tasks["nodes"]
+        )
+        assert "attributes" not in json.dumps(tasks)
+        assert tasks["snapshot_version"] == repeated_tasks_response.json()["snapshot_version"]
+
+        events = events_response.json()
+        assert events["schema_version"] == 1
+        assert events["coverage"] == "partial"
+        assert events["coverage_reason"] == "workflow_not_confirmed"
+        assert events["reason_code"] == "workflow_not_confirmed"
+        assert events["events"] == []
+        assert events["next_after_id"] == 9
+        assert events["has_more"] is False
+        assert events["latest_event_id"] == 0
+        assert projection_file_digests() == files_before_projection
 
         recovered_handle = await manager.start_worker(
             state_root / run_id,
@@ -680,6 +753,143 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             terminal_path.write_bytes(terminal_bytes)
         assert publication_window.status == "needs_reconciliation"
         assert publication_window.result is None
+
+        child_ledger_path = run_dir / "child-invocations.sqlite"
+        original_child_ledger = child_ledger_path.read_bytes()
+        try:
+            with sqlite3.connect(child_ledger_path) as connection:
+                receipt = connection.execute(
+                    "SELECT invocation_sha256 FROM child_receipts "
+                    "ORDER BY invocation_sha256 LIMIT 1"
+                ).fetchone()
+                delete_trigger = connection.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                    "AND name='child_receipts_immutable_delete'"
+                ).fetchone()
+                assert receipt is not None and delete_trigger is not None
+                connection.execute("DROP TRIGGER child_receipts_immutable_delete")
+                connection.execute(
+                    "DELETE FROM child_receipts WHERE invocation_sha256 = ?",
+                    (receipt[0],),
+                )
+                connection.execute(delete_trigger[0])
+            tree_tampered_inspection = service_module._inspect_d6_reserved_run(
+                state_root,
+                run_dir,
+                request_row,
+                (run_dir / "manifest.json").read_bytes(),
+                updated_at=request_row.updated_at,
+                worker_status=None,
+            )
+            assert tree_tampered_inspection.status == "needs_reconciliation"
+            assert (
+                tree_tampered_inspection._strict_metadata is not None
+                and tree_tampered_inspection._strict_metadata.reason_code
+                == "strict_execution_uncertain"
+            )
+            uncertain_tasks = project_workflow_tasks(
+                state_root,
+                request_row,
+                tree_tampered_inspection,
+                allowed_roots=(str(tmp_path),),
+            )
+            assert uncertain_tasks["coverage"] == "partial"
+            assert uncertain_tasks["coverage_reason"] == "strict_execution_uncertain"
+            assert uncertain_tasks["reason_code"] == "strict_execution_uncertain"
+            assert uncertain_tasks["workflow_status"] == "needs_reconciliation"
+            assert all(node["state"] == "unknown" for node in uncertain_tasks["nodes"])
+        finally:
+            child_ledger_path.write_bytes(original_child_ledger)
+
+        def assert_run_integrity_unavailable() -> None:
+            tasks = project_workflow_tasks(
+                state_root,
+                request_row,
+                raced_success,
+                allowed_roots=(str(tmp_path),),
+            )
+            events = project_workflow_task_events(
+                state_root,
+                request_row,
+                raced_success,
+                after_id=17,
+                limit=4,
+                allowed_roots=(str(tmp_path),),
+            )
+            assert tasks["coverage"] == "unavailable"
+            assert tasks["coverage_reason"] == "run_integrity_invalid"
+            assert tasks["reason_code"] == "run_integrity_invalid"
+            assert tasks["nodes"] == [] and tasks["edges"] == []
+            assert "run_format_version" not in tasks
+            assert events["coverage"] == "unavailable"
+            assert events["coverage_reason"] == "run_integrity_invalid"
+            assert events["reason_code"] == "run_integrity_invalid"
+            assert events["events"] == []
+            assert events["next_after_id"] == 17
+            assert events["has_more"] is False
+
+        manifest_path = run_dir / "manifest.json"
+        original_manifest = manifest_path.read_bytes()
+        manifest_value = json.loads(original_manifest)
+        original_binding_digest = manifest_value["binding_digest"]
+        manifest_value["binding_digest"] = (
+            "0" * 64 if original_binding_digest != "0" * 64 else "1" * 64
+        )
+        try:
+            manifest_path.write_text(
+                service_module._canonical_json(manifest_value),
+                encoding="utf-8",
+            )
+            assert_run_integrity_unavailable()
+        finally:
+            manifest_path.write_bytes(original_manifest)
+
+        pinned_root = run_dir / "d6-pinned-snapshot-v1"
+        graph_path = pinned_root / "child-workflow-graph.json"
+        original_graph = graph_path.read_bytes()
+        try:
+            graph_path.write_bytes(original_graph + b" ")
+            assert_run_integrity_unavailable()
+        finally:
+            graph_path.write_bytes(original_graph)
+
+        pinned_revision = reopened_root.context.manifest
+        revision_path = (
+            pinned_root
+            / "pinned-revisions"
+            / pinned_revision.definition_id
+            / str(pinned_revision.definition_revision)
+            / "workflow.yaml"
+        )
+        original_revision = revision_path.read_bytes()
+        try:
+            revision_path.write_bytes(original_revision + b"\n# tampered\n")
+            assert_run_integrity_unavailable()
+        finally:
+            revision_path.write_bytes(original_revision)
+
+        request_database = state_root / "requests.sqlite"
+        with sqlite3.connect(request_database) as connection:
+            original_graph_digest = connection.execute(
+                "SELECT graph_sha256 FROM workflow_request_contract_bindings WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()[0]
+        changed_graph_digest = "0" * 64 if original_graph_digest != "0" * 64 else "1" * 64
+        try:
+            with sqlite3.connect(request_database) as connection:
+                connection.execute(
+                    "UPDATE workflow_request_contract_bindings SET graph_sha256 = ? "
+                    "WHERE run_id = ?",
+                    (changed_graph_digest, run_id),
+                )
+            assert_run_integrity_unavailable()
+        finally:
+            with sqlite3.connect(request_database) as connection:
+                connection.execute(
+                    "UPDATE workflow_request_contract_bindings SET graph_sha256 = ? "
+                    "WHERE run_id = ?",
+                    (original_graph_digest, run_id),
+                )
     finally:
         await manager.shutdown()
 

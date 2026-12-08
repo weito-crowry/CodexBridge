@@ -11,6 +11,7 @@ from codex_bridge.workflows.contracts import (
     compile_contract,
     normalize_input,
 )
+from codex_bridge.workflows.graph import _project_workflow_graph_for_d6
 from codex_bridge.workflows.interpreter import (
     _validate_workflow_for_d6,
     evaluate_jq,
@@ -81,6 +82,28 @@ def test_i4_contract_examples_and_d6_graph_validate(tmp_path: Path) -> None:
     child = parse_workflow_text(_source("child.yaml"))
     _validate_workflow_for_d6(root, max_live_codex_jobs=1, strict_contract=root_compiled)
     _validate_workflow_for_d6(child, max_live_codex_jobs=1, strict_contract=child_compiled)
+    root_graph = _project_workflow_graph_for_d6(
+        root,
+        max_live_codex_jobs=1,
+        strict_contract=root_compiled,
+    )
+    child_graph = _project_workflow_graph_for_d6(
+        child,
+        max_live_codex_jobs=1,
+        strict_contract=child_compiled,
+    )
+    root_calls = {
+        node["attributes"].get("call")
+        for node in root_graph["nodes"]
+        if isinstance(node.get("attributes"), dict)
+    }
+    child_calls = {
+        node["attributes"].get("call")
+        for node in child_graph["nodes"]
+        if isinstance(node.get("attributes"), dict)
+    }
+    assert {"codexbridge-git", "codexbridge-workflow"} <= root_calls
+    assert {"codexbridge-agent", "codexbridge-git"} <= child_calls
     plan = compile_structured_loop_plan(child, strict_contract=child_compiled)
     normalize_structured_loop_validation_view(child, plan, child_compiled)
     invalid_branch_result = evaluate_jq(
