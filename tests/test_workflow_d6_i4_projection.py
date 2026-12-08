@@ -9,10 +9,14 @@ from uuid import uuid4
 import pytest
 
 from codex_bridge.workflows.d6_child_ledger_v2 import ChildInvocationLedgerV2
+from codex_bridge.workflows.d6_execution_evidence import _child_evidence_state
 from codex_bridge.workflows.d6_native_executor import _root_execution_identity
 from codex_bridge.workflows.d6_tree_projection import (
     D6RootWorkerObservationV1,
     D6TreeProjectionError,
+    _ChildEvidence,
+    _read_tree,
+    _validate_child_evidence,
     project_d6_tree_status,
     require_d6_children_complete_for_root,
 )
@@ -60,6 +64,17 @@ def test_missing_or_empty_dbos_is_starting_only_for_an_empty_live_root(tmp_path:
     live = D6RootWorkerObservationV1(ownership_verified=True, alive=True)
     assert not database.exists()
     assert project_d6_tree_status(snapshot, ledger, database, live).status == "starting"
+    starting = project_d6_tree_status(
+        snapshot,
+        ledger,
+        database,
+        live,
+        include_execution_evidence=True,
+    )
+    assert starting.status == "starting"
+    assert starting._execution_evidence is not None
+    assert starting._execution_evidence.children == ()
+    assert starting._execution_evidence.coverage_reason == "native_tree_not_started"
 
     with sqlite3.connect(database):
         pass
@@ -172,9 +187,239 @@ def test_projection_can_accept_success_after_fresh_race_snapshot(
         ledger,
         root / "dbos.sqlite",
         D6RootWorkerObservationV1(ownership_verified=True, alive=True),
+        include_execution_evidence=True,
     )
     assert calls == 2
     assert projection.status == "succeeded"
+    assert projection._execution_evidence is not None
+    assert len(projection._execution_evidence.children) == len(ledger.read_tree_snapshot().records)
+
+
+def test_projection_can_return_structured_child_evidence_without_changing_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import d6_execution_evidence
+
+    root, _workflow_id, snapshot, ledger = _completed_fixture(tmp_path)
+    worker = D6RootWorkerObservationV1(ownership_verified=True, alive=False)
+    before = project_d6_tree_status(snapshot, ledger, root / "dbos.sqlite", worker)
+    with sqlite3.connect(root / "dbos.sqlite") as connection:
+        row_counts_before = tuple(
+            connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            for table in ("workflow_status", "workflow_output", "operation_outputs")
+        )
+
+    projected = project_d6_tree_status(
+        snapshot,
+        ledger,
+        root / "dbos.sqlite",
+        worker,
+        include_execution_evidence=True,
+    )
+
+    assert before._execution_evidence is None
+    assert projected.status == before.status == "succeeded"
+    assert projected.result == before.result
+    assert projected.agent_invocations == before.agent_invocations
+    evidence = projected._execution_evidence
+    assert evidence is not None
+    assert evidence.root.workflow_id == snapshot.context.manifest.workflow_id
+    assert evidence.root.execution_id == snapshot.context.manifest.run_id
+    assert evidence.native_root_status == "SUCCESS"
+    assert evidence.coverage == "partial"
+    assert evidence.coverage_reason == "node_lifecycle_not_projected"
+    assert evidence.children
+    assert all(item.state == "receipt_verified" for item in evidence.children)
+    assert all(item.receipt_created_at is not None for item in evidence.children)
+
+    root_children = [
+        item
+        for item in evidence.children
+        if item.parent.parent_execution_id == snapshot.context.manifest.run_id
+    ]
+    binding_by_workflow = {
+        record.binding.child_workflow_id: record.binding
+        for record in ledger.read_tree_snapshot().records
+    }
+    by_pointer: dict[str, list[Any]] = {}
+    for item in root_children:
+        by_pointer.setdefault(item.parent.node_pointer, []).append(item)
+        binding = binding_by_workflow[item.identity.workflow_id]
+        assert item.identity.execution_id == binding.child_execution_id
+        assert item.identity.definition_id == binding.child_definition_id
+        assert item.identity.definition_revision == binding.child_definition_revision
+        assert item.parent.iteration_vector == binding.iteration_vector
+        assert item.created_at
+    assert len(by_pointer) == 2
+    for repeated in by_pointer.values():
+        assert {item.parent.iteration_vector for item in repeated} == {(0,), (1,)}
+        assert len({item.identity.execution_id for item in repeated}) == 2
+
+    for item in evidence.children:
+        if item.parent.parent_execution_id != snapshot.context.manifest.run_id:
+            parent = next(
+                candidate
+                for candidate in evidence.children
+                if candidate.identity.execution_id == item.parent.parent_execution_id
+            )
+            assert item.parent.parent_workflow_id == parent.identity.workflow_id
+            assert item.parent.parent_definition_id == parent.identity.definition_id
+            assert item.parent.parent_definition_revision == parent.identity.definition_revision
+
+    with sqlite3.connect(root / "dbos.sqlite") as connection:
+        row_counts_after = tuple(
+            connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            for table in ("workflow_status", "workflow_output", "operation_outputs")
+        )
+    assert row_counts_after == row_counts_before
+
+    def fail_optional_builder(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("private evidence construction failure")
+
+    monkeypatch.setattr(d6_execution_evidence, "_child_evidence_state", fail_optional_builder)
+    optional_failure = project_d6_tree_status(
+        snapshot,
+        ledger,
+        root / "dbos.sqlite",
+        worker,
+        include_execution_evidence=True,
+    )
+    assert optional_failure.status == before.status
+    assert optional_failure.result == before.result
+    assert optional_failure._execution_evidence is None
+
+
+def test_verified_child_state_mapping_keeps_all_native_boundaries_distinct(
+    tmp_path: Path,
+) -> None:
+    root, _workflow_id, snapshot, ledger = _completed_fixture(tmp_path)
+    tree, workflows, operations = _read_tree(snapshot, ledger, root / "dbos.sqlite")
+    children = _validate_child_evidence(snapshot, tree, workflows, operations)
+    verified = children[0]
+    rows = {row.workflow_id: row for row in workflows}
+    workflow = rows[verified.record.binding.child_workflow_id]
+
+    assert _child_evidence_state(verified, rows) == "receipt_verified"
+    assert (
+        _child_evidence_state(
+            _ChildEvidence(verified.record, None, False, False),
+            {key: value for key, value in rows.items() if key != workflow.workflow_id},
+        )
+        == "prepared"
+    )
+    assert (
+        _child_evidence_state(
+            _ChildEvidence(verified.record, None, False, True),
+            {**rows, workflow.workflow_id: replace(workflow, status="RUNNING", output=None)},
+        )
+        == "active"
+    )
+    assert (
+        _child_evidence_state(
+            _ChildEvidence(verified.record, None, False, False),
+            {**rows, workflow.workflow_id: replace(workflow, status="ERROR")},
+        )
+        == "failed"
+    )
+    assert (
+        _child_evidence_state(
+            _ChildEvidence(verified.record, None, False, False),
+            rows,
+        )
+        == "awaiting_receipt"
+    )
+
+
+def test_running_root_reports_active_and_awaiting_receipt_child_states(
+    tmp_path: Path,
+) -> None:
+    root, _workflow_id, snapshot, ledger = _completed_fixture(tmp_path, root_items=["alpha"])
+    root_run_id = snapshot.context.manifest.run_id
+    root_children = [
+        record
+        for record in ledger.read_tree_snapshot().records
+        if record.binding.parent_execution_id == root_run_id
+    ]
+    assert len(root_children) == 2
+    active_binding = root_children[0].binding
+    awaiting_binding = root_children[1].binding
+    for binding in (active_binding, awaiting_binding):
+        _remove_receipt(root / "child-invocations.sqlite", binding.invocation_sha256)
+    with sqlite3.connect(root / "dbos.sqlite") as connection:
+        connection.execute(
+            "UPDATE workflow_status SET status='RUNNING',completed_at=NULL WHERE workflow_uuid=?",
+            (snapshot.context.manifest.workflow_id,),
+        )
+        connection.execute(
+            "DELETE FROM workflow_output WHERE workflow_uuid=?",
+            (snapshot.context.manifest.workflow_id,),
+        )
+        connection.execute(
+            "UPDATE workflow_status SET status='RUNNING',completed_at=NULL WHERE workflow_uuid=?",
+            (active_binding.child_workflow_id,),
+        )
+        connection.execute(
+            "DELETE FROM workflow_output WHERE workflow_uuid=?",
+            (active_binding.child_workflow_id,),
+        )
+        connection.execute(
+            "DELETE FROM operation_outputs WHERE workflow_uuid=? "
+            "AND function_name='DBOS.getResult' AND child_workflow_id=?",
+            (active_binding.parent_workflow_id, active_binding.child_workflow_id),
+        )
+        connection.commit()
+
+    projection = project_d6_tree_status(
+        snapshot,
+        ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=True),
+        include_execution_evidence=True,
+    )
+    assert projection.status == "running"
+    assert projection._execution_evidence is not None
+    states = {
+        item.identity.execution_id: item.state for item in projection._execution_evidence.children
+    }
+    assert states[active_binding.child_execution_id] == "active"
+    assert states[awaiting_binding.child_execution_id] == "awaiting_receipt"
+
+
+def test_failed_root_keeps_failed_child_evidence_separate_from_root_status(
+    tmp_path: Path,
+) -> None:
+    root, _workflow_id, snapshot, ledger = _completed_fixture(tmp_path, root_items=["alpha"])
+    root_run_id = snapshot.context.manifest.run_id
+    failed_binding = next(
+        record.binding
+        for record in ledger.read_tree_snapshot().records
+        if record.binding.parent_execution_id == root_run_id
+    )
+    _remove_receipt(root / "child-invocations.sqlite", failed_binding.invocation_sha256)
+    with sqlite3.connect(root / "dbos.sqlite") as connection:
+        connection.execute(
+            "UPDATE workflow_status SET status='ERROR',completed_at=NULL "
+            "WHERE workflow_uuid IN (?,?)",
+            (snapshot.context.manifest.workflow_id, failed_binding.child_workflow_id),
+        )
+        connection.commit()
+    projection = project_d6_tree_status(
+        snapshot,
+        ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        include_execution_evidence=True,
+    )
+    assert projection.status == "failed"
+    assert projection._execution_evidence is not None
+    failed = next(
+        item
+        for item in projection._execution_evidence.children
+        if item.identity.execution_id == failed_binding.child_execution_id
+    )
+    assert failed.state == "failed"
+    assert projection._execution_evidence.native_root_status == "ERROR"
 
 
 def test_persistent_unmatched_child_after_single_reread_stays_uncertain(
@@ -224,9 +469,11 @@ def test_persistent_unmatched_child_after_single_reread_stays_uncertain(
         ledger,
         root / "dbos.sqlite",
         D6RootWorkerObservationV1(ownership_verified=True, alive=True),
+        include_execution_evidence=True,
     )
     assert calls == 2
     assert projection.status == "needs_reconciliation"
+    assert projection._execution_evidence is None
 
 
 def test_projection_rejects_a_child_join_while_the_child_is_active(tmp_path: Path) -> None:
@@ -253,8 +500,10 @@ def test_projection_rejects_a_child_join_while_the_child_is_active(tmp_path: Pat
         ledger,
         root / "dbos.sqlite",
         D6RootWorkerObservationV1(ownership_verified=True, alive=True),
+        include_execution_evidence=True,
     )
     assert projection.status == "needs_reconciliation"
+    assert projection._execution_evidence is None
 
 
 def test_projection_validates_child_success_output_before_join(tmp_path: Path) -> None:
@@ -324,9 +573,11 @@ def test_projection_revalidates_root_identity_after_terminal_reread(
         ledger,
         root / "dbos.sqlite",
         D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        include_execution_evidence=True,
     )
     assert calls == 2
     assert projection.status == "needs_reconciliation"
+    assert projection._execution_evidence is None
 
 
 def test_root_completion_gate_checks_entry_name_and_active_state(tmp_path: Path) -> None:

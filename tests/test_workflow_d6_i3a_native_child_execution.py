@@ -1300,7 +1300,7 @@ def test_native_d6_graph_executes_root_and_child_agent_calls_with_fake_provider(
         root = _definition(
             ROOT_NAME,
             [
-                agent_task("root-agent"),
+                agent_task("shared-agent"),
                 {
                     "invoke-child": {
                         "call": "codexbridge-workflow",
@@ -1317,7 +1317,7 @@ def test_native_d6_graph_executes_root_and_child_agent_calls_with_fake_provider(
         child = _definition(
             CHILD_NAME,
             [
-                agent_task("child-agent"),
+                agent_task("shared-agent"),
                 {
                     "invoke-grandchild": {
                         "call": "codexbridge-workflow",
@@ -1429,13 +1429,63 @@ def test_native_d6_graph_executes_root_and_child_agent_calls_with_fake_provider(
     assert len({(item["thread_id"], item["turn_id"]) for item in handles}) == 2
 
     snapshot, child_ledger = _reopen_snapshot_and_ledger(root, bootstrap_path)
-    projection = project_d6_tree_status(
+    baseline_projection = project_d6_tree_status(
         snapshot,
         child_ledger,
         root / "dbos.sqlite",
         D6RootWorkerObservationV1(ownership_verified=True, alive=False),
         agent_authority_json=authority_json,
     )
+    agent_counts_before = []
+    for agent_database in (
+        root / "agent_invocations.sqlite",
+        root / "children" / direct_child["child_execution_id"] / "agent_invocations.sqlite",
+    ):
+        with sqlite3.connect(agent_database) as connection:
+            agent_counts_before.append(
+                connection.execute("SELECT count(*) FROM invocations").fetchone()[0]
+            )
+    projection = project_d6_tree_status(
+        snapshot,
+        child_ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        agent_authority_json=authority_json,
+        include_execution_evidence=True,
+    )
+    assert baseline_projection._execution_evidence is None
+    assert projection.status == baseline_projection.status == "succeeded"
+    assert projection.result == baseline_projection.result
+    assert projection.agent_invocations == baseline_projection.agent_invocations
+    assert projection._execution_evidence is not None
+    invocations = projection._execution_evidence.agent_invocations
+    assert len(invocations) == 2
+    assert {item.node_identity.node_pointer for item in invocations} == {"/do/0/shared-agent"}
+    assert {item.node_identity.iteration_vector for item in invocations} == {()}
+    assert {item.node_identity.execution_id for item in invocations} == {
+        run_id,
+        direct_child["child_execution_id"],
+    }
+    assert {item.node_identity.workflow_id for item in invocations} == {
+        snapshot.context.manifest.workflow_id,
+        direct_child["child_workflow_id"],
+    }
+    assert all(item.result_status for item in invocations)
+    assert all(item.created_ms > 0 for item in invocations)
+    assert all(
+        not hasattr(item, "result_json") and not hasattr(item, "prompt") for item in invocations
+    )
+    assert "Return a deterministic fake result." not in repr(projection._execution_evidence)
+    agent_counts_after = []
+    for agent_database in (
+        root / "agent_invocations.sqlite",
+        root / "children" / direct_child["child_execution_id"] / "agent_invocations.sqlite",
+    ):
+        with sqlite3.connect(agent_database) as connection:
+            agent_counts_after.append(
+                connection.execute("SELECT count(*) FROM invocations").fetchone()[0]
+            )
+    assert agent_counts_after == agent_counts_before
     assert projection.status == "succeeded"
     assert projection.result == {"accepted": True, "seen": 1}
     owned = list_d6_owned_agent_handles_v1(snapshot, child_ledger, authority_json)

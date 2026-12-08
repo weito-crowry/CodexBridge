@@ -1,6 +1,6 @@
 # D8-I0: Workflow GUI管理・実行表示とMCP拡充（初期設計）
 
-- **文書状態:** D8のformal designは **DRAFT**。I0は承認済み基本設計を初期設計として記録した文書作業であり、その時点では製品実装を承認していなかった。後続の承認済みI1-AとI1-Bはそれぞれ限定scopeで実装・focused検証済み。I2とその他のD8製品実装は未着手。
+- **文書状態:** D8のformal designは **DRAFT**。I0は承認済み基本設計を初期設計として記録した。後続の承認済みI1-A、I1-B、I2-Aはそれぞれ限定scopeで実装・focused検証済み。I2-B/C/Dとその他のD8製品実装は未着手。
 - **調査基点:** `dev` / `a358177c21f87d2b989750be14670ddb7e5911ee`。
 - **前提:** [Workflow基本仕様 v0.2](../requirements.md)、[現行実装とターゲット構成](../architecture.md)、現行HTTP/MCP/Consoleの公開契約。
 - **課題:** [#245: D6 v3 Workflowのtasks/task-events read-only projection対応](https://github.com/weito-crowry/CodexBridge/issues/245)。#221/#242/#243は既存のopen課題として扱い、本書では状態を変更しない。
@@ -64,26 +64,32 @@ D8では既存の保存定義・Workflow実行・read-only状態取得を土台�
 | I0 | 現状棚卸しと初期設計。本書と索引の更新のみ | 完了。D8 formal DRAFTと実装境界を記録 |
 | I1-A | #245のv3 tasks/task-events read-only projection | [I1-A実装・受入記録](D8-I1A-v3-task-projection.md)。限定scopeを実装・focused検証済み。I1-B時にstrict v2のcoverage理由を旧契約へ戻した |
 | I1-B | HTTP/MCP definition graph parity | [I1-B実装・受入記録](D8-I1B-definition-graph-parity.md)。GET graphのみ共通化し、D6/legacy/strict v2の限定scopeをfocused検証済み |
-| I2 | node/iteration/parent-child/Agent/Git実行証跡projection | identity、欠落理由、pagination、証跡sourceを検証。必要な場合だけ最小durable evidenceを設計 |
+| I2-A | verified child/Agent evidenceの内部構造化 | [I2-A実装・受入記録](D8-I2A-child-agent-evidence.md)。同一検証観測からtyped private valueを作り、public APIには未接続 |
+| I2-B | DBOS pure/Git/variable portable checkpoint証跡 | 既存checkpointのportable JSONだけを対象にidentity・許可field・欠落理由を設計。opaque pickleは読まない |
+| I2-C | 不足するnode lifecycle/iteration/branch durable evidence | 既存run/replay互換とDBOS replay `function_id`を維持する記録方式を別途決定 |
+| I2-D | public API/MCPとpagination | identity、cursor/page、認可・cap・HTTP/MCP契約を別途決定 |
 | I3 | definition管理GUI | list/revision/YAML/contract/validate/create/update/saved start、ETag競合、未知項目保持 |
 | I4 | graphical editor | node/edge/property/structured scope、未対応構造のlossless退避、round-trip |
 | I5 | execution GUI | status/iteration/tree/drilldown、pinned revision表示、可視時refresh、stale response抑止 |
 | I6 | 既存MCPの不足分とHTTP parity | 既存tool/APIを先に再利用し、不足が確認されたtoolだけ補う。permission/cap/error互換を確認 |
 | I7 | 統合検証と限定実機受入 | D7 recipeの代表構造、legacy/v2/v3、tamper、revision pin、read-only、secret/cap、GUI stale responseを確認 |
 
-I1-AとI1-Bはそれぞれ個別に承認された範囲で実装済みである。I2以降の実装範囲、具体wire、詳細な受入条件は各slice開始時にChatGPTが決める。完了sliceはD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
+I1-A、I1-B、I2-Aはそれぞれ個別に承認された範囲で実装済みである。I2-B以降の実装範囲、具体wire、詳細な受入条件は各slice開始時にChatGPTが決める。I2-Aはpublic APIやGUIに接続せず、完了sliceはD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
 
 ## 5. focused testと受入の概略
 
 - **I1-A:** legacy/STRICT_V2/STRICT_V3互換、valid v3のpartialと理由、manifest/pinned graph/pinned revision/binding改変時のunavailable、tree receipt不整合時のuncertainty、read-only保持をfocused testで確認する。詳細結果は[I1-A実装・受入記録](D8-I1A-v3-task-projection.md)を参照。
 - **I1-B:** [I1-B実装・受入記録](D8-I1B-definition-graph-parity.md)で既存definition graph GETのHTTP/MCP payload parity、D6 flag/capability、read permission、error/ETag/response cap、read-only性をfocused testで確認した。definition list/get/mutation/saved-run start等のMCP parityはI6に残す。
-- **I2:** pinned revisionとnode pointer、child invocation、iteration vectorの対応、欠落証跡の明示、page/cursor/identity、DBOS/Agent/Git/child receipt sourceとの整合をfocused testで確認する。durable evidence追加が必要なら、その最小scopeと旧runへの適用不可を別記する。
+- **I2-A:** verified child/Agent recordのtyped identity、反復・親子識別、child state、read-only保持、secret/raw payload非混入、default offと既存status/result/flat Agent recordの不変をfocused testで確認した。[I2-A実装・受入記録](D8-I2A-child-agent-evidence.md)を参照。
+- **I2-B:** DBOS pure/Git/variable checkpointからportable JSONで検証できる証跡を特定する。opaque pickleをdecodeせず、値や内部pathを公開しない。
+- **I2-C:** lifecycle・branch/iteration evidenceが不足する箇所と既存runの扱いを記録し、DBOS replay function identityの互換性を保つ方式を別途決める。
+- **I2-D:** public tasks/events API・MCP接続とpaginationを別途検証する。I2-Aのprivate typeをそのままwireへ公開しない。
 - **I3/I4:** server validationとcontract、immutable revision、ETag競合時の非上書き、GUI編集round-trip、未知/未対応YAMLの保持、定義読み書きとexecute permissionの分離を確認する。
 - **I5:** run/revision固定、選択変更後のstale response除外、hidden tabでの不要poll抑止、single-inflight、event cursor/page cap、unknown/skippedの区別を確認する。
 - **I6:** tools/listと実行時認可のread/write/execute、既存cap、応答上限、error互換、HTTP/MCP parityをtoolごとに確認する。個別確認前にMCP全体のD6対応を断定しない。
 - **I7:** 上記回帰を統合し、D7 recipeの代表的な定義構造を使う。D7の既存実機runは再実行しない。D8の実運用確認が必要な場合は専用runを用い、実運用の最終確認は一回を原則とする。実機確認の対象runtime/SHAと限定scopeは証跡へ記録する。
 
-I0時点の文書化では製品テスト、実機run、Bridge再起動を行わなかった。後続I1-Aのfocused testと結果は専用記録に記す。D7実機runとBridge再起動はI1-Aで行っていない。
+I0時点の文書化では製品テスト、実機run、Bridge再起動を行わなかった。後続sliceのfocused testと結果は各専用記録に記す。D7実機runとBridge再起動はI1-A/I1-B/I2-Aで行っていない。
 
 ## 6. D7受入記録との境界
 
@@ -99,5 +105,6 @@ I0時点の文書化では製品テスト、実機run、Bridge再起動を行わ
 - [現行実装とターゲット構成](../architecture.md)
 - [D7-I0: 複数Issue Workflow集約とGit連携](D7-multi-issue-git-aggregation.md)
 - [D7-I5-B operational acceptance evidence](D7-I5-operational-acceptance-evidence.md)
+- [D8-I2-A: verified child/Agent evidence](D8-I2A-child-agent-evidence.md)
 - [P5-B operational acceptance](workflow-perf-P5B-operational-acceptance.md)
 - [GitHub Issue #245](https://github.com/weito-crowry/CodexBridge/issues/245)
