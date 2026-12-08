@@ -52,13 +52,18 @@ isolated interrupted root/child crash/recovery fixtureでは6 attempts / 121 acc
 
 この検証はisolated native fixtureに限る。production smoke、Bridge再起動、full pytest、I3/I5 GUI、実運用runは行わない。I2-B2のpickle解析は行わず、I2-B2の必要性もこのsliceでは再評価しない。
 
+## 5.1 I3-A時点の互換修正
+
+I3-A実装に合わせた2件の小さなI2-D回帰修正をcommit `9e066318f7b8b7befe2fb850e9d6d4ee0aa3f566`へ含めた。`projection_version`の極端に長い数字は`int()`変換前に長さ制限で拒否し、query errorを`invalid_version`のままにする。events responseがbyte capに達した時に`has_more=true`なら`retry_pending=false`とし、barrier待機状態と区別する。各回帰を含むI3-A focused suiteは124 passed。I2-Dの他の設計・wire contractは変更していない。
+
 ## 6. 残件
 
 - **I3:** 保存定義管理GUI、YAML/contract validation、revision/create/update/saved start。
 - **I5:** version 2 opt-in実行GUI、iteration/tree/drilldown、可視時pollingとstale response抑止。
 - **I6:** tasks/events以外で不足が確認されたMCP toolのHTTP parity。
 - **I7:** 統合/限定実機受入、GUI acceptance、実運用最終read-only確認。
-- **I2-B2:** pickle本文は未読。C/D後の必要性を別判断で再評価する。
+- **I2-B2:** C/Dの直接観測で目的を満たすためD8範囲から除外。pickle本文は読まない。別の必要性が判明した場合のみ将来再検討する。
+- **I3-A:** [保存定義管理GUI](D8-I3A-saved-definition-management.md)で一覧・revision・YAML/contract・validate/create/updateまで実装。saved run startはI3-B。
 - **#245:** このsliceだけでは実行証跡全範囲や一般受入を扱わないためopenのまま。#221/#242/#243およびD7証跡は変更しない。
 
 ## 7. 参照

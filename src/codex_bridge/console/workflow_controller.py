@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from PySide6.QtCore import QObject, QTimer
 
 from .i18n import tr
+from .workflow_definition_controller import WorkflowDefinitionController
 from .workflows_dialog import (
     StartWorkflowDialog,
     WorkflowManagementDialog,
@@ -41,13 +42,21 @@ class WorkflowManagementController(QObject):
         self._client = client
         self._allowed_roots = tuple(allowed_roots)
         self._dialog = WorkflowManagementDialog(window)
+        self._definitions_controller = WorkflowDefinitionController(
+            window,
+            client,
+            parent=self._dialog,
+        )
         self._dialog.refresh_requested.connect(self.refresh)
         self._dialog.start_requested.connect(self._start_new_workflow)
+        self._dialog.saved_definitions_requested.connect(self._open_saved_definitions)
         self._dialog.result_requested.connect(self._request_selected_result)
         self._dialog.workflow_selected.connect(self._select_workflow)
         self._dialog.selection_cleared.connect(self._clear_workflow_selection)
         self._dialog.graph_visibility_changed.connect(self._on_graph_visibility_changed)
         self._dialog.finished.connect(self._on_dialog_closed)
+        self._definitions_controller.opened.connect(self._on_definitions_opened)
+        self._definitions_controller.closed.connect(self._on_definitions_closed)
         self._signal_connections: list[tuple[Any, Any]] = []
         self._timer = QTimer(self)
         self._timer.setInterval(3_000)
@@ -119,6 +128,7 @@ class WorkflowManagementController(QObject):
             or not self._dialog.isVisible()
             or not self._availability[0]
             or self._auth_blocked_token == self._availability[1]
+            or self._definitions_controller.is_open
         ):
             self._timer.stop()
         elif not self._timer.isActive():
@@ -135,6 +145,7 @@ class WorkflowManagementController(QObject):
             return
         snapshot = self._readiness_snapshot()
         if snapshot == self._availability:
+            self._definitions_controller.notify_readiness_changed()
             self._update_buttons()
             self._sync_timer()
             return
@@ -150,6 +161,7 @@ class WorkflowManagementController(QObject):
         if self._auth_blocked_token is not None and snapshot[1] != self._auth_blocked_token:
             self._auth_blocked_token = None
         self._dialog.set_bridge_ready(ready)
+        self._definitions_controller.notify_readiness_changed()
         self._dialog.set_message(
             tr("Bridge ready for workflows") if ready else tr("Bridge unavailable")
         )
@@ -530,6 +542,9 @@ class WorkflowManagementController(QObject):
 
     def _start_new_workflow(self) -> None:
         self.notify_readiness_changed()
+        if self._definitions_controller.is_open:
+            self._dialog.set_message(tr("Close saved definitions before starting a run"))
+            return
         if self._inflight is not None and self._inflight.kind in {"tasks", "task_events"}:
             self._cancel_inflight()
         if self._inflight is not None:
@@ -548,6 +563,25 @@ class WorkflowManagementController(QObject):
         dialog.submitted.connect(self._submit_workflow)
         dialog.finished.connect(lambda _result, dialog=dialog: self._forget_start_dialog(dialog))
         dialog.show()
+
+    def _open_saved_definitions(self) -> None:
+        self.notify_readiness_changed()
+        if self._active_start_dialog is not None or (
+            self._inflight is not None and self._inflight.kind == "start"
+        ):
+            self._dialog.set_message(tr("Close the new run dialog before opening definitions"))
+            return
+        self._definitions_controller.open()
+
+    def _on_definitions_opened(self) -> None:
+        self._timer.stop()
+        if self._inflight is not None and self._inflight.kind != "start":
+            self._cancel_inflight()
+        self._update_buttons()
+
+    def _on_definitions_closed(self) -> None:
+        self._sync_timer()
+        self._update_buttons()
 
     def _submit_workflow(self, request_id: str, payload: object) -> None:
         dialog = self._active_start_dialog
@@ -614,9 +648,16 @@ class WorkflowManagementController(QObject):
             and (self._inflight is None or self._inflight.kind in {"tasks", "task_events"})
             and self._auth_blocked_token != self._availability[1]
             and self._active_start_dialog is None
+            and not self._definitions_controller.is_open
             and not self._shutdown
         )
         self._dialog.set_start_enabled(enabled)
+        self._dialog.set_definitions_enabled(
+            ready
+            and self._active_start_dialog is None
+            and (self._inflight is None or self._inflight.kind != "start")
+            and not self._shutdown
+        )
 
     def _cancel_inflight(
         self,
@@ -644,6 +685,7 @@ class WorkflowManagementController(QObject):
 
     def _on_dialog_closed(self, _result: int) -> None:
         self._timer.stop()
+        self._definitions_controller.close(force=True)
         self._disconnect_client_signals()
         self._epoch += 1
         self._cancel_inflight()
@@ -661,6 +703,7 @@ class WorkflowManagementController(QObject):
         if self._shutdown:
             return
         self._shutdown = True
+        self._definitions_controller.shutdown()
         self._timer.stop()
         self._epoch += 1
         self._cancel_inflight()

@@ -57,6 +57,7 @@ class FakeManager:
         self.replies = replies
         self.requests: list[Any] = []
         self.post_bodies: list[bytes] = []
+        self.put_bodies: list[bytes] = []
 
     def get(self, request: Any) -> FakeReply:
         self.requests.append(request)
@@ -65,6 +66,11 @@ class FakeManager:
     def post(self, request: Any, body: bytes) -> FakeReply:
         self.requests.append(request)
         self.post_bodies.append(body)
+        return self.replies.pop(0)
+
+    def put(self, request: Any, body: bytes) -> FakeReply:
+        self.requests.append(request)
+        self.put_bodies.append(body)
         return self.replies.pop(0)
 
 
@@ -257,6 +263,90 @@ def test_workflow_client_accepts_202_for_result_polling() -> None:
     reply.finished.emit()
 
     assert successes == [("result", 202, {"workflow_id": "workflow-one", "status": "running"})]
+
+
+def test_workflow_definition_client_lists_reads_revision_and_validates() -> None:
+    _app()
+    replies = [
+        FakeReply(b'{"definitions":[],"next_cursor":"v1:next"}', 200),
+        FakeReply(b'{"definition_id":"definition-id","revision":1}', 200),
+        FakeReply(b'{"definition_id":"definition-id","revision":2}', 200),
+        FakeReply(b'{"valid":true,"source_sha256":"a","canonical_sha256":"b"}', 200),
+    ]
+    manager = FakeManager(list(replies))
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    successes: list[tuple[str, int, object]] = []
+    client.workflow_succeeded.connect(lambda *args: successes.append(args))
+    definition_id = "00000000-0000-4000-8000-000000000001"
+
+    assert client.get_control_workflow_definitions(
+        "safe-token", key="definitions:list", cursor="v1:cursor"
+    )
+    assert client.get_control_workflow_definition(definition_id, "safe-token", key="latest")
+    assert client.get_control_workflow_definition(
+        definition_id, "safe-token", key="revision", revision=2
+    )
+    assert client.validate_control_workflow_definition(
+        "safe-token",
+        {"source_yaml": "document: {}\n", "max_live_codex_jobs": 1},
+        key="validate",
+    )
+
+    assert (
+        manager.requests[0]
+        .url()
+        .toString()
+        .endswith("/workflow-definitions?limit=50&cursor=v1:cursor")
+    )
+    assert manager.requests[1].url().toString().endswith(f"/workflow-definitions/{definition_id}")
+    assert (
+        manager.requests[2]
+        .url()
+        .toString()
+        .endswith(f"/workflow-definitions/{definition_id}/revisions/2")
+    )
+    assert manager.requests[3].url().toString().endswith("/workflow-definitions/validate")
+    for reply in replies:
+        reply.finished.emit()
+
+
+def test_workflow_definition_create_update_use_json_put_and_safe_http_errors() -> None:
+    _app()
+    definition_id = "00000000-0000-4000-8000-000000000001"
+    etag = '"workflow-definition-v2-' + "a" * 64 + '"'
+    created = FakeReply(b'{"definition_id":"new-id","revision":1}', 201)
+    conflict = FakeReply(b'{"error":"precondition_failed"}', 412, error=1)
+    manager = FakeManager([created, conflict])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    successes: list[tuple[str, int, object]] = []
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_succeeded.connect(lambda *args: successes.append(args))
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+    create_payload = {
+        "mutation_request_id": "00000000-0000-4000-8000-000000000002",
+        "source_yaml": "document:\n  name: original text\n",
+        "max_live_codex_jobs": 2,
+        "contract": {"future_field": "kept"},
+    }
+    update_payload = {
+        **create_payload,
+        "mutation_request_id": "00000000-0000-4000-8000-000000000003",
+    }
+
+    assert client.create_control_workflow_definition("safe-token", create_payload, key="create")
+    assert client.update_control_workflow_definition(
+        definition_id, "safe-token", update_payload, etag=etag, key="update"
+    )
+    assert json.loads(manager.post_bodies[0]) == create_payload
+    request = manager.requests[1]
+    assert request.url().toString().endswith(f"/workflow-definitions/{definition_id}")
+    assert bytes(request.rawHeader("If-Match")) == etag.encode("ascii")
+    assert json.loads(manager.put_bodies[0]) == update_payload
+    created.finished.emit()
+    conflict.finished.emit()
+
+    assert successes == [("create", 201, {"definition_id": "new-id", "revision": 1})]
+    assert failures == [("update", 412, "precondition_failed")]
 
 
 @pytest.mark.parametrize(

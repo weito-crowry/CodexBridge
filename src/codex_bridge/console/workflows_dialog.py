@@ -192,6 +192,7 @@ class WorkflowManagementDialog(QDialog):
     start_requested = Signal()
     result_requested = Signal()
     graph_visibility_changed = Signal(bool)
+    saved_definitions_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -293,6 +294,8 @@ class WorkflowManagementDialog(QDialog):
         buttons = QHBoxLayout()
         self.refresh_button = QPushButton(tr("Update"), self)
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
+        self.saved_definitions_button = QPushButton(tr("Saved definitions"), self)
+        self.saved_definitions_button.clicked.connect(self.saved_definitions_requested.emit)
         self.start_button = QPushButton(tr("New run"), self)
         self.start_button.clicked.connect(self.start_requested.emit)
         self.result_button = QPushButton(tr("Show result"), self)
@@ -304,6 +307,7 @@ class WorkflowManagementDialog(QDialog):
         self.close_button = QPushButton(tr("Close"), self)
         self.close_button.clicked.connect(self.close)
         buttons.addWidget(self.refresh_button)
+        buttons.addWidget(self.saved_definitions_button)
         buttons.addWidget(self.start_button)
         buttons.addWidget(self.result_button)
         buttons.addWidget(self.copy_button)
@@ -335,6 +339,9 @@ class WorkflowManagementDialog(QDialog):
 
     def set_start_enabled(self, enabled: bool) -> None:
         self.start_button.setEnabled(enabled)
+
+    def set_definitions_enabled(self, enabled: bool) -> None:
+        self.saved_definitions_button.setEnabled(enabled)
 
     def set_message(self, message: str) -> None:
         self.status_label.setText(message)

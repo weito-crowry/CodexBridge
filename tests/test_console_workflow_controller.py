@@ -62,6 +62,40 @@ class FakeWorkflowClient:
         self.calls.append(("start", key, token, payload))
         return True
 
+    def get_control_workflow_definitions(
+        self, token: str, *, key: str, cursor: str | None = None, limit: int = 50
+    ) -> bool:
+        self.calls.append(("definitions_list", key, token, {"cursor": cursor, "limit": limit}))
+        return True
+
+    def get_control_workflow_definition(
+        self, definition_id: str, token: str, *, key: str, revision: int | None = None
+    ) -> bool:
+        self.calls.append(("definition_detail", key, token, (definition_id, revision)))
+        return True
+
+    def validate_control_workflow_definition(
+        self, token: str, payload: object, *, key: str
+    ) -> bool:
+        self.calls.append(("definition_validate", key, token, payload))
+        return True
+
+    def create_control_workflow_definition(self, token: str, payload: object, *, key: str) -> bool:
+        self.calls.append(("definition_create", key, token, payload))
+        return True
+
+    def update_control_workflow_definition(
+        self,
+        definition_id: str,
+        token: str,
+        payload: object,
+        *,
+        etag: str,
+        key: str,
+    ) -> bool:
+        self.calls.append(("definition_update", key, token, (definition_id, payload, etag)))
+        return True
+
     def abort_workflow_request(self, key: str) -> None:
         self.aborted.append(key)
 
@@ -226,6 +260,29 @@ def test_workflow_controller_loads_list_detail_and_result_in_order(
     assert "workflow complete" in controller.dialog.final_text_view.toPlainText()
     assert controller.dialog.result_json.toPlainText().startswith("{")
     controller.shutdown()
+
+
+def test_saved_definition_dialog_pauses_run_polling_and_excludes_new_run(
+    managed_controller: ControllerFactory,
+) -> None:
+    _window, client, controller = managed_controller()
+    run_list = client.calls[-1]
+    assert run_list[0] == "list"
+    assert controller.timer.isActive()
+
+    controller.dialog.saved_definitions_button.click()
+
+    assert client.aborted == [run_list[1]]
+    assert controller._definitions_controller.is_open
+    assert not controller.timer.isActive()
+    assert not controller.dialog.start_button.isEnabled()
+    assert client.calls[-1][0] == "definitions_list"
+    controller._start_new_workflow()
+    assert controller._active_start_dialog is None
+
+    controller._definitions_controller.close(force=True)
+    assert not controller._definitions_controller.is_open
+    assert controller.timer.isActive()
 
 
 def test_workflow_controller_polls_graph_only_when_visible_and_pages_one_event_batch_per_tick(
