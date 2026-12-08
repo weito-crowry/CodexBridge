@@ -8,17 +8,22 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import anyio
 import httpx2 as httpx
 import pytest
 import yaml
+from mcp import ClientSession
 
 from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
+from codex_bridge.server import create_app
 from codex_bridge.ui_api import create_ui_app
 from codex_bridge.workflows.manager import (
     WorkflowManagerError,
@@ -62,6 +67,39 @@ def _i6_recipe_contract(variant: str, filename: str) -> dict[str, Any]:
 class _ReadyBridge:
     app_server_ready = True
     app_server_os_pid = 12345
+
+
+class _TaskMcpRuntime:
+    def __init__(self, workflow_service: WorkflowService) -> None:
+        self.workflow_service = workflow_service
+        self.bridge = SimpleNamespace()
+
+    async def start(self) -> None:
+        return None
+
+    async def shutdown(self) -> None:
+        return None
+
+
+@asynccontextmanager
+async def _task_mcp_client(app: Any) -> AsyncIterator[ClientSession]:
+    async with app.router.lifespan_context(app):
+        lowlevel = app.state.mcp_lowlevel_server
+        client_send, client_receive = anyio.create_memory_object_stream(0)
+        server_send, server_receive = anyio.create_memory_object_stream(0)
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(
+                lowlevel.run,
+                client_receive,
+                server_send,
+                lowlevel.create_initialization_options(),
+            )
+            try:
+                async with ClientSession(server_receive, client_send) as client:
+                    await client.initialize()
+                    yield client
+            finally:
+                task_group.cancel_scope.cancel()
 
 
 def _contract(*, child: bool = False) -> dict[str, Any]:
@@ -223,6 +261,7 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from codex_bridge.workflows import d6_node_observation_reader as observation_reader_module
     from codex_bridge.workflows import d6_tree_projection as tree_projection_module
     from codex_bridge.workflows import service as service_module
     from codex_bridge.workflows.d6_tree_projection import (
@@ -461,6 +500,19 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             }
 
         files_before_projection = projection_file_digests()
+        original_reader = observation_reader_module.read_d6_node_observation_journal_v1
+        reader_calls = 0
+
+        def count_journal_reads(*args: Any, **kwargs: Any) -> Any:
+            nonlocal reader_calls
+            reader_calls += 1
+            return original_reader(*args, **kwargs)
+
+        monkeypatch.setattr(
+            observation_reader_module,
+            "read_d6_node_observation_journal_v1",
+            count_journal_reads,
+        )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 2345)),
             base_url="http://localhost",
@@ -479,14 +531,86 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 f"{_WORKFLOWS}/{workflow_id}/task-events?after_id=9&limit=7",
                 headers=_authorized(),
             )
+            assert reader_calls == 0
+            tasks_v2_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/tasks?projection_version=2",
+                headers=_authorized(),
+            )
+            repeated_tasks_v2_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/tasks?projection_version=2",
+                headers=_authorized(),
+            )
+            events_v2_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/task-events?projection_version=2&after_id=0&limit=7",
+                headers=_authorized(),
+            )
             files_after_events = projection_file_digests()
 
         assert tasks_response.status_code == 200, tasks_response.text
         assert repeated_tasks_response.status_code == 200, repeated_tasks_response.text
         assert events_response.status_code == 200, events_response.text
+        assert tasks_v2_response.status_code == 200, tasks_v2_response.text
+        assert events_v2_response.status_code == 200, events_v2_response.text
+        assert repeated_tasks_v2_response.status_code == 200
+        assert reader_calls == 3
         assert files_after_first_tasks == files_before_projection
         assert files_after_second_tasks == files_before_projection
         assert files_after_events == files_before_projection
+        tasks_v2 = tasks_v2_response.json()
+        repeated_tasks_v2 = repeated_tasks_v2_response.json()
+        events_v2 = events_v2_response.json()
+        assert tasks_v2["snapshot_version"] == repeated_tasks_v2["snapshot_version"]
+        assert tasks_v2["schema_version"] == 2
+        assert tasks_v2["root_definition_id"] == root_id
+        assert tasks_v2["root_definition_revision"] == 1
+        assert tasks_v2["workflow_status"] == "succeeded"
+        assert tasks_v2["nodes"] and tasks_v2["edges"]
+        assert all(node["state"] == "unknown" for node in tasks_v2["nodes"])
+        assert len(tasks_v2["execution_scopes"]) == 3
+        assert tasks_v2["execution_scopes"][0]["execution_id"] == run_id
+        child_scopes = [scope for scope in tasks_v2["execution_scopes"] if scope["kind"] == "child"]
+        assert len(child_scopes) == 2
+        assert all(scope["state"] == "receipt_verified" for scope in child_scopes)
+        assert all(scope["parent"]["execution_id"] == run_id for scope in child_scopes)
+        assert tasks_v2["execution_coverage"] == "partial"
+        assert tasks_v2["record_counts"]["attempts"]["total"] == 3
+        assert tasks_v2["record_counts"]["node_executions"]["returned"] == 22
+        assert (
+            len(json.dumps(tasks_v2, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            <= 256 * 1024
+        )
+        assert "attributes" not in json.dumps(tasks_v2)
+        assert events_v2["schema_version"] == 2
+        assert len(events_v2["events"]) == 7
+        assert events_v2["events"][0]["source"] == "node_observation"
+        assert events_v2["journal_summary"]["accepted_event_count"] == 57
+        assert events_v2["journal_summary"]["accepted_attempt_count"] == 3
+        assert events_v2["next_after_id"] == events_v2["events"][-1]["event_id"]
+        assert events_v2["has_more"] is True
+        assert not any(value in json.dumps(tasks_v2) for value in ('"NG"', '"OK"'))
+        assert not any(value in json.dumps(events_v2) for value in ('"NG"', '"OK"'))
+        mcp_app = create_app(
+            replace(_config(tmp_path, enable_d6=True), workflow_mcp_permissions=("read",)),
+            runtime_factory=lambda _config: _TaskMcpRuntime(service),
+        )
+        async with _task_mcp_client(mcp_app) as mcp_client:
+            mcp_tasks = await mcp_client.call_tool(
+                "workflow_run_tasks",
+                {"workflow_id": workflow_id, "projection_version": 2},
+            )
+            mcp_events = await mcp_client.call_tool(
+                "workflow_run_events",
+                {
+                    "workflow_id": workflow_id,
+                    "projection_version": 2,
+                    "after_id": 0,
+                    "limit": 7,
+                },
+            )
+        assert mcp_tasks.structured_content == tasks_v2
+        assert mcp_events.structured_content == events_v2
+        assert reader_calls == 5
+        assert projection_file_digests() == files_before_projection
         tasks = tasks_response.json()
         assert tasks["schema_version"] == 1
         assert tasks["coverage"] == "partial"
@@ -548,6 +672,16 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 "SELECT COUNT(*) FROM child_receipts"
             ).fetchone()[0]
         assert recovered_receipt_count == receipt_count
+        recovered_tasks_v2 = await service.get_workflow_tasks(workflow_id, projection_version=2)
+        assert recovered_tasks_v2["workflow_status"] == "succeeded"
+        # This second recovery happens after every root/child workflow has
+        # checkpointed SUCCESS, so no Interpreter re-entry is expected.
+        assert (
+            recovered_tasks_v2["record_counts"]["attempts"]["total"]
+            == tasks_v2["record_counts"]["attempts"]["total"]
+        )
+        recovered_attempt_ids = {item["attempt_id"] for item in recovered_tasks_v2["attempts"]}
+        assert len(recovered_attempt_ids) == len(recovered_tasks_v2["attempts"])
 
         reopened_root = manager._verify_d6_run(
             state_root / run_id,
@@ -816,6 +950,22 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 limit=4,
                 allowed_roots=(str(tmp_path),),
             )
+            tasks_v2 = project_workflow_tasks(
+                state_root,
+                request_row,
+                raced_success,
+                allowed_roots=(str(tmp_path),),
+                projection_version=2,
+            )
+            events_v2 = project_workflow_task_events(
+                state_root,
+                request_row,
+                raced_success,
+                after_id=17,
+                limit=4,
+                allowed_roots=(str(tmp_path),),
+                projection_version=2,
+            )
             assert tasks["coverage"] == "unavailable"
             assert tasks["coverage_reason"] == "run_integrity_invalid"
             assert tasks["reason_code"] == "run_integrity_invalid"
@@ -827,6 +977,16 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             assert events["events"] == []
             assert events["next_after_id"] == 17
             assert events["has_more"] is False
+            assert tasks_v2["schema_version"] == 2
+            assert tasks_v2["coverage"] == "unavailable"
+            assert tasks_v2["coverage_reason"] == "run_integrity_invalid"
+            assert tasks_v2["nodes"] == [] and tasks_v2["edges"] == []
+            assert events_v2["schema_version"] == 2
+            assert events_v2["coverage"] == "unavailable"
+            assert events_v2["coverage_reason"] == "run_integrity_invalid"
+            assert events_v2["events"] == []
+            assert events_v2["next_after_id"] == 17
+            assert events_v2["has_more"] is False
 
         manifest_path = run_dir / "manifest.json"
         original_manifest = manifest_path.read_bytes()

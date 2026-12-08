@@ -127,6 +127,7 @@ class D6NodeObservationJournalSummaryV1:
     excluded_event_count: int = field(repr=False)
     open_attempt_count: int = field(repr=False)
     latest_event_id: int | None = field(repr=False)
+    retry_from_event_id: int | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return (

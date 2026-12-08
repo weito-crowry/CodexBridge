@@ -1,6 +1,6 @@
 # D8-I0: Workflow GUI管理・実行表示とMCP拡充（初期設計）
 
-- **文書状態:** D8のformal designは **DRAFT**。I0は承認済み基本設計を初期設計として記録した。後続の承認済みI1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2はそれぞれ限定scopeで実装・focused検証済み。I2-B2はC/D後に再評価し、I2-C3/Dとその他のD8製品実装は未着手。
+- **文書状態:** D8のformal designは **DRAFT**。I0は承認済み基本設計を初期設計として記録した。後続の承認済みI1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2、I2-C3、I2-Dはそれぞれ限定scopeで実装・focused検証済み。I2-B2は保留のまま、I3/I4/I5/I6/I7は未完了。
 - **調査基点:** `dev` / `a358177c21f87d2b989750be14670ddb7e5911ee`。
 - **前提:** [Workflow基本仕様 v0.2](../requirements.md)、[現行実装とターゲット構成](../architecture.md)、現行HTTP/MCP/Consoleの公開契約。
 - **課題:** [#245: D6 v3 Workflowのtasks/task-events read-only projection対応](https://github.com/weito-crowry/CodexBridge/issues/245)。#221/#242/#243は既存のopen課題として扱い、本書では状態を変更しない。
@@ -46,7 +46,7 @@ D8では既存の保存定義・Workflow実行・read-only状態取得を土台�
 ### 3.2 定義graphと実行graph
 
 - 次の対象を混同しない: definition graph（`definition_id` / `revision` / node pointer）、実行にpinnedされたrevision graph、run/child execution instance、反復ごとのnode execution。
-- 同じnode pointerがiterationやchildの間で衝突しないよう、概念上はrun identity、child invocation identity、pinned definition revision、node pointer、iteration vectorを組み合わせて識別する。公開wireとpaginationの詳細はI2で確定する。
+- 同じnode pointerがiterationやchildの間で衝突しないよう、公開tasks schema 2ではrun/execution identity、pinned definition revision、node pointer、iteration vector、attempt ID、task ordinalを組み合わせる。events schema 2はroot journal event IDをexclusive cursorとして使い、詳細は[I2-D実装・受入記録](D8-I2D-execution-projection-api.md)に記す。
 - 最新definitionではなくrunが参照したpinned sourceを表示する。requestのraw state、authoritative workflow status、business result、projection coverage/evidenceは別々の軸として表示する。
 - `unknown`を`skipped`へ置き換えない。Workflowの成功から全nodeの成功を推定しない。node状態とevidenceの出所・coverageを画面で追えるようにする。
 
@@ -70,14 +70,14 @@ D8では既存の保存定義・Workflow実行・read-only状態取得を土台�
 | I2-C1 | D6 native node lifecycle observation journal | [I2-C1実装・受入記録](D8-I2C1-node-observation-journal.md)。root/child attemptとtask lifecycleを補助sidecarへ記録。DBOS step/API wire変更なし |
 | I2-C2 | structured loop/branch/control observation補完 | [I2-C2実装・受入記録](D8-I2C2-loop-control-observation.md)。schema v2 sidecarで反復/分岐/control/failureをbest-effort記録。schema v1はmigrationしない |
 | I2-C3 | journal readerとprivate evidence接続 | [I2-C3実装・受入記録](D8-I2C3-node-observation-reader.md)。schema 1/2をread-only検証し、verified scopeのattempt/eventをpartial evidenceへ接続 |
-| I2-D | public API/MCPとpagination | identity、cursor/page、認可・cap・HTTP/MCP契約を別途決定 |
+| I2-D | public API/MCPとpagination | [I2-D実装・受入記録](D8-I2D-execution-projection-api.md)。既存tasks/events schema 2をHTTP/MCPに公開。legacy/STRICT_V2はschema 1へfallbackし、#245はopen維持 |
 | I3 | definition管理GUI | list/revision/YAML/contract/validate/create/update/saved start、ETag競合、未知項目保持 |
 | I4 | graphical editor | node/edge/property/structured scope、未対応構造のlossless退避、round-trip |
 | I5 | execution GUI | status/iteration/tree/drilldown、pinned revision表示、可視時refresh、stale response抑止 |
 | I6 | 既存MCPの不足分とHTTP parity | 既存tool/APIを先に再利用し、不足が確認されたtoolだけ補う。permission/cap/error互換を確認 |
 | I7 | 統合検証と限定実機受入 | D7 recipeの代表構造、legacy/v2/v3、tamper、revision pin、read-only、secret/cap、GUI stale responseを確認 |
 
-I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2、I2-C3はそれぞれ個別に承認された範囲で実装済みである。I2-B2はC/D後に必要性を再評価する。I2-Dと以降の具体wireと詳細な受入条件は各sliceで決める。I2-A/B1/C1/C2/C3はpublic APIやGUIに接続せず、完了sliceはD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
+I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2、I2-C3、I2-Dはそれぞれ個別に承認された範囲で実装済みである。I2-B2はC/D後の再評価待ちで、pickle本文を読む実装はない。I2-Dは既存tasks/events APIへ限定的に接続したが、GUIはI5で実装する。完了sliceはD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
 
 ## 5. focused testと受入の概略
 
@@ -89,13 +89,13 @@ I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2、I2-C3はそれぞれ個別に承認
 - **I2-C2:** ordinary/structured loop、branch/control、選定failure境界をschema v2 sidecarへbest-effort記録し、legacy observerとDBOS replay契約を維持する。[I2-C2実装・受入記録](D8-I2C2-loop-control-observation.md)を参照。schema v1の移行・上書きはせず、C3 readerがv1/v2と欠落を扱う。
 - **I2-C3:** [I2-C3実装・受入記録](D8-I2C3-node-observation-reader.md)の通り、schema 1/2、欠落marker、scope race、tamperをread-onlyで検証し、status/resultを変えない。readerのdefault opt-outも確認する。
 - **I2-B2:** pure/Git observe候補本文が実fixtureで全て`py_pickle`だったため保留し、C/D後にGit mutation prepare/apply、variable/D5 checkpointのportable readerが必要か再評価する。
-- **I2-D:** public tasks/events API・MCP接続とpaginationを別途検証する。I2-Aのprivate typeをそのままwireへ公開しない。
+- **I2-D:** [I2-D実装・受入記録](D8-I2D-execution-projection-api.md)に記す通り、version 2 wireのHTTP/MCP parity、legacy/v2 fallback、caps、journal cursor barrier、read-only性をfocused testで確認する。private dataclassを無条件serializeせず、明示allowlistで投影する。
 - **I3/I4:** server validationとcontract、immutable revision、ETag競合時の非上書き、GUI編集round-trip、未知/未対応YAMLの保持、定義読み書きとexecute permissionの分離を確認する。
 - **I5:** run/revision固定、選択変更後のstale response除外、hidden tabでの不要poll抑止、single-inflight、event cursor/page cap、unknown/skippedの区別を確認する。
 - **I6:** tools/listと実行時認可のread/write/execute、既存cap、応答上限、error互換、HTTP/MCP parityをtoolごとに確認する。個別確認前にMCP全体のD6対応を断定しない。
 - **I7:** 上記回帰を統合し、D7 recipeの代表的な定義構造を使う。D7の既存実機runは再実行しない。D8の実運用確認が必要な場合は専用runを用い、実運用の最終確認は一回を原則とする。実機確認の対象runtime/SHAと限定scopeは証跡へ記録する。
 
-I0時点の文書化では製品テスト、実機run、Bridge再起動を行わなかった。後続sliceのfocused testと結果は各専用記録に記す。D7既存実機runとBridge再起動はI1-A/I1-B/I2-A/I2-B1/I2-C1/C2/C3で行っていない。I2-B1/C1/C2/C3は隔離DBOS fixtureだけを利用した。
+I0時点の文書化では製品テスト、実機run、Bridge再起動を行わなかった。後続sliceのfocused testと結果は各専用記録に記す。D7既存実機runとBridge再起動はI1-A/I1-B/I2-A/I2-B1/I2-C1/C2/C3/Dで行っていない。I2-B1/C1/C2/C3/Dは隔離DBOS fixtureだけを利用した。
 
 ## 6. D7受入記録との境界
 

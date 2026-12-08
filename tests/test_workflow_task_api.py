@@ -102,6 +102,14 @@ async def test_task_http_routes_read_projection_and_events_with_control_auth(
             f"{_PATH}/{snapshot.workflow_id}/task-events?after_id=0&limit=5",
             headers={"authorization": f"Bearer {_TOKEN}"},
         )
+        tasks_v2 = await client.get(
+            f"{_PATH}/{snapshot.workflow_id}/tasks?projection_version=2",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+        )
+        events_v2 = await client.get(
+            f"{_PATH}/{snapshot.workflow_id}/task-events?projection_version=2",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+        )
         denied = await client.get(f"{_PATH}/{snapshot.workflow_id}/tasks")
         denied_events = await client.get(f"{_PATH}/{snapshot.workflow_id}/task-events")
         bad_origin = await client.get(
@@ -123,8 +131,12 @@ async def test_task_http_routes_read_projection_and_events_with_control_auth(
 
     assert tasks.status_code == 200
     assert tasks.json()["workflow_id"] == snapshot.workflow_id
+    assert tasks_v2.status_code == 200
+    assert tasks_v2.json() == tasks.json()
     assert events.status_code == 200
     assert events.json()["events"] == []
+    assert events_v2.status_code == 200
+    assert events_v2.json() == events.json()
     assert denied.status_code == denied_events.status_code == bad_origin.status_code == 403
     assert bad_host.status_code == 400
     assert invalid_id.status_code == 400
@@ -159,6 +171,39 @@ async def test_task_events_rejects_invalid_or_extra_query_parameters(
     async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
         response = await client.get(
             f"{_PATH}/{snapshot.workflow_id}/task-events?{query}",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+        )
+
+    assert response.status_code == 400
+    assert response.json() == {"error": expected_error}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "query", "expected_error"),
+    [
+        ("tasks", "projection_version=0", "invalid_version"),
+        ("tasks", "projection_version=true", "invalid_version"),
+        ("tasks", "projection_version=2&projection_version=1", "invalid_version"),
+        ("tasks", "unexpected=1", "invalid_query"),
+        ("task-events", "projection_version=3", "invalid_version"),
+        ("task-events", "projection_version=1&projection_version=2", "invalid_version"),
+        ("task-events", "unexpected=1", "invalid_query"),
+    ],
+)
+async def test_task_routes_reject_invalid_projection_version_and_unknown_query(
+    tmp_path: Path, path: str, query: str, expected_error: str
+) -> None:
+    app, service = _app(tmp_path)
+    snapshot = await service.start_workflow(
+        client_request_id="task-api-request-001",
+        workflow_yaml=json.dumps(_WORKFLOW),
+        input_data={"value": 1},
+        workspace_root=str(tmp_path / "workspace"),
+    )
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        response = await client.get(
+            f"{_PATH}/{snapshot.workflow_id}/{path}?{query}",
             headers={"authorization": f"Bearer {_TOKEN}"},
         )
 

@@ -105,11 +105,23 @@ def test_strict_v2_projection_keeps_legacy_coverage_reason(
 
     if projection_kind == "tasks":
         result = task_projection.project_workflow_tasks(tmp_path, row, inspection)
+        result_v2 = task_projection.project_workflow_tasks(
+            tmp_path, row, inspection, projection_version=2
+        )
     else:
         result = task_projection.project_workflow_task_events(
             tmp_path, row, inspection, after_id=7, limit=10
         )
+        result_v2 = task_projection.project_workflow_task_events(
+            tmp_path,
+            row,
+            inspection,
+            after_id=7,
+            limit=10,
+            projection_version=2,
+        )
 
+    assert result_v2 == result
     assert result["coverage"] == "partial"
     assert result["coverage_reason"] == "workflow_not_confirmed"
     assert result["reason_code"] == "strict_execution_uncertain"

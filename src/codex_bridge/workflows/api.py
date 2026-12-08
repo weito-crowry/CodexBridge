@@ -252,8 +252,18 @@ def create_workflow_routes(
         if forbidden is not None:
             return forbidden
         try:
-            projection = await service.get_workflow_tasks(request.path_params["workflow_id"])
+            projection_version = _parse_projection_query(request)
+            if projection_version == 2:
+                projection = await service.get_workflow_tasks(
+                    request.path_params["workflow_id"], projection_version=2
+                )
+            else:
+                projection = await service.get_workflow_tasks(request.path_params["workflow_id"])
             return JSONResponse(projection)
+        except WorkflowTaskQueryError as error:
+            return JSONResponse({"error": error.error_code}, status_code=400)
+        except WorkflowRequestError:
+            return JSONResponse({"error": "invalid_query"}, status_code=400)
         except ValueError:
             return JSONResponse({"error": "invalid_workflow_id"}, status_code=400)
         except WorkflowNotFoundError:
@@ -268,12 +278,20 @@ def create_workflow_routes(
         if forbidden is not None:
             return forbidden
         try:
-            after_id, limit = _parse_task_event_query(request)
-            projection = await service.get_workflow_task_events(
-                request.path_params["workflow_id"],
-                after_id=after_id,
-                limit=limit,
-            )
+            after_id, limit, projection_version = _parse_task_event_query(request)
+            if projection_version == 2:
+                projection = await service.get_workflow_task_events(
+                    request.path_params["workflow_id"],
+                    after_id=after_id,
+                    limit=limit,
+                    projection_version=2,
+                )
+            else:
+                projection = await service.get_workflow_task_events(
+                    request.path_params["workflow_id"],
+                    after_id=after_id,
+                    limit=limit,
+                )
             return JSONResponse(projection)
         except WorkflowTaskQueryError as error:
             return JSONResponse({"error": error.error_code}, status_code=400)
@@ -504,17 +522,40 @@ def _decode_agent_cursor(value: str) -> tuple[int, str]:
         raise WorkflowAgentQueryError("invalid_cursor") from None
 
 
-def _parse_task_event_query(request: Request) -> tuple[int, int]:
+def _parse_projection_query(request: Request) -> int:
     items = list(request.query_params.multi_items())
-    if any(key not in {"after_id", "limit"} for key, _value in items):
+    if any(key != "projection_version" for key, _value in items):
         raise WorkflowTaskQueryError("invalid_query")
-    values: dict[str, list[str]] = {"after_id": [], "limit": []}
+    values = [value for _key, value in items]
+    if not values:
+        return 1
+    return _parse_projection_version(values)
+
+
+def _parse_projection_version(values: list[str]) -> int:
+    if len(values) != 1:
+        raise WorkflowTaskQueryError("invalid_version")
+    raw_version = values[0]
+    if not raw_version.isascii() or not raw_version.isdigit():
+        raise WorkflowTaskQueryError("invalid_version")
+    version = int(raw_version)
+    if version not in {1, 2}:
+        raise WorkflowTaskQueryError("invalid_version")
+    return version
+
+
+def _parse_task_event_query(request: Request) -> tuple[int, int, int]:
+    items = list(request.query_params.multi_items())
+    if any(key not in {"after_id", "limit", "projection_version"} for key, _value in items):
+        raise WorkflowTaskQueryError("invalid_query")
+    values: dict[str, list[str]] = {"after_id": [], "limit": [], "projection_version": []}
     for key, value in items:
         values[key].append(value)
     if len(values["after_id"]) > 1:
         raise WorkflowTaskQueryError("invalid_cursor")
     if len(values["limit"]) > 1:
         raise WorkflowTaskQueryError("invalid_limit")
+    projection_version = _parse_projection_version(values["projection_version"] or ["1"])
     after_id = 0
     if values["after_id"]:
         raw_after_id = values["after_id"][0]
@@ -537,7 +578,7 @@ def _parse_task_event_query(request: Request) -> tuple[int, int]:
             raise WorkflowTaskQueryError("invalid_limit") from None
         if not 1 <= limit <= _MAX_TASK_EVENT_QUERY_LIMIT:
             raise WorkflowTaskQueryError("invalid_limit")
-    return after_id, limit
+    return after_id, limit, projection_version
 
 
 def _snapshot_json(snapshot: WorkflowSnapshot) -> dict[str, object]:

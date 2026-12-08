@@ -145,7 +145,10 @@ def project_workflow_tasks(
     inspection: _RunInspection,
     *,
     allowed_roots: tuple[str, ...] = (),
+    projection_version: int = 1,
 ) -> dict[str, Any]:
+    if type(projection_version) is not int or projection_version not in {1, 2}:
+        raise ValueError("projection_version is invalid")
     snapshot = _snapshot_from_inspection(row, inspection)
     base = {
         "schema_version": 1,
@@ -170,6 +173,15 @@ def project_workflow_tasks(
                 snapshot, reason_only=True, reason_code="run_integrity_invalid"
             )
         )
+        if (
+            projection_version == 2
+            and inspection._strict_metadata is not None
+            and inspection._strict_metadata.run_format_version == 3
+        ):
+            from .d6_execution_projection import unavailable_d6_tasks_v2
+
+            unavailable = unavailable_d6_tasks_v2(base, issue.reason)
+            return _attach_snapshot_version(unavailable, snapshot, None, ())
         return _attach_snapshot_version(base, snapshot, None, ())
 
     strict_v3 = _is_d6_projection_verification(strict_verification)
@@ -215,18 +227,48 @@ def project_workflow_tasks(
     except Exception:
         base["coverage"] = "partial"
         base["coverage_reason"] = "graph_invalid"
+        if projection_version == 2 and strict_v3 and strict_verification is not None:
+            from .d6_execution_projection import unavailable_d6_tasks_v2
+
+            unavailable = unavailable_d6_tasks_v2(
+                base, "graph_invalid", manifest=strict_verification.manifest
+            )
+            unavailable["coverage"] = "partial"
+            return _attach_snapshot_version(unavailable, snapshot, None, ())
         return _attach_snapshot_version(base, snapshot, None, ())
 
     if strict_v2 or strict_v3:
         if strict_v2:
             return _project_strict_static_tasks(base, snapshot, static_nodes, static_edges)
-        return _project_strict_static_tasks(
+        static_projection = _project_strict_static_tasks(
             base,
             snapshot,
             static_nodes,
             static_edges,
             coverage_reason=projection_reason,
         )
+        if projection_version == 2:
+            from .d6_execution_projection import project_d6_tasks_v2, unavailable_d6_tasks_v2
+
+            d6_source = cast(Any, strict_verification)
+            evidence = inspection._d6_execution_evidence
+            if evidence is not None and not _d6_evidence_matches_source(
+                evidence, row, d6_source.manifest
+            ):
+                unavailable = unavailable_d6_tasks_v2(
+                    static_projection,
+                    "run_integrity_invalid",
+                    manifest=d6_source.manifest,
+                )
+                return _attach_snapshot_version(unavailable, snapshot, None, ())
+
+            projected = project_d6_tasks_v2(
+                static_projection,
+                manifest=d6_source.manifest,
+                evidence=evidence,
+            )
+            return _attach_snapshot_version(projected, snapshot, None, ())
+        return static_projection
 
     node_ids = {node["node_id"] for node in static_nodes}
     journal_reason: str | None = None
@@ -587,7 +629,10 @@ def project_workflow_task_events(
     after_id: int,
     limit: int,
     allowed_roots: tuple[str, ...] = (),
+    projection_version: int = 1,
 ) -> dict[str, Any]:
+    if type(projection_version) is not int or projection_version not in {1, 2}:
+        raise ValueError("projection_version is invalid")
     if type(after_id) is not int or not 0 <= after_id <= 2**63 - 1:
         raise ValueError("after_id is invalid")
     if type(limit) is not int or not 1 <= limit <= 100:
@@ -647,6 +692,26 @@ def project_workflow_task_events(
         if strict_v2 or strict_v3:
             base["coverage"] = "partial"
             base["coverage_reason"] = "workflow_not_confirmed" if strict_v2 else projection_reason
+            if strict_v3 and projection_version == 2:
+                from .d6_execution_projection import project_d6_events_v2
+
+                d6_source = cast(Any, strict_verification)
+                evidence = inspection._d6_execution_evidence
+                if evidence is not None and not _d6_evidence_matches_source(
+                    evidence, row, d6_source.manifest
+                ):
+                    from .d6_execution_projection import unavailable_d6_events_v2
+
+                    return unavailable_d6_events_v2(
+                        base, "run_integrity_invalid", after_id=after_id
+                    )
+
+                return project_d6_events_v2(
+                    base,
+                    evidence,
+                    after_id=after_id,
+                    limit=limit,
+                )
             return base
         events, latest = _read_journal(run_dir, row, {node["node_id"] for node in nodes})
     except _ProjectionIssue as issue:
@@ -658,10 +723,28 @@ def project_workflow_task_events(
                 reason_code="run_integrity_invalid",
             )
         )
+        if (
+            projection_version == 2
+            and inspection._strict_metadata is not None
+            and inspection._strict_metadata.run_format_version == 3
+        ):
+            from .d6_execution_projection import unavailable_d6_events_v2
+
+            return unavailable_d6_events_v2(base, issue.reason, after_id=after_id)
         return base
     except Exception:
         base["coverage"] = "partial"
         base["coverage_reason"] = "graph_invalid"
+        if (
+            projection_version == 2
+            and inspection._strict_metadata is not None
+            and inspection._strict_metadata.run_format_version == 3
+        ):
+            from .d6_execution_projection import unavailable_d6_events_v2
+
+            result = unavailable_d6_events_v2(base, "graph_invalid", after_id=after_id)
+            result["coverage"] = "partial"
+            return result
         return base
 
     snapshot = _snapshot_from_inspection(row, inspection)
@@ -1960,3 +2043,14 @@ def _json_bytes(value: Any) -> bytes:
         allow_nan=False,
         separators=(",", ":"),
     ).encode("utf-8")
+
+
+def _d6_evidence_matches_source(evidence: Any, row: _RequestRow, manifest: Any) -> bool:
+    identity = evidence.root
+    return bool(
+        identity.root_run_id == row.run_id == manifest.run_id
+        and identity.execution_id == row.run_id
+        and identity.workflow_id == row.workflow_id == manifest.workflow_id
+        and identity.definition_id == manifest.definition_id
+        and identity.definition_revision == manifest.definition_revision
+    )

@@ -463,6 +463,7 @@ def _project_rows(
     if raw.schema_version == 1:
         reasons.add("schema1_loop_coverage_missing")
     attempt_by_id: dict[str, tuple[dict[str, object], Any]] = {}
+    unverified_attempt_ids: set[str] = set()
     accepted_attempts: list[D6NodeObservationAttemptV1] = []
     for row in raw.attempts:
         attempt_id = row.get("attempt_id")
@@ -477,6 +478,7 @@ def _project_rows(
         scope = scopes.get(execution_id)
         if scope is None:
             reasons.add("unverified_scope")
+            unverified_attempt_ids.add(attempt_id)
             continue
         if not _attempt_matches_scope(row, scope):
             reasons.add("invalid_attempt")
@@ -490,9 +492,21 @@ def _project_rows(
         attempt_by_id[attempt_id] = (row, scope)
 
     events_by_attempt: dict[str, list[dict[str, object]]] = defaultdict(list)
+    retry_from_event_id: int | None = None
     for row in raw.events:
         attempt_id = row.get("attempt_id")
         rowid = row.get("_rowid")
+        event_id = row.get("event_id")
+        if (
+            attempt_id in unverified_attempt_ids
+            and type(event_id) is int
+            and event_id >= 0
+            and type(rowid) is int
+            and rowid not in raw.orphan_rowids
+        ):
+            retry_from_event_id = (
+                event_id if retry_from_event_id is None else min(retry_from_event_id, event_id)
+            )
         if (
             type(attempt_id) is not str
             or type(rowid) is not int
@@ -555,6 +569,7 @@ def _project_rows(
         excluded_event_count=excluded_event_count,
         open_attempt_count=open_attempt_count,
         latest_event_id=raw.latest_event_id,
+        retry_from_event_id=retry_from_event_id,
     )
     return D6NodeObservationJournalEvidenceV1(
         summary=summary,

@@ -407,6 +407,7 @@ def test_reader_excludes_unverified_scope_race_without_losing_known_attempt(
     assert evidence.summary.excluded_attempt_count == 1
     assert evidence.summary.accepted_event_count == 4
     assert evidence.summary.excluded_event_count == 1
+    assert getattr(evidence.summary, "retry_from_event_id", None) == 5
     assert all(
         item.identity.execution_id != "unobserved-child-execution" for item in evidence.attempts
     )

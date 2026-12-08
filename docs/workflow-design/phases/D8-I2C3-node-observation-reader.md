@@ -3,7 +3,7 @@
 - **状態:** 承認済みC3 scopeを実装し、focused verification済み。D8 formal designは **DRAFT** のまま。
 - **基点:** C2受入済みcommit `9c987fabb370e1df1173bf304885363392bafec6`。
 - **範囲:** schema 1/2の`d6-node-observations.sqlite`をread-onlyで検証・投影し、I2-A/B1のprivate `D6ExecutionEvidenceV1`へ接続。
-- **範囲外:** I2-D public tasks/events、HTTP/MCP、pagination、GUI、I2-B2 checkpoint拡張、writer/event semantics、DBOS/worker変更、実運用run、migration。
+- **このsliceの範囲外:** I2-D public tasks/events、HTTP/MCP、pagination、GUI、I2-B2 checkpoint拡張、writer/event semantics、DBOS/worker変更、実運用run、migration。I2-D接続結果は[D8-I2-D記録](D8-I2D-execution-projection-api.md)を参照。
 
 ## 1. read-only reader
 
@@ -44,16 +44,17 @@ v1 fixtureではattempt start/task start/task complete/attempt returnの4 event�
 
 ## 4. 後続sliceと制約
 
-- **I2-D:** private evidenceをpublic tasks/events HTTP/MCPへ写すscope、cursor/pagination、response cap、permission、HTTP/MCP parityを別途設計・実装する。今回のprivate typesをそのままwireへ出さない。
+- **I2-D:** [I2-D実装・受入記録](D8-I2D-execution-projection-api.md)でprivate evidenceを既存tasks/events HTTP/MCP schema 2へallowlist projectionした。unknown child scopeではjournal readerが`retry_from_event_id`を保持し、wire cursorが未検証eventを飛び越さない。C3自体のtyped private structuresはそのままJSON serializeしない。
 - **I2-B2:** 実fixtureのpure/Git observe候補は`py_pickle`だったため保留中。C/D後にGit mutation prepare/applyおよびvariable/D5 checkpoint証跡の必要性を再評価し、opaque pickleは読み取らない。
 - C1 journalはbest-effort sidecarで、killやwriter停止でmarkerが欠落し得る。C3はそれをDBOS terminalやnode successへ補完しない。schema 1ではloop/control evidenceがない。
-- **#245はopen**。public node/child evidence APIとその範囲はI2-Dに残る。#221/#242/#243、D7既存証跡、I1-AのSQLite/WAL差記録は変更しない。
+- **#245はopen**。I2-Dはtasks/events schema 2への限定的な証跡公開を実装したが、I3/I5 GUI、I6他MCP tool、I7の統合/限定実機受入は残る。#221/#242/#243、D7既存証跡、I1-AのSQLite/WAL差記録は変更しない。
 
 ## 5. 参照
 
 - [D8-I0初期設計](D8-I0-gui-mcp-management.md)
 - [D8-I2-C1 node observation journal](D8-I2C1-node-observation-journal.md)
 - [D8-I2-C2 loop/control observation](D8-I2C2-loop-control-observation.md)
+- [D8-I2-D execution projection API](D8-I2D-execution-projection-api.md)
 - [D8-I2-A verified child/Agent evidence](D8-I2A-child-agent-evidence.md)
 - [D8-I2-B1 checkpoint evidence](D8-I2B1-checkpoint-evidence.md)
 - [D6 native root/child tests](../../../tests/test_workflow_d6_i3a_native_child_execution.py)

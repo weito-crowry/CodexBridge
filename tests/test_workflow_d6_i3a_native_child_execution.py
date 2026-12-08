@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -7,16 +8,20 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable
-from dataclasses import asdict
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import anyio
+import httpx2 as httpx
 import pytest
 import yaml
+from mcp import ClientSession
 
 from codex_bridge.workflows.child_workflow_graph import validate_d6_definition
 from codex_bridge.workflows.contracts import (
@@ -2507,9 +2512,11 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
     journal_summary = node_journal.summary
     assert journal_summary.schema_version == 2
     assert journal_summary.coverage == "partial"
+    assert journal_summary.observed_attempt_count == 6
     assert journal_summary.observed_attempt_count == len(attempts_after)
     assert journal_summary.accepted_attempt_count == len(attempts_after)
     assert journal_summary.excluded_attempt_count == 0
+    assert journal_summary.observed_event_count == 121
     assert journal_summary.observed_event_count == len(events_after)
     assert journal_summary.accepted_event_count == len(events_after)
     assert journal_summary.excluded_event_count == 0
@@ -2532,6 +2539,232 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
         for event in node_journal.events
         if event.node_identity is not None
     } == {row[1] for row in attempts_after}
+    from starlette.applications import Starlette
+
+    from codex_bridge.config import BridgeConfig
+    from codex_bridge.server import create_app
+    from codex_bridge.workflows.api import create_workflow_routes
+    from codex_bridge.workflows.d6_execution_projection import (
+        project_d6_events_v2,
+        project_d6_tasks_v2,
+    )
+    from codex_bridge.workflows.task_projection import _attach_snapshot_version
+
+    manifest = snapshot.context.manifest
+    task_wire = project_d6_tasks_v2(
+        {
+            "schema_version": 1,
+            "workflow_id": manifest.workflow_id,
+            "run_id": manifest.run_id,
+            "workflow_status": "succeeded",
+            "coverage": "partial",
+            "coverage_reason": "workflow_not_confirmed",
+            "nodes": [],
+            "edges": [],
+            "counts": {"nodes": 0, "edges": 0, "executions": 0},
+            "truncated": False,
+            "latest_event_id": 0,
+        },
+        manifest=manifest,
+        evidence=evidence_projection._execution_evidence,
+    )
+    assert task_wire["schema_version"] == 2
+    assert task_wire["record_counts"]["attempts"]["total"] == len(attempts_after)
+    root_wire_attempts = [
+        item for item in task_wire["attempts"] if item["identity"]["execution_id"] == run_id
+    ]
+    assert len(root_wire_attempts) == 2
+    assert root_wire_attempts[0]["attempt_id"] != root_wire_attempts[1]["attempt_id"]
+    first_wire_page = project_d6_events_v2(
+        {"workflow_id": manifest.workflow_id, "run_id": run_id},
+        evidence_projection._execution_evidence,
+        after_id=0,
+        limit=37,
+    )
+    wire_events = list(first_wire_page["events"])
+    wire_cursor = first_wire_page["next_after_id"]
+    wire_page = first_wire_page
+    wire_page_count = 1
+    while wire_page["has_more"]:
+        wire_page = project_d6_events_v2(
+            {"workflow_id": manifest.workflow_id, "run_id": run_id},
+            evidence_projection._execution_evidence,
+            after_id=wire_cursor,
+            limit=37,
+        )
+        assert wire_page["events"]
+        assert wire_page["next_after_id"] > wire_cursor
+        wire_events.extend(wire_page["events"])
+        wire_cursor = wire_page["next_after_id"]
+        wire_page_count += 1
+    assert wire_page_count == 4
+    assert len(wire_events) == journal_summary.accepted_event_count
+    assert len({item["event_id"] for item in wire_events}) == len(wire_events)
+    assert {
+        item["attempt_id"]
+        for item in wire_events
+        if item["kind"] == "attempt_started" and item["scope"]["execution_id"] == run_id
+    } == {item["attempt_id"] for item in root_wire_attempts}
+    assert len(wire_events) == 121
+
+    task_wire = _attach_snapshot_version(
+        task_wire,
+        SimpleNamespace(status="succeeded", worker_state="completed"),
+        None,
+        (),
+    )
+    recovered_evidence = evidence_projection._execution_evidence
+
+    class RecoveryProjectionService:
+        async def get_workflow_tasks(
+            self, workflow_id: str, *, projection_version: int = 1
+        ) -> dict[str, Any]:
+            assert workflow_id == manifest.workflow_id
+            assert projection_version == 2
+            return task_wire
+
+        async def get_workflow_task_events(
+            self,
+            workflow_id: str,
+            *,
+            after_id: int = 0,
+            limit: int = 100,
+            projection_version: int = 1,
+        ) -> dict[str, Any]:
+            assert workflow_id == manifest.workflow_id
+            assert projection_version == 2
+            return project_d6_events_v2(
+                {"workflow_id": manifest.workflow_id, "run_id": manifest.run_id},
+                recovered_evidence,
+                after_id=after_id,
+                limit=limit,
+            )
+
+    service = RecoveryProjectionService()
+    auth_token = "isolated-recovery-projection-test-token"
+    http_app = Starlette(
+        routes=create_workflow_routes(
+            service,  # type: ignore[arg-type]
+            token=auth_token,
+            ui_port=18001,
+            authorize=lambda _request, _token: True,
+            ready=lambda: True,
+        )
+    )
+    mcp_config = replace(
+        BridgeConfig.from_sources(
+            explicit_allowed_roots=(str(tmp_path),),
+            environ={},
+            config_data={},
+        ),
+        workflow_mcp_permissions=("read",),
+    )
+
+    class RecoveryRuntime:
+        def __init__(self) -> None:
+            self.bridge = SimpleNamespace()
+            self.workflow_service = service
+
+        async def start(self) -> None:
+            return None
+
+        async def shutdown(self) -> None:
+            return None
+
+    mcp_app = create_app(mcp_config, runtime_factory=lambda _config: RecoveryRuntime())
+
+    @asynccontextmanager
+    async def mcp_client() -> AsyncIterator[ClientSession]:
+        async with mcp_app.router.lifespan_context(mcp_app):
+            lowlevel = mcp_app.state.mcp_lowlevel_server
+            client_send, client_receive = anyio.create_memory_object_stream(0)
+            server_send, server_receive = anyio.create_memory_object_stream(0)
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(
+                    lowlevel.run,
+                    client_receive,
+                    server_send,
+                    lowlevel.create_initialization_options(),
+                )
+                try:
+                    async with ClientSession(server_receive, client_send) as client:
+                        await client.initialize()
+                        yield client
+                finally:
+                    task_group.cancel_scope.cancel()
+
+    async def verify_recovery_transports() -> None:
+        headers = {"authorization": f"Bearer {auth_token}"}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=http_app, client=("127.0.0.1", 1234)),
+            base_url="http://localhost",
+        ) as http_client:
+            tasks_response = await http_client.get(
+                f"/ui-api/control/workflows/{manifest.workflow_id}/tasks?projection_version=2",
+                headers=headers,
+            )
+            assert tasks_response.status_code == 200
+            http_tasks = tasks_response.json()
+            http_events: list[dict[str, Any]] = []
+            cursor = 0
+            page_count = 0
+            for _ in range(10):
+                response = await http_client.get(
+                    f"/ui-api/control/workflows/{manifest.workflow_id}/task-events",
+                    params={"projection_version": 2, "after_id": cursor, "limit": 37},
+                    headers=headers,
+                )
+                assert response.status_code == 200
+                page = response.json()
+                assert page["journal_summary"]["accepted_event_count"] == 121
+                http_events.extend(page["events"])
+                page_count += 1
+                if not page["has_more"]:
+                    break
+                assert page["next_after_id"] > cursor
+                cursor = page["next_after_id"]
+            else:
+                raise AssertionError("HTTP pagination did not terminate")
+            assert page_count == 4
+            assert len(http_events) == 121
+
+        async with mcp_client() as client:
+            tasks_result = await client.call_tool(
+                "workflow_run_tasks",
+                {"workflow_id": manifest.workflow_id, "projection_version": 2},
+            )
+            assert not tasks_result.is_error
+            assert tasks_result.structured_content == http_tasks
+            mcp_events: list[dict[str, Any]] = []
+            cursor = 0
+            page_count = 0
+            for _ in range(10):
+                result = await client.call_tool(
+                    "workflow_run_events",
+                    {
+                        "workflow_id": manifest.workflow_id,
+                        "projection_version": 2,
+                        "after_id": cursor,
+                        "limit": 37,
+                    },
+                )
+                assert not result.is_error
+                page = result.structured_content
+                assert page is not None
+                assert page["journal_summary"]["accepted_event_count"] == 121
+                mcp_events.extend(page["events"])
+                page_count += 1
+                if not page["has_more"]:
+                    break
+                assert page["next_after_id"] > cursor
+                cursor = page["next_after_id"]
+            else:
+                raise AssertionError("MCP pagination did not terminate")
+            assert page_count == 4
+            assert mcp_events == http_events
+            assert len(mcp_events) == 121
+
+    asyncio.run(verify_recovery_transports())
     assert all(
         event.node_identity is not None and event.task_ordinal is not None
         for event in node_journal.events
