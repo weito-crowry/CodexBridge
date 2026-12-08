@@ -70,7 +70,7 @@ def test_d6_node_observation_journal_appends_value_only_attempt_and_task_events(
 
     database = run_directory / "d6-node-observations.sqlite"
     with sqlite3.connect(database) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (1,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
         binding = connection.execute(
             "SELECT root_run_id, root_workflow_id, request_digest, graph_sha256 "
             "FROM root_binding WHERE singleton=1"
@@ -114,6 +114,142 @@ def test_d6_node_observation_journal_appends_value_only_attempt_and_task_events(
     assert events[2][4:8] == ("/do/0/step", "[1,2]", 3, "set")
     journal_bytes = database.read_bytes()
     assert b"PRIVATE-JOURNAL-PAYLOAD" not in journal_bytes
+
+
+def test_d6_node_observation_journal_v2_appends_typed_loop_branch_and_control_events(
+    tmp_path: Path,
+) -> None:
+    run_directory = tmp_path / "run-node-journal-v2"
+    run_directory.mkdir()
+    attempt = _open_attempt(run_directory)
+
+    attempt.observe(
+        _InterpreterEvent(
+            "iteration_started",
+            node_id="/do/0/loop",
+            operation="do",
+            iteration_vector=(1, 2),
+            task_ordinal=3,
+            loop_mode="while",
+        )
+    )
+    attempt.observe(
+        _InterpreterEvent(
+            "branch_selected",
+            node_id="/do/0/loop/do/1/route",
+            operation="switch",
+            iteration_vector=(1, 2),
+            task_ordinal=5,
+            branch_class="jump",
+            target_node_pointer="/do/0/loop/do/3/finish",
+        )
+    )
+    attempt.observe(
+        _InterpreterEvent(
+            "iteration_controlled",
+            node_id="/do/0/loop",
+            operation="do",
+            iteration_vector=(1, 2),
+            task_ordinal=3,
+            loop_mode="while",
+            control_kind="break",
+            target_loop_pointer="/do/0/loop",
+            propagated=False,
+        )
+    )
+    attempt.observe(
+        _InterpreterEvent(
+            "loop_terminated",
+            node_id="/do/0/loop",
+            operation="do",
+            iteration_vector=(1,),
+            task_ordinal=3,
+            loop_mode="while",
+            termination="break",
+            control_kind="break",
+            target_loop_pointer="/do/0/loop",
+        )
+    )
+    attempt.attempt_returned()
+    attempt.close()
+
+    with sqlite3.connect(run_directory / "d6-node-observations.sqlite") as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+        rows = connection.execute(
+            "SELECT kind, node_pointer, iteration_vector_json, task_ordinal, operation, "
+            "branch_class, case_index, target_node_pointer, loop_mode, control_kind, "
+            "target_loop_pointer, termination, propagated FROM events ORDER BY event_id"
+        ).fetchall()
+
+    assert [row[0] for row in rows] == [
+        "attempt_started",
+        "iteration_started",
+        "branch_selected",
+        "iteration_controlled",
+        "loop_terminated",
+        "attempt_returned",
+    ]
+    assert rows[1][1:5] == ("/do/0/loop", "[1,2]", 3, "do")
+    assert rows[1][8] == "while"
+    assert rows[2][5:9] == (
+        "jump",
+        None,
+        "/do/0/loop/do/3/finish",
+        None,
+    )
+    assert rows[3][9:13] == ("break", "/do/0/loop", None, 0)
+    assert rows[4][8:13] == ("while", "break", "/do/0/loop", "break", None)
+
+
+def test_d6_node_observation_v1_journal_is_preserved_and_not_migrated(
+    tmp_path: Path,
+) -> None:
+    run_directory = tmp_path / "run-node-journal-v1"
+    run_directory.mkdir()
+    database = run_directory / "d6-node-observations.sqlite"
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA user_version=1")
+        connection.execute(
+            "CREATE TABLE root_binding (singleton INTEGER PRIMARY KEY, root_run_id TEXT)"
+        )
+        connection.execute("INSERT INTO root_binding(singleton, root_run_id) VALUES (1, 'v1')")
+        connection.execute(
+            "CREATE TABLE journal_meta (singleton INTEGER PRIMARY KEY, event_count INTEGER)"
+        )
+        connection.execute("INSERT INTO journal_meta(singleton, event_count) VALUES (1, 2)")
+        connection.execute("CREATE TABLE attempts (attempt_id TEXT PRIMARY KEY)")
+        connection.execute("INSERT INTO attempts(attempt_id) VALUES ('c1-attempt')")
+        connection.execute(
+            "CREATE TABLE events (event_id INTEGER PRIMARY KEY, attempt_id TEXT, "
+            "sequence INTEGER, kind TEXT, node_pointer TEXT, iteration_vector_json TEXT, "
+            "task_ordinal INTEGER, operation TEXT, failure_phase TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO events VALUES (1, 'c1-attempt', 1, 'attempt_started', NULL, NULL, "
+            "NULL, NULL, NULL)"
+        )
+        connection.execute(
+            "INSERT INTO events VALUES (2, 'c1-attempt', 2, 'task_started', '/do/0/step', "
+            "'[]', 1, 'set', NULL)"
+        )
+    original = database.read_bytes()
+
+    attempt = _open_attempt(run_directory)
+    attempt.observe(
+        _InterpreterEvent(
+            "task_started",
+            node_id="/do/0/step",
+            operation="set",
+            iteration_vector=(),
+            task_ordinal=1,
+        )
+    )
+    attempt.close()
+
+    assert attempt.disabled_reason == "unsupported_schema"
+    assert database.read_bytes() == original
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM events").fetchone() == (2,)
 
 
 def test_d6_node_observation_writer_disables_at_event_capacity(

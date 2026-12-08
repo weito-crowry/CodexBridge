@@ -976,6 +976,7 @@ def _execute_d6_native_root_body(
                 _d6_agent_action_handler=handlers[2],
                 _d6_git_action_handler=handlers[3],
                 _allow_d6_calls=True,
+                _d6_observation_enabled=True,
                 observer=observation.observe,
             )
             raw_result = interpreter.run(snapshot.root_input)
@@ -1113,6 +1114,7 @@ def execute_d6_native_child_workflow(
                 _d6_agent_action_handler=handlers[2],
                 _d6_git_action_handler=handlers[3],
                 _allow_d6_calls=True,
+                _d6_observation_enabled=True,
                 observer=observation.observe,
             )
             raw_result = interpreter.run(durable_input.normalized_input)

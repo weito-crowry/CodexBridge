@@ -1133,7 +1133,9 @@ def _read_d6_node_observation_rows(
         ).fetchall()
         events = connection.execute(
             "SELECT event_id, attempt_id, sequence, kind, node_pointer, "
-            "iteration_vector_json, task_ordinal, operation, failure_phase, observed_at "
+            "iteration_vector_json, task_ordinal, operation, failure_phase, observed_at, "
+            "branch_class, case_index, target_node_pointer, loop_mode, control_kind, "
+            "target_loop_pointer, termination, propagated "
             "FROM events ORDER BY event_id"
         ).fetchall()
     return attempts, events
@@ -2171,6 +2173,17 @@ def test_invalid_child_output_has_no_success_receipt_or_root_result(tmp_path: Pa
         assert attempt_events[0][3] == "attempt_started"
         assert attempt_events[-1][3] == "attempt_raised"
         assert all(row[2] == index for index, row in enumerate(attempt_events, start=1))
+    child_call_failures = [row for row in events if row[3] == "task_failed" and row[7] == "call"]
+    assert child_call_failures
+    assert all(row[8] == "operation" for row in child_call_failures)
+    for failed in child_call_failures:
+        assert not any(
+            completed[1] == failed[1]
+            and completed[3] == "task_completed"
+            and completed[4] == failed[4]
+            and completed[6] == failed[6]
+            for completed in events
+        )
 
 
 def test_tampered_pinned_graph_fails_before_child_dispatch(tmp_path: Path) -> None:
@@ -2365,6 +2378,45 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
     second_root_events = [row for row in events_after if row[1] == root_attempts_after[1][0]]
     assert second_root_events[-1][3] == "attempt_returned"
     assert {row[5] for row in second_root_events if row[3] == "task_started"} >= {"[0]", "[1]"}
+    with sqlite3.connect(root / "d6-node-observations.sqlite") as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+    root_loop_events = [row for row in second_root_events if row[4] == "/do/2/repeat-loop"]
+    assert [row[3] for row in root_loop_events if row[3].startswith("iteration_")] == [
+        "iteration_started",
+        "iteration_completed",
+        "iteration_started",
+        "iteration_controlled",
+    ]
+    assert [row[5] for row in root_loop_events if row[3] == "iteration_started"] == [
+        "[0]",
+        "[1]",
+    ]
+    assert next(row for row in root_loop_events if row[3] == "iteration_controlled")[5] == "[1]"
+    assert all(
+        row[6] == 3 and row[13] == "while"
+        for row in root_loop_events
+        if row[3].startswith("iteration_")
+    )
+    controlled_root_iteration = next(
+        row for row in root_loop_events if row[3] == "iteration_controlled"
+    )
+    assert controlled_root_iteration[14:18] == (
+        "break",
+        "/do/2/repeat-loop",
+        None,
+        0,
+    )
+    root_termination = next(row for row in root_loop_events if row[3] == "loop_terminated")
+    assert (root_termination[13], root_termination[16], root_termination[14:16]) == (
+        "while",
+        "break",
+        ("break", "/do/2/repeat-loop"),
+    )
+    root_break_control = next(row for row in second_root_events if row[3] == "task_controlled")
+    assert (root_break_control[4], root_break_control[14:18]) == (
+        "/do/2/repeat-loop/do/5/break-now",
+        ("break", "/do/2/repeat-loop", None, 0),
+    )
     first_root_call = next(item for item in root_calls if item["iteration_vector"] == [0])
     first_child_attempt = next(
         row for row in attempts_after if row[1] == first_root_call["child_execution_id"]
@@ -2379,6 +2431,15 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
         for row in first_child_events
     )
     assert all(row[5] != "[0,0]" for row in first_child_events if row[5] is not None)
+    child_controlled_iteration = next(
+        row
+        for row in first_child_events
+        if row[3] == "iteration_controlled" and row[4] == "/do/2/child-loop"
+    )
+    assert (child_controlled_iteration[5], child_controlled_iteration[13:18]) == (
+        "[0]",
+        ("for", "continue", "/do/2/child-loop", None, 0),
+    )
     assert len(_read_receipts(root / "child-invocations.sqlite")) == 4
     assert len(set(_read_operation_child_ids(root / "dbos.sqlite"))) == 4
 

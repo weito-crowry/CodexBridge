@@ -3,7 +3,7 @@
 - **状態:** 承認済みC1 scopeを実装し、focused verification済み。D8 formal designは **DRAFT** のまま。
 - **基点:** I2-B1受入commit `31ca33c55ac8c301dab0ea55b2dce961d4945061`。
 - **対象:** 今後のD6 v3 root/child workflow bodyがInterpreterへ入場する各attemptと、既存Interpreter observerが発行するtask lifecycleを、別sidecarへappend-onlyで記録する。
-- **範囲外:** I2-C2（structured-loop/branch/control/failure coverage補完）、I2-C3（journal readerとprivate evidence接続）、I2-D（public API/MCP/pagination）、I2-B2（Git mutation/variable/D5 checkpoint）、新規DBOS step、DBOS serializer/runtime/writer、既存run backfill、GUI、live/production run、Issue close。
+- **範囲外:** I2-C2（structured-loop/branch/control/failure coverage補完。後続sliceで実装済み）、I2-C3（journal readerとprivate evidence接続）、I2-D（public API/MCP/pagination）、I2-B2（Git mutation/variable/D5 checkpoint）、新規DBOS step、DBOS serializer/runtime/writer、既存run backfill、GUI、live/production run、Issue close。
 
 ## 1. 記録モデル
 
@@ -19,7 +19,7 @@
 - `attempt_returned`はrootのoutput validationとchild completion check、またはchild result envelopeの作成後、workflow bodyがreturnする直前に書く。これはDBOSのcommit、workflow terminal status、business successを証明しない。
 - 例外がbodyから伝播する場合は`attempt_raised`を試み、そのまま既存例外処理へ戻す。task failure eventは現行observerが実際に出した範囲だけ記録する。`attempt_raised`から全node失敗は導かない。
 - process kill等でfinallyが走らなければend markerがない。後続recoveryは別attemptとなり、その前のeventとattemptを残す。過去のtask履歴をbackfillしない。
-- C1は既存scope/iteration/branch observer eventを記録しない。それらを受けてもwriter全体を止めず読み飛ばす。structured loop/branch/controlの詳細はC2で扱う。
+- C1時点では既存scope/iteration/branch observer eventを記録せず、それらを受けてもwriter全体を止めず読み飛ばす。C2はschema v2で対象coverageを追加した。C1のschema v1記録は移行せず、v2 writerは既存v1 sidecarを保持して`unsupported_schema`で無効化する。
 
 このjournalは補助telemetryであり、認可、実行制御、status、terminal/business result、成功判定には使用しない。保存するのはidentity/hash、node pointer、列挙値、vector/ordinal、時刻のみ。input/output/export、prompt、secret、task spec、workspace/path、例外本文、checkpoint payloadは保存しない。task pointerは定義由来の既存node pointerであり、payloadや値を含めない。
 
@@ -53,7 +53,7 @@ unitとisolated native runで、task input/result値がjournalへ混入しない
 
 ## 6. 後続範囲
 
-- **I2-C2:** structured For/While/Repeat進行、branch選択、break/continue、現observerが欠くfailure hookと観測状態を補う。既存hookから推測で補完しない。
+- **I2-C2:** [loop/control observation記録](D8-I2C2-loop-control-observation.md)。schema v2でstructured loop、branch/control、failure hook coverageを拡張。v1 migrationは行わない。
 - **I2-C3:** verified journal readerとprivate execution evidenceへの接続。partial/missing markerの扱いを明示し、read-only status/resultを変えない。
 - **I2-D:** private evidenceをpublic tasks/events・MCPへ接続する場合のidentity、pagination/cursor、cap、permission、HTTP/MCP parityを設計・検証する。
 - **I2-B2:** pure/Git observeの実fixture候補10件が全て`py_pickle`で、I2-B1で本文取得0件だったため保留。pickle decodeやDBOS serializer変更はせず、C/D後にGit mutation prepare/apply、variable/D5 checkpointの必要性を再評価する。
@@ -66,3 +66,4 @@ unitとisolated native runで、task input/result値がjournalへ混入しない
 - [D8-I2-B1 checkpoint evidence](D8-I2B1-checkpoint-evidence.md)
 - [I3-A native child execution tests](../../../tests/test_workflow_d6_i3a_native_child_execution.py)
 - [legacy NodeEventWriter tests](../../../tests/test_workflow_node_events.py)
+- [D8-I2-C2 loop/control observation](D8-I2C2-loop-control-observation.md)

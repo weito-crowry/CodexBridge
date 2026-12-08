@@ -24,15 +24,25 @@ MAX_VECTOR_ITEMS = 64
 MAX_ITERATION_VALUE = 1_000_000
 MAX_TASK_ORDINAL = 1_000_000
 SQLITE_BUSY_TIMEOUT_MS = 250
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _DATABASE_NAME = "d6-node-observations.sqlite"
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _ATTEMPT_KINDS = frozenset({"attempt_started", "attempt_returned", "attempt_raised"})
 _TASK_KINDS = frozenset({"task_started", "task_completed", "task_failed"})
-_EVENT_KINDS = _ATTEMPT_KINDS | _TASK_KINDS
+_ITERATION_KINDS = frozenset(
+    {"iteration_started", "iteration_completed", "iteration_controlled", "loop_terminated"}
+)
+_OBSERVED_EVENT_KINDS = _TASK_KINDS | _ITERATION_KINDS | {"branch_selected", "task_controlled"}
+_EVENT_KINDS = _ATTEMPT_KINDS | _OBSERVED_EVENT_KINDS
 _OPERATIONS = frozenset({"call", "do", "for", "set", "switch"})
-_FAILURE_PHASES = frozenset({"input", "operation", "output", "export"})
+_FAILURE_PHASES = frozenset(
+    {"input", "preparation", "operation", "nested", "frame", "output", "export"}
+)
+_BRANCH_CLASSES = frozenset({"exit", "continue", "jump"})
+_LOOP_MODES = frozenset({"for", "while", "repeat-until"})
+_CONTROL_KINDS = frozenset({"break", "continue"})
+_TERMINATIONS = frozenset({"exhausted", "break", "condition", "limit", "control_propagated"})
 _EXPECTED_OBJECTS = {
     ("journal_meta", "table"),
     ("root_binding", "table"),
@@ -68,15 +78,46 @@ _SCHEMA = (
     "sequence INTEGER NOT NULL CHECK(sequence >= 1), kind TEXT NOT NULL, "
     "node_pointer TEXT NULL, iteration_vector_json TEXT NULL, task_ordinal INTEGER NULL, "
     "operation TEXT NULL, failure_phase TEXT NULL, observed_at TEXT NOT NULL, "
+    "branch_class TEXT NULL, case_index INTEGER NULL, target_node_pointer TEXT NULL, "
+    "loop_mode TEXT NULL, control_kind TEXT NULL, target_loop_pointer TEXT NULL, "
+    "termination TEXT NULL, propagated INTEGER NULL, "
     "UNIQUE(attempt_id, sequence), "
     "FOREIGN KEY(attempt_id) REFERENCES attempts(attempt_id), "
     "CHECK(kind IN ('attempt_started','attempt_returned','attempt_raised',"
-    "'task_started','task_completed','task_failed')), "
+    "'task_started','task_completed','task_failed','iteration_started',"
+    "'iteration_completed','iteration_controlled','loop_terminated',"
+    "'branch_selected','task_controlled')), "
     "CHECK(node_pointer IS NULL OR length(node_pointer) BETWEEN 1 AND 2048), "
     "CHECK(iteration_vector_json IS NULL OR length(iteration_vector_json) <= 1024), "
     "CHECK(task_ordinal IS NULL OR task_ordinal BETWEEN 1 AND 1000000), "
     "CHECK(operation IS NULL OR operation IN ('call','do','for','set','switch')), "
-    "CHECK(failure_phase IS NULL OR failure_phase IN ('input','operation','output','export'))"
+    "CHECK(failure_phase IS NULL OR failure_phase IN "
+    "('input','preparation','operation','nested','frame','output','export')), "
+    "CHECK(branch_class IS NULL OR branch_class IN ('exit','continue','jump')), "
+    "CHECK(case_index IS NULL OR case_index BETWEEN 0 AND 1000000), "
+    "CHECK(target_node_pointer IS NULL OR length(target_node_pointer) BETWEEN 1 AND 2048), "
+    "CHECK(loop_mode IS NULL OR loop_mode IN ('for','while','repeat-until')), "
+    "CHECK(control_kind IS NULL OR control_kind IN ('break','continue')), "
+    "CHECK(target_loop_pointer IS NULL OR length(target_loop_pointer) BETWEEN 1 AND 2048), "
+    "CHECK(termination IS NULL OR termination IN "
+    "('exhausted','break','condition','limit','control_propagated')), "
+    "CHECK(propagated IS NULL OR propagated IN (0,1)), "
+    "CHECK((kind IN ('attempt_started','attempt_returned','attempt_raised') AND "
+    "node_pointer IS NULL AND iteration_vector_json IS NULL AND task_ordinal IS NULL AND "
+    "operation IS NULL AND failure_phase IS NULL AND branch_class IS NULL AND "
+    "case_index IS NULL AND target_node_pointer IS NULL AND loop_mode IS NULL AND "
+    "control_kind IS NULL AND target_loop_pointer IS NULL AND termination IS NULL AND "
+    "propagated IS NULL) OR (kind NOT IN "
+    "('attempt_started','attempt_returned','attempt_raised') AND node_pointer IS NOT NULL AND "
+    "iteration_vector_json IS NOT NULL AND task_ordinal IS NOT NULL AND operation IS NOT NULL)), "
+    "CHECK(kind != 'task_failed' OR failure_phase IS NOT NULL), "
+    "CHECK(kind NOT IN ('iteration_started','iteration_completed','iteration_controlled',"
+    "'loop_terminated') OR loop_mode IS NOT NULL), "
+    "CHECK(kind NOT IN ('branch_selected') OR branch_class IS NOT NULL), "
+    "CHECK(kind NOT IN ('task_controlled','iteration_controlled') OR "
+    "(control_kind IS NOT NULL AND target_loop_pointer IS NOT NULL AND propagated IS NOT NULL)), "
+    "CHECK(kind != 'loop_terminated' OR termination IS NOT NULL), "
+    "CHECK(kind != 'branch_selected' OR branch_class != 'jump' OR target_node_pointer IS NOT NULL)"
     ")",
     "CREATE INDEX idx_attempts_execution_id ON attempts(execution_id)",
     "CREATE INDEX idx_events_attempt_sequence ON events(attempt_id, sequence)",
@@ -174,29 +215,29 @@ class D6NodeObservationAttempt:
             self._disable("write_failed")
 
     def observe(self, event: _InterpreterEvent) -> None:
-        """Append a task lifecycle event without allowing journal failures to escape."""
+        """Append an allowlisted node event without allowing failures to escape."""
         if self.disabled_reason is not None or self._closed or self._terminal:
             return
         if not isinstance(event, _InterpreterEvent):
             self._disable("event_invalid")
             return
-        if event.event_type not in _TASK_KINDS:
+        if event.event_type not in _OBSERVED_EVENT_KINDS:
             return
         try:
-            fields = self._task_event_fields(event)
+            fields = self._event_fields(event)
         except _JournalError as error:
             self._disable(error.reason)
             return
         except Exception:
             self._disable("event_invalid")
             return
-        self._append_event("task_" + event.event_type.removeprefix("task_"), *fields)
+        self._append_event(event.event_type, fields)
 
     def attempt_returned(self) -> None:
-        self._append_event("attempt_returned", None, None, None, None, None)
+        self._append_event("attempt_returned", (None,) * 13)
 
     def attempt_raised(self) -> None:
-        self._append_event("attempt_raised", None, None, None, None, None)
+        self._append_event("attempt_raised", (None,) * 13)
 
     def close(self) -> None:
         """Close the sidecar connection; no terminal marker is inferred on close."""
@@ -218,11 +259,21 @@ class D6NodeObservationAttempt:
     def _append_event(
         self,
         kind: str,
-        node_pointer: str | None,
-        iteration_vector_json: str | None,
-        task_ordinal: int | None,
-        operation: str | None,
-        failure_phase: str | None,
+        fields: tuple[
+            str | None,
+            str | None,
+            int | None,
+            str | None,
+            str | None,
+            str | None,
+            int | None,
+            str | None,
+            str | None,
+            str | None,
+            str | None,
+            str | None,
+            int | None,
+        ],
     ) -> None:
         if self.disabled_reason is not None or self._closed or self._terminal:
             return
@@ -246,18 +297,17 @@ class D6NodeObservationAttempt:
                     raise _JournalError("capacity_bytes")
                 connection.execute(
                     "INSERT INTO events (attempt_id, sequence, kind, node_pointer, "
-                    "iteration_vector_json, task_ordinal, operation, failure_phase, observed_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "iteration_vector_json, task_ordinal, operation, failure_phase, observed_at, "
+                    "branch_class, case_index, target_node_pointer, loop_mode, control_kind, "
+                    "target_loop_pointer, termination, propagated) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         attempt_id,
                         next_sequence,
                         kind,
-                        node_pointer,
-                        iteration_vector_json,
-                        task_ordinal,
-                        operation,
-                        failure_phase,
+                        *fields[:5],
                         observed_at,
+                        *fields[5:],
                     ),
                 )
                 updated = connection.execute(
@@ -286,11 +336,28 @@ class D6NodeObservationAttempt:
                 self._rollback(connection)
                 self._disable("write_failed")
 
-    def _task_event_fields(
+    def _event_fields(
         self,
         event: _InterpreterEvent,
-    ) -> tuple[str, str | None, int | None, str | None, str | None]:
-        if not isinstance(event, _InterpreterEvent) or event.event_type not in _TASK_KINDS:
+    ) -> tuple[
+        str,
+        str,
+        int,
+        str,
+        str | None,
+        str | None,
+        int | None,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+        int | None,
+    ]:
+        if (
+            not isinstance(event, _InterpreterEvent)
+            or event.event_type not in _OBSERVED_EVENT_KINDS
+        ):
             raise _JournalError("event_invalid")
         pointer = event.node_id
         if not isinstance(pointer, str) or not self._valid_bounded_text(
@@ -299,41 +366,173 @@ class D6NodeObservationAttempt:
         ):
             raise _JournalError("event_invalid")
         operation = event.operation
-        if operation is not None and operation not in _OPERATIONS:
+        if type(operation) is not str or operation not in _OPERATIONS:
             raise _JournalError("event_invalid")
         failure_phase = event.failure_phase
         if event.event_type == "task_failed":
-            if failure_phase is not None and failure_phase not in _FAILURE_PHASES:
+            if failure_phase not in _FAILURE_PHASES:
                 raise _JournalError("event_invalid")
         elif failure_phase is not None:
             raise _JournalError("event_invalid")
 
-        iteration_vector_json: str | None = None
         vector = event.iteration_vector
-        if vector is not None:
-            if (
-                type(vector) is not tuple
-                or len(vector) > MAX_VECTOR_ITEMS
-                or any(
-                    type(value) is not int
-                    or value < 0
-                    or value >= self._max_tasks
-                    or value > MAX_ITERATION_VALUE
-                    for value in vector
-                )
-            ):
-                raise _JournalError("event_invalid")
-            iteration_vector_json = canonical_json(list(vector))
-            if len(iteration_vector_json.encode("utf-8")) > MAX_EVENT_JSON_BYTES:
-                raise _JournalError("event_too_large")
-
-        task_ordinal = event.task_ordinal
-        if task_ordinal is not None and (
-            type(task_ordinal) is not int
-            or not 1 <= task_ordinal <= min(self._max_tasks, MAX_TASK_ORDINAL)
+        if (
+            type(vector) is not tuple
+            or len(vector) > MAX_VECTOR_ITEMS
+            or any(
+                type(value) is not int
+                or value < 0
+                or value >= self._max_tasks
+                or value > MAX_ITERATION_VALUE
+                for value in vector
+            )
         ):
             raise _JournalError("event_invalid")
-        return pointer, iteration_vector_json, task_ordinal, operation, failure_phase
+        iteration_vector_json = canonical_json(list(vector))
+        if len(iteration_vector_json.encode("utf-8")) > MAX_EVENT_JSON_BYTES:
+            raise _JournalError("event_too_large")
+
+        task_ordinal = event.task_ordinal
+        if type(task_ordinal) is not int or not 1 <= task_ordinal <= min(
+            self._max_tasks, MAX_TASK_ORDINAL
+        ):
+            raise _JournalError("event_invalid")
+
+        branch_class = event.branch_class
+        if branch_class is not None and branch_class not in _BRANCH_CLASSES:
+            raise _JournalError("event_invalid")
+        case_index = event.case_index
+        if case_index is not None and (
+            type(case_index) is not int or not 0 <= case_index <= MAX_TASK_ORDINAL
+        ):
+            raise _JournalError("event_invalid")
+        target_node_pointer = event.target_node_pointer
+        if target_node_pointer is not None and not self._valid_bounded_text(
+            target_node_pointer,
+            MAX_NODE_POINTER_BYTES,
+        ):
+            raise _JournalError("event_invalid")
+        loop_mode = event.loop_mode
+        if loop_mode is not None and loop_mode not in _LOOP_MODES:
+            raise _JournalError("event_invalid")
+        control_kind = event.control_kind
+        if control_kind is not None and control_kind not in _CONTROL_KINDS:
+            raise _JournalError("event_invalid")
+        target_loop_pointer = event.target_loop_pointer
+        if target_loop_pointer is not None and not self._valid_bounded_text(
+            target_loop_pointer,
+            MAX_NODE_POINTER_BYTES,
+        ):
+            raise _JournalError("event_invalid")
+        termination = event.termination
+        if termination is not None and termination not in _TERMINATIONS:
+            raise _JournalError("event_invalid")
+        propagated = event.propagated
+        if propagated is not None and type(propagated) is not bool:
+            raise _JournalError("event_invalid")
+
+        if event.event_type in _TASK_KINDS:
+            valid_shape = (
+                branch_class is None
+                and case_index is None
+                and target_node_pointer is None
+                and loop_mode is None
+                and control_kind is None
+                and target_loop_pointer is None
+                and termination is None
+                and propagated is None
+            )
+        elif event.event_type in {"iteration_started", "iteration_completed"}:
+            valid_shape = (
+                loop_mode is not None
+                and branch_class is None
+                and case_index is None
+                and target_node_pointer is None
+                and control_kind is None
+                and target_loop_pointer is None
+                and termination is None
+                and propagated is None
+            )
+        elif event.event_type == "iteration_controlled":
+            valid_shape = (
+                loop_mode is not None
+                and control_kind in _CONTROL_KINDS
+                and self._valid_bounded_text(target_loop_pointer, MAX_NODE_POINTER_BYTES)
+                and type(propagated) is bool
+                and branch_class is None
+                and case_index is None
+                and target_node_pointer is None
+                and termination is None
+            )
+        elif event.event_type == "loop_terminated":
+            valid_shape = loop_mode is not None and termination in _TERMINATIONS
+            if termination == "control_propagated":
+                valid_shape = (
+                    valid_shape
+                    and control_kind in _CONTROL_KINDS
+                    and self._valid_bounded_text(target_loop_pointer, MAX_NODE_POINTER_BYTES)
+                    and propagated is True
+                )
+            elif termination == "break":
+                valid_shape = (
+                    valid_shape
+                    and control_kind == "break"
+                    and self._valid_bounded_text(target_loop_pointer, MAX_NODE_POINTER_BYTES)
+                    and propagated is None
+                )
+            else:
+                valid_shape = (
+                    valid_shape
+                    and control_kind is None
+                    and target_loop_pointer is None
+                    and propagated is None
+                )
+            valid_shape = (
+                valid_shape
+                and branch_class is None
+                and case_index is None
+                and target_node_pointer is None
+            )
+        elif event.event_type == "branch_selected":
+            valid_shape = (
+                branch_class in _BRANCH_CLASSES
+                and (branch_class != "jump" or target_node_pointer is not None)
+                and loop_mode is None
+                and control_kind is None
+                and target_loop_pointer is None
+                and termination is None
+                and propagated is None
+            )
+        else:
+            valid_shape = (
+                event.event_type == "task_controlled"
+                and control_kind in _CONTROL_KINDS
+                and self._valid_bounded_text(target_loop_pointer, MAX_NODE_POINTER_BYTES)
+                and type(propagated) is bool
+                and branch_class is None
+                and case_index is None
+                and target_node_pointer is None
+                and loop_mode is None
+                and termination is None
+            )
+        if not valid_shape:
+            raise _JournalError("event_invalid")
+
+        return (
+            pointer,
+            iteration_vector_json,
+            task_ordinal,
+            operation,
+            failure_phase,
+            branch_class,
+            case_index,
+            target_node_pointer,
+            loop_mode,
+            control_kind,
+            target_loop_pointer,
+            termination,
+            None if propagated is None else int(propagated),
+        )
 
     def _initialize_new_journal(
         self,
@@ -440,20 +639,22 @@ class D6NodeObservationAttempt:
         graph_sha256: str,
     ) -> None:
         connection = self._require_connection()
+        user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if user_version != SCHEMA_VERSION:
+            raise _JournalError("unsupported_schema")
         mode = connection.execute("PRAGMA journal_mode").fetchone()
         if mode is None or str(mode[0]).lower() != "delete":
             raise _JournalError("schema_invalid")
         check_row = connection.execute("PRAGMA quick_check").fetchone()
         if check_row is None or check_row[0] != "ok":
             raise _JournalError("database_invalid")
-        user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         objects = {
             (str(row[0]), str(row[1]))
             for row in connection.execute(
                 "SELECT name, type FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
             )
         }
-        if user_version != SCHEMA_VERSION or objects != _EXPECTED_OBJECTS:
+        if objects != _EXPECTED_OBJECTS:
             raise _JournalError("schema_invalid")
         expected_columns = {
             "journal_meta": ["singleton", "event_count"],
@@ -485,6 +686,14 @@ class D6NodeObservationAttempt:
                 "operation",
                 "failure_phase",
                 "observed_at",
+                "branch_class",
+                "case_index",
+                "target_node_pointer",
+                "loop_mode",
+                "control_kind",
+                "target_loop_pointer",
+                "termination",
+                "propagated",
             ],
         }
         for table, columns in expected_columns.items():

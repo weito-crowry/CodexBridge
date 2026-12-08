@@ -1,6 +1,6 @@
 # D8-I0: Workflow GUI管理・実行表示とMCP拡充（初期設計）
 
-- **文書状態:** D8のformal designは **DRAFT**。I0は承認済み基本設計を初期設計として記録した。後続の承認済みI1-A、I1-B、I2-A、I2-B1、I2-C1はそれぞれ限定scopeで実装・focused検証済み。I2-B2はC/D後に再評価し、I2-C2/C3/Dとその他のD8製品実装は未着手。
+- **文書状態:** D8のformal designは **DRAFT**。I0は承認済み基本設計を初期設計として記録した。後続の承認済みI1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2はそれぞれ限定scopeで実装・focused検証済み。I2-B2はC/D後に再評価し、I2-C3/Dとその他のD8製品実装は未着手。
 - **調査基点:** `dev` / `a358177c21f87d2b989750be14670ddb7e5911ee`。
 - **前提:** [Workflow基本仕様 v0.2](../requirements.md)、[現行実装とターゲット構成](../architecture.md)、現行HTTP/MCP/Consoleの公開契約。
 - **課題:** [#245: D6 v3 Workflowのtasks/task-events read-only projection対応](https://github.com/weito-crowry/CodexBridge/issues/245)。#221/#242/#243は既存のopen課題として扱い、本書では状態を変更しない。
@@ -68,7 +68,7 @@ D8では既存の保存定義・Workflow実行・read-only状態取得を土台�
 | I2-B1 | pure action / Git observe checkpoint証跡 | portable JSONを検証しvalue-only化。現行fixtureのstep outputは`py_pickle`のためopaque計上。pickleは読まない |
 | I2-B2 | Git mutation・variable/D5 checkpoint証跡 | **保留:** B1のpure/Git observe実fixture候補10件が全て`py_pickle`で本文取得0件。C/D後に必要性を再評価 |
 | I2-C1 | D6 native node lifecycle observation journal | [I2-C1実装・受入記録](D8-I2C1-node-observation-journal.md)。root/child attemptとtask lifecycleを補助sidecarへ記録。DBOS step/API wire変更なし |
-| I2-C2 | structured loop/branch/control observation補完 | branch/break/continueとfailure hook等を別scopeで補完。既存observerから推測して埋めない |
+| I2-C2 | structured loop/branch/control observation補完 | [I2-C2実装・受入記録](D8-I2C2-loop-control-observation.md)。schema v2 sidecarで反復/分岐/control/failureをbest-effort記録。schema v1はmigrationしない |
 | I2-C3 | journal readerとprivate evidence接続 | journalからinternal evidenceへのread-only projection、partial/missing markerの扱いを別途実装 |
 | I2-D | public API/MCPとpagination | identity、cursor/page、認可・cap・HTTP/MCP契約を別途決定 |
 | I3 | definition管理GUI | list/revision/YAML/contract/validate/create/update/saved start、ETag競合、未知項目保持 |
@@ -77,7 +77,7 @@ D8では既存の保存定義・Workflow実行・read-only状態取得を土台�
 | I6 | 既存MCPの不足分とHTTP parity | 既存tool/APIを先に再利用し、不足が確認されたtoolだけ補う。permission/cap/error互換を確認 |
 | I7 | 統合検証と限定実機受入 | D7 recipeの代表構造、legacy/v2/v3、tamper、revision pin、read-only、secret/cap、GUI stale responseを確認 |
 
-I1-A、I1-B、I2-A、I2-B1、I2-C1はそれぞれ個別に承認された範囲で実装済みである。I2-B2はC/D後に必要性を再評価する。C2/C3/D以降の具体wireと詳細な受入条件は各sliceで決める。I2-A/B1/C1はpublic APIやGUIに接続せず、完了sliceはD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
+I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2はそれぞれ個別に承認された範囲で実装済みである。I2-B2はC/D後に必要性を再評価する。C3/D以降の具体wireと詳細な受入条件は各sliceで決める。I2-A/B1/C1/C2はpublic APIやGUIに接続せず、完了sliceはD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
 
 ## 5. focused testと受入の概略
 
@@ -86,7 +86,8 @@ I1-A、I1-B、I2-A、I2-B1、I2-C1はそれぞれ個別に承認された範囲�
 - **I2-A:** verified child/Agent recordのtyped identity、反復・親子識別、child state、read-only保持、secret/raw payload非混入、default offと既存status/result/flat Agent recordの不変をfocused testで確認した。[I2-A実装・受入記録](D8-I2A-child-agent-evidence.md)を参照。
 - **I2-B1:** pure action/Git observeのportable JSONだけをscope/node/vector/hashに照合してprivate valueへ変換する。実fixtureが`py_pickle`ならopaque countだけを返し、serializer変更やpickle decodeは行わない。[I2-B1実装・受入記録](D8-I2B1-checkpoint-evidence.md)を参照。
 - **I2-C1:** root/child attemptと既存task lifecycle observerをsidecarへappend-only記録する。attempt returnとDBOS terminalを分け、kill後の欠落markerとrecovery再入場を別attemptとして確認する。[I2-C1実装・受入記録](D8-I2C1-node-observation-journal.md)を参照。
-- **I2-C2/C3:** structured loop/branch/controlの不足hookを補い、sidecar readerからinternal evidenceへ接続する。観測できない内容を推定しない。
+- **I2-C2:** ordinary/structured loop、branch/control、選定failure境界をschema v2 sidecarへbest-effort記録し、legacy observerとDBOS replay契約を維持する。[I2-C2実装・受入記録](D8-I2C2-loop-control-observation.md)を参照。schema v1の移行・上書きはせず、C3 readerがv1/v2と欠落を扱う。
+- **I2-C3:** journal readerとinternal evidence接続を行い、schema v1/v2、欠落marker、部分coverageをread-onlyで表す。
 - **I2-B2:** pure/Git observe候補本文が実fixtureで全て`py_pickle`だったため保留し、C/D後にGit mutation prepare/apply、variable/D5 checkpointのportable readerが必要か再評価する。
 - **I2-D:** public tasks/events API・MCP接続とpaginationを別途検証する。I2-Aのprivate typeをそのままwireへ公開しない。
 - **I3/I4:** server validationとcontract、immutable revision、ETag競合時の非上書き、GUI編集round-trip、未知/未対応YAMLの保持、定義読み書きとexecute permissionの分離を確認する。
@@ -94,7 +95,7 @@ I1-A、I1-B、I2-A、I2-B1、I2-C1はそれぞれ個別に承認された範囲�
 - **I6:** tools/listと実行時認可のread/write/execute、既存cap、応答上限、error互換、HTTP/MCP parityをtoolごとに確認する。個別確認前にMCP全体のD6対応を断定しない。
 - **I7:** 上記回帰を統合し、D7 recipeの代表的な定義構造を使う。D7の既存実機runは再実行しない。D8の実運用確認が必要な場合は専用runを用い、実運用の最終確認は一回を原則とする。実機確認の対象runtime/SHAと限定scopeは証跡へ記録する。
 
-I0時点の文書化では製品テスト、実機run、Bridge再起動を行わなかった。後続sliceのfocused testと結果は各専用記録に記す。D7既存実機runとBridge再起動はI1-A/I1-B/I2-A/I2-B1/I2-C1で行っていない。I2-B1/C1は隔離DBOS fixtureだけを利用した。
+I0時点の文書化では製品テスト、実機run、Bridge再起動を行わなかった。後続sliceのfocused testと結果は各専用記録に記す。D7既存実機runとBridge再起動はI1-A/I1-B/I2-A/I2-B1/I2-C1/C2で行っていない。I2-B1/C1/C2は隔離DBOS fixtureだけを利用した。
 
 ## 6. D7受入記録との境界
 
@@ -113,5 +114,6 @@ I0時点の文書化では製品テスト、実機run、Bridge再起動を行わ
 - [D8-I2-A: verified child/Agent evidence](D8-I2A-child-agent-evidence.md)
 - [D8-I2-B1: pure/Git observe checkpoint evidence](D8-I2B1-checkpoint-evidence.md)
 - [D8-I2-C1: D6 native node observation journal](D8-I2C1-node-observation-journal.md)
+- [D8-I2-C2: loop/control observation coverage](D8-I2C2-loop-control-observation.md)
 - [P5-B operational acceptance](workflow-perf-P5B-operational-acceptance.md)
 - [GitHub Issue #245](https://github.com/weito-crowry/CodexBridge/issues/245)
