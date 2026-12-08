@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -54,9 +56,70 @@ def _install_fake_agent_provider(
         def __init__(self) -> None:
             self.structured_responses: dict[str, str | None] = {}
 
-        def _recipe_response(self, dispatch_index: int) -> dict[str, Any]:
+        def _recipe_response(
+            self,
+            dispatch_index: int,
+            prompt: str | None = None,
+        ) -> dict[str, Any]:
             if recipe_response_mode is None:
                 raise ValueError("structured recipe response mode is not enabled")
+            if recipe_response_mode.startswith("d7-i2"):
+                if prompt is None:
+                    raise ValueError("D7-I2 fake response requires its rendered prompt")
+                role_match = re.search(
+                    r"^Operation: (repair|verification|review)$", prompt, re.MULTILINE
+                )
+                issue_match = re.search(r"^Issue ID: ([a-z0-9-]+)$", prompt, re.MULTILINE)
+                attempt_match = re.search(r"^Attempt number: ([0-9]+)$", prompt, re.MULTILINE)
+                if role_match is None or issue_match is None or attempt_match is None:
+                    raise ValueError("D7-I2 fake prompt is missing operation identity")
+                role = role_match.group(1)
+                issue_id = issue_match.group(1)
+                attempt = int(attempt_match.group(1))
+                if role == "repair":
+                    return {
+                        "version": 1,
+                        "summary": "Synthetic fake-provider repair report; no source was changed.",
+                        "changed_files": [],
+                        "test_files_changed": False,
+                    }
+                if role == "verification":
+                    command_match = re.search(r"^Exact command: (.+)$", prompt, re.MULTILINE)
+                    command_id_match = re.search(r"^Command ID: (.+)$", prompt, re.MULTILINE)
+                    if command_match is None or command_id_match is None:
+                        raise ValueError("D7-I2 fake verification prompt lacks command identity")
+                    is_unknown = recipe_response_mode.endswith("unknown") and issue_id == "issue-a"
+                    return {
+                        "version": 1,
+                        "executed": not is_unknown,
+                        "command_id": command_id_match.group(1),
+                        "command": command_match.group(1),
+                        "exit_code": None
+                        if is_unknown
+                        else int(issue_id == "issue-a" and attempt == 1),
+                        "summary": (
+                            "Synthetic fake-provider verification report; command was not run."
+                        ),
+                        "evidence_ref": f"fake-provider:verification:{issue_id}:{attempt}",
+                        "unverifiable_reason": "synthetic uncertainty" if is_unknown else None,
+                    }
+                is_unknown = recipe_response_mode.endswith("unknown") and issue_id == "issue-a"
+                return {
+                    "version": 1,
+                    "verdict": "UNKNOWN" if is_unknown else "OK",
+                    "reason": "Synthetic fake-provider review report; no Git diff was inspected.",
+                    "findings": (
+                        [
+                            {
+                                "code": "FAKE_REVIEW_UNCERTAIN",
+                                "message": "The fake provider marks this review uncertain.",
+                                "evidence_ref": f"fake-provider:review:{issue_id}:{attempt}",
+                            }
+                        ]
+                        if is_unknown
+                        else []
+                    ),
+                }
             repair_passed = dispatch_index == 2 and recipe_response_mode != "review-skip"
             if dispatch_index <= 2:
                 return {
@@ -166,14 +229,17 @@ def _install_fake_agent_provider(
                     (
                         client_request_id,
                         json.dumps(handle, sort_keys=True),
-                        "[structured-recipe-test]"
+                        prepared.prompt
+                        if recipe_response_mode is not None
+                        and recipe_response_mode.startswith("d7-i2")
+                        else "[structured-recipe-test]"
                         if recipe_response_mode is not None
                         else prepared.prompt,
                     ),
                 )
             if recipe_response_mode is not None:
                 self.structured_responses[handle["thread_id"]] = json.dumps(
-                    self._recipe_response(dispatch_index),
+                    self._recipe_response(dispatch_index, prepared.prompt),
                     separators=(",", ":"),
                 )
             if uncertain:
@@ -241,7 +307,13 @@ def _install_fake_agent_provider(
         strict_executor.AgentInvocationExecutor = CrashAfterDispatchReceipt
 
 
-def _install_fault_injection(mode: str, marker_path: str) -> None:
+def _install_fault_injection(
+    mode: str,
+    marker_path: str,
+    *,
+    bootstrap: dict[str, Any],
+    root_directory: Path,
+) -> None:
     if mode not in {
         "start-crash",
         "start-crash-prepared",
@@ -249,8 +321,18 @@ def _install_fault_injection(mode: str, marker_path: str) -> None:
         "start-crash-mutation",
         "start-crash-receipt",
         "start-crash-after-receipt",
+        "start-git-checkpoint-crash",
+        "start-git-commit-crash-after-apply",
+        "start-git-stage-crash-after-apply",
+        "start-git-push-crash-after-apply",
     }:
-        return
+        if (
+            not isinstance(bootstrap.get("git_observation_test"), dict)
+            and not isinstance(bootstrap.get("git_commit_test"), dict)
+            and not isinstance(bootstrap.get("git_stage_test"), dict)
+            and not isinstance(bootstrap.get("git_push_test"), dict)
+        ):
+            return
     marker = Path(marker_path)
 
     if mode in {"start-crash", "start-crash-prepared", "recover-count-prepared"}:
@@ -346,6 +428,253 @@ def _install_fault_injection(mode: str, marker_path: str) -> None:
 
         d6_native_executor._receipt_step = crash_after_receipt
 
+    git_test = bootstrap.get("git_observation_test")
+    if isinstance(git_test, dict):
+        from codex_bridge.workflows import d6_git_runtime
+
+        calls_path = root_directory / "git-observation-call-count.txt"
+        mutation_marker = root_directory / "git-observation-mutated.txt"
+        workspace = Path(json.loads(bootstrap["manifest_json"])["workspace_root"])
+        original_observe = d6_git_runtime.observe_git_state
+
+        def observe_and_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = original_observe(*args, **kwargs)
+            count = int(calls_path.read_text(encoding="ascii")) if calls_path.exists() else 0
+            count += 1
+            calls_path.write_text(str(count), encoding="ascii")
+            if git_test.get("commit_after_first_observation") is True and count == 1:
+                (workspace / "after-first-observation.txt").write_text(
+                    "committed after first observation\n", encoding="utf-8"
+                )
+                subprocess.run(
+                    ["git", "add", "--", "after-first-observation.txt"],
+                    cwd=workspace,
+                    check=True,
+                    capture_output=True,
+                    shell=False,
+                )
+                subprocess.run(
+                    ["git", "commit", "--quiet", "-m", "after first observation"],
+                    cwd=workspace,
+                    check=True,
+                    capture_output=True,
+                    shell=False,
+                )
+                mutation_marker.write_text("committed", encoding="ascii")
+            return result
+
+        d6_git_runtime.observe_git_state = observe_and_record
+
+        if (
+            mode == "start-git-checkpoint-crash"
+            and git_test.get("crash_after_first_checkpoint") is True
+            and not marker.exists()
+        ):
+            original_execute_step = d6_native_executor.Interpreter._execute_step
+
+            def crash_after_git_checkpoint(self: Any, *args: Any, **kwargs: Any) -> Any:
+                result = original_execute_step(self, *args, **kwargs)
+                operation = args[2] if len(args) > 2 else kwargs.get("operation")
+                task_spec = args[3] if len(args) > 3 else kwargs.get("task_spec")
+                if (
+                    operation == "call"
+                    and isinstance(task_spec, dict)
+                    and task_spec.get("call") == "codexbridge-git"
+                    and not marker.exists()
+                ):
+                    marker.write_text("checkpoint returned", encoding="ascii")
+                    os._exit(86)
+                return result
+
+            d6_native_executor.Interpreter._execute_step = crash_after_git_checkpoint
+
+    commit_test = bootstrap.get("git_commit_test")
+    if isinstance(commit_test, dict):
+        from codex_bridge.workflows import d6_git_commit_runtime
+
+        event_path = root_directory / "git-commit-step-events.jsonl"
+        original_inspect = d6_git_commit_runtime.inspect_staged_index
+        original_prepare = d6_git_commit_runtime.prepare_staged_commit
+        original_apply = d6_git_commit_runtime.apply_prepared_commit
+        apply_calls = 0
+
+        def record(event: dict[str, Any]) -> None:
+            with event_path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+
+        def inspect_and_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = original_inspect(*args, **kwargs)
+            record(
+                {
+                    "phase": "inspect_index",
+                    "ok": result.get("ok"),
+                    "staged_count": len(result.get("staged_paths", [])),
+                }
+            )
+            return result
+
+        def prepare_and_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = original_prepare(*args, **kwargs)
+            record(
+                {
+                    "phase": "prepare",
+                    "ok": result.get("ok"),
+                    "status": result.get("status"),
+                    "candidate_oid": result.get("candidate_oid"),
+                    "prepared_digest": result.get("prepared_digest"),
+                }
+            )
+            return result
+
+        def apply_and_record(prepared: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal apply_calls
+            result = original_apply(prepared, *args, **kwargs)
+            apply_calls += 1
+            record(
+                {
+                    "phase": "apply",
+                    "ok": result.get("ok"),
+                    "status": result.get("status"),
+                    "candidate_oid": prepared.get("candidate_oid")
+                    if isinstance(prepared, dict)
+                    else None,
+                }
+            )
+            if (
+                mode == "start-git-commit-crash-after-apply"
+                and commit_test.get("crash_after_first_apply") is True
+                and apply_calls == 1
+                and result.get("ok") is True
+            ):
+                Path(marker_path).write_text(
+                    "ref-applied-before-apply-step-checkpoint", encoding="ascii"
+                )
+                os._exit(86)
+            return result
+
+        d6_git_commit_runtime.inspect_staged_index = inspect_and_record
+        d6_git_commit_runtime.prepare_staged_commit = prepare_and_record
+        d6_git_commit_runtime.apply_prepared_commit = apply_and_record
+
+    stage_test = bootstrap.get("git_stage_test")
+    if isinstance(stage_test, dict):
+        from codex_bridge.workflows import d6_git_stage_runtime
+
+        event_path = root_directory / "git-stage-step-events.jsonl"
+        original_prepare_stage = d6_git_stage_runtime.prepare_stage_paths
+        original_apply_stage = d6_git_stage_runtime.apply_prepared_stage
+        apply_calls = 0
+
+        def record_stage(event: dict[str, Any]) -> None:
+            with event_path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+
+        def prepare_stage_and_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = original_prepare_stage(*args, **kwargs)
+            record_stage(
+                {
+                    "phase": "prepare",
+                    "ok": result.get("ok"),
+                    "status": result.get("status"),
+                    "prepared_digest": result.get("prepared_digest"),
+                    "after_index_fingerprint": result.get("after_index_fingerprint"),
+                }
+            )
+            return result
+
+        def apply_stage_and_record(prepared: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal apply_calls
+            result = original_apply_stage(prepared, *args, **kwargs)
+            apply_calls += 1
+            record_stage(
+                {
+                    "phase": "apply",
+                    "ok": result.get("ok"),
+                    "status": result.get("status"),
+                    "prepared_digest": prepared.get("prepared_digest")
+                    if isinstance(prepared, dict)
+                    else None,
+                }
+            )
+            if (
+                mode == "start-git-stage-crash-after-apply"
+                and stage_test.get("crash_after_first_apply") is True
+                and apply_calls == 1
+                and result.get("ok") is True
+            ):
+                Path(marker_path).write_text(
+                    "index-updated-before-apply-step-checkpoint", encoding="ascii"
+                )
+                os._exit(86)
+            return result
+
+        d6_git_stage_runtime.prepare_stage_paths = prepare_stage_and_record
+        d6_git_stage_runtime.apply_prepared_stage = apply_stage_and_record
+
+    push_test = bootstrap.get("git_push_test")
+    if isinstance(push_test, dict):
+        from codex_bridge.workflows import d6_git_push_runtime, git_push
+
+        event_path = root_directory / "git-push-step-events.jsonl"
+        original_prepare_push = d6_git_push_runtime.prepare_push_commit
+        original_apply_push = d6_git_push_runtime.apply_prepared_push
+        original_run = git_push._run
+        apply_calls = 0
+
+        def record_push(event: dict[str, Any]) -> None:
+            with event_path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+
+        def prepare_push_and_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = original_prepare_push(*args, **kwargs)
+            record_push(
+                {
+                    "phase": "prepare",
+                    "ok": result.get("ok"),
+                    "status": result.get("status"),
+                    "error": result.get("error"),
+                    "prepared_digest": result.get("prepared_digest"),
+                    "candidate_oid": result.get("candidate_oid"),
+                }
+            )
+            return result
+
+        def run_and_record(args: list[str], **kwargs: Any) -> Any:
+            result = original_run(args, **kwargs)
+            if args and args[0] == "push":
+                record_push({"phase": "push-command", "returncode": result.returncode})
+            return result
+
+        def apply_push_and_record(prepared: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal apply_calls
+            result = original_apply_push(prepared, *args, **kwargs)
+            apply_calls += 1
+            record_push(
+                {
+                    "phase": "apply",
+                    "ok": result.get("ok"),
+                    "status": result.get("status"),
+                    "prepared_digest": prepared.get("prepared_digest")
+                    if isinstance(prepared, dict)
+                    else None,
+                }
+            )
+            if (
+                mode == "start-git-push-crash-after-apply"
+                and push_test.get("crash_after_first_apply") is True
+                and apply_calls == 1
+                and result.get("ok") is True
+            ):
+                Path(marker_path).write_text(
+                    "remote-updated-before-apply-step-checkpoint", encoding="ascii"
+                )
+                os._exit(86)
+            return result
+
+        d6_git_push_runtime.prepare_push_commit = prepare_push_and_record
+        d6_git_push_runtime.apply_prepared_push = apply_push_and_record
+        git_push._run = run_and_record
+
 
 def _read_bootstrap(path: Path) -> tuple[str, str]:
     value = json.loads(path.read_text(encoding="utf-8"))
@@ -359,6 +688,16 @@ def _main() -> None:
     manifest_json = bootstrap["manifest_json"]
     anchor_json = bootstrap["anchor_json"]
     manifest = json.loads(manifest_json)
+    if mode in {"start-agent-d7-i4", "start-agent-d7-i4-unauthorized"}:
+        if not extra:
+            raise ValueError("D7-I4 fake provider state path is required")
+        from d7_i4_fake_agent import install_d7_i4_fake_agent_provider
+
+        install_d7_i4_fake_agent_provider(
+            extra[0],
+            bootstrap["agent_authority_json"],
+            unauthorized_issue_b=mode == "start-agent-d7-i4-unauthorized",
+        )
     if mode in {
         "start-agent",
         "start-agent-uncertain",
@@ -368,6 +707,8 @@ def _main() -> None:
         "start-agent-recipe",
         "start-agent-recipe-review-skip",
         "start-agent-recipe-invalid-review",
+        "start-agent-d7-i2",
+        "start-agent-d7-i2-unknown",
         "recover-agent",
     }:
         if not extra:
@@ -384,6 +725,10 @@ def _main() -> None:
                 if mode == "start-agent-recipe-invalid-review"
                 else "repair-review"
                 if mode == "start-agent-recipe"
+                else "d7-i2-unknown"
+                if mode == "start-agent-d7-i2-unknown"
+                else "d7-i2"
+                if mode == "start-agent-d7-i2"
                 else None
             ),
             block_preflight_directory=extra[1]
@@ -398,7 +743,12 @@ def _main() -> None:
         if mode == "start-agent-observe-blocked" and len(extra) < 2:
             raise ValueError("fake observation gate directory is required")
     database = root_directory / "dbos.sqlite"
-    _install_fault_injection(mode, extra[0] if extra else "")
+    _install_fault_injection(
+        mode,
+        extra[0] if extra else "",
+        bootstrap=bootstrap,
+        root_directory=root_directory,
+    )
     DBOS(config=_dbos_config(database))
     try:
         DBOS.launch()
@@ -414,11 +764,19 @@ def _main() -> None:
             "start-agent-recipe",
             "start-agent-recipe-review-skip",
             "start-agent-recipe-invalid-review",
+            "start-agent-d7-i2",
+            "start-agent-d7-i2-unknown",
+            "start-agent-d7-i4",
+            "start-agent-d7-i4-unauthorized",
             "start-crash",
             "start-crash-prepared",
             "start-crash-mutation",
             "start-crash-receipt",
             "start-crash-after-receipt",
+            "start-git-checkpoint-crash",
+            "start-git-commit-crash-after-apply",
+            "start-git-stage-crash-after-apply",
+            "start-git-push-crash-after-apply",
             "start-wrong-root-id",
         }:
             requested_root_id = manifest["workflow_id"]
@@ -426,13 +784,19 @@ def _main() -> None:
                 if not extra:
                     raise ValueError("wrong workflow id is required")
                 requested_root_id = extra[0]
+            root_arguments = (
+                str(root_directory),
+                manifest_json,
+                anchor_json,
+                bootstrap.get("agent_authority_json"),
+            )
+            allowed_roots = bootstrap.get("allowed_roots")
+            if type(allowed_roots) is list:
+                root_arguments += (allowed_roots,)
             with SetWorkflowID(requested_root_id):
                 handle = DBOS.start_workflow(
                     execute_d6_native_root_workflow,
-                    str(root_directory),
-                    manifest_json,
-                    anchor_json,
-                    bootstrap.get("agent_authority_json"),
+                    *root_arguments,
                 )
             if handle.workflow_id != requested_root_id:
                 raise RuntimeError("DBOS returned an unexpected root workflow ID")

@@ -1,0 +1,372 @@
+{
+  "contract_version": 1,
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "issues": {
+        "type": "array",
+        "minItems": 1,
+        "items": {"$ref": "#/$defs/issue"}
+      },
+      "max_attempts": {"type": "integer", "minimum": 1}
+    },
+    "required": ["issues", "max_attempts"],
+    "additionalProperties": false,
+    "$defs": {
+      "issue": {
+        "type": "object",
+        "properties": {
+          "issue_id": {"type": "string", "minLength": 1},
+          "repair_request": {"type": "string", "minLength": 1},
+          "repair_design": {"type": "string", "minLength": 1},
+          "acceptance_criteria": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1}
+          },
+          "fixture_attempts": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"$ref": "#/$defs/fixture_attempt"}
+          }
+        },
+        "required": [
+          "issue_id",
+          "repair_request",
+          "repair_design",
+          "acceptance_criteria",
+          "fixture_attempts"
+        ],
+        "additionalProperties": false
+      },
+      "fixture_attempt": {
+        "type": "object",
+        "properties": {
+          "verdict": {"type": "string", "enum": ["OK", "NG", "UNKNOWN"]},
+          "findings": {
+            "type": "array",
+            "items": {"type": "string"}
+          }
+        },
+        "required": ["verdict", "findings"],
+        "additionalProperties": false
+      },
+      "finding_batch": {
+        "type": "object",
+        "properties": {
+          "attempt_number": {"type": "integer", "minimum": 1},
+          "findings": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["attempt_number", "findings"],
+        "additionalProperties": false
+      },
+      "issue_result": {
+        "type": "object",
+        "properties": {
+          "issue_id": {"type": "string", "minLength": 1},
+          "attempt_count": {"type": "integer", "minimum": 0},
+          "business_status": {
+            "type": "string",
+            "enum": ["ACCEPTED", "REJECTED", "UNKNOWN", "NOT_STARTED"]
+          },
+          "termination": {
+            "type": "string",
+            "enum": ["condition", "limit", "not_started"]
+          },
+          "last_verdict": {
+            "type": ["string", "null"],
+            "enum": ["OK", "NG", "UNKNOWN", null]
+          },
+          "last_findings": {"type": "array", "items": {"type": "string"}},
+          "ng_attempt_findings": {
+            "type": "array",
+            "items": {"$ref": "#/$defs/finding_batch"}
+          }
+        },
+        "required": [
+          "issue_id",
+          "attempt_count",
+          "business_status",
+          "termination",
+          "last_verdict",
+          "last_findings",
+          "ng_attempt_findings"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "business_status": {
+        "type": "string",
+        "enum": ["ACCEPTED", "REJECTED", "UNKNOWN", "INVALID_INPUT"]
+      },
+      "termination": {
+        "type": "string",
+        "enum": ["all_accepted", "stopped_on_rejection", "stopped_on_unknown", "invalid_input"]
+      },
+      "stop_issue_id": {"type": ["string", "null"]},
+      "stop_reason": {
+        "type": "string",
+        "enum": ["all_accepted", "rejected", "unknown", "invalid_input"]
+      },
+      "received_issue_count": {"type": "integer", "minimum": 0},
+      "started_issue_count": {"type": "integer", "minimum": 0},
+      "accepted_count": {"type": "integer", "minimum": 0},
+      "rejected_count": {"type": "integer", "minimum": 0},
+      "unknown_count": {"type": "integer", "minimum": 0},
+      "not_started_count": {"type": "integer", "minimum": 0},
+      "input_errors": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": ["duplicate_issue_id", "fixture_attempts_shorter_than_max_attempts"]
+        }
+      },
+      "results": {
+        "type": "array",
+        "items": {"$ref": "#/$defs/issue_result"}
+      }
+    },
+    "required": [
+      "business_status",
+      "termination",
+      "stop_issue_id",
+      "stop_reason",
+      "received_issue_count",
+      "started_issue_count",
+      "accepted_count",
+      "rejected_count",
+      "unknown_count",
+      "not_started_count",
+      "input_errors",
+      "results"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+      "finding_batch": {
+        "type": "object",
+        "properties": {
+          "attempt_number": {"type": "integer", "minimum": 1},
+          "findings": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["attempt_number", "findings"],
+        "additionalProperties": false
+      },
+      "issue_result": {
+        "type": "object",
+        "properties": {
+          "issue_id": {"type": "string", "minLength": 1},
+          "attempt_count": {"type": "integer", "minimum": 0},
+          "business_status": {
+            "type": "string",
+            "enum": ["ACCEPTED", "REJECTED", "UNKNOWN", "NOT_STARTED"]
+          },
+          "termination": {
+            "type": "string",
+            "enum": ["condition", "limit", "not_started"]
+          },
+          "last_verdict": {
+            "type": ["string", "null"],
+            "enum": ["OK", "NG", "UNKNOWN", null]
+          },
+          "last_findings": {"type": "array", "items": {"type": "string"}},
+          "ng_attempt_findings": {
+            "type": "array",
+            "items": {"$ref": "#/$defs/finding_batch"}
+          }
+        },
+        "required": [
+          "issue_id",
+          "attempt_count",
+          "business_status",
+          "termination",
+          "last_verdict",
+          "last_findings",
+          "ng_attempt_findings"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "variables": [
+    {
+      "declaration_id": "input_snapshot",
+      "name": "input_snapshot",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": "object",
+        "properties": {
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "issue_id": {"type": "string"},
+                "repair_request": {"type": "string"},
+                "repair_design": {"type": "string"},
+                "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                "fixture_attempts": {
+                  "type": "array",
+                  "items": {"type": "object", "additionalProperties": true}
+                }
+              },
+              "required": [
+                "issue_id",
+                "repair_request",
+                "repair_design",
+                "acceptance_criteria",
+                "fixture_attempts"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "max_attempts": {"type": "integer", "minimum": 1}
+        },
+        "required": ["issues", "max_attempts"],
+        "additionalProperties": false
+      },
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "batch_validation",
+      "name": "batch_validation",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": "object",
+        "properties": {
+          "duplicate_issue_ids": {"type": "array", "items": {"type": "string"}},
+          "fixture_attempts_too_short": {"type": "boolean"},
+          "valid": {"type": "boolean"}
+        },
+        "required": ["duplicate_issue_ids", "fixture_attempts_too_short", "valid"],
+        "additionalProperties": false
+      },
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "issues_to_process",
+      "name": "issues_to_process",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "issue_id": {"type": "string"},
+            "repair_request": {"type": "string"},
+            "repair_design": {"type": "string"},
+            "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+            "fixture_attempts": {
+              "type": "array",
+              "items": {"type": "object", "additionalProperties": true}
+            }
+          },
+          "required": [
+            "issue_id",
+            "repair_request",
+            "repair_design",
+            "acceptance_criteria",
+            "fixture_attempts"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "issue_results",
+      "name": "issue_results",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "issue_id": {"type": "string", "minLength": 1},
+            "attempt_count": {"type": "integer", "minimum": 0},
+            "business_status": {
+              "type": "string",
+              "enum": ["ACCEPTED", "REJECTED", "UNKNOWN", "NOT_STARTED"]
+            },
+            "termination": {
+              "type": "string",
+              "enum": ["condition", "limit", "not_started"]
+            },
+            "last_verdict": {
+              "type": ["string", "null"],
+              "enum": ["OK", "NG", "UNKNOWN", null]
+            },
+            "last_findings": {"type": "array", "items": {"type": "string"}},
+            "ng_attempt_findings": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "attempt_number": {"type": "integer", "minimum": 1},
+                  "findings": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["attempt_number", "findings"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "issue_id",
+            "attempt_count",
+            "business_status",
+            "termination",
+            "last_verdict",
+            "last_findings",
+            "ng_attempt_findings"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "sensitivity": "public",
+      "initial": []
+    },
+    {
+      "declaration_id": "next_issue_index",
+      "name": "next_issue_index",
+      "owner_scope": "workflow",
+      "value_schema": {"type": "integer", "minimum": 0},
+      "sensitivity": "public",
+      "initial": 0
+    },
+    {
+      "declaration_id": "batch_business_status",
+      "name": "batch_business_status",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": "string",
+        "enum": ["ACCEPTED", "REJECTED", "UNKNOWN"]
+      },
+      "sensitivity": "public",
+      "initial": "ACCEPTED"
+    },
+    {
+      "declaration_id": "stop_issue_id",
+      "name": "stop_issue_id",
+      "owner_scope": "workflow",
+      "value_schema": {"type": ["string", "null"]},
+      "sensitivity": "public",
+      "initial": null
+    },
+    {
+      "declaration_id": "stop_reason",
+      "name": "stop_reason",
+      "owner_scope": "workflow",
+      "value_schema": {
+        "type": "string",
+        "enum": ["all_accepted", "rejected", "unknown"]
+      },
+      "sensitivity": "public",
+      "initial": "all_accepted"
+    }
+  ]
+}

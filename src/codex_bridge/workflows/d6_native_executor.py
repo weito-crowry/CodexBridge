@@ -47,6 +47,7 @@ from .d6_variable_runtime import (
 from .interpreter import (
     D6AgentActionHandler,
     D6ChildCallHandler,
+    D6GitActionHandler,
     D6PureActionHandler,
     Interpreter,
     OwsError,
@@ -140,11 +141,12 @@ def _ledger(snapshot: D6VerifiedPinnedSnapshotV1) -> ChildInvocationLedgerV2:
         raise D6NativeExecutionError() from None
 
 
-def _verify_i3a_graph(snapshot: D6VerifiedPinnedSnapshotV1) -> None:
+def _verify_i3a_graph(snapshot: D6VerifiedPinnedSnapshotV1) -> bool:
     try:
         _verify_context_shape(snapshot.context)
         if not snapshot.context.graph_plan.edges:
             raise D6NativeExecutionError()
+        uses_git = False
         for node in snapshot.context.graph_plan.nodes:
             revision = snapshot.revision(node.definition_id, node.revision)
             contract = revision.contract
@@ -158,10 +160,14 @@ def _verify_i3a_graph(snapshot: D6VerifiedPinnedSnapshotV1) -> None:
                     "codexbridge-variable",
                     "codexbridge-loop-control",
                     "codexbridge-agent",
+                    "codexbridge-git",
                 }
                 for call in classification.calls
             ):
                 raise D6NativeExecutionError()
+            uses_git = uses_git or any(
+                call.target == "codexbridge-git" for call in classification.calls
+            )
             plan = compile_structured_loop_plan(revision.definition, strict_contract=contract)
             if plan.agent_calls and revision.max_live_codex_jobs != 1:
                 raise D6NativeExecutionError()
@@ -170,10 +176,25 @@ def _verify_i3a_graph(snapshot: D6VerifiedPinnedSnapshotV1) -> None:
                 max_live_codex_jobs=revision.max_live_codex_jobs,
                 strict_contract=contract,
             )
+        return uses_git
     except D6NativeExecutionError:
         raise
     except (OwsError, TaskTreeClassificationError, StructuredLoopError):
         raise D6NativeExecutionError() from None
+    except Exception:
+        raise D6NativeExecutionError() from None
+
+
+def _snapshot_uses_git(snapshot: D6VerifiedPinnedSnapshotV1) -> bool:
+    try:
+        return any(
+            call.target == "codexbridge-git"
+            for node in snapshot.context.graph_plan.nodes
+            for call in classify_task_tree(
+                snapshot.revision(node.definition_id, node.revision).definition,
+                strict_contract=True,
+            ).calls
+        )
     except Exception:
         raise D6NativeExecutionError() from None
 
@@ -551,7 +572,13 @@ def _make_runtime_handlers(
     agent_authority_json: str | None,
     agent_scope: Any,
     scope_plan: StructuredLoopPlan | None,
-) -> tuple[D6ChildCallHandler, D6PureActionHandler, D6AgentActionHandler]:
+    allowed_roots: list[str] | None,
+) -> tuple[
+    D6ChildCallHandler,
+    D6PureActionHandler,
+    D6AgentActionHandler,
+    D6GitActionHandler,
+]:
     preparer = D6ChildWorkflowPreparer(snapshot, ledger)
 
     def child_call_handler(
@@ -646,14 +673,19 @@ def _make_runtime_handlers(
             ):
                 raise D6NativeExecutionError()
             prepared_child = preparer.prepare_from_saved(durable_input)
+            child_arguments: tuple[Any, ...] = (
+                root_directory,
+                manifest_json,
+                anchor_json,
+                envelope["prepared_input_json"],
+                agent_authority_json,
+            )
+            if allowed_roots is not None:
+                child_arguments += (allowed_roots,)
             with SetWorkflowID(binding.child_workflow_id):
                 handle = DBOS.start_workflow(
                     execute_d6_native_child_workflow,
-                    root_directory,
-                    manifest_json,
-                    anchor_json,
-                    envelope["prepared_input_json"],
-                    agent_authority_json,
+                    *child_arguments,
                 )
             if handle.workflow_id != binding.child_workflow_id:
                 raise D6NativeExecutionError()
@@ -763,7 +795,99 @@ def _make_runtime_handlers(
         except Exception:
             raise D6NativeExecutionError() from None
 
-    return child_call_handler, pure_action_handler, agent_action_handler
+    def git_action_handler(
+        task_identity: str,
+        task_name: str,
+        task_spec: dict[str, Any],
+        arguments: dict[str, Any],
+        node_pointer: str,
+        iteration_vector: tuple[int, ...],
+    ) -> Any:
+        if allowed_roots is None or DBOS.workflow_id != parent_workflow_id:
+            raise D6NativeExecutionError()
+        from .d6_git_runtime import D6GitObservationRuntimeError, run_d6_git_observation
+
+        try:
+            operation = arguments.get("operation")
+            if operation == "observe":
+                return run_d6_git_observation(
+                    execution_identity=execution_identity,
+                    source_sha256=str(execution_identity["source_sha256"]),
+                    contract_sha256=str(execution_identity["contract_sha256"]),
+                    binding_digest=str(execution_identity["binding_digest"]),
+                    graph_sha256=str(execution_identity["graph_sha256"]),
+                    node_pointer=node_pointer,
+                    iteration_vector=iteration_vector,
+                    task_name=task_name,
+                    task_identity=task_identity,
+                    task_spec=task_spec,
+                    arguments=arguments,
+                    workspace_root=snapshot.context.manifest.workspace_root,
+                    allowed_roots=tuple(allowed_roots),
+                )
+            if operation in {"inspect_index", "commit_staged"}:
+                from .d6_git_commit_runtime import (
+                    run_d6_git_commit_action,
+                )
+
+                return run_d6_git_commit_action(
+                    execution_identity=execution_identity,
+                    source_sha256=str(execution_identity["source_sha256"]),
+                    contract_sha256=str(execution_identity["contract_sha256"]),
+                    binding_digest=str(execution_identity["binding_digest"]),
+                    graph_sha256=str(execution_identity["graph_sha256"]),
+                    node_pointer=node_pointer,
+                    iteration_vector=iteration_vector,
+                    task_name=task_name,
+                    task_identity=task_identity,
+                    task_spec=task_spec,
+                    arguments=arguments,
+                    workspace_root=snapshot.context.manifest.workspace_root,
+                    allowed_roots=tuple(allowed_roots),
+                )
+            if operation == "stage_paths":
+                from .d6_git_stage_runtime import run_d6_git_stage_action
+
+                return run_d6_git_stage_action(
+                    execution_identity=execution_identity,
+                    source_sha256=str(execution_identity["source_sha256"]),
+                    contract_sha256=str(execution_identity["contract_sha256"]),
+                    binding_digest=str(execution_identity["binding_digest"]),
+                    graph_sha256=str(execution_identity["graph_sha256"]),
+                    node_pointer=node_pointer,
+                    iteration_vector=iteration_vector,
+                    task_name=task_name,
+                    task_identity=task_identity,
+                    task_spec=task_spec,
+                    arguments=arguments,
+                    workspace_root=snapshot.context.manifest.workspace_root,
+                    allowed_roots=tuple(allowed_roots),
+                )
+            if operation == "push_commit":
+                from .d6_git_push_runtime import run_d6_git_push_action
+
+                return run_d6_git_push_action(
+                    execution_identity=execution_identity,
+                    source_sha256=str(execution_identity["source_sha256"]),
+                    contract_sha256=str(execution_identity["contract_sha256"]),
+                    binding_digest=str(execution_identity["binding_digest"]),
+                    graph_sha256=str(execution_identity["graph_sha256"]),
+                    node_pointer=node_pointer,
+                    iteration_vector=iteration_vector,
+                    task_name=task_name,
+                    task_identity=task_identity,
+                    task_spec=task_spec,
+                    arguments=arguments,
+                    workspace_root=snapshot.context.manifest.workspace_root,
+                    allowed_roots=tuple(allowed_roots),
+                )
+            raise D6NativeExecutionError()
+        except D6GitObservationRuntimeError:
+            raise D6NativeExecutionError() from None
+        except Exception:
+            raise D6NativeExecutionError() from None
+
+    return child_call_handler, pure_action_handler, agent_action_handler, git_action_handler
 
 
 def _execute_d6_native_root_body(
@@ -771,10 +895,12 @@ def _execute_d6_native_root_body(
     manifest_json: str,
     anchor_json: str,
     agent_authority_json: str | None = None,
+    allowed_roots: list[str] | None = None,
 ) -> dict[str, Any]:
     try:
         snapshot = _reopen(root_directory, manifest_json, anchor_json)
-        _verify_i3a_graph(snapshot)
+        if _verify_i3a_graph(snapshot) and allowed_roots is None:
+            raise D6NativeExecutionError()
         verify_d6_agent_authority_v1(snapshot, agent_authority_json)
         manifest = snapshot.context.manifest
         if DBOS.workflow_id != manifest.workflow_id:
@@ -819,6 +945,7 @@ def _execute_d6_native_root_body(
             agent_authority_json=agent_authority_json,
             agent_scope=agent_scope,
             scope_plan=scope_plan,
+            allowed_roots=allowed_roots,
         )
         configure_d6_variable_durable_hooks(
             variable_runtime.runtime_adapter,
@@ -835,6 +962,7 @@ def _execute_d6_native_root_body(
             _d6_child_call_handler=handlers[0],
             _d6_pure_action_handler=handlers[1],
             _d6_agent_action_handler=handlers[2],
+            _d6_git_action_handler=handlers[3],
             _allow_d6_calls=True,
         )
         raw_result = interpreter.run(snapshot.root_input)
@@ -863,6 +991,7 @@ def execute_d6_native_root_workflow(
     manifest_json: str,
     anchor_json: str,
     agent_authority_json: str | None = None,
+    allowed_roots: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run one private D6 root with native sequential children in the same DBOS system DB."""
     return _execute_d6_native_root_body(
@@ -870,6 +999,7 @@ def execute_d6_native_root_workflow(
         manifest_json,
         anchor_json,
         agent_authority_json,
+        allowed_roots,
     )
 
 
@@ -883,11 +1013,13 @@ def execute_d6_native_child_workflow(
     anchor_json: str,
     prepared_input_json: str,
     agent_authority_json: str | None = None,
+    allowed_roots: list[str] | None = None,
 ) -> str:
     """Run a prepared child under its deterministic DBOS workflow ID."""
     try:
         snapshot = _reopen(root_directory, manifest_json, anchor_json)
-        _verify_i3a_graph(snapshot)
+        if _verify_i3a_graph(snapshot) and allowed_roots is None:
+            raise D6NativeExecutionError()
         verify_d6_agent_authority_v1(snapshot, agent_authority_json)
         ledger = _ledger(snapshot)
         preparer = D6ChildWorkflowPreparer(snapshot, ledger)
@@ -931,6 +1063,7 @@ def execute_d6_native_child_workflow(
             agent_authority_json=agent_authority_json,
             agent_scope=agent_scope,
             scope_plan=scope_plan,
+            allowed_roots=allowed_roots,
         )
         configure_d6_variable_durable_hooks(
             prepared.variable_runtime.runtime_adapter,
@@ -946,6 +1079,7 @@ def execute_d6_native_child_workflow(
             _d6_child_call_handler=handlers[0],
             _d6_pure_action_handler=handlers[1],
             _d6_agent_action_handler=handlers[2],
+            _d6_git_action_handler=handlers[3],
             _allow_d6_calls=True,
         )
         raw_result = interpreter.run(durable_input.normalized_input)

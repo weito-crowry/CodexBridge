@@ -1,0 +1,69 @@
+{
+  "issues": [
+    {
+      "issue_id": "issue-a",
+      "repair_request": "Repair the isolated example implementation for Issue A.",
+      "repair_design": "Update the target source according to the acceptance criteria.",
+      "acceptance_criteria": [
+        "The requested behavior is implemented."
+      ],
+      "expected_change": "A bounded source change in the listed file.",
+      "fixture": {
+        "fixture_id": "d7-i2-issue-a",
+        "operator_workspace_id": "isolated-workspace",
+        "seed_path": "fixtures/issue-a"
+      },
+      "allowed_changed_files": [
+        "src/issue_a.py"
+      ],
+      "command_id": "d7-i4-verify-issue-a",
+      "command": "python tests/d7_i4_verify_fixture.py issue-a",
+      "diff_command": "git diff -- src/issue_a.py",
+      "commit_message": "Accept the verified repair"
+    },
+    {
+      "issue_id": "issue-a",
+      "repair_request": "Repair the isolated example implementation for Issue A.",
+      "repair_design": "Update the target source according to the acceptance criteria.",
+      "acceptance_criteria": [
+        "The requested behavior is implemented."
+      ],
+      "expected_change": "A bounded source change in the listed file.",
+      "fixture": {
+        "fixture_id": "d7-i2-issue-b",
+        "operator_workspace_id": "isolated-workspace",
+        "seed_path": "fixtures/issue-b"
+      },
+      "allowed_changed_files": [
+        "src/issue_b.py"
+      ],
+      "command_id": "d7-i4-verify-issue-a",
+      "command": "python tests/d7_i4_verify_fixture.py issue-a",
+      "diff_command": "git diff -- src/issue_b.py",
+      "commit_message": "Accept the verified repair"
+    }
+  ],
+  "max_attempts": 2,
+  "agents": {
+    "repair": {
+      "model": "example-model",
+      "reasoning_effort": "medium",
+      "timeout_seconds": 300
+    },
+    "verification": {
+      "model": "example-model",
+      "reasoning_effort": "medium",
+      "timeout_seconds": 300
+    },
+    "review": {
+      "model": "example-model",
+      "reasoning_effort": "medium",
+      "timeout_seconds": 300
+    }
+  },
+  "expected_branch_ref": "refs/heads/main",
+  "expected_initial_head": "1111111111111111111111111111111111111111",
+  "push_enabled": false,
+  "remote": null,
+  "expected_remote_head": null
+}

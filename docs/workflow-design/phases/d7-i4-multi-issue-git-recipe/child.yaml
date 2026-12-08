@@ -1,0 +1,1207 @@
+document:
+  dsl: 1.0.3
+  namespace: codexbridge
+  name: d7-i4-single-issue-agent-git-child-v1
+  version: 1.0.0
+evaluate:
+  language: jq
+  mode: strict
+do:
+- initialize_input_snapshot:
+    call: codexbridge-variable
+    with:
+      operation: initialize
+      declaration_id: input_snapshot
+      scope: workflow
+      value: ${ . }
+- initialize-commit-evidence:
+    call: codexbridge-variable
+    with:
+      operation: initialize
+      declaration_id: commit_evidence
+      scope: workflow
+      value: "${ {commit_sha: null, candidate_oid: null, previous_head: null, branch_ref: null, path_evidence_digest: null, commit_status: \"not_attempted\", stage_status: \"not_attempted\", git_error: null} }"
+- observe-issue-start:
+    call: codexbridge-git
+    with:
+      operation: observe
+      base_commit: ${ $cbvars.workflow.input_snapshot.expected_head }
+- initialize-initial_observation:
+    call: codexbridge-variable
+    with:
+      operation: initialize
+      declaration_id: initial_observation
+      scope: workflow
+      value: ${ . }
+    output:
+      as: ${ $input }
+- inspect-issue-start-index:
+    call: codexbridge-git
+    with:
+      operation: inspect_index
+- initialize-initial_index:
+    call: codexbridge-variable
+    with:
+      operation: initialize
+      declaration_id: initial_index
+      scope: workflow
+      value: ${ . }
+    output:
+      as: ${ $input }
+- evaluate-initial-git-gate:
+    set: "${($cbvars.workflow.initial_observation) as $o|($cbvars.workflow.initial_index) as $i|{valid:($o.ok==true and $i.ok==true and $o.head==$cbvars.workflow.input_snapshot.expected_head and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $i.head==$cbvars.workflow.input_snapshot.expected_head and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $o.clean==true and $o.base_to_head_paths==[] and $o.base_to_worktree_paths==[] and $o.staged_paths==[] and $o.unstaged_paths==[] and $o.untracked_paths==[] and $o.conflicted_paths==[] and $i.staged_paths==[]),error:($o.error//$i.error//\"git_precondition_failed\")}}"
+- initialize-initial_git_gate:
+    call: codexbridge-variable
+    with:
+      operation: initialize
+      declaration_id: initial_git_gate
+      scope: workflow
+      value: ${ . }
+    output:
+      as: ${ $input }
+- route-initial-git-gate:
+    switch:
+    - valid:
+        when: ${ .valid==true }
+        then: repair_loop
+    - invalid:
+        then: initial-git-failed
+- initial-git-failed:
+    set: "${\n{\"result_contract_version\":\"d7-i4.issue-result.v1\",\"issue_id\":$cbvars.workflow.input_snapshot.issue.issue_id,\"attempt_count\":0,\"business_status\":\"UNKNOWN\",\"termination\":\"initial_git_unavailable\",\"last_machine_verdict\":null,\"last_review_verdict\":null,\"last_verdict\":null,\"last_findings\":[],\"command_evidence\":null,\"previous_head\":null,\"commit_sha\":null,\"candidate_oid\":null,\"branch_ref\":$cbvars.workflow.input_snapshot.expected_branch_ref,\"path_evidence_digest\":null,\"commit_status\":\"not_attempted\",\"stage_status\":\"not_attempted\",\"git_error\":($cbvars.workflow.initial_git_gate.error//\"git_precondition_failed\")}\n}"
+    then: exit
+- repair_loop:
+    input:
+      from: '${ {issue: $cbvars.workflow.input_snapshot.issue, max_attempts: $cbvars.workflow.input_snapshot.max_attempts,
+        agents: $cbvars.workflow.input_snapshot.agents} }'
+    metadata:
+      codexbridge-loop:
+        version: 1
+        mode: repeat-until
+        condition: ${ $cbvars.scopes["/do/10/repair_loop"]["complete"] == true }
+        max_iterations: ${ .max_attempts }
+        at: attempt_index
+    do:
+    - observe-before-repair:
+        call: codexbridge-git
+        with:
+          operation: observe
+          base_commit: ${ $cbvars.workflow.input_snapshot.expected_head }
+    - assign-before_observation:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: before_observation
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - inspect-before-repair:
+        call: codexbridge-git
+        with:
+          operation: inspect_index
+    - assign-before_index:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: before_index
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - evaluate-before-repair-git-gate:
+        set: "${def vo($o):$o.ok==true and all([$o.base_to_worktree_paths,$o.staged_paths,$o.unstaged_paths,$o.untracked_paths,$o.conflicted_paths,$o.base_to_head_paths][];type==\"array\");def vi($i):$i.ok==true and all([$i.head,$i.branch_ref,$i.index_fingerprint][];type==\"string\") and ($i.staged_paths|type)==\"array\";($cbvars.scopes[\"/do/10/repair_loop/do\"][\"before_observation\"]) as $o|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"before_index\"]) as $i|if (vo($o)|not) or (vi($i)|not) then {valid:false,actual_paths:[],path_evidence_digest:null,error:($o.error//$i.error//\"git_observation_unavailable\")} else ([ $o.base_to_worktree_paths[],$o.staged_paths[],$o.unstaged_paths[],$o.untracked_paths[] ]|unique|sort) as $p|(all($p[];. as $x|($cbvars.workflow.input_snapshot.issue.allowed_changed_files|index($x))!=null)) as $allowed|($o.head==$cbvars.workflow.input_snapshot.expected_head and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $i.head==$cbvars.workflow.input_snapshot.expected_head and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $o.base_to_head_paths==[] and $o.conflicted_paths==[] and $i.staged_paths==[] and $allowed and ($attempt_index!=0 or ($p|length)==0)) as $v|{valid:$v,actual_paths:$p,path_evidence_digest:$o.observation_digest,error:(if $v then null else $o.error//$i.error//\"git_precondition_failed\" end)} end}"
+    - route-before-repair:
+        switch:
+        - repair:
+            when: ${ .valid==true }
+            then: repair_fixture
+        - skip:
+            then: mark-repair-skipped
+    - mark-repair-skipped:
+        set: '${
+
+          {"status":"BLOCKED","error":{"code":"git_precondition","message":"Git precondition failed"},"data":null}
+
+          }'
+        then: normalize_repair_result
+    - repair_fixture:
+        call: codexbridge-agent
+        input:
+          from: '${ {issue: $cbvars.workflow.input_snapshot.issue, agents: $cbvars.workflow.input_snapshot.agents}
+            }'
+        with:
+          operation: invoke
+          provider: codex
+          target: default
+          session:
+            mode: new
+          options:
+            model: ${ .agents.repair.model }
+            reasoning_effort: ${ .agents.repair.reasoning_effort }
+          timeout_seconds: ${ .agents.repair.timeout_seconds }
+          prompt: 'Make the requested repair for this attempt in the isolated fixture.
+
+            Return exactly one JSON object with version, summary, changed_files,
+
+            and test_files_changed. version must be integer 1. summary must be a
+
+            string, changed_files an array of strings, and test_files_changed a
+
+            boolean. Return JSON only, with no Markdown fence or extra keys.
+
+            Change only the files in allowed_changed_files. Do not edit, delete,
+
+            or weaken tests. Do not start or delegate to another Agent. Do not use Git mutation: do not
+            stage, commit, push, merge, branch, reset, or clean. Do not use a network
+
+            or include secrets, tokens, or authentication data in prompts or files.
+
+            Repair request: {{repair_request}}
+
+            Repair design: {{repair_design}}
+
+            Acceptance criteria JSON: {{acceptance_criteria_json}}
+
+            Fixture JSON: {{fixture_json}}
+
+            Operator workspace identifier (operator compares this to the chosen
+
+            workspace; the Runtime does not verify that identifier): {{operator_workspace_id}}
+
+            Allowed changed files JSON: {{allowed_changed_files_json}}
+
+            Expected change summary: {{expected_change}}
+
+
+            Operation: repair
+
+            Issue ID: {{issue_id}}
+
+            Attempt number: {{attempt_number}}
+
+            Previous NG findings JSON: {{previous_findings_json}}
+
+            '
+          bindings:
+            repair_request:
+              from: ${ .issue.repair_request }
+              format: text
+            repair_design:
+              from: ${ .issue.repair_design }
+              format: text
+            acceptance_criteria_json:
+              from: ${ .issue.acceptance_criteria }
+              format: json
+            fixture_json:
+              from: ${ .issue.fixture }
+              format: json
+            operator_workspace_id:
+              from: ${ .issue.fixture.operator_workspace_id }
+              format: text
+            allowed_changed_files_json:
+              from: ${ .issue.allowed_changed_files }
+              format: json
+            expected_change:
+              from: ${ .issue.expected_change }
+              format: text
+            issue_id:
+              from: ${ .issue.issue_id }
+              format: text
+            attempt_number:
+              from: ${ $attempt_index + 1 }
+              format: json
+            previous_findings_json:
+              from: ${ $cbvars.scopes["/do/10/repair_loop"]["previous_findings"] }
+              format: json
+          response:
+            format: json
+            schema:
+              type: object
+              properties:
+                version:
+                  type: integer
+                  enum:
+                  - 1
+                summary:
+                  type: string
+                  minLength: 1
+                changed_files:
+                  type: array
+                  items:
+                    type: string
+                    minLength: 1
+                test_files_changed:
+                  type: boolean
+              required:
+              - version
+              - summary
+              - changed_files
+              - test_files_changed
+              additionalProperties: false
+          wait: true
+    - normalize_repair_result:
+        set: "${\n  {\n    status: .status,\n    error: .error,\n    report: .data\n  }\n}"
+    - save_repair_state:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: repair_state
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+    - prepare_repair_admission_input:
+        set: '${ {status: $cbvars.scopes["/do/10/repair_loop/do"]["repair_state"]["status"], error: $cbvars.scopes["/do/10/repair_loop/do"]["repair_state"]["error"],
+          report: $cbvars.scopes["/do/10/repair_loop/do"]["repair_state"]["report"], allowed_changed_files:
+          $cbvars.workflow.input_snapshot.issue.allowed_changed_files} }'
+    - evaluate_repair_admission:
+        set: "${\n  def rejected(reason; report):\n    {accepted: false, reason: reason, report: report};\n\
+          \  def outside_scope($allowed):\n    . as $path | ($allowed | index($path)) == null;\n  (.allowed_changed_files)\
+          \ as $allowed\n  | if type != \"object\" then\n    rejected(\"repair result is malformed\";\
+          \ null)\n  elif (.allowed_changed_files | type) != \"array\"\n     or (all(.allowed_changed_files[];\
+          \ type == \"string\") | not) then\n    rejected(\"allowed changed-file list is malformed\";\
+          \ .report)\n  elif .status != \"SUCCEEDED\" then\n    rejected(\"repair Agent status was not\
+          \ SUCCEEDED\"; .report)\n  elif .error != null then\n    rejected(\"repair Agent returned an\
+          \ error\"; .report)\n  elif (.report | type) != \"object\"\n     or (.report | keys) != [\"\
+          changed_files\", \"summary\", \"test_files_changed\", \"version\"]\n     or .report.version\
+          \ != 1\n     or (.report.version | type) != \"number\"\n     or .report.version != (.report.version\
+          \ | floor)\n     or .report.summary == null\n     or (.report.summary | type) != \"string\"\n\
+          \     or (.report.changed_files | type) != \"array\"\n     or (all(.report.changed_files[];\
+          \ type == \"string\" and length > 0) | not)\n     or (.report.test_files_changed | type) !=\
+          \ \"boolean\" then\n    rejected(\"repair report does not match version 1\"; .report)\n  elif\
+          \ .report.test_files_changed then\n    rejected(\"test files were reported as changed\"; .report)\n\
+          \  elif any(.report.changed_files[]; outside_scope($allowed)) then\n    rejected(\"changed_files\
+          \ contains a path outside the allowed scope\"; .report)\n  else\n    {accepted: true, reason:\
+          \ \"repair report accepted for follow-up\", report: .report}\n  end\n}"
+    - save_repair_gate:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: repair_gate
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+    - observe-after-repair:
+        call: codexbridge-git
+        with:
+          operation: observe
+          base_commit: ${ $cbvars.workflow.input_snapshot.expected_head }
+    - assign-after_observation:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: after_observation
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - inspect-after-repair:
+        call: codexbridge-git
+        with:
+          operation: inspect_index
+    - assign-after_index:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: after_index
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - evaluate-after-repair-git-gate:
+        set: "${def vo($o):$o.ok==true and all([$o.base_to_worktree_paths,$o.staged_paths,$o.unstaged_paths,$o.untracked_paths,$o.conflicted_paths,$o.base_to_head_paths][];type==\"array\");def vi($i):$i.ok==true and all([$i.head,$i.branch_ref,$i.index_fingerprint][];type==\"string\") and ($i.staged_paths|type)==\"array\";($cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_observation\"]) as $o|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_index\"]) as $i|if (vo($o)|not) or (vi($i)|not) then {valid:false,actual_paths:[],path_evidence_digest:null,error:($o.error//$i.error//\"git_observation_unavailable\")} else ([ $o.base_to_worktree_paths[],$o.staged_paths[],$o.unstaged_paths[],$o.untracked_paths[] ]|unique|sort) as $p|(all($p[];. as $x|($cbvars.workflow.input_snapshot.issue.allowed_changed_files|index($x))!=null)) as $allowed|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"repair_gate\"][\"accepted\"]==true and $o.head==$cbvars.workflow.input_snapshot.expected_head and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $i.head==$cbvars.workflow.input_snapshot.expected_head and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $o.base_to_head_paths==[] and $o.conflicted_paths==[] and $i.staged_paths==[] and ($p|length)>0 and $allowed) as $v|{valid:$v,actual_paths:$p,path_evidence_digest:$o.observation_digest,error:(if $v then null else $o.error//$i.error//\"git_precondition_failed\" end)} end}"
+    - assign-after_repair_git:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: after_repair_git
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - apply-after-repair-git-gate:
+        set: '${
+
+          if .valid then $cbvars.scopes["/do/10/repair_loop/do"]["repair_gate"]
+
+          else {accepted:false,reason:"Git evidence did not satisfy allowed path policy",report:$cbvars.scopes["/do/10/repair_loop/do"]["repair_gate"]["report"]}
+          end
+
+          }'
+    - assign-repair_gate:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: repair_gate
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - route_after_repair:
+        switch:
+        - accepted:
+            when: ${ $cbvars.scopes["/do/10/repair_loop/do"]["repair_gate"]["accepted"] == true }
+            then: verify_fixture
+        - not_accepted:
+            then: mark_verification_skipped
+    - verify_fixture:
+        call: codexbridge-agent
+        input:
+          from: '${ {issue: $cbvars.workflow.input_snapshot.issue, agents: $cbvars.workflow.input_snapshot.agents}
+            }'
+        with:
+          operation: invoke
+          provider: codex
+          target: default
+          session:
+            mode: new
+          options:
+            model: ${ .agents.verification.model }
+            reasoning_effort: ${ .agents.verification.reasoning_effort }
+          timeout_seconds: ${ .agents.verification.timeout_seconds }
+          prompt: 'Verify the repaired fixture by running only the specified test command.
+
+            Do not change source or test files. Return exactly one JSON object with
+
+            version, executed, command_id, command, exit_code, summary, evidence_ref,
+
+            and unverifiable_reason. version must be integer 1; executed boolean;
+
+            command_id, command, summary, and evidence_ref strings; exit_code an
+
+            integer or null; unverifiable_reason a string or null. If you did not
+
+            run the exact command or cannot verify the outcome, use executed=false
+
+            or a non-null unverifiable_reason and exit_code=null. Return JSON only,
+
+            with no Markdown fence or extra keys. Do not access the network or put
+
+            secrets, tokens, or authentication data in prompts or files.
+
+            Repair request: {{repair_request}}
+
+            Repair design: {{repair_design}}
+
+            Acceptance criteria JSON: {{acceptance_criteria_json}}
+
+            Fixture JSON: {{fixture_json}}
+
+            Operator workspace identifier (operator compares this to the chosen
+
+            workspace; the Runtime does not verify that identifier): {{operator_workspace_id}}
+
+            Allowed changed files JSON: {{allowed_changed_files_json}}
+
+            Command ID: {{command_id}}
+
+            Exact command: {{command}}
+
+
+            Do not start or delegate to another Agent.
+
+
+            Operation: verification
+
+            Issue ID: {{issue_id}}
+
+            Attempt number: {{attempt_number}}
+
+            '
+          bindings:
+            repair_request:
+              from: ${ .issue.repair_request }
+              format: text
+            repair_design:
+              from: ${ .issue.repair_design }
+              format: text
+            acceptance_criteria_json:
+              from: ${ .issue.acceptance_criteria }
+              format: json
+            fixture_json:
+              from: ${ .issue.fixture }
+              format: json
+            operator_workspace_id:
+              from: ${ .issue.fixture.operator_workspace_id }
+              format: text
+            allowed_changed_files_json:
+              from: ${ .issue.allowed_changed_files }
+              format: json
+            command_id:
+              from: ${ .issue.command_id }
+              format: text
+            command:
+              from: ${ .issue.command }
+              format: text
+            issue_id:
+              from: ${ .issue.issue_id }
+              format: text
+            attempt_number:
+              from: ${ $attempt_index + 1 }
+              format: json
+          response:
+            format: json
+            schema:
+              type: object
+              properties:
+                version:
+                  type: integer
+                  enum:
+                  - 1
+                executed:
+                  type: boolean
+                command_id:
+                  type: string
+                command:
+                  type: string
+                exit_code:
+                  type:
+                  - integer
+                  - 'null'
+                summary:
+                  type: string
+                evidence_ref:
+                  type: string
+                  minLength: 1
+                unverifiable_reason:
+                  type:
+                  - string
+                  - 'null'
+              required:
+              - version
+              - executed
+              - command_id
+              - command
+              - exit_code
+              - summary
+              - evidence_ref
+              - unverifiable_reason
+              additionalProperties: false
+          wait: true
+    - normalize_verification_result:
+        set: "${\n  {\n    status: .status,\n    error: .error,\n    report: .data,\n    skipped: false,\n\
+          \    skip_reason: null\n  }\n}"
+    - save_verification_state:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: verification_state
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+    - prepare_machine_input:
+        set: '${ {verification_state: $cbvars.scopes["/do/10/repair_loop/do"]["verification_state"], expected_command_id:
+          $cbvars.workflow.input_snapshot.issue.command_id, expected_command: $cbvars.workflow.input_snapshot.issue.command}
+          }'
+    - evaluate_machine:
+        set: "${\n  def unknown(code; reason; evidence_ref):\n    {version: 1, verdict: \"UNKNOWN\", reason:\
+          \ reason,\n     findings: [{code: code, message: reason, evidence_ref: evidence_ref}]};\n  def\
+          \ known(verdict; reason; code; message; evidence_ref):\n    {version: 1, verdict: verdict, reason:\
+          \ reason,\n     findings: (if code == null then [] else\n       [{code: code, message: message,\
+          \ evidence_ref: evidence_ref}]\n     end)};\n  def valid_report:\n    if type != \"object\"\
+          \ then false\n    else\n      keys == [\"command\", \"command_id\", \"evidence_ref\", \"executed\"\
+          ,\n               \"exit_code\", \"summary\", \"unverifiable_reason\", \"version\"]\n      and\
+          \ .version == 1\n      and (.version | type) == \"number\"\n      and .version == (.version\
+          \ | floor)\n      and .executed == true\n      and (.executed | type) == \"boolean\"\n     \
+          \ and (.command_id | type) == \"string\"\n      and (.command | type) == \"string\"\n      and\
+          \ (.exit_code | type) == \"number\"\n      and .exit_code == (.exit_code | floor)\n      and\
+          \ (.summary | type) == \"string\"\n      and (.evidence_ref | type) == \"string\"\n      and\
+          \ (.evidence_ref | length) > 0\n      and .unverifiable_reason == null\n    end;\n  if type\
+          \ != \"object\" then\n    unknown(\"INVALID_INPUT\"; \"input is not an object\"; \"input\")\n\
+          \  elif (.verification_state | type) != \"object\" then\n    unknown(\"VERIFICATION_STATE_INVALID\"\
+          ; \"verification state is malformed\";\n            \"workflow:verification_state\")\n  elif\
+          \ (.verification_state.status | type) != \"string\"\n     or .verification_state.status != \"\
+          SUCCEEDED\" then\n    unknown(\"VERIFICATION_NOT_SUCCEEDED\"; \"verification Agent status was\
+          \ not SUCCEEDED\";\n            \"agent:verification.status\")\n  elif .verification_state.error\
+          \ != null then\n    unknown(\"VERIFICATION_ERROR\"; \"verification Agent returned an error\"\
+          ;\n            \"agent:verification.error\")\n  elif .verification_state.skipped != false then\n\
+          \    unknown(\"VERIFICATION_SKIPPED\"; \"verification was not executed\";\n            \"workflow:verification_state.skipped\"\
+          )\n  elif (.verification_state.report | valid_report | not) then\n    unknown(\"VERIFICATION_REPORT_INVALID\"\
+          ; \"verification report is malformed or incomplete\";\n            \"agent:verification.report\"\
+          )\n  elif .verification_state.report.command_id != .expected_command_id then\n    unknown(\"\
+          COMMAND_ID_MISMATCH\"; \"verification command_id does not match the requested command\";\n \
+          \           \"agent:verification.report.command_id\")\n  elif .verification_state.report.command\
+          \ != .expected_command then\n    unknown(\"COMMAND_MISMATCH\"; \"verification command does not\
+          \ match the requested command\";\n            \"agent:verification.report.command\")\n  elif\
+          \ .verification_state.report.unverifiable_reason != null then\n    unknown(\"VERIFICATION_UNCERTAIN\"\
+          ; \"verification report says the result is unverifiable\";\n            \"agent:verification.report.unverifiable_reason\"\
+          )\n  elif .verification_state.report.exit_code == 0 then\n    known(\"OK\"; \"Agent reported\
+          \ the exact test command exited with code 0\";\n          null; null; null)\n  else\n    known(\"\
+          NG\"; \"Agent reported the exact test command exited with a non-zero code\";\n          \"TEST_EXIT_NONZERO\"\
+          ; \"Agent reported a non-zero test exit code\";\n          .verification_state.report.evidence_ref)\n\
+          \  end\n}"
+    - save_machine_result:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: machine_result
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+    - review_fixture:
+        call: codexbridge-agent
+        input:
+          from: '${ {issue: $cbvars.workflow.input_snapshot.issue, agents: $cbvars.workflow.input_snapshot.agents,
+            repair_state: $cbvars.scopes["/do/10/repair_loop/do"]["repair_state"], repair_gate: $cbvars.scopes["/do/10/repair_loop/do"]["repair_gate"],
+            verification_state: $cbvars.scopes["/do/10/repair_loop/do"]["verification_state"], machine_result:
+            $cbvars.scopes["/do/10/repair_loop/do"]["machine_result"]} }'
+        with:
+          operation: invoke
+          provider: codex
+          target: default
+          session:
+            mode: new
+          options:
+            model: ${ .agents.review.model }
+            reasoning_effort: ${ .agents.review.reasoning_effort }
+          timeout_seconds: ${ .agents.review.timeout_seconds }
+          prompt: 'Before returning any judgment, you MUST actually execute the exact
+
+            read-only shell/tool command {{diff_command}} in the current target fixture
+
+            working directory and inspect its output. Do not say the diff is unverified
+
+            without attempting it. Independently compare the actual diff output to the
+
+            repair design and acceptance criteria; do not rely only on prior Agent reports.
+
+            If the command fails or the evidence cannot be obtained, return UNKNOWN and
+
+            state the attempted command and a safe failure reason. Read only the target
+
+            fixture Git diff and files needed to assess the repair. Do not modify files, run
+
+            tests, stage, commit, push, merge, access a network, or start/delegate to another
+
+            Agent. These are prompt instructions; the D2 wire does not enforce a review-only
+
+            filesystem permission. Return exactly one JSON object with version, verdict,
+
+            reason, findings. version must be integer 1; verdict exactly OK, NG, or UNKNOWN;
+
+            reason a string; each finding exactly code, message, evidence_ref, all strings.
+
+            Return JSON only with no Markdown fence or extra keys. Do not include secrets,
+
+            tokens, or authentication data.
+
+            Operation: review
+
+            Issue ID: {{issue_id}}
+
+            Attempt number: {{attempt_number}}
+
+            Exact read-only command: {{diff_command}}
+
+            Repair request: {{repair_request}}
+
+            Repair design: {{repair_design}}
+
+            Acceptance criteria JSON: {{acceptance_criteria_json}}
+
+            Fixture JSON: {{fixture_json}}
+
+            Operator workspace identifier (operator compares this to the chosen workspace;
+
+            the Runtime does not verify that identifier): {{operator_workspace_id}}
+
+            Allowed changed files JSON: {{allowed_changed_files_json}}
+
+            Repair status JSON: {{repair_status_json}}
+
+            Repair error JSON: {{repair_error_json}}
+
+            Repair report JSON: {{repair_report_json}}
+
+            Repair admission JSON: {{repair_gate_json}}
+
+            Verification status JSON: {{verification_status_json}}
+
+            Verification error JSON: {{verification_error_json}}
+
+            Verification report JSON: {{verification_report_json}}
+
+            Machine judgment JSON: {{machine_result_json}}
+
+            '
+          bindings:
+            repair_request:
+              from: ${ .issue.repair_request }
+              format: text
+            repair_design:
+              from: ${ .issue.repair_design }
+              format: text
+            acceptance_criteria_json:
+              from: ${ .issue.acceptance_criteria }
+              format: json
+            fixture_json:
+              from: ${ .issue.fixture }
+              format: json
+            operator_workspace_id:
+              from: ${ .issue.fixture.operator_workspace_id }
+              format: text
+            allowed_changed_files_json:
+              from: ${ .issue.allowed_changed_files }
+              format: json
+            repair_status_json:
+              from: ${ $cbvars.scopes["/do/10/repair_loop/do"]["repair_state"]["status"] }
+              format: json
+            repair_error_json:
+              from: ${ $cbvars.scopes["/do/10/repair_loop/do"]["repair_state"]["error"] }
+              format: json
+            repair_report_json:
+              from: ${ $cbvars.scopes["/do/10/repair_loop/do"]["repair_state"]["report"] }
+              format: json
+            repair_gate_json:
+              from: ${ $cbvars.scopes["/do/10/repair_loop/do"]["repair_gate"] }
+              format: json
+            verification_status_json:
+              from: ${ $cbvars.scopes["/do/10/repair_loop/do"]["verification_state"]["status"] }
+              format: json
+            verification_error_json:
+              from: ${ $cbvars.scopes["/do/10/repair_loop/do"]["verification_state"]["error"] }
+              format: json
+            verification_report_json:
+              from: ${ $cbvars.scopes["/do/10/repair_loop/do"]["verification_state"]["report"] }
+              format: json
+            machine_result_json:
+              from: ${ $cbvars.scopes["/do/10/repair_loop/do"]["machine_result"] }
+              format: json
+            issue_id:
+              from: ${ .issue.issue_id }
+              format: text
+            attempt_number:
+              from: ${ $attempt_index + 1 }
+              format: json
+            diff_command:
+              from: ${ .issue.diff_command }
+              format: text
+          response:
+            format: json
+            schema:
+              type: object
+              properties:
+                version:
+                  type: integer
+                  enum:
+                  - 1
+                verdict:
+                  type: string
+                  enum:
+                  - OK
+                  - NG
+                  - UNKNOWN
+                reason:
+                  type: string
+                findings:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                      message:
+                        type: string
+                      evidence_ref:
+                        type: string
+                    required:
+                    - code
+                    - message
+                    - evidence_ref
+                    additionalProperties: false
+              required:
+              - version
+              - verdict
+              - reason
+              - findings
+              additionalProperties: false
+          wait: true
+    - normalize_review_result:
+        set: "${\n  def valid_finding:\n    if type != \"object\" then false\n    else\n      keys ==\
+          \ [\"code\", \"evidence_ref\", \"message\"]\n      and (.code | type) == \"string\"\n      and\
+          \ (.message | type) == \"string\"\n      and (.evidence_ref | type) == \"string\"\n    end;\n\
+          \  def valid_judgment:\n    if type != \"object\" then false\n    else\n      keys == [\"findings\"\
+          , \"reason\", \"verdict\", \"version\"]\n      and .version == 1\n      and (.version | type)\
+          \ == \"number\"\n      and .version == (.version | floor)\n      and (.verdict == \"OK\" or\
+          \ .verdict == \"NG\" or .verdict == \"UNKNOWN\")\n      and (.reason | type) == \"string\"\n\
+          \      and (.findings | type) == \"array\"\n      and all(.findings[]; valid_finding)\n    end;\n\
+          \  def unknown_judgment(code; message):\n    {version: 1, verdict: \"UNKNOWN\", reason: message,\n\
+          \     findings: [{code: code, message: message, evidence_ref: \"agent:review\"}]};\n  {\n  \
+          \  status: .status,\n    error: .error,\n    report: .data,\n    judgment:\n      if .status\
+          \ == \"SUCCEEDED\" and .error == null\n         and (.data | valid_judgment)\n      then .data\n\
+          \      else unknown_judgment(\n        if (.error | type) == \"object\" and (.error.code | type)\
+          \ == \"string\"\n        then .error.code else \"AGENT_RESULT_UNAVAILABLE\" end;\n        if\
+          \ .status == \"FAILED\" and .error.code == \"output_invalid\"\n        then \"Review Agent response\
+          \ did not satisfy its JSON schema\"\n        else \"Review Agent status \" + (.status // \"\
+          UNKNOWN\")\n             + \" has no accepted judgment\"\n        end\n      )\n      end,\n\
+          \    skipped: false,\n    skip_reason: null\n  }\n}"
+    - save_review_state:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: review_state
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        then: prepare_combined_input
+    - mark_verification_skipped:
+        set:
+          status: null
+          error: null
+          report: null
+          skipped: true
+          skip_reason: repair report was not accepted
+        then: save_skipped_verification_state
+    - save_skipped_verification_state:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: verification_state
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        then: mark_machine_unknown
+    - mark_machine_unknown:
+        set:
+          version: 1
+          verdict: UNKNOWN
+          reason: verification and review were skipped because repair report was not accepted
+          findings:
+          - code: REPAIR_NOT_ACCEPTED
+            message: No follow-up Agent call was made after repair was rejected.
+            evidence_ref: workflow:repair_gate
+        then: save_skipped_machine_result
+    - save_skipped_machine_result:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: machine_result
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        then: mark_review_skipped
+    - mark_review_skipped:
+        set:
+          status: null
+          error: null
+          report: null
+          judgment:
+            version: 1
+            verdict: UNKNOWN
+            reason: review was skipped because repair report was not accepted
+            findings:
+            - code: REPAIR_NOT_ACCEPTED
+              message: No review Agent call was made after repair was rejected.
+              evidence_ref: workflow:repair_gate
+          skipped: true
+          skip_reason: repair report was not accepted
+        then: save_skipped_review_state
+    - save_skipped_review_state:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: review_state
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        then: prepare_combined_input
+    - observe-after-review:
+        call: codexbridge-git
+        with:
+          operation: observe
+          base_commit: ${ $cbvars.workflow.input_snapshot.expected_head }
+    - assign-post_review_observation:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: post_review_observation
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - inspect-after-review:
+        call: codexbridge-git
+        with:
+          operation: inspect_index
+    - assign-post_review_index:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: post_review_index
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - evaluate-post-review-git-gate:
+        set: "${def vo($o):$o.ok==true and all([$o.base_to_worktree_paths,$o.staged_paths,$o.unstaged_paths,$o.untracked_paths,$o.conflicted_paths,$o.base_to_head_paths][];type==\"array\");def vi($i):$i.ok==true and all([$i.head,$i.branch_ref,$i.index_fingerprint][];type==\"string\") and ($i.staged_paths|type)==\"array\";($cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_observation\"]) as $o|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_review_index\"]) as $i|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"][\"actual_paths\"]) as $want|if (vo($o)|not) or (vi($i)|not) or ($want|type)!=\"array\" then {valid:false,actual_paths:[],path_evidence_digest:null,error:($o.error//$i.error//\"git_observation_unavailable\")} else ([ $o.base_to_worktree_paths[],$o.staged_paths[],$o.unstaged_paths[],$o.untracked_paths[] ]|unique|sort) as $p|($p==$want and $o.head==$cbvars.workflow.input_snapshot.expected_head and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $i.head==$cbvars.workflow.input_snapshot.expected_head and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $o.base_to_head_paths==[] and $o.conflicted_paths==[] and $o.staged_paths==[] and $i.staged_paths==[]) as $v|{valid:$v,actual_paths:$p,path_evidence_digest:$o.observation_digest,error:(if $v then null else $o.error//$i.error//\"git_review_state_changed\" end)} end}"
+    - record-post-review-gate:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: post_review_git
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - route-review-evidence:
+        switch:
+        - valid:
+            when: ${ .valid==true }
+            then: prepare_combined_input
+        - invalid:
+            then: mark-review-unknown
+    - mark-review-unknown:
+        set: '${
+
+          ($cbvars.scopes["/do/10/repair_loop/do"]["review_state"] | .judgment={version:1,verdict:"UNKNOWN",reason:"Git
+          evidence changed during review",findings:[{code:"GIT_REVIEW_STATE_UNKNOWN",message:"Review evidence
+          changed",evidence_ref:"workflow:git-post-review"}]})
+
+          }'
+        then: save-review-unknown
+    - save-review-unknown:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: review_state
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+        then: prepare_combined_input
+    - prepare_combined_input:
+        set: '${ {judgments: [$cbvars.scopes["/do/10/repair_loop/do"]["machine_result"], $cbvars.scopes["/do/10/repair_loop/do"]["review_state"]["judgment"]]}
+          }'
+    - evaluate_combined:
+        set: "${\n  def unknown(code; reason):\n    {version: 1, verdict: \"UNKNOWN\", reason: reason,\n\
+          \     findings: [{code: code, message: reason, evidence_ref: \"input:judgments\"}]};\n  def\
+          \ conclusion(verdict; reason; code):\n    {version: 1, verdict: verdict, reason: reason,\n \
+          \    findings: (if code == null then [] else\n       [{code: code, message: reason, evidence_ref:\
+          \ \"input:judgments\"}]\n     end)};\n  def valid_finding:\n    if type != \"object\" then false\n\
+          \    else\n      keys == [\"code\", \"evidence_ref\", \"message\"]\n      and (.code | type)\
+          \ == \"string\"\n      and (.message | type) == \"string\"\n      and (.evidence_ref | type)\
+          \ == \"string\"\n    end;\n  def valid_judgment:\n    if type != \"object\" then false\n   \
+          \ else\n      keys == [\"findings\", \"reason\", \"verdict\", \"version\"]\n      and .version\
+          \ == 1\n      and (.verdict | type) == \"string\"\n      and (.verdict == \"OK\" or .verdict\
+          \ == \"NG\" or .verdict == \"UNKNOWN\")\n      and (.reason | type) == \"string\"\n      and\
+          \ (.findings | type) == \"array\"\n      and all(.findings[]; valid_finding)\n    end;\n  if\
+          \ type != \"object\" then\n    unknown(\"INVALID_INPUT\"; \"input is not an object\")\n  elif\
+          \ (has(\"judgments\") | not) then\n    unknown(\"JUDGMENTS_MISSING\"; \"judgments is missing\"\
+          )\n  elif (.judgments | type) != \"array\" then\n    unknown(\"JUDGMENTS_INVALID_TYPE\"; \"\
+          judgments is not an array\")\n  elif (.judgments | length) == 0 then\n    unknown(\"JUDGMENTS_EMPTY\"\
+          ; \"judgments is empty\")\n  elif any(.judgments[]; (valid_judgment | not)) then\n    unknown(\"\
+          JUDGMENT_INVALID\"; \"judgments contains a malformed judgment\")\n  elif any(.judgments[]; .verdict\
+          \ == \"NG\") then\n    conclusion(\"NG\"; \"one or more judgments are NG\"; \"NG_PRESENT\")\n\
+          \  elif all(.judgments[]; .verdict == \"OK\") then\n    conclusion(\"OK\"; \"all judgments are\
+          \ OK\"; null)\n  else\n    conclusion(\"UNKNOWN\"; \"one or more judgments are UNKNOWN\"; \"\
+          UNKNOWN_PRESENT\")\n  end\n}"
+    - save_combined_result:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: combined_result
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+    - route-local-commit:
+        switch:
+        - ok:
+            when: ${ $cbvars.scopes["/do/10/repair_loop/do"]["combined_result"]["verdict"]=="OK" }
+            then: observe-before-stage
+        - skip:
+            then: prepare_loop_decision_input
+    - observe-before-stage:
+        call: codexbridge-git
+        with:
+          operation: observe
+          base_commit: ${ $cbvars.workflow.input_snapshot.expected_head }
+    - assign-pre_stage_observation:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: pre_stage_observation
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - inspect-index-for-stage:
+        call: codexbridge-git
+        with:
+          operation: inspect_index
+    - assign-pre_stage_index:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: pre_stage_index
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - evaluate-pre-stage-git-gate:
+        set: "${def vo($o):$o.ok==true and all([$o.base_to_worktree_paths,$o.staged_paths,$o.unstaged_paths,$o.untracked_paths,$o.conflicted_paths,$o.base_to_head_paths][];type==\"array\");def vi($i):$i.ok==true and all([$i.head,$i.branch_ref,$i.index_fingerprint][];type==\"string\") and ($i.staged_paths|type)==\"array\";($cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_observation\"]) as $o|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_index\"]) as $i|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"][\"actual_paths\"]) as $want|if (vo($o)|not) or (vi($i)|not) or ($want|type)!=\"array\" then {valid:false,actual_paths:[],path_evidence_digest:null,error:($o.error//$i.error//\"git_observation_unavailable\")} else ([ $o.base_to_worktree_paths[],$o.staged_paths[],$o.unstaged_paths[],$o.untracked_paths[] ]|unique|sort) as $p|($p==$want and $o.head==$cbvars.workflow.input_snapshot.expected_head and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $i.head==$cbvars.workflow.input_snapshot.expected_head and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $o.base_to_head_paths==[] and $o.conflicted_paths==[] and $o.staged_paths==[] and $i.staged_paths==[]) as $v|{valid:$v,actual_paths:$p,path_evidence_digest:$o.observation_digest,error:(if $v then null else $o.error//$i.error//\"git_precondition_failed\" end)} end}"
+    - assign-pre_stage_git:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: pre_stage_git
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - route-pre-stage-gate:
+        switch:
+        - valid:
+            when: ${ .valid==true }
+            then: stage-issue-paths
+        - invalid:
+            then: record-finalization-failure
+    - stage-issue-paths:
+        call: codexbridge-git
+        with:
+          operation: stage_paths
+          branch_ref: ${ $cbvars.workflow.input_snapshot.expected_branch_ref }
+          expected_head: ${ $cbvars.workflow.input_snapshot.expected_head }
+          index_fingerprint: ${ $cbvars.scopes["/do/10/repair_loop/do"]["pre_stage_index"]["index_fingerprint"]
+            }
+          paths: ${ $cbvars.scopes["/do/10/repair_loop/do"]["after_repair_git"]["actual_paths"] }
+    - assign-stage_result:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: stage_result
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - route-stage-result:
+        switch:
+        - ok:
+            when: ${ .ok==true }
+            then: inspect-staged-index
+        - failed:
+            then: record-finalization-failure
+    - inspect-staged-index:
+        call: codexbridge-git
+        with:
+          operation: inspect_index
+    - assign-stage_index:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: stage_index
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - observe-after-stage:
+        call: codexbridge-git
+        with:
+          operation: observe
+          base_commit: ${ $cbvars.workflow.input_snapshot.expected_head }
+    - assign-post_stage_observation:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: post_stage_observation
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - evaluate-post-stage-git-gate:
+        set: "${\n($cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_result\"]) as $s\n| ($cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_stage_observation\"]) as $o\n| ($cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_index\"]) as $i\n| ($cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"][\"actual_paths\"]) as $paths\n| {valid:(($s|type)==\"object\" and $s.ok==true and ($s.status==\"applied\" or $s.status==\"already_applied\")\n   and $s.head==$cbvars.workflow.input_snapshot.expected_head\n   and $s.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref\n   and ($s.index_fingerprint|type)==\"string\" and ($s.staged_paths|type)==\"array\"\n   and $s.staged_paths==$paths\n   and $o.ok==true and $o.head==$cbvars.workflow.input_snapshot.expected_head\n   and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true\n   and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\"))\n   and $o.base_to_head_paths==[] and $o.staged_paths==$paths\n   and $o.unstaged_paths==[] and $o.untracked_paths==[] and $o.conflicted_paths==[]\n   and $i.ok==true and $i.head==$cbvars.workflow.input_snapshot.expected_head\n   and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref\n   and $i.index_fingerprint==$s.index_fingerprint and $i.staged_paths==$paths),\n   error:(if $s.error!=null then $s.error elif $o.error!=null then $o.error elif $i.error!=null then $i.error else \"git_precondition_failed\" end)}\n}"
+    - assign-post_stage_git:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: post_stage_git
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - route-post-stage-gate:
+        switch:
+        - valid:
+            when: ${ .valid==true }
+            then: commit-issue-staged-paths
+        - invalid:
+            then: record-finalization-failure
+    - commit-issue-staged-paths:
+        call: codexbridge-git
+        with:
+          operation: commit_staged
+          branch_ref: ${ $cbvars.workflow.input_snapshot.expected_branch_ref }
+          expected_head: ${ $cbvars.workflow.input_snapshot.expected_head }
+          index_fingerprint: "${ $cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_result\"][\"index_fingerprint\"] }"
+          staged_paths: "${ $cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_result\"][\"staged_paths\"] }"
+          message: '${ "D7-I4 "+$cbvars.workflow.input_snapshot.issue.issue_id+": "+$cbvars.workflow.input_snapshot.issue.commit_message
+            }'
+    - assign-commit_result:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: commit_result
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - observe-after-commit:
+        call: codexbridge-git
+        with:
+          operation: observe
+          base_commit: ${ $cbvars.workflow.input_snapshot.expected_head }
+    - assign-final_observation:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: final_observation
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - inspect-after-commit:
+        call: codexbridge-git
+        with:
+          operation: inspect_index
+    - assign-final_index:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: final_index
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - evaluate-issue-finalization:
+        set: "${def oid($v):($v|type)==\"string\" and ($v|test(\"^(?:[0-9a-f]{40}|[0-9a-f]{64})$\"));def vo($o):$o.ok==true and all([$o.base_to_worktree_paths,$o.staged_paths,$o.unstaged_paths,$o.untracked_paths,$o.conflicted_paths,$o.base_to_head_paths][];type==\"array\");def vi($i):$i.ok==true and all([$i.head,$i.branch_ref,$i.index_fingerprint][];type==\"string\") and ($i.staged_paths|type)==\"array\";($cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_stage_git\"]) as $g|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_result\"]) as $t|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"commit_result\"]) as $c|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"final_observation\"]) as $o|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"final_index\"]) as $i|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"][\"actual_paths\"]) as $paths|(($paths|type)==\"array\" and $g.valid==true and $t.ok==true and ($t.status==\"applied\" or $t.status==\"already_applied\") and $c.ok==true and ($c.status==\"applied\" or $c.status==\"already_applied\") and oid($c.candidate_oid) and vo($o) and vi($i) and $o.head==$c.candidate_oid and $o.base_commit==$cbvars.workflow.input_snapshot.expected_head and $o.base_is_ancestor==true and $o.branch==($cbvars.workflow.input_snapshot.expected_branch_ref|sub(\"^refs/heads/\";\"\")) and $o.base_to_head_paths==$paths and $o.staged_paths==[] and $o.unstaged_paths==[] and $o.untracked_paths==[] and $o.conflicted_paths==[] and $o.clean==true and $i.head==$c.candidate_oid and $i.branch_ref==$cbvars.workflow.input_snapshot.expected_branch_ref and $i.staged_paths==[]) as $ok|{business_status:(if $ok then \"ACCEPTED\" else \"UNKNOWN\" end),commit_sha:(if $ok then $c.candidate_oid else null end),candidate_oid:(if oid($c.candidate_oid) then $c.candidate_oid else null end),previous_head:$cbvars.workflow.input_snapshot.expected_head,branch_ref:$cbvars.workflow.input_snapshot.expected_branch_ref,path_evidence_digest:(if ($o.observation_digest|type)==\"string\" then $o.observation_digest else null end),commit_status:(if ($c.status|type)==\"string\" then $c.status else \"not_attempted\" end),stage_status:(if ($t.status|type)==\"string\" then $t.status else \"not_attempted\" end),git_error:(if $ok then null elif ($c.error|type)==\"string\" then $c.error elif ($o.error|type)==\"string\" then $o.error elif ($i.error|type)==\"string\" then $i.error elif ($g.error|type)==\"string\" then $g.error else \"git_finalization_failed\" end),error:(if $ok then null elif ($c.error|type)==\"string\" then $c.error elif ($o.error|type)==\"string\" then $o.error elif ($i.error|type)==\"string\" then $i.error else \"git_finalization_failed\" end)}}"
+    - record-finalization-result:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: finalization_result
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+    - route-finalization-result:
+        switch:
+        - accepted:
+            when: ${ .business_status=="ACCEPTED" }
+            then: save-commit-evidence
+        - failed:
+            then: save-commit-evidence
+    - save-commit-evidence:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: commit_evidence
+          scope: workflow
+          value: "${ $cbvars.scopes[\"/do/10/repair_loop/do\"][\"finalization_result\"] }"
+        output:
+          as: ${ $input }
+        then: prepare_loop_decision_input
+    - record-finalization-failure:
+        set: "${def oid($v):($v|type)==\"string\" and ($v|test(\"^(?:[0-9a-f]{40}|[0-9a-f]{64})$\"));($cbvars.scopes[\"/do/10/repair_loop/do\"][\"stage_result\"]) as $t|($cbvars.scopes[\"/do/10/repair_loop/do\"][\"commit_result\"]) as $c|(if (.error|type)==\"string\" then .error elif ($c.error|type)==\"string\" then $c.error elif ($t.error|type)==\"string\" then $t.error else \"git_precondition_failed\" end) as $e|{business_status:\"UNKNOWN\",error:$e,git_error:$e,commit_sha:null,candidate_oid:(if oid($c.candidate_oid) then $c.candidate_oid else null end),previous_head:$cbvars.workflow.input_snapshot.expected_head,branch_ref:$cbvars.workflow.input_snapshot.expected_branch_ref,path_evidence_digest:($cbvars.scopes[\"/do/10/repair_loop/do\"][\"post_stage_observation\"][\"observation_digest\"]//$cbvars.scopes[\"/do/10/repair_loop/do\"][\"pre_stage_observation\"][\"observation_digest\"]//$cbvars.scopes[\"/do/10/repair_loop/do\"][\"after_repair_git\"][\"path_evidence_digest\"]//null),commit_status:(if ($c.status|type)==\"string\" then $c.status elif $t.ok==true then \"staged_uncommitted\" else \"not_attempted\" end),stage_status:(if ($t.status|type)==\"string\" then $t.status else \"not_attempted\" end)}}"
+        then: save-finalization-failure
+    - save-finalization-failure:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: finalization_result
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+        output:
+          as: ${ $input }
+        then: save-commit-evidence
+    - prepare_loop_decision_input:
+        set: '${ {repair_state: $cbvars.scopes["/do/10/repair_loop/do"]["repair_state"], repair_gate: $cbvars.scopes["/do/10/repair_loop/do"]["repair_gate"],
+          verification_state: $cbvars.scopes["/do/10/repair_loop/do"]["verification_state"], machine_result:
+          $cbvars.scopes["/do/10/repair_loop/do"]["machine_result"], review_state: $cbvars.scopes["/do/10/repair_loop/do"]["review_state"],
+          git_finalization:$cbvars.scopes["/do/10/repair_loop/do"]["finalization_result"], combined_result:
+          $cbvars.scopes["/do/10/repair_loop/do"]["combined_result"], attempt_number: $attempt_index +
+          1, max_attempts: $cbvars.workflow.input_snapshot.max_attempts} }'
+    - evaluate_loop_decision:
+        set: "${ def carry_findings:\n  {review: .review_state.judgment.findings,\n   combined: .combined_result.findings,\n\
+          \   machine: .machine_result.findings};\ndef last_attempt:\n  {attempt_number: .attempt_number,\n\
+          \   repair_state: .repair_state,\n   repair_gate: .repair_gate,\n   verification_state: .verification_state,\n\
+          \   machine_result: .machine_result,\n   review_state: .review_state,\n   combined_result: .combined_result};\n\
+          if type != \"object\"\n   or (.attempt_number | type) != \"number\"\n   or (.max_attempts |\
+          \ type) != \"number\" then\n  {business_status: \"UNKNOWN\", done: true,\n   carry_findings:\
+          \ {review: [], combined: [], machine: []},\n   last_attempt: null}\nelif (.repair_gate | type)\
+          \ != \"object\"\n   or .repair_gate.accepted != true then\n  {business_status: \"UNKNOWN\",\
+          \ done: true,\n   carry_findings: carry_findings,\n   last_attempt: last_attempt}\nelif (.machine_result\
+          \ | type) != \"object\"\n   or (.review_state | type) != \"object\"\n   or (.review_state.judgment\
+          \ | type) != \"object\"\n   or .review_state.status != \"SUCCEEDED\"\n   or .review_state.error\
+          \ != null\n   or .machine_result.verdict == \"UNKNOWN\"\n   or .review_state.judgment.verdict\
+          \ == \"UNKNOWN\" then\n  {business_status: \"UNKNOWN\", done: true,\n   carry_findings: carry_findings,\n\
+          \   last_attempt: last_attempt}\nelif .combined_result.verdict == \"OK\" and .git_finalization.business_status\
+          \ == \"ACCEPTED\" then\n  {business_status: \"ACCEPTED\", done: true,\n   carry_findings: carry_findings,\n\
+          \   last_attempt: last_attempt}\nelif .combined_result.verdict == \"OK\" then {business_status:\"\
+          UNKNOWN\",done:true,carry_findings:carry_findings,last_attempt:last_attempt}\nelif .combined_result.verdict\
+          \ == \"NG\" then\n  {business_status:\n     (if .attempt_number >= .max_attempts then \"REJECTED\"\
+          \n      else \"REPAIRING\" end),\n   done: false,\n   carry_findings: carry_findings,\n   last_attempt:\
+          \ last_attempt}\nelse\n  {business_status: \"UNKNOWN\", done: true,\n   carry_findings: carry_findings,\n\
+          \   last_attempt: last_attempt}\nend }"
+    - save_loop_decision:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: loop_decision
+          scope: /do/10/repair_loop/do
+          value: ${ . }
+    - save_loop_attempt_count:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: attempt_count
+          scope: /do/10/repair_loop
+          value: ${ $attempt_index + 1 }
+    - save_loop_business_status:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: business_status
+          scope: /do/10/repair_loop
+          value: ${ $cbvars.scopes["/do/10/repair_loop/do"]["loop_decision"]["business_status"] }
+    - save_loop_previous_findings:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: previous_findings
+          scope: /do/10/repair_loop
+          value: ${ $cbvars.scopes["/do/10/repair_loop/do"]["loop_decision"]["carry_findings"] }
+    - save_loop_last_attempt:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: last_attempt
+          scope: /do/10/repair_loop
+          value: ${ $cbvars.scopes["/do/10/repair_loop/do"]["loop_decision"]["last_attempt"] }
+    - save_loop_complete:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: complete
+          scope: /do/10/repair_loop
+          value: ${ $cbvars.scopes["/do/10/repair_loop/do"]["loop_decision"]["done"] }
+    - save_issue_latest_result:
+        call: codexbridge-variable
+        with:
+          operation: assign
+          declaration_id: latest_result
+          scope: workflow
+          value: '${ {issue_id: $cbvars.workflow.input_snapshot.issue.issue_id, attempt_count: $cbvars.scopes["/do/10/repair_loop/do"]["loop_decision"]["last_attempt"]["attempt_number"],
+            business_status: $cbvars.scopes["/do/10/repair_loop/do"]["loop_decision"]["business_status"],
+            repair_state: $cbvars.scopes["/do/10/repair_loop/do"]["loop_decision"]["last_attempt"]["repair_state"],
+            repair_gate: $cbvars.scopes["/do/10/repair_loop/do"]["loop_decision"]["last_attempt"]["repair_gate"],
+            verification_state: $cbvars.scopes["/do/10/repair_loop/do"]["loop_decision"]["last_attempt"]["verification_state"],
+            machine_result: $cbvars.scopes["/do/10/repair_loop/do"]["loop_decision"]["last_attempt"]["machine_result"],
+            review_state: $cbvars.scopes["/do/10/repair_loop/do"]["loop_decision"]["last_attempt"]["review_state"],
+            combined_result: $cbvars.scopes["/do/10/repair_loop/do"]["loop_decision"]["last_attempt"]["combined_result"]}
+            }'
+    - route_loop_decision:
+        switch:
+        - stop:
+            when: ${ $cbvars.scopes["/do/10/repair_loop"]["complete"] == true }
+            then: break_loop
+        - repeat:
+            then: continue_loop
+    - break_loop:
+        call: codexbridge-loop-control
+        with:
+          operation: break
+    - continue_loop:
+        call: codexbridge-loop-control
+        with:
+          operation: continue
+- project_issue_result:
+    set: "${\n($cbvars.workflow.latest_result) as $last\n| {\n  result_contract_version:\"d7-i4.issue-result.v1\",\n  issue_id:$cbvars.workflow.input_snapshot.issue.issue_id,\n  attempt_count:.iterations,\n  business_status:(if .termination==\"limit\" and $last.combined_result.verdict==\"NG\" then \"REJECTED\" else $last.business_status end),\n  termination:.termination,\n  last_machine_verdict:$last.machine_result.verdict,\n  last_review_verdict:$last.review_state.judgment.verdict,\n  last_verdict:$last.combined_result.verdict,\n  last_findings:$last.combined_result.findings,\n  previous_head:$cbvars.workflow.commit_evidence.previous_head,\n  commit_sha:$cbvars.workflow.commit_evidence.commit_sha,\n  candidate_oid:$cbvars.workflow.commit_evidence.candidate_oid,\n  branch_ref:$cbvars.workflow.commit_evidence.branch_ref,\n  path_evidence_digest:$cbvars.workflow.commit_evidence.path_evidence_digest,\n  commit_status:$cbvars.workflow.commit_evidence.commit_status,\n  stage_status:$cbvars.workflow.commit_evidence.stage_status,\n  git_error:$cbvars.workflow.commit_evidence.git_error,\n  command_evidence:{command_id:$cbvars.workflow.input_snapshot.issue.command_id,\n    exit_code:$last.verification_state.report.exit_code,\n    evidence_ref:$last.verification_state.report.evidence_ref}\n}\n}"

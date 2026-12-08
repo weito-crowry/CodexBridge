@@ -189,9 +189,9 @@ class StrictWorkflowDefinitionRepository(WorkflowDefinitionRepository):
 
     def get_d6(self, definition_id: str, revision: int | None = None) -> DefinitionRevision:
         saved = self._strict_store.get(definition_id, revision, allow_d6_calls=True)
-        from .task_tree import definition_has_call_target
+        from .task_tree import definition_has_d6_runtime_call
 
-        if definition_has_call_target(saved.definition, "codexbridge-workflow"):
+        if definition_has_d6_runtime_call(saved.definition):
             self._strict_store._validate_d6_graph(saved, self._strict_store.get_d6_exact)
         return _definition_revision(saved)
 

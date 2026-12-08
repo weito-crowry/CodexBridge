@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import threading
@@ -25,9 +26,25 @@ class _GitOutput:
     launch_failed: bool = False
 
 
-def _run_git(args: list[str], *, cwd: str, output_limit: int = MAX_GIT_OUTPUT_BYTES) -> _GitOutput:
+def _run_git(
+    args: list[str],
+    *,
+    cwd: str,
+    output_limit: int = MAX_GIT_OUTPUT_BYTES,
+    unset_env: tuple[str, ...] = (),
+    env_overrides: dict[str, str] | None = None,
+    stdin_file: BinaryIO | None = None,
+    timeout_seconds: float | None = None,
+) -> _GitOutput:
+    timeout = GIT_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Git timeout must be a positive finite value")
     env = os.environ.copy()
+    for name in unset_env:
+        env.pop(name, None)
     env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat"})
+    if env_overrides is not None:
+        env.update(env_overrides)
     try:
         process = subprocess.Popen(
             [
@@ -40,7 +57,7 @@ def _run_git(args: list[str], *, cwd: str, output_limit: int = MAX_GIT_OUTPUT_BY
             ],
             cwd=cwd,
             env=env,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if stdin_file is None else stdin_file,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             shell=False,
@@ -75,7 +92,7 @@ def _run_git(args: list[str], *, cwd: str, output_limit: int = MAX_GIT_OUTPUT_BY
     )
     stdout_thread.start()
     stderr_thread.start()
-    deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
+    deadline = time.monotonic() + timeout
     timed_out = False
     while process.poll() is None:
         if truncated.is_set():

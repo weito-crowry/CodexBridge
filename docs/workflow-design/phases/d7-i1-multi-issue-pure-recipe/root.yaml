@@ -1,0 +1,204 @@
+document:
+  dsl: 1.0.3
+  namespace: codexbridge
+  name: d7-i1-multi-issue-pure-root-v1
+  version: 1.0.0
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - initialize-input-snapshot:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: input_snapshot
+        scope: workflow
+        value: ${ . }
+      output:
+        as: ${ $input }
+  - validate-batch-input:
+      set: >-
+        ${
+          .issues as $issues
+          | .max_attempts as $max_attempts
+          | ($issues | map(.issue_id)) as $ids
+          | {
+              duplicate_issue_ids: ($ids | group_by(.) | map(select(length > 1) | .[0])),
+              fixture_attempts_too_short: any($issues[]; (.fixture_attempts | length) < $max_attempts)
+            }
+          | . + {
+              valid: ((.duplicate_issue_ids | length) == 0 and .fixture_attempts_too_short == false)
+            }
+        }
+  - save-batch-validation:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: batch_validation
+        scope: workflow
+        value: ${ . }
+      output:
+        as: ${ $input }
+  - prepare-issues-to-process:
+      set: '${ if $cbvars.workflow.batch_validation.valid then $cbvars.workflow.input_snapshot.issues else [] end }'
+  - save-issues-to-process:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: issues_to_process
+        scope: workflow
+        value: ${ . }
+      output:
+        as: ${ $input }
+  - initialize-issue-results:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: issue_results
+        scope: workflow
+        value: []
+      output:
+        as: ${ $input }
+  - initialize-next-issue-index:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: next_issue_index
+        scope: workflow
+        value: 0
+      output:
+        as: ${ $input }
+  - initialize-batch-business-status:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: batch_business_status
+        scope: workflow
+        value: ACCEPTED
+      output:
+        as: ${ $input }
+  - initialize-stop-issue-id:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: stop_issue_id
+        scope: workflow
+        value: null
+      output:
+        as: ${ $input }
+  - initialize-stop-reason:
+      call: codexbridge-variable
+      with:
+        operation: initialize
+        declaration_id: stop_reason
+        scope: workflow
+        value: all_accepted
+      output:
+        as: ${ $input }
+  - process-issues:
+      input:
+        from: ${ $cbvars.workflow.input_snapshot }
+      metadata:
+        codexbridge-loop:
+          version: 1
+          mode: for
+      for:
+        in: ${ $cbvars.workflow.issues_to_process }
+        each: issue
+        at: issue_index
+      do:
+        - invoke-repair-child:
+            call: codexbridge-workflow
+            with:
+              definition_id: __D7_CHILD_DEFINITION_ID__
+              revision: 1
+              input:
+                issue: ${ $issue }
+                max_attempts: ${ $cbvars.workflow.input_snapshot.max_attempts }
+        - append-issue-result:
+            call: codexbridge-variable
+            with:
+              operation: append
+              declaration_id: issue_results
+              scope: workflow
+              value: ${ . }
+            output:
+              as: ${ $input }
+        - advance-next-issue-index:
+            call: codexbridge-variable
+            with:
+              operation: assign
+              declaration_id: next_issue_index
+              scope: workflow
+              value: ${ $issue_index + 1 }
+            output:
+              as: ${ $input }
+        - record-batch-business-status:
+            call: codexbridge-variable
+            with:
+              operation: assign
+              declaration_id: batch_business_status
+              scope: workflow
+              value: '${ if .business_status == "ACCEPTED" then $cbvars.workflow.batch_business_status else .business_status end }'
+            output:
+              as: ${ $input }
+        - record-stop-issue-id:
+            call: codexbridge-variable
+            with:
+              operation: assign
+              declaration_id: stop_issue_id
+              scope: workflow
+              value: '${ if .business_status == "ACCEPTED" then $cbvars.workflow.stop_issue_id else $issue.issue_id end }'
+            output:
+              as: ${ $input }
+        - record-stop-reason:
+            call: codexbridge-variable
+            with:
+              operation: assign
+              declaration_id: stop_reason
+              scope: workflow
+              value: '${ if .business_status == "ACCEPTED" then $cbvars.workflow.stop_reason else (if .business_status == "REJECTED" then "rejected" else "unknown" end) end }'
+            output:
+              as: ${ $input }
+        - route-after-issue:
+            switch:
+              - continue-after-accept:
+                  when: ${ .business_status == "ACCEPTED" }
+                  then: continue-issues
+              - stop-after-non-accept:
+                  then: break-issues
+        - break-issues:
+            call: codexbridge-loop-control
+            with:
+              operation: break
+        - continue-issues:
+            call: codexbridge-loop-control
+            with:
+              operation: continue
+  - summarize-batch:
+      set: >-
+        ${
+          ($cbvars.workflow.input_snapshot.issues) as $all
+          | ($cbvars.workflow.issue_results) as $done
+          | ($cbvars.workflow.next_issue_index) as $next
+          | ($cbvars.workflow.batch_validation.valid) as $valid
+          | {
+              business_status: (if $valid then $cbvars.workflow.batch_business_status else "INVALID_INPUT" end),
+              termination: (if ($valid | not) then "invalid_input" elif $cbvars.workflow.batch_business_status == "ACCEPTED" then "all_accepted" elif $cbvars.workflow.batch_business_status == "REJECTED" then "stopped_on_rejection" else "stopped_on_unknown" end),
+              stop_issue_id: (if $valid then $cbvars.workflow.stop_issue_id else null end),
+              stop_reason: (if $valid then $cbvars.workflow.stop_reason else "invalid_input" end),
+              received_issue_count: ($all | length),
+              started_issue_count: (if $valid then ($done | length) else 0 end),
+              accepted_count: ([$done[] | select(.business_status == "ACCEPTED")] | length),
+              rejected_count: ([$done[] | select(.business_status == "REJECTED")] | length),
+              unknown_count: ([$done[] | select(.business_status == "UNKNOWN")] | length),
+              not_started_count: (if $valid then (($all | length) - $next) else 0 end),
+              input_errors: [
+                if ($cbvars.workflow.batch_validation.duplicate_issue_ids | length) > 0 then "duplicate_issue_id" else empty end,
+                if $cbvars.workflow.batch_validation.fixture_attempts_too_short then "fixture_attempts_shorter_than_max_attempts" else empty end
+              ],
+              results: (if $valid then $done + ($all[$next:] | map({issue_id: .issue_id, attempt_count: 0, business_status: "NOT_STARTED", termination: "not_started", last_verdict: null, last_findings: [], ng_attempt_findings: []})) else [] end)
+            }
+        }
+output:
+  as: ${ . }
