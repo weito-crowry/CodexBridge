@@ -44,8 +44,11 @@ I2-Aはchild/Agent記録だけを構造化し、DBOS pure action、Git observati
 
 DBOS `operation_outputs`の`DBOS.getResult`は`py_pickle` serializationとして扱われる。I2-Aはpayloadをdeserializeせず、既存tree projectionのportable child outputとreceipt validationだけを利用する。I2-Bもportable JSONのみを対象にし、opaque pickleを読む範囲へ広げない。
 
+I2-B1の隔離native fixtureでは、workflowがPORTABLE設定でも`d6-action-*`と`d6-git-observe-*`のstep outputも`py_pickle`だった。I2-B1 readerはこれらをdecodeせずopaqueとして集計した。portable JSON用verificationは合成rowで検証し、DBOS step serializerや既存runは変更していない。詳細は[I2-B1実装・受入記録](D8-I2B1-checkpoint-evidence.md)を参照。
+
 - **I2-Bに渡す既存情報:** pure actionにはexecution identity/source digest/node pointer/vector/task identityとspec/input/variable digest、canonical result JSON/hashがある。Git observationにはpinned source/contract/binding/graph digest、node/vector/task digest、arguments JSON/hash、workspace/allowed-roots digest、validated result JSON/hashがある。variable hookはcheckpoint identityに結び付くprojection/prepare/apply envelopeを持つが、envelope内の値はvariable dataを含み得る。I2-Bではscope identity・node/vector・既存result validatorとの対応、result hashの照合を調べ、arguments/projection/resultの任意JSONやworkspace/pathをそのまま公開しない。
-- **I2-B:** pure/Git/variable portable checkpointのverification、safe field、scope/node identity対応、値の公開制限を設計・実装する。
+- **I2-B1:** pure action/Git observeのportable JSON verificationとprivate value-only projectionを実装した。現行fixtureのstep outputはopaque `py_pickle`だったため、actual pure/Git checkpoint valueの抽出は0件。
+- **I2-B2:** Git mutation prepare/apply、variable/D5 checkpointは別scopeに残る。
 - **I2-C:** 現在不足するnode lifecycle、iteration、branch evidenceのdurable記録方式を決める。新記録が必要なら既存runへ後付けしない。DBOS replayの既存`function_id`を変えない方式はChatGPTが決定する。
 - **I2-D:** private evidenceからpublic tasks/events/MCPへ接続するidentity、pagination、認可、cap、wire互換を決める。
 

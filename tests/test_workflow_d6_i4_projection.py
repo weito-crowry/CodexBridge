@@ -8,9 +8,10 @@ from uuid import uuid4
 
 import pytest
 
+from codex_bridge.workflows.contracts import canonical_json, sha256_json
 from codex_bridge.workflows.d6_child_ledger_v2 import ChildInvocationLedgerV2
 from codex_bridge.workflows.d6_execution_evidence import _child_evidence_state
-from codex_bridge.workflows.d6_native_executor import _root_execution_identity
+from codex_bridge.workflows.d6_native_executor import _root_execution_identity, _step_digest
 from codex_bridge.workflows.d6_tree_projection import (
     D6RootWorkerObservationV1,
     D6TreeProjectionError,
@@ -88,6 +89,221 @@ def test_missing_or_empty_dbos_is_starting_only_for_an_empty_live_root(tmp_path:
         ).status
         == "needs_reconciliation"
     )
+
+
+def test_checkpoint_evidence_accepts_only_verified_portable_pure_actions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import d6_checkpoint_evidence
+    from codex_bridge.workflows.d6_checkpoint_evidence import project_d6_checkpoint_evidence_v1
+    from codex_bridge.workflows.strict_executor import _pinned_task_map
+
+    root, root_workflow_id, snapshot, ledger = _completed_fixture(tmp_path, root_items=["alpha"])
+    database = root / "dbos.sqlite"
+    worker = D6RootWorkerObservationV1(ownership_verified=True, alive=False)
+    native_before = _read_tree(snapshot, ledger, database)
+
+    def unexpected_checkpoint_parse(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("default tree projection parsed checkpoint rows")
+
+    monkeypatch.setattr(
+        d6_checkpoint_evidence,
+        "project_d6_checkpoint_evidence_v1",
+        unexpected_checkpoint_parse,
+    )
+    baseline = project_d6_tree_status(snapshot, ledger, database, worker)
+    monkeypatch.undo()
+    projection = project_d6_tree_status(
+        snapshot,
+        ledger,
+        database,
+        worker,
+        include_execution_evidence=True,
+    )
+    assert projection.status == baseline.status == "succeeded"
+    assert projection.result == baseline.result
+    assert projection.agent_invocations == baseline.agent_invocations
+    assert baseline._execution_evidence is None
+    assert projection._execution_evidence is not None
+
+    tree, workflow_rows, operation_rows = _read_tree(snapshot, ledger, database)
+    assert (tree, workflow_rows, operation_rows) == native_before
+    children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
+    real_action_rows = tuple(
+        row for row in operation_rows if row.function_name.startswith("d6-action-")
+    )
+    assert real_action_rows
+    assert {row.serialization for row in real_action_rows} == {"py_pickle"}
+    actual_summary = projection._execution_evidence.checkpoint_summary
+    assert actual_summary is not None
+    assert actual_summary.checkpoint_count == len(real_action_rows)
+    assert actual_summary.completed_count == 0
+    assert actual_summary.opaque_count == len(real_action_rows)
+    assert projection._execution_evidence.checkpoint_operations == ()
+
+    manifest = snapshot.context.manifest
+    revision = snapshot.revision(manifest.definition_id, manifest.definition_revision)
+    task_map = _pinned_task_map(revision.definition)
+    node_pointer = next(pointer for pointer, task in task_map.items() if task[0] == "summarize")
+    task_name, operation, task_spec = task_map[node_pointer]
+    identity = _root_execution_identity(revision, manifest)
+    vector: list[int] = []
+    result_json = canonical_json({"accepted": True})
+    payload = {
+        "version": 1,
+        "execution_identity_json": canonical_json(identity),
+        "source_sha256": revision.source_sha256,
+        "node_pointer": node_pointer,
+        "iteration_vector": vector,
+        "task_name": task_name,
+        "operation": operation,
+        "task_spec_sha256": sha256_json(task_spec),
+        "input_sha256": "a" * 64,
+        "variables_sha256": "b" * 64,
+        "result_json": result_json,
+        "result_sha256": sha256_json({"accepted": True}),
+    }
+    step_identity = {
+        "execution": manifest.run_id,
+        "workflow": root_workflow_id,
+        "node": node_pointer,
+        "vector": vector,
+    }
+    function_name = f"d6-action-{_step_digest('action', step_identity)}"
+    synthetic_row = replace(
+        real_action_rows[0],
+        workflow_id=root_workflow_id,
+        function_id=2_000_000,
+        function_name=function_name,
+        output=canonical_json(payload),
+        error=None,
+        child_workflow_id=None,
+        serialization="portable_json",
+    )
+
+    evidence, summary = project_d6_checkpoint_evidence_v1(snapshot, children, (synthetic_row,))
+    assert summary.completed_count == 1
+    assert summary.invalid_count == 0
+    assert len(evidence) == 1
+    action = evidence[0]
+    assert action.node_identity.root_run_id == manifest.run_id
+    assert action.node_identity.execution_id == manifest.run_id
+    assert action.node_identity.workflow_id == root_workflow_id
+    assert action.node_identity.node_pointer == node_pointer
+    assert action.node_identity.iteration_vector == ()
+    assert action.source == "dbos_checkpoint"
+    assert action.operation_kind == "pure_action"
+    assert action.phase == "action"
+    assert action.state == "checkpoint_completed"
+    assert action.function_id == synthetic_row.function_id
+    assert action.operation == "set"
+    assert action.operation_ok is None
+    assert not hasattr(action, "result_json")
+    assert "accepted" not in repr(action)
+
+    duplicate = replace(synthetic_row, function_id=synthetic_row.function_id + 1)
+    duplicate_evidence, duplicate_summary = project_d6_checkpoint_evidence_v1(
+        snapshot, children, (synthetic_row, duplicate)
+    )
+    assert duplicate_evidence == ()
+    assert duplicate_summary.duplicate_count == 2
+
+    loop_pointer = next(pointer for pointer, task in task_map.items() if task[0] == "items_loop")
+    loop_name, loop_operation, loop_spec = task_map[loop_pointer]
+    loop_payload = {
+        **payload,
+        "node_pointer": loop_pointer,
+        "task_name": loop_name,
+        "operation": loop_operation,
+        "task_spec_sha256": sha256_json(loop_spec),
+    }
+    loop_identity = {
+        "execution": manifest.run_id,
+        "workflow": root_workflow_id,
+        "node": loop_pointer,
+        "vector": vector,
+    }
+    id_collision = replace(
+        synthetic_row,
+        function_name=f"d6-action-{_step_digest('action', loop_identity)}",
+        output=canonical_json(loop_payload),
+    )
+    collision_evidence, collision_summary = project_d6_checkpoint_evidence_v1(
+        snapshot, children, (synthetic_row, id_collision)
+    )
+    assert collision_evidence == ()
+    assert collision_summary.duplicate_count == 2
+
+    tampered_payload = {**payload, "result_sha256": "c" * 64}
+    tampered = replace(
+        synthetic_row,
+        function_id=synthetic_row.function_id + 2,
+        output=canonical_json(tampered_payload),
+    )
+    mixed_evidence, mixed_summary = project_d6_checkpoint_evidence_v1(
+        snapshot, children, (synthetic_row, tampered)
+    )
+    assert len(mixed_evidence) == 1
+    assert mixed_summary.invalid_count == 1
+
+    wrong_identity = {**identity, "definition_revision": identity["definition_revision"] + 1}
+    bad_rows = (
+        replace(
+            synthetic_row,
+            output=canonical_json(
+                {**payload, "execution_identity_json": canonical_json(wrong_identity)}
+            ),
+            function_id=synthetic_row.function_id + 3,
+        ),
+        replace(
+            synthetic_row,
+            output=canonical_json({**payload, "source_sha256": "c" * 64}),
+            function_id=synthetic_row.function_id + 4,
+        ),
+        replace(
+            synthetic_row,
+            output=canonical_json({**payload, "node_pointer": "/do/999/unknown"}),
+            function_id=synthetic_row.function_id + 5,
+        ),
+        replace(
+            synthetic_row,
+            output=canonical_json({**payload, "iteration_vector": [0]}),
+            function_id=synthetic_row.function_id + 6,
+        ),
+        replace(
+            synthetic_row,
+            output=canonical_json({**payload, "task_spec_sha256": "c" * 64}),
+            function_id=synthetic_row.function_id + 7,
+        ),
+        replace(
+            synthetic_row,
+            function_name="d6-action-tampered",
+            function_id=synthetic_row.function_id + 8,
+        ),
+        replace(
+            synthetic_row, serialization="py_pickle", function_id=synthetic_row.function_id + 9
+        ),
+        replace(synthetic_row, error="redacted-error", function_id=synthetic_row.function_id + 10),
+        replace(
+            synthetic_row, output="x" * (512 * 1024 + 1), function_id=synthetic_row.function_id + 11
+        ),
+        replace(
+            synthetic_row,
+            output=canonical_json({**payload, "version": 2}),
+            function_id=synthetic_row.function_id + 12,
+        ),
+    )
+    retained, tamper_summary = project_d6_checkpoint_evidence_v1(
+        snapshot,
+        children,
+        (synthetic_row, *bad_rows),
+    )
+    assert len(retained) == 1
+    assert tamper_summary.invalid_count == 8
+    assert tamper_summary.opaque_count == 1
+    assert tamper_summary.unsupported_count == 1
+    assert tamper_summary.oversized_count == 1
 
 
 def test_missing_dbos_rejects_prepared_child_and_variable_history(tmp_path: Path) -> None:

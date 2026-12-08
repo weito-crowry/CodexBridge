@@ -20,6 +20,43 @@ ChildEvidenceState = Literal[
     "awaiting_receipt",
     "receipt_verified",
 ]
+CheckpointOperationKind = Literal["pure_action", "git_observe"]
+CheckpointPhase = Literal["action", "observe"]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class D6CheckpointOperationEvidenceV1:
+    node_identity: D6NodeExecutionIdentityV1 = field(repr=False)
+    source: Literal["dbos_checkpoint"] = field(repr=False)
+    operation_kind: CheckpointOperationKind = field(repr=False)
+    phase: CheckpointPhase = field(repr=False)
+    state: Literal["checkpoint_completed"] = field(repr=False)
+    function_id: int = field(repr=False)
+    operation: str = field(repr=False)
+    operation_ok: bool | None = field(repr=False)
+
+    def __repr__(self) -> str:
+        return f"D6CheckpointOperationEvidenceV1(kind={self.operation_kind!r})"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class D6CheckpointEvidenceSummaryV1:
+    checkpoint_count: int = field(repr=False)
+    completed_count: int = field(repr=False)
+    invalid_count: int = field(repr=False)
+    opaque_count: int = field(repr=False)
+    unsupported_count: int = field(repr=False)
+    duplicate_count: int = field(repr=False)
+    oversized_count: int = field(repr=False)
+    truncated_count: int = field(repr=False)
+    available: bool = field(default=True, repr=False)
+
+    def __repr__(self) -> str:
+        return (
+            "D6CheckpointEvidenceSummaryV1("
+            f"completed={self.completed_count}, invalid={self.invalid_count}, "
+            f"opaque={self.opaque_count}, truncated={self.truncated_count})"
+        )
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -95,11 +132,16 @@ class D6ExecutionEvidenceV1:
     agent_invocations: tuple[D6AgentInvocationEvidenceV1, ...] = field(repr=False)
     coverage: Literal["partial"] = field(repr=False)
     coverage_reason: str = field(repr=False)
+    checkpoint_operations: tuple[D6CheckpointOperationEvidenceV1, ...] = field(
+        default=(), repr=False
+    )
+    checkpoint_summary: D6CheckpointEvidenceSummaryV1 | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return (
             "D6ExecutionEvidenceV1("
             f"children={len(self.children)}, agents={len(self.agent_invocations)}, "
+            f"checkpoints={len(self.checkpoint_operations)}, "
             f"coverage={self.coverage!r})"
         )
 
@@ -184,6 +226,29 @@ class _ValidatedChildEvidence(Protocol):
     def active(self) -> bool: ...
 
 
+class _OperationEvidenceRow(Protocol):
+    @property
+    def workflow_id(self) -> str: ...
+
+    @property
+    def function_id(self) -> int: ...
+
+    @property
+    def function_name(self) -> str: ...
+
+    @property
+    def output(self) -> str | None: ...
+
+    @property
+    def error(self) -> str | None: ...
+
+    @property
+    def child_workflow_id(self) -> str | None: ...
+
+    @property
+    def serialization(self) -> str | None: ...
+
+
 def starting_d6_execution_evidence_v1(
     snapshot: D6VerifiedPinnedSnapshotV1,
     *,
@@ -207,6 +272,16 @@ def starting_d6_execution_evidence_v1(
             agent_invocations=(),
             coverage="partial",
             coverage_reason="native_tree_not_started",
+            checkpoint_summary=D6CheckpointEvidenceSummaryV1(
+                checkpoint_count=0,
+                completed_count=0,
+                invalid_count=0,
+                opaque_count=0,
+                unsupported_count=0,
+                duplicate_count=0,
+                oversized_count=0,
+                truncated_count=0,
+            ),
         )
     except Exception:
         return None
@@ -216,6 +291,7 @@ def project_d6_execution_evidence_v1(
     snapshot: D6VerifiedPinnedSnapshotV1,
     tree: ChildInvocationTreeSnapshotV1,
     workflow_rows: Sequence[_WorkflowEvidenceRow],
+    operation_rows: Sequence[_OperationEvidenceRow],
     children: Sequence[_ValidatedChildEvidence],
     native_root_status: str,
     flat_agent_invocations: tuple[object, ...] | None,
@@ -230,6 +306,27 @@ def project_d6_execution_evidence_v1(
         else:
             agent_evidence = agent_collector.values()
         manifest = snapshot.context.manifest
+        checkpoint_operations: tuple[D6CheckpointOperationEvidenceV1, ...] = ()
+        try:
+            from .d6_checkpoint_evidence import project_d6_checkpoint_evidence_v1
+
+            checkpoint_operations, checkpoint_summary = project_d6_checkpoint_evidence_v1(
+                snapshot,
+                children,
+                operation_rows,
+            )
+        except Exception:
+            checkpoint_summary = D6CheckpointEvidenceSummaryV1(
+                checkpoint_count=0,
+                completed_count=0,
+                invalid_count=0,
+                opaque_count=0,
+                unsupported_count=0,
+                duplicate_count=0,
+                oversized_count=0,
+                truncated_count=0,
+                available=False,
+            )
         workflow_by_id = {row.workflow_id: row for row in workflow_rows}
         if len(workflow_by_id) != len(workflow_rows):
             return None
@@ -300,6 +397,8 @@ def project_d6_execution_evidence_v1(
             agent_invocations=agent_evidence,
             coverage="partial",
             coverage_reason="node_lifecycle_not_projected",
+            checkpoint_operations=checkpoint_operations,
+            checkpoint_summary=checkpoint_summary,
         )
     except Exception:
         return None
