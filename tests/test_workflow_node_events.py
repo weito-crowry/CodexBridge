@@ -98,6 +98,17 @@ def test_interpreter_observer_uses_static_graph_ids_and_dynamic_loop_identity() 
         "do[0].outer~/do.do[0].items.iteration[0].do[0].copy~/value",
         "do[0].outer~/do.do[0].items.iteration[1].do[0].copy~/value",
     ]
+    assert [event.iteration_vector for event in copy_events] == [(0,), (1,)]
+    assert all(type(event.task_ordinal) is int for event in copy_events)
+    assert len({event.task_ordinal for event in copy_events}) == 2
+    for started in copy_events:
+        completed = next(
+            event
+            for event in events
+            if event.event_type == "task_completed" and event.task_identity == started.task_identity
+        )
+        assert completed.iteration_vector == started.iteration_vector
+        assert completed.task_ordinal == started.task_ordinal
 
     assert [event.branch_class for event in events if event.event_type == "branch_selected"] == [
         "jump",

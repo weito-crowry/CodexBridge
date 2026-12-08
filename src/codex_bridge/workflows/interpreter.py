@@ -102,6 +102,8 @@ class _InterpreterEvent:
     branch_class: str | None = None
     case_index: int | None = None
     failure_phase: str | None = None
+    iteration_vector: tuple[int, ...] | None = None
+    task_ordinal: int | None = None
 
 
 def _escape_node_pointer_segment(value: str) -> str:
@@ -2576,6 +2578,7 @@ class Interpreter:
             self._task_count += 1
             if self._task_count > self.max_tasks:
                 raise OwsError(f"maximum task execution count {self.max_tasks} exceeded")
+            task_ordinal = self._task_count
             task_name, task_spec = next(iter(tasks[index].items()))
             operation, _ = _task_action(task_name, task_spec)
             task_path = f"{scope_path}[{index}].{task_name}"
@@ -2588,6 +2591,8 @@ class Interpreter:
                     node_id=node_id,
                     task_identity=task_path,
                     operation=operation,
+                    iteration_vector=iteration_vector,
+                    task_ordinal=task_ordinal,
                 )
             )
             task_input = current
@@ -2627,6 +2632,8 @@ class Interpreter:
                             task_identity=task_path,
                             operation=operation,
                             failure_phase="input",
+                            iteration_vector=iteration_vector,
+                            task_ordinal=task_ordinal,
                         )
                     )
                     raise
@@ -2685,6 +2692,8 @@ class Interpreter:
                             task_identity=task_path,
                             operation=operation,
                             failure_phase="operation",
+                            iteration_vector=iteration_vector,
+                            task_ordinal=task_ordinal,
                         )
                     )
                 raise
@@ -2843,6 +2852,8 @@ class Interpreter:
                             task_identity=task_path,
                             operation=operation,
                             failure_phase="output",
+                            iteration_vector=iteration_vector,
+                            task_ordinal=task_ordinal,
                         )
                     )
                     raise
@@ -2891,6 +2902,8 @@ class Interpreter:
                             task_identity=task_path,
                             operation=operation,
                             failure_phase="export",
+                            iteration_vector=iteration_vector,
+                            task_ordinal=task_ordinal,
                         )
                     )
                     raise
@@ -2902,6 +2915,8 @@ class Interpreter:
                     node_id=node_id,
                     task_identity=task_path,
                     operation=operation,
+                    iteration_vector=iteration_vector,
+                    task_ordinal=task_ordinal,
                 )
             )
 

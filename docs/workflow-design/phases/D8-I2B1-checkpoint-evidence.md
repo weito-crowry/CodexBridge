@@ -3,7 +3,7 @@
 - **状態:** 承認済みB1 scopeを実装。focused verification済み。D8 formal designは **DRAFT** のまま。
 - **基点:** I2-A受入commit `b7e12c74022affb76d50ef6cffcc9220ca0d9069`。
 - **対象:** 既存DBOS `operation_outputs`から、厳密検証できるportable pure action / Git `observe` checkpointをprivate value-only evidenceへ射影する。
-- **範囲外:** I2-B2（Git mutation prepare/apply、variable/D5 checkpoint）、I2-C lifecycle/iteration/branch journal、I2-D public API/MCP/pagination、DBOS serializer/runtime/writer変更、DB/schema、GUI、live/production run、Issue close。
+- **範囲外:** I2-B2（Git mutation prepare/apply、variable/D5 checkpoint。I2-B1実fixtureのpure/Git observe候補10件が全て`py_pickle`で本文取得0件のため、C/D後に必要性を再評価）、I2-C1以外のC scope（C1 journalは別sliceで実装済み）、I2-D public API/MCP/pagination、DBOS serializer/runtime/writer変更、DB/schema、GUI、live/production run、Issue close。
 
 ## 1. 実装
 
@@ -55,9 +55,10 @@ Windows nativeの`[scripts/test_windows.ps1](../../../scripts/test_windows.ps1)`
 
 ## 5. 次sliceと制約
 
-- **I2-B2:** Git mutation prepare/apply、variable/D5 checkpointは別scope。portable JSONの有無と許可fieldを個別に検証し、values/path/raw envelopeを公開しない。
-- **I2-C:** lifecycle/iteration/branchのdurable evidence不足を扱う。具体方式と既存DBOS replay `function_id`互換は別途決定する。
+- **I2-C1:** [D6 native lifecycle observation journal](D8-I2C1-node-observation-journal.md)を別sliceで実装済み。root/child attemptと既存task lifecycleをappend-only sidecarに記録する。
+- **I2-C2/C3:** structured loop/branch/control補完とjournal reader/internal evidence接続を後続scopeに残す。
 - **I2-D:** private evidenceをpublic API/MCPへ接続し、pagination/cap/permission/wire互換を検討する。
+- **I2-B2:** pure/Git observe実fixture候補本文は全て`py_pickle`で取得0件だった。pickle decode/serializer変更を避けるためC/D後にportable Git mutation/variable/D5 readerの必要性を再評価する。
 - `py_pickle`の現行step outputからはcheckpoint valueを抽出できない。既存step serializerを変える設計判断はB1に含まれない。
 - #245はnode/child実行証跡の後続scopeが残るためopen。#221/#242/#243、D7証跡、I1-Aで記録したSQLite/WAL hash差は変更・追跡していない。
 
@@ -65,6 +66,7 @@ Windows nativeの`[scripts/test_windows.ps1](../../../scripts/test_windows.ps1)`
 
 - [D8-I0初期設計](D8-I0-gui-mcp-management.md)
 - [D8-I2-A child/Agent evidence](D8-I2A-child-agent-evidence.md)
+- [D8-I2-C1 node observation journal](D8-I2C1-node-observation-journal.md)
 - [DBOS tree projection](../../../src/codex_bridge/workflows/d6_tree_projection.py)
 - [D6 pure action checkpoint](../../../src/codex_bridge/workflows/d6_native_executor.py)
 - [D6 Git observation checkpoint](../../../src/codex_bridge/workflows/d6_git_runtime.py)

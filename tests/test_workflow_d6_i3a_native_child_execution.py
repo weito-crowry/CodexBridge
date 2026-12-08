@@ -1109,6 +1109,36 @@ def _read_operation_child_ids(database: Path) -> list[str]:
     return [row[0] for row in rows]
 
 
+def _read_operation_identities(
+    database: Path,
+) -> list[tuple[str, int, str, str | None, str | None]]:
+    with sqlite3.connect(database) as connection:
+        return connection.execute(
+            "SELECT workflow_uuid, function_id, function_name, child_workflow_id, serialization "
+            "FROM operation_outputs ORDER BY workflow_uuid, function_id"
+        ).fetchall()
+
+
+def _read_d6_node_observation_rows(
+    run_directory: Path,
+) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+    database = run_directory / "d6-node-observations.sqlite"
+    if not database.is_file():
+        return [], []
+    with sqlite3.connect(database) as connection:
+        attempts = connection.execute(
+            "SELECT attempt_id, execution_id, workflow_id, definition_id, "
+            "definition_revision, binding_digest, invocation_sha256, created_at "
+            "FROM attempts ORDER BY rowid"
+        ).fetchall()
+        events = connection.execute(
+            "SELECT event_id, attempt_id, sequence, kind, node_pointer, "
+            "iteration_vector_json, task_ordinal, operation, failure_phase, observed_at "
+            "FROM events ORDER BY event_id"
+        ).fetchall()
+    return attempts, events
+
+
 def _read_child_bindings(database: Path) -> list[dict[str, Any]]:
     with sqlite3.connect(database) as connection:
         rows = connection.execute(
@@ -1206,12 +1236,52 @@ def test_native_child_execution_replays_receipts_after_root_crash(tmp_path: Path
 
     database = root / "dbos.sqlite"
     before = _read_dbos_rows(database)
+    operation_identities_before = _read_operation_identities(database)
     assert len(before) == 9
     before_by_id = {row[0]: row for row in before}
     assert before_by_id[root_workflow_id][1:] == ("PENDING", None)
+    attempts_before, events_before = _read_d6_node_observation_rows(root)
+    root_attempts_before = [row for row in attempts_before if row[1] == _run_id]
+    assert len(root_attempts_before) == 1
+    first_root_attempt_id = root_attempts_before[0][0]
+    first_root_events = [row for row in events_before if row[1] == first_root_attempt_id]
+    assert first_root_events[0][3] == "attempt_started"
+    assert first_root_events[-1][3] == "attempt_returned"
+    assert all(row[2] == index for index, row in enumerate(first_root_events, start=1))
+    assert root_attempts_before[0][1:3] == (_run_id, root_workflow_id)
+    assert len(attempts_before) == len(before)
+    assert {row[2] for row in attempts_before} == {
+        workflow_id for workflow_id, _status, _parent in before
+    }
+    child_attempts_before = [row for row in attempts_before if row[1] != _run_id]
+    assert len({row[1] for row in child_attempts_before}) == len(child_attempts_before)
+    assert len({row[2] for row in child_attempts_before}) == len(child_attempts_before)
+    assert all(row[4] == 1 and row[6] is not None for row in child_attempts_before)
+    root_task_starts = [row for row in first_root_events if row[3] == "task_started"]
+    pointer_vectors: dict[str, set[str | None]] = {}
+    for row in root_task_starts:
+        pointer_vectors.setdefault(row[4], set()).add(row[5])
+    assert any(len(vectors) > 1 for vectors in pointer_vectors.values())
+    started_occurrences = {(row[4], row[5], row[6], row[7]) for row in root_task_starts}
+    completed_occurrences = {
+        (row[4], row[5], row[6], row[7]) for row in first_root_events if row[3] == "task_completed"
+    }
+    assert started_occurrences == completed_occurrences
+    assert b"alpha" not in (root / "d6-node-observations.sqlite").read_bytes()
     bindings = _read_child_bindings(root / "child-invocations.sqlite")
     assert len(bindings) == 8
     assert len({row["child_workflow_id"] for row in bindings}) == 8
+    assert {row[6] for row in child_attempts_before} == {
+        row["invocation_sha256"] for row in bindings
+    }
+    child_attempt_by_id = {row[0]: row for row in child_attempts_before}
+    child_pointer_instances: dict[tuple[str, str, str | None], set[str]] = {}
+    for event in events_before:
+        attempt = child_attempt_by_id.get(event[1])
+        if attempt is not None and event[3] == "task_started":
+            key = (attempt[3], event[4], event[5])
+            child_pointer_instances.setdefault(key, set()).add(attempt[1])
+    assert any(len(execution_ids) > 1 for execution_ids in child_pointer_instances.values())
     assert len(_read_receipts(root / "child-invocations.sqlite")) == 8
     root_state_before = _read_variable_state(root / "variables.sqlite", _run_id)
     assert root_state_before == {
@@ -1250,6 +1320,17 @@ def test_native_child_execution_replays_receipts_after_root_crash(tmp_path: Path
     after = _read_dbos_rows(database)
     assert len(after) == 9
     assert all(row[1] == "SUCCESS" for row in after)
+    attempts_after, events_after = _read_d6_node_observation_rows(root)
+    root_attempts_after = [row for row in attempts_after if row[1] == _run_id]
+    assert len(root_attempts_after) == 2
+    assert root_attempts_after[0] == root_attempts_before[0]
+    assert root_attempts_after[0][0] != root_attempts_after[1][0]
+    assert attempts_after[: len(attempts_before)] == attempts_before
+    assert events_after[: len(events_before)] == events_before
+    second_root_events = [row for row in events_after if row[1] == root_attempts_after[1][0]]
+    assert second_root_events[0][3] == "attempt_started"
+    assert second_root_events[-1][3] == "attempt_returned"
+    assert _read_operation_identities(database) == operation_identities_before
     assert _read_operation_child_ids(database) == child_operations
     assert _read_receipts(root / "child-invocations.sqlite") == receipts_before
     assert _read_variable_state(root / "variables.sqlite", _run_id) == root_state_before
@@ -1270,6 +1351,31 @@ def test_invalid_child_input_fails_before_native_child_dispatch(tmp_path: Path) 
     assert _read_operation_child_ids(Path(root_text) / "dbos.sqlite") == []
     assert _read_child_bindings(Path(root_text) / "child-invocations.sqlite") == []
     assert _read_receipts(Path(root_text) / "child-invocations.sqlite") == []
+
+
+def test_corrupt_d6_node_journal_does_not_change_workflow_result(
+    tmp_path: Path,
+) -> None:
+    _run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run", with_variables=True
+    )
+    root = Path(root_text)
+    journal = root / "d6-node-observations.sqlite"
+    corrupt_bytes = b"not a sqlite database"
+    journal.write_bytes(corrupt_bytes)
+
+    result = _run_worker(root_text, bootstrap_text, "start")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    result_line = next(
+        line for line in result.stdout.splitlines() if line.startswith("D6_I3A_RESULT=")
+    )
+    assert json.loads(result_line.partition("=")[2]) == {"accepted": True, "seen": 4}
+    rows = _read_dbos_rows(root / "dbos.sqlite")
+    assert len(rows) == 9
+    assert all(row[1] == "SUCCESS" for row in rows)
+    assert any(row[0] == root_workflow_id for row in rows)
+    assert journal.read_bytes() == corrupt_bytes
 
 
 def test_native_d6_graph_executes_root_and_child_agent_calls_with_fake_provider(
@@ -2058,6 +2164,13 @@ def test_invalid_child_output_has_no_success_receipt_or_root_result(tmp_path: Pa
     assert rows_by_id[root_workflow_id][1] == "ERROR"
     assert sum(row[1] == "ERROR" for row in rows) == 3
     assert _read_receipts(Path(root_text) / "child-invocations.sqlite") == []
+    attempts, events = _read_d6_node_observation_rows(Path(root_text))
+    assert len(attempts) == 3
+    for attempt in attempts:
+        attempt_events = [row for row in events if row[1] == attempt[0]]
+        assert attempt_events[0][3] == "attempt_started"
+        assert attempt_events[-1][3] == "attempt_raised"
+        assert all(row[2] == index for index, row in enumerate(attempt_events, start=1))
 
 
 def test_tampered_pinned_graph_fails_before_child_dispatch(tmp_path: Path) -> None:
@@ -2193,6 +2306,14 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
         )
         == "PENDING"
     )
+    attempts_before, events_before = _read_d6_node_observation_rows(root)
+    root_attempts_before = [row for row in attempts_before if row[1] == run_id]
+    assert len(root_attempts_before) == 1
+    first_root_attempt_id = root_attempts_before[0][0]
+    first_root_events = [row for row in events_before if row[1] == first_root_attempt_id]
+    assert first_root_events[0][3] == "attempt_started"
+    assert first_root_events[-1][3] not in {"attempt_returned", "attempt_raised"}
+    assert any(row[5] == "[0]" for row in first_root_events if row[3] == "task_started")
     assert len(_read_receipts(root / "child-invocations.sqlite")) == 2
     before_root_variables = _read_variable_state(root / "variables.sqlite", run_id)
     before_root_scoped_variables = _read_scoped_variable_states(root / "variables.sqlite", run_id)
@@ -2234,6 +2355,30 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
     assert {item["parent_execution_id"] for item in grandchild_calls} == {
         item["child_execution_id"] for item in root_calls
     }
+    attempts_after, events_after = _read_d6_node_observation_rows(root)
+    root_attempts_after = [row for row in attempts_after if row[1] == run_id]
+    assert len(root_attempts_after) == 2
+    assert root_attempts_after[0][0] == first_root_attempt_id
+    assert root_attempts_after[1][0] != first_root_attempt_id
+    assert attempts_after[: len(attempts_before)] == attempts_before
+    assert events_after[: len(events_before)] == events_before
+    second_root_events = [row for row in events_after if row[1] == root_attempts_after[1][0]]
+    assert second_root_events[-1][3] == "attempt_returned"
+    assert {row[5] for row in second_root_events if row[3] == "task_started"} >= {"[0]", "[1]"}
+    first_root_call = next(item for item in root_calls if item["iteration_vector"] == [0])
+    first_child_attempt = next(
+        row for row in attempts_after if row[1] == first_root_call["child_execution_id"]
+    )
+    first_child_events = [row for row in events_after if row[1] == first_child_attempt[0]]
+    assert any(
+        row[3] == "task_started" and row[4].startswith("/do/0/") and row[5] == "[]"
+        for row in first_child_events
+    )
+    assert any(
+        row[3] == "task_started" and row[4].startswith("/do/2/child-loop/do/") and row[5] == "[0]"
+        for row in first_child_events
+    )
+    assert all(row[5] != "[0,0]" for row in first_child_events if row[5] is not None)
     assert len(_read_receipts(root / "child-invocations.sqlite")) == 4
     assert len(set(_read_operation_child_ids(root / "dbos.sqlite"))) == 4
 
