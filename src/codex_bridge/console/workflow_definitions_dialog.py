@@ -6,8 +6,8 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QCloseEvent, QFontDatabase
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QFontDatabase, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -22,11 +22,14 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from .i18n import tr
+from .workflow_definition_graph_model import apply_node_property_fragment
+from .workflow_definition_graph_widget import WorkflowDefinitionGraphWidget
 from .workflow_saved_run_dialog import SavedWorkflowRevision
 
 _MAX_SOURCE_YAML_BYTES = 64 * 1024
@@ -205,7 +208,23 @@ class WorkflowDefinitionsDialog(QDialog):
         self.contract_editor.textChanged.connect(self._draft_changed)
         edit_layout.addWidget(QLabel(tr("Workflow contract JSON"), edit_group))
         edit_layout.addWidget(self.contract_editor, 2)
-        right_layout.addWidget(edit_group, 1)
+
+        self.draft_tabs = QTabWidget(right)
+        self.draft_tabs.addTab(edit_group, tr("YAML and contract"))
+        self.graph_widget = WorkflowDefinitionGraphWidget(self.draft_tabs)
+        self.draft_tabs.addTab(self.graph_widget, tr("Graph editor"))
+        self.draft_tabs.currentChanged.connect(self._draft_tab_changed)
+        self.graph_widget.refresh_requested.connect(self._refresh_graph_if_visible)
+        self.graph_widget.apply_requested.connect(self._apply_graph_property)
+        self.graph_widget.yaml_fallback_requested.connect(
+            lambda: self.draft_tabs.setCurrentIndex(0)
+        )
+        self._graph_refresh_timer = QTimer(self)
+        self._graph_refresh_timer.setSingleShot(True)
+        self._graph_refresh_timer.setInterval(160)
+        self._graph_refresh_timer.timeout.connect(self._refresh_graph_if_visible)
+        self.yaml_editor.textChanged.connect(self._graph_yaml_changed)
+        right_layout.addWidget(self.draft_tabs, 1)
 
         self.validation_label = QLabel(tr("Not validated"), right)
         self.validation_label.setWordWrap(True)
@@ -684,6 +703,90 @@ class WorkflowDefinitionsDialog(QDialog):
             self.validation_label.setText(tr("Validation result is stale"))
         self._update_editor_state()
 
+    def _graph_is_visible(self) -> bool:
+        return self.isVisible() and self.draft_tabs.currentWidget() is self.graph_widget
+
+    def _draft_tab_changed(self, _index: int) -> None:
+        if (
+            self.draft_tabs.currentWidget() is not self.graph_widget
+            and self.graph_widget.has_unapplied_property_fragment
+        ):
+            self.draft_tabs.setCurrentWidget(self.graph_widget)
+            self.graph_widget.status_label.setText(
+                tr("Apply or discard the property fragment first")
+            )
+            return
+        if self._graph_is_visible():
+            self._refresh_graph_if_visible()
+
+    def _graph_yaml_changed(self) -> None:
+        model = self.graph_widget.model
+        source = self.yaml_editor.toPlainText()
+        if model is not None and model.source_yaml != source:
+            self.graph_widget.mark_source_stale()
+        if self._graph_is_visible():
+            self._graph_refresh_timer.start()
+
+    def _refresh_graph_if_visible(self) -> None:
+        if not self._graph_is_visible() or self._draft_kind == "none":
+            return
+        source = self.yaml_editor.toPlainText()
+        model = self.graph_widget.model
+        if model is None or model.source_yaml != source:
+            self.graph_widget.set_source(source)
+        self.graph_widget.set_read_only(
+            self._draft_kind == "none"
+            or self._selected_revision_read_only
+            or self.mutation_locked
+            or self._definition_busy
+            or self._saved_start_busy
+        )
+
+    def _apply_graph_property(
+        self,
+        node_pointer: str,
+        property_path: object,
+        fragment: str,
+        expected_source: str,
+    ) -> None:
+        if (
+            self.graph_widget.model is None
+            or self._selected_revision_read_only
+            or self.mutation_locked
+            or self._definition_busy
+            or self._saved_start_busy
+            or not isinstance(property_path, tuple)
+            or self.yaml_editor.toPlainText() != expected_source
+        ):
+            self.graph_widget.mark_source_stale()
+            return
+        result = apply_node_property_fragment(
+            self.graph_widget.model,
+            node_pointer,
+            property_path,
+            fragment,
+            current_source=self.yaml_editor.toPlainText(),
+        )
+        if result.source is None:
+            self.graph_widget.status_label.setText(
+                tr("Property was not applied · {p0}", p0=result.error or "invalid edit")
+            )
+            return
+        node = self.graph_widget.model.node(node_pointer)
+        prop = next((item for item in node.properties if item.path == property_path), None)
+        if prop is None or prop.start is None or prop.end is None:
+            self.graph_widget.mark_source_stale()
+            return
+        source = self.yaml_editor.toPlainText()
+        start = _qt_cursor_position(source, prop.start)
+        end = _qt_cursor_position(source, prop.end)
+        cursor = QTextCursor(self.yaml_editor.document())
+        cursor.beginEditBlock()
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        cursor.insertText(fragment)
+        cursor.endEditBlock()
+
     def _draft_value(self) -> tuple[str, int, bool, str]:
         return (
             self.yaml_editor.toPlainText(),
@@ -778,6 +881,7 @@ class WorkflowDefinitionsDialog(QDialog):
             and not self._selected_revision_read_only
             and not self.mutation_locked
             and not self._definition_busy
+            and not self._saved_start_busy
         )
         self.yaml_editor.setReadOnly(not editable)
         self.job_count_spin.setEnabled(editable)
@@ -810,6 +914,11 @@ class WorkflowDefinitionsDialog(QDialog):
         )
         self.load_more_button.setEnabled(self._has_more and not self.mutation_locked)
         self.run_saved_revision_button.setEnabled(self.saved_run_revision() is not None)
+        self.graph_widget.set_read_only(not editable)
+        if self._graph_is_visible():
+            model = self.graph_widget.model
+            if model is None or model.source_yaml != self.yaml_editor.toPlainText():
+                self._graph_refresh_timer.start()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._force_close:
@@ -857,3 +966,7 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _reject_json_constant(value: str) -> None:
     raise ValueError(value)
+
+
+def _qt_cursor_position(text: str, python_index: int) -> int:
+    return len(text[:python_index].encode("utf-16-le")) // 2

@@ -314,6 +314,12 @@ def test_parent_close_cannot_discard_dirty_saved_definition_without_confirmation
     assert definitions_dialog.yaml_editor.toPlainText() == source
     assert controller._definitions_controller.is_open
 
+    monkeypatch.setattr(definitions_dialog, "confirm_discard", lambda _action: True)
+    definitions_dialog.close()
+
+    assert not definitions_dialog.isVisible()
+    assert controller.dialog.isVisible()
+
 
 def test_workflow_controller_polls_graph_only_when_visible_and_pages_one_event_batch_per_tick(
     managed_controller: ControllerFactory,

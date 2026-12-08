@@ -606,6 +606,8 @@ class WorkflowManagementController(QObject):
             return
         self._parent_close_pending = True
         self._definitions_controller.close()
+        if self._definitions_controller.is_open:
+            self._parent_close_pending = False
 
     def _submit_workflow(self, request_id: str, payload: object) -> None:
         dialog = self._active_start_dialog

@@ -43,7 +43,8 @@ Windows nativeで`scripts/test_windows.ps1`を使用した。
 
 ## 4. 残件
 
-- **I4:** graph editorとlosslessな未対応構造表示・round-trip。
+- **I4-A:** [graphical definition editor foundation](D8-I4A-graphical-definition-editor.md)を実装・focused検証済み。manual GUI dogfoodはI7に残す。
+- **I4-B:** node/edge/branchの構造変更とstructured scope操作、losslessな未対応構造round-trip。
 - **I5:** execution schema 2のrun/node/iteration/tree/drilldown画面と可視時refresh。
 - **I6:** 不足する既存MCP toolの確認とHTTP parity。
 - **I7:** D7代表recipeを用いる統合検証と限定的な実機GUI受入。今回のisolated testsを実機dogfoodへ読み替えない。
@@ -54,5 +55,6 @@ Windows nativeで`scripts/test_windows.ps1`を使用した。
 
 - [D8-I0初期設計](D8-I0-gui-mcp-management.md)
 - [I3-A saved definition management](D8-I3A-saved-definition-management.md)
+- [I4-A graphical definition editor](D8-I4A-graphical-definition-editor.md)
 - [saved Workflow API tests](../../../tests/test_workflow_saved_api.py)
 - [D6 isolated API-to-worker test](../../../tests/test_workflow_d6_i5c2_production_integration.py)

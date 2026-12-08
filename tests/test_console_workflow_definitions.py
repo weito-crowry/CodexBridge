@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QGraphicsPathItem
 
+from codex_bridge.console.i18n import tr
 from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
 
 
@@ -150,6 +153,156 @@ def test_saved_revision_run_button_requires_clean_loaded_revision_and_ready_brid
     dialog.clear_mutation_state()
     dialog.set_saved_run_availability(bridge_ready=False, busy=False)
     assert not dialog.run_saved_revision_button.isEnabled()
+    dialog.force_close()
+
+
+def test_graph_tab_drills_into_scope_and_applies_one_undoable_yaml_value() -> None:
+    app = _app()
+    dialog = WorkflowDefinitionsDialog()
+    dialog.begin_new_draft()
+    source = """document: {dsl: 1.0.3, namespace: codexbridge, name: "graph 🌟", version: 1.0.0}
+evaluate: {language: jq, mode: strict}
+do:
+  - outer:
+      do:
+        - inner: {set: {value: before, unknown: keep}}
+"""
+    dialog.yaml_editor.setPlainText(source)
+    assert dialog.graph_widget.model is None
+    dialog.show()
+
+    dialog.draft_tabs.setCurrentWidget(dialog.graph_widget)
+    app.processEvents()
+    graph_widget = dialog.graph_widget
+    assert graph_widget.model is not None
+    assert graph_widget.model.source_yaml == source
+    assert any(isinstance(item, QGraphicsPathItem) for item in graph_widget.graph_scene.items())
+    zoom_before = graph_widget.graph_view.zoom_level
+    graph_widget.graph_view.zoom_by(1.2)
+    assert graph_widget.graph_view.zoom_level > zoom_before
+    outer_item = graph_widget.node_items["/do/0/outer"]
+    outer_center = graph_widget.graph_view.mapFromScene(outer_item.sceneBoundingRect().center())
+    QTest.mouseClick(
+        graph_widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=outer_center
+    )
+    assert "outer" in graph_widget.node_identity_label.text()
+    view = graph_widget.graph_view
+    QTest.mousePress(view.viewport(), Qt.MouseButton.MiddleButton, pos=QPoint(30, 30))
+    assert view.cursor().shape() == Qt.CursorShape.ClosedHandCursor
+    QTest.mouseMove(view.viewport(), QPoint(44, 42))
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.MiddleButton, pos=QPoint(44, 42))
+    assert view.cursor().shape() != Qt.CursorShape.ClosedHandCursor
+    fingerprint = dialog.draft_fingerprint()
+    assert dialog.set_validation_result(
+        {
+            "valid": True,
+            "source_sha256": "a" * 64,
+            "canonical_sha256": "b" * 64,
+            "max_live_codex_jobs": 1,
+        },
+        fingerprint=fingerprint,
+    )
+    graph_widget.select_node("/do/0/outer")
+    graph_widget.open_child_scope_button.click()
+    assert graph_widget.current_scope_pointer == "/do/0/outer/do"
+    graph_widget.select_node("/do/0/outer/do/0/inner")
+
+    property_item = next(
+        graph_widget.property_list.item(index)
+        for index in range(graph_widget.property_list.count())
+        if graph_widget.property_list.item(index).data(Qt.ItemDataRole.UserRole) == ("set", "value")
+    )
+    graph_widget.property_list.setCurrentItem(property_item)
+    graph_widget.property_editor.setPlainText("after")
+    dialog.draft_tabs.setCurrentIndex(0)
+    assert dialog.draft_tabs.currentWidget() is graph_widget
+    assert graph_widget.discard_fragment_button.isEnabled()
+    graph_widget.discard_fragment_button.click()
+    assert graph_widget.property_editor.toPlainText() == "before"
+    graph_widget.property_editor.setPlainText("after")
+    graph_widget.apply_button.click()
+    QTest.qWait(180)
+
+    changed = source.replace("value: before", "value: after")
+    assert dialog.yaml_editor.toPlainText() == changed
+    assert "unknown: keep" in dialog.yaml_editor.toPlainText()
+    assert dialog.is_dirty
+    assert "stale" in dialog.validation_label.text().lower()
+    dialog.yaml_editor.undo()
+    assert dialog.yaml_editor.toPlainText() == source
+    dialog.force_close()
+
+
+def test_graph_property_editor_obeys_read_only_revision_and_unknown_save_lock() -> None:
+    app = _app()
+    dialog = WorkflowDefinitionsDialog()
+    definition_id = "00000000-0000-4000-8000-000000000001"
+    source = """document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}
+evaluate: {language: jq, mode: strict}
+do:
+  - update: {set: {value: before}}
+"""
+    payload = _revision_payload(definition_id, 1)
+    payload["source_yaml"] = source
+    dialog.set_definition_rows(
+        [{"definition_id": definition_id, "latest_revision": 2}], None, append=False
+    )
+    assert dialog.load_revision(
+        payload,
+        definition_id=definition_id,
+        latest_revision=2,
+        selected_revision=1,
+    )
+    dialog.show()
+    dialog.draft_tabs.setCurrentWidget(dialog.graph_widget)
+    app.processEvents()
+
+    assert dialog.graph_widget.apply_button.isEnabled() is False
+    dialog.force_close()
+
+    dialog = WorkflowDefinitionsDialog()
+    dialog.begin_new_draft()
+    dialog.yaml_editor.setPlainText(source)
+    dialog.show()
+    dialog.draft_tabs.setCurrentWidget(dialog.graph_widget)
+    app.processEvents()
+    dialog.set_mutation_state(unknown=True, retry_allowed=True)
+    dialog.graph_widget.select_node("/do/0/update")
+    item = dialog.graph_widget.property_list.item(0)
+    if item is not None:
+        dialog.graph_widget.property_list.setCurrentItem(item)
+    assert dialog.graph_widget.apply_button.isEnabled() is False
+    dialog.clear_mutation_state()
+    dialog.set_definition_busy(True)
+    assert dialog.graph_widget.apply_button.isEnabled() is False
+    dialog.set_definition_busy(False)
+    dialog.set_saved_run_availability(bridge_ready=True, busy=True)
+    assert dialog.graph_widget.apply_button.isEnabled() is False
+    dialog.force_close()
+
+
+def test_graph_editor_translation_keys_exist_in_japanese_locale() -> None:
+    locale_path = (
+        Path(__file__).resolve().parents[1] / "src/codex_bridge/console/locales/ja-JP.json"
+    )
+    locale = json.loads(locale_path.read_text(encoding="utf-8"))
+
+    assert locale["Graph editor"] == "グラフ編集"
+    assert locale["Apply property to YAML"] == "propertyをYAMLへ適用"
+    assert locale["Open child scope"] == "子scopeを開く"
+
+
+def test_empty_new_draft_shows_yaml_prompt_in_graph_tab() -> None:
+    app = _app()
+    dialog = WorkflowDefinitionsDialog()
+    dialog.begin_new_draft()
+    dialog.show()
+    dialog.draft_tabs.setCurrentWidget(dialog.graph_widget)
+    app.processEvents()
+
+    assert dialog.graph_widget.model is not None
+    assert dialog.graph_widget.model.error == "empty_source"
+    assert dialog.graph_widget.status_label.text() == tr("Enter Workflow YAML to build the graph")
     dialog.force_close()
 
 
