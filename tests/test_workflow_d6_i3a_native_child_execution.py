@@ -2486,3 +2486,113 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
     )
     assert projection.status == "succeeded"
     assert projection.result == {"accepted": True, "seen": 2}
+
+    journal_path = root / "d6-node-observations.sqlite"
+    journal_digest_before = hashlib.sha256(journal_path.read_bytes()).digest()
+    sidecar_bytes_before = {
+        path.name: path.read_bytes() for path in root.glob(f"{journal_path.name}-*")
+    }
+    evidence_projection = project_d6_tree_status(
+        snapshot,
+        ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        include_execution_evidence=True,
+    )
+    assert evidence_projection.status == projection.status
+    assert evidence_projection.result == projection.result
+    assert evidence_projection._execution_evidence is not None
+    node_journal = evidence_projection._execution_evidence.node_observations
+    assert node_journal is not None
+    journal_summary = node_journal.summary
+    assert journal_summary.schema_version == 2
+    assert journal_summary.coverage == "partial"
+    assert journal_summary.observed_attempt_count == len(attempts_after)
+    assert journal_summary.accepted_attempt_count == len(attempts_after)
+    assert journal_summary.excluded_attempt_count == 0
+    assert journal_summary.observed_event_count == len(events_after)
+    assert journal_summary.accepted_event_count == len(events_after)
+    assert journal_summary.excluded_event_count == 0
+    assert journal_summary.open_attempt_count == 1
+    assert {item.state for item in node_journal.attempts} >= {
+        "open",
+        "observed_returned",
+    }
+    assert {event.kind for event in node_journal.events} >= {
+        "attempt_started",
+        "attempt_returned",
+        "branch_selected",
+        "iteration_started",
+        "iteration_controlled",
+        "loop_terminated",
+        "task_controlled",
+    }
+    assert {
+        event.node_identity.execution_id
+        for event in node_journal.events
+        if event.node_identity is not None
+    } == {row[1] for row in attempts_after}
+    assert all(
+        event.node_identity is not None and event.task_ordinal is not None
+        for event in node_journal.events
+        if event.kind not in {"attempt_started", "attempt_returned", "attempt_raised"}
+    )
+    root_loop_iterations = [
+        (event.kind, event.node_identity.iteration_vector)
+        for event in node_journal.events
+        if event.node_identity is not None
+        and event.node_identity.execution_id == run_id
+        and event.attempt_id == root_attempts_after[1][0]
+        and event.node_identity.node_pointer == "/do/2/repeat-loop"
+        and event.kind in {"iteration_started", "iteration_controlled"}
+    ]
+    assert root_loop_iterations == [
+        ("iteration_started", (0,)),
+        ("iteration_started", (1,)),
+        ("iteration_controlled", (1,)),
+    ]
+    child_loop_starts = [
+        event.node_identity
+        for event in node_journal.events
+        if event.node_identity is not None
+        and event.node_identity.execution_id != run_id
+        and event.node_identity.node_pointer == "/do/2/child-loop"
+        and event.kind == "iteration_started"
+    ]
+    assert len(child_loop_starts) >= 4
+    assert {item.iteration_vector for item in child_loop_starts} == {(0,), (1,)}
+    assert len({item.execution_id for item in child_loop_starts}) >= 2
+    assert hashlib.sha256(journal_path.read_bytes()).digest() == journal_digest_before
+    assert {
+        path.name: path.read_bytes() for path in root.glob(f"{journal_path.name}-*")
+    } == sidecar_bytes_before
+
+    child_attempt_id = next(row[0] for row in attempts_after if row[1] != run_id)
+    with sqlite3.connect(journal_path) as connection:
+        trigger_sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND name='attempts_append_only_update'"
+        ).fetchone()[0]
+        connection.execute("DROP TRIGGER attempts_append_only_update")
+        connection.execute(
+            "UPDATE attempts SET binding_digest=? WHERE attempt_id=?",
+            ("f" * 64, child_attempt_id),
+        )
+        connection.execute(trigger_sql)
+        connection.commit()
+    after_tamper_projection = project_d6_tree_status(
+        snapshot,
+        ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        include_execution_evidence=True,
+    )
+    assert after_tamper_projection.status == projection.status
+    assert after_tamper_projection.result == projection.result
+    assert after_tamper_projection._execution_evidence is not None
+    tampered_journal = after_tamper_projection._execution_evidence.node_observations
+    assert tampered_journal is not None
+    assert tampered_journal.summary.coverage == "partial"
+    assert tampered_journal.summary.accepted_attempt_count == len(attempts_after) - 1
+    assert tampered_journal.summary.excluded_attempt_count == 1
+    assert "invalid_attempt" in tampered_journal.summary.reason_codes

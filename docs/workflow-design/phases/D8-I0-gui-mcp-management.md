@@ -69,7 +69,7 @@ D8では既存の保存定義・Workflow実行・read-only状態取得を土台�
 | I2-B2 | Git mutation・variable/D5 checkpoint証跡 | **保留:** B1のpure/Git observe実fixture候補10件が全て`py_pickle`で本文取得0件。C/D後に必要性を再評価 |
 | I2-C1 | D6 native node lifecycle observation journal | [I2-C1実装・受入記録](D8-I2C1-node-observation-journal.md)。root/child attemptとtask lifecycleを補助sidecarへ記録。DBOS step/API wire変更なし |
 | I2-C2 | structured loop/branch/control observation補完 | [I2-C2実装・受入記録](D8-I2C2-loop-control-observation.md)。schema v2 sidecarで反復/分岐/control/failureをbest-effort記録。schema v1はmigrationしない |
-| I2-C3 | journal readerとprivate evidence接続 | journalからinternal evidenceへのread-only projection、partial/missing markerの扱いを別途実装 |
+| I2-C3 | journal readerとprivate evidence接続 | [I2-C3実装・受入記録](D8-I2C3-node-observation-reader.md)。schema 1/2をread-only検証し、verified scopeのattempt/eventをpartial evidenceへ接続 |
 | I2-D | public API/MCPとpagination | identity、cursor/page、認可・cap・HTTP/MCP契約を別途決定 |
 | I3 | definition管理GUI | list/revision/YAML/contract/validate/create/update/saved start、ETag競合、未知項目保持 |
 | I4 | graphical editor | node/edge/property/structured scope、未対応構造のlossless退避、round-trip |
@@ -77,7 +77,7 @@ D8では既存の保存定義・Workflow実行・read-only状態取得を土台�
 | I6 | 既存MCPの不足分とHTTP parity | 既存tool/APIを先に再利用し、不足が確認されたtoolだけ補う。permission/cap/error互換を確認 |
 | I7 | 統合検証と限定実機受入 | D7 recipeの代表構造、legacy/v2/v3、tamper、revision pin、read-only、secret/cap、GUI stale responseを確認 |
 
-I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2はそれぞれ個別に承認された範囲で実装済みである。I2-B2はC/D後に必要性を再評価する。C3/D以降の具体wireと詳細な受入条件は各sliceで決める。I2-A/B1/C1/C2はpublic APIやGUIに接続せず、完了sliceはD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
+I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2、I2-C3はそれぞれ個別に承認された範囲で実装済みである。I2-B2はC/D後に必要性を再評価する。I2-Dと以降の具体wireと詳細な受入条件は各sliceで決める。I2-A/B1/C1/C2/C3はpublic APIやGUIに接続せず、完了sliceはD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
 
 ## 5. focused testと受入の概略
 
@@ -87,7 +87,7 @@ I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2はそれぞれ個別に承認され�
 - **I2-B1:** pure action/Git observeのportable JSONだけをscope/node/vector/hashに照合してprivate valueへ変換する。実fixtureが`py_pickle`ならopaque countだけを返し、serializer変更やpickle decodeは行わない。[I2-B1実装・受入記録](D8-I2B1-checkpoint-evidence.md)を参照。
 - **I2-C1:** root/child attemptと既存task lifecycle observerをsidecarへappend-only記録する。attempt returnとDBOS terminalを分け、kill後の欠落markerとrecovery再入場を別attemptとして確認する。[I2-C1実装・受入記録](D8-I2C1-node-observation-journal.md)を参照。
 - **I2-C2:** ordinary/structured loop、branch/control、選定failure境界をschema v2 sidecarへbest-effort記録し、legacy observerとDBOS replay契約を維持する。[I2-C2実装・受入記録](D8-I2C2-loop-control-observation.md)を参照。schema v1の移行・上書きはせず、C3 readerがv1/v2と欠落を扱う。
-- **I2-C3:** journal readerとinternal evidence接続を行い、schema v1/v2、欠落marker、部分coverageをread-onlyで表す。
+- **I2-C3:** [I2-C3実装・受入記録](D8-I2C3-node-observation-reader.md)の通り、schema 1/2、欠落marker、scope race、tamperをread-onlyで検証し、status/resultを変えない。readerのdefault opt-outも確認する。
 - **I2-B2:** pure/Git observe候補本文が実fixtureで全て`py_pickle`だったため保留し、C/D後にGit mutation prepare/apply、variable/D5 checkpointのportable readerが必要か再評価する。
 - **I2-D:** public tasks/events API・MCP接続とpaginationを別途検証する。I2-Aのprivate typeをそのままwireへ公開しない。
 - **I3/I4:** server validationとcontract、immutable revision、ETag競合時の非上書き、GUI編集round-trip、未知/未対応YAMLの保持、定義読み書きとexecute permissionの分離を確認する。
@@ -95,7 +95,7 @@ I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2はそれぞれ個別に承認され�
 - **I6:** tools/listと実行時認可のread/write/execute、既存cap、応答上限、error互換、HTTP/MCP parityをtoolごとに確認する。個別確認前にMCP全体のD6対応を断定しない。
 - **I7:** 上記回帰を統合し、D7 recipeの代表的な定義構造を使う。D7の既存実機runは再実行しない。D8の実運用確認が必要な場合は専用runを用い、実運用の最終確認は一回を原則とする。実機確認の対象runtime/SHAと限定scopeは証跡へ記録する。
 
-I0時点の文書化では製品テスト、実機run、Bridge再起動を行わなかった。後続sliceのfocused testと結果は各専用記録に記す。D7既存実機runとBridge再起動はI1-A/I1-B/I2-A/I2-B1/I2-C1/C2で行っていない。I2-B1/C1/C2は隔離DBOS fixtureだけを利用した。
+I0時点の文書化では製品テスト、実機run、Bridge再起動を行わなかった。後続sliceのfocused testと結果は各専用記録に記す。D7既存実機runとBridge再起動はI1-A/I1-B/I2-A/I2-B1/I2-C1/C2/C3で行っていない。I2-B1/C1/C2/C3は隔離DBOS fixtureだけを利用した。
 
 ## 6. D7受入記録との境界
 
@@ -115,5 +115,6 @@ I0時点の文書化では製品テスト、実機run、Bridge再起動を行わ
 - [D8-I2-B1: pure/Git observe checkpoint evidence](D8-I2B1-checkpoint-evidence.md)
 - [D8-I2-C1: D6 native node observation journal](D8-I2C1-node-observation-journal.md)
 - [D8-I2-C2: loop/control observation coverage](D8-I2C2-loop-control-observation.md)
+- [D8-I2-C3: read-only journal reader](D8-I2C3-node-observation-reader.md)
 - [P5-B operational acceptance](workflow-perf-P5B-operational-acceptance.md)
 - [GitHub Issue #245](https://github.com/weito-crowry/CodexBridge/issues/245)

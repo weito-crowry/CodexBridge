@@ -224,7 +224,7 @@ class D6NodeObservationAttempt:
         if event.event_type not in _OBSERVED_EVENT_KINDS:
             return
         try:
-            fields = self._event_fields(event)
+            fields = self._event_fields(event, max_tasks=self._max_tasks)
         except _JournalError as error:
             self._disable(error.reason)
             return
@@ -336,9 +336,11 @@ class D6NodeObservationAttempt:
                 self._rollback(connection)
                 self._disable("write_failed")
 
+    @staticmethod
     def _event_fields(
-        self,
         event: _InterpreterEvent,
+        *,
+        max_tasks: int,
     ) -> tuple[
         str,
         str,
@@ -360,7 +362,7 @@ class D6NodeObservationAttempt:
         ):
             raise _JournalError("event_invalid")
         pointer = event.node_id
-        if not isinstance(pointer, str) or not self._valid_bounded_text(
+        if not isinstance(pointer, str) or not D6NodeObservationAttempt._valid_bounded_text(
             pointer,
             MAX_NODE_POINTER_BYTES,
         ):
@@ -382,7 +384,7 @@ class D6NodeObservationAttempt:
             or any(
                 type(value) is not int
                 or value < 0
-                or value >= self._max_tasks
+                or value >= max_tasks
                 or value > MAX_ITERATION_VALUE
                 for value in vector
             )
@@ -394,7 +396,7 @@ class D6NodeObservationAttempt:
 
         task_ordinal = event.task_ordinal
         if type(task_ordinal) is not int or not 1 <= task_ordinal <= min(
-            self._max_tasks, MAX_TASK_ORDINAL
+            max_tasks, MAX_TASK_ORDINAL
         ):
             raise _JournalError("event_invalid")
 
@@ -407,7 +409,7 @@ class D6NodeObservationAttempt:
         ):
             raise _JournalError("event_invalid")
         target_node_pointer = event.target_node_pointer
-        if target_node_pointer is not None and not self._valid_bounded_text(
+        if target_node_pointer is not None and not D6NodeObservationAttempt._valid_bounded_text(
             target_node_pointer,
             MAX_NODE_POINTER_BYTES,
         ):
@@ -419,7 +421,7 @@ class D6NodeObservationAttempt:
         if control_kind is not None and control_kind not in _CONTROL_KINDS:
             raise _JournalError("event_invalid")
         target_loop_pointer = event.target_loop_pointer
-        if target_loop_pointer is not None and not self._valid_bounded_text(
+        if target_loop_pointer is not None and not D6NodeObservationAttempt._valid_bounded_text(
             target_loop_pointer,
             MAX_NODE_POINTER_BYTES,
         ):
@@ -457,7 +459,9 @@ class D6NodeObservationAttempt:
             valid_shape = (
                 loop_mode is not None
                 and control_kind in _CONTROL_KINDS
-                and self._valid_bounded_text(target_loop_pointer, MAX_NODE_POINTER_BYTES)
+                and D6NodeObservationAttempt._valid_bounded_text(
+                    target_loop_pointer, MAX_NODE_POINTER_BYTES
+                )
                 and type(propagated) is bool
                 and branch_class is None
                 and case_index is None
@@ -470,14 +474,18 @@ class D6NodeObservationAttempt:
                 valid_shape = (
                     valid_shape
                     and control_kind in _CONTROL_KINDS
-                    and self._valid_bounded_text(target_loop_pointer, MAX_NODE_POINTER_BYTES)
+                    and D6NodeObservationAttempt._valid_bounded_text(
+                        target_loop_pointer, MAX_NODE_POINTER_BYTES
+                    )
                     and propagated is True
                 )
             elif termination == "break":
                 valid_shape = (
                     valid_shape
                     and control_kind == "break"
-                    and self._valid_bounded_text(target_loop_pointer, MAX_NODE_POINTER_BYTES)
+                    and D6NodeObservationAttempt._valid_bounded_text(
+                        target_loop_pointer, MAX_NODE_POINTER_BYTES
+                    )
                     and propagated is None
                 )
             else:
@@ -507,7 +515,9 @@ class D6NodeObservationAttempt:
             valid_shape = (
                 event.event_type == "task_controlled"
                 and control_kind in _CONTROL_KINDS
-                and self._valid_bounded_text(target_loop_pointer, MAX_NODE_POINTER_BYTES)
+                and D6NodeObservationAttempt._valid_bounded_text(
+                    target_loop_pointer, MAX_NODE_POINTER_BYTES
+                )
                 and type(propagated) is bool
                 and branch_class is None
                 and case_index is None
@@ -871,6 +881,29 @@ class D6NodeObservationAttempt:
     def _set_disabled_reason(self, reason: str) -> None:
         if self.disabled_reason is None:
             self.disabled_reason = reason
+
+
+def _validate_d6_node_observation_event(
+    event: _InterpreterEvent,
+    *,
+    max_tasks: int,
+) -> tuple[
+    str,
+    str,
+    int,
+    str,
+    str | None,
+    str | None,
+    int | None,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    int | None,
+]:
+    """Apply the writer's pure event validator to a bounded task budget."""
+    return D6NodeObservationAttempt._event_fields(event, max_tasks=max_tasks)
 
 
 class _JournalError(ValueError):

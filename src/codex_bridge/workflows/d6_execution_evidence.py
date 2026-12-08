@@ -22,6 +22,24 @@ ChildEvidenceState = Literal[
 ]
 CheckpointOperationKind = Literal["pure_action", "git_observe"]
 CheckpointPhase = Literal["action", "observe"]
+NodeObservationCoverage = Literal["partial", "unavailable"]
+NodeObservationAttemptState = Literal["observed_returned", "observed_raised", "open"]
+NodeObservationReason = Literal[
+    "journal_missing",
+    "unsupported_schema",
+    "journal_unsafe",
+    "journal_busy",
+    "journal_oversized",
+    "journal_corrupt",
+    "schema_invalid",
+    "root_binding_mismatch",
+    "scope_unavailable",
+    "unverified_scope",
+    "invalid_attempt",
+    "orphan_event",
+    "marker_missing",
+    "schema1_loop_coverage_missing",
+]
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -56,6 +74,79 @@ class D6CheckpointEvidenceSummaryV1:
             "D6CheckpointEvidenceSummaryV1("
             f"completed={self.completed_count}, invalid={self.invalid_count}, "
             f"opaque={self.opaque_count}, truncated={self.truncated_count})"
+        )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class D6NodeObservationAttemptV1:
+    attempt_id: str = field(repr=False)
+    identity: D6ExecutionIdentityV1 = field(repr=False)
+    created_at: str = field(repr=False)
+    state: NodeObservationAttemptState = field(repr=False)
+    last_sequence: int = field(repr=False)
+    event_count: int = field(repr=False)
+
+    def __repr__(self) -> str:
+        return f"D6NodeObservationAttemptV1(state={self.state!r})"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class D6NodeObservationEventV1:
+    event_id: int = field(repr=False)
+    attempt_id: str = field(repr=False)
+    sequence: int = field(repr=False)
+    kind: str = field(repr=False)
+    observed_at: str = field(repr=False)
+    node_identity: D6NodeExecutionIdentityV1 | None = field(repr=False)
+    task_ordinal: int | None = field(repr=False)
+    operation: str | None = field(repr=False)
+    failure_phase: str | None = field(repr=False)
+    branch_class: str | None = field(repr=False)
+    case_index: int | None = field(repr=False)
+    target_node_pointer: str | None = field(repr=False)
+    loop_mode: str | None = field(repr=False)
+    control_kind: str | None = field(repr=False)
+    target_loop_pointer: str | None = field(repr=False)
+    termination: str | None = field(repr=False)
+    propagated: bool | None = field(repr=False)
+
+    def __repr__(self) -> str:
+        return f"D6NodeObservationEventV1(kind={self.kind!r}, event_id={self.event_id})"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class D6NodeObservationJournalSummaryV1:
+    schema_version: int | None = field(repr=False)
+    coverage: NodeObservationCoverage = field(repr=False)
+    reason_codes: tuple[NodeObservationReason, ...] = field(repr=False)
+    observed_attempt_count: int = field(repr=False)
+    accepted_attempt_count: int = field(repr=False)
+    excluded_attempt_count: int = field(repr=False)
+    observed_event_count: int = field(repr=False)
+    accepted_event_count: int = field(repr=False)
+    excluded_event_count: int = field(repr=False)
+    open_attempt_count: int = field(repr=False)
+    latest_event_id: int | None = field(repr=False)
+
+    def __repr__(self) -> str:
+        return (
+            "D6NodeObservationJournalSummaryV1("
+            f"schema={self.schema_version!r}, coverage={self.coverage!r}, "
+            f"accepted={self.accepted_event_count}, excluded={self.excluded_event_count})"
+        )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class D6NodeObservationJournalEvidenceV1:
+    summary: D6NodeObservationJournalSummaryV1 = field(repr=False)
+    attempts: tuple[D6NodeObservationAttemptV1, ...] = field(repr=False)
+    events: tuple[D6NodeObservationEventV1, ...] = field(repr=False)
+
+    def __repr__(self) -> str:
+        return (
+            "D6NodeObservationJournalEvidenceV1("
+            f"attempts={len(self.attempts)}, events={len(self.events)}, "
+            f"coverage={self.summary.coverage!r})"
         )
 
 
@@ -136,6 +227,10 @@ class D6ExecutionEvidenceV1:
         default=(), repr=False
     )
     checkpoint_summary: D6CheckpointEvidenceSummaryV1 | None = field(default=None, repr=False)
+    node_observations: D6NodeObservationJournalEvidenceV1 | None = field(
+        default=None,
+        repr=False,
+    )
 
     def __repr__(self) -> str:
         return (
@@ -282,6 +377,23 @@ def starting_d6_execution_evidence_v1(
                 oversized_count=0,
                 truncated_count=0,
             ),
+            node_observations=D6NodeObservationJournalEvidenceV1(
+                summary=D6NodeObservationJournalSummaryV1(
+                    schema_version=None,
+                    coverage="partial",
+                    reason_codes=("journal_missing",),
+                    observed_attempt_count=0,
+                    accepted_attempt_count=0,
+                    excluded_attempt_count=0,
+                    observed_event_count=0,
+                    accepted_event_count=0,
+                    excluded_event_count=0,
+                    open_attempt_count=0,
+                    latest_event_id=None,
+                ),
+                attempts=(),
+                events=(),
+            ),
         )
     except Exception:
         return None
@@ -307,6 +419,7 @@ def project_d6_execution_evidence_v1(
             agent_evidence = agent_collector.values()
         manifest = snapshot.context.manifest
         checkpoint_operations: tuple[D6CheckpointOperationEvidenceV1, ...] = ()
+        node_observations: D6NodeObservationJournalEvidenceV1 | None = None
         try:
             from .d6_checkpoint_evidence import project_d6_checkpoint_evidence_v1
 
@@ -327,6 +440,12 @@ def project_d6_execution_evidence_v1(
                 truncated_count=0,
                 available=False,
             )
+        try:
+            from .d6_node_observation_reader import read_d6_node_observation_journal_v1
+
+            node_observations = read_d6_node_observation_journal_v1(snapshot, children)
+        except Exception:
+            node_observations = _unavailable_node_observations("schema_invalid")
         workflow_by_id = {row.workflow_id: row for row in workflow_rows}
         if len(workflow_by_id) != len(workflow_rows):
             return None
@@ -399,6 +518,7 @@ def project_d6_execution_evidence_v1(
             coverage_reason="node_lifecycle_not_projected",
             checkpoint_operations=checkpoint_operations,
             checkpoint_summary=checkpoint_summary,
+            node_observations=node_observations,
         )
     except Exception:
         return None
@@ -427,3 +547,25 @@ def _child_evidence_state(
         if not item.complete and item.receipt is None and not item.active:
             return "awaiting_receipt"
     raise ValueError("validated child status is inconsistent")
+
+
+def _unavailable_node_observations(
+    reason: NodeObservationReason,
+) -> D6NodeObservationJournalEvidenceV1:
+    return D6NodeObservationJournalEvidenceV1(
+        summary=D6NodeObservationJournalSummaryV1(
+            schema_version=None,
+            coverage="unavailable",
+            reason_codes=(reason,),
+            observed_attempt_count=0,
+            accepted_attempt_count=0,
+            excluded_attempt_count=0,
+            observed_event_count=0,
+            accepted_event_count=0,
+            excluded_event_count=0,
+            open_attempt_count=0,
+            latest_event_id=None,
+        ),
+        attempts=(),
+        events=(),
+    )

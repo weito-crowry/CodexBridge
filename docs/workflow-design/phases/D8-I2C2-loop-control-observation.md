@@ -31,7 +31,7 @@ schema 2はC1のroot binding、append-only attempts/events、event ID/attempt-lo
 - Interpreterの新しいevent emissionはprivate opt-inで、D6 native root/childだけ有効にする。legacy/v2 observerのevent kind/order/metadataとlegacy `NodeEventWriter` schema 1は維持する。
 - DBOS workflow/step名・順序・引数・return、serializer、function ID、checkpoint/recovery semanticsを変更しない。新しいDBOS stepを追加しない。
 - event validation、固定enum、bounded pointer/vector/ordinal、append-only、60,000 events / 24 MiB、250 ms busy timeoutを維持する。unsafe/corrupt/unsupported schema、容量、lock、I/Oでwriterが止まってもworkflow resultを失敗させない。
-- C3 readerはschema 1と2を読み分ける。schema 1では当時のattempt/task記録を保持したままC2のloop/control coverageは欠落として扱い、schema 2でもmarker欠落・writer停止をpartialとして表す。schema 1をschema 2へ移行しない。
+- C3 readerは[I2-C3実装・受入記録](D8-I2C3-node-observation-reader.md)の通りschema 1と2をread-onlyで読み分ける。schema 1では当時のattempt/task記録を保持したままC2のloop/control coverageは欠落として扱い、schema 2でもmarker欠落・writer停止をpartialとして表す。schema 1をschema 2へ移行しない。
 
 ## 4. focused verification
 
@@ -48,7 +48,7 @@ legacy observerのfocused testsはschema 1 event streamと追加fieldを無視�
 
 ## 5. 後続slice
 
-- **I2-C3:** private reader/evidence接続。schema 1/2、unknown/missing attempt marker、部分coverage、run/child identityをread-onlyに投影し、既存status/resultを変えない。
+- **I2-C3（実装・focused検証済み）:** [I2-C3記録](D8-I2C3-node-observation-reader.md)を参照。schema 1/2、unknown/missing attempt marker、部分coverage、run/child identityをread-onlyに投影し、既存status/resultを変えない。
 - **I2-D:** public tasks/eventsとMCP接続、identity/pagination/cursor/caps/permissionを別途扱う。
 - **I2-B2:** pure/Git observeの実fixture候補10件が全て`py_pickle`で本文取得0件だったため保留。C/D後に必要性を再評価し、opaque pickleをdecodeしない。
 - **#245**はpublic node/child実行証跡read pathが残るためopen。#221/#242/#243、D7既存証跡、I1-A SQLite/WAL差の扱いは変更しない。
