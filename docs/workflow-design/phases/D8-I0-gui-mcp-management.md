@@ -1,0 +1,101 @@
+# D8-I0: Workflow GUI管理・実行表示とMCP拡充（初期設計）
+
+- **文書状態:** D8のformal designは **DRAFT**。このI0は承認済み基本設計を初期設計として記録する文書作業であり、製品実装の承認ではない。製品コードへの実装は未着手・未承認。
+- **調査基点:** `dev` / `a358177c21f87d2b989750be14670ddb7e5911ee`。
+- **前提:** [Workflow基本仕様 v0.2](../requirements.md)、[現行実装とターゲット構成](../architecture.md)、現行HTTP/MCP/Consoleの公開契約。
+- **課題:** [#245: D6 v3 Workflowのtasks/task-events read-only projection対応](https://github.com/weito-crowry/CodexBridge/issues/245)。#221/#242/#243は既存のopen課題として扱い、本書では状態を変更しない。
+
+## 1. 目的と適用範囲
+
+D8では既存の保存定義・Workflow実行・read-only状態取得を土台に、定義管理GUI、グラフィカル編集、実行グラフ表示、必要なMCP管理経路を段階的に整える。OWS YAML、immutable saved revision、既存のHTTP/MCP authorization・エラー・応答上限を正本とする。
+
+この文書が定めるのは初期の責務境界とI0–I7の作業境界である。各sliceの詳細設計、wire、受入条件はI1以降にChatGPTが決める。アプリ全体のV2化、独自Workflow実行形式、新しい認可方式、今回未合意の安全gateは対象にしない。
+
+## 2. 現状の実装と観測した差分
+
+### 2.1 Console
+
+- `WorkflowManagementDialog`（`src/codex_bridge/console/workflows_dialog.py`）はWorkflow/run一覧、選択詳細、result、execution graph、新規runの入口を持つ。定義一覧や定義の編集GUIはない。
+- `StartWorkflowDialog`（同ファイル）はYAMLファイルとworkspaceを選び、Codex job数を1または2に設定し、固定のJSON input previewを表示する。結果不明時は同一request identityでの再試行を扱う。
+- `WorkflowManagementController` は実際には `src/codex_bridge/console/workflow_controller.py` にあり、dialog widgetとは分離されている。Bridge readinessと画面可視性に応じてQTimerを動かし、inflight requestを1件に保つ。tasks/eventsはgraph tabがactiveなときに取得し、eventsはcursor/limitを使う。選択世代を含むrequest identityで古い応答を適用しない。
+- `src/codex_bridge/console/workflow_graph_widget.py` は既存のQt `QGraphicsScene` / `QGraphicsView` / `QGraphicsObject` / `QGraphicsPathItem` を使う。ノード選択、pan/zoom、layout、構造差分と状態更新、event表示がある。定義編集GUIでも既存Qt基盤を再利用する候補とする。外部graph libraryの導入は未決。
+
+### 2.2 HTTP/MCPとWorkflow projection
+
+- `workflows/definition_api.py` にはdefinition list/create/validate/get/revision/update/graph/saved-run startのHTTP経路がある。graph GETはD6対応設定・repository・対象revisionを確認した専用getter/projector分岐を持つ。
+- `workflows/definition_mcp.py` の `workflow_graph_get` は `repository.get` 後に共通の `project_workflow_graph` を呼ぶ。共通projectorは `allow_d6_calls=False` であり、現状HTTPとMCPのD6 definition graph経路には差がある。これはgraph toolの差分であって、個別toolを調べずMCP全体のD6対応可否を断定しない。
+- `workflows/mcp.py`、`run_mcp.py`、`run_task_mcp.py` には既存run list/get/result/start/tasks/eventsのtoolがある。D8でtoolを追加するのは、必要な操作が既存tool/APIで満たせないと確認した場合に限る。既存のread/write/execute認可、MCP permission、応答上限、エラー互換を保つ。
+
+### 2.3 #245とノード証跡
+
+- #245は、記録済みのD6 v3 runでtasks GETがHTTP 200でも `coverage=unavailable` / `coverage_reason=run_integrity_invalid` となったread-only projection不足を扱う。GitHub上のIssue本文と現行コードの構造から原因を確認しており、対象runの内部例外を取得したという意味ではない。これをrun破損やP5-B性能回帰と断定しない。
+- `task_projection.py::_verified_run_source` は `strict_reader_gate.py::verify_strict_reserved_readonly` を呼ぶ。同gateはlegacyを通常経路へ戻し、STRICT_V2のみreserved readonly verificationを行い、STRICT_V3を受け付けない。V3対応ではD6のpinned snapshot/graph/tree/child receiptにある既存のreadonly検証をつなぐ。V2専用gateの型や保証を安易に緩和しない。
+- 現行のV2 `_project_strict_static_tasks` はnode stateを `unknown`、coverageを `partial`、event cursorを空のまま返す。V2対応があることをnodeごとの実行履歴が完備している意味に拡張しない。
+- `d6_tree_projection.py` は検証済みtree statusとAgent evidenceを扱うが、それ自体は公開node history projectionではない。`node_events.py` は既存Interpreter向けjournalであり、strict v3に同等の完全なdurable event streamがあるとは仮定しない。
+- 公開する状態・実行履歴は、既存DBOS checkpoint、variable、Agent/Git ledger、child invocation/receipt等から証明できる範囲に限る。event順序を合成・推測しない。証拠が足りない場合はI2で欠落と理由を表し、必要なら最小durable evidenceの追加を別途設計する。既存runの後付け書換えで履歴を補わない。
+
+## 3. 初期設計
+
+### 3.1 定義管理と編集
+
+- 正本はOWS YAMLと既存contract・保存API。独自の定義/実行フォーマットを追加しない。
+- 編集中draftとimmutable saved revisionを明確に分ける。保存revisionの更新は既存ETag等の競合契約に従い、競合時に相手revisionを上書きしない。validationは既存server側validationを正本とする。
+- GUIで表現できない構造や未知項目を、保存時に黙って削除・正規化しない。YAML編集へ退避するか、非対応であることを示してsourceを保持する。
+- graphical editorでの厳密なround-trip、layout保存、複合node/scope表現はI3/I4の詳細設計に送る。I0では外部libraryを選定しない。
+
+### 3.2 定義graphと実行graph
+
+- 次の対象を混同しない: definition graph（`definition_id` / `revision` / node pointer）、実行にpinnedされたrevision graph、run/child execution instance、反復ごとのnode execution。
+- 同じnode pointerがiterationやchildの間で衝突しないよう、概念上はrun identity、child invocation identity、pinned definition revision、node pointer、iteration vectorを組み合わせて識別する。公開wireとpaginationの詳細はI2で確定する。
+- 最新definitionではなくrunが参照したpinned sourceを表示する。requestのraw state、authoritative workflow status、business result、projection coverage/evidenceは別々の軸として表示する。
+- `unknown`を`skipped`へ置き換えない。Workflowの成功から全nodeの成功を推定しない。node状態とevidenceの出所・coverageを画面で追えるようにする。
+
+### 3.3 実行表示、更新と公開範囲
+
+- 実行画面は閲覧専用とし、選択中のrun/revisionを固定して表示する。graphと親子tree/iterationのdrilldownを提供し、各値の状態源とcoverageを示す。
+- 更新は画面が可視でBridgeが利用可能な場合に限定し、既存のsingle-inflight、selection generation、差分更新、page cap、event cursorの仕組みを利用する。#242のdefinition list GET timeoutを踏まえ、必要のない全量GETの反復を増やさない。
+- prompt、secret value、生checkpoint、内部pathなどを無制限に公開しない。既存response sanitizer、pagination、上限、認証と認可を維持する。
+- read-only GETはrepair、再実行、replay、migration、台帳修正を起こさない。通信失敗やcoverage不足を根拠に結果を補完・成功扱いしない。
+
+## 4. 実装slice案
+
+| Slice | 境界 | 受入の中心 |
+| --- | --- | --- |
+| I0 | 現状棚卸しと初期設計。本書と索引の更新のみ | 文書リンク・scope・statusが一致し、D8 formal DRAFT / 実装未着手を保つ |
+| I1 | #245のv3 read-only参照とHTTP/MCP definition graph parity | valid v3のpartial/coverage reason、tamper検出、legacy/v2互換、HTTP/MCP graph差分 |
+| I2 | node/iteration/parent-child/Agent/Git実行証跡projection | identity、欠落理由、pagination、証跡sourceを検証。必要な場合だけ最小durable evidenceを設計 |
+| I3 | definition管理GUI | list/revision/YAML/contract/validate/create/update/saved start、ETag競合、未知項目保持 |
+| I4 | graphical editor | node/edge/property/structured scope、未対応構造のlossless退避、round-trip |
+| I5 | execution GUI | status/iteration/tree/drilldown、pinned revision表示、可視時refresh、stale response抑止 |
+| I6 | 既存MCPの不足分とHTTP parity | 既存tool/APIを先に再利用し、不足が確認されたtoolだけ補う。permission/cap/error互換を確認 |
+| I7 | 統合検証と限定実機受入 | D7 recipeの代表構造、legacy/v2/v3、tamper、revision pin、read-only、secret/cap、GUI stale responseを確認 |
+
+I1以降の実装範囲、具体wire、詳細な受入条件は各slice開始時にChatGPTが決める。ここに記したI0–I7は初期の分割案であり、D8製品実装の承認やIssue closeを意味しない。
+
+## 5. focused testと受入の概略
+
+- **I1:** legacy/STRICT_V2/STRICT_V3の互換回帰、valid v3の正しいpartialと理由、manifest/pinned graph/tree/receipt改変検出、HTTP/MCP definition graph parity。read-only経路で状態を書き換えないことを確認する。
+- **I2:** pinned revisionとnode pointer、child invocation、iteration vectorの対応、欠落証跡の明示、page/cursor/identity、DBOS/Agent/Git/child receipt sourceとの整合をfocused testで確認する。durable evidence追加が必要なら、その最小scopeと旧runへの適用不可を別記する。
+- **I3/I4:** server validationとcontract、immutable revision、ETag競合時の非上書き、GUI編集round-trip、未知/未対応YAMLの保持、定義読み書きとexecute permissionの分離を確認する。
+- **I5:** run/revision固定、選択変更後のstale response除外、hidden tabでの不要poll抑止、single-inflight、event cursor/page cap、unknown/skippedの区別を確認する。
+- **I6:** tools/listと実行時認可のread/write/execute、既存cap、応答上限、error互換、HTTP/MCP parityをtoolごとに確認する。個別確認前にMCP全体のD6対応を断定しない。
+- **I7:** 上記回帰を統合し、D7 recipeの代表的な定義構造を使う。D7の既存実機runは再実行しない。D8の実運用確認が必要な場合は専用runを用い、実運用の最終確認は一回を原則とする。実機確認の対象runtime/SHAと限定scopeは証跡へ記録する。
+
+このI0文書化では製品テスト、実機run、Bridge再起動を行わない。I1以降に必要な検証を各sliceの確定設計に合わせて実施する。
+
+## 6. D7受入記録との境界
+
+- D7-I5-A full pytestは5,052件収集、5,006 pass・19 fail・27 skip、exit 1。failure-only serial再試験は15 pass・4既知Console fail、exit 1。xdistと`PYTHONPATH`が同時に異なるため原因は未分離である。
+- D7-I5-Bの単一実機batchは記録済みの限定scopeで受入済み。D7 formal design全体やD8の実装承認には広げない。
+- module-size既存46件、64 KiB上限に近いI4 child（63,737 bytes）、P3-C保留はD7記録上の制約であり、D8開始の無条件前提や新しいgateにしない。
+- #221/#242/#243/#245はこの文書ではcloseしない。D7-I0/I5証跡の意味・数値は変更しない。
+
+## 7. 参照
+
+- [Workflow設計README](../README.md)
+- [Workflow基本仕様](../requirements.md)
+- [現行実装とターゲット構成](../architecture.md)
+- [D7-I0: 複数Issue Workflow集約とGit連携](D7-multi-issue-git-aggregation.md)
+- [D7-I5-B operational acceptance evidence](D7-I5-operational-acceptance-evidence.md)
+- [P5-B operational acceptance](workflow-perf-P5B-operational-acceptance.md)
+- [GitHub Issue #245](https://github.com/weito-crowry/CodexBridge/issues/245)

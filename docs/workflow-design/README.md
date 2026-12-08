@@ -13,6 +13,7 @@
 - **D6-I5-C1** では、D6用のprivate saved-definition経路、明示的requests v1→v2 migration、graph-bound root manifest v3とreadonly reservation verificationを実装し、隔離stateで検証しました。migrationの運用実行、public save/start、worker/admission/status projectionはC2以降であり、実運用では未使用です。[I5-C1 evidence](phases/D6-I5C1-reservation-and-storage.md) を参照してください。
 - **D6-I5-C2** では、明示opt-inのproduction execution pathとtemp stateのAPI-to-worker縦断を検証します。全体pytest・計測条件・結果は [I5-C2 evidence](phases/D6-I5C2-production-integration.md) を参照してください。運用migration/Bridge変更/実Agentは本工程の対象外です。
 - 現行実装と将来案の差分は [architecture.md](architecture.md) に記載します。
+- **D8** はformal design **DRAFT**で、I0の初期設計文書のみ作成済みです。製品実装は未着手・未承認です。[D8-I0初期設計](phases/D8-I0-gui-mcp-management.md)を参照してください。
 
 ## Workflow性能改善の完了範囲
 
@@ -30,6 +31,7 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 | [現行実装とターゲット構成](architecture.md) | 現状記録 / 将来構成案 | OWS、DBOS、保存定義、request ledger、MCP、Consoleの現状と拡張境界 |
 | [Workflow性能改善 P0–P5B](phases/workflow-perf-P5B-operational-acceptance.md) | #241 close済み（限定scope）。関連open issueは個別追跡 | 計測、限定改善、P5-A総合テストとP5-B実運用限定受入の入口。formal D1–D7設計承認を意味しない |
 | [D7-I0: 複数Issue Workflow集約とGit連携](phases/D7-multi-issue-git-aggregation.md) | DRAFT（I0–I4隔離実証、I5-A準備/回帰、I5-B限定実機scope受入） | ordered batch contract、pinned single-Issue child、D6 v3 Git integrationとI4参照recipe。formal D7 design/一般rolloutの承認ではない |
+| [D8-I0: Workflow GUI管理・実行表示とMCP拡充](phases/D8-I0-gui-mcp-management.md) | DRAFT（初期設計を文書化。製品実装は未着手・未承認） | GUI定義編集と実行graph、D6 v3 read-only projection、MCP/HTTP parityの初期境界。D8 formal design全体の承認ではない |
 | [D7-I1 pure recipe/evidence](phases/d7-i1-multi-issue-pure-recipe/README.md) | I1 isolated scope tested | root/child YAML/contracts、samples、native DBOS testと受入範囲 |
 | [D7-I3-B Git runtime evidence](phases/D7-I3B-git-runtime.md) | I3-B isolated scope tested | verified D6 v3 root/child Git observation、DBOS durable-step replay、制約と未実施範囲 |
 | [D7-I3-C1 local commit evidence](phases/D7-I3C1-local-commit.md) | I3-C1 isolated scope tested | staged-index fingerprint、unreachable candidate prepare、exact candidate/ref CAS applyと再適用reconciliation。runtime/stage/pushなし |
@@ -78,7 +80,7 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 | D5 | While / Repeat-Until / Break / Continue、有界反復 | **DRAFT（formal design。I6の記録済み単一正常系operational scopeは留保付き受入済み。recovery/performance/general rolloutは未受入）** |
 | D6 | サブWorkflow呼び出し・親子永続化・引数戻り値 | **DRAFT（opt-in production pathを統合。ユーザーによるmigration後に記録済みI6 runtime scopeを受入。Agent live business resultはaccepted=falseのまま、recipe修正後のreal rerunなし、一般rollout/recovery/performance未受入）** |
 | D7 | 複数Issue For・Git連携・結果集計 | **DRAFT（I0–I4設計/隔離scopeとI5-A/B限定実機scopeを記録。今回のI5-B正常系scopeのみ受入済み。一般rollout、外部remote、formal designは未受入）** |
-| D8 | GUI編集・実行表示・MCP管理拡充 | **PLANNED** |
+| D8 | GUI編集・実行表示・MCP管理拡充 | **DRAFT（I0初期設計を文書化。製品実装は未着手・未承認）** |
 
 ## 用語と状態
 
