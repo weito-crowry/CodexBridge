@@ -536,7 +536,11 @@ def _parse_projection_version(values: list[str]) -> int:
     if len(values) != 1:
         raise WorkflowTaskQueryError("invalid_version")
     raw_version = values[0]
-    if not raw_version.isascii() or not raw_version.isdigit():
+    if (
+        not raw_version.isascii()
+        or not raw_version.isdigit()
+        or len(raw_version) > 3
+    ):
         raise WorkflowTaskQueryError("invalid_version")
     version = int(raw_version)
     if version not in {1, 2}:

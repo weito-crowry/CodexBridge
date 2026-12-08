@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from types import SimpleNamespace
 
+from codex_bridge.workflows import d6_execution_projection
 from codex_bridge.workflows.d6_execution_evidence import (
     D6ExecutionEvidenceV1,
     D6ExecutionIdentityV1,
@@ -301,6 +302,22 @@ def test_d6_events_v2_stops_at_unverified_scope_barrier_and_requests_retry() -> 
     assert resumed_page["events"][0]["scope"]["execution_id"] == "child-execution"
     assert resumed_page["next_after_id"] == 5
     assert resumed_page["retry_pending"] is False
+
+
+def test_d6_events_v2_byte_cap_clears_barrier_retry_pending(monkeypatch) -> None:
+    monkeypatch.setattr(d6_execution_projection, "MAX_EVENT_RESPONSE_BYTES", 1)
+
+    page = project_d6_events_v2(
+        {"workflow_id": "workflow-root", "run_id": "run-root"},
+        _evidence(barrier=5),
+        after_id=0,
+        limit=10,
+    )
+
+    assert page["events"] == []
+    assert page["truncated"] is True
+    assert page["has_more"] is True
+    assert page["retry_pending"] is False
 
 
 def test_d6_tasks_v2_snapshot_version_is_stable_and_tracks_evidence_changes() -> None:

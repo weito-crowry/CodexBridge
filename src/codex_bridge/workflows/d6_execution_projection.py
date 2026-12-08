@@ -720,6 +720,7 @@ def _fit_events(result: dict[str, Any], after_id: int) -> dict[str, Any]:
         result["next_after_id"] = after_id
     if removed:
         result["has_more"] = True
+        result["retry_pending"] = False
     if result["truncated"]:
         result["coverage"] = "partial"
         result["coverage_reason"] = "truncated"

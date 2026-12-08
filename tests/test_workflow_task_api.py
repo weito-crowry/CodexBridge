@@ -184,6 +184,7 @@ async def test_task_events_rejects_invalid_or_extra_query_parameters(
     [
         ("tasks", "projection_version=0", "invalid_version"),
         ("tasks", "projection_version=true", "invalid_version"),
+        ("tasks", f"projection_version={'9' * 5000}", "invalid_version"),
         ("tasks", "projection_version=2&projection_version=1", "invalid_version"),
         ("tasks", "unexpected=1", "invalid_query"),
         ("task-events", "projection_version=3", "invalid_version"),
