@@ -108,6 +108,57 @@ def test_workflow_client_reports_http_status_and_safe_error_code(
     assert b"raw secret" not in repr(failures).encode()
 
 
+@pytest.mark.parametrize(
+    ("status", "body", "network_error", "expected"),
+    [
+        (
+            403,
+            b'{"error":"forbidden"}',
+            QNetworkReply.NetworkError.ContentAccessDenied.value,
+            "forbidden",
+        ),
+        (
+            404,
+            b'{"error":"workflow_not_found"}',
+            QNetworkReply.NetworkError.ContentNotFoundError.value,
+            "workflow_not_found",
+        ),
+        (
+            500,
+            b'{"error":"internal_error"}',
+            QNetworkReply.NetworkError.InternalServerError.value,
+            "internal_error",
+        ),
+    ],
+)
+def test_workflow_summary_preserves_qt_http_errors(
+    status: int, body: bytes, network_error: int, expected: str
+) -> None:
+    _app()
+    reply = FakeReply(body, status, network_error)
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert client.get_control_workflows("safe-token", key="list")
+    reply.finished.emit()
+
+    assert failures == [("list", status, expected)]
+
+
+def test_workflow_summary_keeps_qt_timeout_as_timeout() -> None:
+    _app()
+    reply = FakeReply(b"", 0, QNetworkReply.NetworkError.TimeoutError.value)
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert client.get_control_workflows("safe-token", key="list")
+    reply.finished.emit()
+
+    assert failures == [("list", 0, "timeout")]
+
+
 def test_workflow_client_authenticates_and_accepts_only_expected_success_status() -> None:
     _app()
     reply = FakeReply(b'{"workflows":[],"limit":50,"truncated":false}', 200)

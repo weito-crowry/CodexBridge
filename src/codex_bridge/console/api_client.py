@@ -255,6 +255,7 @@ class ApiClient(QObject):
             key=key,
             response_limit=_MAX_WORKFLOW_LIST_RESPONSE_BYTES,
             success_statuses=frozenset({200}),
+            preserve_http_status=True,
         )
 
     def get_control_workflow_detail(self, workflow_id: str, token: str, *, key: str) -> bool:
