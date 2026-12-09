@@ -49,17 +49,20 @@ def test_readme_does_not_restore_historical_phase_labels() -> None:
         assert phase_label not in readme
 
 
-def test_console_source_contains_no_mutation_or_process_ownership_operations() -> None:
-    source = "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in [
-            ROOT / "src" / "codex_bridge" / "console_entry.py",
-            *sorted((ROOT / "src" / "codex_bridge" / "console").glob("*.py")),
-        ]
+def test_console_source_does_not_mutate_codex_threads_or_own_external_processes() -> None:
+    source_paths = [
+        ROOT / "src" / "codex_bridge" / "console_entry.py",
+        *sorted((ROOT / "src" / "codex_bridge" / "console").glob("*.py")),
+    ]
+    source_by_path = {path: path.read_text(encoding="utf-8") for path in source_paths}
+    source = "\n".join(source_by_path.values())
+    api_client_path = ROOT / "src" / "codex_bridge" / "console" / "api_client.py"
+    api_client_source = source_by_path[api_client_path]
+    other_source = "\n".join(
+        content for path, content in source_by_path.items() if path != api_client_path
     )
 
     for forbidden in (
-        r"\bPUT\b",
         r"\bDELETE\b",
         "thread/resume",
         "turn/start",
@@ -67,6 +70,10 @@ def test_console_source_contains_no_mutation_or_process_ownership_operations() -
         "turn/interrupt",
     ):
         assert re.search(forbidden, source) is None
+    assert re.search(r"\bPUT\b", other_source) is None
+    assert '"PUT"' in api_client_source
+    assert '"/ui-api/control/workflow-definitions/{safe_id}"' in api_client_source
+    assert "update_control_workflow_definition" in api_client_source
 
     launcher_source = (ROOT / "src" / "codex_bridge" / "console" / "runtime_launcher.py").read_text(
         encoding="utf-8"

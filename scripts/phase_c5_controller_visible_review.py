@@ -248,8 +248,16 @@ class FakeWorkflowClient:
         self.reads.append(SyntheticRead("result", key, workflow_id))
         return self._respond("result", key, _workflow_result(workflow_id))
 
-    def get_control_workflow_tasks(self, workflow_id: str, token: str, *, key: str) -> bool:
+    def get_control_workflow_tasks(
+        self,
+        workflow_id: str,
+        token: str,
+        *,
+        key: str,
+        projection_version: int = 1,
+    ) -> bool:
         del token
+        del projection_version
         self.reads.append(SyntheticRead("tasks", key, workflow_id))
         changed = self.list_request_count >= _EVENT_CHANGE_LIST_REQUEST
         return self._respond(
@@ -266,8 +274,10 @@ class FakeWorkflowClient:
         limit: int = 100,
         *,
         key: str,
+        projection_version: int = 1,
     ) -> bool:
         del token
+        del projection_version
         if limit != 100:
             raise AssertionError(
                 "The controller must request the synthetic event page size of 100."

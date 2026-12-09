@@ -77,9 +77,10 @@ D8では既存の保存定義・Workflow実行・read-only状態取得を土台�
 | I4-B | graph構造編集 | [I4-B実装・受入記録](D8-I4B-graphical-structure-editing.md)。YAML source CAS/局所patchを用いたnode追加/削除/move/rename、continuation/switch case編集、D5 scope template、単一Undo。曖昧/未対応箇所はYAMLへfallback |
 | I5 | execution GUI | [I5実装・受入記録](D8-I5-execution-visualization.md)。schema2 opt-in、root/child/attempt/iteration drilldown、pinned revision graph、cursor refreshを限定scopeで実装・focused検証済み。manual GUI dogfoodはI7 |
 | I6 | 既存MCPの不足分とHTTP parity | [I6実装・受入記録](D8-I6-mcp-parity.md)。definition list/get/validate/create/updateをHTTPと同じD6判定へ共通化。既存toolを棚卸しし、追加toolなしと判断。I5のchild graph/HTTP error fallbackを小修正 |
-| I7 | 統合検証と限定実機受入 | D7 recipeの代表構造、legacy/v2/v3、tamper、revision pin、read-only、secret/cap、GUI stale responseを確認 |
+| I7-A | 統合試験と実機受入準備 | [I7-A準備・統合検証記録](D8-I7A-integration-acceptance-preparation.md)。Windows full suite、focused UI/native縦断、性能参考値、I7-B operator手順を記録。production Bridge/run操作なし |
+| I7-B | operatorによる通常再起動後の限定実機受入 | I7-A手順に従う。GUI、専用pure root/child run、HTTP/MCP parity、#245既存runのread-only確認は未実施 |
 
-I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2、I2-C3、I2-D、I3-A、I3-B、I4-A、I4-B、I5、I6はそれぞれ個別に承認された範囲で実装済みである。I2-B2はD8範囲から除外し、pickle本文を読む実装はない。I2-Dは既存tasks/events APIへ限定的に接続した。I3-A/Bは保存定義管理と選択したimmutable revisionの実行開始まで、I4-A/BはOWS YAMLを正本とするlocal graph view/property/構造編集までであり、曖昧なsource spanや未対応構造はYAML editorへfallbackする。I5はschema 2を表示するread-only execution GUIであり、I6ではroot graph GET抑止、child失敗negative cache、version 2旧server fallbackを小修正した。manual GUI dogfoodはI7に残す。完了sliceはD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
+I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2、I2-C3、I2-D、I3-A、I3-B、I4-A、I4-B、I5、I6はそれぞれ個別に承認された範囲で実装済みである。I2-B2はD8範囲から除外し、pickle本文を読む実装はない。I2-Dは既存tasks/events APIへ限定的に接続した。I3-A/Bは保存定義管理と選択したimmutable revisionの実行開始まで、I4-A/BはOWS YAMLを正本とするlocal graph view/property/構造編集までであり、曖昧なsource spanや未対応構造はYAML editorへfallbackする。I5はschema 2を表示するread-only execution GUIであり、I6ではroot graph GET抑止、child失敗negative cache、version 2旧server fallbackを小修正した。I7-Aではfull suiteと隔離HTTP/MCP/native/Qt縦断を実施したが、通常Bridge再起動、実機GUI操作、production run、#245の現物確認は行っていない。これらをI7-Bへ残す。完了sliceはD8全体の製品実装承認、formal design承認、Issue closeを意味しない。
 
 ## 5. focused testと受入の概略
 
@@ -99,9 +100,10 @@ I1-A、I1-B、I2-A、I2-B1、I2-C1、I2-C2、I2-C3、I2-D、I3-A、I3-B、I4-A�
 - **I4-B:** [I4-B実装・受入記録](D8-I4B-graphical-structure-editing.md)の通り、source CAS、追加/削除/move/rename、continuation/switch case、template、undoと非対応spanのfallbackをfocused検証した。自由なedge drag、曖昧なcomment境界、nonempty flow-sequence構造操作はYAML editorに残す。
 - **I5:** [I5実装・受入記録](D8-I5-execution-visualization.md)の通り、schema 2 bounded read model、root/child/attempt/iteration表示、pinned child revision graph、event cursor/barrier、visible pollingとschema 1 fallbackをfocused検証した。human GUI dogfoodと総合受入はI7に残す。
 - **I6:** [I6実装・受入記録](D8-I6-mcp-parity.md)で既存12 Workflow MCP toolのHTTP対応とread/write/execute permissionを棚卸しした。definition list/get/validate/create/updateはHTTP共通helperを利用してD6 flags/capability、contract、revision選択に揃え、graph/start/run/task toolsは既存共通経路を確認した。HTTP-only Agent invocation list/detail APIに対応するMCP toolはなく、今回追加しない。response cap/error name/statusのtransport差、permission、read-only validate、mutation replay/CASを含むfocused batchは174 passed。I5小修正のclient/controller回帰9 passed。
-- **I7:** 上記回帰を統合し、D7 recipeの代表的な定義構造を使う。D7の既存実機runは再実行しない。D8の実運用確認が必要な場合は専用runを用い、実運用の最終確認は一回を原則とする。実機確認の対象runtime/SHAと限定scopeは証跡へ記録する。
+- **I7-A:** [I7-A記録](D8-I7A-integration-acceptance-preparation.md)にfull suiteの12 failure/27 skipとfocused recheck、pure D6 root/childのHTTP/MCP/schema2/Qt隔離縦断、実機手順を記録する。性能値はtemp fixtureの参考値で、本番比較やgateではない。
+- **I7-B:** operatorが通常再起動後、I7-Aの専用fixtureを一度だけ実行し、GUI、HTTP/MCP read parity、既存#245 runのread-only historyを確認する。D7の既存実機runは再実行しない。対象checkout/runtime SHAと取得値は証跡へ記録する。
 
-I0時点の文書化では製品テスト、実機run、Bridge再起動を行わなかった。後続sliceのfocused testと結果は各専用記録に記す。I1-AからI6までは実運用run/Bridge再起動を行っていない。I2-B1/C1/C2/C3/D、I5、I6のD6 API integration確認には隔離fixtureを用いた。I3/I4/I5のmanual GUI dogfoodはI7に残す。
+I0時点の文書化では製品テスト、実機run、Bridge再起動を行わなかった。後続sliceのfocused testと結果は各専用記録に記す。I1-AからI7-Aまでは実運用run/Bridge再起動を行っていない。I2-B1/C1/C2/C3/D、I5/I6、I7-AのD6 API integration確認には隔離fixtureを用いた。I3/I4/I5のmanual GUI dogfoodとproduction上のread-only確認はI7-Bに残す。
 
 ## 6. D7受入記録との境界
 
@@ -126,5 +128,6 @@ I0時点の文書化では製品テスト、実機run、Bridge再起動を行わ
 - [D8-I4-B: graphical structure editing](D8-I4B-graphical-structure-editing.md)
 - [D8-I5: read-only execution visualization](D8-I5-execution-visualization.md)
 - [D8-I6: Workflow MCP parity](D8-I6-mcp-parity.md)
+- [D8-I7-A: integration acceptance preparation](D8-I7A-integration-acceptance-preparation.md)
 - [P5-B operational acceptance](workflow-perf-P5B-operational-acceptance.md)
 - [GitHub Issue #245](https://github.com/weito-crowry/CodexBridge/issues/245)

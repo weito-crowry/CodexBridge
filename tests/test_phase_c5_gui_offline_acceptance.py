@@ -398,6 +398,7 @@ def test_dialog_layout_supports_regular_and_compact_sizes() -> None:
             assert widget.geometry().height() > 0
         for button in (
             dialog.refresh_button,
+            dialog.saved_definitions_button,
             dialog.start_button,
             dialog.result_button,
             dialog.copy_button,
@@ -424,6 +425,7 @@ def test_dialog_layout_supports_regular_and_compact_sizes() -> None:
         assert content.isAncestorOf(widget)
     for button in (
         dialog.refresh_button,
+        dialog.saved_definitions_button,
         dialog.start_button,
         dialog.result_button,
         dialog.copy_button,

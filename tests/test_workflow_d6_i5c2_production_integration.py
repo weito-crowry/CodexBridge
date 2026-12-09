@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -261,6 +262,10 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from codex_bridge.console.workflow_definition_graph_edit import rename_graph_task
+    from codex_bridge.console.workflow_definition_graph_model import (
+        parse_workflow_definition_graph,
+    )
     from codex_bridge.workflows import d6_node_observation_reader as observation_reader_module
     from codex_bridge.workflows import d6_tree_projection as tree_projection_module
     from codex_bridge.workflows import service as service_module
@@ -272,6 +277,14 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         project_workflow_task_events,
         project_workflow_tasks,
     )
+
+    performance: dict[str, dict[str, float | int]] = {}
+
+    def record_http_sample(name: str, started_at: float, response: httpx.Response) -> None:
+        performance[name] = {
+            "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 3),
+            "response_bytes": len(response.content),
+        }
 
     state_root = tmp_path / "state"
     workspace = tmp_path / "workspace"
@@ -318,8 +331,29 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             )
             assert child_response.status_code == 201, child_response.text
             child_id = child_response.json()["definition_id"]
-            root_source = _i6_recipe_source("pure", "root.yaml", child_id=child_id)
+            root_source_original = _i6_recipe_source("pure", "root.yaml", child_id=child_id)
             root_contract = _i6_recipe_contract("pure", "root-contract.json")
+            root_graph = parse_workflow_definition_graph(root_source_original)
+            assert root_graph.error is None
+            root_edit = rename_graph_task(
+                root_graph,
+                "/do/3/summarize",
+                "summarize_revision_one",
+                current_source=root_source_original,
+            )
+            assert root_edit.error is None and root_edit.source is not None
+            root_source = root_edit.source
+            root_validation = await client.post(
+                f"{_DEFINITIONS}/validate",
+                headers=_authorized(),
+                json={
+                    "source_yaml": root_source,
+                    "max_live_codex_jobs": 1,
+                    "contract": root_contract,
+                },
+            )
+            assert root_validation.status_code == 200, root_validation.text
+            assert root_validation.json()["valid"] is True
             root_response = await client.post(
                 _DEFINITIONS,
                 headers=_authorized(),
@@ -334,14 +368,32 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             root = root_response.json()
             root_id = root["definition_id"]
 
+            revision_two_graph = parse_workflow_definition_graph(root_source)
+            assert revision_two_graph.error is None
+            revision_two_edit = rename_graph_task(
+                revision_two_graph,
+                "/do/3/summarize_revision_one",
+                "summarize_revision_two",
+                current_source=root_source,
+            )
+            assert revision_two_edit.error is None and revision_two_edit.source is not None
+            revision_two_validation = await client.post(
+                f"{_DEFINITIONS}/validate",
+                headers=_authorized(),
+                json={
+                    "source_yaml": revision_two_edit.source,
+                    "max_live_codex_jobs": 1,
+                    "contract": root_contract,
+                },
+            )
+            assert revision_two_validation.status_code == 200, revision_two_validation.text
+            assert revision_two_validation.json()["valid"] is True
             updated = await client.put(
                 f"{_DEFINITIONS}/{root_id}",
                 headers={**_authorized(), "if-match": root["etag"]},
                 json={
                     "mutation_request_id": "d6-i5c2-root-update-01",
-                    "source_yaml": root_source.replace(
-                        "i6-pure-root-v1", "i6-pure-root-v2"
-                    ).replace("summarize:", "summarize_revision_two:"),
+                    "source_yaml": revision_two_edit.source,
                     "max_live_codex_jobs": 1,
                     "contract": root_contract,
                 },
@@ -398,11 +450,22 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 assert len([p for p in state_root.iterdir() if p.name.startswith("run-")]) == 0
             await disabled_manager.shutdown()
 
+            sample_started = time.perf_counter()
             listed = await client.get(_DEFINITIONS, headers=_authorized())
+            record_http_sample("definition_list", sample_started, listed)
+            sample_started = time.perf_counter()
+            graph_response = await client.get(
+                f"{_DEFINITIONS}/{root_id}/graph?revision=1",
+                headers=_authorized(),
+            )
+            record_http_sample("definition_graph_revision_1", sample_started, graph_response)
             detail = await client.get(f"{_DEFINITIONS}/{root_id}", headers=_authorized())
             exact = await client.get(f"{_DEFINITIONS}/{root_id}/revisions/1", headers=_authorized())
-            assert listed.status_code == detail.status_code == exact.status_code == 200
+            assert listed.status_code == graph_response.status_code == 200
+            assert detail.status_code == exact.status_code == 200
             assert len(listed.json()["definitions"]) == 2
+            assert graph_response.json()["revision"] == 1
+            assert graph_response.json()["graph"]["nodes"]
             assert detail.json()["revision"] == 2
             assert exact.json()["revision"] == 1
 
@@ -517,10 +580,12 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 2345)),
             base_url="http://localhost",
         ) as task_client:
+            sample_started = time.perf_counter()
             tasks_response = await task_client.get(
                 f"{_WORKFLOWS}/{workflow_id}/tasks",
                 headers=_authorized(),
             )
+            record_http_sample("tasks_v1", sample_started, tasks_response)
             files_after_first_tasks = projection_file_digests()
             repeated_tasks_response = await task_client.get(
                 f"{_WORKFLOWS}/{workflow_id}/tasks",
@@ -532,18 +597,32 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 headers=_authorized(),
             )
             assert reader_calls == 0
+            sample_started = time.perf_counter()
             tasks_v2_response = await task_client.get(
                 f"{_WORKFLOWS}/{workflow_id}/tasks?projection_version=2",
                 headers=_authorized(),
             )
+            record_http_sample("tasks_v2_first", sample_started, tasks_v2_response)
+            sample_started = time.perf_counter()
             repeated_tasks_v2_response = await task_client.get(
                 f"{_WORKFLOWS}/{workflow_id}/tasks?projection_version=2",
                 headers=_authorized(),
             )
+            record_http_sample("tasks_v2_repeat", sample_started, repeated_tasks_v2_response)
+            sample_started = time.perf_counter()
             events_v2_response = await task_client.get(
                 f"{_WORKFLOWS}/{workflow_id}/task-events?projection_version=2&after_id=0&limit=7",
                 headers=_authorized(),
             )
+            record_http_sample("events_v2_first_page", sample_started, events_v2_response)
+            events_v2_first = events_v2_response.json()
+            sample_started = time.perf_counter()
+            events_v2_next_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/task-events?projection_version=2"
+                f"&after_id={events_v2_first['next_after_id']}&limit=7",
+                headers=_authorized(),
+            )
+            record_http_sample("events_v2_next_page", sample_started, events_v2_next_response)
             files_after_events = projection_file_digests()
 
         assert tasks_response.status_code == 200, tasks_response.text
@@ -551,14 +630,16 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         assert events_response.status_code == 200, events_response.text
         assert tasks_v2_response.status_code == 200, tasks_v2_response.text
         assert events_v2_response.status_code == 200, events_v2_response.text
+        assert events_v2_next_response.status_code == 200, events_v2_next_response.text
         assert repeated_tasks_v2_response.status_code == 200
-        assert reader_calls == 3
+        assert reader_calls == 4
         assert files_after_first_tasks == files_before_projection
         assert files_after_second_tasks == files_before_projection
         assert files_after_events == files_before_projection
         tasks_v2 = tasks_v2_response.json()
         repeated_tasks_v2 = repeated_tasks_v2_response.json()
         events_v2 = events_v2_response.json()
+        events_v2_next = events_v2_next_response.json()
         assert tasks_v2["snapshot_version"] == repeated_tasks_v2["snapshot_version"]
         assert tasks_v2["schema_version"] == 2
         assert tasks_v2["root_definition_id"] == root_id
@@ -587,6 +668,24 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         assert events_v2["journal_summary"]["accepted_attempt_count"] == 3
         assert events_v2["next_after_id"] == events_v2["events"][-1]["event_id"]
         assert events_v2["has_more"] is True
+        assert events_v2_next["schema_version"] == 2
+        assert len(events_v2_next["events"]) == 7
+        assert events_v2_next["next_after_id"] == events_v2_next["events"][-1]["event_id"]
+        assert events_v2_next["next_after_id"] > events_v2["next_after_id"]
+        performance["dataset"] = {
+            "definition_count": len(listed.json()["definitions"]),
+            "definition_graph_nodes": len(graph_response.json()["graph"]["nodes"]),
+            "tasks_v1_nodes": len(tasks_response.json()["nodes"]),
+            "tasks_v2_occurrences": tasks_v2["record_counts"]["node_executions"]["total"],
+            "attempts": tasks_v2["record_counts"]["attempts"]["total"],
+            "events_total": events_v2["journal_summary"]["accepted_event_count"],
+            "events_v2_page_1": len(events_v2["events"]),
+            "events_v2_page_2": len(events_v2_next["events"]),
+        }
+        (tmp_path / "d8-i7-performance.json").write_text(
+            json.dumps(performance, sort_keys=True),
+            encoding="utf-8",
+        )
         from codex_bridge.console.workflow_execution_projection import (
             normalize_execution_events_page,
             normalize_execution_snapshot,
@@ -621,7 +720,67 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             )
         assert mcp_tasks.structured_content == tasks_v2
         assert mcp_events.structured_content == events_v2
-        assert reader_calls == 5
+        wire_fixture = tmp_path / "d8-i7-execution-wire.json"
+        wire_fixture.write_text(
+            json.dumps(
+                {"workflow_id": workflow_id, "tasks": tasks_v2, "events": events_v2},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            encoding="utf-8",
+        )
+        qt_reader = textwrap.dedent(
+            """
+            import json
+            import sys
+            from pathlib import Path
+            from PySide6.QtWidgets import QApplication
+            from codex_bridge.console.workflow_execution_v2_widget import (
+                WorkflowExecutionV2Widget,
+            )
+
+            fixture = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+            app = QApplication([])
+            widget = WorkflowExecutionV2Widget()
+            assert widget.set_snapshot(fixture["workflow_id"], fixture["tasks"])
+            page = widget.set_events(0, fixture["events"])
+            assert page is not None
+            widget.show()
+            app.processEvents()
+            snapshot = widget.snapshot
+            assert snapshot is not None
+            print("I7A_UI_RENDER=" + json.dumps({
+                "attempts": len(snapshot.attempts),
+                "occurrences": len(snapshot.occurrences),
+                "events": widget.event_list.count(),
+            }))
+            widget.close()
+            app.processEvents()
+            """
+        )
+        qt_env = os.environ.copy()
+        qt_env["QT_QPA_PLATFORM"] = "offscreen"
+        source_path = str(Path(__file__).resolve().parents[1] / "src")
+        qt_env["PYTHONPATH"] = os.pathsep.join(
+            path for path in (source_path, qt_env.get("PYTHONPATH", "")) if path
+        )
+        qt_process = subprocess.run(
+            [sys.executable, "-c", qt_reader, str(wire_fixture)],
+            cwd=Path(__file__).resolve().parents[1],
+            env=qt_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert qt_process.returncode == 0, qt_process.stdout + qt_process.stderr
+        rendered = next(
+            json.loads(line.removeprefix("I7A_UI_RENDER="))
+            for line in qt_process.stdout.splitlines()
+            if line.startswith("I7A_UI_RENDER=")
+        )
+        assert rendered == {"attempts": 3, "occurrences": 22, "events": 7}
+        assert reader_calls == 6
         assert projection_file_digests() == files_before_projection
         tasks = tasks_response.json()
         assert tasks["schema_version"] == 1
@@ -631,7 +790,7 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         assert tasks["contract_version"] == 1
         assert tasks["reason_code"] == "workflow_not_confirmed"
         assert tasks["nodes"] and tasks["edges"]
-        assert "/do/3/summarize" in {node["node_id"] for node in tasks["nodes"]}
+        assert "/do/3/summarize_revision_one" in {node["node_id"] for node in tasks["nodes"]}
         assert "/do/3/summarize_revision_two" not in {node["node_id"] for node in tasks["nodes"]}
         assert all(
             node["state"] == "unknown"

@@ -13,9 +13,9 @@
 - **D6-I5-C1** では、D6用のprivate saved-definition経路、明示的requests v1→v2 migration、graph-bound root manifest v3とreadonly reservation verificationを実装し、隔離stateで検証しました。migrationの運用実行、public save/start、worker/admission/status projectionはC2以降であり、実運用では未使用です。[I5-C1 evidence](phases/D6-I5C1-reservation-and-storage.md) を参照してください。
 - **D6-I5-C2** では、明示opt-inのproduction execution pathとtemp stateのAPI-to-worker縦断を検証します。全体pytest・計測条件・結果は [I5-C2 evidence](phases/D6-I5C2-production-integration.md) を参照してください。運用migration/Bridge変更/実Agentは本工程の対象外です。
 - 現行実装と将来案の差分は [architecture.md](architecture.md) に記載します。
-- **D8** はformal design **DRAFT**です。I0、I1-A/B、I2-A/B1/C1/C2/C3/D、I3-A/B、I4-A/B、I5、I6を各限定scopeで実装・focused検証済みです。I2-B2はC/Dの直接観測で目的を満たすためD8範囲から除外し、pickle本文解析を行いません。I3/I4/I5 GUIのmanual dogfoodとI7統合受入が残ります。
+- **D8** はformal design **DRAFT**です。I0–I6は各限定scopeで実装・focused検証済み、I7-Aのfull/focused統合検証とI7-B手順を記録しました。I2-B2はC/Dの直接観測で目的を満たすためD8範囲から除外し、pickle本文解析を行いません。通常Bridge再起動後のI3/I4/I5 GUI dogfood、専用実run、HTTP/MCP実機parity、#245 read-only確認はI7-Bに残ります。
 
-  [D8-I0初期設計](phases/D8-I0-gui-mcp-management.md)、[I1-A記録](phases/D8-I1A-v3-task-projection.md)、[I1-B記録](phases/D8-I1B-definition-graph-parity.md)、[I2-A記録](phases/D8-I2A-child-agent-evidence.md)、[I2-B1記録](phases/D8-I2B1-checkpoint-evidence.md)、[I2-C1記録](phases/D8-I2C1-node-observation-journal.md)、[I2-C2記録](phases/D8-I2C2-loop-control-observation.md)、[I2-C3記録](phases/D8-I2C3-node-observation-reader.md)、[I2-D記録](phases/D8-I2D-execution-projection-api.md)、[I3-A記録](phases/D8-I3A-saved-definition-management.md)、[I3-B記録](phases/D8-I3B-saved-run-start.md)、[I4-A記録](phases/D8-I4A-graphical-definition-editor.md)、[I4-B記録](phases/D8-I4B-graphical-structure-editing.md)、[I5実行可視化記録](phases/D8-I5-execution-visualization.md)、[I6 MCP parity記録](phases/D8-I6-mcp-parity.md)を参照してください。
+  [D8-I0初期設計](phases/D8-I0-gui-mcp-management.md)、[I1-A記録](phases/D8-I1A-v3-task-projection.md)、[I1-B記録](phases/D8-I1B-definition-graph-parity.md)、[I2-A記録](phases/D8-I2A-child-agent-evidence.md)、[I2-B1記録](phases/D8-I2B1-checkpoint-evidence.md)、[I2-C1記録](phases/D8-I2C1-node-observation-journal.md)、[I2-C2記録](phases/D8-I2C2-loop-control-observation.md)、[I2-C3記録](phases/D8-I2C3-node-observation-reader.md)、[I2-D記録](phases/D8-I2D-execution-projection-api.md)、[I3-A記録](phases/D8-I3A-saved-definition-management.md)、[I3-B記録](phases/D8-I3B-saved-run-start.md)、[I4-A記録](phases/D8-I4A-graphical-definition-editor.md)、[I4-B記録](phases/D8-I4B-graphical-structure-editing.md)、[I5実行可視化記録](phases/D8-I5-execution-visualization.md)、[I6 MCP parity記録](phases/D8-I6-mcp-parity.md)、[I7-A統合・受入準備](phases/D8-I7A-integration-acceptance-preparation.md)を参照してください。
 
 ## Workflow性能改善の完了範囲
 
@@ -47,7 +47,8 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 | [D8-I4-A: graphical definition editor](phases/D8-I4A-graphical-definition-editor.md) | 限定scopeを実装・focused検証済み。manual GUI dogfoodはI7。D8 formal designはDRAFT | lossless YAML draft adapter、local node/scope/edge view、限定property fragment編集。構造変更はI4-B |
 | [D8-I4-B: graphical structure editing](phases/D8-I4B-graphical-structure-editing.md) | 限定scopeを実装・focused検証済み。manual GUI dogfoodはI7。D8 formal designはDRAFT | source CAS/局所patchによるnode追加/削除/move/rename、continuation/switch case、D5 loop template、1操作undo。曖昧/未対応構造はYAML fallback |
 | [D8-I5: read-only execution visualization](phases/D8-I5-execution-visualization.md) | 限定scopeを実装・focused検証済み。I6小修正込み。manual GUI dogfoodはI7。D8 formal designはDRAFT | schema2 opt-in、root/child/attempt/iteration drilldown、pinned revision graph、event cursor/barrier、visible polling、child graph failure cache |
-| [D8-I6: existing Workflow MCP parity](phases/D8-I6-mcp-parity.md) | 限定scopeを実装・focused検証済み。I3/I4/I5 manual GUIとI7統合受入は未完了。D8 formal designはDRAFT | definition list/get/validate/create/updateのD6-aware HTTP共通処理、既存tool permission/cap/error差維持、I5小修正。新toolなし |
+| [D8-I6: existing Workflow MCP parity](phases/D8-I6-mcp-parity.md) | 限定scopeを実装・focused検証済み。I3/I4/I5 manual GUIとI7-Bは未完了。D8 formal designはDRAFT | definition list/get/validate/create/updateのD6-aware HTTP共通処理、既存tool permission/cap/error差維持、I5小修正。新toolなし |
+| [D8-I7-A: integration acceptance preparation](phases/D8-I7A-integration-acceptance-preparation.md) | I7-A統合検証・I7-B準備済み。operator実機受入は未実施。D8 formal designはDRAFT | Windows full/focused results、isolated D6 root/child→HTTP/MCP schema2→Qt、performance sample、通常restart後の限定operator手順 |
 | [D7-I1 pure recipe/evidence](phases/d7-i1-multi-issue-pure-recipe/README.md) | I1 isolated scope tested | root/child YAML/contracts、samples、native DBOS testと受入範囲 |
 | [D7-I3-B Git runtime evidence](phases/D7-I3B-git-runtime.md) | I3-B isolated scope tested | verified D6 v3 root/child Git observation、DBOS durable-step replay、制約と未実施範囲 |
 | [D7-I3-C1 local commit evidence](phases/D7-I3C1-local-commit.md) | I3-C1 isolated scope tested | staged-index fingerprint、unreachable candidate prepare、exact candidate/ref CAS applyと再適用reconciliation。runtime/stage/pushなし |
@@ -96,7 +97,7 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 | D5 | While / Repeat-Until / Break / Continue、有界反復 | **DRAFT（formal design。I6の記録済み単一正常系operational scopeは留保付き受入済み。recovery/performance/general rolloutは未受入）** |
 | D6 | サブWorkflow呼び出し・親子永続化・引数戻り値 | **DRAFT（opt-in production pathを統合。ユーザーによるmigration後に記録済みI6 runtime scopeを受入。Agent live business resultはaccepted=falseのまま、recipe修正後のreal rerunなし、一般rollout/recovery/performance未受入）** |
 | D7 | 複数Issue For・Git連携・結果集計 | **DRAFT（I0–I4設計/隔離scopeとI5-A/B限定実機scopeを記録。今回のI5-B正常系scopeのみ受入済み。一般rollout、外部remote、formal designは未受入）** |
-| D8 | GUI編集・実行表示・MCP管理拡充 | **DRAFT（I0〜I6の限定scopeを記録。I2-B2はD8範囲から除外。I3/I4/I5 GUIの実機dogfoodとI7統合受入は未完了）** |
+| D8 | GUI編集・実行表示・MCP管理拡充 | **DRAFT（I0〜I6の限定scopeとI7-A統合準備を記録。I2-B2は除外。I7-B実機dogfood・限定run・#245確認は未完了）** |
 
 ## 用語と状態
 

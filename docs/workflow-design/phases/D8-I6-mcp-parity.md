@@ -72,7 +72,8 @@ Windows wrapper focused batch:
 
 - MCPにAgent専用invocation list/detail toolは現存しない。HTTP read APIとschema 2 Agent summaryがあり、I6で新toolは追加しなかった。
 - I6は既存tool parityに限定し、新MCP機能、I2-B2 checkpoint/pickle解析、runtime/state変更は行っていない。
-- I7でD7 representative recipeを用いた統合/限定実機受入、I3/I4/I5 manual GUI dogfoodを行う。D7既存runは再実行しない。#245はI7までopen、#221/#242/#243とD7証跡は変更していない。
+- [I7-A統合・受入準備](D8-I7A-integration-acceptance-preparation.md)でfull suite、隔離D6 API-to-worker/HTTP-MCP/schema2/Qt縦断、I7-B手順を記録した。稼働Bridge、GUI実機、production runには触れていない。
+- I7-Bでoperatorが通常再起動後に限定GUI/run受入と#245のread-only履歴確認を行う。D7既存runは再実行しない。#245はBまでopen、#221/#242/#243とD7証跡は変更していない。
 - formal D8 design statusは **DRAFT** のまま。
 
 ## 6. 参照
@@ -80,5 +81,6 @@ Windows wrapper focused batch:
 - [D8-I0初期設計](D8-I0-gui-mcp-management.md)
 - [I5 execution visualization](D8-I5-execution-visualization.md)
 - [I2-D tasks/events API](D8-I2D-execution-projection-api.md)
+- [I7-A integration acceptance preparation](D8-I7A-integration-acceptance-preparation.md)
 - [Workflow MCP test](../../../tests/test_workflow_definition_mcp.py)
 - [GitHub Issue #245](https://github.com/weito-crowry/CodexBridge/issues/245)
