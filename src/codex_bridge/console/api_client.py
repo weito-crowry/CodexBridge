@@ -250,7 +250,7 @@ class ApiClient(QObject):
     def get_control_workflows(self, token: str, *, key: str) -> bool:
         return self._start_workflow_request(
             "GET",
-            self._url("/ui-api/control/workflows", {"limit": 50}),
+            self._url("/ui-api/control/workflows-summary", {"limit": 50}),
             token,
             key=key,
             response_limit=_MAX_WORKFLOW_LIST_RESPONSE_BYTES,
@@ -397,7 +397,7 @@ class ApiClient(QObject):
         return self._start_workflow_definition_request(
             "GET",
             self._url(
-                "/ui-api/control/workflow-definitions",
+                "/ui-api/control/workflow-definitions-summary",
                 {"limit": limit, "cursor": cursor},
             ),
             token,

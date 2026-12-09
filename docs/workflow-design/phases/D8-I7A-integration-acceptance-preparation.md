@@ -1,9 +1,9 @@
 # D8-I7-A: 統合試験・実機受入準備
 
-- **状態:** I7-Aの統合検証とI7-B手順を記録。I7-Bのoperator操作は未実施。D8 formal designは **DRAFT**。
+- **状態:** I7-Aの統合検証・I7-B手順に加え、後続のI7-B1/B2 operator実機結果とI7-C修正記録を追記。I7-C修正後のBridge再起動・実機再確認は未実施。D8 formal designは **DRAFT**。
 - **branch/base:** `codex/workflow-d8-i0-design` / `cd74eaa9274de7734b817cdbdd4b76882220446c`
 - **対象:** I0–I6の累積回帰、隔離fixtureの縦断接続、Windows GUI/Bridge実機受入に向けた準備。
-- **実施しなかった操作:** 稼働Bridge/Consoleの停止・再起動、production API呼出し、production definition/run/state/config変更、D7既存runと#245対象runの再実行。
+- **I7-Aで実施しなかった操作:** 稼働Bridge/Consoleの停止・再起動、production API呼出し、production definition/run/state/config変更、D7既存runと#245対象runの再実行。後続のI7-B1/B2はread-only確認とoperatorによる一回の新規pure runとして別記録に追記した。
 
 ## 1. 現環境のread-only確認
 
@@ -89,7 +89,7 @@ Saved definitions entryを加えた親dialogのcompact/regular geometry、既存
 | tasks v2 first / repeat | 22 occurrences / 23,630 B each | 518.830 / 576.570 ms |
 | events v2 page 1 / page 2 | 7 events / 4,498 / 4,568 B | 511.436 / 538.343 ms |
 
-これらは本番transport・稼働Bridge・過去P5計測との同条件比較ではない。I5のtimer starvation、terminal停止、child negative cache、#242関連GET総数の実機評価はI7-Bで行う。
+これらは本番transport・稼働Bridge・過去P5計測との同条件比較ではない。後続I7-BでGUI dogfoodを行い、一覧timeoutと表示不具合を確認した。I7-CでGUI専用summary経路とpaint/list更新を修正したが、修正後の稼働Bridge上でtimer starvation、terminal停止、child negative cache、#242関連GET総数を再確認していない。
 
 ### 静的検査
 
@@ -101,7 +101,7 @@ Saved definitions entryを加えた親dialogのcompact/regular geometry、既存
 - `scripts/check_python_module_size.py --report`: exit 1、49既存baseline violation findingsと2 review notice。D7/I0で記録済みのrepo-wide module-size baselineに属する。`tests/test_workflow_d6_i5c2_production_integration.py`はHEAD indexでも既に72,124 bytesで同じreview-threshold failureがあり、今回のstaged blobは79,640 bytes（+7,516）。新moduleやproduction sourceの新規size violationはない。size policy/baselineは変更せず、関連fixtureの追加を既存integration testに限定した。
 - locale変更なし。最終`git diff --check`と変更Markdownの相対リンク確認はcloseoutで実施する。
 
-## 4. I7-B operator手順（Aでは実行しない）
+## 4. I7-B operator手順（I7-A時点で準備）
 
 I7-Bはoperatorによる通常のConsole/Bridge再起動を一度行う。別プロセスkill、config/venv変更、migrationは不要。実行対象は新しいD8専用定義と専用temp workspaceのみとし、existing D7 recipe/runを再実行しない。
 
@@ -145,14 +145,15 @@ LIMIT 2;
 - 新規root/child definitionsはGUIからvalidate/create/updateされ、revision 1/2のsourceとcontractが保持される。revision 1でのsaved startが確認でき、Graph local renameを含むrevision 2が実行sourceへ混入しない。
 - `{"accepted":true,"seen":2,"verdicts":["NG","OK"]}`をbusiness resultとして確認する。root/childのnative status、receipt、attempt、iteration/eventは別に表示され、完了rootから全node成功を推定しない。
 - HTTP/MCPで同じschema 2 tasksと同一events pageが得られる。既存#245 runのhistorical dataはread-onlyで確認され、欠落journalやpartial coverageを捏造・backfillしない。
-- この一回の結果だけでD8 formal designを承認しない。#245 close可否は実際のv1/v2、tamper、historical reason、HTTP/MCP parityを確認してBで判断する。#221/#242/#243は変更しない。
+- この一回の結果だけでD8 formal designを承認しない。I7-B1/B2の現物確認結果と限界は[D8-I7-B証跡](D8-I7B-live-acceptance-evidence.md)に記録した。#245 close可否はChatGPTのレビュー判断に残す。#221/#242/#243は変更しない。
 
 ## 5. 残件
 
-- **I7-B:** 通常Bridge restart、GUI manual dogfood、専用root/child定義の1回実行、実Bridge上のHTTP/MCP read parity、#245 read-only確認は**未実施**。
-- **I5実測:** hidden/tab visibility、timer starvation、terminal停止、child negative cache、実運用GET数とrefresh待ち時間は実Bridge上で未測定。
+- **I7-B1/B2:** operatorの通常再起動後に#245 historical HTTP v1/v2 read-only確認と、新規pure root/child定義のGUI保存・revision 1 runを実施した。MCP parityとloaded source SHA確認はNOT_RUN/未確認。詳細は[D8-I7-B証跡](D8-I7B-live-acceptance-evidence.md)を参照。
+- **I7-C:** #242一覧遅延のGUI専用summary経路、definition list name更新、definition graph node contrastを限定修正し、readonly local timingとfocused testsを記録した。修正後の通常Bridge再起動・実機GUI再確認は未実施。
+- **I5実測:** timer/terminal/child negative cacheの修正後実機挙動と一覧のpost-restart時間は未確認。
 - **全体suite:** 7件のD8関連failureをfocused回帰で直した後のfull suiteは未再実行。D7既知4 Console failureとstrict DBOS admission conflictは残る。
-- I2-B2はD8から除外し、pickle checkpoint本文を読まない。#245はBまでopen。#221/#242/#243とD7の既存証跡は変更しない。D8 formal designはDRAFTを維持する。
+- I2-B2はD8から除外し、pickle checkpoint本文を読まない。#245はread-only evidenceをChatGPTがレビューするまでopen。#242は部分対応でopen。#221/#243とD7の既存証跡は変更しない。D8 formal designはDRAFTを維持する。
 
 ## 6. 参照
 
@@ -163,3 +164,11 @@ LIMIT 2;
 - [D8 API-to-worker integration test](../../../tests/test_workflow_d6_i5c2_production_integration.py)
 - [Workflow設計README](../README.md)
 - [GitHub Issue #245](https://github.com/weito-crowry/CodexBridge/issues/245)
+- [D8-I7-B実機受入証跡](D8-I7B-live-acceptance-evidence.md)
+- [D8-I7-C一覧性能・GUI修正](D8-I7C-list-performance-and-gui-fixes.md)
+
+## 7. I7-B実施結果とI7-C追記
+
+I7-B1で#245対象のhistorical tasks/eventsをHTTP read-only確認し、version 1/2とも200、`run_integrity_invalid`なし、3 scopes、`partial/workflow_not_confirmed`、journal欠落を確認した。I7-B2ではoperatorが新規pure child/root定義をGUIから保存し、root revision 1を明示選択した一回のrunが成功した。詳細な件数・GUIで観測した問題は[D8-I7-B証跡](D8-I7B-live-acceptance-evidence.md)を参照する。
+
+I7-CでConsole専用unverified summary経路とdefinition/graph表示修正を追加した。修正後codeを稼働Bridgeへ反映していないため、post-fix実機性能・GUI確認は未実施である。性能計測方法、before/after、test結果は[D8-I7-C記録](D8-I7C-list-performance-and-gui-fixes.md)を参照する。MCP permissionsがなかったため実機MCP parityはNOT_RUN、loaded source SHAは未確認。#245はChatGPTレビューまでopen、#242は部分対応でopen、#221/#243とD7証跡は変更しない。

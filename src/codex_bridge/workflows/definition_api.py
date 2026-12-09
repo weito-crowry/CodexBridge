@@ -105,6 +105,35 @@ def create_workflow_definition_routes(
         except Exception:
             return _internal_error()
 
+    async def list_definition_summaries(request: Request) -> Response:
+        forbidden = authorize_request(request)
+        if forbidden is not None:
+            return forbidden
+        if repository is None:
+            return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
+        try:
+            query = _strict_query(request, {"limit", "cursor"})
+            limit = _parse_positive_query_integer(query.get("limit", "50"), maximum=100)
+            summaries, next_cursor = await asyncio.to_thread(
+                _list_definition_gui_summaries,
+                repository,
+                limit,
+                query.get("cursor"),
+                enable_d6=enable_d6,
+            )
+            return _bounded_json_response(
+                {
+                    "definitions": list(summaries),
+                    "limit": limit,
+                    "next_cursor": next_cursor,
+                    "projection": "unverified_summary",
+                }
+            )
+        except DefinitionError as error:
+            return _definition_error(error)
+        except Exception:
+            return _internal_error()
+
     async def create_definition(request: Request) -> Response:
         forbidden = authorize_request(request)
         if forbidden is not None:
@@ -422,6 +451,11 @@ def create_workflow_definition_routes(
     # Keep the static validation path ahead of the dynamic definition ID route.
     return [
         Route("/ui-api/control/workflow-definitions", list_definitions, methods=["GET"]),
+        Route(
+            "/ui-api/control/workflow-definitions-summary",
+            list_definition_summaries,
+            methods=["GET"],
+        ),
         Route("/ui-api/control/workflow-definitions", create_definition, methods=["POST"]),
         Route(
             "/ui-api/control/workflow-definitions/validate",
@@ -488,6 +522,34 @@ def _list_definition_page(
     if enable_d6 and _supports_d6(repository) and callable(list_d6):
         return cast(Callable[[int, str | None], DefinitionPage], list_d6)(limit, cursor)
     return repository.list(limit, cursor)
+
+
+def _list_definition_gui_summaries(
+    repository: WorkflowDefinitionRepository,
+    limit: int,
+    cursor: str | None,
+    *,
+    enable_d6: bool,
+) -> tuple[tuple[dict[str, object], ...], str | None]:
+    summary_getter = getattr(repository, "list_gui_summaries", None)
+    if enable_d6 and _supports_d6(repository) and callable(summary_getter):
+        typed_summary_getter = cast(
+            Callable[
+                [int, str | None],
+                tuple[tuple[dict[str, object], ...], str | None],
+            ],
+            summary_getter,
+        )
+        return typed_summary_getter(limit, cursor)
+    page = _list_definition_page(repository, limit, cursor, enable_d6=enable_d6)
+    summaries = tuple(
+        {
+            **_summary_json(item),
+            "verification_status": "verified",
+        }
+        for item in page.items
+    )
+    return summaries, page.next_cursor
 
 
 def _get_definition_revision(

@@ -209,6 +209,41 @@ def test_definitions_controller_manual_paging_deduplicates_and_loads_exact_detai
     assert window._ready
 
 
+def test_controller_accepts_unverified_summary_then_marks_latest_detail(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000008"
+    client.succeed(
+        client.calls[-1],
+        200,
+        {
+            "definitions": [
+                {
+                    "definition_id": definition_id,
+                    "latest_revision": 2,
+                    "document_name": "Fast list name",
+                    "created_at": "2026-12-01T00:00:00+00:00",
+                    "updated_at": "2026-12-02T00:00:00+00:00",
+                    "verification_status": "unverified",
+                }
+            ],
+            "next_cursor": None,
+        },
+    )
+    row_item = controller.dialog._item_for_definition(definition_id)
+    assert row_item is not None and "Summary not freshly verified" in row_item.text()
+    detail_call = client.calls[-1]
+    detail = _detail(definition_id, 2)
+    detail["document_name"] = "Verified latest name"
+    client.succeed(detail_call, 200, detail)
+
+    row_item = controller.dialog._item_for_definition(definition_id)
+    assert controller._definition_rows[definition_id]["verification_status"] == "revision_verified"
+    assert row_item is not None and "Verified latest name" in row_item.text()
+    assert row_item is not None and "Latest revision verified" in row_item.text()
+
+
 def test_definitions_controller_create_unknown_retries_same_frozen_body_then_reloads(
     managed_controller: Any,
 ) -> None:
@@ -250,9 +285,42 @@ def test_definitions_controller_create_unknown_retries_same_frozen_body_then_rel
     detail_call = client.calls[-1]
     assert detail_call[0] == "detail"
     assert detail_call[3] == (created_id, 1)
-    client.succeed(detail_call, 200, _detail(created_id, 1, source))
+    saved_detail = _detail(created_id, 1, source)
+    saved_detail["document_name"] = "exact saved text"
+    client.succeed(detail_call, 200, saved_detail)
     assert controller.dialog.current_definition_id == created_id
+    saved_row = controller._definition_rows[created_id]
+    assert saved_row["document_name"] == "exact saved text"
+    item = controller.dialog._item_for_definition(created_id)
+    assert item is not None and "exact saved text" in item.text()
+    assert len([call for call in client.calls if call[0] == "list"]) == 1
     assert len([call for call in client.calls if call[0] == "create"]) == 2
+
+
+def test_historical_detail_does_not_replace_latest_list_name(managed_controller: Any) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000007"
+    client.succeed(
+        client.calls[-1],
+        200,
+        {"definitions": [_summary(definition_id, 3)], "next_cursor": None},
+    )
+    latest_detail = client.calls[-1]
+    latest_payload = _detail(definition_id, 3)
+    latest_payload["document_name"] = "Current name"
+    client.succeed(latest_detail, 200, latest_payload)
+
+    controller.dialog.revision_spin.setValue(2)
+    historical_detail = client.calls[-1]
+    assert historical_detail[0] == "detail"
+    historical_payload = _detail(definition_id, 2)
+    historical_payload["document_name"] = "Old name"
+    client.succeed(historical_detail, 200, historical_payload)
+
+    assert controller.dialog.selected_revision == 2
+    assert controller._definition_rows[definition_id]["document_name"] == "Current name"
+    item = controller.dialog._item_for_definition(definition_id)
+    assert item is not None and "Current name" in item.text()
 
 
 def test_definitions_controller_update_conflict_keeps_draft_and_etag(

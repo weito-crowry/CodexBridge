@@ -109,7 +109,11 @@ def _format_workflow_row(row: Mapping[str, object]) -> tuple[str, str] | None:
     text = tr(
         "{p0} · {p1} · started {p2} · updated {p3}",
         p0=short_id,
-        p1=workflow_status_label(row.get("status")),
+        p1=(
+            tr("Status not verified")
+            if row.get("status_verified") is False
+            else workflow_status_label(row.get("status"))
+        ),
         p2=_display_identifier(row.get("created_at")),
         p3=_display_identifier(row.get("updated_at")),
     )

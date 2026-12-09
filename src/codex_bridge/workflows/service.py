@@ -239,6 +239,18 @@ class WorkflowSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkflowListSummary:
+    """GUI-only request-ledger identity with deliberately unverified status."""
+
+    workflow_id: str
+    run_id: str
+    status: str
+    created_at: str
+    updated_at: str
+    status_verified: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class _StrictRunMetadata:
     run_format_version: int | None = None
     contract_version: int | None = None
@@ -1837,6 +1849,17 @@ class WorkflowService:
         except (OSError, sqlite3.Error, ValueError):
             raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
 
+    async def list_workflow_summaries(self, *, limit: int = 50) -> list[WorkflowListSummary]:
+        """Read compact GUI list headers without treating ledger status as authority."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise WorkflowRequestError("workflow list limit must be between 1 and 100")
+        try:
+            return await asyncio.to_thread(_list_workflow_summaries, self._state_root, limit)
+        except WorkflowServiceUnavailable:
+            raise
+        except (OSError, sqlite3.Error, ValueError):
+            raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
+
     async def get_workflow(self, workflow_id: str) -> WorkflowSnapshot:
         normalized = _normalize_workflow_id(workflow_id)
         try:
@@ -3054,6 +3077,40 @@ def _list_workflows(
             )
         )
     return snapshots
+
+
+def _list_workflow_summaries(
+    state_root: Path,
+    limit: int,
+) -> list[WorkflowListSummary]:
+    root = _ensure_state_root(state_root, create=False)
+    if root is None:
+        return []
+    database = root / "requests.sqlite"
+    if database.is_symlink():
+        raise WorkflowServiceUnavailable("workflow request ledger is invalid")
+    if not database.exists():
+        return []
+    connection = _connect_read(database)
+    try:
+        rows = connection.execute(
+            "SELECT client_request_id, workflow_id, run_id, request_digest, state, "
+            "created_at, updated_at FROM workflow_requests "
+            "ORDER BY created_at DESC, workflow_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    finally:
+        connection.close()
+    return [
+        WorkflowListSummary(
+            workflow_id=row.workflow_id,
+            run_id=row.run_id,
+            status="unknown",
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+        for row in (_row_from_sql(raw) for raw in rows)
+    ]
 
 
 def _reserve_request(

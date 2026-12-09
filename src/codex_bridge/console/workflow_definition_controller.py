@@ -799,12 +799,11 @@ class WorkflowDefinitionController(QObject):
 
     def _apply_detail_response(self, request: _DefinitionRequest, payload: object) -> None:
         if request.definition_id is None or not isinstance(payload, Mapping):
-            self._dialog.set_status(workflow_definition_error_message("invalid_response"))
-            self._dialog.restore_revision_selector()
+            self._set_detail_response_failure("invalid_response")
             return
         row = self._definition_rows.get(request.definition_id)
         if row is None:
-            self._dialog.set_status(workflow_definition_error_message("invalid_response"))
+            self._set_detail_response_failure("invalid_response")
             return
         latest = (
             request.latest_revision
@@ -812,12 +811,12 @@ class WorkflowDefinitionController(QObject):
             else row.get("latest_revision")
         )
         if type(latest) is not int:
-            self._dialog.set_status(workflow_definition_error_message("invalid_response"))
+            self._set_detail_response_failure("invalid_response")
             return
         revision = payload.get("revision")
         if request.revision is None:
             if type(revision) is not int or revision < latest:
-                self._dialog.set_status(workflow_definition_error_message("invalid_response"))
+                self._set_detail_response_failure("invalid_response")
                 return
             selected = revision
             latest = revision
@@ -831,15 +830,31 @@ class WorkflowDefinitionController(QObject):
             latest_revision=latest,
             selected_revision=selected,
         ):
-            self._dialog.set_status(workflow_definition_error_message("invalid_response"))
-            self._dialog.restore_revision_selector()
+            self._set_detail_response_failure("invalid_response")
             return
+        if selected == latest:
+            document_name = payload.get("document_name")
+            if isinstance(document_name, str) and len(document_name) <= 256:
+                row["document_name"] = document_name
+                row["latest_revision"] = latest
+                row["verification_status"] = "revision_verified"
+                self._definition_rows[request.definition_id] = row
+                self._dialog.set_definition_rows([row], self._next_cursor, append=True)
         self._dialog.select_list_definition(request.definition_id)
         self._selected_definition_id = request.definition_id
-        self._dialog.set_status(tr("Saved revision loaded"))
+        saved_after_mutation = self._reload_after_save
+        self._reload_after_save = False
+        self._dialog.set_status(
+            tr("Definition saved") if saved_after_mutation else tr("Saved revision loaded")
+        )
+
+    def _set_detail_response_failure(self, code: str) -> None:
         if self._reload_after_save:
             self._reload_after_save = False
-            self.refresh()
+            self._dialog.set_status(tr("Definition saved; revision details could not be loaded"))
+        else:
+            self._dialog.set_status(workflow_definition_error_message(code))
+        self._dialog.restore_revision_selector()
 
     def _apply_mutation_response(
         self, request: _DefinitionRequest, status_code: int, payload: object
@@ -865,11 +880,12 @@ class WorkflowDefinitionController(QObject):
             return
         self._pending_mutation = None
         self._dialog.clear_mutation_state()
-        self._dialog.set_status(tr("Definition saved; reloading the saved revision…"))
+        self._dialog.set_status(tr("Definition saved; loading the saved revision…"))
         self._definition_rows[definition_id] = {
             **self._definition_rows.get(definition_id, {}),
             "definition_id": definition_id,
             "latest_revision": revision,
+            "verification_status": "unverified",
         }
         self._dialog.set_definition_rows(
             [self._definition_rows[definition_id]], self._next_cursor, append=True
@@ -976,12 +992,11 @@ class WorkflowDefinitionController(QObject):
         else:
             if request.kind == "detail":
                 self._dialog.set_definition_busy(False)
-            self._dialog.set_status(workflow_definition_error_message(code))
-            if request.kind == "detail":
-                self._dialog.restore_revision_selector()
-            if self._reload_after_save:
+                self._set_detail_response_failure(code)
+            else:
+                self._dialog.set_status(workflow_definition_error_message(code))
+            if self._reload_after_save and request.kind != "detail":
                 self._reload_after_save = False
-                self.refresh()
 
     def _mark_mutation_unknown(self, request: _DefinitionRequest) -> None:
         self._pending_mutation = request
@@ -1046,6 +1061,24 @@ class WorkflowDefinitionController(QObject):
     def _valid_summary(self, row: Mapping[str, object]) -> bool:
         definition_id = row.get("definition_id")
         latest = row.get("latest_revision")
+        verification_status = row.get("verification_status", "verified")
+        if verification_status == "unverified" or verification_status == "revision_verified":
+            name = row.get("document_name")
+            created_at = row.get("created_at")
+            updated_at = row.get("updated_at")
+            return (
+                isinstance(definition_id, str)
+                and _SAFE_ID.fullmatch(definition_id) is not None
+                and type(latest) is int
+                and latest >= 1
+                and (name is None or (isinstance(name, str) and len(name) <= 256))
+                and isinstance(created_at, str)
+                and len(created_at) <= 64
+                and isinstance(updated_at, str)
+                and len(updated_at) <= 64
+            )
+        if verification_status != "verified":
+            return False
         etag = row.get("etag")
         name = row.get("document_name")
         updated_at = row.get("updated_at")

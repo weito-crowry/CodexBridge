@@ -10,6 +10,8 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QTextCharFormat,
+    QTextCursor,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
@@ -127,6 +129,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.model: WorkflowDefinitionGraph | None = None
+        self._scene_text_items: list[QGraphicsTextItem] = []
         self.current_scope_pointer = "/do"
         self._read_only = True
         self._stale = False
@@ -326,6 +329,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
 
     def _rebuild(self) -> None:
         self.graph_scene.clear()
+        self._scene_text_items.clear()
         self.property_list.clear()
         self.branch_list.clear()
         self.property_editor.clear()
@@ -383,11 +387,19 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 label += tr("\n{p0} child tasks", p0=child_count)
             if node.call_target is not None:
                 label += f"\n{node.call_target}"
-            text = QGraphicsTextItem(label, rect)
+            text = QGraphicsTextItem(rect)
+            text.setPlainText(label)
             text.setTextWidth(width - 16)
-            text.setDefaultTextColor(QColor("#172a3b"))
+            node_text_color = QColor("#172a3b")
+            text.setDefaultTextColor(node_text_color)
+            cursor = QTextCursor(text.document())
+            cursor.select(QTextCursor.SelectionType.Document)
+            text_format = QTextCharFormat()
+            text_format.setForeground(node_text_color)
+            cursor.mergeCharFormat(text_format)
             text.setPos(8, 7)
             text.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self._scene_text_items.append(text)
             items[node.pointer] = rect
             self.graph_scene.addItem(rect)
 
@@ -419,9 +431,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 items[entry_id] = entry_marker
                 items[exit_id] = exit_marker
                 entry_label = self.graph_scene.addText(tr("Entry"))
+                self._scene_text_items.append(entry_label)
                 entry_label.setPos(entry_marker.x() - 4, entry_marker.y() - 19)
                 entry_label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
                 exit_label = self.graph_scene.addText(tr("Exit"))
+                self._scene_text_items.append(exit_label)
                 exit_label.setPos(exit_marker.x() - 2, exit_marker.y() - 19)
                 exit_label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
@@ -448,10 +462,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.graph_scene.addItem(edge_item)
             if edge.label:
                 label_item = self.graph_scene.addText(edge.label)
+                self._scene_text_items.append(label_item)
                 label_item.setDefaultTextColor(color)
                 label_item.setPos((start.x() + end.x()) / 2, (start.y() + end.y()) / 2 - 16)
         if not items:
-            self.graph_scene.addText(tr("This scope has no recognized tasks"))
+            empty_label = self.graph_scene.addText(tr("This scope has no recognized tasks"))
+            self._scene_text_items.append(empty_label)
         self.graph_scene.setSceneRect(
             self.graph_scene.itemsBoundingRect().adjusted(-25, -25, 25, 25)
         )

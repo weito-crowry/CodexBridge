@@ -276,6 +276,43 @@ async def test_workflow_post_returns_durable_run_and_status_is_redacted(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_gui_workflow_summary_is_read_only_and_does_not_inspect_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _manager, workspace = _app(tmp_path)
+    headers = {"authorization": f"Bearer {_TOKEN}"}
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        accepted = await client.post(_PATH, headers=headers, json=_valid_payload(workspace))
+        assert accepted.status_code == 202
+        full_list = await client.get(_PATH, headers=headers)
+        assert full_list.status_code == 200
+
+        from codex_bridge.workflows import service as service_module
+
+        def unexpected_inspection(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("summary list must not inspect mutable run state")
+
+        monkeypatch.setattr(service_module, "_inspect_run", unexpected_inspection)
+        summary = await client.get(_PATH + "-summary?limit=1", headers=headers)
+        unauthorized = await client.get(_PATH + "-summary?limit=1")
+
+    assert summary.status_code == 200
+    assert summary.json()["projection"] == "unverified_summary"
+    assert len(summary.json()["workflows"]) == 1
+    row = summary.json()["workflows"][0]
+    assert row["workflow_id"] == accepted.json()["workflow_id"]
+    assert row["run_id"] == accepted.json()["run_id"]
+    assert row["status"] == "unknown"
+    assert row["status_verified"] is False
+    assert unauthorized.status_code == 403
+    for response in (summary, unauthorized):
+        assert _TOKEN not in response.text
+        assert str(workspace) not in response.text
+        assert _workflow_yaml() not in response.text
+
+
+@pytest.mark.asyncio
 async def test_workflow_http_api_accepts_two_runs_and_returns_409_for_third(
     tmp_path: Path,
 ) -> None:

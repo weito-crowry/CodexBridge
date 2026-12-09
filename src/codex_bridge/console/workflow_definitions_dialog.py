@@ -350,12 +350,18 @@ class WorkflowDefinitionsDialog(QDialog):
             name = row.get("document_name")
             latest = row.get("latest_revision")
             updated = row.get("updated_at")
+            verification_status = row.get("verification_status")
+            identity_text = definition_id
+            if verification_status == "unverified":
+                identity_text += f"\n{tr('Summary not freshly verified')}"
+            elif verification_status == "revision_verified":
+                identity_text += f"\n{tr('Latest revision verified')}"
             item_text = tr(
                 "{p0} · revision {p1} · updated {p2}\n{p3}",
                 p0=name if isinstance(name, str) else tr("Unnamed definition"),
                 p1=latest if type(latest) is int else "?",
                 p2=updated if isinstance(updated, str) else tr("Not available"),
-                p3=definition_id,
+                p3=identity_text,
             )
             existing_item = self._item_for_definition(definition_id)
             if existing_item is not None:

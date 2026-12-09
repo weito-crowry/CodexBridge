@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QTextCursor
+from PySide6.QtWidgets import QApplication, QGraphicsTextItem, QMessageBox
 
 from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
 
@@ -69,6 +70,53 @@ def test_add_node_is_one_undoable_source_preserving_edit() -> None:
     dialog.yaml_editor.redo()
     assert dialog.yaml_editor.toPlainText() == changed
     dialog.force_close()
+
+
+def test_graph_node_label_is_retained_and_readable_in_light_and_dark_themes() -> None:
+    app = _app()
+    prior_palette = app.palette()
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\ndo:\n  - sample: {set: {value: 1}}\n"
+    )
+    dialog = _load_editable_graph(source)
+    node = dialog.graph_widget.node_items["/do/0/sample"]
+    labels = [item for item in node.childItems() if isinstance(item, QGraphicsTextItem)]
+    assert len(labels) == 1
+    label = labels[0]
+    try:
+        cursor = QTextCursor(label.document())
+        cursor.select(QTextCursor.SelectionType.Document)
+        assert cursor.charFormat().foreground().color().name() == "#172a3b"
+
+        for window_color, palette_text in (("#202124", "#ffffff"), ("#ffffff", "#101010")):
+            palette = QPalette(prior_palette)
+            palette.setColor(QPalette.ColorRole.Window, QColor(window_color))
+            palette.setColor(QPalette.ColorRole.Text, QColor(palette_text))
+            app.setPalette(palette)
+            image = QImage(240, 96, QImage.Format.Format_ARGB32)
+            image.fill(QColor("#ffffff"))
+            painter = QPainter(image)
+            dialog.graph_widget.graph_scene.render(
+                painter,
+                QRectF(0, 0, 240, 96),
+                node.sceneBoundingRect(),
+            )
+            painter.end()
+            dark_pixels = sum(
+                1
+                for y in range(8, 68)
+                for x in range(8, 210)
+                if (
+                    image.pixelColor(x, y).red() < 100
+                    and image.pixelColor(x, y).green() < 100
+                    and image.pixelColor(x, y).blue() < 130
+                )
+            )
+            assert dark_pixels >= 8
+    finally:
+        dialog.force_close()
+        app.setPalette(prior_palette)
 
 
 def test_rename_dispatch_updates_explicit_reference_and_rejects_stale_source() -> None:

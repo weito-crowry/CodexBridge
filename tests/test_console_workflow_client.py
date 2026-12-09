@@ -118,7 +118,9 @@ def test_workflow_client_authenticates_and_accepts_only_expected_success_status(
 
     assert client.get_control_workflows("safe-token", key="list")
     request = manager.requests[0]
-    assert request.url().toString() == ("http://127.0.0.1:8001/ui-api/control/workflows?limit=50")
+    assert request.url().toString() == (
+        "http://127.0.0.1:8001/ui-api/control/workflows-summary?limit=50"
+    )
     assert bytes(request.rawHeader("Authorization")) == b"Bearer safe-token"
     assert bytes(request.rawHeader("Accept")) == b"application/json"
     assert reply.error() == QNetworkReply.NetworkError.NoError.value
@@ -451,7 +453,7 @@ def test_workflow_definition_client_lists_reads_revision_and_validates() -> None
         manager.requests[0]
         .url()
         .toString()
-        .endswith("/workflow-definitions?limit=50&cursor=v1:cursor")
+        .endswith("/workflow-definitions-summary?limit=50&cursor=v1:cursor")
     )
     assert manager.requests[1].url().toString().endswith(f"/workflow-definitions/{definition_id}")
     assert (

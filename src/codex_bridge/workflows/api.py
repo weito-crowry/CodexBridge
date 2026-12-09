@@ -145,6 +145,39 @@ def create_workflow_routes(
         except Exception:
             return JSONResponse({"error": "internal_error"}, status_code=500)
 
+    async def list_workflow_summaries(request: Request) -> Response:
+        """Fast GUI-only header list; status remains explicitly unverified."""
+        forbidden = _authorization_error(request, token, ui_port, authorize)
+        if forbidden is not None:
+            return forbidden
+        try:
+            limit = _parse_limit(request)
+            summaries = await service.list_workflow_summaries(limit=limit)
+            return JSONResponse(
+                {
+                    "workflows": [
+                        {
+                            "workflow_id": summary.workflow_id,
+                            "run_id": summary.run_id,
+                            "status": "unknown",
+                            "created_at": summary.created_at,
+                            "updated_at": summary.updated_at,
+                            "status_verified": False,
+                        }
+                        for summary in summaries
+                    ],
+                    "limit": limit,
+                    "truncated": len(summaries) == limit,
+                    "projection": "unverified_summary",
+                }
+            )
+        except WorkflowRequestError:
+            return JSONResponse({"error": "invalid_limit"}, status_code=400)
+        except WorkflowServiceUnavailable:
+            return JSONResponse({"error": "workflow_service_unavailable"}, status_code=503)
+        except Exception:
+            return JSONResponse({"error": "internal_error"}, status_code=500)
+
     async def workflow_detail(request: Request) -> Response:
         forbidden = _authorization_error(request, token, ui_port, authorize)
         if forbidden is not None:
@@ -375,6 +408,11 @@ def create_workflow_routes(
     return [
         Route("/ui-api/control/workflows", start, methods=["POST"]),
         Route("/ui-api/control/workflows", list_workflows, methods=["GET"]),
+        Route(
+            "/ui-api/control/workflows-summary",
+            list_workflow_summaries,
+            methods=["GET"],
+        ),
         Route(
             "/ui-api/control/workflows/{workflow_id}/tasks",
             workflow_tasks,
