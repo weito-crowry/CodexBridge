@@ -574,6 +574,58 @@ def test_workflow_controller_negotiates_v2_and_requests_exact_child_revision_gra
     controller.shutdown()
 
 
+def test_workflow_controller_does_not_request_a_saved_definition_graph_for_root_scope(
+    managed_controller: ControllerFactory,
+) -> None:
+    _window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-one"))
+    client.succeed(client.calls[-1], 200, _detail("workflow-one"))
+    controller.dialog.result_tabs.setCurrentIndex(1)
+    tasks_call = client.calls[-1]
+    assert tasks_call[0] == "tasks"
+    client.succeed(tasks_call, 200, _schema2_graph_snapshot())
+
+    events_call = client.calls[-1]
+    assert events_call[0] == "task_events"
+    client.succeed(events_call, 200, _schema2_empty_events())
+
+    assert not any(call[0] == "child_graph" for call in client.calls)
+    controller.shutdown()
+
+
+def test_workflow_controller_negative_caches_child_graph_and_retries_after_scope_change(
+    managed_controller: ControllerFactory,
+) -> None:
+    _window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-one"))
+    client.succeed(client.calls[-1], 200, _detail("workflow-one"))
+    controller.dialog.result_tabs.setCurrentIndex(1)
+    tasks_call = client.calls[-1]
+    client.succeed(tasks_call, 200, _schema2_graph_snapshot())
+    events_call = client.calls[-1]
+    assert events_call[0] == "task_events"
+
+    scope_tree = controller.dialog.graph_v2_widget.scope_tree
+    root_item = scope_tree.topLevelItem(0).child(0)
+    child_item = root_item.child(0)
+    scope_tree.setCurrentItem(child_item)
+    client.succeed(events_call, 200, _schema2_empty_events())
+    failed_graph_call = client.calls[-1]
+    assert failed_graph_call[0] == "child_graph"
+    client.fail(failed_graph_call, 503, "workflow_service_unavailable")
+
+    retry_events_call = client.calls[-1]
+    assert retry_events_call[0] == "task_events"
+    client.succeed(retry_events_call, 200, _schema2_empty_events())
+    assert [call for call in client.calls if call[0] == "child_graph"] == [failed_graph_call]
+
+    scope_tree.setCurrentItem(root_item)
+    scope_tree.setCurrentItem(child_item)
+    assert client.calls[-1][0] == "child_graph"
+    assert len([call for call in client.calls if call[0] == "child_graph"]) == 2
+    controller.shutdown()
+
+
 def test_workflow_controller_only_falls_back_for_explicit_unknown_projection_query(
     managed_controller: ControllerFactory,
 ) -> None:
@@ -590,6 +642,29 @@ def test_workflow_controller_only_falls_back_for_explicit_unknown_projection_que
     client.succeed(fallback_tasks, 200, _graph_snapshot())
     assert client.calls[-1][0] == "task_events"
     assert client.projection_versions[client.calls[-1][1]] == 1
+    controller.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(403, "forbidden"), (0, "timeout")],
+)
+def test_workflow_controller_does_not_fallback_for_authorization_or_timeout(
+    managed_controller: ControllerFactory, status: int, code: str
+) -> None:
+    _window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-one"))
+    client.succeed(client.calls[-1], 200, _detail("workflow-one"))
+    controller.dialog.result_tabs.setCurrentIndex(1)
+    tasks_call = client.calls[-1]
+    assert tasks_call[0] == "tasks"
+    client.fail(tasks_call, status, code)
+
+    assert not any(
+        client.projection_versions.get(call[1]) == 1
+        for call in client.calls
+        if call[0] in {"tasks", "task_events"}
+    )
     controller.shutdown()
 
 

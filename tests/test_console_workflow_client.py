@@ -152,6 +152,94 @@ def test_workflow_execution_reads_negotiate_schema_two_without_changing_v1_urls(
     )
 
 
+@pytest.mark.parametrize(
+    ("kind", "network_error"),
+    [
+        ("tasks", QNetworkReply.NetworkError.ContentAccessDenied.value),
+        ("events", QNetworkReply.NetworkError.ProtocolInvalidOperationError.value),
+    ],
+)
+def test_workflow_v2_maps_qt_http_error_status_for_unknown_projection_query(
+    kind: str, network_error: int
+) -> None:
+    _app()
+    reply = FakeReply(b'{"error":"invalid_query"}', 400, network_error)
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    if kind == "tasks":
+        assert client.get_control_workflow_tasks(
+            "workflow-1", "safe-token", key="v2", projection_version=2
+        )
+    else:
+        assert client.get_control_workflow_task_events(
+            "workflow-1",
+            "safe-token",
+            key="v2",
+            projection_version=2,
+        )
+    reply.finished.emit()
+
+    assert failures == [("v2", 400, "invalid_query")]
+
+
+@pytest.mark.parametrize(
+    ("kind", "status", "network_error", "body", "expected"),
+    [
+        (
+            "tasks",
+            403,
+            QNetworkReply.NetworkError.ContentAccessDenied.value,
+            b'{"error":"forbidden"}',
+            "forbidden",
+        ),
+        (
+            "events",
+            0,
+            QNetworkReply.NetworkError.TimeoutError.value,
+            b"",
+            "timeout",
+        ),
+    ],
+)
+def test_workflow_v2_does_not_hide_authorization_or_timeout_as_http_query_error(
+    kind: str, status: int, network_error: int, body: bytes, expected: str
+) -> None:
+    _app()
+    reply = FakeReply(body, status, network_error)
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    if kind == "tasks":
+        assert client.get_control_workflow_tasks(
+            "workflow-1", "safe-token", key="v2", projection_version=2
+        )
+    else:
+        assert client.get_control_workflow_task_events(
+            "workflow-1", "safe-token", key="v2", projection_version=2
+        )
+    reply.finished.emit()
+
+    assert failures == [("v2", status, expected)]
+
+
+def test_workflow_v1_keeps_existing_http_network_error_mapping() -> None:
+    _app()
+    reply = FakeReply(
+        b'{"error":"invalid_query"}', 400, QNetworkReply.NetworkError.ContentAccessDenied.value
+    )
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert client.get_control_workflow_tasks("workflow-1", "safe-token", key="v1")
+    reply.finished.emit()
+
+    assert failures == [("v1", 400, "network_error")]
+
+
 @pytest.mark.parametrize("version", [True, False, 0, 3, "2"])
 def test_workflow_execution_reads_reject_invalid_projection_version(version: object) -> None:
     _app()

@@ -27,10 +27,12 @@ from .definitions import (
     DefinitionInvalid,
     DefinitionMutationConflict,
     DefinitionNotFound,
+    DefinitionPage,
     DefinitionPreconditionFailed,
     DefinitionRepositoryUnavailable,
     DefinitionRevision,
     DefinitionSummary,
+    DefinitionValidation,
     WorkflowContractInvalid,
     WorkflowContractRequired,
     WorkflowContractUnavailable,
@@ -82,12 +84,13 @@ def create_workflow_definition_routes(
             query = _strict_query(request, {"limit", "cursor"})
             limit = _parse_positive_query_integer(query.get("limit", "50"), maximum=100)
             cursor = query.get("cursor")
-            list_method = (
-                getattr(repository, "list_d6", repository.list)
-                if enable_d6 and _supports_d6(repository)
-                else repository.list
+            page = await asyncio.to_thread(
+                _list_definition_page,
+                repository,
+                limit,
+                cursor,
+                enable_d6=enable_d6,
             )
-            page = await asyncio.to_thread(list_method, limit, cursor)
             return _bounded_json_response(
                 {
                     "definitions": [
@@ -113,41 +116,14 @@ def create_workflow_definition_routes(
             mutation_request_id, source_yaml, profile, contract_value = _mutation_fields(
                 payload, allow_contract=True
             )
-            if enable_d6 and _source_contains_d6_call(source_yaml):
-                if contract_value is CONTRACT_MISSING or contract_value is None:
-                    raise WorkflowContractRequired("D6 definitions require a strict contract")
-                if not _supports_d6(repository):
-                    raise WorkflowContractUnavailable(
-                        "D6 workflow definition storage is unavailable"
-                    )
-                created = await asyncio.to_thread(
-                    cast(Any, repository).create_d6,
-                    mutation_request_id=mutation_request_id,
-                    source_yaml=source_yaml,
-                    max_live_codex_jobs=profile,
-                    contract=contract_value,
-                )
-                return _bounded_json_response(
-                    _revision_metadata(created, include_contract=True),
-                    status_code=201,
-                    etag=created.etag,
-                )
-            create_kwargs: dict[str, Any] = {}
-            if contract_value is not CONTRACT_MISSING:
-                if not _supports_contracts(repository):
-                    compile_definition_contract(contract_value)
-                    raise WorkflowContractUnavailable(
-                        "workflow contract storage is unavailable"
-                    ) from None
-                if contract_value is None:
-                    compile_definition_contract(contract_value)
-                create_kwargs["contract"] = contract_value
             created = await asyncio.to_thread(
-                repository.create,
+                _create_definition_revision,
+                repository,
                 mutation_request_id=mutation_request_id,
                 source_yaml=source_yaml,
                 max_live_codex_jobs=profile,
-                **create_kwargs,
+                contract=contract_value,
+                enable_d6=enable_d6,
             )
             return _bounded_json_response(
                 _revision_metadata(created, include_contract=True),
@@ -182,27 +158,14 @@ def create_workflow_definition_routes(
                 payload.get("source_yaml"), payload.get("max_live_codex_jobs")
             )
             contract_value = payload["contract"] if "contract" in payload else CONTRACT_MISSING
-            if enable_d6 and _source_contains_d6_call(source_yaml):
-                if contract_value is CONTRACT_MISSING or contract_value is None:
-                    raise WorkflowContractRequired("D6 definitions require a strict contract")
-                if not _supports_d6(repository):
-                    raise WorkflowContractUnavailable(
-                        "D6 workflow definition validation is unavailable"
-                    )
-                validation = await asyncio.to_thread(
-                    cast(Any, repository).validate_d6,
-                    source_yaml,
-                    profile,
-                    contract=contract_value,
-                )
-            else:
-                validation = await asyncio.to_thread(
-                    validate_definition_source,
-                    repository,
-                    source_yaml,
-                    profile,
-                    contract=contract_value,
-                )
+            validation = await asyncio.to_thread(
+                _validate_definition_revision,
+                repository,
+                source_yaml,
+                profile,
+                contract=contract_value,
+                enable_d6=enable_d6,
+            )
             validation_json = {
                 "valid": True,
                 "source_sha256": validation.source_sha256,
@@ -312,8 +275,12 @@ def create_workflow_definition_routes(
             return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
         try:
             _strict_query(request, set())
-            get_method = _definition_getter(repository, enable_d6)
-            revision = await asyncio.to_thread(get_method, request.path_params["definition_id"])
+            revision = await asyncio.to_thread(
+                _get_definition_revision,
+                repository,
+                request.path_params["definition_id"],
+                enable_d6=enable_d6,
+            )
             return _bounded_json_response(
                 _revision_detail_json(revision, include_contract=True), etag=revision.etag
             )
@@ -331,11 +298,12 @@ def create_workflow_definition_routes(
         try:
             _strict_query(request, set())
             revision_number = _parse_path_revision(request.path_params["revision"])
-            get_method = _definition_getter(repository, enable_d6)
             revision = await asyncio.to_thread(
-                get_method,
+                _get_definition_revision,
+                repository,
                 request.path_params["definition_id"],
                 revision_number,
+                enable_d6=enable_d6,
             )
             return _bounded_json_response(
                 _revision_detail_json(revision, include_contract=True), etag=revision.etag
@@ -379,43 +347,26 @@ def create_workflow_definition_routes(
                     raise DefinitionPreconditionFailed(
                         "workflow definition revision precondition failed"
                     )
-                original = _definition_getter(repository, enable_d6)(
-                    definition_id, expected_revision
+                original = _get_definition_revision(
+                    repository,
+                    definition_id,
+                    expected_revision,
+                    enable_d6=enable_d6,
                 )
                 if original.etag != etag:
                     raise DefinitionPreconditionFailed(
                         "workflow definition revision precondition failed"
                     )
-                update_kwargs: dict[str, Any] = {}
-                if contract_value is not CONTRACT_MISSING:
-                    if contract_value is None and _supports_contracts(repository):
-                        update_kwargs["contract"] = None
-                    else:
-                        if not _supports_contracts(repository):
-                            compile_definition_contract(contract_value)
-                            raise WorkflowContractUnavailable(
-                                "workflow contract storage is unavailable"
-                            ) from None
-                        update_kwargs["contract"] = contract_value
-                update_method = repository.update
-                update_d6 = enable_d6 and (
-                    _source_contains_d6_call(source_yaml) or _revision_contains_d6_call(original)
-                )
-                if update_d6:
-                    if contract_value is CONTRACT_MISSING or contract_value is None:
-                        raise WorkflowContractRequired("D6 definitions require a strict contract")
-                    if not _supports_d6(repository):
-                        raise WorkflowContractUnavailable(
-                            "D6 workflow definition storage is unavailable"
-                        )
-                    update_method = cast(Any, repository).update_d6
-                return update_method(
+                return _update_definition_revision(
+                    repository,
                     definition_id=definition_id,
                     expected_revision=expected_revision,
+                    original=original,
                     mutation_request_id=mutation_request_id,
                     source_yaml=source_yaml,
                     max_live_codex_jobs=profile,
-                    **({"contract": contract_value} if update_d6 else update_kwargs),
+                    contract=contract_value,
+                    enable_d6=enable_d6,
                 )
 
             updated = await asyncio.to_thread(update_from_etag)
@@ -524,6 +475,147 @@ def _definition_getter(
     if enable_d6 and callable(getter):
         return cast(Callable[..., DefinitionRevision], getter)
     return repository.get
+
+
+def _list_definition_page(
+    repository: WorkflowDefinitionRepository,
+    limit: int,
+    cursor: str | None,
+    *,
+    enable_d6: bool,
+) -> DefinitionPage:
+    list_d6 = getattr(repository, "list_d6", None)
+    if enable_d6 and _supports_d6(repository) and callable(list_d6):
+        return cast(Callable[[int, str | None], DefinitionPage], list_d6)(limit, cursor)
+    return repository.list(limit, cursor)
+
+
+def _get_definition_revision(
+    repository: WorkflowDefinitionRepository,
+    definition_id: str,
+    revision: int | None = None,
+    *,
+    enable_d6: bool,
+) -> DefinitionRevision:
+    getter = _definition_getter(repository, enable_d6)
+    if revision is None:
+        return getter(definition_id)
+    return getter(definition_id, revision)
+
+
+def _validate_definition_revision(
+    repository: WorkflowDefinitionRepository,
+    source_yaml: str,
+    max_live_codex_jobs: int,
+    *,
+    contract: object,
+    enable_d6: bool,
+) -> DefinitionValidation:
+    if enable_d6 and _source_contains_d6_call(source_yaml):
+        if contract is CONTRACT_MISSING or contract is None:
+            raise WorkflowContractRequired("D6 definitions require a strict contract")
+        if not _supports_d6(repository):
+            raise WorkflowContractUnavailable("D6 workflow definition validation is unavailable")
+        return cast(
+            DefinitionValidation,
+            cast(Any, repository).validate_d6(
+                source_yaml,
+                max_live_codex_jobs,
+                contract=contract,
+            ),
+        )
+    return validate_definition_source(
+        repository,
+        source_yaml,
+        max_live_codex_jobs,
+        contract=contract,
+    )
+
+
+def _create_definition_revision(
+    repository: WorkflowDefinitionRepository,
+    *,
+    mutation_request_id: str,
+    source_yaml: str,
+    max_live_codex_jobs: int,
+    contract: object,
+    enable_d6: bool,
+) -> DefinitionRevision:
+    if enable_d6 and _source_contains_d6_call(source_yaml):
+        if contract is CONTRACT_MISSING or contract is None:
+            raise WorkflowContractRequired("D6 definitions require a strict contract")
+        if not _supports_d6(repository):
+            raise WorkflowContractUnavailable("D6 workflow definition storage is unavailable")
+        return cast(
+            DefinitionRevision,
+            cast(Any, repository).create_d6(
+                mutation_request_id=mutation_request_id,
+                source_yaml=source_yaml,
+                max_live_codex_jobs=max_live_codex_jobs,
+                contract=contract,
+            ),
+        )
+
+    create_kwargs: dict[str, Any] = {}
+    if contract is not CONTRACT_MISSING:
+        if not _supports_contracts(repository):
+            compile_definition_contract(contract)
+            raise WorkflowContractUnavailable("workflow contract storage is unavailable") from None
+        if contract is None:
+            compile_definition_contract(contract)
+        create_kwargs["contract"] = contract
+    return repository.create(
+        mutation_request_id=mutation_request_id,
+        source_yaml=source_yaml,
+        max_live_codex_jobs=max_live_codex_jobs,
+        **create_kwargs,
+    )
+
+
+def _update_definition_revision(
+    repository: WorkflowDefinitionRepository,
+    *,
+    definition_id: str,
+    expected_revision: int,
+    original: DefinitionRevision,
+    mutation_request_id: str,
+    source_yaml: str,
+    max_live_codex_jobs: int,
+    contract: object,
+    enable_d6: bool,
+) -> DefinitionRevision:
+    update_kwargs: dict[str, Any] = {}
+    if contract is not CONTRACT_MISSING:
+        if contract is None and _supports_contracts(repository):
+            update_kwargs["contract"] = None
+        else:
+            if not _supports_contracts(repository):
+                compile_definition_contract(contract)
+                raise WorkflowContractUnavailable(
+                    "workflow contract storage is unavailable"
+                ) from None
+            update_kwargs["contract"] = contract
+
+    update_d6 = enable_d6 and (
+        _source_contains_d6_call(source_yaml) or _revision_contains_d6_call(original)
+    )
+    update_method: Callable[..., DefinitionRevision] = repository.update
+    if update_d6:
+        if contract is CONTRACT_MISSING or contract is None:
+            raise WorkflowContractRequired("D6 definitions require a strict contract")
+        if not _supports_d6(repository):
+            raise WorkflowContractUnavailable("D6 workflow definition storage is unavailable")
+        update_method = cast(Any, repository).update_d6
+        update_kwargs = {"contract": contract}
+
+    return update_method(
+        definition_id=definition_id,
+        expected_revision=expected_revision,
+        mutation_request_id=mutation_request_id,
+        source_yaml=source_yaml,
+        max_live_codex_jobs=max_live_codex_jobs,
+        **update_kwargs,
+    )
 
 
 def _project_definition_graph(

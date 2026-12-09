@@ -88,6 +88,7 @@ class WorkflowManagementController(QObject):
         self._graph_run_id: str | None = None
         self._graph_projection_version = 2
         self._graph_scope_generation = 0
+        self._graph_scope_identity: object | None = None
         self._graph_terminal_complete = False
         self._graph_terminal_run_id: str | None = None
         self._shutdown = False
@@ -202,6 +203,7 @@ class WorkflowManagementController(QObject):
             "child_graph",
         }:
             self._cancel_inflight()
+        self._dialog.graph_v2_widget.clear_child_graph_unavailable_cache()
         self._graph_terminal_complete = False
         self._graph_terminal_run_id = None
         self._manual_detail_refresh_id = self._selected_workflow_id
@@ -388,8 +390,10 @@ class WorkflowManagementController(QObject):
         identity = widget.selected_scope_identity
         if (
             identity is None
+            or not widget.selected_scope_is_child
             or (identity.definition_id, identity.definition_revision) != (definition_id, revision)
             or widget.has_child_graph(definition_id, revision)
+            or widget.is_child_graph_unavailable(definition_id, revision)
             or self._selected_workflow_id is None
             or not self._dialog.graph_tab_active
             or not self._can_request()
@@ -414,11 +418,16 @@ class WorkflowManagementController(QObject):
         )
 
     def _on_execution_scope_changed(self, _identity: object) -> None:
+        if _identity != self._graph_scope_identity:
+            self._dialog.graph_v2_widget.clear_child_graph_unavailable_cache()
+            self._graph_scope_identity = _identity
         self._graph_scope_generation += 1
         if self._inflight is not None and self._inflight.kind == "child_graph":
             self._cancel_inflight()
 
     def _request_selected_child_graph(self) -> None:
+        if not self._dialog.graph_v2_widget.selected_scope_is_child:
+            return
         identity = self._dialog.graph_v2_widget.selected_scope_identity
         if identity is not None:
             self._request_child_graph(identity.definition_id, identity.definition_revision)
@@ -435,6 +444,7 @@ class WorkflowManagementController(QObject):
         self._graph_run_id = None
         self._graph_projection_version = 2
         self._graph_scope_generation += 1
+        self._graph_scope_identity = None
         self._graph_terminal_complete = False
         self._graph_terminal_run_id = None
         if clear_widget:

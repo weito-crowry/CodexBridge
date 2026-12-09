@@ -44,19 +44,27 @@ Windows wrapperによるfocused検証:
 
 最初のfixture一括実行では追加テストの引数/cursor assertに2 failuresがあり、該当する二ケースを修正後に個別再実行してpassを確認した。async native fixture内でQt applicationを起動する試みはWindows access violationになったため、実API wireをpure normalizerで検証し、Qt widgetはoffscreen Qt suiteで別に検証した。manual GUI dogfoodは未実施でI7に残す。
 
-## 5. 制約と残件
+## 5. I6で行ったI5小修正
 
-- 子scopeのgraph表示は保存済みpinned revisionを使うが、run-local YAMLとの同一性を主張しない。GET失敗時は観測pointerにfallbackする。
+- root scopeでは保存定義graph GETを行わず、tasks payloadのpinned static graphを表示する。child scopeだけがpinned `definition_id/revision`のGET対象となる。
+- child graph取得失敗を有限negative cacheに入れ、同じscopeの通常poll/event応答から即時再要求しない。最大16 revisionを成功graphと共有し、明示refreshまたはscope切替後は再試行できる。失敗時はlatest revisionへ置換せず観測pointerにfallbackする。
+- projection version 2のtasks/events要求ではHTTP error status/bodyを保持し、旧serverの400 `invalid_query`だけschema 1へfallback可能にした。projection version 1のerror mappingは変えず、403/timeoutではfallbackしない。
+- Console client/controllerの関連回帰は**9 passed**。I6の11ファイルfocused batch **174 passed**にも含まれる。詳細は[I6 parity記録](D8-I6-mcp-parity.md)を参照。
+
+## 6. 制約と残件
+
+- 子scopeのgraph表示は保存済みpinned revisionを使うが、run-local YAMLとの同一性を主張しない。GET失敗時は観測pointerにfallbackし、refreshまたはscope切替まで同一scopeを再fetchしない。
 - eventsはjournalに記録された補助観測であり、終端状態やbusiness resultではない。取得済み範囲外、open attempt、欠落scope、coverage partialを成功や失敗へ補完しない。
 - 実画面の可読性、D7 recipeを使う人手操作、実Bridge上のrefresh/child graph挙動はI7で確認する。製品Bridge、実run、production stateは今回使っていない。
-- I6では残りの既存MCP tool parityをtool単位で確認する。I7ではI3/I4/I5 GUIを合わせた限定受入を行い、#245を含む総合判定を行う。I2-B2は本来の目的をI2-C/Dの直接観測で満たしたためD8から除外し、pickle checkpoint本文は読まない。
+- I6では既存Workflow MCP toolのHTTP対応を棚卸しし、definition managementのD6 parityと上記Console修正をfocused検証した。I7ではI3/I4/I5 GUIを合わせた限定受入を行い、#245を含む総合判定を行う。I2-B2は本来の目的をI2-C/Dの直接観測で満たしたためD8から除外し、pickle checkpoint本文は読まない。
 - #245はI7までopen。#221/#242/#243とD7証跡は変更していない。formal D8はDRAFTのまま。
 
-## 6. 参照
+## 7. 参照
 
 - [D8-I0初期設計](D8-I0-gui-mcp-management.md)
 - [I2-D実装・受入記録](D8-I2D-execution-projection-api.md)
 - [I3-B saved run start](D8-I3B-saved-run-start.md)
 - [I4-A graph editor](D8-I4A-graphical-definition-editor.md)
 - [I4-B structure editor](D8-I4B-graphical-structure-editing.md)
+- [I6 MCP parity and Console fixes](D8-I6-mcp-parity.md)
 - [I5 read model / widget tests](../../../tests/test_console_workflow_execution_projection.py)

@@ -69,7 +69,9 @@ class WorkflowExecutionV2Widget(QWidget):
         self._selected_vector: tuple[int, ...] | None = None
         self._selected_node_pointer: str | None = None
         self._selected_occurrence_identity: tuple[object, ...] | None = None
-        self._child_graphs: OrderedDict[tuple[str, int], DefinitionStaticGraph] = OrderedDict()
+        self._child_graphs: OrderedDict[tuple[str, int], DefinitionStaticGraph | None] = (
+            OrderedDict()
+        )
         self._child_graph_pending: tuple[str, int] | None = None
         self._current_graph_identity: tuple[str, int] | None = None
 
@@ -321,6 +323,11 @@ class WorkflowExecutionV2Widget(QWidget):
 
     def set_child_graph_unavailable(self, definition_id: str, revision: int) -> None:
         self._child_graph_pending = None
+        key = (definition_id, revision)
+        self._child_graphs[key] = None
+        self._child_graphs.move_to_end(key)
+        while len(self._child_graphs) > 16:
+            self._child_graphs.popitem(last=False)
         self._current_graph_identity = None
         self.pinned_revision_label.setText(
             tr(
@@ -385,8 +392,23 @@ class WorkflowExecutionV2Widget(QWidget):
         scope = self._selected_scope()
         return None if scope is None else scope.identity
 
+    @property
+    def selected_scope_is_child(self) -> bool:
+        scope = self._selected_scope()
+        return scope is not None and scope.kind == "child"
+
     def has_child_graph(self, definition_id: str, revision: int) -> bool:
-        return (definition_id, revision) in self._child_graphs
+        key = (definition_id, revision)
+        return key in self._child_graphs and self._child_graphs[key] is not None
+
+    def is_child_graph_unavailable(self, definition_id: str, revision: int) -> bool:
+        key = (definition_id, revision)
+        return key in self._child_graphs and self._child_graphs[key] is None
+
+    def clear_child_graph_unavailable_cache(self) -> None:
+        for key in tuple(self._child_graphs):
+            if self._child_graphs[key] is None:
+                self._child_graphs.pop(key)
 
     def clear_child_graph_cache(self) -> None:
         self._child_graphs.clear()
@@ -696,22 +718,31 @@ class WorkflowExecutionV2Widget(QWidget):
                 snapshot.root_definition_revision or 0,
             )
             graph_version = snapshot.snapshot_version
-        elif not force_pointer_fallback:
+        elif scope.kind == "child":
             identity_key = (scope.identity.definition_id, scope.identity.definition_revision)
             saved_graph = self._child_graphs.get(identity_key)
-            if saved_graph is None:
+            if saved_graph is None and not force_pointer_fallback:
+                unavailable = identity_key in self._child_graphs
                 self.pinned_revision_label.setText(
                     tr(
                         "Pinned child definition {definition_id} revision {revision}; "
-                        "loading saved revision graph. "
-                        "Run-local source is not reverified."
+                        "saved graph unavailable. Showing observed pointers."
+                        if unavailable
+                        else "Pinned child definition {definition_id} revision {revision}; "
+                        "loading saved revision graph. Run-local source is not reverified."
                     ).format(definition_id=identity_key[0], revision=identity_key[1])
                 )
                 self._show_scope_pointers(scope.identity.execution_id)
                 return
-            nodes, edges = saved_graph.nodes, saved_graph.edges
-            graph_label = tr("Child saved revision graph · run-local source not reverified")
-            graph_version = self._graph_version(saved_graph)
+            if saved_graph is None:
+                nodes = ()
+                edges = ()
+                graph_label = tr("Observed pointers · saved revision graph unavailable")
+                graph_version = None
+            else:
+                nodes, edges = saved_graph.nodes, saved_graph.edges
+                graph_label = tr("Child saved revision graph · run-local source not reverified")
+                graph_version = self._graph_version(saved_graph)
         else:
             nodes = ()
             edges = ()

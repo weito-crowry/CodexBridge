@@ -523,6 +523,530 @@ async def test_definition_graph_mcp_matches_http_for_strict_revisions_and_respec
 
 
 @pytest.mark.asyncio
+async def test_d6_definition_mcp_management_matches_enabled_http_contract(tmp_path) -> None:
+    from codex_bridge.workflows.strict_definition_repository import (
+        StrictWorkflowDefinitionRepository,
+    )
+    from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
+    from tests import test_workflow_d6_i6_graph_api as d6_graph
+
+    state_root = tmp_path / "state"
+    store = StrictWorkflowDefinitionStore(state_root)
+    store.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=store)
+    ui_app = d6_graph._app(tmp_path, repository, enable_d6=True)
+    config = replace(
+        _config(tmp_path, ("read", "write")),
+        workflow_strict_runtime_enabled=True,
+        workflow_strict_child_workflows_enabled=True,
+    )
+    mcp_app = create_app(config, runtime_factory=lambda _: FakeRuntime(repository))
+    pure_child_contract = d6_graph._recipe_contract("pure", "child-contract.json")
+    pure_child_source = d6_graph._recipe_source("pure", "child.yaml")
+    agent_child_contract = d6_graph._recipe_contract("agent", "repair-child-contract.json")
+    agent_child_source = d6_graph._recipe_source("agent", "repair-child.yaml")
+
+    async with httpx.AsyncClient(
+        transport=_http_transport(ui_app), base_url="http://localhost"
+    ) as http:
+        pure_child = await http.post(
+            _HTTP_BASE,
+            headers=d6_graph._auth(),
+            json={
+                "mutation_request_id": "i6-pure-child",
+                "source_yaml": pure_child_source,
+                "max_live_codex_jobs": 1,
+                "contract": pure_child_contract,
+            },
+        )
+        agent_child = await http.post(
+            _HTTP_BASE,
+            headers=d6_graph._auth(),
+            json={
+                "mutation_request_id": "i6-agent-child",
+                "source_yaml": agent_child_source,
+                "max_live_codex_jobs": 1,
+                "contract": agent_child_contract,
+            },
+        )
+    assert pure_child.status_code == agent_child.status_code == 201
+    pure_source = d6_graph._recipe_source(
+        "pure", "root.yaml", child_id=pure_child.json()["definition_id"]
+    )
+    pure_contract = d6_graph._recipe_contract("pure", "root-contract.json")
+    agent_source = d6_graph._recipe_source(
+        "agent", "root.yaml", child_id=agent_child.json()["definition_id"]
+    )
+    agent_contract = d6_graph._recipe_contract("agent", "root-contract.json")
+
+    async with (
+        httpx.AsyncClient(transport=_http_transport(ui_app), base_url="http://localhost") as http,
+        _mcp_client(mcp_app) as mcp,
+    ):
+        before_validation = d6_graph._definition_row_snapshot(state_root)
+        mcp_pure_validation = await mcp.call_tool(
+            "workflow_definition_validate",
+            {"source_yaml": pure_source, "max_live_codex_jobs": 1, "contract": pure_contract},
+        )
+        http_pure_validation = await http.post(
+            f"{_HTTP_BASE}/validate",
+            headers=d6_graph._auth(),
+            json={
+                "source_yaml": pure_source,
+                "max_live_codex_jobs": 1,
+                "contract": pure_contract,
+            },
+        )
+        mcp_agent_validation = await mcp.call_tool(
+            "workflow_definition_validate",
+            {"source_yaml": agent_source, "max_live_codex_jobs": 1, "contract": agent_contract},
+        )
+        http_agent_validation = await http.post(
+            f"{_HTTP_BASE}/validate",
+            headers=d6_graph._auth(),
+            json={
+                "source_yaml": agent_source,
+                "max_live_codex_jobs": 1,
+                "contract": agent_contract,
+            },
+        )
+        assert d6_graph._definition_row_snapshot(state_root) == before_validation
+        pure_mutation = {
+            "mutation_request_id": "i6-pure-root-create",
+            "source_yaml": pure_source,
+            "max_live_codex_jobs": 1,
+            "contract": pure_contract,
+        }
+        mcp_created = await mcp.call_tool("workflow_definition_create", pure_mutation)
+        rows_after_mcp_create = d6_graph._definition_row_snapshot(state_root)
+        http_replayed_create = await http.post(
+            _HTTP_BASE,
+            headers=d6_graph._auth(),
+            json=pure_mutation,
+        )
+        assert d6_graph._definition_row_snapshot(state_root) == rows_after_mcp_create
+        definition_id = mcp_created.structured_content["definition_id"]
+
+        mcp_list = await mcp.call_tool("workflow_definitions_list", {"limit": 1})
+        http_list = await http.get(
+            _HTTP_BASE,
+            headers=d6_graph._auth(),
+            params={"limit": 1},
+        )
+        mcp_list_next = await mcp.call_tool(
+            "workflow_definitions_list",
+            {"limit": 1, "cursor": mcp_list.structured_content["next_cursor"]},
+        )
+        http_list_next = await http.get(
+            _HTTP_BASE,
+            headers=d6_graph._auth(),
+            params={"limit": 1, "cursor": http_list.json()["next_cursor"]},
+        )
+        mcp_latest = await mcp.call_tool(
+            "workflow_definition_get", {"definition_id": definition_id}
+        )
+        http_latest = await http.get(
+            f"{_HTTP_BASE}/{definition_id}",
+            headers=d6_graph._auth(),
+        )
+        mcp_exact = await mcp.call_tool(
+            "workflow_definition_get", {"definition_id": definition_id, "revision": 1}
+        )
+        http_exact = await http.get(
+            f"{_HTTP_BASE}/{definition_id}/revisions/1",
+            headers=d6_graph._auth(),
+        )
+        mcp_missing_revision = await mcp.call_tool(
+            "workflow_definition_get", {"definition_id": definition_id, "revision": 99}
+        )
+        http_missing_revision = await http.get(
+            f"{_HTTP_BASE}/{definition_id}/revisions/99",
+            headers=d6_graph._auth(),
+        )
+
+        pure_source_v2 = pure_source.replace("name: d6-i6-pure-root-v1", "name: d6-i6-pure-root-v2")
+        pure_contract_v2 = d6_graph._recipe_contract("pure", "root-contract.json")
+        update_mutation = {
+            "definition_id": definition_id,
+            "expected_revision": 1,
+            "mutation_request_id": "i6-pure-root-update",
+            "source_yaml": pure_source_v2,
+            "max_live_codex_jobs": 1,
+            "contract": pure_contract_v2,
+        }
+        mcp_updated = await mcp.call_tool("workflow_definition_update", update_mutation)
+        rows_after_mcp_update = d6_graph._definition_row_snapshot(state_root)
+        http_replayed_update = await http.put(
+            f"{_HTTP_BASE}/{definition_id}",
+            headers={
+                **d6_graph._auth(),
+                "if-match": mcp_created.structured_content["etag"],
+            },
+            json={
+                key: value
+                for key, value in update_mutation.items()
+                if key != "definition_id" and key != "expected_revision"
+            },
+        )
+        assert d6_graph._definition_row_snapshot(state_root) == rows_after_mcp_update
+        mcp_latest_v2 = await mcp.call_tool(
+            "workflow_definition_get", {"definition_id": definition_id}
+        )
+        http_latest_v2 = await http.get(
+            f"{_HTTP_BASE}/{definition_id}",
+            headers=d6_graph._auth(),
+        )
+
+        legacy_source = _source("i6-after-d6-update", "legacy source after D6")
+        legacy_update = {
+            "definition_id": definition_id,
+            "expected_revision": 2,
+            "mutation_request_id": "i6-d6-to-v2-update",
+            "source_yaml": legacy_source,
+            "max_live_codex_jobs": 1,
+            "contract": pure_contract_v2,
+        }
+        mcp_downgraded_source = await mcp.call_tool("workflow_definition_update", legacy_update)
+        rows_after_d6_to_legacy = d6_graph._definition_row_snapshot(state_root)
+        http_replayed_downgrade = await http.put(
+            f"{_HTTP_BASE}/{definition_id}",
+            headers={
+                **d6_graph._auth(),
+                "if-match": mcp_updated.structured_content["etag"],
+            },
+            json={
+                key: value
+                for key, value in legacy_update.items()
+                if key != "definition_id" and key != "expected_revision"
+            },
+        )
+        stale_mcp = await mcp.call_tool(
+            "workflow_definition_update",
+            {
+                **legacy_update,
+                "expected_revision": 1,
+                "mutation_request_id": "i6-stale-update",
+                "source_yaml": pure_source_v2,
+            },
+        )
+        stale_http = await http.put(
+            f"{_HTTP_BASE}/{definition_id}",
+            headers={
+                **d6_graph._auth(),
+                "if-match": mcp_created.structured_content["etag"],
+            },
+            json={
+                "mutation_request_id": "i6-stale-update",
+                "source_yaml": pure_source_v2,
+                "max_live_codex_jobs": 1,
+                "contract": pure_contract_v2,
+            },
+        )
+
+    assert mcp_pure_validation.structured_content == http_pure_validation.json()
+    assert mcp_agent_validation.structured_content == http_agent_validation.json()
+    assert mcp_created.structured_content == http_replayed_create.json()
+    assert http_replayed_create.status_code == 201
+    assert mcp_list.structured_content == http_list.json()
+    assert mcp_list_next.structured_content == http_list_next.json()
+    assert mcp_latest.structured_content == http_latest.json()
+    assert mcp_exact.structured_content == http_exact.json()
+    assert mcp_missing_revision.structured_content == {"error": "workflow_definition_not_found"}
+    assert http_missing_revision.status_code == 404
+    assert http_missing_revision.json() == {"error": "not_found"}
+    assert mcp_updated.structured_content == http_replayed_update.json()
+    assert http_replayed_update.status_code == 200
+    assert mcp_latest_v2.structured_content == http_latest_v2.json()
+    assert mcp_downgraded_source.structured_content == {"error": "workflow_definition_invalid"}
+    assert http_replayed_downgrade.status_code == 400
+    assert http_replayed_downgrade.json() == {"error": "invalid"}
+    assert stale_mcp.structured_content == {"error": "workflow_definition_precondition_failed"}
+    assert stale_http.status_code == 412
+    assert stale_http.json() == {"error": "precondition_failed"}
+    assert d6_graph._definition_row_snapshot(state_root) == rows_after_d6_to_legacy
+    assert not (state_root / "requests.sqlite").exists()
+
+
+@pytest.mark.asyncio
+async def test_d6_definition_mcp_requires_contract_for_validate_create_and_d6_origin_update(
+    tmp_path,
+) -> None:
+    from codex_bridge.workflows.strict_definition_repository import (
+        StrictWorkflowDefinitionRepository,
+    )
+    from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
+    from tests import test_workflow_d6_i6_graph_api as d6_graph
+
+    state_root = tmp_path / "state"
+    store = StrictWorkflowDefinitionStore(state_root)
+    store.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=store)
+    ui_app = d6_graph._app(tmp_path, repository, enable_d6=True)
+    config = replace(
+        _config(tmp_path, ("read", "write")),
+        workflow_strict_runtime_enabled=True,
+        workflow_strict_child_workflows_enabled=True,
+    )
+    mcp_app = create_app(config, runtime_factory=lambda _: FakeRuntime(repository))
+    child = repository.create_d6(
+        mutation_request_id="i6-required-child",
+        source_yaml=d6_graph._recipe_source("pure", "child.yaml"),
+        max_live_codex_jobs=1,
+        contract=d6_graph._recipe_contract("pure", "child-contract.json"),
+    )
+    source = d6_graph._recipe_source("pure", "root.yaml", child_id=child.definition_id)
+    contract = d6_graph._recipe_contract("pure", "root-contract.json")
+    root = repository.create_d6(
+        mutation_request_id="i6-required-root",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+        contract=contract,
+    )
+    before = d6_graph._definition_row_snapshot(state_root)
+
+    async with (
+        httpx.AsyncClient(transport=_http_transport(ui_app), base_url="http://localhost") as http,
+        _mcp_client(mcp_app) as mcp,
+    ):
+        mcp_validate_missing = await mcp.call_tool(
+            "workflow_definition_validate", {"source_yaml": source, "max_live_codex_jobs": 1}
+        )
+        http_validate_missing = await http.post(
+            f"{_HTTP_BASE}/validate",
+            headers=d6_graph._auth(),
+            json={"source_yaml": source, "max_live_codex_jobs": 1},
+        )
+        mcp_validate_null = await mcp.call_tool(
+            "workflow_definition_validate",
+            {"source_yaml": source, "max_live_codex_jobs": 1, "contract": None},
+        )
+        http_validate_null = await http.post(
+            f"{_HTTP_BASE}/validate",
+            headers=d6_graph._auth(),
+            json={"source_yaml": source, "max_live_codex_jobs": 1, "contract": None},
+        )
+        mcp_create_missing = await mcp.call_tool(
+            "workflow_definition_create",
+            {
+                "mutation_request_id": "i6-missing-contract-create",
+                "source_yaml": source,
+                "max_live_codex_jobs": 1,
+            },
+        )
+        http_create_missing = await http.post(
+            _HTTP_BASE,
+            headers=d6_graph._auth(),
+            json={
+                "mutation_request_id": "i6-missing-contract-create",
+                "source_yaml": source,
+                "max_live_codex_jobs": 1,
+            },
+        )
+        mcp_create_null = await mcp.call_tool(
+            "workflow_definition_create",
+            {
+                "mutation_request_id": "i6-null-contract-create",
+                "source_yaml": source,
+                "max_live_codex_jobs": 1,
+                "contract": None,
+            },
+        )
+        http_create_null = await http.post(
+            _HTTP_BASE,
+            headers=d6_graph._auth(),
+            json={
+                "mutation_request_id": "i6-null-contract-create",
+                "source_yaml": source,
+                "max_live_codex_jobs": 1,
+                "contract": None,
+            },
+        )
+        update_payload = {
+            "definition_id": root.definition_id,
+            "expected_revision": 1,
+            "mutation_request_id": "i6-missing-contract-update",
+            "source_yaml": _source("i6-update-non-d6-source", "legacy update source"),
+            "max_live_codex_jobs": 1,
+        }
+        mcp_update_missing = await mcp.call_tool("workflow_definition_update", update_payload)
+        http_update_missing = await http.put(
+            f"{_HTTP_BASE}/{root.definition_id}",
+            headers={**d6_graph._auth(), "if-match": root.etag},
+            json={
+                key: value
+                for key, value in update_payload.items()
+                if key not in {"definition_id", "expected_revision"}
+            },
+        )
+        mcp_update_null = await mcp.call_tool(
+            "workflow_definition_update",
+            {**update_payload, "mutation_request_id": "i6-null-contract-update", "contract": None},
+        )
+        http_update_null = await http.put(
+            f"{_HTTP_BASE}/{root.definition_id}",
+            headers={**d6_graph._auth(), "if-match": root.etag},
+            json={
+                **{
+                    key: value
+                    for key, value in update_payload.items()
+                    if key not in {"definition_id", "expected_revision"}
+                },
+                "mutation_request_id": "i6-null-contract-update",
+                "contract": None,
+            },
+        )
+
+    for mcp_result in (
+        mcp_validate_missing,
+        mcp_validate_null,
+        mcp_create_missing,
+        mcp_create_null,
+        mcp_update_missing,
+        mcp_update_null,
+    ):
+        assert mcp_result.structured_content == {"error": "workflow_contract_required"}
+    for response in (
+        http_validate_missing,
+        http_validate_null,
+        http_create_missing,
+        http_create_null,
+        http_update_missing,
+        http_update_null,
+    ):
+        assert response.status_code == 400
+        assert response.json() == {"error": "workflow_contract_required"}
+    assert d6_graph._definition_row_snapshot(state_root) == before
+
+
+@pytest.mark.asyncio
+async def test_d6_definition_mcp_gate_and_missing_capability_match_http(tmp_path) -> None:
+    from codex_bridge.workflows.strict_definition_repository import (
+        StrictWorkflowDefinitionRepository,
+    )
+    from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
+    from tests import test_workflow_d6_i6_graph_api as d6_graph
+
+    state_root = tmp_path / "state"
+    store = StrictWorkflowDefinitionStore(state_root)
+    store.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=store)
+    child = repository.create_d6(
+        mutation_request_id="i6-gate-child",
+        source_yaml=d6_graph._recipe_source("pure", "child.yaml"),
+        max_live_codex_jobs=1,
+        contract=d6_graph._recipe_contract("pure", "child-contract.json"),
+    )
+    source = d6_graph._recipe_source("pure", "root.yaml", child_id=child.definition_id)
+    contract = d6_graph._recipe_contract("pure", "root-contract.json")
+    saved = repository.create_d6(
+        mutation_request_id="i6-gate-definition",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+        contract=contract,
+    )
+
+    for runtime_enabled, child_enabled in ((True, False), (False, True)):
+        config = replace(
+            _config(tmp_path, ("read", "write")),
+            workflow_strict_runtime_enabled=runtime_enabled,
+            workflow_strict_child_workflows_enabled=runtime_enabled and child_enabled,
+        )
+        if child_enabled and not runtime_enabled:
+            object.__setattr__(config, "workflow_strict_child_workflows_enabled", True)
+        disabled_http = d6_graph._app(
+            tmp_path,
+            repository,
+            enable_d6=child_enabled,
+            enable_runtime=runtime_enabled,
+        )
+        disabled_mcp = create_app(config, runtime_factory=lambda _: FakeRuntime(repository))
+        async with (
+            httpx.AsyncClient(
+                transport=_http_transport(disabled_http), base_url="http://localhost"
+            ) as http,
+            _mcp_client(disabled_mcp) as mcp,
+        ):
+            mcp_validate = await mcp.call_tool(
+                "workflow_definition_validate",
+                {"source_yaml": source, "max_live_codex_jobs": 1, "contract": contract},
+            )
+            http_validate = await http.post(
+                f"{_HTTP_BASE}/validate",
+                headers=d6_graph._auth(),
+                json={"source_yaml": source, "max_live_codex_jobs": 1, "contract": contract},
+            )
+            mcp_get = await mcp.call_tool(
+                "workflow_definition_get", {"definition_id": saved.definition_id, "revision": 1}
+            )
+            http_get = await http.get(
+                f"{_HTTP_BASE}/{saved.definition_id}/revisions/1",
+                headers=d6_graph._auth(),
+            )
+        assert mcp_validate.structured_content == {"error": "workflow_definition_invalid"}
+        assert http_validate.status_code == 400 and http_validate.json() == {"error": "invalid"}
+        assert mcp_get.structured_content == {"error": "workflow_definition_service_unavailable"}
+        assert http_get.status_code == 503
+        assert http_get.json() == {"error": "repository_unavailable"}
+
+    class NoD6Repository(StrictWorkflowDefinitionRepository):
+        supports_d6 = False
+
+    no_d6_repository = NoD6Repository(state_root, store=store)
+    capable_http = d6_graph._app(tmp_path, no_d6_repository, enable_d6=True)
+    capable_mcp_config = replace(
+        _config(tmp_path, ("read", "write")),
+        workflow_strict_runtime_enabled=True,
+        workflow_strict_child_workflows_enabled=True,
+    )
+    capable_mcp = create_app(
+        capable_mcp_config,
+        runtime_factory=lambda _: FakeRuntime(no_d6_repository),
+    )
+    async with (
+        httpx.AsyncClient(
+            transport=_http_transport(capable_http), base_url="http://localhost"
+        ) as http,
+        _mcp_client(capable_mcp) as mcp,
+    ):
+        before = d6_graph._definition_row_snapshot(state_root)
+        mcp_validate = await mcp.call_tool(
+            "workflow_definition_validate",
+            {"source_yaml": source, "max_live_codex_jobs": 1, "contract": contract},
+        )
+        http_validate = await http.post(
+            f"{_HTTP_BASE}/validate",
+            headers=d6_graph._auth(),
+            json={"source_yaml": source, "max_live_codex_jobs": 1, "contract": contract},
+        )
+        mcp_create = await mcp.call_tool(
+            "workflow_definition_create",
+            {
+                "mutation_request_id": "i6-no-d6-capability",
+                "source_yaml": source,
+                "max_live_codex_jobs": 1,
+                "contract": contract,
+            },
+        )
+        http_create = await http.post(
+            _HTTP_BASE,
+            headers=d6_graph._auth(),
+            json={
+                "mutation_request_id": "i6-no-d6-capability",
+                "source_yaml": source,
+                "max_live_codex_jobs": 1,
+                "contract": contract,
+            },
+        )
+    assert mcp_validate.structured_content == {"error": "workflow_contract_unavailable"}
+    assert http_validate.status_code == 503
+    assert http_validate.json() == {"error": "workflow_contract_unavailable"}
+    assert mcp_create.structured_content == {"error": "workflow_contract_unavailable"}
+    assert http_create.status_code == 503
+    assert http_create.json() == {"error": "workflow_contract_unavailable"}
+    assert d6_graph._definition_row_snapshot(state_root) == before
+
+
+@pytest.mark.asyncio
 async def test_definition_mcp_read_only_database_corruption_is_safe(tmp_path) -> None:
     root = tmp_path / "corrupt"
     root.mkdir()

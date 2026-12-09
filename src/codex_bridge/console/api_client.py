@@ -311,6 +311,7 @@ class ApiClient(QObject):
             key=key,
             response_limit=_MAX_WORKFLOW_TASKS_RESPONSE_BYTES,
             success_statuses=frozenset({200}),
+            preserve_http_status=projection_version == 2,
         )
 
     def get_control_workflow_task_events(
@@ -349,6 +350,7 @@ class ApiClient(QObject):
             key=key,
             response_limit=_MAX_WORKFLOW_TASK_EVENTS_RESPONSE_BYTES,
             success_statuses=frozenset({200}),
+            preserve_http_status=projection_version == 2,
         )
 
     def get_control_workflow_definition_graph(
