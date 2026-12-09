@@ -29,6 +29,7 @@ class FakeWorkflowClient:
         self.workflow_failed = Signal()
         self.calls: list[tuple[str, str, str, object | None]] = []
         self.aborted: list[str] = []
+        self.projection_versions: dict[str, int] = {}
 
     def get_control_workflows(self, token: str, *, key: str) -> bool:
         self.calls.append(("list", key, token, None))
@@ -42,8 +43,16 @@ class FakeWorkflowClient:
         self.calls.append(("result", key, token, workflow_id))
         return True
 
-    def get_control_workflow_tasks(self, workflow_id: str, token: str, *, key: str) -> bool:
+    def get_control_workflow_tasks(
+        self,
+        workflow_id: str,
+        token: str,
+        *,
+        key: str,
+        projection_version: int = 1,
+    ) -> bool:
         self.calls.append(("tasks", key, token, workflow_id))
+        self.projection_versions[key] = projection_version
         return True
 
     def get_control_workflow_task_events(
@@ -54,8 +63,16 @@ class FakeWorkflowClient:
         limit: int = 100,
         *,
         key: str,
+        projection_version: int = 1,
     ) -> bool:
         self.calls.append(("task_events", key, token, (workflow_id, after_id, limit)))
+        self.projection_versions[key] = projection_version
+        return True
+
+    def get_control_workflow_definition_graph(
+        self, definition_id: str, revision: int, token: str, *, key: str
+    ) -> bool:
+        self.calls.append(("child_graph", key, token, (definition_id, revision)))
         return True
 
     def post_control_workflow(self, token: str, payload: object, *, key: str) -> bool:
@@ -248,6 +265,138 @@ def _graph_events(
     }
 
 
+def _schema2_graph_snapshot() -> dict[str, object]:
+    root_definition = "00000000-0000-4000-8000-000000000011"
+    child_definition = "00000000-0000-4000-8000-000000000012"
+    digest = "a" * 64
+    root_identity = {
+        "root_run_id": "run-one",
+        "execution_id": "run-one",
+        "workflow_id": "workflow-one",
+        "definition_id": root_definition,
+        "definition_revision": 2,
+    }
+    child_identity = {
+        "root_run_id": "run-one",
+        "execution_id": "child-one",
+        "workflow_id": "child-workflow",
+        "definition_id": child_definition,
+        "definition_revision": 4,
+    }
+    empty_count = {"total": 0, "returned": 0, "truncated": False}
+    return {
+        "schema_version": 2,
+        "workflow_id": "workflow-one",
+        "run_id": "run-one",
+        "snapshot_version": "sha256:" + digest,
+        "workflow_status": "running",
+        "coverage": "partial",
+        "coverage_reason": "workflow_not_confirmed",
+        "execution_coverage": "partial",
+        "execution_coverage_reason": "workflow_not_confirmed",
+        "latest_event_id": 0,
+        "root_definition_id": root_definition,
+        "root_definition_revision": 2,
+        "run_format_version": 3,
+        "contract_version": 1,
+        "contract_sha256": digest,
+        "binding_digest": digest,
+        "reason_code": "workflow_not_confirmed",
+        "truncated": False,
+        "nodes": [
+            {
+                "node_id": "/do/0/child",
+                "operation": "call",
+                "parent_scope": "/do",
+                "order": 0,
+                "state": "unknown",
+                "completion_observed": False,
+                "executions": [],
+            }
+        ],
+        "edges": [],
+        "counts": {"nodes": 1, "edges": 0, "executions": 0},
+        "execution_scopes": [
+            {**root_identity, "kind": "root", "state": None, "native_status": "RUNNING"},
+            {
+                **child_identity,
+                "kind": "child",
+                "state": "receipt_verified",
+                "created_at": "2026-12-01T00:00:00Z",
+                "receipt_created_at": "2026-12-01T00:00:01Z",
+                "parent": {
+                    "execution_id": "run-one",
+                    "workflow_id": "workflow-one",
+                    "definition_id": root_definition,
+                    "definition_revision": 2,
+                    "node_pointer": "/do/0/child",
+                    "iteration_vector": [],
+                    "invocation_sha256": digest,
+                },
+            },
+        ],
+        "attempts": [],
+        "node_executions": [],
+        "agent_invocations": [],
+        "checkpoint_operations": [],
+        "journal_summary": {
+            "schema_version": 2,
+            "coverage": "partial",
+            "reason_codes": ["workflow_not_confirmed"],
+            "observed_attempt_count": 0,
+            "accepted_attempt_count": 0,
+            "excluded_attempt_count": 0,
+            "observed_event_count": 0,
+            "accepted_event_count": 0,
+            "excluded_event_count": 0,
+            "open_attempt_count": 0,
+            "latest_event_id": 0,
+            "retry_from_event_id": None,
+        },
+        "record_counts": {
+            "execution_scopes": {"total": 2, "returned": 2, "truncated": False},
+            "attempts": empty_count,
+            "node_executions": empty_count,
+            "agent_invocations": empty_count,
+            "checkpoint_operations": empty_count,
+            "nodes": {"total": 1, "returned": 1, "truncated": False},
+            "edges": empty_count,
+        },
+    }
+
+
+def _schema2_empty_events() -> dict[str, object]:
+    return {
+        "schema_version": 2,
+        "workflow_id": "workflow-one",
+        "run_id": "run-one",
+        "events": [],
+        "next_after_id": 0,
+        "latest_event_id": 0,
+        "has_more": False,
+        "truncated": False,
+        "coverage": "partial",
+        "coverage_reason": "workflow_not_confirmed",
+        "journal_summary": {
+            "schema_version": 2,
+            "coverage": "partial",
+            "reason_codes": ["workflow_not_confirmed"],
+            "observed_attempt_count": 0,
+            "accepted_attempt_count": 0,
+            "excluded_attempt_count": 0,
+            "observed_event_count": 0,
+            "accepted_event_count": 0,
+            "excluded_event_count": 0,
+            "open_attempt_count": 0,
+            "latest_event_id": 0,
+            "retry_from_event_id": None,
+        },
+        "retry_pending": False,
+        "reset_required": False,
+        "retry_after_id": None,
+    }
+
+
 def test_workflow_controller_loads_list_detail_and_result_in_order(
     managed_controller: ControllerFactory,
 ) -> None:
@@ -332,9 +481,11 @@ def test_workflow_controller_polls_graph_only_when_visible_and_pages_one_event_b
     controller.dialog.result_tabs.setCurrentIndex(1)
     tasks_call = client.calls[-1]
     assert tasks_call[0] == "tasks"
+    assert client.projection_versions[tasks_call[1]] == 2
     client.succeed(tasks_call, 200, _graph_snapshot())
     first_events_call = client.calls[-1]
     assert first_events_call[0] == "task_events"
+    assert client.projection_versions[first_events_call[1]] == 1
     assert first_events_call[3] == ("workflow-one", 0, 100)
     first_events = _graph_events()
     client.succeed(first_events_call, 200, first_events)
@@ -350,6 +501,7 @@ def test_workflow_controller_polls_graph_only_when_visible_and_pages_one_event_b
     client.succeed(tasks_call, 200, _graph_snapshot(version="2"))
     second_events_call = client.calls[-1]
     assert second_events_call[0] == "task_events"
+    assert client.projection_versions[second_events_call[1]] == 1
     assert second_events_call[3] == ("workflow-one", 1, 100)
     client.succeed(second_events_call, 200, _graph_events(after_id=1))
     assert controller.dialog.graph_widget.event_cursor == 2
@@ -369,6 +521,78 @@ def test_workflow_controller_polls_graph_only_when_visible_and_pages_one_event_b
     controller.shutdown()
 
 
+def test_workflow_controller_negotiates_v2_and_requests_exact_child_revision_graph(
+    managed_controller: ControllerFactory,
+) -> None:
+    _window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-one"))
+    client.succeed(client.calls[-1], 200, _detail("workflow-one"))
+    controller.dialog.result_tabs.setCurrentIndex(1)
+    task_call = client.calls[-1]
+    assert task_call[0] == "tasks"
+    assert client.projection_versions[task_call[1]] == 2
+    client.succeed(task_call, 200, _schema2_graph_snapshot())
+
+    event_call = client.calls[-1]
+    assert event_call[0] == "task_events"
+    assert client.projection_versions[event_call[1]] == 2
+    child_item = controller.dialog.graph_v2_widget.scope_tree.topLevelItem(0).child(0).child(0)
+    controller.dialog.graph_v2_widget.scope_tree.setCurrentItem(child_item)
+    client.succeed(event_call, 200, _schema2_empty_events())
+
+    child_graph_call = client.calls[-1]
+    assert child_graph_call[0] == "child_graph"
+    assert child_graph_call[3] == ("00000000-0000-4000-8000-000000000012", 4)
+    child_graph_payload = {
+        "definition_id": "00000000-0000-4000-8000-000000000012",
+        "revision": 4,
+        "etag": '"immutable"',
+        "graph": {
+            "schema_version": 1,
+            "nodes": [
+                {
+                    "node_id": "/do/0/child-work",
+                    "operation": "call",
+                    "order": 0,
+                    "parent_scope": "/do",
+                    "attributes": {"prompt": "never display"},
+                }
+            ],
+            "edges": [],
+        },
+    }
+    client.succeed(child_graph_call, 200, child_graph_payload)
+
+    assert controller.dialog.graph_stack.currentIndex() == 1
+    assert "/do/0/child-work" in controller.dialog.graph_v2_widget.graph_widget.node_items
+    assert (
+        "never display"
+        not in controller.dialog.graph_v2_widget.graph_widget.node_items[
+            "/do/0/child-work"
+        ].toolTip()
+    )
+    controller.shutdown()
+
+
+def test_workflow_controller_only_falls_back_for_explicit_unknown_projection_query(
+    managed_controller: ControllerFactory,
+) -> None:
+    _window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-one"))
+    client.succeed(client.calls[-1], 200, _detail("workflow-one"))
+    controller.dialog.result_tabs.setCurrentIndex(1)
+    first_tasks = client.calls[-1]
+    client.fail(first_tasks, 400, "invalid_query")
+
+    fallback_tasks = client.calls[-1]
+    assert fallback_tasks[0] == "tasks"
+    assert client.projection_versions[fallback_tasks[1]] == 1
+    client.succeed(fallback_tasks, 200, _graph_snapshot())
+    assert client.calls[-1][0] == "task_events"
+    assert client.projection_versions[client.calls[-1][1]] == 1
+    controller.shutdown()
+
+
 def test_workflow_controller_graph_errors_do_not_change_workflow_state_and_start_has_priority(
     managed_controller: ControllerFactory,
 ) -> None:
@@ -382,7 +606,7 @@ def test_workflow_controller_graph_errors_do_not_change_workflow_state_and_start
     assert controller.dialog.detail_labels["status"].text() == "Workflow status: running"
     assert (
         "Workflow service is unavailable"
-        in controller.dialog.graph_widget.graph_status_label.text()
+        in controller.dialog.graph_v2_widget.freshness_label.text()
     )
     assert controller.timer.isActive()
 
@@ -416,7 +640,7 @@ def test_workflow_controller_result_request_preempts_graph_poll(
     controller.shutdown()
 
 
-def test_workflow_controller_periodic_list_poll_preempts_slow_graph_get(
+def test_workflow_controller_periodic_list_poll_waits_for_slow_graph_get(
     managed_controller: ControllerFactory,
 ) -> None:
     _window, client, controller = managed_controller()
@@ -428,8 +652,36 @@ def test_workflow_controller_periodic_list_poll_preempts_slow_graph_get(
 
     controller._refresh_if_ready()
 
-    assert slow_graph[1] in client.aborted
-    assert client.calls[-1][0] == "list"
+    assert slow_graph[1] not in client.aborted
+    assert client.calls[-1] == slow_graph
+    controller.shutdown()
+
+
+def test_terminal_graph_refreshes_after_detail_reports_a_new_run_id(
+    managed_controller: ControllerFactory,
+) -> None:
+    _window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-one"))
+    client.succeed(client.calls[-1], 200, _detail("workflow-one"))
+    controller.dialog.result_tabs.setCurrentIndex(1)
+    pending_graph = client.calls[-1]
+    assert pending_graph[0] == "tasks"
+    client.fail(pending_graph, 503, "workflow_service_unavailable")
+
+    controller._graph_run_id = "run-old"
+    controller._graph_terminal_run_id = "run-old"
+    controller._graph_terminal_complete = True
+    controller._request_detail("workflow-one")
+    detail_request = client.calls[-1]
+    client.succeed(
+        detail_request,
+        200,
+        {**_detail("workflow-one", "starting"), "run_id": "run-new"},
+    )
+
+    assert client.calls[-1][0] == "tasks"
+    assert client.projection_versions[client.calls[-1][1]] == 2
+    assert not controller._graph_terminal_complete
     controller.shutdown()
 
 
@@ -486,7 +738,7 @@ def test_workflow_controller_graph_403_blocks_auth_and_rejects_wrong_workflow_dt
     client.fail(graph_call, 403, "forbidden")
     assert controller._auth_blocked_token == "token-one"
     assert not controller.timer.isActive()
-    assert "not authorized" in controller.dialog.graph_widget.graph_status_label.text().lower()
+    assert "not authorized" in controller.dialog.graph_v2_widget.freshness_label.text().lower()
     controller.shutdown()
 
 

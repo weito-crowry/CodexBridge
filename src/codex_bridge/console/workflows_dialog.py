@@ -25,12 +25,14 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QStackedWidget,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from .i18n import tr
+from .workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from .workflow_graph_widget import WorkflowExecutionGraphWidget
 
 _MAX_WORKFLOW_YAML_BYTES = 64 * 1024
@@ -284,10 +286,14 @@ class WorkflowManagementDialog(QDialog):
         self.result_json.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         result_layout.addWidget(self.result_json, 1)
         self.result_tabs.addTab(result_group, tr("Result"))
-        self.graph_widget = WorkflowExecutionGraphWidget(self.result_tabs)
-        self.result_tabs.addTab(self.graph_widget, tr("Execution graph"))
+        self.graph_stack = QStackedWidget(self.result_tabs)
+        self.graph_widget = WorkflowExecutionGraphWidget(self.graph_stack)
+        self.graph_v2_widget = WorkflowExecutionV2Widget(self.graph_stack)
+        self.graph_stack.addWidget(self.graph_widget)
+        self.graph_stack.addWidget(self.graph_v2_widget)
+        self.result_tabs.addTab(self.graph_stack, tr("Execution graph"))
         # Prevent the Graph page size hint from forcing regular-size scrolling.
-        self.result_tabs.setMaximumHeight(400)
+        self.result_tabs.setMaximumHeight(560)
         self.result_tabs.currentChanged.connect(self._result_tab_changed)
         content_layout.addWidget(self.result_tabs, 3)
         self.content_scroll_area.setWidget(content)
@@ -347,6 +353,9 @@ class WorkflowManagementDialog(QDialog):
 
     def set_saved_definitions_open(self, opened: bool) -> None:
         self._saved_definitions_open = opened
+
+    def show_execution_schema(self, version: int) -> None:
+        self.graph_stack.setCurrentIndex(1 if version == 2 else 0)
 
     def set_message(self, message: str) -> None:
         self.status_label.setText(message)
@@ -478,6 +487,7 @@ class WorkflowManagementDialog(QDialog):
         self.clear_detail()
         self.clear_result()
         self.graph_widget.clear_data()
+        self.graph_v2_widget.clear_data()
         if workflow_id is not None:
             self.workflow_selected.emit(workflow_id)
         else:

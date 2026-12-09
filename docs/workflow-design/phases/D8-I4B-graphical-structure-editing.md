@@ -52,8 +52,8 @@ Ruff check、Ruff format check、対象4 source moduleのmypy、compileall、loc
 
 ## 5. 残件
 
-- **I5:** tasks/events schema 2を使うread-only execution GUI、run/attempt/child/iteration drilldown、refreshとstale response抑止。
-- **I7:** I3/I4 GUI manual dogfood、D7 recipe代表構造を用いた統合/限定実機受入。D7既存runは再実行しない。
+- **I5:** [read-only execution visualization](D8-I5-execution-visualization.md)を実装・focused検証済み。実画面のmanual dogfoodはI7に残す。
+- **I7:** I3/I4/I5 GUI manual dogfood、D7 recipe代表構造を用いた統合/限定実機受入。D7既存runは再実行しない。
 - 表現が曖昧なYAML範囲は引き続きYAML editorを使う。flow styleのnonempty sequence、anchor/alias、duplicate/tag、曖昧なcomment境界、scopeをまたぐ編集、自由edge配置はgraph操作対象外。
 - #245はI7までopen。#221/#242/#243、D7既存証跡の意味・数値は変更していない。I2-B2はD8範囲外でpickle checkpointを読まない。
 
@@ -61,6 +61,7 @@ Ruff check、Ruff format check、対象4 source moduleのmypy、compileall、loc
 
 - [D8-I0初期設計](D8-I0-gui-mcp-management.md)
 - [I4-A graph editor foundation](D8-I4A-graphical-definition-editor.md)
+- [I5 execution visualization](D8-I5-execution-visualization.md)
 - [I3-A saved definition management](D8-I3A-saved-definition-management.md)
 - [I3-B saved run start](D8-I3B-saved-run-start.md)
 - [Graph model tests](../../../tests/test_workflow_definition_graph_model.py)

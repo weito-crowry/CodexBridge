@@ -285,14 +285,28 @@ class ApiClient(QObject):
             success_statuses=frozenset({200, 202}),
         )
 
-    def get_control_workflow_tasks(self, workflow_id: str, token: str, *, key: str) -> bool:
+    def get_control_workflow_tasks(
+        self,
+        workflow_id: str,
+        token: str,
+        *,
+        key: str,
+        projection_version: int = 1,
+    ) -> bool:
         safe_id = self._workflow_path_id(workflow_id)
-        if safe_id is None:
+        if (
+            safe_id is None
+            or type(projection_version) is not int
+            or projection_version not in {1, 2}
+        ):
             self.workflow_failed.emit(key, 0, "invalid_request")
             return False
         return self._start_workflow_request(
             "GET",
-            self._url(f"/ui-api/control/workflows/{safe_id}/tasks"),
+            self._url(
+                f"/ui-api/control/workflows/{safe_id}/tasks",
+                {"projection_version": 2} if projection_version == 2 else None,
+            ),
             token,
             key=key,
             response_limit=_MAX_WORKFLOW_TASKS_RESPONSE_BYTES,
@@ -307,6 +321,7 @@ class ApiClient(QObject):
         limit: int = 100,
         *,
         key: str,
+        projection_version: int = 1,
     ) -> bool:
         safe_id = self._workflow_path_id(workflow_id)
         if (
@@ -315,6 +330,8 @@ class ApiClient(QObject):
             or not 0 <= after_id <= 2**63 - 1
             or type(limit) is not int
             or not 1 <= limit <= 100
+            or type(projection_version) is not int
+            or projection_version not in {1, 2}
         ):
             self.workflow_failed.emit(key, 0, "invalid_request")
             return False
@@ -322,11 +339,38 @@ class ApiClient(QObject):
             "GET",
             self._url(
                 f"/ui-api/control/workflows/{safe_id}/task-events",
-                {"after_id": after_id, "limit": limit},
+                {
+                    "after_id": after_id,
+                    "limit": limit,
+                    **({"projection_version": 2} if projection_version == 2 else {}),
+                },
             ),
             token,
             key=key,
             response_limit=_MAX_WORKFLOW_TASK_EVENTS_RESPONSE_BYTES,
+            success_statuses=frozenset({200}),
+        )
+
+    def get_control_workflow_definition_graph(
+        self,
+        definition_id: str,
+        revision: int,
+        token: str,
+        *,
+        key: str,
+    ) -> bool:
+        safe_id = self._workflow_path_id(definition_id)
+        if safe_id is None or type(revision) is not int or revision < 1:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "GET",
+            self._url(
+                f"/ui-api/control/workflow-definitions/{safe_id}/graph",
+                {"revision": revision},
+            ),
+            token,
+            key=key,
             success_statuses=frozenset({200}),
         )
 

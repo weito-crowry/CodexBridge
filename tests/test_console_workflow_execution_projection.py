@@ -1,0 +1,528 @@
+from __future__ import annotations
+
+from copy import deepcopy
+
+from PySide6.QtWidgets import QApplication
+
+from codex_bridge.console.workflow_execution_projection import (
+    normalize_definition_graph,
+    normalize_execution_events_page,
+    normalize_execution_snapshot,
+)
+from codex_bridge.console.workflow_execution_v2_widget import WorkflowExecutionV2Widget
+
+ROOT_DEFINITION_ID = "00000000-0000-4000-8000-000000000001"
+CHILD_DEFINITION_ID = "00000000-0000-4000-8000-000000000002"
+_SHA = "a" * 64
+
+
+def _identity(
+    *, execution_id: str, workflow_id: str, definition_id: str, revision: int = 1
+) -> dict[str, object]:
+    return {
+        "root_run_id": "run-01",
+        "execution_id": execution_id,
+        "workflow_id": workflow_id,
+        "definition_id": definition_id,
+        "definition_revision": revision,
+    }
+
+
+def _summary(*, event_count: int = 4) -> dict[str, object]:
+    return {
+        "schema_version": 2,
+        "coverage": "partial",
+        "reason_codes": [],
+        "observed_attempt_count": 2,
+        "accepted_attempt_count": 2,
+        "excluded_attempt_count": 0,
+        "observed_event_count": event_count,
+        "accepted_event_count": event_count,
+        "excluded_event_count": 0,
+        "open_attempt_count": 0,
+        "latest_event_id": event_count,
+        "retry_from_event_id": None,
+    }
+
+
+def _snapshot_payload() -> dict[str, object]:
+    root = _identity(
+        execution_id="run-01",
+        workflow_id="workflow-root",
+        definition_id=ROOT_DEFINITION_ID,
+    )
+    child = _identity(
+        execution_id="child-01",
+        workflow_id="workflow-child",
+        definition_id=CHILD_DEFINITION_ID,
+    )
+    parent = {
+        "execution_id": "run-01",
+        "workflow_id": "workflow-root",
+        "definition_id": ROOT_DEFINITION_ID,
+        "definition_revision": 1,
+        "node_pointer": "/do/0/child",
+        "iteration_vector": [0],
+        "invocation_sha256": _SHA,
+    }
+    scopes = [
+        {**root, "kind": "root", "state": None},
+        {
+            **child,
+            "kind": "child",
+            "state": "receipt_verified",
+            "created_at": "2026-12-01T00:00:00.000Z",
+            "receipt_created_at": "2026-12-01T00:00:01.000Z",
+            "parent": parent,
+        },
+    ]
+    attempts = [
+        {
+            "attempt_id": "attempt-root",
+            "identity": root,
+            "state": "observed_returned",
+            "created_at": "2026-12-01T00:00:00.000Z",
+            "last_sequence": 4,
+            "event_count": 4,
+        },
+        {
+            "attempt_id": "attempt-child",
+            "identity": child,
+            "state": "observed_returned",
+            "created_at": "2026-12-01T00:00:00.500Z",
+            "last_sequence": 4,
+            "event_count": 4,
+        },
+    ]
+    occurrences = []
+    for identity, attempt_id, start_id in (
+        (root, "attempt-root", 2),
+        (child, "attempt-child", 6),
+    ):
+        occurrences.append(
+            {
+                **identity,
+                "node_pointer": "/do/0/work",
+                "iteration_vector": [0],
+                "attempt_id": attempt_id,
+                "task_ordinal": 1,
+                "observed_started": True,
+                "observed_completed": True,
+                "observed_failed": False,
+                "observed_controlled": False,
+                "observed_state": "observed_completed",
+                "started_event_id": start_id,
+                "started_at": "2026-12-01T00:00:00.100Z",
+                "terminal_event_id": start_id + 1,
+                "terminal_observed_at": "2026-12-01T00:00:00.200Z",
+                "operation": "call",
+            }
+        )
+    return {
+        "schema_version": 2,
+        "workflow_id": "workflow-root",
+        "run_id": "run-01",
+        "snapshot_version": f"sha256:{_SHA}",
+        "workflow_status": "succeeded",
+        "coverage": "partial",
+        "coverage_reason": "workflow_not_confirmed",
+        "execution_coverage": "partial",
+        "execution_coverage_reason": "workflow_not_confirmed",
+        "latest_event_id": 8,
+        "root_definition_id": ROOT_DEFINITION_ID,
+        "root_definition_revision": 1,
+        "run_format_version": 3,
+        "contract_version": 1,
+        "contract_sha256": _SHA,
+        "binding_digest": _SHA,
+        "reason_code": "workflow_not_confirmed",
+        "truncated": False,
+        "nodes": [
+            {
+                "node_id": "/do/0/work",
+                "operation": "call",
+                "parent_scope": "/do",
+                "order": 0,
+                "state": "unknown",
+                "completion_observed": False,
+                "executions": [],
+                "attributes": {"prompt": "never display this"},
+            }
+        ],
+        "edges": [{"source": "@scope:/do:entry", "target": "/do/0/work", "kind": "scope_entry"}],
+        "counts": {"nodes": 1, "edges": 1, "executions": 0},
+        "execution_scopes": scopes,
+        "attempts": attempts,
+        "node_executions": occurrences,
+        "agent_invocations": [
+            {
+                **root,
+                "node_pointer": "/do/0/work",
+                "iteration_vector": [0],
+                "invocation_id": "agent-root",
+                "operation": "invoke",
+                "dispatch_state": "ACCEPTED",
+                "result_status": "SUCCEEDED",
+                "created_ms": 100,
+                "prompt": "never display this",
+            }
+        ],
+        "checkpoint_operations": [
+            {
+                **child,
+                "node_pointer": "/do/0/work",
+                "iteration_vector": [0],
+                "source": "dbos_checkpoint",
+                "operation_kind": "pure_action",
+                "phase": "action",
+                "state": "checkpoint_completed",
+                "function_id": 3,
+                "operation": "set",
+                "operation_ok": None,
+                "result_json": "never display this",
+            }
+        ],
+        "journal_summary": _summary(event_count=8),
+        "checkpoint_summary": {
+            "checkpoint_count": 1,
+            "completed_count": 1,
+            "invalid_count": 0,
+            "opaque_count": 0,
+            "unsupported_count": 0,
+            "duplicate_count": 0,
+            "oversized_count": 0,
+            "truncated_count": 0,
+            "available": True,
+        },
+        "record_counts": {
+            "execution_scopes": {"total": 2, "returned": 2, "truncated": False},
+            "attempts": {"total": 2, "returned": 2, "truncated": False},
+            "node_executions": {"total": 2, "returned": 2, "truncated": False},
+            "agent_invocations": {"total": 1, "returned": 1, "truncated": False},
+            "checkpoint_operations": {"total": 1, "returned": 1, "truncated": False},
+            "nodes": {"total": 1, "returned": 1, "truncated": False},
+            "edges": {"total": 1, "returned": 1, "truncated": False},
+        },
+    }
+
+
+def _event_page(*, cursor: int = 0) -> dict[str, object]:
+    root = _identity(
+        execution_id="run-01",
+        workflow_id="workflow-root",
+        definition_id=ROOT_DEFINITION_ID,
+    )
+    event = {
+        "event_id": 1,
+        "attempt_id": "attempt-root",
+        "sequence": 1,
+        "kind": "task_started",
+        "observed_at": "2026-12-01T00:00:00.100Z",
+        "source": "node_observation",
+        "scope": root,
+        "node_pointer": "/do/0/work",
+        "iteration_vector": [0],
+        "task_ordinal": 1,
+        "operation": "call",
+    }
+    return {
+        "schema_version": 2,
+        "workflow_id": "workflow-root",
+        "run_id": "run-01",
+        "events": [event] if cursor == 0 else [],
+        "next_after_id": 1 if cursor == 0 else cursor,
+        "latest_event_id": 8,
+        "has_more": True,
+        "truncated": False,
+        "coverage": "partial",
+        "coverage_reason": "workflow_not_confirmed",
+        "journal_summary": _summary(event_count=8),
+        "retry_pending": False,
+        "reset_required": False,
+        "retry_after_id": None,
+    }
+
+
+def test_schema2_snapshot_keeps_scope_attempt_and_iteration_identities_separate() -> None:
+    snapshot = normalize_execution_snapshot("workflow-root", _snapshot_payload())
+
+    assert snapshot is not None
+    assert snapshot.workflow_status == "succeeded"
+    assert snapshot.root_definition_id == ROOT_DEFINITION_ID
+    assert snapshot.root_definition_revision == 1
+    assert len(snapshot.scopes) == 2
+    assert len(snapshot.attempts) == 2
+    assert [item.identity.execution_id for item in snapshot.occurrences] == [
+        "run-01",
+        "child-01",
+    ]
+    assert snapshot.occurrences[0].node_pointer == snapshot.occurrences[1].node_pointer
+    assert snapshot.occurrences[0].iteration_vector == snapshot.occurrences[1].iteration_vector
+    assert "prompt" not in repr(snapshot)
+    assert "never display this" not in repr(snapshot)
+
+
+def test_schema2_snapshot_allows_orphaned_records_when_the_wire_is_truncated() -> None:
+    payload = _snapshot_payload()
+    payload["execution_scopes"] = payload["execution_scopes"][:1]  # type: ignore[index]
+    payload["record_counts"]["execution_scopes"] = {  # type: ignore[index]
+        "total": 2,
+        "returned": 1,
+        "truncated": True,
+    }
+    payload["truncated"] = True
+
+    snapshot = normalize_execution_snapshot("workflow-root", payload)
+
+    assert snapshot is not None
+    assert len(snapshot.occurrences) == 2
+    assert snapshot.orphaned_occurrence_count == 1
+
+
+def test_schema2_snapshot_rejects_mismatched_identity_bool_integer_and_dangling_edge() -> None:
+    wrong_identity = deepcopy(_snapshot_payload())
+    wrong_identity["execution_scopes"][1]["parent"]["definition_revision"] = True  # type: ignore[index]
+    bad_revision = deepcopy(_snapshot_payload())
+    bad_revision["root_definition_revision"] = True
+    bad_edge = deepcopy(_snapshot_payload())
+    bad_edge["edges"][0]["target"] = "/do/0/missing"  # type: ignore[index]
+    unhashable_scope_kind = deepcopy(_snapshot_payload())
+    unhashable_scope_kind["execution_scopes"][1]["kind"] = []  # type: ignore[index]
+    unhashable_agent_state = deepcopy(_snapshot_payload())
+    unhashable_agent_state["agent_invocations"][0]["dispatch_state"] = []  # type: ignore[index]
+    unhashable_edge_kind = deepcopy(_snapshot_payload())
+    unhashable_edge_kind["edges"][0]["kind"] = []  # type: ignore[index]
+
+    assert normalize_execution_snapshot("workflow-root", wrong_identity) is None
+    assert normalize_execution_snapshot("workflow-root", bad_revision) is None
+    assert normalize_execution_snapshot("workflow-root", bad_edge) is None
+    assert normalize_execution_snapshot("workflow-root", unhashable_scope_kind) is None
+    assert normalize_execution_snapshot("workflow-root", unhashable_agent_state) is None
+    assert normalize_execution_snapshot("workflow-root", unhashable_edge_kind) is None
+
+
+def test_schema2_snapshot_accepts_reason_only_unavailable_and_rejects_scope_cycle() -> None:
+    unavailable = {
+        "schema_version": 2,
+        "workflow_id": "workflow-root",
+        "run_id": "run-01",
+        "workflow_status": "needs_reconciliation",
+        "coverage": "unavailable",
+        "coverage_reason": "run_integrity_invalid",
+        "execution_coverage": "unavailable",
+        "execution_coverage_reason": "run_integrity_invalid",
+        "latest_event_id": 0,
+        "truncated": False,
+        "journal_summary": {
+            **_summary(event_count=0),
+            "schema_version": None,
+            "coverage": "unavailable",
+            "reason_codes": ["run_integrity_invalid"],
+            "observed_attempt_count": 0,
+            "accepted_attempt_count": 0,
+            "observed_event_count": 0,
+            "accepted_event_count": 0,
+            "latest_event_id": 0,
+        },
+        "execution_scopes": [],
+        "attempts": [],
+        "node_executions": [],
+        "agent_invocations": [],
+        "checkpoint_operations": [],
+        "record_counts": {
+            name: {"total": 0, "returned": 0, "truncated": False}
+            for name in (
+                "execution_scopes",
+                "attempts",
+                "node_executions",
+                "agent_invocations",
+                "checkpoint_operations",
+            )
+        },
+    }
+    snapshot = normalize_execution_snapshot("workflow-root", unavailable)
+    assert snapshot is not None
+    assert snapshot.snapshot_version is None
+    assert snapshot.scopes == ()
+    assert snapshot.execution_coverage == "unavailable"
+
+    cycle = deepcopy(_snapshot_payload())
+    cycle["execution_scopes"][1]["parent"]["execution_id"] = "child-01"  # type: ignore[index]
+    cycle["execution_scopes"][1]["parent"]["workflow_id"] = "workflow-child"  # type: ignore[index]
+    cycle["execution_scopes"][1]["parent"]["definition_id"] = CHILD_DEFINITION_ID  # type: ignore[index]
+    assert normalize_execution_snapshot("workflow-root", cycle) is None
+
+
+def test_events_page_validates_cursor_and_retries_without_advancing() -> None:
+    snapshot = normalize_execution_snapshot("workflow-root", _snapshot_payload())
+    assert snapshot is not None
+
+    page = normalize_execution_events_page(snapshot, 0, _event_page())
+    assert page is not None
+    assert page.events[0].event_id == 1
+    assert page.next_after_id == 1
+    assert page.has_more
+
+    retry = _event_page(cursor=1)
+    retry["retry_pending"] = True
+    retry["has_more"] = False
+    retry_page = normalize_execution_events_page(snapshot, 1, retry)
+    assert retry_page is not None
+    assert retry_page.events == ()
+    assert retry_page.next_after_id == 1
+    assert retry_page.retry_pending
+
+    reset = _event_page(cursor=8)
+    reset.update(
+        {
+            "next_after_id": 8,
+            "latest_event_id": 12,
+            "events": [],
+            "has_more": False,
+            "reset_required": True,
+            "retry_pending": True,
+            "retry_after_id": 4,
+        }
+    )
+    reset_page = normalize_execution_events_page(snapshot, 8, reset)
+    assert reset_page is not None
+    assert reset_page.reset_required
+    assert reset_page.retry_after_id == 4
+
+
+def test_events_page_rejects_duplicate_or_future_events_without_moving_cursor() -> None:
+    snapshot = normalize_execution_snapshot("workflow-root", _snapshot_payload())
+    assert snapshot is not None
+    payload = _event_page()
+    payload["events"] = [payload["events"][0], payload["events"][0]]  # type: ignore[index]
+    assert normalize_execution_events_page(snapshot, 0, payload) is None
+
+    future = _event_page()
+    future["next_after_id"] = 0
+    assert normalize_execution_events_page(snapshot, 0, future) is None
+
+
+def test_child_graph_normalization_uses_only_allowlisted_static_fields() -> None:
+    payload = {
+        "definition_id": CHILD_DEFINITION_ID,
+        "revision": 3,
+        "etag": '"workflow-definition-v2-' + _SHA + '"',
+        "graph": {
+            "schema_version": 1,
+            "nodes": [
+                {
+                    "node_id": "/do/0/child-node",
+                    "operation": "call",
+                    "order": 0,
+                    "parent_scope": "/do",
+                    "attributes": {"with": {"prompt": "do not retain"}},
+                }
+            ],
+            "edges": [],
+        },
+    }
+
+    graph = normalize_definition_graph(CHILD_DEFINITION_ID, 3, payload)
+
+    assert graph is not None
+    assert graph.nodes[0].node_id == "/do/0/child-node"
+    assert graph.nodes[0].operation == "call"
+    assert "do not retain" not in repr(graph)
+    assert normalize_definition_graph(CHILD_DEFINITION_ID, 2, payload) is None
+
+
+def test_execution_widget_drills_into_pinned_child_scope_and_keeps_pointer_identity() -> None:
+    app = QApplication.instance() or QApplication([])
+    payload = _snapshot_payload()
+    payload["execution_scopes"][0]["native_status"] = "SUCCESS"  # type: ignore[index]
+    payload["node_executions"][1].update(  # type: ignore[index,union-attr]
+        {
+            "observed_completed": False,
+            "observed_failed": True,
+            "observed_state": "observed_failed",
+            "failure_phase": "operation",
+        }
+    )
+    widget = WorkflowExecutionV2Widget()
+    child_requests: list[tuple[str, int]] = []
+    widget.child_graph_requested.connect(lambda *args: child_requests.append(args))
+
+    assert widget.set_snapshot("workflow-root", payload)
+    assert widget.snapshot is not None
+    assert widget.status_label.text().endswith("succeeded")
+    assert widget.graph_widget.node_items["/do/0/work"].observation_state == "observed_completed"
+    assert widget.attempt_selector.currentData() == "attempt-root"
+    assert widget.occurrence_table.rowCount() == 1
+
+    page = widget.set_events(0, _event_page())
+    assert page is not None
+    assert widget.event_cursor == 1
+    assert widget.event_list.count() == 1
+
+    child_scope = widget.scope_tree.topLevelItem(0).child(0).child(0)
+    assert "/do/0/child" in child_scope.text(0)
+    assert "[0]" in child_scope.text(0)
+    widget.scope_tree.setCurrentItem(child_scope)
+    assert child_requests == [(CHILD_DEFINITION_ID, 1)]
+    assert "operation" in widget.occurrence_table.item(0, 7).text()
+
+    payload_graph = {
+        "definition_id": CHILD_DEFINITION_ID,
+        "revision": 1,
+        "graph": {
+            "schema_version": 1,
+            "nodes": [
+                {
+                    "node_id": "/do/0/work",
+                    "operation": "call",
+                    "order": 0,
+                    "parent_scope": "/do",
+                    "attributes": {"prompt": "never display this"},
+                }
+            ],
+            "edges": [],
+        },
+    }
+    assert widget.set_child_graph(CHILD_DEFINITION_ID, 1, payload_graph)
+    assert widget.graph_widget.node_items["/do/0/work"].observation_state == "observed_failed"
+    evidence_text = "\n".join(
+        widget.evidence_list.item(index).text() for index in range(widget.evidence_list.count())
+    )
+    assert "never display this" not in evidence_text
+
+    widget.deleteLater()
+    app.processEvents()
+
+
+def test_execution_widget_defaults_to_latest_attempt_in_wire_order() -> None:
+    app = QApplication.instance() or QApplication([])
+    payload = _snapshot_payload()
+    attempts = payload["attempts"]
+    assert isinstance(attempts, list)
+    latest = {
+        "attempt_id": "attempt-root-latest",
+        "identity": _identity(
+            execution_id="run-01",
+            workflow_id="workflow-root",
+            definition_id=ROOT_DEFINITION_ID,
+        ),
+        "state": "open",
+        "created_at": "2026-12-01T00:00:02.000Z",
+        "last_sequence": 1,
+        "event_count": 1,
+    }
+    payload["attempts"] = [latest, attempts[1], attempts[0]]
+    record_counts = payload["record_counts"]
+    assert isinstance(record_counts, dict)
+    record_counts["attempts"] = {"total": 3, "returned": 3, "truncated": False}
+    summary = payload["journal_summary"]
+    assert isinstance(summary, dict)
+    summary["observed_attempt_count"] = 3
+    summary["accepted_attempt_count"] = 3
+    widget = WorkflowExecutionV2Widget()
+
+    assert widget.set_snapshot("workflow-root", payload)
+    assert widget.attempt_selector.currentData() == "attempt-root-latest"
+
+    widget.deleteLater()
+    app.processEvents()

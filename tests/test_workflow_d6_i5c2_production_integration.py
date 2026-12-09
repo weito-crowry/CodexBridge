@@ -587,6 +587,18 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         assert events_v2["journal_summary"]["accepted_attempt_count"] == 3
         assert events_v2["next_after_id"] == events_v2["events"][-1]["event_id"]
         assert events_v2["has_more"] is True
+        from codex_bridge.console.workflow_execution_projection import (
+            normalize_execution_events_page,
+            normalize_execution_snapshot,
+        )
+
+        execution_snapshot = normalize_execution_snapshot(workflow_id, tasks_v2)
+        assert execution_snapshot is not None
+        assert len(execution_snapshot.attempts) == 3
+        assert len(execution_snapshot.occurrences) == 22
+        parsed_events = normalize_execution_events_page(execution_snapshot, 0, events_v2)
+        assert parsed_events is not None
+        assert len(parsed_events.events) == 7
         assert not any(value in json.dumps(tasks_v2) for value in ('"NG"', '"OK"'))
         assert not any(value in json.dumps(events_v2) for value in ('"NG"', '"OK"'))
         mcp_app = create_app(

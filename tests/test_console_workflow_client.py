@@ -127,6 +127,73 @@ def test_workflow_client_authenticates_and_accepts_only_expected_success_status(
     assert successes == [("list", 200, {"workflows": [], "limit": 50, "truncated": False})]
 
 
+def test_workflow_execution_reads_negotiate_schema_two_without_changing_v1_urls() -> None:
+    _app()
+    manager = FakeManager([FakeReply(b"{}"), FakeReply(b"{}"), FakeReply(b"{}")])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+
+    assert client.get_control_workflow_tasks("workflow-1", "safe-token", key="tasks-v1")
+    assert client.get_control_workflow_tasks(
+        "workflow-1", "safe-token", key="tasks-v2", projection_version=2
+    )
+    assert client.get_control_workflow_task_events(
+        "workflow-1", "safe-token", after_id=7, limit=50, key="events-v2", projection_version=2
+    )
+
+    assert manager.requests[0].url().toString() == (
+        "http://127.0.0.1:8001/ui-api/control/workflows/workflow-1/tasks"
+    )
+    assert manager.requests[1].url().toString() == (
+        "http://127.0.0.1:8001/ui-api/control/workflows/workflow-1/tasks?projection_version=2"
+    )
+    assert manager.requests[2].url().toString() == (
+        "http://127.0.0.1:8001/ui-api/control/workflows/workflow-1/task-events"
+        "?after_id=7&limit=50&projection_version=2"
+    )
+
+
+@pytest.mark.parametrize("version", [True, False, 0, 3, "2"])
+def test_workflow_execution_reads_reject_invalid_projection_version(version: object) -> None:
+    _app()
+    manager = FakeManager([])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert not client.get_control_workflow_tasks(
+        "workflow-1",
+        "safe-token",
+        key="bad-tasks",
+        projection_version=version,  # type: ignore[arg-type]
+    )
+    assert not client.get_control_workflow_task_events(
+        "workflow-1",
+        "safe-token",
+        key="bad-events",
+        projection_version=version,  # type: ignore[arg-type]
+    )
+
+    assert failures == [
+        ("bad-tasks", 0, "invalid_request"),
+        ("bad-events", 0, "invalid_request"),
+    ]
+    assert manager.requests == []
+
+
+def test_workflow_child_graph_reads_exact_saved_revision() -> None:
+    _app()
+    manager = FakeManager([FakeReply(b"{}")])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+
+    assert client.get_control_workflow_definition_graph(
+        "definition-1", 7, "safe-token", key="child-graph"
+    )
+
+    assert manager.requests[0].url().toString() == (
+        "http://127.0.0.1:8001/ui-api/control/workflow-definitions/definition-1/graph?revision=7"
+    )
+
+
 def test_workflow_client_posts_json_once_and_returns_202_payload() -> None:
     _app()
     payload = {

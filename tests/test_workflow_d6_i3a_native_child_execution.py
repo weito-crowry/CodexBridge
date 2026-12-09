@@ -2694,6 +2694,15 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
                     task_group.cancel_scope.cancel()
 
     async def verify_recovery_transports() -> None:
+        from codex_bridge.console.workflow_execution_projection import (
+            normalize_execution_events_page,
+            normalize_execution_snapshot,
+        )
+
+        execution_snapshot = normalize_execution_snapshot(manifest.workflow_id, task_wire)
+        assert execution_snapshot is not None
+        assert len(execution_snapshot.attempts) == 6
+        assert execution_snapshot.journal_summary.accepted_event_count == 121
         headers = {"authorization": f"Bearer {auth_token}"}
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=http_app, client=("127.0.0.1", 1234)),
@@ -2717,6 +2726,9 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
                 assert response.status_code == 200
                 page = response.json()
                 assert page["journal_summary"]["accepted_event_count"] == 121
+                parsed_page = normalize_execution_events_page(execution_snapshot, cursor, page)
+                assert parsed_page is not None
+                assert len(parsed_page.events) == len(page["events"])
                 http_events.extend(page["events"])
                 page_count += 1
                 if not page["has_more"]:
@@ -2727,6 +2739,7 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
                 raise AssertionError("HTTP pagination did not terminate")
             assert page_count == 4
             assert len(http_events) == 121
+            assert page["next_after_id"] == 121
 
         async with mcp_client() as client:
             tasks_result = await client.call_tool(
