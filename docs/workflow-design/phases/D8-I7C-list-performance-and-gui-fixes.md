@@ -1,6 +1,6 @@
 # D8-I7-C: 一覧性能阻害とGUI表示の限定修正
 
-- **状態:** I7-Bで見つかったrun/definition list遅延とGUI表示不具合を限定修正し、isolated testsと同じlocal stateを用いたread-only測定を実施。I7-D1でoperator再起動後のsummary HTTP readと対象runを確認したが、Console GUIでは一覧接続失敗が残った。I7-D2でQt non-2xx error分類を限定修正し、GUI再確認は未実施。D8 formal designは **DRAFT**。
+- **状態:** I7-Bで見つかったrun/definition list遅延とGUI表示不具合を限定修正し、isolated testsと同じlocal stateを用いたread-only測定を実施。I7-D1でsummary HTTPを確認し、I7-D2ではQt non-2xx error分類を限定修正。I7-E operator GUI再確認でConsole所有Bridge起動後の一覧・定義名・graph labelを確認した。D8 formal designは **DRAFT**。
 - **base:** `39a219ba6cb15bbf2f384420b34038a3a4d47e04`。
 - **Issue:** #242は一覧GETの部分改善を記録するがopenのまま。#245は[I7-B証跡](D8-I7B-live-acceptance-evidence.md)をChatGPTがレビューするまでopen。
 
@@ -56,15 +56,16 @@ Windows native `scripts/test_windows.ps1` focused runで**255 passed、1 skipped
 
 ## 6. 残件
 
-- I7-D1の再起動後HTTP計測ではrun summary 20 rows/38.8 ms、definition summary 23 rows/945.9 msだった。対象runのdetail/tasks/events/resultは200で、3 scopes/3 attempts/22 occurrences/57 accepted eventsとpinned revision 1をread-only確認した。Console GUIで同じ一覧が表示されるかは未確認で、詳細は[I7-D2 transport記録](D8-I7D2-console-workflow-list-transport.md)を参照。
+- I7-D1の再起動後HTTP計測ではrun summary 20 rows/38.8 ms、definition summary 23 rows/945.9 msだった。対象runのdetail/tasks/events/resultは200で、3 scopes/3 attempts/22 occurrences/57 accepted eventsとpinned revision 1をread-only確認した。後続のI7-EでoperatorがConsole所有Bridge起動後にGUI一覧を再確認し、#242のverified list latencyとは区別してConsole summary表示の実機scopeを確認した。詳細は[I7-D2 transport記録](D8-I7D2-console-workflow-list-transport.md)と[I7-E closeout](D8-I7E-operational-closeout.md)を参照。
 - summary status/nameはunverifiedと明示し、選択後detail readがauthorityとなる。既存HTTP/MCP verified list latencyは変更していない。
-- I7-Bの実機GUIで観測したrun list limit 1/100のtimeout、definition list timeout、node label不具合は[I7-B evidence](D8-I7B-live-acceptance-evidence.md)に記録する。既存pure runを再実行しない。
-- #242は部分対応でopen。#245はChatGPT判断までopen。#221/#243/D7証跡/I2-B2除外方針は維持。formal D8はDRAFT。
+- I7-Bの実機GUIで観測したrun list limit 1/100のtimeout、definition list timeout、node label不具合と、I7-Eのoperator再確認は[I7-B evidence](D8-I7B-live-acceptance-evidence.md)および[I7-E closeout](D8-I7E-operational-closeout.md)を参照する。既存pure runを再実行していない。
+- #242はverified list性能未改善のためopen。#245はmerge後にChatGPTがclose判断する。#221/#243/D7証跡/I2-B2除外方針は維持。formal D8はDRAFT。
 
 ## 7. 参照
 
 - [D8-I7-B実機受入証跡](D8-I7B-live-acceptance-evidence.md)
 - [D8-I7-A統合試験・受入準備](D8-I7A-integration-acceptance-preparation.md)
 - [D8-I7-D2 Console一覧transport確認](D8-I7D2-console-workflow-list-transport.md)
+- [D8-I7-E運用closeout](D8-I7E-operational-closeout.md)
 - [D8-I0初期設計](D8-I0-gui-mcp-management.md)
 - [Workflow設計README](../README.md)

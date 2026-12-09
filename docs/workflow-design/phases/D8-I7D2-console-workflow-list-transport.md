@@ -1,6 +1,6 @@
 # D8-I7-D2: Console一覧transportの根因調査
 
-- **状態:** run summaryのQt HTTP error分類を限定修正し、focused testで確認。operatorによる通常再起動後のGUI再確認は未実施。D8 formal designは **DRAFT**。
+- **状態:** run summaryのQt HTTP error分類を限定修正し、focused testで確認。後続I7-EでoperatorがConsole所有のBridge起動後にGUI一覧とgraphを再確認した。D8 formal designは **DRAFT**。
 - **branch/base:** `codex/workflow-d8-i0-design` / `d9ceb6aadd72367e59f8736eb61204e996f36cb6`
 - **範囲:** Console workflow summary GETのQt transportと選択runの更新経路。運用Bridgeの再起動・設定変更・state変更・追加POST・run再実行は行わない。
 
@@ -23,7 +23,9 @@ operatorによる通常再起動後、loopback UI APIへread-only GETを行っ�
 
 実際のQt `QNetworkAccessManager`を使うoffscreen read-only smokeでは、現在のBridge credentialとConsole `ApiClient`でrun/definition summaryを各1回取得し、両方200だった。run summaryは20 rows/83.2 ms、definition summaryは23 rows/702.3 ms。loopback URLのsystem proxy判定は`NoProxy`で、Qt要求に`Origin` headerは付かなかった。UI routeは`Origin`なしを許容する既存契約である。したがって、現在のBridgeと有効なcredentialを使ったQt経路ではroute、proxy、response framing、success payload parsingの障害は再現しなかった。
 
-process snapshotでは現在のdesktop Consoleは稼働Bridgeより後に起動し、Bridgeの親processもConsoleとは異なっていた。Console credentialはmemory-onlyで、Console processから値を抽出していない。Qt smokeで使ったBridge credentialはそのprocessから取得し、同じPowerShell process内だけで使用し出力・ファイル保存していない。実機のConsole windowを介した失敗時の`QNetworkReply` enum/HTTP statusは既存access logに記録されておらず、今回のread-only確認で元screenshotの具体的HTTP statusまでは確定できなかった。BridgeのHTTP 200だけではdesktop Consoleのcredential一致を証明しない。Console/Bridgeのstartup ownershipまたはtokenの不一致は可能性として残るが、確定原因とは扱わない。
+process snapshotでは当時のdesktop Consoleは稼働Bridgeより後に起動し、Bridgeの親processもConsoleとは異なっていた。Console credentialはmemory-onlyで、Console processから値を抽出していない。Qt smokeで使ったBridge credentialはそのprocessから取得し、同じPowerShell process内だけで使用し出力・ファイル保存していない。実機のConsole windowを介した失敗時の`QNetworkReply` enum/HTTP statusは既存access logに記録されておらず、元screenshotの具体的HTTP statusまでは確定できなかった。
+
+後続I7-Eのoperator確認では、runtime表示が「外部管理」で、両listenerがD1時と同じ単一processに残っていた。operatorがその外部listenerを停止して消失を確認し、checkoutからConsoleを起動した後はrun一覧と対象run detail/graphが表示された。これによりI7-E時点のWorkflow unavailableはBridge ownership mismatchで解消したと判断できる。一方、外部managed processが残存した経緯と、I7-D1以前の`network_error`に対応する元HTTP statusは未確定のまま残す。
 
 その一方、同じQt error handlingを回帰testで再現した。`get_control_workflows()`だけが`preserve_http_status=False`の既定値を使っており、Qtが403/404/500に設定するnonzero `QNetworkReply.error()`をHTTP statusより先に採用して`network_error`へ変換していた。これにより認証拒否やroute/error responseが「Workflow connection failed」と区別不能になる。元screenshotのstatusを記録したものではないが、表示された症状に直結するclient defectとして特定した。
 
@@ -39,6 +41,6 @@ summary rowは`updated_at`を持つ。request ledgerのstatus transitionは同�
 
 一時的なlocal HTTP server + real Qt 403 testは単独では通ったが、同一pytest process内で後続のQt controller fixture teardown時にprocess abortした。このtestは最終suiteに残さず、安定して再現できるQt `NetworkError` enumを使ったclient regressionに置換した。実機Bridgeには有効credentialでのreal QNAM success smokeを別途実施し、運用Bridgeへの403試行は行っていない。修正後のQt success pathは変えていない。元screenshotのConsole credential/HTTP statusは取得していないため、status分類testと元のlive failureを同一の実機イベントとは主張しない。
 
-operatorによるGUI再確認では、Consoleが現在のBridgeを所有する通常の起動手順でrun一覧が表示されることを確認する。再確認時に403が出る場合は認証状態、timeout/connection refusedなら到達性、その他のstatusならserver response codeを切り分ける。MCP workflow permissionが追加されない限りMCP parityはNOT_RUNのまま。#242はsummary経路の部分改善でありopen維持、#245のclose判断はChatGPTに残す。#221/#243、D7証跡、I2-B2除外方針に変更はない。
+operatorはConsole管理のBridge起動後にrun list、detail、root/child execution graphとdefinition list/editorを確認し、I7-Cの3件のGUI不具合を再確認した。詳細と手動未確認領域は[I7-E closeout](D8-I7E-operational-closeout.md)に記録する。events tabの内容、child graph drilldown、全iteration操作、poll頻度、terminal後停止はこのmanual checkでは確認していない。MCP workflow permissionが追加されない限りMCP parityはNOT_RUNのまま。#242はsummary経路の部分改善でありopen維持、#245はmerge後にChatGPTがclose判断する。#221/#243、D7証跡、I2-B2除外方針に変更はない。
 
 運用Bridge再起動、production API mutation、POST、saved run start、既存run再実行、Agent/Git action、config/DB/venv変更は行っていない。
