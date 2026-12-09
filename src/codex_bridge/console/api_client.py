@@ -19,9 +19,12 @@ _MAX_WORKFLOW_RESULT_RESPONSE_BYTES = 64 * 1024
 _MAX_WORKFLOW_TASKS_RESPONSE_BYTES = 256 * 1024
 _MAX_WORKFLOW_TASK_EVENTS_RESPONSE_BYTES = 128 * 1024
 _MAX_WORKFLOW_REQUEST_BYTES = 128 * 1024
+_MAX_WORKFLOW_DEFINITION_RESPONSE_BYTES = 1024 * 1024
+_MAX_WORKFLOW_DEFINITION_CURSOR_LENGTH = 512
 _WORKFLOW_GET_TRANSFER_TIMEOUT_MS = 10_000
 _WORKFLOW_POST_TRANSFER_TIMEOUT_MS = 25_000
 _WORKFLOW_ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_WORKFLOW_DEFINITION_ETAG = re.compile(r'"workflow-definition-v[12]-[0-9a-f]{64}"\Z', re.ASCII)
 _APPROVAL_DECISIONS = frozenset({"accept", "acceptForSession", "decline", "cancel"})
 _COMPOSER_VALIDATION_CATEGORIES = frozenset(
     {
@@ -52,6 +55,8 @@ class NetworkManagerLike(Protocol):
     def get(self, request: QNetworkRequest) -> Any: ...
 
     def post(self, request: QNetworkRequest, body: bytes) -> Any: ...
+
+    def put(self, request: QNetworkRequest, body: bytes) -> Any: ...
 
 
 def parse_json_reply(status_code: int, body: bytes) -> object:
@@ -105,6 +110,7 @@ class ApiClient(QObject):
         self._workflow_response_bodies: dict[str, bytearray] = {}
         self._workflow_response_limits: dict[str, int] = {}
         self._workflow_success_statuses: dict[str, frozenset[int]] = {}
+        self._workflow_http_status_errors: set[str] = set()
         self._stream_reply: Any | None = None
         self._stream_generation: int | None = None
         self._stream_parser: SseParser | None = None
@@ -244,11 +250,12 @@ class ApiClient(QObject):
     def get_control_workflows(self, token: str, *, key: str) -> bool:
         return self._start_workflow_request(
             "GET",
-            self._url("/ui-api/control/workflows", {"limit": 50}),
+            self._url("/ui-api/control/workflows-summary", {"limit": 50}),
             token,
             key=key,
             response_limit=_MAX_WORKFLOW_LIST_RESPONSE_BYTES,
             success_statuses=frozenset({200}),
+            preserve_http_status=True,
         )
 
     def get_control_workflow_detail(self, workflow_id: str, token: str, *, key: str) -> bool:
@@ -279,18 +286,33 @@ class ApiClient(QObject):
             success_statuses=frozenset({200, 202}),
         )
 
-    def get_control_workflow_tasks(self, workflow_id: str, token: str, *, key: str) -> bool:
+    def get_control_workflow_tasks(
+        self,
+        workflow_id: str,
+        token: str,
+        *,
+        key: str,
+        projection_version: int = 1,
+    ) -> bool:
         safe_id = self._workflow_path_id(workflow_id)
-        if safe_id is None:
+        if (
+            safe_id is None
+            or type(projection_version) is not int
+            or projection_version not in {1, 2}
+        ):
             self.workflow_failed.emit(key, 0, "invalid_request")
             return False
         return self._start_workflow_request(
             "GET",
-            self._url(f"/ui-api/control/workflows/{safe_id}/tasks"),
+            self._url(
+                f"/ui-api/control/workflows/{safe_id}/tasks",
+                {"projection_version": 2} if projection_version == 2 else None,
+            ),
             token,
             key=key,
             response_limit=_MAX_WORKFLOW_TASKS_RESPONSE_BYTES,
             success_statuses=frozenset({200}),
+            preserve_http_status=projection_version == 2,
         )
 
     def get_control_workflow_task_events(
@@ -301,6 +323,7 @@ class ApiClient(QObject):
         limit: int = 100,
         *,
         key: str,
+        projection_version: int = 1,
     ) -> bool:
         safe_id = self._workflow_path_id(workflow_id)
         if (
@@ -309,6 +332,8 @@ class ApiClient(QObject):
             or not 0 <= after_id <= 2**63 - 1
             or type(limit) is not int
             or not 1 <= limit <= 100
+            or type(projection_version) is not int
+            or projection_version not in {1, 2}
         ):
             self.workflow_failed.emit(key, 0, "invalid_request")
             return False
@@ -316,12 +341,232 @@ class ApiClient(QObject):
             "GET",
             self._url(
                 f"/ui-api/control/workflows/{safe_id}/task-events",
-                {"after_id": after_id, "limit": limit},
+                {
+                    "after_id": after_id,
+                    "limit": limit,
+                    **({"projection_version": 2} if projection_version == 2 else {}),
+                },
             ),
             token,
             key=key,
             response_limit=_MAX_WORKFLOW_TASK_EVENTS_RESPONSE_BYTES,
             success_statuses=frozenset({200}),
+            preserve_http_status=projection_version == 2,
+        )
+
+    def get_control_workflow_definition_graph(
+        self,
+        definition_id: str,
+        revision: int,
+        token: str,
+        *,
+        key: str,
+    ) -> bool:
+        safe_id = self._workflow_path_id(definition_id)
+        if safe_id is None or type(revision) is not int or revision < 1:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "GET",
+            self._url(
+                f"/ui-api/control/workflow-definitions/{safe_id}/graph",
+                {"revision": revision},
+            ),
+            token,
+            key=key,
+            success_statuses=frozenset({200}),
+        )
+
+    def get_control_workflow_definitions(
+        self,
+        token: str,
+        *,
+        key: str,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> bool:
+        if (
+            type(limit) is not int
+            or not 1 <= limit <= 100
+            or (
+                cursor is not None
+                and (not cursor or len(cursor) > _MAX_WORKFLOW_DEFINITION_CURSOR_LENGTH)
+            )
+        ):
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "GET",
+            self._url(
+                "/ui-api/control/workflow-definitions-summary",
+                {"limit": limit, "cursor": cursor},
+            ),
+            token,
+            key=key,
+            success_statuses=frozenset({200}),
+        )
+
+    def get_control_workflow_definition(
+        self,
+        definition_id: str,
+        token: str,
+        *,
+        key: str,
+        revision: int | None = None,
+    ) -> bool:
+        safe_id = self._workflow_path_id(definition_id)
+        if safe_id is None or (
+            revision is not None and (type(revision) is not int or revision < 1)
+        ):
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        suffix = "" if revision is None else f"/revisions/{revision}"
+        return self._start_workflow_definition_request(
+            "GET",
+            self._url(f"/ui-api/control/workflow-definitions/{safe_id}{suffix}"),
+            token,
+            key=key,
+            success_statuses=frozenset({200}),
+        )
+
+    def validate_control_workflow_definition(
+        self,
+        token: str,
+        payload: Mapping[str, object],
+        *,
+        key: str,
+    ) -> bool:
+        return self._start_workflow_definition_request(
+            "POST",
+            self._url("/ui-api/control/workflow-definitions/validate"),
+            token,
+            key=key,
+            payload=payload,
+            success_statuses=frozenset({200}),
+        )
+
+    def create_control_workflow_definition(
+        self,
+        token: str,
+        payload: Mapping[str, object],
+        *,
+        key: str,
+    ) -> bool:
+        return self._start_workflow_definition_request(
+            "POST",
+            self._url("/ui-api/control/workflow-definitions"),
+            token,
+            key=key,
+            payload=payload,
+            success_statuses=frozenset({200, 201}),
+        )
+
+    def update_control_workflow_definition(
+        self,
+        definition_id: str,
+        token: str,
+        payload: Mapping[str, object],
+        *,
+        etag: str,
+        key: str,
+    ) -> bool:
+        safe_id = self._workflow_path_id(definition_id)
+        if safe_id is None or not _WORKFLOW_DEFINITION_ETAG.fullmatch(etag):
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "PUT",
+            self._url(f"/ui-api/control/workflow-definitions/{safe_id}"),
+            token,
+            key=key,
+            payload=payload,
+            if_match=etag,
+            success_statuses=frozenset({200, 201}),
+        )
+
+    def post_control_saved_workflow(
+        self,
+        definition_id: str,
+        token: str,
+        payload: Mapping[str, object],
+        *,
+        key: str,
+    ) -> bool:
+        safe_id = self._workflow_path_id(definition_id)
+        if safe_id is None:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "POST",
+            self._url(f"/ui-api/control/workflow-definitions/{safe_id}/runs"),
+            token,
+            key=key,
+            payload=payload,
+            success_statuses=frozenset({202}),
+        )
+
+    def _start_workflow_definition_request(
+        self,
+        method: str,
+        url: QUrl,
+        token: str,
+        *,
+        key: str,
+        success_statuses: frozenset[int],
+        payload: Mapping[str, object] | None = None,
+        if_match: str | None = None,
+    ) -> bool:
+        if key in self._workflow_replies:
+            return False
+        body: bytes | None = None
+        if payload is not None:
+            if not isinstance(payload, Mapping):
+                self.workflow_failed.emit(key, 0, "invalid_request")
+                return False
+            try:
+                body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode(
+                    "utf-8"
+                )
+            except (UnicodeEncodeError, TypeError, ValueError, RecursionError):
+                self.workflow_failed.emit(key, 0, "invalid_request")
+                return False
+            if len(body) > _MAX_WORKFLOW_REQUEST_BYTES:
+                self.workflow_failed.emit(key, 0, "request_too_large")
+                return False
+        request = self._request(url)
+        try:
+            self._add_workflow_headers(
+                request,
+                token,
+                json_body=body is not None,
+                transfer_timeout_ms=(
+                    _WORKFLOW_GET_TRANSFER_TIMEOUT_MS
+                    if method == "GET"
+                    else _WORKFLOW_POST_TRANSFER_TIMEOUT_MS
+                ),
+            )
+            if if_match is not None:
+                request.setRawHeader(b"If-Match", if_match.encode("ascii"))
+            if method == "GET":
+                reply = self._manager.get(request)
+            elif method == "POST":
+                reply = self._manager.post(request, body or b"")
+            elif method == "PUT":
+                put = getattr(self._manager, "put", None)
+                if not callable(put):
+                    raise ValueError("PUT is unavailable")
+                reply = put(request, body or b"")
+            else:
+                raise ValueError("unsupported workflow definition method")
+        except (UnicodeEncodeError, TypeError, ValueError):
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._track_workflow_reply(
+            reply,
+            key=key,
+            response_limit=_MAX_WORKFLOW_DEFINITION_RESPONSE_BYTES,
+            success_statuses=success_statuses,
+            preserve_http_status=True,
         )
 
     @staticmethod
@@ -402,6 +647,7 @@ class ApiClient(QObject):
         key: str,
         response_limit: int,
         success_statuses: frozenset[int],
+        preserve_http_status: bool = False,
     ) -> bool:
         if key in self._workflow_replies:
             return False
@@ -424,6 +670,7 @@ class ApiClient(QObject):
             key=key,
             response_limit=response_limit,
             success_statuses=success_statuses,
+            preserve_http_status=preserve_http_status,
         )
 
     def _track_workflow_reply(
@@ -433,6 +680,7 @@ class ApiClient(QObject):
         key: str,
         response_limit: int,
         success_statuses: frozenset[int],
+        preserve_http_status: bool = False,
     ) -> bool:
         if key in self._workflow_replies:
             reply.abort()
@@ -443,6 +691,8 @@ class ApiClient(QObject):
         self._workflow_response_bodies[key] = bytearray()
         self._workflow_response_limits[key] = response_limit
         self._workflow_success_statuses[key] = success_statuses
+        if preserve_http_status:
+            self._workflow_http_status_errors.add(key)
         reply.readyRead.connect(
             lambda key=key, reply=reply: self._consume_workflow_data(key, reply)
         )
@@ -464,6 +714,7 @@ class ApiClient(QObject):
         body = bytes(self._workflow_response_bodies.pop(key, bytearray()))
         self._workflow_response_limits.pop(key, None)
         self._workflow_success_statuses.pop(key, None)
+        self._workflow_http_status_errors.discard(key)
         return reply, body
 
     def _consume_workflow_data(self, key: str, reply: Any) -> bool:
@@ -517,11 +768,15 @@ class ApiClient(QObject):
         if not self._consume_workflow_data(key, active_reply):
             return
         success_statuses = self._workflow_success_statuses.get(key, frozenset())
+        preserve_http_status = key in self._workflow_http_status_errors
         _, body = self._drop_workflow_reply(key)
         status = self._status(active_reply)
         try:
             network_error = self._workflow_network_error(active_reply)
-            if network_error is not None or status == 0:
+            status_error = status not in success_statuses and status != 0
+            if (
+                network_error is not None and not (preserve_http_status and status_error)
+            ) or status == 0:
                 raise ApiClientError(network_error or "network_error")
             if status not in success_statuses:
                 raise ApiClientError(self._workflow_error_code(body))

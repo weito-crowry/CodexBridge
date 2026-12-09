@@ -31,6 +31,7 @@ from .contracts import canonical_json, parse_strict_json, sha256_json
 from .d6_child_bindings import ChildInvocationBindingV1, D6RootManifestV3
 from .d6_child_ledger import ChildInvocationLedgerV1, ChildInvocationTreeSnapshotV1
 from .d6_child_snapshot import D6VerifiedPinnedSnapshotV1
+from .d6_execution_evidence import _D6AgentEvidenceCollector
 from .strict_definitions import StrictDefinitionRevision
 from .strict_variables import _is_symlink_or_junction
 from .task_tree import classify_task_tree
@@ -618,6 +619,7 @@ def read_d6_agent_invocations_v1(
     allow_active_workflow_ids: frozenset[str] = frozenset(),
     tree_snapshot: ChildInvocationTreeSnapshotV1 | None = None,
     historical_readonly: bool = False,
+    _evidence_collector: _D6AgentEvidenceCollector | None = None,
 ) -> tuple[bool, tuple[Any, ...]]:
     """Return every invocation after the same strict verification as tree projection."""
     try:
@@ -631,6 +633,10 @@ def read_d6_agent_invocations_v1(
                 and type(tree_snapshot) is not ChildInvocationTreeSnapshotV1
             )
             or type(historical_readonly) is not bool
+            or (
+                _evidence_collector is not None
+                and type(_evidence_collector) is not _D6AgentEvidenceCollector
+            )
         ):
             raise D6AgentRuntimeError()
         authority = verify_d6_agent_authority_v1(
@@ -685,6 +691,8 @@ def read_d6_agent_invocations_v1(
             for record in _verified_scope_records(
                 scope,
                 allow_active=workflow_id in allow_active_workflow_ids,
+                root_run_id=manifest.run_id,
+                evidence_collector=_evidence_collector,
             ):
                 if record.invocation_id in invocation_ids:
                     raise D6AgentRuntimeError()
@@ -1146,12 +1154,37 @@ def _verified_scope_records(
     scope: _AgentScope,
     *,
     allow_active: bool,
+    root_run_id: str | None = None,
+    evidence_collector: _D6AgentEvidenceCollector | None = None,
 ) -> tuple[Any, ...]:
     calls, plan = _scope_agent_plan(scope)
     records = _all_invocations(scope.ledger)
     for record in records:
         request, _call = _verify_scope_record_identity(scope, record, calls, plan)
-        _verify_scope_record_outcome(record, request, allow_active=allow_active)
+        result_status = _verify_scope_record_outcome(
+            record,
+            request,
+            allow_active=allow_active,
+        )
+        if evidence_collector is not None:
+            try:
+                if type(root_run_id) is not str:
+                    raise D6AgentRuntimeError()
+                evidence_collector.append(
+                    execution_id=scope.execution_id,
+                    workflow_id=scope.workflow_id,
+                    definition_id=scope.revision.definition_id,
+                    definition_revision=scope.revision.revision,
+                    node_pointer=record.node_pointer,
+                    iteration_vector=tuple(record.iteration_vector),
+                    invocation_id=record.invocation_id,
+                    operation=record.operation,
+                    dispatch_state=record.dispatch_state,
+                    result_status=result_status,
+                    created_ms=record.created_ms,
+                )
+            except Exception:
+                evidence_collector.invalidate()
     return records
 
 
@@ -1204,7 +1237,7 @@ def _verify_scope_record_outcome(
     request: Any,
     *,
     allow_active: bool,
-) -> None:
+) -> str | None:
     active_without_result = (
         allow_active
         and record.result_json is None
@@ -1223,7 +1256,7 @@ def _verify_scope_record_outcome(
     ):
         raise D6AgentRuntimeError()
     if active_without_result:
-        return
+        return None
     result = AgentResult.from_json(record.result_json)
     if (
         result.invocation_id != record.invocation_id
@@ -1245,6 +1278,7 @@ def _verify_scope_record_outcome(
         )
     ):
         raise D6AgentRuntimeError()
+    return result.status
 
 
 def _scope_directory(

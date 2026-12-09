@@ -1331,6 +1331,98 @@ class StrictWorkflowDefinitionStore:
             )
             return DefinitionPage(items=tuple(page_items), next_cursor=next_cursor)
 
+    def list_gui_summaries(
+        self,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> tuple[tuple[dict[str, object], ...], str | None]:
+        """Return compact GUI labels without validating revision or D6 graph content.
+
+        Every returned row is marked unverified. The selected detail endpoint remains
+        the authority for source, contract, ETag, and graph validity.
+        """
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise DefinitionInvalid("workflow definition list limit is invalid")
+        after = _decode_cursor(cursor)
+        with self._read_connection(required=False) as connection:
+            if connection is None:
+                return (), None
+            query = """
+                SELECT d.definition_id, d.latest_revision,
+                       d.created_at AS definition_created_at,
+                       d.updated_at AS definition_updated_at,
+                       r.revision AS revision_number,
+                       r.source_yaml
+                FROM workflow_definitions AS d
+                LEFT JOIN workflow_definition_revisions AS r
+                  ON r.definition_id = d.definition_id
+                 AND r.revision = d.latest_revision
+            """
+            if after is None:
+                rows = connection.execute(
+                    query + " ORDER BY d.created_at DESC, d.definition_id DESC LIMIT ?",
+                    (limit + 1,),
+                ).fetchall()
+            else:
+                last_created_at, last_definition_id = after
+                rows = connection.execute(
+                    query
+                    + """
+                    WHERE d.created_at < ?
+                       OR (d.created_at = ? AND d.definition_id < ?)
+                    ORDER BY d.created_at DESC, d.definition_id DESC
+                    LIMIT ?
+                    """,
+                    (last_created_at, last_created_at, last_definition_id, limit + 1),
+                ).fetchall()
+
+        items: list[dict[str, object]] = []
+        for row in rows:
+            definition_id = _validate_definition_id(row["definition_id"])
+            latest = row["latest_revision"]
+            if type(latest) is not int or latest < 1:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            created_at = row["definition_created_at"]
+            updated_at = row["definition_updated_at"]
+            if not isinstance(created_at, str) or not isinstance(updated_at, str):
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            document_name: str | None = None
+            source_yaml = row["source_yaml"]
+            if (
+                row["revision_number"] == latest
+                and isinstance(source_yaml, str)
+                and len(source_yaml.encode("utf-8", errors="strict")) <= 64 * 1024
+            ):
+                try:
+                    definition = parse_workflow_text(source_yaml)
+                    document = definition.get("document")
+                    candidate = document.get("name") if isinstance(document, dict) else None
+                    if isinstance(candidate, str) and len(candidate) <= 256:
+                        document_name = candidate
+                except Exception:
+                    document_name = None
+            items.append(
+                {
+                    "definition_id": definition_id,
+                    "latest_revision": latest,
+                    "document_name": document_name,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "verification_status": "unverified",
+                }
+            )
+
+        page_items = items[:limit]
+        next_cursor = (
+            _encode_cursor(
+                cast(str, page_items[-1]["created_at"]),
+                cast(str, page_items[-1]["definition_id"]),
+            )
+            if len(items) > limit and page_items
+            else None
+        )
+        return tuple(page_items), next_cursor
+
     def _revision_from_row(
         self,
         connection: sqlite3.Connection,

@@ -239,6 +239,18 @@ class WorkflowSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkflowListSummary:
+    """GUI-only request-ledger identity with deliberately unverified status."""
+
+    workflow_id: str
+    run_id: str
+    status: str
+    created_at: str
+    updated_at: str
+    status_verified: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class _StrictRunMetadata:
     run_format_version: int | None = None
     contract_version: int | None = None
@@ -335,6 +347,7 @@ class _RunInspection:
     _request_generation: _REQUEST_ROW_GENERATION | None = field(
         default=None, repr=False, compare=False
     )
+    _d6_execution_evidence: Any | None = field(default=None, repr=False, compare=False)
 
 
 class WorkflowService:
@@ -1836,6 +1849,17 @@ class WorkflowService:
         except (OSError, sqlite3.Error, ValueError):
             raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
 
+    async def list_workflow_summaries(self, *, limit: int = 50) -> list[WorkflowListSummary]:
+        """Read compact GUI list headers without treating ledger status as authority."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise WorkflowRequestError("workflow list limit must be between 1 and 100")
+        try:
+            return await asyncio.to_thread(_list_workflow_summaries, self._state_root, limit)
+        except WorkflowServiceUnavailable:
+            raise
+        except (OSError, sqlite3.Error, ValueError):
+            raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
+
     async def get_workflow(self, workflow_id: str) -> WorkflowSnapshot:
         normalized = _normalize_workflow_id(workflow_id)
         try:
@@ -1878,27 +1902,35 @@ class WorkflowService:
         except (OSError, sqlite3.Error, ValueError):
             raise WorkflowServiceUnavailable("workflow result is unavailable") from None
 
-    async def get_workflow_tasks(self, workflow_id: str) -> dict[str, Any]:
+    async def get_workflow_tasks(
+        self, workflow_id: str, *, projection_version: int = 1
+    ) -> dict[str, Any]:
+        _validate_task_projection_version(projection_version)
         normalized = _normalize_workflow_id(workflow_id)
         try:
             row = await asyncio.to_thread(_find_workflow, self._state_root, normalized)
             if row is None:
                 raise WorkflowNotFoundError("workflow was not found")
+            inspection_kwargs: dict[str, Any] = {
+                "allowed_roots": self._allowed_roots,
+                "worker_status": self._worker_status_for_run(row.run_id),
+            }
+            if projection_version == 2:
+                inspection_kwargs["include_execution_evidence"] = True
             inspection = await asyncio.to_thread(
-                _inspect_run,
-                self._state_root,
-                row,
-                allowed_roots=self._allowed_roots,
-                worker_status=self._worker_status_for_run(row.run_id),
+                _inspect_run, self._state_root, row, **inspection_kwargs
             )
             from .task_projection import project_workflow_tasks
 
+            projection_kwargs: dict[str, Any] = {"allowed_roots": self._allowed_roots}
+            if projection_version == 2:
+                projection_kwargs["projection_version"] = 2
             return await asyncio.to_thread(
                 project_workflow_tasks,
                 self._state_root,
                 row,
                 inspection,
-                allowed_roots=self._allowed_roots,
+                **projection_kwargs,
             )
         except (WorkflowNotFoundError, WorkflowServiceUnavailable):
             raise
@@ -1911,7 +1943,9 @@ class WorkflowService:
         *,
         after_id: int = 0,
         limit: int = 100,
+        projection_version: int = 1,
     ) -> dict[str, Any]:
+        _validate_task_projection_version(projection_version)
         if type(after_id) is not int or not 0 <= after_id <= 2**63 - 1:
             raise WorkflowRequestError("after_id must be a non-negative integer")
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -1921,23 +1955,30 @@ class WorkflowService:
             row = await asyncio.to_thread(_find_workflow, self._state_root, normalized)
             if row is None:
                 raise WorkflowNotFoundError("workflow was not found")
+            inspection_kwargs: dict[str, Any] = {
+                "allowed_roots": self._allowed_roots,
+                "worker_status": self._worker_status_for_run(row.run_id),
+            }
+            if projection_version == 2:
+                inspection_kwargs["include_execution_evidence"] = True
             inspection = await asyncio.to_thread(
-                _inspect_run,
-                self._state_root,
-                row,
-                allowed_roots=self._allowed_roots,
-                worker_status=self._worker_status_for_run(row.run_id),
+                _inspect_run, self._state_root, row, **inspection_kwargs
             )
             from .task_projection import project_workflow_task_events
 
+            projection_kwargs: dict[str, Any] = {
+                "after_id": after_id,
+                "limit": limit,
+                "allowed_roots": self._allowed_roots,
+            }
+            if projection_version == 2:
+                projection_kwargs["projection_version"] = 2
             return await asyncio.to_thread(
                 project_workflow_task_events,
                 self._state_root,
                 row,
                 inspection,
-                after_id=after_id,
-                limit=limit,
-                allowed_roots=self._allowed_roots,
+                **projection_kwargs,
             )
         except (WorkflowNotFoundError, WorkflowServiceUnavailable):
             raise
@@ -3038,6 +3079,40 @@ def _list_workflows(
     return snapshots
 
 
+def _list_workflow_summaries(
+    state_root: Path,
+    limit: int,
+) -> list[WorkflowListSummary]:
+    root = _ensure_state_root(state_root, create=False)
+    if root is None:
+        return []
+    database = root / "requests.sqlite"
+    if database.is_symlink():
+        raise WorkflowServiceUnavailable("workflow request ledger is invalid")
+    if not database.exists():
+        return []
+    connection = _connect_read(database)
+    try:
+        rows = connection.execute(
+            "SELECT client_request_id, workflow_id, run_id, request_digest, state, "
+            "created_at, updated_at FROM workflow_requests "
+            "ORDER BY created_at DESC, workflow_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    finally:
+        connection.close()
+    return [
+        WorkflowListSummary(
+            workflow_id=row.workflow_id,
+            run_id=row.run_id,
+            status="unknown",
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+        for row in (_row_from_sql(raw) for raw in rows)
+    ]
+
+
 def _reserve_request(
     worker_manager: WorkflowWorkerStarter,
     state_root: Path,
@@ -3444,12 +3519,18 @@ def _is_managed_worker_in_progress(
     )
 
 
+def _validate_task_projection_version(value: int) -> None:
+    if type(value) is not int or value not in {1, 2}:
+        raise WorkflowRequestError("projection_version must be 1 or 2")
+
+
 def _inspect_run(
     state_root: Path,
     row: _RequestRow,
     *,
     allowed_roots: tuple[str, ...] = (),
     worker_status: WorkflowWorkerStatus | None = None,
+    include_execution_evidence: bool = False,
 ) -> _RunInspection:
     base_updated = row.updated_at
     strict_candidate = False
@@ -3464,6 +3545,9 @@ def _inspect_run(
             isinstance(manifest_claim, dict) and "run_format_version" in manifest_claim
         )
         if isinstance(manifest_claim, dict) and manifest_claim.get("run_format_version") == 3:
+            inspect_kwargs: dict[str, Any] = {}
+            if include_execution_evidence:
+                inspect_kwargs["include_execution_evidence"] = True
             return _inspect_d6_reserved_run(
                 state_root,
                 run_dir,
@@ -3471,6 +3555,7 @@ def _inspect_run(
                 manifest_bytes,
                 updated_at=base_updated,
                 worker_status=worker_status,
+                **inspect_kwargs,
             )
         strict_verification = verify_strict_reserved_readonly(
             state_root,
@@ -3806,8 +3891,12 @@ def _inspect_d6_reserved_run(
     *,
     updated_at: str,
     worker_status: WorkflowWorkerStatus | None,
+    include_execution_evidence: bool = False,
 ) -> _RunInspection:
     verified_bindings: list[StrictWorkflowRequestReservation] = []
+    inspect_kwargs: dict[str, Any] = {}
+    if include_execution_evidence:
+        inspect_kwargs["include_execution_evidence"] = True
     inspection = _inspect_d6_reserved_run_impl(
         state_root,
         run_dir,
@@ -3816,6 +3905,7 @@ def _inspect_d6_reserved_run(
         updated_at=updated_at,
         worker_status=worker_status,
         verified_bindings=verified_bindings,
+        **inspect_kwargs,
     )
     if (
         inspection.status in _TERMINAL_STATES
@@ -3836,6 +3926,7 @@ def _inspect_d6_reserved_run_impl(
     updated_at: str,
     worker_status: WorkflowWorkerStatus | None,
     verified_bindings: list[StrictWorkflowRequestReservation],
+    include_execution_evidence: bool = False,
 ) -> _RunInspection:
     """Project v3 roots from their reservation, native tree, and worker terminal."""
     from .d6_child_ledger_v2 import ChildInvocationLedgerV2
@@ -3987,6 +4078,9 @@ def _inspect_d6_reserved_run_impl(
                 _strict_metadata=replace(metadata, reason_code="strict_execution_invalid"),
                 _verified_workspace=verified_workspace,
             )
+        projection_kwargs: dict[str, Any] = {}
+        if include_execution_evidence:
+            projection_kwargs["include_execution_evidence"] = True
         projection = project_d6_tree_status(
             reserved.snapshot,
             ledger,
@@ -3994,6 +4088,7 @@ def _inspect_d6_reserved_run_impl(
             worker_observation,
             agent_authority_json=authority_json,
             historical_readonly=True,
+            **projection_kwargs,
         )
         terminal_path = run_dir / "d6-terminal.json"
         terminal: dict[str, Any] | None = None
@@ -4076,6 +4171,8 @@ def _inspect_d6_reserved_run_impl(
                     _strict_verified=True,
                     _strict_candidate=True,
                     _strict_metadata=replace(metadata, reason_code=None),
+                    _d6_agent_invocations=projection.agent_invocations,
+                    _d6_execution_evidence=projection._execution_evidence,
                     _verified_workspace=verified_workspace,
                 )
             if projection.status in {"starting", "running"}:
@@ -4102,6 +4199,7 @@ def _inspect_d6_reserved_run_impl(
                         _strict_candidate=True,
                         _strict_metadata=replace(metadata, reason_code=None),
                         _d6_agent_invocations=projection.agent_invocations,
+                        _d6_execution_evidence=projection._execution_evidence,
                         _verified_workspace=verified_workspace,
                     )
                 return reconciliation(worker_state)
@@ -4119,6 +4217,7 @@ def _inspect_d6_reserved_run_impl(
                         _strict_candidate=True,
                         _strict_metadata=replace(metadata, reason_code=None),
                         _d6_agent_invocations=projection.agent_invocations,
+                        _d6_execution_evidence=projection._execution_evidence,
                         _verified_workspace=verified_workspace,
                     )
             return reconciliation(worker_state)
@@ -4178,6 +4277,7 @@ def _inspect_d6_reserved_run_impl(
                         _strict_candidate=True,
                         _strict_metadata=replace(metadata, reason_code=None),
                         _d6_agent_invocations=projection.agent_invocations,
+                        _d6_execution_evidence=projection._execution_evidence,
                         _verified_workspace=verified_workspace,
                     )
             if (
@@ -4209,6 +4309,7 @@ def _inspect_d6_reserved_run_impl(
                 _strict_candidate=True,
                 _strict_metadata=replace(metadata, reason_code=None),
                 _d6_agent_invocations=projection.agent_invocations,
+                _d6_execution_evidence=projection._execution_evidence,
                 _verified_workspace=verified_workspace,
             )
 
@@ -4237,6 +4338,7 @@ def _inspect_d6_reserved_run_impl(
                 _strict_candidate=True,
                 _strict_metadata=replace(metadata, reason_code=reason_code),
                 _d6_agent_invocations=projection.agent_invocations,
+                _d6_execution_evidence=projection._execution_evidence,
                 _verified_workspace=verified_workspace,
             )
         return reconciliation(worker_state)

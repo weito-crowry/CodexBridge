@@ -57,6 +57,7 @@ class FakeManager:
         self.replies = replies
         self.requests: list[Any] = []
         self.post_bodies: list[bytes] = []
+        self.put_bodies: list[bytes] = []
 
     def get(self, request: Any) -> FakeReply:
         self.requests.append(request)
@@ -65,6 +66,11 @@ class FakeManager:
     def post(self, request: Any, body: bytes) -> FakeReply:
         self.requests.append(request)
         self.post_bodies.append(body)
+        return self.replies.pop(0)
+
+    def put(self, request: Any, body: bytes) -> FakeReply:
+        self.requests.append(request)
+        self.put_bodies.append(body)
         return self.replies.pop(0)
 
 
@@ -102,6 +108,57 @@ def test_workflow_client_reports_http_status_and_safe_error_code(
     assert b"raw secret" not in repr(failures).encode()
 
 
+@pytest.mark.parametrize(
+    ("status", "body", "network_error", "expected"),
+    [
+        (
+            403,
+            b'{"error":"forbidden"}',
+            QNetworkReply.NetworkError.ContentAccessDenied.value,
+            "forbidden",
+        ),
+        (
+            404,
+            b'{"error":"workflow_not_found"}',
+            QNetworkReply.NetworkError.ContentNotFoundError.value,
+            "workflow_not_found",
+        ),
+        (
+            500,
+            b'{"error":"internal_error"}',
+            QNetworkReply.NetworkError.InternalServerError.value,
+            "internal_error",
+        ),
+    ],
+)
+def test_workflow_summary_preserves_qt_http_errors(
+    status: int, body: bytes, network_error: int, expected: str
+) -> None:
+    _app()
+    reply = FakeReply(body, status, network_error)
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert client.get_control_workflows("safe-token", key="list")
+    reply.finished.emit()
+
+    assert failures == [("list", status, expected)]
+
+
+def test_workflow_summary_keeps_qt_timeout_as_timeout() -> None:
+    _app()
+    reply = FakeReply(b"", 0, QNetworkReply.NetworkError.TimeoutError.value)
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert client.get_control_workflows("safe-token", key="list")
+    reply.finished.emit()
+
+    assert failures == [("list", 0, "timeout")]
+
+
 def test_workflow_client_authenticates_and_accepts_only_expected_success_status() -> None:
     _app()
     reply = FakeReply(b'{"workflows":[],"limit":50,"truncated":false}', 200)
@@ -112,13 +169,170 @@ def test_workflow_client_authenticates_and_accepts_only_expected_success_status(
 
     assert client.get_control_workflows("safe-token", key="list")
     request = manager.requests[0]
-    assert request.url().toString() == ("http://127.0.0.1:8001/ui-api/control/workflows?limit=50")
+    assert request.url().toString() == (
+        "http://127.0.0.1:8001/ui-api/control/workflows-summary?limit=50"
+    )
     assert bytes(request.rawHeader("Authorization")) == b"Bearer safe-token"
     assert bytes(request.rawHeader("Accept")) == b"application/json"
     assert reply.error() == QNetworkReply.NetworkError.NoError.value
     reply.finished.emit()
 
     assert successes == [("list", 200, {"workflows": [], "limit": 50, "truncated": False})]
+
+
+def test_workflow_execution_reads_negotiate_schema_two_without_changing_v1_urls() -> None:
+    _app()
+    manager = FakeManager([FakeReply(b"{}"), FakeReply(b"{}"), FakeReply(b"{}")])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+
+    assert client.get_control_workflow_tasks("workflow-1", "safe-token", key="tasks-v1")
+    assert client.get_control_workflow_tasks(
+        "workflow-1", "safe-token", key="tasks-v2", projection_version=2
+    )
+    assert client.get_control_workflow_task_events(
+        "workflow-1", "safe-token", after_id=7, limit=50, key="events-v2", projection_version=2
+    )
+
+    assert manager.requests[0].url().toString() == (
+        "http://127.0.0.1:8001/ui-api/control/workflows/workflow-1/tasks"
+    )
+    assert manager.requests[1].url().toString() == (
+        "http://127.0.0.1:8001/ui-api/control/workflows/workflow-1/tasks?projection_version=2"
+    )
+    assert manager.requests[2].url().toString() == (
+        "http://127.0.0.1:8001/ui-api/control/workflows/workflow-1/task-events"
+        "?after_id=7&limit=50&projection_version=2"
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "network_error"),
+    [
+        ("tasks", QNetworkReply.NetworkError.ContentAccessDenied.value),
+        ("events", QNetworkReply.NetworkError.ProtocolInvalidOperationError.value),
+    ],
+)
+def test_workflow_v2_maps_qt_http_error_status_for_unknown_projection_query(
+    kind: str, network_error: int
+) -> None:
+    _app()
+    reply = FakeReply(b'{"error":"invalid_query"}', 400, network_error)
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    if kind == "tasks":
+        assert client.get_control_workflow_tasks(
+            "workflow-1", "safe-token", key="v2", projection_version=2
+        )
+    else:
+        assert client.get_control_workflow_task_events(
+            "workflow-1",
+            "safe-token",
+            key="v2",
+            projection_version=2,
+        )
+    reply.finished.emit()
+
+    assert failures == [("v2", 400, "invalid_query")]
+
+
+@pytest.mark.parametrize(
+    ("kind", "status", "network_error", "body", "expected"),
+    [
+        (
+            "tasks",
+            403,
+            QNetworkReply.NetworkError.ContentAccessDenied.value,
+            b'{"error":"forbidden"}',
+            "forbidden",
+        ),
+        (
+            "events",
+            0,
+            QNetworkReply.NetworkError.TimeoutError.value,
+            b"",
+            "timeout",
+        ),
+    ],
+)
+def test_workflow_v2_does_not_hide_authorization_or_timeout_as_http_query_error(
+    kind: str, status: int, network_error: int, body: bytes, expected: str
+) -> None:
+    _app()
+    reply = FakeReply(body, status, network_error)
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    if kind == "tasks":
+        assert client.get_control_workflow_tasks(
+            "workflow-1", "safe-token", key="v2", projection_version=2
+        )
+    else:
+        assert client.get_control_workflow_task_events(
+            "workflow-1", "safe-token", key="v2", projection_version=2
+        )
+    reply.finished.emit()
+
+    assert failures == [("v2", status, expected)]
+
+
+def test_workflow_v1_keeps_existing_http_network_error_mapping() -> None:
+    _app()
+    reply = FakeReply(
+        b'{"error":"invalid_query"}', 400, QNetworkReply.NetworkError.ContentAccessDenied.value
+    )
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert client.get_control_workflow_tasks("workflow-1", "safe-token", key="v1")
+    reply.finished.emit()
+
+    assert failures == [("v1", 400, "network_error")]
+
+
+@pytest.mark.parametrize("version", [True, False, 0, 3, "2"])
+def test_workflow_execution_reads_reject_invalid_projection_version(version: object) -> None:
+    _app()
+    manager = FakeManager([])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert not client.get_control_workflow_tasks(
+        "workflow-1",
+        "safe-token",
+        key="bad-tasks",
+        projection_version=version,  # type: ignore[arg-type]
+    )
+    assert not client.get_control_workflow_task_events(
+        "workflow-1",
+        "safe-token",
+        key="bad-events",
+        projection_version=version,  # type: ignore[arg-type]
+    )
+
+    assert failures == [
+        ("bad-tasks", 0, "invalid_request"),
+        ("bad-events", 0, "invalid_request"),
+    ]
+    assert manager.requests == []
+
+
+def test_workflow_child_graph_reads_exact_saved_revision() -> None:
+    _app()
+    manager = FakeManager([FakeReply(b"{}")])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+
+    assert client.get_control_workflow_definition_graph(
+        "definition-1", 7, "safe-token", key="child-graph"
+    )
+
+    assert manager.requests[0].url().toString() == (
+        "http://127.0.0.1:8001/ui-api/control/workflow-definitions/definition-1/graph?revision=7"
+    )
 
 
 def test_workflow_client_posts_json_once_and_returns_202_payload() -> None:
@@ -257,6 +471,195 @@ def test_workflow_client_accepts_202_for_result_polling() -> None:
     reply.finished.emit()
 
     assert successes == [("result", 202, {"workflow_id": "workflow-one", "status": "running"})]
+
+
+def test_workflow_definition_client_lists_reads_revision_and_validates() -> None:
+    _app()
+    replies = [
+        FakeReply(b'{"definitions":[],"next_cursor":"v1:next"}', 200),
+        FakeReply(b'{"definition_id":"definition-id","revision":1}', 200),
+        FakeReply(b'{"definition_id":"definition-id","revision":2}', 200),
+        FakeReply(b'{"valid":true,"source_sha256":"a","canonical_sha256":"b"}', 200),
+    ]
+    manager = FakeManager(list(replies))
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    successes: list[tuple[str, int, object]] = []
+    client.workflow_succeeded.connect(lambda *args: successes.append(args))
+    definition_id = "00000000-0000-4000-8000-000000000001"
+
+    assert client.get_control_workflow_definitions(
+        "safe-token", key="definitions:list", cursor="v1:cursor"
+    )
+    assert client.get_control_workflow_definition(definition_id, "safe-token", key="latest")
+    assert client.get_control_workflow_definition(
+        definition_id, "safe-token", key="revision", revision=2
+    )
+    assert client.validate_control_workflow_definition(
+        "safe-token",
+        {"source_yaml": "document: {}\n", "max_live_codex_jobs": 1},
+        key="validate",
+    )
+
+    assert (
+        manager.requests[0]
+        .url()
+        .toString()
+        .endswith("/workflow-definitions-summary?limit=50&cursor=v1:cursor")
+    )
+    assert manager.requests[1].url().toString().endswith(f"/workflow-definitions/{definition_id}")
+    assert (
+        manager.requests[2]
+        .url()
+        .toString()
+        .endswith(f"/workflow-definitions/{definition_id}/revisions/2")
+    )
+    assert manager.requests[3].url().toString().endswith("/workflow-definitions/validate")
+    for reply in replies:
+        reply.finished.emit()
+
+
+def test_workflow_definition_create_update_use_json_put_and_safe_http_errors() -> None:
+    _app()
+    definition_id = "00000000-0000-4000-8000-000000000001"
+    etag = '"workflow-definition-v2-' + "a" * 64 + '"'
+    created = FakeReply(b'{"definition_id":"new-id","revision":1}', 201)
+    conflict = FakeReply(b'{"error":"precondition_failed"}', 412, error=1)
+    manager = FakeManager([created, conflict])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    successes: list[tuple[str, int, object]] = []
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_succeeded.connect(lambda *args: successes.append(args))
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+    create_payload = {
+        "mutation_request_id": "00000000-0000-4000-8000-000000000002",
+        "source_yaml": "document:\n  name: original text\n",
+        "max_live_codex_jobs": 2,
+        "contract": {"future_field": "kept"},
+    }
+    update_payload = {
+        **create_payload,
+        "mutation_request_id": "00000000-0000-4000-8000-000000000003",
+    }
+
+    assert client.create_control_workflow_definition("safe-token", create_payload, key="create")
+    assert client.update_control_workflow_definition(
+        definition_id, "safe-token", update_payload, etag=etag, key="update"
+    )
+    assert json.loads(manager.post_bodies[0]) == create_payload
+    request = manager.requests[1]
+    assert request.url().toString().endswith(f"/workflow-definitions/{definition_id}")
+    assert bytes(request.rawHeader("If-Match")) == etag.encode("ascii")
+    assert json.loads(manager.put_bodies[0]) == update_payload
+    created.finished.emit()
+    conflict.finished.emit()
+
+    assert successes == [("create", 201, {"definition_id": "new-id", "revision": 1})]
+    assert failures == [("update", 412, "precondition_failed")]
+
+
+def test_saved_workflow_client_posts_fixed_revision_input_and_accepts_only_202() -> None:
+    _app()
+    definition_id = "00000000-0000-4000-8000-000000000001"
+    response = {
+        "definition_id": definition_id,
+        "revision": 2,
+        "workflow_id": "00000000-0000-4000-8000-000000000002",
+        "run_id": "run-" + "a" * 32,
+        "status": "starting",
+    }
+    reply = FakeReply(json.dumps(response).encode("utf-8"), 202)
+    manager = FakeManager([reply])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    successes: list[tuple[str, int, object]] = []
+    client.workflow_succeeded.connect(lambda *args: successes.append(args))
+    payload = {
+        "client_request_id": "00000000-0000-4000-8000-000000000003",
+        "revision": 2,
+        "workspace_root": "C:\\work\\fixture",
+        "input": {"items": ["one"]},
+    }
+
+    assert client.post_control_saved_workflow(
+        definition_id, "safe-token", payload, key="saved-start"
+    )
+    request = manager.requests[0]
+    assert request.url().toString().endswith(f"/workflow-definitions/{definition_id}/runs")
+    assert json.loads(manager.post_bodies[0]) == payload
+    reply.finished.emit()
+
+    assert successes == [("saved-start", 202, response)]
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (400, b'{"error":"workflow_input_invalid"}', "workflow_input_invalid"),
+        (403, b'{"error":"forbidden"}', "forbidden"),
+        (409, b'{"error":"request_id_conflict"}', "request_id_conflict"),
+        (503, b'{"error":"workflow_worker_not_ready"}', "workflow_worker_not_ready"),
+    ],
+)
+def test_saved_workflow_client_preserves_safe_http_errors(
+    status: int, body: bytes, expected: str
+) -> None:
+    _app()
+    reply = FakeReply(body, status)
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert client.post_control_saved_workflow(
+        "00000000-0000-4000-8000-000000000001",
+        "safe-token",
+        {"client_request_id": "request", "revision": 1, "workspace_root": "C:\\work"},
+        key="saved-start",
+    )
+    reply.finished.emit()
+
+    assert failures == [("saved-start", status, expected)]
+
+
+def test_saved_workflow_client_stops_an_oversized_accepted_response() -> None:
+    _app()
+    reply = FakeReply(b"x" * (1024 * 1024 + 1), 202)
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert client.post_control_saved_workflow(
+        "00000000-0000-4000-8000-000000000001",
+        "safe-token",
+        {"client_request_id": "request", "revision": 1, "workspace_root": "C:\\work"},
+        key="saved-start",
+    )
+    reply.readyRead.emit()
+
+    assert failures == [("saved-start", 202, "response_too_large")]
+    assert reply.aborted and reply.deleted
+
+
+def test_saved_workflow_client_rejects_an_oversized_request_before_network_send() -> None:
+    _app()
+    manager = FakeManager([])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    accepted = client.post_control_saved_workflow(
+        "00000000-0000-4000-8000-000000000001",
+        "safe-token",
+        {
+            "client_request_id": "request",
+            "revision": 1,
+            "workspace_root": "C:\\work",
+            "input": {"value": "x" * (128 * 1024)},
+        },
+        key="saved-start",
+    )
+
+    assert not accepted
+    assert manager.requests == []
+    assert failures == [("saved-start", 0, "request_too_large")]
 
 
 @pytest.mark.parametrize(

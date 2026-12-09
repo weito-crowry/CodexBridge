@@ -11,6 +11,7 @@ from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
 from codex_bridge.ui_api import create_ui_app
 from codex_bridge.workflows.definitions import WorkflowDefinitionRepository
+from codex_bridge.workflows.strict_definition_repository import StrictWorkflowDefinitionRepository
 from tests.test_workflows_api import _workflow_yaml
 
 _TOKEN = "definition-api-test-token"
@@ -112,6 +113,13 @@ async def test_http_definition_routes_create_read_validate_update_history_and_gr
         assert "source_yaml" not in listed.text
         assert "private-definition-prompt" not in listed.text
 
+        summary = await client.get(_BASE + "-summary?limit=1", headers=_auth())
+        assert summary.status_code == 200
+        assert summary.json()["projection"] == "unverified_summary"
+        assert summary.json()["definitions"][0]["verification_status"] == "verified"
+        assert "source_yaml" not in summary.text
+        assert "contract" not in summary.text
+
         detail = await client.get(f"{_BASE}/{definition_id}", headers=_auth())
         revision_one = await client.get(f"{_BASE}/{definition_id}/revisions/1", headers=_auth())
         assert detail.status_code == revision_one.status_code == 200
@@ -143,6 +151,70 @@ async def test_http_definition_routes_create_read_validate_update_history_and_gr
 
     database = state_root / "definitions.sqlite"
     assert database.is_file()
+
+
+@pytest.mark.asyncio
+async def test_gui_definition_summary_skips_graph_validation_and_marks_rows_unverified(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "strict-summary-state"
+    repository = StrictWorkflowDefinitionRepository(state_root)
+    repository._strict_store.initialize_new_database()
+    source = _source("fast-summary-name", "private-summary-prompt")
+    created = repository.create(
+        mutation_request_id="summary-create",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+    )
+    config = replace(
+        _settings(tmp_path),
+        workflow_strict_runtime_enabled=True,
+        workflow_strict_child_workflows_enabled=True,
+    )
+    app = create_ui_app(
+        FakeBridge(),
+        ActivityStore(),
+        config,
+        workflow_definitions=repository,
+    )
+    database = state_root / "definitions.sqlite"
+    before = database.read_bytes()
+
+    def unexpected_full_list(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("GUI summary must not compile definitions or validate child graphs")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(repository, "list_d6", unexpected_full_list)
+        scoped.setattr(repository._strict_store, "_revision_from_row", unexpected_full_list)
+        async with httpx.AsyncClient(
+            transport=_transport(app), base_url="http://localhost"
+        ) as client:
+            response = await client.get(
+                _BASE + "-summary?limit=1",
+                headers=_auth(),
+            )
+
+    assert response.status_code == 200
+    assert response.json()["projection"] == "unverified_summary"
+    row = response.json()["definitions"][0]
+    assert row == {
+        "definition_id": created.definition_id,
+        "latest_revision": 1,
+        "document_name": "fast-summary-name",
+        "created_at": created.created_at,
+        "updated_at": created.created_at,
+        "verification_status": "unverified",
+    }
+    assert "private-summary-prompt" not in response.text
+    assert "source_yaml" not in row and "contract" not in row
+    assert database.read_bytes() == before
+
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        verified_list = await client.get(_BASE, headers=_auth())
+    assert verified_list.status_code == 200
+    assert "verification_status" not in verified_list.json()["definitions"][0]
+    assert "etag" in verified_list.json()["definitions"][0]
     assert not (state_root / "requests.sqlite").exists()
 
 
@@ -445,12 +517,22 @@ async def test_http_get_preserves_database_and_classifies_corruption_and_large_r
         detail = await client.get(f"{_BASE}/{created.json()['definition_id']}", headers=_auth())
         assert detail.status_code == 200
         assert database.read_bytes() == original_bytes
+        graph = await client.get(
+            f"{_BASE}/{created.json()['definition_id']}/graph", headers=_auth()
+        )
+        assert graph.status_code == 200
+        assert database.read_bytes() == original_bytes
 
         monkeypatch.setattr(api_module, "_MAX_HTTP_RESPONSE_BYTES", 1)
         oversized = await client.get(f"{_BASE}/{created.json()['definition_id']}", headers=_auth())
+        oversized_graph = await client.get(
+            f"{_BASE}/{created.json()['definition_id']}/graph", headers=_auth()
+        )
 
     assert oversized.status_code == 413
     assert oversized.json() == {"error": "response_too_large"}
+    assert oversized_graph.status_code == 413
+    assert oversized_graph.json() == {"error": "response_too_large"}
 
     corrupt_root = tmp_path / "corrupt"
     corrupt_root.mkdir()

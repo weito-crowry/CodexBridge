@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -113,6 +114,51 @@ def test_graph_draws_virtual_scope_edges_and_keeps_unknown_distinct() -> None:
     assert len(widget.edge_items) == 3
     assert len(widget.virtual_node_items) == 2
     assert len(widget.graph_scene.items()) <= 2048
+
+
+def test_execution_graph_node_text_contrasts_in_light_and_dark_themes() -> None:
+    app = _app()
+    prior_palette = app.palette()
+    widget = WorkflowExecutionGraphWidget()
+    assert widget.set_snapshot("workflow-one", _snapshot())
+    node = widget.node_items["/do/0/loop"]
+    node.setSelected(True)
+    try:
+        for window_color, palette_text, expect_light_text in (
+            ("#202124", "#ffffff", True),
+            ("#ffffff", "#101010", False),
+        ):
+            palette = QPalette(prior_palette)
+            palette.setColor(QPalette.ColorRole.Window, QColor(window_color))
+            palette.setColor(QPalette.ColorRole.Text, QColor(palette_text))
+            app.setPalette(palette)
+            image = QImage(240, 96, QImage.Format.Format_ARGB32)
+            image.fill(QColor("#ffffff"))
+            painter = QPainter(image)
+            widget.graph_scene.render(
+                painter,
+                QRectF(0, 0, 240, 96),
+                node.sceneBoundingRect(),
+            )
+            painter.end()
+            if expect_light_text:
+                contrasting_pixels = sum(
+                    1
+                    for y in range(8, 68)
+                    for x in range(8, 220)
+                    if all(channel > 220 for channel in image.pixelColor(x, y).getRgb()[:3])
+                )
+            else:
+                contrasting_pixels = sum(
+                    1
+                    for y in range(8, 68)
+                    for x in range(8, 220)
+                    if all(channel < 85 for channel in image.pixelColor(x, y).getRgb()[:3])
+                )
+            assert contrasting_pixels >= 20
+    finally:
+        widget.close()
+        app.setPalette(prior_palette)
 
 
 def test_graph_details_show_each_execution_and_redact_untrusted_text() -> None:

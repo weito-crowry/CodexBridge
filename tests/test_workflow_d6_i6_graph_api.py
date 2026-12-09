@@ -36,7 +36,13 @@ class _ReadyBridge:
     app_server_os_pid = 12345
 
 
-def _app(tmp_path: Path, repository: StrictWorkflowDefinitionRepository, *, enable_d6: bool):
+def _app(
+    tmp_path: Path,
+    repository: StrictWorkflowDefinitionRepository,
+    *,
+    enable_d6: bool,
+    enable_runtime: bool = True,
+):
     config = replace(
         BridgeConfig.from_sources(
             explicit_allowed_roots=(str(tmp_path),),
@@ -45,9 +51,12 @@ def _app(tmp_path: Path, repository: StrictWorkflowDefinitionRepository, *, enab
         ),
         ui_port=18001,
         control_token=_TOKEN,
-        workflow_strict_runtime_enabled=True,
-        workflow_strict_child_workflows_enabled=enable_d6,
+        workflow_strict_runtime_enabled=enable_runtime,
+        workflow_strict_child_workflows_enabled=enable_d6 and enable_runtime,
     )
+    if enable_d6 and not enable_runtime:
+        # BridgeConfig rejects this pair; exercise the HTTP route's conjunction directly.
+        object.__setattr__(config, "workflow_strict_child_workflows_enabled", True)
     return create_ui_app(
         _ReadyBridge(),
         ActivityStore(),
@@ -82,6 +91,20 @@ def _definition_row_counts(state_root: Path) -> tuple[int, ...]:
                 "workflow_definition_contracts",
                 "workflow_definition_mutations",
             )
+        )
+
+
+def _definition_row_snapshot(state_root: Path) -> tuple[tuple[tuple[object, ...], ...], ...]:
+    database = state_root / "definitions.sqlite"
+    queries = (
+        "SELECT * FROM workflow_definitions ORDER BY definition_id",
+        "SELECT * FROM workflow_definition_revisions ORDER BY definition_id, revision",
+        "SELECT * FROM workflow_definition_contracts ORDER BY definition_id, revision",
+        "SELECT * FROM workflow_definition_mutations ORDER BY mutation_request_id",
+    )
+    with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
+        return tuple(
+            tuple(tuple(row) for row in connection.execute(query).fetchall()) for query in queries
         )
 
 
@@ -221,3 +244,13 @@ async def test_authenticated_d6_graph_routes_project_saved_i6_recipes(tmp_path: 
     ) as disabled_client:
         disabled = await disabled_client.get(f"{_BASE}/{pure_id}/graph?revision=1", headers=_auth())
     assert disabled.status_code == 503
+
+    runtime_disabled_app = _app(tmp_path, repository, enable_d6=True, enable_runtime=False)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=runtime_disabled_app, client=("127.0.0.1", 2345)),
+        base_url="http://localhost",
+    ) as runtime_disabled_client:
+        runtime_disabled = await runtime_disabled_client.get(
+            f"{_BASE}/{pure_id}/graph?revision=1", headers=_auth()
+        )
+    assert runtime_disabled.status_code == 503

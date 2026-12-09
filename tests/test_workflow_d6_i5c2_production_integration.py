@@ -1,23 +1,30 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import anyio
 import httpx2 as httpx
 import pytest
 import yaml
+from mcp import ClientSession
 
 from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
+from codex_bridge.server import create_app
 from codex_bridge.ui_api import create_ui_app
 from codex_bridge.workflows.manager import (
     WorkflowManagerError,
@@ -61,6 +68,39 @@ def _i6_recipe_contract(variant: str, filename: str) -> dict[str, Any]:
 class _ReadyBridge:
     app_server_ready = True
     app_server_os_pid = 12345
+
+
+class _TaskMcpRuntime:
+    def __init__(self, workflow_service: WorkflowService) -> None:
+        self.workflow_service = workflow_service
+        self.bridge = SimpleNamespace()
+
+    async def start(self) -> None:
+        return None
+
+    async def shutdown(self) -> None:
+        return None
+
+
+@asynccontextmanager
+async def _task_mcp_client(app: Any) -> AsyncIterator[ClientSession]:
+    async with app.router.lifespan_context(app):
+        lowlevel = app.state.mcp_lowlevel_server
+        client_send, client_receive = anyio.create_memory_object_stream(0)
+        server_send, server_receive = anyio.create_memory_object_stream(0)
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(
+                lowlevel.run,
+                client_receive,
+                server_send,
+                lowlevel.create_initialization_options(),
+            )
+            try:
+                async with ClientSession(server_receive, client_send) as client:
+                    await client.initialize()
+                    yield client
+            finally:
+                task_group.cancel_scope.cancel()
 
 
 def _contract(*, child: bool = False) -> dict[str, Any]:
@@ -222,12 +262,29 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from codex_bridge.console.workflow_definition_graph_edit import rename_graph_task
+    from codex_bridge.console.workflow_definition_graph_model import (
+        parse_workflow_definition_graph,
+    )
+    from codex_bridge.workflows import d6_node_observation_reader as observation_reader_module
     from codex_bridge.workflows import d6_tree_projection as tree_projection_module
     from codex_bridge.workflows import service as service_module
     from codex_bridge.workflows.d6_tree_projection import (
         D6RootWorkerObservationV1,
         project_d6_tree_status,
     )
+    from codex_bridge.workflows.task_projection import (
+        project_workflow_task_events,
+        project_workflow_tasks,
+    )
+
+    performance: dict[str, dict[str, float | int]] = {}
+
+    def record_http_sample(name: str, started_at: float, response: httpx.Response) -> None:
+        performance[name] = {
+            "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 3),
+            "response_bytes": len(response.content),
+        }
 
     state_root = tmp_path / "state"
     workspace = tmp_path / "workspace"
@@ -274,8 +331,29 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             )
             assert child_response.status_code == 201, child_response.text
             child_id = child_response.json()["definition_id"]
-            root_source = _i6_recipe_source("pure", "root.yaml", child_id=child_id)
+            root_source_original = _i6_recipe_source("pure", "root.yaml", child_id=child_id)
             root_contract = _i6_recipe_contract("pure", "root-contract.json")
+            root_graph = parse_workflow_definition_graph(root_source_original)
+            assert root_graph.error is None
+            root_edit = rename_graph_task(
+                root_graph,
+                "/do/3/summarize",
+                "summarize_revision_one",
+                current_source=root_source_original,
+            )
+            assert root_edit.error is None and root_edit.source is not None
+            root_source = root_edit.source
+            root_validation = await client.post(
+                f"{_DEFINITIONS}/validate",
+                headers=_authorized(),
+                json={
+                    "source_yaml": root_source,
+                    "max_live_codex_jobs": 1,
+                    "contract": root_contract,
+                },
+            )
+            assert root_validation.status_code == 200, root_validation.text
+            assert root_validation.json()["valid"] is True
             root_response = await client.post(
                 _DEFINITIONS,
                 headers=_authorized(),
@@ -290,12 +368,32 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             root = root_response.json()
             root_id = root["definition_id"]
 
+            revision_two_graph = parse_workflow_definition_graph(root_source)
+            assert revision_two_graph.error is None
+            revision_two_edit = rename_graph_task(
+                revision_two_graph,
+                "/do/3/summarize_revision_one",
+                "summarize_revision_two",
+                current_source=root_source,
+            )
+            assert revision_two_edit.error is None and revision_two_edit.source is not None
+            revision_two_validation = await client.post(
+                f"{_DEFINITIONS}/validate",
+                headers=_authorized(),
+                json={
+                    "source_yaml": revision_two_edit.source,
+                    "max_live_codex_jobs": 1,
+                    "contract": root_contract,
+                },
+            )
+            assert revision_two_validation.status_code == 200, revision_two_validation.text
+            assert revision_two_validation.json()["valid"] is True
             updated = await client.put(
                 f"{_DEFINITIONS}/{root_id}",
                 headers={**_authorized(), "if-match": root["etag"]},
                 json={
                     "mutation_request_id": "d6-i5c2-root-update-01",
-                    "source_yaml": root_source.replace("i6-pure-root-v1", "i6-pure-root-v2"),
+                    "source_yaml": revision_two_edit.source,
                     "max_live_codex_jobs": 1,
                     "contract": root_contract,
                 },
@@ -352,11 +450,22 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 assert len([p for p in state_root.iterdir() if p.name.startswith("run-")]) == 0
             await disabled_manager.shutdown()
 
+            sample_started = time.perf_counter()
             listed = await client.get(_DEFINITIONS, headers=_authorized())
+            record_http_sample("definition_list", sample_started, listed)
+            sample_started = time.perf_counter()
+            graph_response = await client.get(
+                f"{_DEFINITIONS}/{root_id}/graph?revision=1",
+                headers=_authorized(),
+            )
+            record_http_sample("definition_graph_revision_1", sample_started, graph_response)
             detail = await client.get(f"{_DEFINITIONS}/{root_id}", headers=_authorized())
             exact = await client.get(f"{_DEFINITIONS}/{root_id}/revisions/1", headers=_authorized())
-            assert listed.status_code == detail.status_code == exact.status_code == 200
+            assert listed.status_code == graph_response.status_code == 200
+            assert detail.status_code == exact.status_code == 200
             assert len(listed.json()["definitions"]) == 2
+            assert graph_response.json()["revision"] == 1
+            assert graph_response.json()["graph"]["nodes"]
             assert detail.json()["revision"] == 2
             assert exact.json()["revision"] == 1
 
@@ -444,6 +553,265 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             ).fetchone()[0]
         assert initial_request_state == "succeeded"
 
+        def projection_file_digests() -> dict[str, str]:
+            paths = [path for path in state_root.rglob("*") if path.is_file()]
+            return {
+                path.relative_to(state_root).as_posix(): hashlib.sha256(
+                    path.read_bytes()
+                ).hexdigest()
+                for path in paths
+            }
+
+        files_before_projection = projection_file_digests()
+        original_reader = observation_reader_module.read_d6_node_observation_journal_v1
+        reader_calls = 0
+
+        def count_journal_reads(*args: Any, **kwargs: Any) -> Any:
+            nonlocal reader_calls
+            reader_calls += 1
+            return original_reader(*args, **kwargs)
+
+        monkeypatch.setattr(
+            observation_reader_module,
+            "read_d6_node_observation_journal_v1",
+            count_journal_reads,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 2345)),
+            base_url="http://localhost",
+        ) as task_client:
+            sample_started = time.perf_counter()
+            tasks_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/tasks",
+                headers=_authorized(),
+            )
+            record_http_sample("tasks_v1", sample_started, tasks_response)
+            files_after_first_tasks = projection_file_digests()
+            repeated_tasks_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/tasks",
+                headers=_authorized(),
+            )
+            files_after_second_tasks = projection_file_digests()
+            events_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/task-events?after_id=9&limit=7",
+                headers=_authorized(),
+            )
+            assert reader_calls == 0
+            sample_started = time.perf_counter()
+            tasks_v2_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/tasks?projection_version=2",
+                headers=_authorized(),
+            )
+            record_http_sample("tasks_v2_first", sample_started, tasks_v2_response)
+            sample_started = time.perf_counter()
+            repeated_tasks_v2_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/tasks?projection_version=2",
+                headers=_authorized(),
+            )
+            record_http_sample("tasks_v2_repeat", sample_started, repeated_tasks_v2_response)
+            sample_started = time.perf_counter()
+            events_v2_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/task-events?projection_version=2&after_id=0&limit=7",
+                headers=_authorized(),
+            )
+            record_http_sample("events_v2_first_page", sample_started, events_v2_response)
+            events_v2_first = events_v2_response.json()
+            sample_started = time.perf_counter()
+            events_v2_next_response = await task_client.get(
+                f"{_WORKFLOWS}/{workflow_id}/task-events?projection_version=2"
+                f"&after_id={events_v2_first['next_after_id']}&limit=7",
+                headers=_authorized(),
+            )
+            record_http_sample("events_v2_next_page", sample_started, events_v2_next_response)
+            files_after_events = projection_file_digests()
+
+        assert tasks_response.status_code == 200, tasks_response.text
+        assert repeated_tasks_response.status_code == 200, repeated_tasks_response.text
+        assert events_response.status_code == 200, events_response.text
+        assert tasks_v2_response.status_code == 200, tasks_v2_response.text
+        assert events_v2_response.status_code == 200, events_v2_response.text
+        assert events_v2_next_response.status_code == 200, events_v2_next_response.text
+        assert repeated_tasks_v2_response.status_code == 200
+        assert reader_calls == 4
+        assert files_after_first_tasks == files_before_projection
+        assert files_after_second_tasks == files_before_projection
+        assert files_after_events == files_before_projection
+        tasks_v2 = tasks_v2_response.json()
+        repeated_tasks_v2 = repeated_tasks_v2_response.json()
+        events_v2 = events_v2_response.json()
+        events_v2_next = events_v2_next_response.json()
+        assert tasks_v2["snapshot_version"] == repeated_tasks_v2["snapshot_version"]
+        assert tasks_v2["schema_version"] == 2
+        assert tasks_v2["root_definition_id"] == root_id
+        assert tasks_v2["root_definition_revision"] == 1
+        assert tasks_v2["workflow_status"] == "succeeded"
+        assert tasks_v2["nodes"] and tasks_v2["edges"]
+        assert all(node["state"] == "unknown" for node in tasks_v2["nodes"])
+        assert len(tasks_v2["execution_scopes"]) == 3
+        assert tasks_v2["execution_scopes"][0]["execution_id"] == run_id
+        child_scopes = [scope for scope in tasks_v2["execution_scopes"] if scope["kind"] == "child"]
+        assert len(child_scopes) == 2
+        assert all(scope["state"] == "receipt_verified" for scope in child_scopes)
+        assert all(scope["parent"]["execution_id"] == run_id for scope in child_scopes)
+        assert tasks_v2["execution_coverage"] == "partial"
+        assert tasks_v2["record_counts"]["attempts"]["total"] == 3
+        assert tasks_v2["record_counts"]["node_executions"]["returned"] == 22
+        assert (
+            len(json.dumps(tasks_v2, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            <= 256 * 1024
+        )
+        assert "attributes" not in json.dumps(tasks_v2)
+        assert events_v2["schema_version"] == 2
+        assert len(events_v2["events"]) == 7
+        assert events_v2["events"][0]["source"] == "node_observation"
+        assert events_v2["journal_summary"]["accepted_event_count"] == 57
+        assert events_v2["journal_summary"]["accepted_attempt_count"] == 3
+        assert events_v2["next_after_id"] == events_v2["events"][-1]["event_id"]
+        assert events_v2["has_more"] is True
+        assert events_v2_next["schema_version"] == 2
+        assert len(events_v2_next["events"]) == 7
+        assert events_v2_next["next_after_id"] == events_v2_next["events"][-1]["event_id"]
+        assert events_v2_next["next_after_id"] > events_v2["next_after_id"]
+        performance["dataset"] = {
+            "definition_count": len(listed.json()["definitions"]),
+            "definition_graph_nodes": len(graph_response.json()["graph"]["nodes"]),
+            "tasks_v1_nodes": len(tasks_response.json()["nodes"]),
+            "tasks_v2_occurrences": tasks_v2["record_counts"]["node_executions"]["total"],
+            "attempts": tasks_v2["record_counts"]["attempts"]["total"],
+            "events_total": events_v2["journal_summary"]["accepted_event_count"],
+            "events_v2_page_1": len(events_v2["events"]),
+            "events_v2_page_2": len(events_v2_next["events"]),
+        }
+        (tmp_path / "d8-i7-performance.json").write_text(
+            json.dumps(performance, sort_keys=True),
+            encoding="utf-8",
+        )
+        from codex_bridge.console.workflow_execution_projection import (
+            normalize_execution_events_page,
+            normalize_execution_snapshot,
+        )
+
+        execution_snapshot = normalize_execution_snapshot(workflow_id, tasks_v2)
+        assert execution_snapshot is not None
+        assert len(execution_snapshot.attempts) == 3
+        assert len(execution_snapshot.occurrences) == 22
+        parsed_events = normalize_execution_events_page(execution_snapshot, 0, events_v2)
+        assert parsed_events is not None
+        assert len(parsed_events.events) == 7
+        assert not any(value in json.dumps(tasks_v2) for value in ('"NG"', '"OK"'))
+        assert not any(value in json.dumps(events_v2) for value in ('"NG"', '"OK"'))
+        mcp_app = create_app(
+            replace(_config(tmp_path, enable_d6=True), workflow_mcp_permissions=("read",)),
+            runtime_factory=lambda _config: _TaskMcpRuntime(service),
+        )
+        async with _task_mcp_client(mcp_app) as mcp_client:
+            mcp_tasks = await mcp_client.call_tool(
+                "workflow_run_tasks",
+                {"workflow_id": workflow_id, "projection_version": 2},
+            )
+            mcp_events = await mcp_client.call_tool(
+                "workflow_run_events",
+                {
+                    "workflow_id": workflow_id,
+                    "projection_version": 2,
+                    "after_id": 0,
+                    "limit": 7,
+                },
+            )
+        assert mcp_tasks.structured_content == tasks_v2
+        assert mcp_events.structured_content == events_v2
+        wire_fixture = tmp_path / "d8-i7-execution-wire.json"
+        wire_fixture.write_text(
+            json.dumps(
+                {"workflow_id": workflow_id, "tasks": tasks_v2, "events": events_v2},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            encoding="utf-8",
+        )
+        qt_reader = textwrap.dedent(
+            """
+            import json
+            import sys
+            from pathlib import Path
+            from PySide6.QtWidgets import QApplication
+            from codex_bridge.console.workflow_execution_v2_widget import (
+                WorkflowExecutionV2Widget,
+            )
+
+            fixture = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+            app = QApplication([])
+            widget = WorkflowExecutionV2Widget()
+            assert widget.set_snapshot(fixture["workflow_id"], fixture["tasks"])
+            page = widget.set_events(0, fixture["events"])
+            assert page is not None
+            widget.show()
+            app.processEvents()
+            snapshot = widget.snapshot
+            assert snapshot is not None
+            print("I7A_UI_RENDER=" + json.dumps({
+                "attempts": len(snapshot.attempts),
+                "occurrences": len(snapshot.occurrences),
+                "events": widget.event_list.count(),
+            }))
+            widget.close()
+            app.processEvents()
+            """
+        )
+        qt_env = os.environ.copy()
+        qt_env["QT_QPA_PLATFORM"] = "offscreen"
+        source_path = str(Path(__file__).resolve().parents[1] / "src")
+        qt_env["PYTHONPATH"] = os.pathsep.join(
+            path for path in (source_path, qt_env.get("PYTHONPATH", "")) if path
+        )
+        qt_process = subprocess.run(
+            [sys.executable, "-c", qt_reader, str(wire_fixture)],
+            cwd=Path(__file__).resolve().parents[1],
+            env=qt_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert qt_process.returncode == 0, qt_process.stdout + qt_process.stderr
+        rendered = next(
+            json.loads(line.removeprefix("I7A_UI_RENDER="))
+            for line in qt_process.stdout.splitlines()
+            if line.startswith("I7A_UI_RENDER=")
+        )
+        assert rendered == {"attempts": 3, "occurrences": 22, "events": 7}
+        assert reader_calls == 6
+        assert projection_file_digests() == files_before_projection
+        tasks = tasks_response.json()
+        assert tasks["schema_version"] == 1
+        assert tasks["coverage"] == "partial"
+        assert tasks["coverage_reason"] == "workflow_not_confirmed"
+        assert tasks["run_format_version"] == 3
+        assert tasks["contract_version"] == 1
+        assert tasks["reason_code"] == "workflow_not_confirmed"
+        assert tasks["nodes"] and tasks["edges"]
+        assert "/do/3/summarize_revision_one" in {node["node_id"] for node in tasks["nodes"]}
+        assert "/do/3/summarize_revision_two" not in {node["node_id"] for node in tasks["nodes"]}
+        assert all(
+            node["state"] == "unknown"
+            and node["completion_observed"] is False
+            and node["executions"] == []
+            for node in tasks["nodes"]
+        )
+        assert "attributes" not in json.dumps(tasks)
+        assert tasks["snapshot_version"] == repeated_tasks_response.json()["snapshot_version"]
+
+        events = events_response.json()
+        assert events["schema_version"] == 1
+        assert events["coverage"] == "partial"
+        assert events["coverage_reason"] == "workflow_not_confirmed"
+        assert events["reason_code"] == "workflow_not_confirmed"
+        assert events["events"] == []
+        assert events["next_after_id"] == 9
+        assert events["has_more"] is False
+        assert events["latest_event_id"] == 0
+        assert projection_file_digests() == files_before_projection
+
         recovered_handle = await manager.start_worker(
             state_root / run_id,
             mode="recover",
@@ -475,6 +843,16 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 "SELECT COUNT(*) FROM child_receipts"
             ).fetchone()[0]
         assert recovered_receipt_count == receipt_count
+        recovered_tasks_v2 = await service.get_workflow_tasks(workflow_id, projection_version=2)
+        assert recovered_tasks_v2["workflow_status"] == "succeeded"
+        # This second recovery happens after every root/child workflow has
+        # checkpointed SUCCESS, so no Interpreter re-entry is expected.
+        assert (
+            recovered_tasks_v2["record_counts"]["attempts"]["total"]
+            == tasks_v2["record_counts"]["attempts"]["total"]
+        )
+        recovered_attempt_ids = {item["attempt_id"] for item in recovered_tasks_v2["attempts"]}
+        assert len(recovered_attempt_ids) == len(recovered_tasks_v2["attempts"])
 
         reopened_root = manager._verify_d6_run(
             state_root / run_id,
@@ -680,6 +1058,169 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             terminal_path.write_bytes(terminal_bytes)
         assert publication_window.status == "needs_reconciliation"
         assert publication_window.result is None
+
+        child_ledger_path = run_dir / "child-invocations.sqlite"
+        original_child_ledger = child_ledger_path.read_bytes()
+        try:
+            with sqlite3.connect(child_ledger_path) as connection:
+                receipt = connection.execute(
+                    "SELECT invocation_sha256 FROM child_receipts "
+                    "ORDER BY invocation_sha256 LIMIT 1"
+                ).fetchone()
+                delete_trigger = connection.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                    "AND name='child_receipts_immutable_delete'"
+                ).fetchone()
+                assert receipt is not None and delete_trigger is not None
+                connection.execute("DROP TRIGGER child_receipts_immutable_delete")
+                connection.execute(
+                    "DELETE FROM child_receipts WHERE invocation_sha256 = ?",
+                    (receipt[0],),
+                )
+                connection.execute(delete_trigger[0])
+            tree_tampered_inspection = service_module._inspect_d6_reserved_run(
+                state_root,
+                run_dir,
+                request_row,
+                (run_dir / "manifest.json").read_bytes(),
+                updated_at=request_row.updated_at,
+                worker_status=None,
+            )
+            assert tree_tampered_inspection.status == "needs_reconciliation"
+            assert (
+                tree_tampered_inspection._strict_metadata is not None
+                and tree_tampered_inspection._strict_metadata.reason_code
+                == "strict_execution_uncertain"
+            )
+            uncertain_tasks = project_workflow_tasks(
+                state_root,
+                request_row,
+                tree_tampered_inspection,
+                allowed_roots=(str(tmp_path),),
+            )
+            assert uncertain_tasks["coverage"] == "partial"
+            assert uncertain_tasks["coverage_reason"] == "strict_execution_uncertain"
+            assert uncertain_tasks["reason_code"] == "strict_execution_uncertain"
+            assert uncertain_tasks["workflow_status"] == "needs_reconciliation"
+            assert all(node["state"] == "unknown" for node in uncertain_tasks["nodes"])
+        finally:
+            child_ledger_path.write_bytes(original_child_ledger)
+
+        def assert_run_integrity_unavailable() -> None:
+            tasks = project_workflow_tasks(
+                state_root,
+                request_row,
+                raced_success,
+                allowed_roots=(str(tmp_path),),
+            )
+            events = project_workflow_task_events(
+                state_root,
+                request_row,
+                raced_success,
+                after_id=17,
+                limit=4,
+                allowed_roots=(str(tmp_path),),
+            )
+            tasks_v2 = project_workflow_tasks(
+                state_root,
+                request_row,
+                raced_success,
+                allowed_roots=(str(tmp_path),),
+                projection_version=2,
+            )
+            events_v2 = project_workflow_task_events(
+                state_root,
+                request_row,
+                raced_success,
+                after_id=17,
+                limit=4,
+                allowed_roots=(str(tmp_path),),
+                projection_version=2,
+            )
+            assert tasks["coverage"] == "unavailable"
+            assert tasks["coverage_reason"] == "run_integrity_invalid"
+            assert tasks["reason_code"] == "run_integrity_invalid"
+            assert tasks["nodes"] == [] and tasks["edges"] == []
+            assert "run_format_version" not in tasks
+            assert events["coverage"] == "unavailable"
+            assert events["coverage_reason"] == "run_integrity_invalid"
+            assert events["reason_code"] == "run_integrity_invalid"
+            assert events["events"] == []
+            assert events["next_after_id"] == 17
+            assert events["has_more"] is False
+            assert tasks_v2["schema_version"] == 2
+            assert tasks_v2["coverage"] == "unavailable"
+            assert tasks_v2["coverage_reason"] == "run_integrity_invalid"
+            assert tasks_v2["nodes"] == [] and tasks_v2["edges"] == []
+            assert events_v2["schema_version"] == 2
+            assert events_v2["coverage"] == "unavailable"
+            assert events_v2["coverage_reason"] == "run_integrity_invalid"
+            assert events_v2["events"] == []
+            assert events_v2["next_after_id"] == 17
+            assert events_v2["has_more"] is False
+
+        manifest_path = run_dir / "manifest.json"
+        original_manifest = manifest_path.read_bytes()
+        manifest_value = json.loads(original_manifest)
+        original_binding_digest = manifest_value["binding_digest"]
+        manifest_value["binding_digest"] = (
+            "0" * 64 if original_binding_digest != "0" * 64 else "1" * 64
+        )
+        try:
+            manifest_path.write_text(
+                service_module._canonical_json(manifest_value),
+                encoding="utf-8",
+            )
+            assert_run_integrity_unavailable()
+        finally:
+            manifest_path.write_bytes(original_manifest)
+
+        pinned_root = run_dir / "d6-pinned-snapshot-v1"
+        graph_path = pinned_root / "child-workflow-graph.json"
+        original_graph = graph_path.read_bytes()
+        try:
+            graph_path.write_bytes(original_graph + b" ")
+            assert_run_integrity_unavailable()
+        finally:
+            graph_path.write_bytes(original_graph)
+
+        pinned_revision = reopened_root.context.manifest
+        revision_path = (
+            pinned_root
+            / "pinned-revisions"
+            / pinned_revision.definition_id
+            / str(pinned_revision.definition_revision)
+            / "workflow.yaml"
+        )
+        original_revision = revision_path.read_bytes()
+        try:
+            revision_path.write_bytes(original_revision + b"\n# tampered\n")
+            assert_run_integrity_unavailable()
+        finally:
+            revision_path.write_bytes(original_revision)
+
+        request_database = state_root / "requests.sqlite"
+        with sqlite3.connect(request_database) as connection:
+            original_graph_digest = connection.execute(
+                "SELECT graph_sha256 FROM workflow_request_contract_bindings WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()[0]
+        changed_graph_digest = "0" * 64 if original_graph_digest != "0" * 64 else "1" * 64
+        try:
+            with sqlite3.connect(request_database) as connection:
+                connection.execute(
+                    "UPDATE workflow_request_contract_bindings SET graph_sha256 = ? "
+                    "WHERE run_id = ?",
+                    (changed_graph_digest, run_id),
+                )
+            assert_run_integrity_unavailable()
+        finally:
+            with sqlite3.connect(request_database) as connection:
+                connection.execute(
+                    "UPDATE workflow_request_contract_bindings SET graph_sha256 = ? "
+                    "WHERE run_id = ?",
+                    (original_graph_digest, run_id),
+                )
     finally:
         await manager.shutdown()
 

@@ -62,6 +62,26 @@ def test_workflow_management_dialog_lists_short_ids_and_emits_selected_full_id(
     assert selected[-1] == second_id
 
 
+def test_workflow_summary_labels_unverified_status_instead_of_claiming_authority() -> None:
+    _app()
+    dialog = WorkflowManagementDialog()
+    dialog.set_workflows(
+        [
+            {
+                "workflow_id": "workflow-summary",
+                "status": "unknown",
+                "status_verified": False,
+                "created_at": "created",
+                "updated_at": "updated",
+            }
+        ]
+    )
+    row_text = dialog.workflow_list.item(0).text()
+    assert "Status not verified" in row_text
+    assert "Workflow status: unknown" not in row_text
+    dialog.close()
+
+
 def test_workflow_management_dialog_updates_rows_by_id_without_clearing_selection_or_result() -> (
     None
 ):

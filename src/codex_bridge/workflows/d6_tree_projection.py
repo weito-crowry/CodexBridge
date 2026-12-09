@@ -22,6 +22,12 @@ from .d6_child_ledger import (
     ChildInvocationTreeSnapshotV1,
 )
 from .d6_child_snapshot import D6VerifiedPinnedSnapshotV1
+from .d6_execution_evidence import (
+    D6ExecutionEvidenceV1,
+    _D6AgentEvidenceCollector,
+    project_d6_execution_evidence_v1,
+    starting_d6_execution_evidence_v1,
+)
 from .strict_variables import _is_symlink_or_junction
 
 _ROOT_WORKFLOW_NAME = "d6.native.root.v1"
@@ -73,6 +79,11 @@ class D6TreeStatusProjectionV1:
     result: dict[str, Any] | None = field(repr=False)
     reason_code: str | None = field(repr=False)
     agent_invocations: tuple[Any, ...] | None = field(default=None, repr=False, compare=False)
+    _execution_evidence: D6ExecutionEvidenceV1 | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     def __repr__(self) -> str:
         return f"D6TreeStatusProjectionV1(status={self.status!r})"
@@ -108,12 +119,14 @@ def project_d6_tree_status(
     *,
     agent_authority_json: str | None = None,
     historical_readonly: bool = False,
+    include_execution_evidence: bool = False,
 ) -> D6TreeStatusProjectionV1:
     """Project one verified D6 root tree without writing or dispatching work."""
     try:
         if (
             type(worker) is not D6RootWorkerObservationV1
             or type(worker.ownership_verified) is not bool
+            or type(include_execution_evidence) is not bool
         ):
             raise D6TreeProjectionError()
         try:
@@ -125,6 +138,7 @@ def project_d6_tree_status(
                 worker,
                 agent_authority_json,
                 historical_readonly=historical_readonly,
+                include_execution_evidence=include_execution_evidence,
             )
         manifest = snapshot.context.manifest
         row_by_id = {row.workflow_id: row for row in workflow_rows}
@@ -137,7 +151,23 @@ def project_d6_tree_status(
             ):
                 raise D6TreeProjectionError()
             if _worker_live(worker) and _root_variable_is_initial(snapshot):
-                return D6TreeStatusProjectionV1("starting", None, None)
+                return D6TreeStatusProjectionV1(
+                    "starting",
+                    None,
+                    None,
+                    _execution_evidence=(
+                        starting_d6_execution_evidence_v1(
+                            snapshot,
+                            agent_ledger_absent=(
+                                not (
+                                    snapshot.directory.parent / "agent_invocations.sqlite"
+                                ).exists()
+                            ),
+                        )
+                        if include_execution_evidence
+                        else None
+                    ),
+                )
             return D6TreeStatusProjectionV1(
                 "needs_reconciliation", None, "strict_execution_uncertain"
             )
@@ -158,6 +188,7 @@ def project_d6_tree_status(
             ):
                 raise D6TreeProjectionError()
         children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
+        agent_collector = _new_agent_evidence_collector(snapshot, include_execution_evidence)
         agent_invocations = _verify_agent_evidence(
             snapshot,
             ledger,
@@ -166,16 +197,47 @@ def project_d6_tree_status(
             workflow_rows,
             worker,
             historical_readonly=historical_readonly,
+            evidence_collector=agent_collector,
         )
         if root_row.status in _FAILED_STATUSES:
             if any(item.active for item in children):
                 raise D6TreeProjectionError()
             return D6TreeStatusProjectionV1(
-                "failed", None, "strict_execution_failed", agent_invocations
+                "failed",
+                None,
+                "strict_execution_failed",
+                agent_invocations,
+                _optional_execution_evidence(
+                    snapshot,
+                    tree,
+                    workflow_rows,
+                    operation_rows,
+                    children,
+                    root_row.status,
+                    agent_invocations,
+                    agent_collector,
+                    include_execution_evidence=include_execution_evidence,
+                ),
             )
         if root_row.status in _ACTIVE_STATUSES:
             if _worker_live(worker):
-                return D6TreeStatusProjectionV1("running", None, None, agent_invocations)
+                return D6TreeStatusProjectionV1(
+                    "running",
+                    None,
+                    None,
+                    agent_invocations,
+                    _optional_execution_evidence(
+                        snapshot,
+                        tree,
+                        workflow_rows,
+                        operation_rows,
+                        children,
+                        root_row.status,
+                        agent_invocations,
+                        agent_collector,
+                        include_execution_evidence=include_execution_evidence,
+                    ),
+                )
             return D6TreeStatusProjectionV1(
                 "needs_reconciliation", None, "strict_execution_uncertain"
             )
@@ -197,6 +259,7 @@ def project_d6_tree_status(
             children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
             if not all(item.complete for item in children):
                 raise D6TreeProjectionError()
+            agent_collector = _new_agent_evidence_collector(snapshot, include_execution_evidence)
             agent_invocations = _verify_agent_evidence(
                 snapshot,
                 ledger,
@@ -205,6 +268,7 @@ def project_d6_tree_status(
                 workflow_rows,
                 worker,
                 historical_readonly=historical_readonly,
+                evidence_collector=agent_collector,
             )
         if root_row.error is not None:
             raise D6TreeProjectionError()
@@ -217,7 +281,23 @@ def project_d6_tree_status(
             validate_output(contract, result)
         ) != canonical_json(result):
             raise D6TreeProjectionError()
-        return D6TreeStatusProjectionV1("succeeded", result, None, agent_invocations)
+        return D6TreeStatusProjectionV1(
+            "succeeded",
+            result,
+            None,
+            agent_invocations,
+            _optional_execution_evidence(
+                snapshot,
+                tree,
+                workflow_rows,
+                operation_rows,
+                children,
+                root_row.status,
+                agent_invocations,
+                agent_collector,
+                include_execution_evidence=include_execution_evidence,
+            ),
+        )
     except D6TreeProjectionError:
         return D6TreeStatusProjectionV1("needs_reconciliation", None, "strict_execution_uncertain")
     except Exception:
@@ -359,6 +439,7 @@ def _project_pre_dbos_start(
     agent_authority_json: str | None,
     *,
     historical_readonly: bool = False,
+    include_execution_evidence: bool = False,
 ) -> D6TreeStatusProjectionV1:
     try:
         from .d6_agent_runtime import verify_d6_agent_authority_v1
@@ -377,7 +458,16 @@ def _project_pre_dbos_start(
             raise D6TreeProjectionError()
         if not _root_variable_is_initial(snapshot):
             raise D6TreeProjectionError()
-        return D6TreeStatusProjectionV1("starting", None, None)
+        return D6TreeStatusProjectionV1(
+            "starting",
+            None,
+            None,
+            _execution_evidence=(
+                starting_d6_execution_evidence_v1(snapshot, agent_ledger_absent=True)
+                if include_execution_evidence
+                else None
+            ),
+        )
     except Exception:
         return D6TreeStatusProjectionV1("needs_reconciliation", None, "strict_execution_uncertain")
 
@@ -392,6 +482,7 @@ def _verify_agent_evidence(
     *,
     require_all: bool = False,
     historical_readonly: bool = False,
+    evidence_collector: _D6AgentEvidenceCollector | None = None,
 ) -> tuple[Any, ...] | None:
     from .d6_agent_runtime import read_d6_agent_invocations_v1
 
@@ -403,20 +494,69 @@ def _verify_agent_evidence(
             for record in tree.records
             if record.binding.child_workflow_id not in present
         )
-    available, records = read_d6_agent_invocations_v1(
-        snapshot,
-        ledger,
-        authority_json,
-        allow_missing_workflow_ids=(
-            frozenset() if require_all or not _worker_live(worker) else active
-        ),
-        allow_active_workflow_ids=(
-            frozenset() if require_all or not _worker_live(worker) else active
-        ),
-        tree_snapshot=tree,
-        historical_readonly=historical_readonly,
-    )
+    allow_workflow_ids = frozenset() if require_all or not _worker_live(worker) else active
+    if evidence_collector is None:
+        available, records = read_d6_agent_invocations_v1(
+            snapshot,
+            ledger,
+            authority_json,
+            allow_missing_workflow_ids=allow_workflow_ids,
+            allow_active_workflow_ids=allow_workflow_ids,
+            tree_snapshot=tree,
+            historical_readonly=historical_readonly,
+        )
+    else:
+        available, records = read_d6_agent_invocations_v1(
+            snapshot,
+            ledger,
+            authority_json,
+            allow_missing_workflow_ids=allow_workflow_ids,
+            allow_active_workflow_ids=allow_workflow_ids,
+            tree_snapshot=tree,
+            historical_readonly=historical_readonly,
+            _evidence_collector=evidence_collector,
+        )
     return records if available else None
+
+
+def _new_agent_evidence_collector(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    include_execution_evidence: bool,
+) -> _D6AgentEvidenceCollector | None:
+    if not include_execution_evidence:
+        return None
+    try:
+        return _D6AgentEvidenceCollector(snapshot.context.manifest.run_id)
+    except Exception:
+        return None
+
+
+def _optional_execution_evidence(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    tree: ChildInvocationTreeSnapshotV1,
+    workflow_rows: tuple[_WorkflowRow, ...],
+    operation_rows: tuple[_OperationRow, ...],
+    children: tuple[_ChildEvidence, ...],
+    native_root_status: str,
+    agent_invocations: tuple[Any, ...] | None,
+    agent_collector: _D6AgentEvidenceCollector | None,
+    *,
+    include_execution_evidence: bool,
+) -> D6ExecutionEvidenceV1 | None:
+    if not include_execution_evidence:
+        return None
+    if agent_collector is None:
+        return None
+    return project_d6_execution_evidence_v1(
+        snapshot,
+        tree,
+        workflow_rows,
+        operation_rows,
+        children,
+        native_root_status,
+        agent_invocations,
+        agent_collector,
+    )
 
 
 def _root_variable_is_initial(snapshot: D6VerifiedPinnedSnapshotV1) -> bool:

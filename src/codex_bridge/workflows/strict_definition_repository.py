@@ -258,6 +258,13 @@ class StrictWorkflowDefinitionRepository(WorkflowDefinitionRepository):
     def list_d6(self, limit: int = 50, cursor: str | None = None) -> DefinitionPage:
         return self._strict_store.list(limit, cursor, allow_d6_calls=True)
 
+    def list_gui_summaries(
+        self,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> tuple[tuple[dict[str, object], ...], str | None]:
+        return self._strict_store.list_gui_summaries(limit, cursor)
+
 
 def _definition_revision(saved: StrictDefinitionRevision) -> DefinitionRevision:
     contract = (

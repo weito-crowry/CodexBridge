@@ -57,6 +57,29 @@ class FakeTaskService:
         return {"workflow_id": workflow_id, "events": [], "next_after_id": after_id}
 
 
+class VersionedTaskService(FakeTaskService):
+    def __init__(self) -> None:
+        super().__init__()
+        self.projection_versions: list[tuple[str, int]] = []
+
+    async def get_workflow_tasks(
+        self, workflow_id: str, *, projection_version: int = 1
+    ) -> dict[str, Any]:
+        self.projection_versions.append(("tasks", projection_version))
+        return await super().get_workflow_tasks(workflow_id)
+
+    async def get_workflow_task_events(
+        self,
+        workflow_id: str,
+        *,
+        after_id: int = 0,
+        limit: int = 100,
+        projection_version: int = 1,
+    ) -> dict[str, Any]:
+        self.projection_versions.append(("events", projection_version))
+        return await super().get_workflow_task_events(workflow_id, after_id=after_id, limit=limit)
+
+
 class FakeRuntime:
     def __init__(self, service: FakeTaskService | None = None) -> None:
         self.bridge = SimpleNamespace()
@@ -150,3 +173,26 @@ async def test_task_mcp_rejects_oversized_service_response(tmp_path) -> None:
         result = await client.call_tool("workflow_run_tasks", {"workflow_id": "wf-fixture"})
 
     assert result.structured_content == {"error": "response_too_large"}
+
+
+@pytest.mark.asyncio
+async def test_task_mcp_negotiates_projection_version_two(tmp_path) -> None:
+    service = VersionedTaskService()
+    app = create_app(
+        _config(tmp_path, ("read",)),
+        runtime_factory=lambda _: FakeRuntime(service),
+    )
+
+    async with _mcp_client(app) as client:
+        tasks = await client.call_tool(
+            "workflow_run_tasks",
+            {"workflow_id": "wf-fixture", "projection_version": 2},
+        )
+        events = await client.call_tool(
+            "workflow_run_events",
+            {"workflow_id": "wf-fixture", "after_id": 7, "limit": 3, "projection_version": 2},
+        )
+
+    assert tasks.structured_content["workflow_id"] == "wf-fixture"
+    assert events.structured_content["next_after_id"] == 7
+    assert service.projection_versions == [("tasks", 2), ("events", 2)]

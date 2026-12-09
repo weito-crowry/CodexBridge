@@ -98,12 +98,33 @@ def test_interpreter_observer_uses_static_graph_ids_and_dynamic_loop_identity() 
         "do[0].outer~/do.do[0].items.iteration[0].do[0].copy~/value",
         "do[0].outer~/do.do[0].items.iteration[1].do[0].copy~/value",
     ]
+    assert [event.iteration_vector for event in copy_events] == [(0,), (1,)]
+    assert all(type(event.task_ordinal) is int for event in copy_events)
+    assert len({event.task_ordinal for event in copy_events}) == 2
+    for started in copy_events:
+        completed = next(
+            event
+            for event in events
+            if event.event_type == "task_completed" and event.task_identity == started.task_identity
+        )
+        assert completed.iteration_vector == started.iteration_vector
+        assert completed.task_ordinal == started.task_ordinal
 
     assert [event.branch_class for event in events if event.event_type == "branch_selected"] == [
         "jump",
         "exit",
     ]
     assert [event.case_index for event in events if event.event_type == "branch_selected"] == [0, 1]
+    assert not any(
+        event.event_type in {"loop_terminated", "iteration_controlled"} for event in events
+    )
+    assert all(
+        event.iteration_vector is None
+        and event.task_ordinal is None
+        and event.target_node_pointer is None
+        for event in events
+        if event.event_type == "branch_selected"
+    )
     assert [
         event.iteration_ordinal for event in events if event.event_type == "iteration_started"
     ] == [
@@ -165,6 +186,193 @@ def test_zero_item_for_has_no_iteration_events_but_completes_parent_task() -> No
         and event.task_identity == "do[0].outer~/do.do[0].items"
         for event in events
     )
+
+
+def test_d6_observer_adds_ordinary_loop_and_branch_occurrence_metadata() -> None:
+    events: list[Any] = []
+
+    result = Interpreter(
+        _workflow([2]),
+        observer=events.append,
+        _d6_observation_enabled=True,
+    ).run({"items": [2]})
+
+    assert result == [{"finished": 2}]
+    loop_pointer = "/do/0/outer~0~1do/do/0/items"
+    loop_start = next(
+        event
+        for event in events
+        if event.event_type == "iteration_started" and event.node_id == loop_pointer
+    )
+    loop_end = next(
+        event
+        for event in events
+        if event.event_type == "iteration_completed" and event.node_id == loop_pointer
+    )
+    loop_termination = next(
+        event
+        for event in events
+        if event.event_type == "loop_terminated" and event.node_id == loop_pointer
+    )
+    assert (loop_start.iteration_vector, loop_start.task_ordinal, loop_start.loop_mode) == (
+        (0,),
+        2,
+        "for",
+    )
+    assert (loop_end.iteration_vector, loop_end.task_ordinal, loop_end.loop_mode) == (
+        (0,),
+        2,
+        "for",
+    )
+    assert (loop_termination.iteration_vector, loop_termination.termination) == ((), "exhausted")
+
+    branch = next(event for event in events if event.event_type == "branch_selected")
+    assert branch.branch_class == "jump"
+    assert branch.case_index == 0
+    assert branch.target_node_pointer == f"{loop_pointer}/do/2/finish"
+    assert branch.iteration_vector == (0,)
+    assert type(branch.task_ordinal) is int
+
+    finish_branch = next(
+        event
+        for event in events
+        if event.event_type == "branch_selected" and event.node_id == f"{loop_pointer}/do/2/finish"
+    )
+    assert finish_branch.branch_class == "exit"
+    assert finish_branch.iteration_vector == (0,)
+    assert type(finish_branch.task_ordinal) is int
+
+
+def test_d6_observer_records_one_task_failure_for_operation_exception() -> None:
+    definition = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "test",
+            "name": "d6-failure-observation",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [{"failing-step": {"set": {"value": "${ .value }"}}}],
+    }
+    events: list[Any] = []
+
+    def failing_step(*_arguments: Any) -> Any:
+        raise RuntimeError("PRIVATE-FAILURE-TEXT")
+
+    with pytest.raises(RuntimeError, match="PRIVATE-FAILURE-TEXT"):
+        Interpreter(
+            definition,
+            step_runner=failing_step,
+            observer=events.append,
+            _d6_observation_enabled=True,
+        ).run({"value": 1})
+
+    failures = [event for event in events if event.event_type == "task_failed"]
+    assert len(failures) == 1
+    assert failures[0].node_id == "/do/0/failing-step"
+    assert failures[0].failure_phase == "operation"
+    assert failures[0].iteration_vector == ()
+    assert failures[0].task_ordinal == 1
+    assert "PRIVATE-FAILURE-TEXT" not in repr(failures)
+
+
+def test_d6_switch_with_duplicate_directive_records_unknown_case_index() -> None:
+    definition = _workflow([2])
+    loop = definition["do"][0]["outer~/do"]["do"][0]["items"]
+    loop["do"][1]["branch"]["switch"][1]["fallback"]["then"] = "finish"
+    events: list[Any] = []
+
+    result = Interpreter(
+        definition,
+        observer=events.append,
+        _d6_observation_enabled=True,
+    ).run({"items": [2]})
+
+    assert result == [{"finished": 2}]
+    branch = next(event for event in events if event.event_type == "branch_selected")
+    assert branch.branch_class == "jump"
+    assert branch.case_index is None
+    assert branch.target_node_pointer == "/do/0/outer~0~1do/do/0/items/do/2/finish"
+
+
+def test_d6_observer_records_nested_task_failure_on_each_failed_occurrence() -> None:
+    definition = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "test",
+            "name": "d6-nested-failure-observation",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [{"outer": {"do": [{"inner": {"set": {"ok": True}}}]}}],
+    }
+    events: list[Any] = []
+
+    def fail_inner_step(
+        _identity: str,
+        task_name: str,
+        operation: str,
+        task_spec: dict[str, Any],
+        task_input: Any,
+        variables: dict[str, Any],
+    ) -> Any:
+        if task_name == "inner":
+            raise RuntimeError("PRIVATE-NESTED-FAILURE")
+        return compute_task_action(operation, task_spec, task_input, variables)
+
+    with pytest.raises(RuntimeError, match="PRIVATE-NESTED-FAILURE"):
+        Interpreter(
+            definition,
+            step_runner=fail_inner_step,
+            observer=events.append,
+            _d6_observation_enabled=True,
+        ).run({})
+
+    failures = [event for event in events if event.event_type == "task_failed"]
+    assert {(event.node_id, event.failure_phase) for event in failures} == {
+        ("/do/0/outer", "nested"),
+        ("/do/0/outer/do/0/inner", "operation"),
+    }
+    assert "PRIVATE-NESTED-FAILURE" not in repr(failures)
+
+
+def test_d6_observer_records_strict_phase_preparation_failure_once(monkeypatch: Any) -> None:
+    definition = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "test",
+            "name": "d6-preparation-failure-observation",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [{"step": {"set": {"ok": True}}}],
+    }
+    events: list[Any] = []
+    original = Interpreter._strict_phase_variables
+
+    def fail_operation_preparation(
+        self: Interpreter,
+        variables: dict[str, Any],
+        expressions: Any,
+        node_id: str,
+        phase: str,
+        iteration_vector: tuple[int, ...],
+    ) -> dict[str, Any]:
+        if phase == "operation":
+            raise RuntimeError("PRIVATE-PREPARATION-FAILURE")
+        return original(self, variables, expressions, node_id, phase, iteration_vector)
+
+    monkeypatch.setattr(Interpreter, "_strict_phase_variables", fail_operation_preparation)
+    with pytest.raises(RuntimeError, match="PRIVATE-PREPARATION-FAILURE"):
+        Interpreter(
+            definition,
+            observer=events.append,
+            _d6_observation_enabled=True,
+        ).run({})
+
+    failures = [event for event in events if event.event_type == "task_failed"]
+    assert len(failures) == 1
+    assert (failures[0].node_id, failures[0].failure_phase) == ("/do/0/step", "preparation")
 
 
 def test_observer_failure_preserves_result_and_six_argument_step_runner_contract() -> None:

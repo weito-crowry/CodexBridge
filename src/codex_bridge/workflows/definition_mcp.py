@@ -10,13 +10,18 @@ from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from ..config import BridgeConfig
-from .definition_api import _revision_detail_json, _revision_metadata, _summary_json
-from .definition_contract import (
-    CONTRACT_MISSING,
-    compile_definition_contract,
-    compiled_contract_for_revision,
-    validate_definition_source,
+from .definition_api import (
+    _create_definition_revision,
+    _get_definition_revision,
+    _list_definition_page,
+    _project_definition_graph,
+    _revision_detail_json,
+    _revision_metadata,
+    _summary_json,
+    _update_definition_revision,
+    _validate_definition_revision,
 )
+from .definition_contract import CONTRACT_MISSING
 from .definitions import (
     DefinitionError,
     DefinitionInvalid,
@@ -24,13 +29,11 @@ from .definitions import (
     DefinitionNotFound,
     DefinitionPreconditionFailed,
     DefinitionRepositoryUnavailable,
-    DefinitionRevision,
     WorkflowContractInvalid,
     WorkflowContractRequired,
     WorkflowContractUnavailable,
     WorkflowDefinitionRepository,
 )
-from .graph import project_workflow_graph
 
 _MAX_DEFINITION_RESPONSE_BYTES = 256 * 1024
 _CONTRACT_ARGUMENT_FIELD: Any = Field(default_factory=lambda: CONTRACT_MISSING)
@@ -75,7 +78,17 @@ def register_workflow_definition_tools(
                 return {"error": "invalid_cursor"}
             assert repository is not None
             try:
-                page = await asyncio.to_thread(repository.list, limit, cursor)
+                enable_d6 = (
+                    config.workflow_strict_child_workflows_enabled
+                    and config.workflow_strict_runtime_enabled
+                )
+                page = await asyncio.to_thread(
+                    _list_definition_page,
+                    repository,
+                    limit,
+                    cursor,
+                    enable_d6=enable_d6,
+                )
                 return _bounded_definition_response(
                     {
                         "definitions": [
@@ -106,7 +119,17 @@ def register_workflow_definition_tools(
                 return {"error": "invalid_revision"}
             assert repository is not None
             try:
-                saved = await asyncio.to_thread(repository.get, definition_id, revision)
+                enable_d6 = (
+                    config.workflow_strict_child_workflows_enabled
+                    and config.workflow_strict_runtime_enabled
+                )
+                saved = await asyncio.to_thread(
+                    _get_definition_revision,
+                    repository,
+                    definition_id,
+                    revision,
+                    enable_d6=enable_d6,
+                )
                 return _bounded_definition_response(
                     _revision_detail_json(saved, include_contract=True)
                 )
@@ -131,18 +154,17 @@ def register_workflow_definition_tools(
                 return {"error": "invalid_revision"}
             assert repository is not None
             try:
-
-                def project() -> tuple[DefinitionRevision, dict[str, Any]]:
-                    saved = repository.get(definition_id, revision)
-                    graph = project_workflow_graph(
-                        saved.definition,
-                        codex_job_live=True,
-                        max_live_codex_jobs=saved.max_live_codex_jobs,
-                        strict_contract=compiled_contract_for_revision(saved),
-                    )
-                    return saved, graph
-
-                saved, graph = await asyncio.to_thread(project)
+                enable_d6 = (
+                    config.workflow_strict_child_workflows_enabled
+                    and config.workflow_strict_runtime_enabled
+                )
+                saved, graph = await asyncio.to_thread(
+                    _project_definition_graph,
+                    repository,
+                    definition_id,
+                    revision,
+                    enable_d6=enable_d6,
+                )
                 response = {
                     "definition_id": saved.definition_id,
                     "revision": saved.revision,
@@ -186,12 +208,17 @@ def register_workflow_definition_tools(
                 return {"error": "invalid_workflow_definition"}
             assert repository is not None
             try:
+                enable_d6 = (
+                    config.workflow_strict_child_workflows_enabled
+                    and config.workflow_strict_runtime_enabled
+                )
                 validation = await asyncio.to_thread(
-                    validate_definition_source,
+                    _validate_definition_revision,
                     repository,
                     source_yaml,
                     max_live_codex_jobs,
                     contract=contract,
+                    enable_d6=enable_d6,
                 )
                 result = {
                     "valid": True,
@@ -233,22 +260,18 @@ def register_workflow_definition_tools(
                 return {"error": "invalid_workflow_definition"}
             assert repository is not None
             try:
-                create_kwargs: dict[str, Any] = {}
-                if contract is not CONTRACT_MISSING:
-                    if contract is None:
-                        compile_definition_contract(contract)
-                    if not bool(getattr(repository, "supports_contracts", False)):
-                        compile_definition_contract(contract)
-                        raise WorkflowContractUnavailable(
-                            "workflow contract storage is unavailable"
-                        ) from None
-                    create_kwargs["contract"] = contract
+                enable_d6 = (
+                    config.workflow_strict_child_workflows_enabled
+                    and config.workflow_strict_runtime_enabled
+                )
                 saved = await asyncio.to_thread(
-                    repository.create,
+                    _create_definition_revision,
+                    repository,
                     mutation_request_id=mutation_request_id,
                     source_yaml=source_yaml,
                     max_live_codex_jobs=max_live_codex_jobs,
-                    **create_kwargs,
+                    contract=contract,
+                    enable_d6=enable_d6,
                 )
                 return _bounded_definition_response(
                     _revision_metadata(saved, include_contract=True)
@@ -296,28 +319,28 @@ def register_workflow_definition_tools(
                 return {"error": "invalid_workflow_definition"}
             assert repository is not None
             try:
-                update_kwargs: dict[str, Any] = {}
-                if contract is not CONTRACT_MISSING:
-                    if contract is None and not bool(
-                        getattr(repository, "supports_contracts", False)
-                    ):
-                        compile_definition_contract(contract)
-                    elif contract is not None and not bool(
-                        getattr(repository, "supports_contracts", False)
-                    ):
-                        compile_definition_contract(contract)
-                        raise WorkflowContractUnavailable(
-                            "workflow contract storage is unavailable"
-                        ) from None
-                    update_kwargs["contract"] = contract
+                enable_d6 = (
+                    config.workflow_strict_child_workflows_enabled
+                    and config.workflow_strict_runtime_enabled
+                )
+                original = await asyncio.to_thread(
+                    _get_definition_revision,
+                    repository,
+                    definition_id,
+                    expected_revision,
+                    enable_d6=enable_d6,
+                )
                 saved = await asyncio.to_thread(
-                    repository.update,
+                    _update_definition_revision,
+                    repository,
                     definition_id=definition_id,
                     expected_revision=expected_revision,
+                    original=original,
                     mutation_request_id=mutation_request_id,
                     source_yaml=source_yaml,
                     max_live_codex_jobs=max_live_codex_jobs,
-                    **update_kwargs,
+                    contract=contract,
+                    enable_d6=enable_d6,
                 )
                 return _bounded_definition_response(
                     _revision_metadata(saved, include_contract=True)

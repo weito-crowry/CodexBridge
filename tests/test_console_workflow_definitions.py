@@ -1,0 +1,327 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QGraphicsPathItem
+
+from codex_bridge.console.i18n import tr
+from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
+
+
+def _app() -> QApplication:
+    app = QApplication.instance()
+    return app if app is not None else QApplication([])
+
+
+def _revision_payload(
+    definition_id: str, revision: int, *, contract: dict[str, object] | None = None
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "definition_id": definition_id,
+        "revision": revision,
+        "etag": '"workflow-definition-v2-' + "a" * 64 + '"',
+        "source_yaml": "document:\n  name: original\n",
+        "max_live_codex_jobs": 2,
+        "document_name": "original",
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "source_sha256": "b" * 64,
+        "canonical_sha256": "c" * 64,
+    }
+    if contract is not None:
+        payload["contract"] = contract
+        payload["contract_version"] = 2
+        payload["contract_sha256"] = "d" * 64
+        payload["binding_digest"] = "e" * 64
+    return payload
+
+
+def test_saved_definitions_dialog_lists_and_deduplicates_pages() -> None:
+    _app()
+    dialog = WorkflowDefinitionsDialog()
+    rows = [
+        {
+            "definition_id": "definition-one",
+            "document_name": "Recipe A",
+            "latest_revision": 3,
+            "updated_at": "2026-12-01T00:00:00+00:00",
+        },
+        {
+            "definition_id": "definition-two",
+            "document_name": "Recipe B",
+            "latest_revision": 1,
+            "updated_at": "2026-12-02T00:00:00+00:00",
+        },
+    ]
+    dialog.set_definition_rows(rows, "v1:next", append=False)
+    dialog.set_definition_rows(
+        [rows[1], {**rows[0], "document_name": "changed"}], None, append=True
+    )
+
+    assert dialog.splitter.count() == 2
+    assert dialog.definition_list.count() == 2
+    assert dialog.load_more_button.isEnabled() is False
+    assert dialog.definition_list.item(0).data(Qt.ItemDataRole.UserRole) == "definition-one"
+    dialog.force_close()
+
+
+def test_saved_definition_new_draft_keeps_yaml_and_optional_contract_semantics() -> None:
+    _app()
+    dialog = WorkflowDefinitionsDialog()
+    dialog.begin_new_draft()
+    source = "document:\n  name: exact text\n# keep spacing\n"
+    dialog.yaml_editor.setPlainText(source)
+
+    payload, error = dialog.draft_payload()
+    assert error is None
+    assert payload == {"source_yaml": source, "max_live_codex_jobs": 1}
+    assert dialog.is_dirty
+
+    dialog.contract_checkbox.setChecked(True)
+    contract_text = '{\n  "future_field": {"keep": true}\n}\n'
+    dialog.contract_editor.setPlainText(contract_text)
+    payload, error = dialog.draft_payload()
+    assert error is None
+    assert payload is not None
+    assert payload["contract"] == {"future_field": {"keep": True}}
+    assert json.loads(json.dumps(payload["contract"])) == {"future_field": {"keep": True}}
+    assert dialog.current_definition_id is None
+    dialog.force_close()
+
+
+def test_saved_definition_revision_is_read_only_and_contract_cannot_be_removed() -> None:
+    _app()
+    dialog = WorkflowDefinitionsDialog()
+    definition_id = "00000000-0000-4000-8000-000000000001"
+    dialog.set_definition_rows(
+        [
+            {
+                "definition_id": definition_id,
+                "document_name": "Recipe",
+                "latest_revision": 2,
+                "updated_at": "2026-12-02T00:00:00+00:00",
+            }
+        ],
+        None,
+        append=False,
+    )
+    contract = {"version": 1, "future_contract_field": "preserve"}
+    assert dialog.load_revision(
+        _revision_payload(definition_id, 1, contract=contract),
+        definition_id=definition_id,
+        latest_revision=2,
+        selected_revision=1,
+    )
+    assert dialog.yaml_editor.isReadOnly()
+    assert dialog.revision_spin.value() == 1
+    assert dialog.latest_revision_label.text() == "2"
+    assert dialog.etag == '"workflow-definition-v2-' + "a" * 64 + '"'
+
+    dialog.contract_editor.setReadOnly(False)
+    dialog.contract_editor.clear()
+    payload, error = dialog.draft_payload()
+    assert payload is None
+    assert error == "contract_required"
+    dialog.force_close()
+
+
+def test_saved_revision_run_button_requires_clean_loaded_revision_and_ready_bridge() -> None:
+    _app()
+    dialog = WorkflowDefinitionsDialog()
+    definition_id = "00000000-0000-4000-8000-000000000001"
+    dialog.set_saved_run_availability(bridge_ready=True, busy=False)
+    assert not dialog.run_saved_revision_button.isEnabled()
+    assert dialog.load_revision(
+        _revision_payload(definition_id, 2),
+        definition_id=definition_id,
+        latest_revision=2,
+        selected_revision=2,
+    )
+    assert dialog.run_saved_revision_button.isEnabled()
+    dialog.yaml_editor.appendPlainText("# draft")
+    assert dialog.is_dirty
+    assert not dialog.run_saved_revision_button.isEnabled()
+    dialog.yaml_editor.setPlainText("document:\n  name: original\n")
+    assert dialog.run_saved_revision_button.isEnabled()
+    dialog.set_definition_busy(True)
+    assert not dialog.run_saved_revision_button.isEnabled()
+    dialog.set_definition_busy(False)
+    dialog.set_mutation_state(in_flight=True)
+    assert not dialog.run_saved_revision_button.isEnabled()
+    dialog.clear_mutation_state()
+    dialog.set_saved_run_availability(bridge_ready=False, busy=False)
+    assert not dialog.run_saved_revision_button.isEnabled()
+    dialog.force_close()
+
+
+def test_graph_tab_drills_into_scope_and_applies_one_undoable_yaml_value() -> None:
+    app = _app()
+    dialog = WorkflowDefinitionsDialog()
+    dialog.begin_new_draft()
+    source = """document: {dsl: 1.0.3, namespace: codexbridge, name: "graph 🌟", version: 1.0.0}
+evaluate: {language: jq, mode: strict}
+do:
+  - outer:
+      do:
+        - inner: {set: {value: before, unknown: keep}}
+"""
+    dialog.yaml_editor.setPlainText(source)
+    assert dialog.graph_widget.model is None
+    dialog.show()
+
+    dialog.draft_tabs.setCurrentWidget(dialog.graph_widget)
+    app.processEvents()
+    graph_widget = dialog.graph_widget
+    assert graph_widget.model is not None
+    assert graph_widget.model.source_yaml == source
+    assert any(isinstance(item, QGraphicsPathItem) for item in graph_widget.graph_scene.items())
+    zoom_before = graph_widget.graph_view.zoom_level
+    graph_widget.graph_view.zoom_by(1.2)
+    assert graph_widget.graph_view.zoom_level > zoom_before
+    outer_item = graph_widget.node_items["/do/0/outer"]
+    outer_center = graph_widget.graph_view.mapFromScene(outer_item.sceneBoundingRect().center())
+    QTest.mouseClick(
+        graph_widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=outer_center
+    )
+    assert "outer" in graph_widget.node_identity_label.text()
+    view = graph_widget.graph_view
+    QTest.mousePress(view.viewport(), Qt.MouseButton.MiddleButton, pos=QPoint(30, 30))
+    assert view.cursor().shape() == Qt.CursorShape.ClosedHandCursor
+    QTest.mouseMove(view.viewport(), QPoint(44, 42))
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.MiddleButton, pos=QPoint(44, 42))
+    assert view.cursor().shape() != Qt.CursorShape.ClosedHandCursor
+    fingerprint = dialog.draft_fingerprint()
+    assert dialog.set_validation_result(
+        {
+            "valid": True,
+            "source_sha256": "a" * 64,
+            "canonical_sha256": "b" * 64,
+            "max_live_codex_jobs": 1,
+        },
+        fingerprint=fingerprint,
+    )
+    graph_widget.select_node("/do/0/outer")
+    graph_widget.open_child_scope_button.click()
+    assert graph_widget.current_scope_pointer == "/do/0/outer/do"
+    graph_widget.select_node("/do/0/outer/do/0/inner")
+
+    property_item = next(
+        graph_widget.property_list.item(index)
+        for index in range(graph_widget.property_list.count())
+        if graph_widget.property_list.item(index).data(Qt.ItemDataRole.UserRole) == ("set", "value")
+    )
+    graph_widget.property_list.setCurrentItem(property_item)
+    graph_widget.property_editor.setPlainText("after")
+    dialog.draft_tabs.setCurrentIndex(0)
+    assert dialog.draft_tabs.currentWidget() is graph_widget
+    assert graph_widget.discard_fragment_button.isEnabled()
+    graph_widget.discard_fragment_button.click()
+    assert graph_widget.property_editor.toPlainText() == "before"
+    graph_widget.property_editor.setPlainText("after")
+    graph_widget.apply_button.click()
+    QTest.qWait(180)
+
+    changed = source.replace("value: before", "value: after")
+    assert dialog.yaml_editor.toPlainText() == changed
+    assert "unknown: keep" in dialog.yaml_editor.toPlainText()
+    assert dialog.is_dirty
+    assert "stale" in dialog.validation_label.text().lower()
+    dialog.yaml_editor.undo()
+    assert dialog.yaml_editor.toPlainText() == source
+    dialog.force_close()
+
+
+def test_graph_property_editor_obeys_read_only_revision_and_unknown_save_lock() -> None:
+    app = _app()
+    dialog = WorkflowDefinitionsDialog()
+    definition_id = "00000000-0000-4000-8000-000000000001"
+    source = """document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}
+evaluate: {language: jq, mode: strict}
+do:
+  - update: {set: {value: before}}
+"""
+    payload = _revision_payload(definition_id, 1)
+    payload["source_yaml"] = source
+    dialog.set_definition_rows(
+        [{"definition_id": definition_id, "latest_revision": 2}], None, append=False
+    )
+    assert dialog.load_revision(
+        payload,
+        definition_id=definition_id,
+        latest_revision=2,
+        selected_revision=1,
+    )
+    dialog.show()
+    dialog.draft_tabs.setCurrentWidget(dialog.graph_widget)
+    app.processEvents()
+
+    assert dialog.graph_widget.apply_button.isEnabled() is False
+    dialog.force_close()
+
+    dialog = WorkflowDefinitionsDialog()
+    dialog.begin_new_draft()
+    dialog.yaml_editor.setPlainText(source)
+    dialog.show()
+    dialog.draft_tabs.setCurrentWidget(dialog.graph_widget)
+    app.processEvents()
+    dialog.set_mutation_state(unknown=True, retry_allowed=True)
+    dialog.graph_widget.select_node("/do/0/update")
+    item = dialog.graph_widget.property_list.item(0)
+    if item is not None:
+        dialog.graph_widget.property_list.setCurrentItem(item)
+    assert dialog.graph_widget.apply_button.isEnabled() is False
+    dialog.clear_mutation_state()
+    dialog.set_definition_busy(True)
+    assert dialog.graph_widget.apply_button.isEnabled() is False
+    dialog.set_definition_busy(False)
+    dialog.set_saved_run_availability(bridge_ready=True, busy=True)
+    assert dialog.graph_widget.apply_button.isEnabled() is False
+    dialog.force_close()
+
+
+def test_graph_editor_translation_keys_exist_in_japanese_locale() -> None:
+    locale_path = (
+        Path(__file__).resolve().parents[1] / "src/codex_bridge/console/locales/ja-JP.json"
+    )
+    locale = json.loads(locale_path.read_text(encoding="utf-8"))
+
+    assert locale["Graph editor"] == "グラフ編集"
+    assert locale["Apply property to YAML"] == "propertyをYAMLへ適用"
+    assert locale["Open child scope"] == "子scopeを開く"
+
+
+def test_empty_new_draft_shows_yaml_prompt_in_graph_tab() -> None:
+    app = _app()
+    dialog = WorkflowDefinitionsDialog()
+    dialog.begin_new_draft()
+    dialog.show()
+    dialog.draft_tabs.setCurrentWidget(dialog.graph_widget)
+    app.processEvents()
+
+    assert dialog.graph_widget.model is not None
+    assert dialog.graph_widget.model.error == "empty_source"
+    assert dialog.graph_widget.status_label.text() == tr("Enter Workflow YAML to build the graph")
+    dialog.force_close()
+
+
+def test_saved_definition_validation_fingerprint_becomes_stale_after_edit() -> None:
+    _app()
+    dialog = WorkflowDefinitionsDialog()
+    dialog.begin_new_draft()
+    dialog.yaml_editor.setPlainText("document:\n  name: validation\n")
+    fingerprint = dialog.draft_fingerprint()
+    result = {
+        "valid": True,
+        "source_sha256": "a" * 64,
+        "canonical_sha256": "b" * 64,
+        "max_live_codex_jobs": 1,
+    }
+
+    assert dialog.set_validation_result(result, fingerprint=fingerprint)
+    assert "Validated" in dialog.validation_label.text()
+    dialog.yaml_editor.appendPlainText("# changed")
+    assert "stale" in dialog.validation_label.text().lower()
+    assert not dialog.set_validation_result(result, fingerprint=fingerprint)
+    dialog.force_close()

@@ -25,12 +25,14 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QStackedWidget,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from .i18n import tr
+from .workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from .workflow_graph_widget import WorkflowExecutionGraphWidget
 
 _MAX_WORKFLOW_YAML_BYTES = 64 * 1024
@@ -107,7 +109,11 @@ def _format_workflow_row(row: Mapping[str, object]) -> tuple[str, str] | None:
     text = tr(
         "{p0} · {p1} · started {p2} · updated {p3}",
         p0=short_id,
-        p1=workflow_status_label(row.get("status")),
+        p1=(
+            tr("Status not verified")
+            if row.get("status_verified") is False
+            else workflow_status_label(row.get("status"))
+        ),
         p2=_display_identifier(row.get("created_at")),
         p3=_display_identifier(row.get("updated_at")),
     )
@@ -192,6 +198,8 @@ class WorkflowManagementDialog(QDialog):
     start_requested = Signal()
     result_requested = Signal()
     graph_visibility_changed = Signal(bool)
+    saved_definitions_requested = Signal()
+    saved_definitions_close_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -200,6 +208,7 @@ class WorkflowManagementDialog(QDialog):
         self.resize(900, 760)
         self._current_workflow_id: str | None = None
         self._graph_tab_active = False
+        self._saved_definitions_open = False
 
         root = QVBoxLayout(self)
         self.bridge_state_label = QLabel(tr("Bridge unavailable"), self)
@@ -281,18 +290,30 @@ class WorkflowManagementDialog(QDialog):
         self.result_json.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         result_layout.addWidget(self.result_json, 1)
         self.result_tabs.addTab(result_group, tr("Result"))
-        self.graph_widget = WorkflowExecutionGraphWidget(self.result_tabs)
-        self.result_tabs.addTab(self.graph_widget, tr("Execution graph"))
-        # Prevent the Graph page size hint from forcing regular-size scrolling.
-        self.result_tabs.setMaximumHeight(400)
+        self.graph_stack = QStackedWidget(self.result_tabs)
+        self.graph_widget = WorkflowExecutionGraphWidget(self.graph_stack)
+        self.graph_v2_widget = WorkflowExecutionV2Widget(self.graph_stack)
+        self.graph_stack.addWidget(self.graph_widget)
+        self.graph_stack.addWidget(self.graph_v2_widget)
+        self.result_tabs.addTab(self.graph_stack, tr("Execution graph"))
+        # Keep the combined Result/Graph page within the regular dialog height.
+        self.result_tabs.setMaximumHeight(380)
         self.result_tabs.currentChanged.connect(self._result_tab_changed)
         content_layout.addWidget(self.result_tabs, 3)
         self.content_scroll_area.setWidget(content)
         root.addWidget(self.content_scroll_area, 1)
 
-        buttons = QHBoxLayout()
+        button_rows = QVBoxLayout()
+        button_rows.setContentsMargins(0, 0, 0, 0)
+        button_rows.setSpacing(0)
+        primary_buttons = QHBoxLayout()
+        primary_buttons.setContentsMargins(0, 0, 0, 0)
+        secondary_buttons = QHBoxLayout()
+        secondary_buttons.setContentsMargins(0, 0, 0, 0)
         self.refresh_button = QPushButton(tr("Update"), self)
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
+        self.saved_definitions_button = QPushButton(tr("Saved definitions"), self)
+        self.saved_definitions_button.clicked.connect(self.saved_definitions_requested.emit)
         self.start_button = QPushButton(tr("New run"), self)
         self.start_button.clicked.connect(self.start_requested.emit)
         self.result_button = QPushButton(tr("Show result"), self)
@@ -303,13 +324,17 @@ class WorkflowManagementDialog(QDialog):
         self.copy_button.clicked.connect(self.copy_selected_id)
         self.close_button = QPushButton(tr("Close"), self)
         self.close_button.clicked.connect(self.close)
-        buttons.addWidget(self.refresh_button)
-        buttons.addWidget(self.start_button)
-        buttons.addWidget(self.result_button)
-        buttons.addWidget(self.copy_button)
-        buttons.addStretch(1)
-        buttons.addWidget(self.close_button)
-        root.addLayout(buttons)
+        primary_buttons.addWidget(self.refresh_button)
+        primary_buttons.addWidget(self.saved_definitions_button)
+        primary_buttons.addWidget(self.start_button)
+        primary_buttons.addStretch(1)
+        secondary_buttons.addWidget(self.result_button)
+        secondary_buttons.addWidget(self.copy_button)
+        secondary_buttons.addStretch(1)
+        secondary_buttons.addWidget(self.close_button)
+        button_rows.addLayout(primary_buttons)
+        button_rows.addLayout(secondary_buttons)
+        root.addLayout(button_rows)
 
     @property
     def selected_workflow_id(self) -> str | None:
@@ -335,6 +360,15 @@ class WorkflowManagementDialog(QDialog):
 
     def set_start_enabled(self, enabled: bool) -> None:
         self.start_button.setEnabled(enabled)
+
+    def set_definitions_enabled(self, enabled: bool) -> None:
+        self.saved_definitions_button.setEnabled(enabled)
+
+    def set_saved_definitions_open(self, opened: bool) -> None:
+        self._saved_definitions_open = opened
+
+    def show_execution_schema(self, version: int) -> None:
+        self.graph_stack.setCurrentIndex(1 if version == 2 else 0)
 
     def set_message(self, message: str) -> None:
         self.status_label.setText(message)
@@ -466,6 +500,7 @@ class WorkflowManagementDialog(QDialog):
         self.clear_detail()
         self.clear_result()
         self.graph_widget.clear_data()
+        self.graph_v2_widget.clear_data()
         if workflow_id is not None:
             self.workflow_selected.emit(workflow_id)
         else:
@@ -562,6 +597,19 @@ class WorkflowManagementDialog(QDialog):
             return
         application.clipboard().setText(self._current_workflow_id)
         self.set_message(tr("Full workflow ID copied"))
+
+    def reject(self) -> None:
+        if self._saved_definitions_open:
+            self.saved_definitions_close_requested.emit()
+            return
+        super().reject()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._saved_definitions_open:
+            event.ignore()
+            self.saved_definitions_close_requested.emit()
+            return
+        super().closeEvent(event)
 
 
 def workflow_error_message(code: str) -> str:

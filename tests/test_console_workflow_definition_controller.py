@@ -1,0 +1,634 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any
+from uuid import UUID
+
+import pytest
+from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
+
+from codex_bridge.console.workflow_definition_controller import WorkflowDefinitionController
+
+
+class Signal:
+    def __init__(self) -> None:
+        self._slots: list[Any] = []
+
+    def connect(self, slot: Any) -> None:
+        self._slots.append(slot)
+
+    def disconnect(self, slot: Any) -> None:
+        self._slots.remove(slot)
+
+    def emit(self, *args: Any) -> None:
+        for slot in tuple(self._slots):
+            slot(*args)
+
+
+class FakeDefinitionClient:
+    def __init__(self) -> None:
+        self.workflow_succeeded = Signal()
+        self.workflow_failed = Signal()
+        self.calls: list[tuple[str, str, str, object]] = []
+        self.aborted: list[str] = []
+
+    def get_control_workflow_definitions(
+        self, token: str, *, key: str, cursor: str | None, limit: int
+    ) -> bool:
+        self.calls.append(("list", key, token, {"cursor": cursor, "limit": limit}))
+        return True
+
+    def get_control_workflow_definition(
+        self, definition_id: str, token: str, *, key: str, revision: int | None = None
+    ) -> bool:
+        self.calls.append(("detail", key, token, (definition_id, revision)))
+        return True
+
+    def validate_control_workflow_definition(
+        self, token: str, payload: object, *, key: str
+    ) -> bool:
+        self.calls.append(("validate", key, token, payload))
+        return True
+
+    def create_control_workflow_definition(self, token: str, payload: object, *, key: str) -> bool:
+        self.calls.append(("create", key, token, payload))
+        return True
+
+    def update_control_workflow_definition(
+        self,
+        definition_id: str,
+        token: str,
+        payload: object,
+        *,
+        etag: str,
+        key: str,
+    ) -> bool:
+        self.calls.append(("update", key, token, (definition_id, payload, etag)))
+        return True
+
+    def post_control_saved_workflow(
+        self, definition_id: str, token: str, payload: object, *, key: str
+    ) -> bool:
+        self.calls.append(("saved_start", key, token, (definition_id, payload)))
+        return True
+
+    def abort_workflow_request(self, key: str) -> None:
+        self.aborted.append(key)
+
+    def succeed(self, call: tuple[str, str, str, object], status: int, payload: object) -> None:
+        self.workflow_succeeded.emit(call[1], status, payload)
+
+    def fail(self, call: tuple[str, str, str, object], status: int, code: str) -> None:
+        self.workflow_failed.emit(call[1], status, code)
+
+
+class FakeWindow(QWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self._control_token: str | None = "token-one"
+        self._ready = True
+
+    def _can_display_control_token(self) -> bool:
+        return self._ready and bool(self._control_token)
+
+
+def _app() -> QApplication:
+    app = QApplication.instance()
+    return app if app is not None else QApplication([])
+
+
+def _summary(definition_id: str, revision: int = 2) -> dict[str, object]:
+    return {
+        "definition_id": definition_id,
+        "latest_revision": revision,
+        "document_name": "Recipe",
+        "source_sha256": "a" * 64,
+        "canonical_sha256": "b" * 64,
+        "max_live_codex_jobs": 2,
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "updated_at": "2026-12-02T00:00:00+00:00",
+        "etag": '"workflow-definition-v2-' + "c" * 64 + '"',
+    }
+
+
+def _detail(
+    definition_id: str,
+    revision: int,
+    source: str = "document:\n  name: Recipe\n",
+    *,
+    contract: dict[str, object] | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "definition_id": definition_id,
+        "revision": revision,
+        "etag": '"workflow-definition-v2-' + "d" * 64 + '"',
+        "source_yaml": source,
+        "max_live_codex_jobs": 2,
+        "document_name": "Recipe",
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "source_sha256": "a" * 64,
+        "canonical_sha256": "b" * 64,
+    }
+    if contract is not None:
+        payload["contract"] = contract
+        payload["contract_version"] = 2
+        payload["contract_sha256"] = "c" * 64
+        payload["binding_digest"] = "d" * 64
+    return payload
+
+
+def _controller() -> tuple[FakeWindow, FakeDefinitionClient, WorkflowDefinitionController]:
+    _app()
+    window = FakeWindow()
+    client = FakeDefinitionClient()
+    controller = WorkflowDefinitionController(window, client)
+    controller.open()
+    return window, client, controller
+
+
+@pytest.fixture
+def managed_controller() -> Iterator[Any]:
+    controllers: list[WorkflowDefinitionController] = []
+
+    def create() -> tuple[FakeWindow, FakeDefinitionClient, WorkflowDefinitionController]:
+        result = _controller()
+        controllers.append(result[2])
+        return result
+
+    yield create
+    for controller in reversed(controllers):
+        controller.shutdown()
+
+
+def _load_one_definition(
+    client: FakeDefinitionClient,
+    controller: WorkflowDefinitionController,
+    *,
+    definition_id: str,
+    revision: int = 2,
+) -> None:
+    list_call = client.calls[-1]
+    assert list_call[0] == "list"
+    client.succeed(
+        list_call, 200, {"definitions": [_summary(definition_id, revision)], "next_cursor": None}
+    )
+    detail_call = client.calls[-1]
+    assert detail_call[0] == "detail"
+    client.succeed(detail_call, 200, _detail(definition_id, revision))
+    assert controller.dialog.current_definition_id == definition_id
+
+
+def test_definitions_controller_manual_paging_deduplicates_and_loads_exact_detail(
+    managed_controller: Any,
+) -> None:
+    window, client, controller = managed_controller()
+    first_id = "00000000-0000-4000-8000-000000000001"
+    second_id = "00000000-0000-4000-8000-000000000002"
+    first = client.calls[-1]
+    assert first[0] == "list"
+    assert not hasattr(controller, "timer")
+    client.succeed(first, 200, {"definitions": [_summary(first_id)], "next_cursor": "v1:next"})
+    detail = client.calls[-1]
+    client.succeed(detail, 200, _detail(first_id, 2))
+
+    controller.dialog.load_more_button.click()
+    page = client.calls[-1]
+    assert page[0] == "list"
+    assert page[3] == {"cursor": "v1:next", "limit": 50}
+    client.succeed(
+        page,
+        200,
+        {"definitions": [_summary(first_id, 4), _summary(second_id, 1)], "next_cursor": None},
+    )
+
+    assert controller.dialog.definition_list.count() == 2
+    assert controller.dialog.current_definition_id == first_id
+    assert controller.dialog.latest_revision == 4
+    assert controller._definition_rows[first_id]["latest_revision"] == 4
+    assert controller.is_open
+    assert window._ready
+
+
+def test_controller_accepts_unverified_summary_then_marks_latest_detail(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000008"
+    client.succeed(
+        client.calls[-1],
+        200,
+        {
+            "definitions": [
+                {
+                    "definition_id": definition_id,
+                    "latest_revision": 2,
+                    "document_name": "Fast list name",
+                    "created_at": "2026-12-01T00:00:00+00:00",
+                    "updated_at": "2026-12-02T00:00:00+00:00",
+                    "verification_status": "unverified",
+                }
+            ],
+            "next_cursor": None,
+        },
+    )
+    row_item = controller.dialog._item_for_definition(definition_id)
+    assert row_item is not None and "Summary not freshly verified" in row_item.text()
+    detail_call = client.calls[-1]
+    detail = _detail(definition_id, 2)
+    detail["document_name"] = "Verified latest name"
+    client.succeed(detail_call, 200, detail)
+
+    row_item = controller.dialog._item_for_definition(definition_id)
+    assert controller._definition_rows[definition_id]["verification_status"] == "revision_verified"
+    assert row_item is not None and "Verified latest name" in row_item.text()
+    assert row_item is not None and "Latest revision verified" in row_item.text()
+
+
+def test_definitions_controller_create_unknown_retries_same_frozen_body_then_reloads(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, {"definitions": [], "next_cursor": None})
+    controller.dialog.new_button.click()
+    source = "document:\n  name: exact saved text\n"
+    controller.dialog.yaml_editor.setPlainText(source)
+    controller.dialog.contract_checkbox.setChecked(True)
+    controller.dialog.contract_editor.setPlainText('{"future_contract_field":"keep"}')
+    controller.dialog.create_button.click()
+    first = client.calls[-1]
+    assert first[0] == "create"
+    first_payload = first[3]
+    assert isinstance(first_payload, dict)
+    assert first_payload["source_yaml"] == source
+    assert first_payload["contract"] == {"future_contract_field": "keep"}
+    mutation_id = first_payload["mutation_request_id"]
+    assert isinstance(mutation_id, str)
+    assert str(UUID(mutation_id)) == mutation_id
+
+    client.fail(first, 0, "timeout")
+    assert controller.dialog.retry_button.isVisible()
+    controller.dialog.retry_button.click()
+    retry = client.calls[-1]
+    assert retry[0] == "create"
+    assert retry[3] == first_payload
+
+    created_id = "00000000-0000-4000-8000-000000000003"
+    client.succeed(
+        retry,
+        201,
+        {
+            "definition_id": created_id,
+            "revision": 1,
+            "etag": '"workflow-definition-v2-' + "e" * 64 + '"',
+        },
+    )
+    detail_call = client.calls[-1]
+    assert detail_call[0] == "detail"
+    assert detail_call[3] == (created_id, 1)
+    saved_detail = _detail(created_id, 1, source)
+    saved_detail["document_name"] = "exact saved text"
+    client.succeed(detail_call, 200, saved_detail)
+    assert controller.dialog.current_definition_id == created_id
+    saved_row = controller._definition_rows[created_id]
+    assert saved_row["document_name"] == "exact saved text"
+    item = controller.dialog._item_for_definition(created_id)
+    assert item is not None and "exact saved text" in item.text()
+    assert len([call for call in client.calls if call[0] == "list"]) == 1
+    assert len([call for call in client.calls if call[0] == "create"]) == 2
+
+
+def test_historical_detail_does_not_replace_latest_list_name(managed_controller: Any) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000007"
+    client.succeed(
+        client.calls[-1],
+        200,
+        {"definitions": [_summary(definition_id, 3)], "next_cursor": None},
+    )
+    latest_detail = client.calls[-1]
+    latest_payload = _detail(definition_id, 3)
+    latest_payload["document_name"] = "Current name"
+    client.succeed(latest_detail, 200, latest_payload)
+
+    controller.dialog.revision_spin.setValue(2)
+    historical_detail = client.calls[-1]
+    assert historical_detail[0] == "detail"
+    historical_payload = _detail(definition_id, 2)
+    historical_payload["document_name"] = "Old name"
+    client.succeed(historical_detail, 200, historical_payload)
+
+    assert controller.dialog.selected_revision == 2
+    assert controller._definition_rows[definition_id]["document_name"] == "Current name"
+    item = controller.dialog._item_for_definition(definition_id)
+    assert item is not None and "Current name" in item.text()
+
+
+def test_definitions_controller_update_conflict_keeps_draft_and_etag(
+    managed_controller: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000004"
+    _load_one_definition(client, controller, definition_id=definition_id)
+    edited = "document:\n  name: user draft\n"
+    controller.dialog.yaml_editor.setPlainText(edited)
+    controller.dialog.save_revision_button.click()
+    update = client.calls[-1]
+    assert update[0] == "update"
+    assert update[3][0] == definition_id
+    assert update[3][2] == '"workflow-definition-v2-' + "d" * 64 + '"'
+
+    client.fail(update, 412, "precondition_failed")
+    assert controller.dialog.yaml_editor.toPlainText() == edited
+    assert controller.dialog.is_dirty
+    assert not controller.dialog.mutation_locked
+    assert "reload" in controller.dialog.status_label.text().lower()
+    assert controller.dialog.latest_button.isEnabled()
+
+    monkeypatch.setattr(controller.dialog, "confirm_discard", lambda _action: True)
+    controller.dialog.latest_button.click()
+    latest_call = client.calls[-1]
+    assert latest_call[0] == "detail"
+    assert latest_call[3] == (definition_id, None)
+    client.succeed(latest_call, 200, _detail(definition_id, 3))
+    assert controller.dialog.selected_revision == 3
+    assert controller.dialog.latest_revision == 3
+
+
+def test_definitions_controller_validation_result_is_stale_after_edit(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, {"definitions": [], "next_cursor": None})
+    controller.dialog.new_button.click()
+    controller.dialog.yaml_editor.setPlainText("document:\n  name: validate\n")
+    controller.dialog.validate_button.click()
+    validation = client.calls[-1]
+    assert validation[0] == "validate"
+    controller.dialog.yaml_editor.appendPlainText("# edited while validating")
+    client.succeed(
+        validation,
+        200,
+        {
+            "valid": True,
+            "source_sha256": "a" * 64,
+            "canonical_sha256": "b" * 64,
+            "max_live_codex_jobs": 1,
+        },
+    )
+    assert "stale" in controller.dialog.validation_label.text().lower()
+
+
+def test_definitions_controller_token_change_does_not_retry_mutation_and_close_aborts_reads(
+    managed_controller: Any,
+) -> None:
+    window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, {"definitions": [], "next_cursor": None})
+    controller.dialog.new_button.click()
+    controller.dialog.yaml_editor.setPlainText("document:\n  name: pending\n")
+    controller.dialog.create_button.click()
+    mutation = client.calls[-1]
+    window._control_token = "token-two"
+    controller.notify_readiness_changed()
+    assert len([call for call in client.calls if call[0] == "create"]) == 1
+    assert controller.dialog.retry_button.isVisible()
+
+    controller.dialog.force_close()
+    assert controller.is_open is False
+    assert mutation[1] in client.aborted
+
+
+def _open_saved_run_dialog(
+    client: FakeDefinitionClient,
+    controller: WorkflowDefinitionController,
+    *,
+    definition_id: str = "00000000-0000-4000-8000-000000000001",
+    latest_revision: int = 3,
+    selected_revision: int = 2,
+) -> None:
+    client.succeed(
+        client.calls[-1],
+        200,
+        {"definitions": [_summary(definition_id, latest_revision)], "next_cursor": None},
+    )
+    detail_call = client.calls[-1]
+    client.succeed(detail_call, 200, _detail(definition_id, latest_revision))
+    controller.dialog.revision_spin.setValue(selected_revision)
+    revision_call = client.calls[-1]
+    assert revision_call[0] == "detail"
+    assert revision_call[3] == (definition_id, selected_revision)
+    client.succeed(
+        revision_call,
+        200,
+        _detail(
+            definition_id,
+            selected_revision,
+            contract={
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"x": {"type": "integer"}},
+                }
+            },
+        ),
+    )
+    assert controller.dialog.run_saved_revision_button.isEnabled()
+    controller.dialog.run_saved_revision_button.click()
+    assert controller._saved_run_dialog is not None
+
+
+def test_definitions_controller_runs_the_selected_historical_revision_and_emits_workflow(
+    managed_controller: Any, tmp_path: Any
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000005"
+    _open_saved_run_dialog(client, controller, definition_id=definition_id)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    assert run_dialog.definition.revision == 2
+    assert run_dialog.contract_schema_view.toPlainText().startswith("{")
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.input_editor.setPlainText('{"x": 7}')
+
+    accepted: list[str] = []
+    controller.saved_run_accepted.connect(accepted.append)
+    run_dialog.start_button.click()
+    call = client.calls[-1]
+    assert call[0] == "saved_start"
+    assert call[2] == "token-one"
+    sent_id, sent_payload = call[3]
+    assert sent_id == definition_id
+    assert sent_payload == {
+        "client_request_id": sent_payload["client_request_id"],
+        "revision": 2,
+        "workspace_root": str(tmp_path.resolve()),
+        "input": {"x": 7},
+    }
+    assert set(sent_payload) == {"client_request_id", "revision", "workspace_root", "input"}
+    assert str(UUID(sent_payload["client_request_id"])) == sent_payload["client_request_id"]
+
+    client.succeed(
+        call,
+        202,
+        {
+            "definition_id": definition_id,
+            "revision": 2,
+            "workflow_id": "00000000-0000-4000-8000-000000000006",
+            "run_id": "run-" + "f" * 32,
+            "status": "starting",
+        },
+    )
+    assert accepted == ["00000000-0000-4000-8000-000000000006"]
+    assert controller.has_pending_saved_run is False
+
+
+def test_definitions_controller_retries_unknown_saved_start_with_frozen_request_after_token_change(
+    managed_controller: Any, tmp_path: Any
+) -> None:
+    window, client, controller = managed_controller()
+    _open_saved_run_dialog(client, controller)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.input_editor.setPlainText('{"seed": 1}')
+    run_dialog.start_button.click()
+    first = client.calls[-1]
+    first_payload = first[3][1]
+    client.fail(first, 0, "timeout")
+    assert controller.has_pending_saved_run
+    assert run_dialog.retry_button.isVisible()
+
+    window._control_token = "token-two"
+    controller.notify_readiness_changed()
+    run_dialog.retry_button.click()
+    retry = client.calls[-1]
+    assert retry[0] == "saved_start"
+    assert retry[2] == "token-two"
+    assert retry[3] == first[3]
+    assert retry[3][1] == first_payload
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (409, "workflow_needs_reconciliation"),
+        (503, "workflow_worker_not_ready"),
+        (500, "http_error"),
+    ],
+)
+def test_definitions_controller_keeps_unknown_saved_run_outcome_for_same_request_retry(
+    managed_controller: Any, tmp_path: Any, status: int, code: str
+) -> None:
+    _window, client, controller = managed_controller()
+    _open_saved_run_dialog(client, controller)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.start_button.click()
+    original = client.calls[-1]
+    client.fail(original, status, code)
+    assert controller.has_pending_saved_run
+    assert run_dialog.retry_button.isVisible()
+    assert run_dialog.start_button.isEnabled() is False
+
+    run_dialog.retry_button.click()
+    retry = client.calls[-1]
+    assert retry[0] == "saved_start"
+    assert retry[3] == original[3]
+
+
+def test_definitions_controller_definite_validation_failure_allows_corrected_new_request(
+    managed_controller: Any, tmp_path: Any
+) -> None:
+    _window, client, controller = managed_controller()
+    _open_saved_run_dialog(client, controller)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.start_button.click()
+    first = client.calls[-1]
+    client.fail(first, 400, "workflow_input_invalid")
+    assert not controller.has_pending_saved_run
+    assert run_dialog.input_editor.isReadOnly() is False
+
+    run_dialog.input_editor.setPlainText('{"corrected": true}')
+    run_dialog.start_button.click()
+    second = client.calls[-1]
+    assert second[0] == "saved_start"
+    assert second[3][1]["client_request_id"] != first[3][1]["client_request_id"]
+    assert second[3][1]["input"] == {"corrected": True}
+
+
+def test_definitions_controller_mismatched_accepted_response_remains_unknown(
+    managed_controller: Any, tmp_path: Any
+) -> None:
+    _window, client, controller = managed_controller()
+    _open_saved_run_dialog(client, controller)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.start_button.click()
+    call = client.calls[-1]
+    client.succeed(
+        call,
+        202,
+        {
+            "definition_id": call[3][0],
+            "revision": 3,
+            "workflow_id": "00000000-0000-4000-8000-000000000006",
+            "run_id": "run-" + "f" * 32,
+            "status": "starting",
+        },
+    )
+    assert controller.has_pending_saved_run
+    assert run_dialog.retry_button.isVisible()
+
+
+def test_definitions_controller_preserves_inflight_saved_run_when_normally_closed(
+    managed_controller: Any, tmp_path: Any
+) -> None:
+    _window, client, controller = managed_controller()
+    _open_saved_run_dialog(client, controller)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.start_button.click()
+    call = client.calls[-1]
+
+    controller.close()
+
+    assert controller.is_open
+    assert run_dialog.isVisible()
+    assert call[1] not in client.aborted
+
+
+def test_definitions_controller_requires_explicit_confirmation_to_discard_unknown_saved_run(
+    managed_controller: Any,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _window, client, controller = managed_controller()
+    _open_saved_run_dialog(client, controller)
+    run_dialog = controller._saved_run_dialog
+    assert run_dialog is not None
+    run_dialog.workspace_edit.setText(str(tmp_path))
+    run_dialog.start_button.click()
+    call = client.calls[-1]
+    client.fail(call, 0, "timeout")
+    assert controller.has_pending_saved_run
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.No,
+    )
+    run_dialog.close_button.click()
+    assert controller.has_pending_saved_run
+    assert run_dialog.isVisible()
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    run_dialog.close_button.click()
+    assert not controller.has_pending_saved_run
+    assert controller._saved_run_dialog is None

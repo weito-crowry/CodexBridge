@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -7,16 +8,20 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable
-from dataclasses import asdict
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import anyio
+import httpx2 as httpx
 import pytest
 import yaml
+from mcp import ClientSession
 
 from codex_bridge.workflows.child_workflow_graph import validate_d6_definition
 from codex_bridge.workflows.contracts import (
@@ -1109,6 +1114,38 @@ def _read_operation_child_ids(database: Path) -> list[str]:
     return [row[0] for row in rows]
 
 
+def _read_operation_identities(
+    database: Path,
+) -> list[tuple[str, int, str, str | None, str | None]]:
+    with sqlite3.connect(database) as connection:
+        return connection.execute(
+            "SELECT workflow_uuid, function_id, function_name, child_workflow_id, serialization "
+            "FROM operation_outputs ORDER BY workflow_uuid, function_id"
+        ).fetchall()
+
+
+def _read_d6_node_observation_rows(
+    run_directory: Path,
+) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+    database = run_directory / "d6-node-observations.sqlite"
+    if not database.is_file():
+        return [], []
+    with sqlite3.connect(database) as connection:
+        attempts = connection.execute(
+            "SELECT attempt_id, execution_id, workflow_id, definition_id, "
+            "definition_revision, binding_digest, invocation_sha256, created_at "
+            "FROM attempts ORDER BY rowid"
+        ).fetchall()
+        events = connection.execute(
+            "SELECT event_id, attempt_id, sequence, kind, node_pointer, "
+            "iteration_vector_json, task_ordinal, operation, failure_phase, observed_at, "
+            "branch_class, case_index, target_node_pointer, loop_mode, control_kind, "
+            "target_loop_pointer, termination, propagated "
+            "FROM events ORDER BY event_id"
+        ).fetchall()
+    return attempts, events
+
+
 def _read_child_bindings(database: Path) -> list[dict[str, Any]]:
     with sqlite3.connect(database) as connection:
         rows = connection.execute(
@@ -1206,12 +1243,52 @@ def test_native_child_execution_replays_receipts_after_root_crash(tmp_path: Path
 
     database = root / "dbos.sqlite"
     before = _read_dbos_rows(database)
+    operation_identities_before = _read_operation_identities(database)
     assert len(before) == 9
     before_by_id = {row[0]: row for row in before}
     assert before_by_id[root_workflow_id][1:] == ("PENDING", None)
+    attempts_before, events_before = _read_d6_node_observation_rows(root)
+    root_attempts_before = [row for row in attempts_before if row[1] == _run_id]
+    assert len(root_attempts_before) == 1
+    first_root_attempt_id = root_attempts_before[0][0]
+    first_root_events = [row for row in events_before if row[1] == first_root_attempt_id]
+    assert first_root_events[0][3] == "attempt_started"
+    assert first_root_events[-1][3] == "attempt_returned"
+    assert all(row[2] == index for index, row in enumerate(first_root_events, start=1))
+    assert root_attempts_before[0][1:3] == (_run_id, root_workflow_id)
+    assert len(attempts_before) == len(before)
+    assert {row[2] for row in attempts_before} == {
+        workflow_id for workflow_id, _status, _parent in before
+    }
+    child_attempts_before = [row for row in attempts_before if row[1] != _run_id]
+    assert len({row[1] for row in child_attempts_before}) == len(child_attempts_before)
+    assert len({row[2] for row in child_attempts_before}) == len(child_attempts_before)
+    assert all(row[4] == 1 and row[6] is not None for row in child_attempts_before)
+    root_task_starts = [row for row in first_root_events if row[3] == "task_started"]
+    pointer_vectors: dict[str, set[str | None]] = {}
+    for row in root_task_starts:
+        pointer_vectors.setdefault(row[4], set()).add(row[5])
+    assert any(len(vectors) > 1 for vectors in pointer_vectors.values())
+    started_occurrences = {(row[4], row[5], row[6], row[7]) for row in root_task_starts}
+    completed_occurrences = {
+        (row[4], row[5], row[6], row[7]) for row in first_root_events if row[3] == "task_completed"
+    }
+    assert started_occurrences == completed_occurrences
+    assert b"alpha" not in (root / "d6-node-observations.sqlite").read_bytes()
     bindings = _read_child_bindings(root / "child-invocations.sqlite")
     assert len(bindings) == 8
     assert len({row["child_workflow_id"] for row in bindings}) == 8
+    assert {row[6] for row in child_attempts_before} == {
+        row["invocation_sha256"] for row in bindings
+    }
+    child_attempt_by_id = {row[0]: row for row in child_attempts_before}
+    child_pointer_instances: dict[tuple[str, str, str | None], set[str]] = {}
+    for event in events_before:
+        attempt = child_attempt_by_id.get(event[1])
+        if attempt is not None and event[3] == "task_started":
+            key = (attempt[3], event[4], event[5])
+            child_pointer_instances.setdefault(key, set()).add(attempt[1])
+    assert any(len(execution_ids) > 1 for execution_ids in child_pointer_instances.values())
     assert len(_read_receipts(root / "child-invocations.sqlite")) == 8
     root_state_before = _read_variable_state(root / "variables.sqlite", _run_id)
     assert root_state_before == {
@@ -1250,6 +1327,17 @@ def test_native_child_execution_replays_receipts_after_root_crash(tmp_path: Path
     after = _read_dbos_rows(database)
     assert len(after) == 9
     assert all(row[1] == "SUCCESS" for row in after)
+    attempts_after, events_after = _read_d6_node_observation_rows(root)
+    root_attempts_after = [row for row in attempts_after if row[1] == _run_id]
+    assert len(root_attempts_after) == 2
+    assert root_attempts_after[0] == root_attempts_before[0]
+    assert root_attempts_after[0][0] != root_attempts_after[1][0]
+    assert attempts_after[: len(attempts_before)] == attempts_before
+    assert events_after[: len(events_before)] == events_before
+    second_root_events = [row for row in events_after if row[1] == root_attempts_after[1][0]]
+    assert second_root_events[0][3] == "attempt_started"
+    assert second_root_events[-1][3] == "attempt_returned"
+    assert _read_operation_identities(database) == operation_identities_before
     assert _read_operation_child_ids(database) == child_operations
     assert _read_receipts(root / "child-invocations.sqlite") == receipts_before
     assert _read_variable_state(root / "variables.sqlite", _run_id) == root_state_before
@@ -1270,6 +1358,31 @@ def test_invalid_child_input_fails_before_native_child_dispatch(tmp_path: Path) 
     assert _read_operation_child_ids(Path(root_text) / "dbos.sqlite") == []
     assert _read_child_bindings(Path(root_text) / "child-invocations.sqlite") == []
     assert _read_receipts(Path(root_text) / "child-invocations.sqlite") == []
+
+
+def test_corrupt_d6_node_journal_does_not_change_workflow_result(
+    tmp_path: Path,
+) -> None:
+    _run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run", with_variables=True
+    )
+    root = Path(root_text)
+    journal = root / "d6-node-observations.sqlite"
+    corrupt_bytes = b"not a sqlite database"
+    journal.write_bytes(corrupt_bytes)
+
+    result = _run_worker(root_text, bootstrap_text, "start")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    result_line = next(
+        line for line in result.stdout.splitlines() if line.startswith("D6_I3A_RESULT=")
+    )
+    assert json.loads(result_line.partition("=")[2]) == {"accepted": True, "seen": 4}
+    rows = _read_dbos_rows(root / "dbos.sqlite")
+    assert len(rows) == 9
+    assert all(row[1] == "SUCCESS" for row in rows)
+    assert any(row[0] == root_workflow_id for row in rows)
+    assert journal.read_bytes() == corrupt_bytes
 
 
 def test_native_d6_graph_executes_root_and_child_agent_calls_with_fake_provider(
@@ -1300,7 +1413,7 @@ def test_native_d6_graph_executes_root_and_child_agent_calls_with_fake_provider(
         root = _definition(
             ROOT_NAME,
             [
-                agent_task("root-agent"),
+                agent_task("shared-agent"),
                 {
                     "invoke-child": {
                         "call": "codexbridge-workflow",
@@ -1317,7 +1430,7 @@ def test_native_d6_graph_executes_root_and_child_agent_calls_with_fake_provider(
         child = _definition(
             CHILD_NAME,
             [
-                agent_task("child-agent"),
+                agent_task("shared-agent"),
                 {
                     "invoke-grandchild": {
                         "call": "codexbridge-workflow",
@@ -1429,13 +1542,63 @@ def test_native_d6_graph_executes_root_and_child_agent_calls_with_fake_provider(
     assert len({(item["thread_id"], item["turn_id"]) for item in handles}) == 2
 
     snapshot, child_ledger = _reopen_snapshot_and_ledger(root, bootstrap_path)
-    projection = project_d6_tree_status(
+    baseline_projection = project_d6_tree_status(
         snapshot,
         child_ledger,
         root / "dbos.sqlite",
         D6RootWorkerObservationV1(ownership_verified=True, alive=False),
         agent_authority_json=authority_json,
     )
+    agent_counts_before = []
+    for agent_database in (
+        root / "agent_invocations.sqlite",
+        root / "children" / direct_child["child_execution_id"] / "agent_invocations.sqlite",
+    ):
+        with sqlite3.connect(agent_database) as connection:
+            agent_counts_before.append(
+                connection.execute("SELECT count(*) FROM invocations").fetchone()[0]
+            )
+    projection = project_d6_tree_status(
+        snapshot,
+        child_ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        agent_authority_json=authority_json,
+        include_execution_evidence=True,
+    )
+    assert baseline_projection._execution_evidence is None
+    assert projection.status == baseline_projection.status == "succeeded"
+    assert projection.result == baseline_projection.result
+    assert projection.agent_invocations == baseline_projection.agent_invocations
+    assert projection._execution_evidence is not None
+    invocations = projection._execution_evidence.agent_invocations
+    assert len(invocations) == 2
+    assert {item.node_identity.node_pointer for item in invocations} == {"/do/0/shared-agent"}
+    assert {item.node_identity.iteration_vector for item in invocations} == {()}
+    assert {item.node_identity.execution_id for item in invocations} == {
+        run_id,
+        direct_child["child_execution_id"],
+    }
+    assert {item.node_identity.workflow_id for item in invocations} == {
+        snapshot.context.manifest.workflow_id,
+        direct_child["child_workflow_id"],
+    }
+    assert all(item.result_status for item in invocations)
+    assert all(item.created_ms > 0 for item in invocations)
+    assert all(
+        not hasattr(item, "result_json") and not hasattr(item, "prompt") for item in invocations
+    )
+    assert "Return a deterministic fake result." not in repr(projection._execution_evidence)
+    agent_counts_after = []
+    for agent_database in (
+        root / "agent_invocations.sqlite",
+        root / "children" / direct_child["child_execution_id"] / "agent_invocations.sqlite",
+    ):
+        with sqlite3.connect(agent_database) as connection:
+            agent_counts_after.append(
+                connection.execute("SELECT count(*) FROM invocations").fetchone()[0]
+            )
+    assert agent_counts_after == agent_counts_before
     assert projection.status == "succeeded"
     assert projection.result == {"accepted": True, "seen": 1}
     owned = list_d6_owned_agent_handles_v1(snapshot, child_ledger, authority_json)
@@ -2008,6 +2171,24 @@ def test_invalid_child_output_has_no_success_receipt_or_root_result(tmp_path: Pa
     assert rows_by_id[root_workflow_id][1] == "ERROR"
     assert sum(row[1] == "ERROR" for row in rows) == 3
     assert _read_receipts(Path(root_text) / "child-invocations.sqlite") == []
+    attempts, events = _read_d6_node_observation_rows(Path(root_text))
+    assert len(attempts) == 3
+    for attempt in attempts:
+        attempt_events = [row for row in events if row[1] == attempt[0]]
+        assert attempt_events[0][3] == "attempt_started"
+        assert attempt_events[-1][3] == "attempt_raised"
+        assert all(row[2] == index for index, row in enumerate(attempt_events, start=1))
+    child_call_failures = [row for row in events if row[3] == "task_failed" and row[7] == "call"]
+    assert child_call_failures
+    assert all(row[8] == "operation" for row in child_call_failures)
+    for failed in child_call_failures:
+        assert not any(
+            completed[1] == failed[1]
+            and completed[3] == "task_completed"
+            and completed[4] == failed[4]
+            and completed[6] == failed[6]
+            for completed in events
+        )
 
 
 def test_tampered_pinned_graph_fails_before_child_dispatch(tmp_path: Path) -> None:
@@ -2143,6 +2324,14 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
         )
         == "PENDING"
     )
+    attempts_before, events_before = _read_d6_node_observation_rows(root)
+    root_attempts_before = [row for row in attempts_before if row[1] == run_id]
+    assert len(root_attempts_before) == 1
+    first_root_attempt_id = root_attempts_before[0][0]
+    first_root_events = [row for row in events_before if row[1] == first_root_attempt_id]
+    assert first_root_events[0][3] == "attempt_started"
+    assert first_root_events[-1][3] not in {"attempt_returned", "attempt_raised"}
+    assert any(row[5] == "[0]" for row in first_root_events if row[3] == "task_started")
     assert len(_read_receipts(root / "child-invocations.sqlite")) == 2
     before_root_variables = _read_variable_state(root / "variables.sqlite", run_id)
     before_root_scoped_variables = _read_scoped_variable_states(root / "variables.sqlite", run_id)
@@ -2184,6 +2373,78 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
     assert {item["parent_execution_id"] for item in grandchild_calls} == {
         item["child_execution_id"] for item in root_calls
     }
+    attempts_after, events_after = _read_d6_node_observation_rows(root)
+    root_attempts_after = [row for row in attempts_after if row[1] == run_id]
+    assert len(root_attempts_after) == 2
+    assert root_attempts_after[0][0] == first_root_attempt_id
+    assert root_attempts_after[1][0] != first_root_attempt_id
+    assert attempts_after[: len(attempts_before)] == attempts_before
+    assert events_after[: len(events_before)] == events_before
+    second_root_events = [row for row in events_after if row[1] == root_attempts_after[1][0]]
+    assert second_root_events[-1][3] == "attempt_returned"
+    assert {row[5] for row in second_root_events if row[3] == "task_started"} >= {"[0]", "[1]"}
+    with sqlite3.connect(root / "d6-node-observations.sqlite") as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+    root_loop_events = [row for row in second_root_events if row[4] == "/do/2/repeat-loop"]
+    assert [row[3] for row in root_loop_events if row[3].startswith("iteration_")] == [
+        "iteration_started",
+        "iteration_completed",
+        "iteration_started",
+        "iteration_controlled",
+    ]
+    assert [row[5] for row in root_loop_events if row[3] == "iteration_started"] == [
+        "[0]",
+        "[1]",
+    ]
+    assert next(row for row in root_loop_events if row[3] == "iteration_controlled")[5] == "[1]"
+    assert all(
+        row[6] == 3 and row[13] == "while"
+        for row in root_loop_events
+        if row[3].startswith("iteration_")
+    )
+    controlled_root_iteration = next(
+        row for row in root_loop_events if row[3] == "iteration_controlled"
+    )
+    assert controlled_root_iteration[14:18] == (
+        "break",
+        "/do/2/repeat-loop",
+        None,
+        0,
+    )
+    root_termination = next(row for row in root_loop_events if row[3] == "loop_terminated")
+    assert (root_termination[13], root_termination[16], root_termination[14:16]) == (
+        "while",
+        "break",
+        ("break", "/do/2/repeat-loop"),
+    )
+    root_break_control = next(row for row in second_root_events if row[3] == "task_controlled")
+    assert (root_break_control[4], root_break_control[14:18]) == (
+        "/do/2/repeat-loop/do/5/break-now",
+        ("break", "/do/2/repeat-loop", None, 0),
+    )
+    first_root_call = next(item for item in root_calls if item["iteration_vector"] == [0])
+    first_child_attempt = next(
+        row for row in attempts_after if row[1] == first_root_call["child_execution_id"]
+    )
+    first_child_events = [row for row in events_after if row[1] == first_child_attempt[0]]
+    assert any(
+        row[3] == "task_started" and row[4].startswith("/do/0/") and row[5] == "[]"
+        for row in first_child_events
+    )
+    assert any(
+        row[3] == "task_started" and row[4].startswith("/do/2/child-loop/do/") and row[5] == "[0]"
+        for row in first_child_events
+    )
+    assert all(row[5] != "[0,0]" for row in first_child_events if row[5] is not None)
+    child_controlled_iteration = next(
+        row
+        for row in first_child_events
+        if row[3] == "iteration_controlled" and row[4] == "/do/2/child-loop"
+    )
+    assert (child_controlled_iteration[5], child_controlled_iteration[13:18]) == (
+        "[0]",
+        ("for", "continue", "/do/2/child-loop", None, 0),
+    )
     assert len(_read_receipts(root / "child-invocations.sqlite")) == 4
     assert len(set(_read_operation_child_ids(root / "dbos.sqlite"))) == 4
 
@@ -2230,3 +2491,354 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
     )
     assert projection.status == "succeeded"
     assert projection.result == {"accepted": True, "seen": 2}
+
+    journal_path = root / "d6-node-observations.sqlite"
+    journal_digest_before = hashlib.sha256(journal_path.read_bytes()).digest()
+    sidecar_bytes_before = {
+        path.name: path.read_bytes() for path in root.glob(f"{journal_path.name}-*")
+    }
+    evidence_projection = project_d6_tree_status(
+        snapshot,
+        ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        include_execution_evidence=True,
+    )
+    assert evidence_projection.status == projection.status
+    assert evidence_projection.result == projection.result
+    assert evidence_projection._execution_evidence is not None
+    node_journal = evidence_projection._execution_evidence.node_observations
+    assert node_journal is not None
+    journal_summary = node_journal.summary
+    assert journal_summary.schema_version == 2
+    assert journal_summary.coverage == "partial"
+    assert journal_summary.observed_attempt_count == 6
+    assert journal_summary.observed_attempt_count == len(attempts_after)
+    assert journal_summary.accepted_attempt_count == len(attempts_after)
+    assert journal_summary.excluded_attempt_count == 0
+    assert journal_summary.observed_event_count == 121
+    assert journal_summary.observed_event_count == len(events_after)
+    assert journal_summary.accepted_event_count == len(events_after)
+    assert journal_summary.excluded_event_count == 0
+    assert journal_summary.open_attempt_count == 1
+    assert {item.state for item in node_journal.attempts} >= {
+        "open",
+        "observed_returned",
+    }
+    assert {event.kind for event in node_journal.events} >= {
+        "attempt_started",
+        "attempt_returned",
+        "branch_selected",
+        "iteration_started",
+        "iteration_controlled",
+        "loop_terminated",
+        "task_controlled",
+    }
+    assert {
+        event.node_identity.execution_id
+        for event in node_journal.events
+        if event.node_identity is not None
+    } == {row[1] for row in attempts_after}
+    from starlette.applications import Starlette
+
+    from codex_bridge.config import BridgeConfig
+    from codex_bridge.server import create_app
+    from codex_bridge.workflows.api import create_workflow_routes
+    from codex_bridge.workflows.d6_execution_projection import (
+        project_d6_events_v2,
+        project_d6_tasks_v2,
+    )
+    from codex_bridge.workflows.task_projection import _attach_snapshot_version
+
+    manifest = snapshot.context.manifest
+    task_wire = project_d6_tasks_v2(
+        {
+            "schema_version": 1,
+            "workflow_id": manifest.workflow_id,
+            "run_id": manifest.run_id,
+            "workflow_status": "succeeded",
+            "coverage": "partial",
+            "coverage_reason": "workflow_not_confirmed",
+            "nodes": [],
+            "edges": [],
+            "counts": {"nodes": 0, "edges": 0, "executions": 0},
+            "truncated": False,
+            "latest_event_id": 0,
+        },
+        manifest=manifest,
+        evidence=evidence_projection._execution_evidence,
+    )
+    assert task_wire["schema_version"] == 2
+    assert task_wire["record_counts"]["attempts"]["total"] == len(attempts_after)
+    root_wire_attempts = [
+        item for item in task_wire["attempts"] if item["identity"]["execution_id"] == run_id
+    ]
+    assert len(root_wire_attempts) == 2
+    assert root_wire_attempts[0]["attempt_id"] != root_wire_attempts[1]["attempt_id"]
+    first_wire_page = project_d6_events_v2(
+        {"workflow_id": manifest.workflow_id, "run_id": run_id},
+        evidence_projection._execution_evidence,
+        after_id=0,
+        limit=37,
+    )
+    wire_events = list(first_wire_page["events"])
+    wire_cursor = first_wire_page["next_after_id"]
+    wire_page = first_wire_page
+    wire_page_count = 1
+    while wire_page["has_more"]:
+        wire_page = project_d6_events_v2(
+            {"workflow_id": manifest.workflow_id, "run_id": run_id},
+            evidence_projection._execution_evidence,
+            after_id=wire_cursor,
+            limit=37,
+        )
+        assert wire_page["events"]
+        assert wire_page["next_after_id"] > wire_cursor
+        wire_events.extend(wire_page["events"])
+        wire_cursor = wire_page["next_after_id"]
+        wire_page_count += 1
+    assert wire_page_count == 4
+    assert len(wire_events) == journal_summary.accepted_event_count
+    assert len({item["event_id"] for item in wire_events}) == len(wire_events)
+    assert {
+        item["attempt_id"]
+        for item in wire_events
+        if item["kind"] == "attempt_started" and item["scope"]["execution_id"] == run_id
+    } == {item["attempt_id"] for item in root_wire_attempts}
+    assert len(wire_events) == 121
+
+    task_wire = _attach_snapshot_version(
+        task_wire,
+        SimpleNamespace(status="succeeded", worker_state="completed"),
+        None,
+        (),
+    )
+    recovered_evidence = evidence_projection._execution_evidence
+
+    class RecoveryProjectionService:
+        async def get_workflow_tasks(
+            self, workflow_id: str, *, projection_version: int = 1
+        ) -> dict[str, Any]:
+            assert workflow_id == manifest.workflow_id
+            assert projection_version == 2
+            return task_wire
+
+        async def get_workflow_task_events(
+            self,
+            workflow_id: str,
+            *,
+            after_id: int = 0,
+            limit: int = 100,
+            projection_version: int = 1,
+        ) -> dict[str, Any]:
+            assert workflow_id == manifest.workflow_id
+            assert projection_version == 2
+            return project_d6_events_v2(
+                {"workflow_id": manifest.workflow_id, "run_id": manifest.run_id},
+                recovered_evidence,
+                after_id=after_id,
+                limit=limit,
+            )
+
+    service = RecoveryProjectionService()
+    auth_token = "isolated-recovery-projection-test-token"
+    http_app = Starlette(
+        routes=create_workflow_routes(
+            service,  # type: ignore[arg-type]
+            token=auth_token,
+            ui_port=18001,
+            authorize=lambda _request, _token: True,
+            ready=lambda: True,
+        )
+    )
+    mcp_config = replace(
+        BridgeConfig.from_sources(
+            explicit_allowed_roots=(str(tmp_path),),
+            environ={},
+            config_data={},
+        ),
+        workflow_mcp_permissions=("read",),
+    )
+
+    class RecoveryRuntime:
+        def __init__(self) -> None:
+            self.bridge = SimpleNamespace()
+            self.workflow_service = service
+
+        async def start(self) -> None:
+            return None
+
+        async def shutdown(self) -> None:
+            return None
+
+    mcp_app = create_app(mcp_config, runtime_factory=lambda _config: RecoveryRuntime())
+
+    @asynccontextmanager
+    async def mcp_client() -> AsyncIterator[ClientSession]:
+        async with mcp_app.router.lifespan_context(mcp_app):
+            lowlevel = mcp_app.state.mcp_lowlevel_server
+            client_send, client_receive = anyio.create_memory_object_stream(0)
+            server_send, server_receive = anyio.create_memory_object_stream(0)
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(
+                    lowlevel.run,
+                    client_receive,
+                    server_send,
+                    lowlevel.create_initialization_options(),
+                )
+                try:
+                    async with ClientSession(server_receive, client_send) as client:
+                        await client.initialize()
+                        yield client
+                finally:
+                    task_group.cancel_scope.cancel()
+
+    async def verify_recovery_transports() -> None:
+        from codex_bridge.console.workflow_execution_projection import (
+            normalize_execution_events_page,
+            normalize_execution_snapshot,
+        )
+
+        execution_snapshot = normalize_execution_snapshot(manifest.workflow_id, task_wire)
+        assert execution_snapshot is not None
+        assert len(execution_snapshot.attempts) == 6
+        assert execution_snapshot.journal_summary.accepted_event_count == 121
+        headers = {"authorization": f"Bearer {auth_token}"}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=http_app, client=("127.0.0.1", 1234)),
+            base_url="http://localhost",
+        ) as http_client:
+            tasks_response = await http_client.get(
+                f"/ui-api/control/workflows/{manifest.workflow_id}/tasks?projection_version=2",
+                headers=headers,
+            )
+            assert tasks_response.status_code == 200
+            http_tasks = tasks_response.json()
+            http_events: list[dict[str, Any]] = []
+            cursor = 0
+            page_count = 0
+            for _ in range(10):
+                response = await http_client.get(
+                    f"/ui-api/control/workflows/{manifest.workflow_id}/task-events",
+                    params={"projection_version": 2, "after_id": cursor, "limit": 37},
+                    headers=headers,
+                )
+                assert response.status_code == 200
+                page = response.json()
+                assert page["journal_summary"]["accepted_event_count"] == 121
+                parsed_page = normalize_execution_events_page(execution_snapshot, cursor, page)
+                assert parsed_page is not None
+                assert len(parsed_page.events) == len(page["events"])
+                http_events.extend(page["events"])
+                page_count += 1
+                if not page["has_more"]:
+                    break
+                assert page["next_after_id"] > cursor
+                cursor = page["next_after_id"]
+            else:
+                raise AssertionError("HTTP pagination did not terminate")
+            assert page_count == 4
+            assert len(http_events) == 121
+            assert page["next_after_id"] == 121
+
+        async with mcp_client() as client:
+            tasks_result = await client.call_tool(
+                "workflow_run_tasks",
+                {"workflow_id": manifest.workflow_id, "projection_version": 2},
+            )
+            assert not tasks_result.is_error
+            assert tasks_result.structured_content == http_tasks
+            mcp_events: list[dict[str, Any]] = []
+            cursor = 0
+            page_count = 0
+            for _ in range(10):
+                result = await client.call_tool(
+                    "workflow_run_events",
+                    {
+                        "workflow_id": manifest.workflow_id,
+                        "projection_version": 2,
+                        "after_id": cursor,
+                        "limit": 37,
+                    },
+                )
+                assert not result.is_error
+                page = result.structured_content
+                assert page is not None
+                assert page["journal_summary"]["accepted_event_count"] == 121
+                mcp_events.extend(page["events"])
+                page_count += 1
+                if not page["has_more"]:
+                    break
+                assert page["next_after_id"] > cursor
+                cursor = page["next_after_id"]
+            else:
+                raise AssertionError("MCP pagination did not terminate")
+            assert page_count == 4
+            assert mcp_events == http_events
+            assert len(mcp_events) == 121
+
+    asyncio.run(verify_recovery_transports())
+    assert all(
+        event.node_identity is not None and event.task_ordinal is not None
+        for event in node_journal.events
+        if event.kind not in {"attempt_started", "attempt_returned", "attempt_raised"}
+    )
+    root_loop_iterations = [
+        (event.kind, event.node_identity.iteration_vector)
+        for event in node_journal.events
+        if event.node_identity is not None
+        and event.node_identity.execution_id == run_id
+        and event.attempt_id == root_attempts_after[1][0]
+        and event.node_identity.node_pointer == "/do/2/repeat-loop"
+        and event.kind in {"iteration_started", "iteration_controlled"}
+    ]
+    assert root_loop_iterations == [
+        ("iteration_started", (0,)),
+        ("iteration_started", (1,)),
+        ("iteration_controlled", (1,)),
+    ]
+    child_loop_starts = [
+        event.node_identity
+        for event in node_journal.events
+        if event.node_identity is not None
+        and event.node_identity.execution_id != run_id
+        and event.node_identity.node_pointer == "/do/2/child-loop"
+        and event.kind == "iteration_started"
+    ]
+    assert len(child_loop_starts) >= 4
+    assert {item.iteration_vector for item in child_loop_starts} == {(0,), (1,)}
+    assert len({item.execution_id for item in child_loop_starts}) >= 2
+    assert hashlib.sha256(journal_path.read_bytes()).digest() == journal_digest_before
+    assert {
+        path.name: path.read_bytes() for path in root.glob(f"{journal_path.name}-*")
+    } == sidecar_bytes_before
+
+    child_attempt_id = next(row[0] for row in attempts_after if row[1] != run_id)
+    with sqlite3.connect(journal_path) as connection:
+        trigger_sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND name='attempts_append_only_update'"
+        ).fetchone()[0]
+        connection.execute("DROP TRIGGER attempts_append_only_update")
+        connection.execute(
+            "UPDATE attempts SET binding_digest=? WHERE attempt_id=?",
+            ("f" * 64, child_attempt_id),
+        )
+        connection.execute(trigger_sql)
+        connection.commit()
+    after_tamper_projection = project_d6_tree_status(
+        snapshot,
+        ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        include_execution_evidence=True,
+    )
+    assert after_tamper_projection.status == projection.status
+    assert after_tamper_projection.result == projection.result
+    assert after_tamper_projection._execution_evidence is not None
+    tampered_journal = after_tamper_projection._execution_evidence.node_observations
+    assert tampered_journal is not None
+    assert tampered_journal.summary.coverage == "partial"
+    assert tampered_journal.summary.accepted_attempt_count == len(attempts_after) - 1
+    assert tampered_journal.summary.excluded_attempt_count == 1
+    assert "invalid_attempt" in tampered_journal.summary.reason_codes

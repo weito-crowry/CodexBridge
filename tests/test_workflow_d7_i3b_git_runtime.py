@@ -605,3 +605,112 @@ def test_native_git_observation_is_checkpointed_across_d5_iteration_and_recovery
     assert observations[0]["head"] == initial_head
     assert observations[1]["head"] == updated_head
     assert observations[2] == {"version": 1, "ok": False, "error": "base_invalid"}
+
+    from codex_bridge.workflows.contracts import sha256_json
+    from codex_bridge.workflows.d6_checkpoint_evidence import (
+        project_d6_checkpoint_evidence_v1,
+    )
+    from codex_bridge.workflows.d6_child_preparation import _child_checkpoint_identity
+    from codex_bridge.workflows.d6_git_runtime import _step_name
+    from codex_bridge.workflows.d6_tree_projection import (
+        D6RootWorkerObservationV1,
+        _read_tree,
+        _validate_child_evidence,
+        project_d6_tree_status,
+    )
+    from codex_bridge.workflows.strict_executor import _pinned_task_map
+    from tests.test_workflow_d6_i3a_native_child_execution import _reopen_snapshot_and_ledger
+
+    snapshot, ledger = _reopen_snapshot_and_ledger(root, bootstrap_path)
+    before_rows = _read_dbos_rows(root / "dbos.sqlite")
+    projected = project_d6_tree_status(
+        snapshot,
+        ledger,
+        root / "dbos.sqlite",
+        D6RootWorkerObservationV1(ownership_verified=True, alive=False),
+        include_execution_evidence=True,
+    )
+    assert projected.status == "succeeded"
+    assert projected.result == {"accepted": True, "seen": 1}
+    assert projected._execution_evidence is not None
+    tree, workflow_rows, operation_rows = _read_tree(snapshot, ledger, root / "dbos.sqlite")
+    children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
+    real_action_rows = tuple(
+        row for row in operation_rows if row.function_name.startswith("d6-action-")
+    )
+    git_rows = tuple(
+        row for row in operation_rows if row.function_name.startswith("d6-git-observe-")
+    )
+    assert len(git_rows) == 3
+    assert {row.serialization for row in (*real_action_rows, *git_rows)} == {"py_pickle"}
+    actual_summary = projected._execution_evidence.checkpoint_summary
+    assert actual_summary is not None
+    assert actual_summary.checkpoint_count == len(real_action_rows) + len(git_rows)
+    assert actual_summary.completed_count == 0
+    assert actual_summary.opaque_count == len(real_action_rows) + len(git_rows)
+
+    binding = children[0].record.binding
+    child_revision = snapshot.revision(
+        binding.child_definition_id,
+        binding.child_definition_revision,
+    )
+    child_task = next(
+        (pointer, task)
+        for pointer, task in _pinned_task_map(child_revision.definition).items()
+        if task[2].get("call") == "codexbridge-git"
+    )
+    node_pointer, (task_name, _operation, task_spec) = child_task
+    vector = [0]
+    execution_identity = _child_checkpoint_identity(binding)
+    arguments_json = canonical_json({"operation": "observe", "base_commit": "main"})
+    result = {"version": 1, "ok": False, "error": "base_invalid"}
+    result_json = canonical_json(result)
+    envelope = {
+        "version": 1,
+        "execution_identity_json": canonical_json(execution_identity),
+        "source_sha256": child_revision.source_sha256,
+        "contract_sha256": child_revision.contract_sha256,
+        "binding_digest": child_revision.binding_digest,
+        "graph_sha256": snapshot.context.manifest.graph_sha256,
+        "node_pointer": node_pointer,
+        "iteration_vector": vector,
+        "task_name": task_name,
+        "task_identity": "$[0].observe-loop[0].observe-git",
+        "task_spec_sha256": sha256_json(task_spec),
+        "arguments_json": arguments_json,
+        "arguments_sha256": sha256_json({"operation": "observe", "base_commit": "main"}),
+        "workspace_sha256": sha256_json(snapshot.context.manifest.workspace_root),
+        "allowed_roots_sha256": "d" * 64,
+        "result_json": result_json,
+        "result_sha256": sha256_json(result),
+    }
+    synthetic_git = replace(
+        git_rows[0],
+        workflow_id=binding.child_workflow_id,
+        function_id=2_000_001,
+        function_name=_step_name(execution_identity, node_pointer, vector),
+        output=canonical_json(canonical_json(envelope)),
+        error=None,
+        child_workflow_id=None,
+        serialization="portable_json",
+    )
+    git_evidence, git_summary = project_d6_checkpoint_evidence_v1(
+        snapshot,
+        children,
+        (synthetic_git,),
+    )
+    assert git_summary.completed_count == 1
+    assert git_summary.invalid_count == 0
+    assert len(git_evidence) == 1
+    observation = git_evidence[0]
+    assert observation.operation_kind == "git_observe"
+    assert observation.phase == "observe"
+    assert observation.state == "checkpoint_completed"
+    assert observation.operation == "observe"
+    assert observation.operation_ok is False
+    assert observation.node_identity.execution_id == binding.child_execution_id
+    assert observation.node_identity.workflow_id == binding.child_workflow_id
+    assert observation.node_identity.iteration_vector == (0,)
+    assert not hasattr(observation, "result_json")
+    assert "base_invalid" not in repr(observation)
+    assert _read_dbos_rows(root / "dbos.sqlite") == before_rows

@@ -6,7 +6,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any, cast
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -407,6 +407,7 @@ class _WorkflowNodeItem(QGraphicsObject):
         self.node_id = cast(str, node["node_id"])
         self.operation = cast(str, node["operation"])
         self.state = cast(str, node["state"])
+        self.observation_state: str | None = None
         self._activate = activate
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setToolTip(self._tooltip())
@@ -425,7 +426,19 @@ class _WorkflowNodeItem(QGraphicsObject):
             "unknown": ("#78350f" if dark else "#fef3c7"),
             "needs_reconciliation": ("#701a75" if dark else "#fae8ff"),
         }
-        fill = QColor(fills.get(self.state, fills["unknown"]))
+        observation_fills = {
+            "unknown": ("#4b5563" if dark else "#e5e7eb"),
+            "observed_started": ("#1e40af" if dark else "#dbeafe"),
+            "observed_completed": ("#166534" if dark else "#dcfce7"),
+            "observed_failed": ("#991b1b" if dark else "#fee2e2"),
+            "observed_controlled": ("#6b21a8" if dark else "#f3e8ff"),
+            "mixed": ("#92400e" if dark else "#ffedd5"),
+        }
+        fill = QColor(
+            observation_fills[self.observation_state]
+            if self.observation_state in observation_fills
+            else fills.get(self.state, fills["unknown"])
+        )
         outline = (
             palette.color(QPalette.ColorRole.Highlight)
             if self.isSelected()
@@ -445,7 +458,11 @@ class _WorkflowNodeItem(QGraphicsObject):
         painter.drawText(
             QRectF(9.0, 40.0, self._WIDTH - 18.0, 26.0),
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-            f"{tr('State')}: {self.state}",
+            (
+                f"{tr('Observed state')}: {tr(self.observation_state)}"
+                if self.observation_state in observation_fills
+                else f"{tr('State')}: {self.state}"
+            ),
         )
 
     def update_node(self, node: Mapping[str, Any]) -> None:
@@ -454,10 +471,16 @@ class _WorkflowNodeItem(QGraphicsObject):
         self.setToolTip(self._tooltip())
         self.update()
 
+    def set_observation_state(self, state: str | None) -> None:
+        self.observation_state = state
+        self.setToolTip(self._tooltip())
+        self.update()
+
     def _tooltip(self) -> str:
         return (
             f"{_safe_text(self.operation, 64)} · "
-            f"{_safe_text(self.node_id, 2048, node_id=True)} · {self.state}"
+            f"{_safe_text(self.node_id, 2048, node_id=True)} · "
+            f"{tr(self.observation_state) if self.observation_state else self.state}"
         )
 
     def mousePressEvent(self, event: Any) -> None:
@@ -479,6 +502,8 @@ class _WorkflowGraphView(QGraphicsView):
 
 class WorkflowExecutionGraphWidget(QWidget):
     """Bounded, read-only projection of one Workflow task snapshot."""
+
+    node_selected = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -504,6 +529,8 @@ class WorkflowExecutionGraphWidget(QWidget):
         self._omitted_graph_count = 0
         self._has_more = False
         self._pending_initial_center_node_id: str | None = None
+        self._observation_states: dict[str, str] = {}
+        self._compact_view = False
 
         layout = QVBoxLayout(self)
         self.metadata_label = QLabel(tr("Select a workflow to view its execution graph."), self)
@@ -523,6 +550,7 @@ class WorkflowExecutionGraphWidget(QWidget):
         splitter.addWidget(self.graph_view)
 
         details = QWidget(splitter)
+        self.details_panel = details
         details_layout = QVBoxLayout(details)
         details_layout.setContentsMargins(4, 0, 0, 0)
         details_layout.addWidget(QLabel(tr("Workflow graph nodes"), details))
@@ -542,6 +570,31 @@ class WorkflowExecutionGraphWidget(QWidget):
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         layout.addWidget(splitter, 1)
+
+    def set_compact_view(self, compact: bool) -> None:
+        """Hide the legacy detail column when the v2 execution pane owns details."""
+        self._compact_view = compact
+        self.details_panel.setVisible(not compact)
+        self.metadata_label.setVisible(not compact)
+        self.graph_status_label.setVisible(not compact)
+
+    def set_observation_states(self, states: Mapping[str, str]) -> None:
+        self._observation_states = {
+            node_id: state
+            for node_id, state in states.items()
+            if _valid_node_id(node_id)
+            and state
+            in {
+                "unknown",
+                "observed_started",
+                "observed_completed",
+                "observed_failed",
+                "observed_controlled",
+                "mixed",
+            }
+        }
+        for node_id, item in self._node_items.items():
+            item.set_observation_state(self._observation_states.get(node_id))
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
@@ -619,6 +672,7 @@ class WorkflowExecutionGraphWidget(QWidget):
         if same_structure:
             for node_id, item in self._node_items.items():
                 item.update_node(records[node_id])
+                item.set_observation_state(self._observation_states.get(node_id))
         else:
             self._rebuild_graph(normalized)
         self._workflow_id = next_workflow
@@ -762,6 +816,7 @@ class WorkflowExecutionGraphWidget(QWidget):
         for node_id, node in node_by_id.items():
             x, y = coordinates[node_id]
             node_item = _WorkflowNodeItem(node, self.select_node)
+            node_item.set_observation_state(self._observation_states.get(node_id))
             node_item.setPos(x, y)
             self.graph_scene.addItem(node_item)
             self._node_items[node_id] = node_item
@@ -935,6 +990,7 @@ class WorkflowExecutionGraphWidget(QWidget):
     def select_node(self, node_id: str | None) -> None:
         if node_id is not None and node_id not in self._node_records:
             return
+        previous_selection = self._selected_node_id
         self._selected_node_id = node_id
         for current_id, node_item in self._node_items.items():
             node_item.setSelected(current_id == node_id)
@@ -953,6 +1009,8 @@ class WorkflowExecutionGraphWidget(QWidget):
         finally:
             self.node_list.blockSignals(previous)
         self._render_selected_node()
+        if node_id is not None and node_id != previous_selection:
+            self.node_selected.emit(node_id)
 
     def _render_selected_node(self) -> None:
         if self._selected_node_id is None or self._snapshot is None:
@@ -1096,6 +1154,7 @@ class WorkflowExecutionGraphWidget(QWidget):
     def clear_data(self) -> None:
         self._selected_node_id = None
         self._pending_initial_center_node_id = None
+        self._observation_states.clear()
         previous_signals_blocked = self.node_list.blockSignals(True)
         try:
             self.node_list.clear()

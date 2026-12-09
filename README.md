@@ -249,6 +249,13 @@ for the migration command and operational sequence. The prepared I6 pure/Agent r
 runbook are in [D6-I6 operational preparation](docs/workflow-design/phases/D6-I6-operational-acceptance-preparation.md);
 no operational migration or Agent run has been performed by that preparation.
 
+D8 Workflow GUI/MCP work remains formal DRAFT. I0–I6 implementation, I7-A preparation, I7-B limited
+operator acceptance, and I7-C local list/GUI fixes are recorded in the [Workflow design index](docs/workflow-design/README.md).
+The [I7-B evidence](docs/workflow-design/phases/D8-I7B-live-acceptance-evidence.md) records the
+read-only historical check and one pure GUI-started run. The [I7-C record](docs/workflow-design/phases/D8-I7C-list-performance-and-gui-fixes.md)
+documents the unverified GUI summary routes and offscreen checks; post-fix Bridge restart dogfood,
+MCP live parity, and loaded source SHA confirmation remain outstanding.
+
 `allowed_roots` is required at Bridge startup and every supplied or persisted working directory is
 validated as an absolute, existing, canonicalized directory inside one of those roots.
 

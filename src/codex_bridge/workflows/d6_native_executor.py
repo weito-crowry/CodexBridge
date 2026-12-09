@@ -40,6 +40,7 @@ from .d6_child_snapshot import (
     D6PinnedSnapshotError,
     D6VerifiedPinnedSnapshotV1,
 )
+from .d6_node_observation import open_d6_node_observation_attempt
 from .d6_variable_runtime import (
     configure_d6_variable_durable_hooks,
     open_d6_root_variable_runtime,
@@ -952,30 +953,49 @@ def _execute_d6_native_root_body(
             variable_runtime.checkpoint_context_json,
             agent_action_handler=handlers[2],
         )
-        interpreter = Interpreter(
-            revision.definition,
+        observation = open_d6_node_observation_attempt(
+            root,
+            root_run_id=manifest.run_id,
+            root_workflow_id=manifest.workflow_id,
+            request_digest=manifest.request_digest,
+            graph_sha256=manifest.graph_sha256,
+            execution_identity=execution_identity,
+            invocation_sha256=None,
             max_tasks=manifest.max_tasks,
-            max_live_codex_jobs=manifest.max_live_codex_jobs,
-            strict_variable_runtime=variable_runtime.runtime_adapter,
-            _strict_contract_override=contract,
-            _structured_loop_plan=scope_plan,
-            _d6_child_call_handler=handlers[0],
-            _d6_pure_action_handler=handlers[1],
-            _d6_agent_action_handler=handlers[2],
-            _d6_git_action_handler=handlers[3],
-            _allow_d6_calls=True,
         )
-        raw_result = interpreter.run(snapshot.root_input)
-        result = validate_output(contract, raw_result)
-        from .d6_tree_projection import require_d6_children_complete_for_root
+        try:
+            interpreter = Interpreter(
+                revision.definition,
+                max_tasks=manifest.max_tasks,
+                max_live_codex_jobs=manifest.max_live_codex_jobs,
+                strict_variable_runtime=variable_runtime.runtime_adapter,
+                _strict_contract_override=contract,
+                _structured_loop_plan=scope_plan,
+                _d6_child_call_handler=handlers[0],
+                _d6_pure_action_handler=handlers[1],
+                _d6_agent_action_handler=handlers[2],
+                _d6_git_action_handler=handlers[3],
+                _allow_d6_calls=True,
+                _d6_observation_enabled=True,
+                observer=observation.observe,
+            )
+            raw_result = interpreter.run(snapshot.root_input)
+            result = validate_output(contract, raw_result)
+            from .d6_tree_projection import require_d6_children_complete_for_root
 
-        require_d6_children_complete_for_root(
-            snapshot,
-            ledger,
-            root / "dbos.sqlite",
-            agent_authority_json=agent_authority_json,
-        )
-        return result
+            require_d6_children_complete_for_root(
+                snapshot,
+                ledger,
+                root / "dbos.sqlite",
+                agent_authority_json=agent_authority_json,
+            )
+            observation.attempt_returned()
+            return result
+        except BaseException:
+            observation.attempt_raised()
+            raise
+        finally:
+            observation.close()
     except D6NativeExecutionError:
         raise
     except Exception:
@@ -1070,32 +1090,54 @@ def execute_d6_native_child_workflow(
             prepared.variable_runtime.checkpoint_context_json,
             agent_action_handler=handlers[2],
         )
-        interpreter = Interpreter(
-            revision.definition,
-            max_tasks=snapshot.context.manifest.max_tasks,
-            max_live_codex_jobs=binding.child_max_live_codex_jobs,
-            strict_variable_runtime=prepared.variable_runtime.runtime_adapter,
-            _structured_loop_plan=scope_plan,
-            _d6_child_call_handler=handlers[0],
-            _d6_pure_action_handler=handlers[1],
-            _d6_agent_action_handler=handlers[2],
-            _d6_git_action_handler=handlers[3],
-            _allow_d6_calls=True,
+        manifest = snapshot.context.manifest
+        execution_identity = prepared.variable_runtime.checkpoint_identity
+        observation = open_d6_node_observation_attempt(
+            root,
+            root_run_id=manifest.run_id,
+            root_workflow_id=manifest.workflow_id,
+            request_digest=manifest.request_digest,
+            graph_sha256=manifest.graph_sha256,
+            execution_identity=execution_identity,
+            invocation_sha256=binding.invocation_sha256,
+            max_tasks=manifest.max_tasks,
         )
-        raw_result = interpreter.run(durable_input.normalized_input)
-        validated = validate_output(contract, raw_result)
-        result_json = canonical_json(validated)
-        return canonical_json(
-            {
-                "version": 1,
-                "workflow_id": workflow_id,
-                "parent_workflow_id": binding.parent_workflow_id,
-                "invocation_sha256": binding.invocation_sha256,
-                "binding_sha256": binding.binding_sha256,
-                "result_json": result_json,
-                "result_sha256": sha256_json(validated),
-            }
-        )
+        try:
+            interpreter = Interpreter(
+                revision.definition,
+                max_tasks=manifest.max_tasks,
+                max_live_codex_jobs=binding.child_max_live_codex_jobs,
+                strict_variable_runtime=prepared.variable_runtime.runtime_adapter,
+                _structured_loop_plan=scope_plan,
+                _d6_child_call_handler=handlers[0],
+                _d6_pure_action_handler=handlers[1],
+                _d6_agent_action_handler=handlers[2],
+                _d6_git_action_handler=handlers[3],
+                _allow_d6_calls=True,
+                _d6_observation_enabled=True,
+                observer=observation.observe,
+            )
+            raw_result = interpreter.run(durable_input.normalized_input)
+            validated = validate_output(contract, raw_result)
+            result_json = canonical_json(validated)
+            result_envelope = canonical_json(
+                {
+                    "version": 1,
+                    "workflow_id": workflow_id,
+                    "parent_workflow_id": binding.parent_workflow_id,
+                    "invocation_sha256": binding.invocation_sha256,
+                    "binding_sha256": binding.binding_sha256,
+                    "result_json": result_json,
+                    "result_sha256": sha256_json(validated),
+                }
+            )
+            observation.attempt_returned()
+            return result_envelope
+        except BaseException:
+            observation.attempt_raised()
+            raise
+        finally:
+            observation.close()
     except D6NativeExecutionError:
         raise
     except Exception:

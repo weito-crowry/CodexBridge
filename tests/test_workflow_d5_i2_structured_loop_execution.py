@@ -7,6 +7,7 @@ import pytest
 
 from codex_bridge.workflows.contracts import DRAFT_2020_12, compile_contract
 from codex_bridge.workflows.interpreter import Interpreter, OwsError, validate_workflow
+from codex_bridge.workflows.structured_loops import compile_structured_loop_plan
 
 _LOOP_MARKER = "codexbridge-loop"
 _LOOP_CONTROL = "codexbridge-loop-control"
@@ -91,6 +92,27 @@ def _run(
         strict_contract=strict_contract or _contract(),
         max_tasks=max_tasks,
     )
+
+
+def _run_with_d6_observer(
+    definition: dict[str, Any],
+    input_data: Any,
+    *,
+    step_runner: Any | None = None,
+    events_out: list[Any] | None = None,
+) -> tuple[Any, list[Any]]:
+    contract = _contract()
+    plan = compile_structured_loop_plan(definition, strict_contract=contract)
+    events = events_out if events_out is not None else []
+    result = Interpreter(
+        definition,
+        _structured_loop_plan=plan,
+        _strict_contract_override=contract,
+        _d6_observation_enabled=True,
+        observer=events.append,
+        step_runner=step_runner,
+    ).run(input_data)
+    return result, events
 
 
 @pytest.mark.parametrize(
@@ -220,6 +242,192 @@ def test_while_condition_wins_over_limit_when_final_precondition_is_false() -> N
         "termination": "condition",
         "last": {"again": False},
     }
+
+
+def test_d6_observer_records_structured_while_break_and_verified_iteration_control() -> None:
+    definition = _definition(
+        [
+            {
+                "loop": _loop(
+                    "while",
+                    [{"block": {"do": [_control("break", name="stop")]}}],
+                    condition="${ true }",
+                    max_iterations=2,
+                )
+            }
+        ]
+    )
+
+    _result, events = _run_with_d6_observer(definition, {})
+
+    loop_pointer = "/do/0/loop"
+    started = next(event for event in events if event.event_type == "iteration_started")
+    controlled = next(event for event in events if event.event_type == "iteration_controlled")
+    terminated = next(event for event in events if event.event_type == "loop_terminated")
+    control_task = next(event for event in events if event.event_type == "task_controlled")
+    assert (started.node_id, started.iteration_vector, started.task_ordinal, started.loop_mode) == (
+        loop_pointer,
+        (0,),
+        1,
+        "while",
+    )
+    assert (controlled.node_id, controlled.iteration_vector) == (loop_pointer, (0,))
+    assert (
+        controlled.control_kind,
+        controlled.target_loop_pointer,
+        controlled.propagated,
+    ) == ("break", loop_pointer, False)
+    assert (terminated.iteration_vector, terminated.task_ordinal) == ((), 1)
+    assert (
+        terminated.loop_mode,
+        terminated.termination,
+        terminated.control_kind,
+        terminated.target_loop_pointer,
+    ) == ("while", "break", "break", loop_pointer)
+    assert (control_task.node_id, control_task.control_kind, control_task.propagated) == (
+        f"{loop_pointer}/do/0/block/do/0/stop",
+        "break",
+        False,
+    )
+    propagated_task = next(
+        event
+        for event in events
+        if event.event_type == "task_controlled" and event.propagated is True
+    )
+    assert (
+        propagated_task.node_id,
+        propagated_task.control_kind,
+        propagated_task.target_loop_pointer,
+    ) == (f"{loop_pointer}/do/0/block", "break", loop_pointer)
+    assert not any(event.event_type == "task_failed" for event in events)
+
+
+def test_d6_observer_records_zero_iteration_structured_loop_termination() -> None:
+    definition = _definition(
+        [
+            {
+                "loop": _loop(
+                    "while",
+                    [{"body": {"set": {"unused": True}}}],
+                    condition="${ false }",
+                    max_iterations=2,
+                )
+            }
+        ]
+    )
+
+    _result, events = _run_with_d6_observer(definition, {})
+
+    assert not any(event.event_type.startswith("iteration_") for event in events)
+    terminated = next(event for event in events if event.event_type == "loop_terminated")
+    assert (terminated.node_id, terminated.iteration_vector, terminated.task_ordinal) == (
+        "/do/0/loop",
+        (),
+        1,
+    )
+    assert (terminated.loop_mode, terminated.termination) == ("while", "condition")
+
+
+def test_d6_observer_records_structured_for_and_repeat_until_boundaries() -> None:
+    for_definition = _definition(
+        [
+            {
+                "loop": {
+                    "metadata": {_LOOP_MARKER: _marker("for")},
+                    "for": {"in": "${ .items }", "each": "item"},
+                    "do": [{"copy": {"set": "${ $item }"}}],
+                }
+            }
+        ]
+    )
+    _for_result, for_events = _run_with_d6_observer(for_definition, {"items": ["a", "b"]})
+    for_loop_events = [event for event in for_events if event.node_id == "/do/0/loop"]
+    assert [
+        event.iteration_vector
+        for event in for_loop_events
+        if event.event_type == "iteration_started"
+    ] == [
+        (0,),
+        (1,),
+    ]
+    assert [
+        event.iteration_vector
+        for event in for_loop_events
+        if event.event_type == "iteration_completed"
+    ] == [
+        (0,),
+        (1,),
+    ]
+    for_termination = next(
+        event for event in for_loop_events if event.event_type == "loop_terminated"
+    )
+    assert (for_termination.loop_mode, for_termination.termination) == ("for", "exhausted")
+
+    repeat_definition = _definition(
+        [
+            {
+                "loop": _loop(
+                    "repeat-until",
+                    [{"body": {"set": {"done": True}}}],
+                    condition="${ .done }",
+                    max_iterations=1,
+                )
+            }
+        ]
+    )
+    _repeat_result, repeat_events = _run_with_d6_observer(repeat_definition, {})
+    repeat_loop_events = [event for event in repeat_events if event.node_id == "/do/0/loop"]
+    assert [
+        event.iteration_vector
+        for event in repeat_loop_events
+        if event.event_type == "iteration_started"
+    ] == [
+        (0,),
+    ]
+    assert [
+        event.iteration_vector
+        for event in repeat_loop_events
+        if event.event_type == "iteration_completed"
+    ] == [
+        (0,),
+    ]
+    repeat_termination = next(
+        event for event in repeat_loop_events if event.event_type == "loop_terminated"
+    )
+    assert (repeat_termination.loop_mode, repeat_termination.termination) == (
+        "repeat-until",
+        "condition",
+    )
+
+
+def test_d6_observer_does_not_complete_failed_structured_iteration() -> None:
+    definition = _definition(
+        [
+            {
+                "loop": _loop(
+                    "while",
+                    [{"fail": {"set": {"ok": True}}}],
+                    condition="${ true }",
+                    max_iterations=1,
+                )
+            }
+        ]
+    )
+
+    def fail_operation(*_arguments: Any) -> Any:
+        raise RuntimeError("PRIVATE-LOOP-FAILURE")
+
+    events: list[Any] = []
+    with pytest.raises(RuntimeError, match="PRIVATE-LOOP-FAILURE"):
+        _run_with_d6_observer(definition, {}, step_runner=fail_operation, events_out=events)
+
+    loop_events = [event for event in events if event.node_id == "/do/0/loop"]
+    assert any(event.event_type == "iteration_started" for event in loop_events)
+    assert not any(event.event_type == "iteration_completed" for event in loop_events)
+    assert any(
+        event.event_type == "task_failed" and event.failure_phase == "operation"
+        for event in loop_events
+    )
 
 
 def test_while_limit_applies_when_final_precondition_is_still_true() -> None:

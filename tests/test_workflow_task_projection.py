@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from codex_bridge.workflows import task_projection
 from codex_bridge.workflows.codex_job_adapter import (
     _JOB_COLUMNS,
     CodexJobAdapter,
@@ -25,7 +26,12 @@ from codex_bridge.workflows.interpreter import (
     parse_workflow_text,
 )
 from codex_bridge.workflows.node_events import NodeEventWriter
-from codex_bridge.workflows.service import WorkflowService
+from codex_bridge.workflows.service import (
+    WorkflowService,
+    _RequestRow,
+    _RunInspection,
+    _StrictRunMetadata,
+)
 from codex_bridge.workflows.task_projection import _is_task_identity
 
 
@@ -43,6 +49,88 @@ def _definition(task_name: str = "private_task") -> dict[str, Any]:
             {"execute": {"call": "codex-job", "with": {"prompt": SAFE_CODEX_JOB_PROMPT}}},
         ],
     }
+
+
+@pytest.mark.parametrize("projection_kind", ["tasks", "events"])
+def test_strict_v2_projection_keeps_legacy_coverage_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    projection_kind: str,
+) -> None:
+    definition = _definition()
+    graph = project_workflow_graph(definition, codex_job_live=True)
+    verification = SimpleNamespace(
+        manifest=SimpleNamespace(
+            run_format_version=2,
+            contract_version=1,
+            contract_sha256="a" * 64,
+            binding_digest="b" * 64,
+        ),
+        _definition=SimpleNamespace(contract=object()),
+    )
+    row = _RequestRow(
+        client_request_id="v2-projection-request",
+        workflow_id="v2-projection-workflow",
+        run_id="v2-projection-run",
+        request_digest="c" * 64,
+        state="running",
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+    )
+    inspection = _RunInspection(
+        status="running",
+        worker_state="running",
+        job_id=None,
+        thread_id=None,
+        result=None,
+        updated_at="2026-01-01T00:00:00Z",
+        _strict_metadata=_StrictRunMetadata(
+            run_format_version=2,
+            contract_version=1,
+            contract_sha256="a" * 64,
+            binding_digest="b" * 64,
+            reason_code="strict_execution_uncertain",
+        ),
+    )
+    monkeypatch.setattr(
+        task_projection,
+        "_verified_run_source",
+        lambda *args, **kwargs: (tmp_path, definition, 1, verification),
+    )
+    monkeypatch.setattr(
+        task_projection,
+        "_project_static_graph",
+        lambda *args: graph,
+    )
+
+    if projection_kind == "tasks":
+        result = task_projection.project_workflow_tasks(tmp_path, row, inspection)
+        result_v2 = task_projection.project_workflow_tasks(
+            tmp_path, row, inspection, projection_version=2
+        )
+    else:
+        result = task_projection.project_workflow_task_events(
+            tmp_path, row, inspection, after_id=7, limit=10
+        )
+        result_v2 = task_projection.project_workflow_task_events(
+            tmp_path,
+            row,
+            inspection,
+            after_id=7,
+            limit=10,
+            projection_version=2,
+        )
+
+    assert result_v2 == result
+    assert result["coverage"] == "partial"
+    assert result["coverage_reason"] == "workflow_not_confirmed"
+    assert result["reason_code"] == "strict_execution_uncertain"
+    if projection_kind == "tasks":
+        assert result["nodes"]
+    else:
+        assert result["events"] == []
+        assert result["next_after_id"] == 7
+        assert result["latest_event_id"] == 0
 
 
 class FakeWorkerManager:

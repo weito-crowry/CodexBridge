@@ -18,7 +18,9 @@ _MAX_EVENT_LIMIT = 100
 
 
 class WorkflowTaskServiceLike(Protocol):
-    async def get_workflow_tasks(self, workflow_id: str) -> dict[str, Any]: ...
+    async def get_workflow_tasks(
+        self, workflow_id: str, *, projection_version: int = 1
+    ) -> dict[str, Any]: ...
 
     async def get_workflow_task_events(
         self,
@@ -26,6 +28,7 @@ class WorkflowTaskServiceLike(Protocol):
         *,
         after_id: int = 0,
         limit: int = 100,
+        projection_version: int = 1,
     ) -> dict[str, Any]: ...
 
 
@@ -51,16 +54,22 @@ def register_workflow_task_tools(
             return None, {"error": "workflow_service_unavailable"}
 
     @mcp.tool()
-    async def workflow_run_tasks(workflow_id: str) -> dict[str, Any]:
-        """Read a bounded, redacted static graph and observed task state."""
+    async def workflow_run_tasks(workflow_id: str, projection_version: int = 1) -> dict[str, Any]:
+        """Read task projection v1 or the bounded D6 v3 evidence projection v2."""
         service, error = authorized_service()
         if error is not None:
             return error
         if not isinstance(workflow_id, str):
             return {"error": "invalid_workflow_id"}
+        if type(projection_version) is not int or projection_version not in {1, 2}:
+            return {"error": "invalid_version"}
         assert service is not None
         try:
-            return _bounded_response(await service.get_workflow_tasks(workflow_id))
+            if projection_version == 2:
+                response = await service.get_workflow_tasks(workflow_id, projection_version=2)
+            else:
+                response = await service.get_workflow_tasks(workflow_id)
+            return _bounded_response(response)
         except ValueError:
             return {"error": "invalid_workflow_id"}
         except WorkflowNotFoundError:
@@ -75,8 +84,9 @@ def register_workflow_task_tools(
         workflow_id: str,
         after_id: int = 0,
         limit: int = 100,
+        projection_version: int = 1,
     ) -> dict[str, Any]:
-        """Read a bounded page of safe Workflow task events after an exclusive cursor."""
+        """Read a bounded v1 or D6 v3 v2 page after an exclusive event cursor."""
         service, error = authorized_service()
         if error is not None:
             return error
@@ -86,13 +96,23 @@ def register_workflow_task_tools(
             return {"error": "invalid_cursor"}
         if type(limit) is not int or not 1 <= limit <= _MAX_EVENT_LIMIT:
             return {"error": "invalid_limit"}
+        if type(projection_version) is not int or projection_version not in {1, 2}:
+            return {"error": "invalid_version"}
         assert service is not None
         try:
-            response = await service.get_workflow_task_events(
-                workflow_id,
-                after_id=after_id,
-                limit=limit,
-            )
+            if projection_version == 2:
+                response = await service.get_workflow_task_events(
+                    workflow_id,
+                    after_id=after_id,
+                    limit=limit,
+                    projection_version=2,
+                )
+            else:
+                response = await service.get_workflow_task_events(
+                    workflow_id,
+                    after_id=after_id,
+                    limit=limit,
+                )
             return _bounded_response(response)
         except WorkflowRequestError:
             return {"error": "invalid_cursor"}

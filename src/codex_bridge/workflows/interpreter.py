@@ -102,6 +102,14 @@ class _InterpreterEvent:
     branch_class: str | None = None
     case_index: int | None = None
     failure_phase: str | None = None
+    iteration_vector: tuple[int, ...] | None = None
+    task_ordinal: int | None = None
+    target_node_pointer: str | None = None
+    loop_mode: str | None = None
+    control_kind: str | None = None
+    target_loop_pointer: str | None = None
+    termination: str | None = None
+    propagated: bool | None = None
 
 
 def _escape_node_pointer_segment(value: str) -> str:
@@ -2345,6 +2353,7 @@ class Interpreter:
         _d6_agent_action_handler: D6AgentActionHandler | None = None,
         _d6_git_action_handler: D6GitActionHandler | None = None,
         _allow_d6_calls: bool = False,
+        _d6_observation_enabled: bool = False,
     ) -> None:
         strict_contract = (
             strict_variable_runtime.compiled_contract
@@ -2495,6 +2504,7 @@ class Interpreter:
         self._d6_pure_action_handler = _d6_pure_action_handler
         self._d6_agent_action_handler = _d6_agent_action_handler
         self._d6_git_action_handler = _d6_git_action_handler
+        self._d6_observation_enabled = _d6_observation_enabled is True
         self._d5_loops = (
             {loop.node_pointer: loop for loop in _structured_loop_plan.loops}
             if _structured_loop_plan is not None
@@ -2558,6 +2568,91 @@ class Interpreter:
             # Observation must not affect workflow evaluation or control flow.
             return
 
+    def _observe_d6_task_controlled(
+        self,
+        *,
+        node_pointer: str,
+        operation: str,
+        iteration_vector: tuple[int, ...],
+        task_ordinal: int,
+        control_kind: str,
+        target_loop_pointer: str,
+        propagated: bool,
+    ) -> None:
+        if not self._d6_observation_enabled:
+            return
+        self._observe(
+            _InterpreterEvent(
+                "task_controlled",
+                node_id=node_pointer,
+                operation=operation,
+                iteration_vector=iteration_vector,
+                task_ordinal=task_ordinal,
+                control_kind=control_kind,
+                target_loop_pointer=target_loop_pointer,
+                propagated=propagated,
+            )
+        )
+
+    def _observe_d6_iteration(
+        self,
+        event_type: str,
+        *,
+        node_pointer: str,
+        operation: str,
+        loop_mode: str,
+        iteration_vector: tuple[int, ...],
+        task_ordinal: int,
+        control_kind: str | None = None,
+        target_loop_pointer: str | None = None,
+        propagated: bool | None = None,
+    ) -> None:
+        if not self._d6_observation_enabled:
+            return
+        self._observe(
+            _InterpreterEvent(
+                event_type,
+                node_id=node_pointer,
+                operation=operation,
+                iteration_vector=iteration_vector,
+                task_ordinal=task_ordinal,
+                loop_mode=loop_mode,
+                control_kind=control_kind,
+                target_loop_pointer=target_loop_pointer,
+                propagated=propagated,
+            )
+        )
+
+    def _observe_d6_loop_termination(
+        self,
+        *,
+        node_pointer: str,
+        operation: str,
+        loop_mode: str,
+        iteration_vector: tuple[int, ...],
+        task_ordinal: int,
+        termination: str,
+        control_kind: str | None = None,
+        target_loop_pointer: str | None = None,
+        propagated: bool | None = None,
+    ) -> None:
+        if not self._d6_observation_enabled:
+            return
+        self._observe(
+            _InterpreterEvent(
+                "loop_terminated",
+                node_id=node_pointer,
+                operation=operation,
+                iteration_vector=iteration_vector,
+                task_ordinal=task_ordinal,
+                loop_mode=loop_mode,
+                control_kind=control_kind,
+                target_loop_pointer=target_loop_pointer,
+                termination=termination,
+                propagated=propagated,
+            )
+        )
+
     def _run_scope(
         self,
         tasks: list[dict[str, Any]],
@@ -2576,6 +2671,7 @@ class Interpreter:
             self._task_count += 1
             if self._task_count > self.max_tasks:
                 raise OwsError(f"maximum task execution count {self.max_tasks} exceeded")
+            task_ordinal = self._task_count
             task_name, task_spec = next(iter(tasks[index].items()))
             operation, _ = _task_action(task_name, task_spec)
             task_path = f"{scope_path}[{index}].{task_name}"
@@ -2588,8 +2684,38 @@ class Interpreter:
                     node_id=node_id,
                     task_identity=task_path,
                     operation=operation,
+                    iteration_vector=iteration_vector,
+                    task_ordinal=task_ordinal,
                 )
             )
+            task_failure_emitted = False
+
+            def observe_task_failure(
+                failure_phase: str,
+                *,
+                legacy: bool = False,
+                failed_node_id: str = node_id,
+                failed_task_path: str = task_path,
+                failed_operation: str = operation,
+                failed_vector: tuple[int, ...] = iteration_vector,
+                failed_ordinal: int = task_ordinal,
+            ) -> None:
+                nonlocal task_failure_emitted
+                if task_failure_emitted or not (self._d6_observation_enabled or legacy):
+                    return
+                self._observe(
+                    _InterpreterEvent(
+                        "task_failed",
+                        node_id=failed_node_id,
+                        task_identity=failed_task_path,
+                        operation=failed_operation,
+                        failure_phase=failure_phase,
+                        iteration_vector=failed_vector,
+                        task_ordinal=failed_ordinal,
+                    )
+                )
+                task_failure_emitted = True
+
             task_input = current
             task_input_variables = dict(variables)
             task_input_variables["context"] = context.value
@@ -2620,32 +2746,28 @@ class Interpreter:
                         ),
                     )
                 except Exception:
-                    self._observe(
-                        _InterpreterEvent(
-                            "task_failed",
-                            node_id=node_id,
-                            task_identity=task_path,
-                            operation=operation,
-                            failure_phase="input",
-                        )
-                    )
+                    observe_task_failure("input", legacy=True)
                     raise
             task_variables = dict(variables)
             task_variables["context"] = context.value
             task_variables["input"] = task_input
-            phase = "entry" if d5_loop is not None else "operation"
-            phase_expressions = (
-                self._d5_loop_entry_expressions(d5_loop)
-                if d5_loop is not None
-                else self._operation_jq_values(operation, task_spec)
-            )
-            operation_variables = self._strict_phase_variables(
-                task_variables,
-                phase_expressions,
-                node_id,
-                phase,
-                iteration_vector,
-            )
+            try:
+                phase = "entry" if d5_loop is not None else "operation"
+                phase_expressions = (
+                    self._d5_loop_entry_expressions(d5_loop)
+                    if d5_loop is not None
+                    else self._operation_jq_values(operation, task_spec)
+                )
+                operation_variables = self._strict_phase_variables(
+                    task_variables,
+                    phase_expressions,
+                    node_id,
+                    phase,
+                    iteration_vector,
+                )
+            except Exception:
+                observe_task_failure("preparation")
+                raise
             try:
                 if d5_control is not None:
                     raise _StructuredLoopControlSignal(
@@ -2662,6 +2784,8 @@ class Interpreter:
                         context,
                         task_path,
                         iteration_vector,
+                        operation,
+                        task_ordinal,
                     )
                 else:
                     action_result = self._execute_step(
@@ -2674,19 +2798,22 @@ class Interpreter:
                         node_id=node_id,
                         iteration_vector=iteration_vector,
                     )
-            except _StructuredLoopControlSignal:
+            except _StructuredLoopControlSignal as signal:
+                self._observe_d6_task_controlled(
+                    node_pointer=node_id,
+                    operation=operation,
+                    iteration_vector=iteration_vector,
+                    task_ordinal=task_ordinal,
+                    control_kind=signal.operation,
+                    target_loop_pointer=signal.target_loop_pointer,
+                    propagated=d5_control is None,
+                )
                 raise
             except Exception:
-                if self.step_runner is None and operation in {"set", "for", "switch"}:
-                    self._observe(
-                        _InterpreterEvent(
-                            "task_failed",
-                            node_id=node_id,
-                            task_identity=task_path,
-                            operation=operation,
-                            failure_phase="operation",
-                        )
-                    )
+                observe_task_failure(
+                    "operation",
+                    legacy=self.step_runner is None and operation in {"set", "for", "switch"},
+                )
                 raise
 
             if d5_loop is not None:
@@ -2695,7 +2822,11 @@ class Interpreter:
                 child_scope_identity = f"{task_path}.do"
                 child_node_pointer = f"{node_id}/do"
                 if self._structured_loop_plan is not None:
-                    self._enter_d5_frame(node_id, "nested_do", "entry", iteration_vector)
+                    try:
+                        self._enter_d5_frame(node_id, "nested_do", "entry", iteration_vector)
+                    except Exception:
+                        observe_task_failure("frame")
+                        raise
                 self._observe(
                     _InterpreterEvent(
                         "scope_entered",
@@ -2714,14 +2845,18 @@ class Interpreter:
                         child_node_pointer,
                         iteration_vector,
                     )
-                except _StructuredLoopControlSignal:
+                except _StructuredLoopControlSignal as signal:
                     if self._structured_loop_plan is not None:
-                        self._close_d5_frame(
-                            node_id,
-                            "nested_do",
-                            "output",
-                            iteration_vector,
-                        )
+                        try:
+                            self._close_d5_frame(
+                                node_id,
+                                "nested_do",
+                                "output",
+                                iteration_vector,
+                            )
+                        except Exception:
+                            observe_task_failure("frame")
+                            raise
                     self._observe(
                         _InterpreterEvent(
                             "scope_exited",
@@ -2730,9 +2865,25 @@ class Interpreter:
                             operation="do",
                         )
                     )
+                    self._observe_d6_task_controlled(
+                        node_pointer=node_id,
+                        operation=operation,
+                        iteration_vector=iteration_vector,
+                        task_ordinal=task_ordinal,
+                        control_kind=signal.operation,
+                        target_loop_pointer=signal.target_loop_pointer,
+                        propagated=True,
+                    )
+                    raise
+                except Exception:
+                    observe_task_failure("nested")
                     raise
                 if self._structured_loop_plan is not None:
-                    self._close_d5_frame(node_id, "nested_do", "output", iteration_vector)
+                    try:
+                        self._close_d5_frame(node_id, "nested_do", "output", iteration_vector)
+                    except Exception:
+                        observe_task_failure("frame")
+                        raise
                 self._observe(
                     _InterpreterEvent(
                         "scope_exited",
@@ -2748,6 +2899,7 @@ class Interpreter:
                 at_name = for_spec.get("at", "index")
                 loop_outputs: list[Any] = []
                 for loop_index, item in enumerate(action_result):
+                    full_iteration_vector = iteration_vector + (loop_index,)
                     loop_variables = dict(variables)
                     loop_variables[each_name] = item
                     loop_variables[at_name] = loop_index
@@ -2761,6 +2913,11 @@ class Interpreter:
                             scope_identity=iteration_identity,
                             operation="for",
                             iteration_ordinal=loop_index,
+                            iteration_vector=(
+                                full_iteration_vector if self._d6_observation_enabled else None
+                            ),
+                            task_ordinal=(task_ordinal if self._d6_observation_enabled else None),
+                            loop_mode=("for" if self._d6_observation_enabled else None),
                         )
                     )
                     self._observe(
@@ -2772,15 +2929,53 @@ class Interpreter:
                             iteration_ordinal=loop_index,
                         )
                     )
-                    nested = self._run_scope(
-                        task_spec["do"],
-                        task_input,
-                        loop_variables,
-                        context,
-                        child_scope_identity,
-                        f"{node_id}/do",
-                        iteration_vector + (loop_index,),
-                    )
+                    try:
+                        nested = self._run_scope(
+                            task_spec["do"],
+                            task_input,
+                            loop_variables,
+                            context,
+                            child_scope_identity,
+                            f"{node_id}/do",
+                            full_iteration_vector,
+                        )
+                    except _StructuredLoopControlSignal as signal:
+                        if self._d6_observation_enabled:
+                            self._observe_d6_iteration(
+                                "iteration_controlled",
+                                node_pointer=node_id,
+                                operation=operation,
+                                loop_mode="for",
+                                iteration_vector=full_iteration_vector,
+                                task_ordinal=task_ordinal,
+                                control_kind=signal.operation,
+                                target_loop_pointer=signal.target_loop_pointer,
+                                propagated=True,
+                            )
+                            self._observe_d6_loop_termination(
+                                node_pointer=node_id,
+                                operation=operation,
+                                loop_mode="for",
+                                iteration_vector=iteration_vector,
+                                task_ordinal=task_ordinal,
+                                termination="control_propagated",
+                                control_kind=signal.operation,
+                                target_loop_pointer=signal.target_loop_pointer,
+                                propagated=True,
+                            )
+                            self._observe_d6_task_controlled(
+                                node_pointer=node_id,
+                                operation=operation,
+                                iteration_vector=iteration_vector,
+                                task_ordinal=task_ordinal,
+                                control_kind=signal.operation,
+                                target_loop_pointer=signal.target_loop_pointer,
+                                propagated=True,
+                            )
+                        raise
+                    except Exception:
+                        observe_task_failure("nested")
+                        raise
                     self._observe(
                         _InterpreterEvent(
                             "scope_exited",
@@ -2799,9 +2994,22 @@ class Interpreter:
                             scope_identity=iteration_identity,
                             operation="for",
                             iteration_ordinal=loop_index,
+                            iteration_vector=(
+                                full_iteration_vector if self._d6_observation_enabled else None
+                            ),
+                            task_ordinal=(task_ordinal if self._d6_observation_enabled else None),
+                            loop_mode=("for" if self._d6_observation_enabled else None),
                         )
                     )
                 raw_task_output = loop_outputs
+                self._observe_d6_loop_termination(
+                    node_pointer=node_id,
+                    operation=operation,
+                    loop_mode="for",
+                    iteration_vector=iteration_vector,
+                    task_ordinal=task_ordinal,
+                    termination="exhausted",
+                )
             elif operation == "switch":
                 raw_task_output = task_input
             else:
@@ -2843,6 +3051,8 @@ class Interpreter:
                             task_identity=task_path,
                             operation=operation,
                             failure_phase="output",
+                            iteration_vector=iteration_vector,
+                            task_ordinal=task_ordinal,
                         )
                     )
                     raise
@@ -2891,6 +3101,8 @@ class Interpreter:
                             task_identity=task_path,
                             operation=operation,
                             failure_phase="export",
+                            iteration_vector=iteration_vector,
+                            task_ordinal=task_ordinal,
                         )
                     )
                     raise
@@ -2902,6 +3114,8 @@ class Interpreter:
                     node_id=node_id,
                     task_identity=task_path,
                     operation=operation,
+                    iteration_vector=iteration_vector,
+                    task_ordinal=task_ordinal,
                 )
             )
 
@@ -2910,6 +3124,14 @@ class Interpreter:
                 if isinstance(directive, str) and (
                     directive in {"exit", "continue"} or directive in name_to_index
                 ):
+                    target_node_pointer = None
+                    if self._d6_observation_enabled and directive in name_to_index:
+                        target_index = name_to_index[directive]
+                        target_name = names[target_index]
+                        target_node_pointer = (
+                            f"{scope_node_pointer}/{target_index}/"
+                            f"{_escape_node_pointer_segment(target_name)}"
+                        )
                     self._observe(
                         _InterpreterEvent(
                             "branch_selected",
@@ -2924,6 +3146,11 @@ class Interpreter:
                                 else "jump"
                             ),
                             case_index=self._switch_case_index(task_spec["switch"], directive),
+                            iteration_vector=(
+                                iteration_vector if self._d6_observation_enabled else None
+                            ),
+                            task_ordinal=(task_ordinal if self._d6_observation_enabled else None),
+                            target_node_pointer=target_node_pointer,
                         )
                     )
                 if directive == "exit":
@@ -2935,6 +3162,33 @@ class Interpreter:
                 continue
 
             directive = task_spec.get("then", "continue")
+            if (
+                self._d6_observation_enabled
+                and operation != "switch"
+                and (directive == "exit" or directive in name_to_index)
+            ):
+                target_node_pointer = None
+                branch_class = "exit"
+                if directive != "exit":
+                    target_index = name_to_index[directive]
+                    target_name = names[target_index]
+                    target_node_pointer = (
+                        f"{scope_node_pointer}/{target_index}/"
+                        f"{_escape_node_pointer_segment(target_name)}"
+                    )
+                    branch_class = "jump"
+                self._observe(
+                    _InterpreterEvent(
+                        "branch_selected",
+                        node_id=node_id,
+                        task_identity=task_path,
+                        operation=operation,
+                        branch_class=branch_class,
+                        iteration_vector=iteration_vector,
+                        task_ordinal=task_ordinal,
+                        target_node_pointer=target_node_pointer,
+                    )
+                )
             if directive == "exit":
                 return _ScopeResult(current, exited=True)
             if directive == "continue":
@@ -3080,6 +3334,8 @@ class Interpreter:
         context: _WorkflowContext,
         task_path: str,
         iteration_vector: tuple[int, ...],
+        operation: str = "do",
+        task_ordinal: int = 1,
     ) -> Any:
         entry = self._d5_checkpoint(
             "loop_entry",
@@ -3139,6 +3395,7 @@ class Interpreter:
         try:
             if loop.mode == "for":
                 outputs: list[Any] = []
+                loop_termination = "exhausted"
                 if loop.each_name is None:
                     raise OwsError("D5 For plan has no item variable")
                 assert isinstance(collection, list)
@@ -3157,6 +3414,14 @@ class Interpreter:
                             {"iteration_vector", "started"},
                             {"iteration_vector": list(vector), "started": True},
                         )
+                    self._observe_d6_iteration(
+                        "iteration_started",
+                        node_pointer=loop.node_pointer,
+                        operation=operation,
+                        loop_mode=loop.mode,
+                        iteration_vector=vector,
+                        task_ordinal=task_ordinal,
+                    )
                     self._enter_d5_frame(loop.node_pointer, "iteration", "body", vector)
                     try:
                         body = self._run_scope(
@@ -3186,7 +3451,32 @@ class Interpreter:
                                 signal.operation,
                                 signal.target_loop_pointer,
                             )
-                        if signal.target_loop_pointer != loop.node_pointer:
+                        if signal.operation not in {"break", "continue"}:
+                            raise OwsError("D5 loop control operation is invalid") from None
+                        propagated = signal.target_loop_pointer != loop.node_pointer
+                        self._observe_d6_iteration(
+                            "iteration_controlled",
+                            node_pointer=loop.node_pointer,
+                            operation=operation,
+                            loop_mode=loop.mode,
+                            iteration_vector=vector,
+                            task_ordinal=task_ordinal,
+                            control_kind=signal.operation,
+                            target_loop_pointer=signal.target_loop_pointer,
+                            propagated=propagated,
+                        )
+                        if propagated:
+                            self._observe_d6_loop_termination(
+                                node_pointer=loop.node_pointer,
+                                operation=operation,
+                                loop_mode=loop.mode,
+                                iteration_vector=iteration_vector,
+                                task_ordinal=task_ordinal,
+                                termination="control_propagated",
+                                control_kind=signal.operation,
+                                target_loop_pointer=signal.target_loop_pointer,
+                                propagated=True,
+                            )
                             raise
                         iteration_result = (
                             end["result"]
@@ -3195,9 +3485,18 @@ class Interpreter:
                         )
                         outputs.append(iteration_result)
                         if signal.operation == "break":
+                            loop_termination = "break"
+                            self._observe_d6_loop_termination(
+                                node_pointer=loop.node_pointer,
+                                operation=operation,
+                                loop_mode=loop.mode,
+                                iteration_vector=iteration_vector,
+                                task_ordinal=task_ordinal,
+                                termination="break",
+                                control_kind="break",
+                                target_loop_pointer=loop.node_pointer,
+                            )
                             break
-                        if signal.operation != "continue":
-                            raise OwsError("D5 loop control operation is invalid") from None
                     else:
                         self._close_d5_frame(loop.node_pointer, "iteration", "body", vector)
                         end = self._d5_checkpoint(
@@ -3216,12 +3515,29 @@ class Interpreter:
                                 "normal",
                                 loop.node_pointer,
                             )
+                        self._observe_d6_iteration(
+                            "iteration_completed",
+                            node_pointer=loop.node_pointer,
+                            operation=operation,
+                            loop_mode=loop.mode,
+                            iteration_vector=vector,
+                            task_ordinal=task_ordinal,
+                        )
                         iteration_result = (
                             end["result"]
                             if self._has_durable_d5_checkpoint_provider()
                             else body.value
                         )
                         outputs.append(iteration_result)
+                if loop_termination == "exhausted":
+                    self._observe_d6_loop_termination(
+                        node_pointer=loop.node_pointer,
+                        operation=operation,
+                        loop_mode=loop.mode,
+                        iteration_vector=iteration_vector,
+                        task_ordinal=task_ordinal,
+                        termination="exhausted",
+                    )
                 result: Any = outputs
             elif loop.mode == "while":
                 assert isinstance(maximum, int)
@@ -3234,6 +3550,8 @@ class Interpreter:
                     task_path,
                     iteration_vector,
                     maximum,
+                    operation,
+                    task_ordinal,
                 )
             elif loop.mode == "repeat-until":
                 assert isinstance(maximum, int)
@@ -3246,6 +3564,8 @@ class Interpreter:
                     task_path,
                     iteration_vector,
                     maximum,
+                    operation,
+                    task_ordinal,
                 )
             else:
                 raise OwsError("D5 loop mode is invalid")
@@ -3351,6 +3671,8 @@ class Interpreter:
         task_path: str,
         iteration_vector: tuple[int, ...],
         maximum: int,
+        operation: str,
+        task_ordinal: int,
     ) -> dict[str, Any]:
         last: Any = None
         iterations = 0
@@ -3369,9 +3691,25 @@ class Interpreter:
                 candidate_vector,
             ):
                 termination = "condition"
+                self._observe_d6_loop_termination(
+                    node_pointer=loop.node_pointer,
+                    operation=operation,
+                    loop_mode=loop.mode,
+                    iteration_vector=iteration_vector,
+                    task_ordinal=task_ordinal,
+                    termination=termination,
+                )
                 break
             if iterations >= maximum:
                 termination = "limit"
+                self._observe_d6_loop_termination(
+                    node_pointer=loop.node_pointer,
+                    operation=operation,
+                    loop_mode=loop.mode,
+                    iteration_vector=iteration_vector,
+                    task_ordinal=task_ordinal,
+                    termination=termination,
+                )
                 break
             vector = iteration_vector + (iterations,)
             body_variables = dict(variables)
@@ -3384,6 +3722,14 @@ class Interpreter:
                     {"iteration_vector", "started"},
                     {"iteration_vector": list(vector), "started": True},
                 )
+            self._observe_d6_iteration(
+                "iteration_started",
+                node_pointer=loop.node_pointer,
+                operation=operation,
+                loop_mode=loop.mode,
+                iteration_vector=vector,
+                task_ordinal=task_ordinal,
+            )
             self._enter_d5_frame(loop.node_pointer, "iteration", "body", vector)
             try:
                 body = self._run_scope(
@@ -3413,7 +3759,32 @@ class Interpreter:
                         signal.operation,
                         signal.target_loop_pointer,
                     )
-                if signal.target_loop_pointer != loop.node_pointer:
+                if signal.operation not in {"break", "continue"}:
+                    raise OwsError("D5 loop control operation is invalid") from None
+                propagated = signal.target_loop_pointer != loop.node_pointer
+                self._observe_d6_iteration(
+                    "iteration_controlled",
+                    node_pointer=loop.node_pointer,
+                    operation=operation,
+                    loop_mode=loop.mode,
+                    iteration_vector=vector,
+                    task_ordinal=task_ordinal,
+                    control_kind=signal.operation,
+                    target_loop_pointer=signal.target_loop_pointer,
+                    propagated=propagated,
+                )
+                if propagated:
+                    self._observe_d6_loop_termination(
+                        node_pointer=loop.node_pointer,
+                        operation=operation,
+                        loop_mode=loop.mode,
+                        iteration_vector=iteration_vector,
+                        task_ordinal=task_ordinal,
+                        termination="control_propagated",
+                        control_kind=signal.operation,
+                        target_loop_pointer=signal.target_loop_pointer,
+                        propagated=True,
+                    )
                     raise
                 last = (
                     end["result"]
@@ -3423,9 +3794,17 @@ class Interpreter:
                 iterations += 1
                 if signal.operation == "break":
                     termination = "break"
+                    self._observe_d6_loop_termination(
+                        node_pointer=loop.node_pointer,
+                        operation=operation,
+                        loop_mode=loop.mode,
+                        iteration_vector=iteration_vector,
+                        task_ordinal=task_ordinal,
+                        termination=termination,
+                        control_kind="break",
+                        target_loop_pointer=loop.node_pointer,
+                    )
                     break
-                if signal.operation != "continue":
-                    raise OwsError("D5 loop control operation is invalid") from None
             else:
                 self._close_d5_frame(loop.node_pointer, "iteration", "body", vector)
                 end = self._d5_checkpoint(
@@ -3444,6 +3823,14 @@ class Interpreter:
                         "normal",
                         loop.node_pointer,
                     )
+                self._observe_d6_iteration(
+                    "iteration_completed",
+                    node_pointer=loop.node_pointer,
+                    operation=operation,
+                    loop_mode=loop.mode,
+                    iteration_vector=vector,
+                    task_ordinal=task_ordinal,
+                )
                 last = end["result"] if self._has_durable_d5_checkpoint_provider() else body.value
                 iterations += 1
             condition_input = last
@@ -3459,6 +3846,8 @@ class Interpreter:
         task_path: str,
         iteration_vector: tuple[int, ...],
         maximum: int,
+        operation: str,
+        task_ordinal: int,
     ) -> dict[str, Any]:
         last: Any = None
         iterations = 0
@@ -3475,6 +3864,14 @@ class Interpreter:
                     {"iteration_vector", "started"},
                     {"iteration_vector": list(vector), "started": True},
                 )
+            self._observe_d6_iteration(
+                "iteration_started",
+                node_pointer=loop.node_pointer,
+                operation=operation,
+                loop_mode=loop.mode,
+                iteration_vector=vector,
+                task_ordinal=task_ordinal,
+            )
             self._enter_d5_frame(loop.node_pointer, "iteration", "body", vector)
             try:
                 body = self._run_scope(
@@ -3504,7 +3901,32 @@ class Interpreter:
                         signal.operation,
                         signal.target_loop_pointer,
                     )
-                if signal.target_loop_pointer != loop.node_pointer:
+                if signal.operation not in {"break", "continue"}:
+                    raise OwsError("D5 loop control operation is invalid") from None
+                propagated = signal.target_loop_pointer != loop.node_pointer
+                self._observe_d6_iteration(
+                    "iteration_controlled",
+                    node_pointer=loop.node_pointer,
+                    operation=operation,
+                    loop_mode=loop.mode,
+                    iteration_vector=vector,
+                    task_ordinal=task_ordinal,
+                    control_kind=signal.operation,
+                    target_loop_pointer=signal.target_loop_pointer,
+                    propagated=propagated,
+                )
+                if propagated:
+                    self._observe_d6_loop_termination(
+                        node_pointer=loop.node_pointer,
+                        operation=operation,
+                        loop_mode=loop.mode,
+                        iteration_vector=iteration_vector,
+                        task_ordinal=task_ordinal,
+                        termination="control_propagated",
+                        control_kind=signal.operation,
+                        target_loop_pointer=signal.target_loop_pointer,
+                        propagated=True,
+                    )
                     raise
                 last = (
                     end["result"]
@@ -3514,9 +3936,17 @@ class Interpreter:
                 iterations += 1
                 if signal.operation == "break":
                     termination = "break"
+                    self._observe_d6_loop_termination(
+                        node_pointer=loop.node_pointer,
+                        operation=operation,
+                        loop_mode=loop.mode,
+                        iteration_vector=iteration_vector,
+                        task_ordinal=task_ordinal,
+                        termination=termination,
+                        control_kind="break",
+                        target_loop_pointer=loop.node_pointer,
+                    )
                     break
-                if signal.operation != "continue":
-                    raise OwsError("D5 loop control operation is invalid") from None
             else:
                 self._close_d5_frame(loop.node_pointer, "iteration", "body", vector)
                 end = self._d5_checkpoint(
@@ -3535,6 +3965,14 @@ class Interpreter:
                         "normal",
                         loop.node_pointer,
                     )
+                self._observe_d6_iteration(
+                    "iteration_completed",
+                    node_pointer=loop.node_pointer,
+                    operation=operation,
+                    loop_mode=loop.mode,
+                    iteration_vector=vector,
+                    task_ordinal=task_ordinal,
+                )
                 last = end["result"] if self._has_durable_d5_checkpoint_provider() else body.value
                 iterations += 1
 
@@ -3554,9 +3992,25 @@ class Interpreter:
                 vector,
             ):
                 termination = "condition"
+                self._observe_d6_loop_termination(
+                    node_pointer=loop.node_pointer,
+                    operation=operation,
+                    loop_mode=loop.mode,
+                    iteration_vector=iteration_vector,
+                    task_ordinal=task_ordinal,
+                    termination=termination,
+                )
                 break
             if iterations >= maximum:
                 termination = "limit"
+                self._observe_d6_loop_termination(
+                    node_pointer=loop.node_pointer,
+                    operation=operation,
+                    loop_mode=loop.mode,
+                    iteration_vector=iteration_vector,
+                    task_ordinal=task_ordinal,
+                    termination=termination,
+                )
                 break
         return {"iterations": iterations, "termination": termination, "last": last}
 
