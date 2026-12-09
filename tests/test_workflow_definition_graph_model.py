@@ -78,6 +78,47 @@ do:
     assert loop.operation == "do"
     assert loop.loop_mode == "while"
     assert loop.child_scope == "/do/0/watch/do"
+    properties = {prop.path: prop for prop in loop.properties}
+    assert properties[("metadata", "codexbridge-loop", "condition")].editable
+    assert properties[("metadata", "codexbridge-loop", "max_iterations")].editable
+    assert ("metadata", "codexbridge-loop", "at") not in properties
+
+    edited = apply_node_property_fragment(
+        graph,
+        loop.pointer,
+        ("metadata", "codexbridge-loop", "condition"),
+        "${ false }",
+        current_source=source,
+    )
+    assert edited.error is None
+    assert edited.source == source.replace("condition: ${ true }", "condition: ${ false }")
+
+
+def test_repeat_until_graph_has_no_zero_iteration_exit_edge() -> None:
+    source = """document: {dsl: 1.0.3, namespace: codexbridge, name: repeat, version: 1.0.0}
+evaluate: {language: jq, mode: strict}
+do:
+  - repeat:
+      metadata:
+        codexbridge-loop:
+          version: 1
+          mode: repeat-until
+          condition: "${ .done }"
+          max_iterations: 3
+      do:
+        - body: {set: "${ 1 }"}
+"""
+
+    graph = parse_workflow_definition_graph(source)
+
+    assert graph.error is None
+    loop = graph.node("/do/0/repeat")
+    assert loop.child_scope == "/do/0/repeat/do"
+    assert not any(
+        edge.source == loop.pointer and edge.kind == "loop_exit" and edge.label == "zero iterations"
+        for edge in graph.edges
+    )
+    assert any(edge.source == loop.pointer and edge.kind == "loop_body" for edge in graph.edges)
 
 
 def test_task_pointer_uses_the_existing_json_pointer_escape_rules() -> None:

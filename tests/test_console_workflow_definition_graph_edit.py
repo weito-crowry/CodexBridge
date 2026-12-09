@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
+
+
+def _app() -> QApplication:
+    app = QApplication.instance()
+    return app if app is not None else QApplication([])
+
+
+def _load_editable_graph(source: str) -> WorkflowDefinitionsDialog:
+    dialog = WorkflowDefinitionsDialog()
+    definition_id = "00000000-0000-4000-8000-000000000001"
+    payload: dict[str, object] = {
+        "definition_id": definition_id,
+        "revision": 1,
+        "etag": '"workflow-definition-v2-' + "a" * 64 + '"',
+        "source_yaml": source,
+        "max_live_codex_jobs": 1,
+        "document_name": "Graph",
+    }
+    dialog.set_definition_rows(
+        [{"definition_id": definition_id, "document_name": "Graph", "latest_revision": 1}],
+        None,
+        append=False,
+    )
+    assert dialog.load_revision(
+        payload,
+        definition_id=definition_id,
+        latest_revision=1,
+        selected_revision=1,
+    )
+    dialog.set_saved_run_availability(bridge_ready=True, busy=False)
+    dialog.show()
+    dialog.draft_tabs.setCurrentWidget(dialog.graph_widget)
+    _app().processEvents()
+    return dialog
+
+
+def test_add_node_is_one_undoable_source_preserving_edit() -> None:
+    _app()
+    source = "\n".join(
+        (
+            'document: {dsl: 1.0.3, namespace: codexbridge, name: "graph 🌟", version: 1.0.0}',
+            "evaluate: {language: jq, mode: strict}",
+            "# keep this comment byte-for-byte",
+            "do:",
+            "  - first: {set: {value: before, unknown: keep}}",
+            "",
+        )
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    assert widget.select_node("/do/0/first")
+
+    assert widget.add_task_with_template("second", "set")
+    changed = dialog.yaml_editor.toPlainText()
+    assert changed != source
+    assert "# keep this comment byte-for-byte" in changed
+    assert "unknown: keep" in changed
+    assert "second:" in changed
+    assert widget._selected_pointer == "/do/1/second"
+
+    dialog.yaml_editor.undo()
+    assert dialog.yaml_editor.toPlainText() == source
+    dialog.yaml_editor.redo()
+    assert dialog.yaml_editor.toPlainText() == changed
+    dialog.force_close()
+
+
+def test_rename_dispatch_updates_explicit_reference_and_rejects_stale_source() -> None:
+    _app()
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - first: {set: {value: 1}, future: keep}",
+            "  - second: {set: {value: 2}, then: first}",
+            "",
+        )
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+
+    widget.structure_edit_requested.emit(
+        "rename_task",
+        {"node_pointer": "/do/0/first", "new_name": "renamed"},
+        source,
+    )
+    changed = dialog.yaml_editor.toPlainText()
+    assert '"renamed":' in changed
+    assert 'then: "renamed"' in changed
+    assert "future: keep" in changed
+    assert widget._selected_pointer == "/do/0/renamed"
+
+    widget.structure_edit_requested.emit("delete_task", {"node_pointer": "/do/0/renamed"}, source)
+    assert dialog.yaml_editor.toPlainText() == changed
+    assert widget._stale
+    dialog.force_close()
+
+
+def test_unapplied_property_fragment_blocks_save_run_and_selection(monkeypatch) -> None:
+    _app()
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - first: {set: {value: before}}",
+            "  - second: {set: {value: other}}",
+            "",
+        )
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    assert widget.select_node("/do/0/first")
+    property_item = next(
+        widget.property_list.item(index)
+        for index in range(widget.property_list.count())
+        if widget.property_list.item(index).data(Qt.ItemDataRole.UserRole) == ("set", "value")
+    )
+    widget.property_list.setCurrentItem(property_item)
+    widget.property_editor.setPlainText("unapplied value")
+
+    assert dialog.is_dirty
+    assert dialog.draft_payload() == (None, "unapplied_graph_fragment")
+    assert not dialog.validate_button.isEnabled()
+    assert not dialog.save_revision_button.isEnabled()
+    assert not dialog.run_saved_revision_button.isEnabled()
+    assert not widget.add_node_button.isEnabled()
+    assert not widget.select_node("/do/0/second")
+    assert widget._selected_pointer == "/do/0/first"
+    widget.refresh()
+    assert widget.model is not None and widget.model.source_yaml == source
+
+    widget.discard_fragment_button.click()
+    assert not dialog.is_dirty
+    assert dialog.run_saved_revision_button.isEnabled()
+    assert dialog.draft_payload()[1] is None
+
+    widget.property_editor.setPlainText("another local value")
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    assert dialog.confirm_discard("switching definitions")
+    assert not widget.has_unapplied_property_fragment
+    assert not dialog.is_dirty
+    dialog.force_close()
+
+
+def test_switch_case_edit_uses_the_same_source_patch_path() -> None:
+    _app()
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - choose:",
+            "      switch:",
+            "        - ready:",
+            '            when: "${ .ready }"',
+            "            then: continue",
+            "        - default:",
+            "            then: exit",
+            "",
+        )
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    assert widget.select_node("/do/0/choose")
+    assert widget.branch_list.count() == 2
+    assert widget.add_case_button.isEnabled()
+
+    widget.structure_edit_requested.emit(
+        "edit_switch_case",
+        {
+            "node_pointer": "/do/0/choose",
+            "case_index": 0,
+            "when_expression": "${ .ready == true }",
+            "target": "exit",
+        },
+        source,
+    )
+    changed = dialog.yaml_editor.toPlainText()
+    assert 'when: "${ .ready == true }"' in changed
+    assert "then: exit" in changed
+    assert dialog.is_dirty
+    dialog.force_close()

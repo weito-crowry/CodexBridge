@@ -28,6 +28,18 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import tr
+from .workflow_definition_graph_edit import (
+    WorkflowGraphStructureEdit,
+    add_graph_task,
+    add_switch_case,
+    delete_graph_task,
+    delete_switch_case,
+    edit_switch_case,
+    move_graph_task,
+    rename_graph_task,
+    set_graph_continuation,
+    set_switch_case_target,
+)
 from .workflow_definition_graph_model import apply_node_property_fragment
 from .workflow_definition_graph_widget import WorkflowDefinitionGraphWidget
 from .workflow_saved_run_dialog import SavedWorkflowRevision
@@ -52,6 +64,9 @@ def workflow_definition_error_message(code: str) -> str:
         "payload_too_large": "Saved definition request exceeded the size limit",
         "response_too_large": "Saved definition response exceeded the size limit",
         "request_too_large": "Saved definition request exceeded the size limit",
+        "unapplied_graph_fragment": (
+            "Apply or discard the property fragment before validating or saving"
+        ),
         "timeout": "Saved definition request timed out",
         "network_error": "Saved definition connection failed",
         "invalid_json": "Saved definition response was invalid",
@@ -216,6 +231,8 @@ class WorkflowDefinitionsDialog(QDialog):
         self.draft_tabs.currentChanged.connect(self._draft_tab_changed)
         self.graph_widget.refresh_requested.connect(self._refresh_graph_if_visible)
         self.graph_widget.apply_requested.connect(self._apply_graph_property)
+        self.graph_widget.structure_edit_requested.connect(self._apply_graph_structure_edit)
+        self.graph_widget.draft_changed.connect(self._draft_changed)
         self.graph_widget.yaml_fallback_requested.connect(
             lambda: self.draft_tabs.setCurrentIndex(0)
         )
@@ -295,6 +312,8 @@ class WorkflowDefinitionsDialog(QDialog):
 
     @property
     def is_dirty(self) -> bool:
+        if self.graph_widget.has_unapplied_property_fragment:
+            return True
         if self._draft_kind == "none" or self._baseline is None:
             return False
         return self._draft_value() != self._baseline
@@ -527,9 +546,14 @@ class WorkflowDefinitionsDialog(QDialog):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        return answer == QMessageBox.StandardButton.Yes
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        self.graph_widget.clear_unapplied_property_fragment()
+        self._update_editor_state()
+        return True
 
     def discard_draft(self) -> None:
+        self.graph_widget.clear_unapplied_property_fragment()
         if self._draft_kind == "new":
             self._draft_kind = "none"
             self._baseline = None
@@ -557,6 +581,8 @@ class WorkflowDefinitionsDialog(QDialog):
         return self._current_definition_id, self._selected_revision
 
     def draft_payload(self) -> tuple[dict[str, object] | None, str | None]:
+        if self.graph_widget.has_unapplied_property_fragment:
+            return None, "unapplied_graph_fragment"
         source_yaml = self.yaml_editor.toPlainText()
         try:
             source_size = len(source_yaml.encode("utf-8", errors="strict"))
@@ -772,20 +798,198 @@ class WorkflowDefinitionsDialog(QDialog):
                 tr("Property was not applied · {p0}", p0=result.error or "invalid edit")
             )
             return
-        node = self.graph_widget.model.node(node_pointer)
-        prop = next((item for item in node.properties if item.path == property_path), None)
-        if prop is None or prop.start is None or prop.end is None:
+        self.graph_widget.clear_unapplied_property_fragment()
+        self._apply_source_candidate(expected_source, result.source, node_pointer)
+
+    def _apply_graph_structure_edit(
+        self, action: str, raw_payload: object, expected_source: str
+    ) -> None:
+        model = self.graph_widget.model
+        current_source = self.yaml_editor.toPlainText()
+        if (
+            model is None
+            or not isinstance(raw_payload, Mapping)
+            or model.source_yaml != expected_source
+            or current_source != expected_source
+            or self.graph_widget.has_unapplied_property_fragment
+            or self._selected_revision_read_only
+            or self.mutation_locked
+            or self._definition_busy
+            or self._saved_start_busy
+        ):
             self.graph_widget.mark_source_stale()
             return
-        source = self.yaml_editor.toPlainText()
-        start = _qt_cursor_position(source, prop.start)
-        end = _qt_cursor_position(source, prop.end)
+        payload = raw_payload
+        node_pointer = payload.get("node_pointer")
+        result: WorkflowGraphStructureEdit
+        if action == "add_task":
+            scope_pointer = payload.get("scope_pointer")
+            fragment = payload.get("task_fragment")
+            after_pointer = payload.get("after_node_pointer")
+            if (
+                not isinstance(scope_pointer, str)
+                or not isinstance(fragment, str)
+                or (after_pointer is not None and not isinstance(after_pointer, str))
+            ):
+                self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
+                return
+            result = add_graph_task(
+                model,
+                scope_pointer,
+                fragment,
+                after_node_pointer=after_pointer,
+                current_source=current_source,
+            )
+        elif action == "delete_task" and isinstance(node_pointer, str):
+            result = delete_graph_task(model, node_pointer, current_source=current_source)
+        elif action == "move_task" and isinstance(node_pointer, str):
+            direction = payload.get("direction")
+            if not isinstance(direction, str):
+                self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
+                return
+            result = move_graph_task(model, node_pointer, direction, current_source=current_source)
+        elif action == "rename_task" and isinstance(node_pointer, str):
+            new_name = payload.get("new_name")
+            if not isinstance(new_name, str):
+                self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
+                return
+            result = rename_graph_task(model, node_pointer, new_name, current_source=current_source)
+        elif action == "set_continuation" and isinstance(node_pointer, str):
+            directive = payload.get("directive")
+            if not isinstance(directive, str):
+                self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
+                return
+            result = set_graph_continuation(
+                model, node_pointer, directive, current_source=current_source
+            )
+        elif action == "add_switch_case" and isinstance(node_pointer, str):
+            case_name = payload.get("case_name")
+            expression = payload.get("when_expression")
+            target = payload.get("target")
+            if (
+                not isinstance(case_name, str)
+                or (expression is not None and not isinstance(expression, str))
+                or not isinstance(target, str)
+            ):
+                self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
+                return
+            result = add_switch_case(
+                model,
+                node_pointer,
+                case_name,
+                when_expression=expression,
+                target=target,
+                current_source=current_source,
+            )
+        elif action == "edit_switch_case" and isinstance(node_pointer, str):
+            case_index = payload.get("case_index")
+            expression = payload.get("when_expression")
+            target = payload.get("target")
+            if (
+                type(case_index) is not int
+                or (expression is not None and not isinstance(expression, str))
+                or not isinstance(target, str)
+            ):
+                self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
+                return
+            result = edit_switch_case(
+                model,
+                node_pointer,
+                case_index,
+                when_expression=expression,
+                target=target,
+                current_source=current_source,
+            )
+        elif action == "delete_switch_case" and isinstance(node_pointer, str):
+            case_index = payload.get("case_index")
+            if type(case_index) is not int:
+                self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
+                return
+            result = delete_switch_case(
+                model, node_pointer, case_index, current_source=current_source
+            )
+        elif action == "set_switch_case_target" and isinstance(node_pointer, str):
+            case_index = payload.get("case_index")
+            target = payload.get("target")
+            if type(case_index) is not int or not isinstance(target, str):
+                self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
+                return
+            result = set_switch_case_target(
+                model,
+                node_pointer,
+                case_index,
+                target,
+                current_source=current_source,
+            )
+        else:
+            self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
+            return
+        if result.source is None:
+            self.graph_widget.status_label.setText(
+                tr("Graph edit was not applied · {p0}", p0=result.error or "unsupported edit")
+            )
+            return
+        if result.source == current_source:
+            self.graph_widget.status_label.setText(tr("Graph edit made no changes"))
+            return
+        self._apply_source_candidate(current_source, result.source, result.selected_pointer)
+
+    def _apply_source_candidate(
+        self, expected_source: str, candidate: str, selected_pointer: str | None
+    ) -> bool:
+        if self.yaml_editor.toPlainText() != expected_source:
+            self.graph_widget.mark_source_stale()
+            return False
+        if candidate == expected_source:
+            return True
+        prefix = 0
+        limit = min(len(expected_source), len(candidate))
+        while prefix < limit and expected_source[prefix] == candidate[prefix]:
+            prefix += 1
+        suffix = 0
+        max_suffix = min(len(expected_source) - prefix, len(candidate) - prefix)
+        while (
+            suffix < max_suffix
+            and expected_source[len(expected_source) - suffix - 1]
+            == candidate[len(candidate) - suffix - 1]
+        ):
+            suffix += 1
+        old_end = len(expected_source) - suffix
+        new_end = len(candidate) - suffix
         cursor = QTextCursor(self.yaml_editor.document())
         cursor.beginEditBlock()
-        cursor.setPosition(start)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        cursor.insertText(fragment)
+        cursor.setPosition(_qt_cursor_position(expected_source, prefix))
+        cursor.setPosition(
+            _qt_cursor_position(expected_source, old_end), QTextCursor.MoveMode.KeepAnchor
+        )
+        cursor.insertText(candidate[prefix:new_end])
         cursor.endEditBlock()
+        if self.yaml_editor.toPlainText() != candidate:
+            self.graph_widget.mark_source_stale()
+            self.graph_widget.status_label.setText(tr("Graph edit could not be applied exactly"))
+            return False
+        self._graph_refresh_timer.stop()
+        if not self.graph_widget.set_source(candidate):
+            self.graph_widget.mark_source_stale()
+            return False
+        updated_model = self.graph_widget.model
+        if selected_pointer is not None:
+            if updated_model is not None and selected_pointer in {
+                scope.pointer for scope in updated_model.scopes
+            }:
+                self.graph_widget.current_scope_pointer = selected_pointer
+                self.graph_widget.refresh()
+            else:
+                self.graph_widget.select_node(selected_pointer)
+        self.graph_widget.set_read_only(
+            self._draft_kind == "none"
+            or self._selected_revision_read_only
+            or self.mutation_locked
+            or self._definition_busy
+            or self._saved_start_busy
+        )
+        self._update_editor_state()
+        return True
 
     def _draft_value(self) -> tuple[str, int, bool, str]:
         return (
@@ -876,6 +1080,7 @@ class WorkflowDefinitionsDialog(QDialog):
         return isinstance(payload.get("document_name"), str)
 
     def _update_editor_state(self) -> None:
+        graph_fragment_pending = self.graph_widget.has_unapplied_property_fragment
         editable = (
             self._draft_kind != "none"
             and not self._selected_revision_read_only
@@ -889,13 +1094,20 @@ class WorkflowDefinitionsDialog(QDialog):
         self.contract_editor.setReadOnly(not editable)
         self.contract_editor.setEnabled(editable and self.contract_checkbox.isChecked())
         can_validate = (
-            self._draft_kind != "none" and not self.mutation_locked and not self._definition_busy
+            self._draft_kind != "none"
+            and not self.mutation_locked
+            and not self._definition_busy
+            and not graph_fragment_pending
         )
         self.validate_button.setEnabled(can_validate)
         self.create_button.setVisible(self._draft_kind == "new")
-        self.create_button.setEnabled(self._draft_kind == "new" and editable)
+        self.create_button.setEnabled(
+            self._draft_kind == "new" and editable and not graph_fragment_pending
+        )
         self.save_revision_button.setVisible(self._draft_kind == "loaded")
-        self.save_revision_button.setEnabled(self._draft_kind == "loaded" and editable)
+        self.save_revision_button.setEnabled(
+            self._draft_kind == "loaded" and editable and not graph_fragment_pending
+        )
         self.reload_button.setEnabled(self._draft_kind != "none" and not self.mutation_locked)
         self.new_button.setEnabled(not self.mutation_locked)
         self.update_button.setEnabled(not self.mutation_locked)

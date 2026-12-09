@@ -79,6 +79,7 @@ class WorkflowGraphScope:
     owner_node: str | None
     node_pointers: tuple[str, ...]
     loop_mode: str | None = None
+    structure_editable: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +137,7 @@ class _MutableScope:
     owner_node: str | None
     loop_mode: str | None
     tasks: list[_Task]
+    structure_editable: bool = True
 
 
 class _UnsupportedYaml(ValueError):
@@ -304,6 +306,7 @@ class _GraphBuilder:
             raise _UnsupportedYaml("scope_depth_limit")
         scope = _MutableScope(scope_pointer, parent_pointer, owner_node, loop_mode, [])
         self._mutable_scopes.append(scope)
+        seen_names: set[str] = set()
         if not tasks_node.value:
             self.reasons.append("empty_scope")
         for order, item_node in enumerate(tasks_node.value):
@@ -312,15 +315,22 @@ class _GraphBuilder:
             self._task_item_count += 1
             if not isinstance(item_node, MappingNode) or len(item_node.value) != 1:
                 self.reasons.append("invalid_task_item")
+                scope.structure_editable = False
                 continue
             name_node, spec_node = item_node.value[0]
             if not isinstance(name_node, ScalarNode) or name_node.tag != "tag:yaml.org,2002:str":
                 self.reasons.append("invalid_task_name")
+                scope.structure_editable = False
                 continue
             if not isinstance(spec_node, MappingNode):
                 self.reasons.append("invalid_task_spec")
+                scope.structure_editable = False
                 continue
             name = name_node.value
+            if name in seen_names:
+                self.reasons.append("duplicate_task_name")
+                scope.structure_editable = False
+            seen_names.add(name)
             pointer = f"{scope_pointer}/{order}/{_escape_pointer_segment(name)}"
             operation = _task_operation(spec_node)
             loop_mode_for_node = _loop_mode(spec_node, operation)
@@ -368,6 +378,7 @@ class _GraphBuilder:
                 owner_node=owner_node,
                 node_pointers=tuple(task.node.pointer for task in scope.tasks),
                 loop_mode=loop_mode,
+                structure_editable=scope.structure_editable,
             )
         )
         return scope
@@ -378,6 +389,20 @@ class _GraphBuilder:
             if key not in _EDITABLE_SECTIONS:
                 continue
             yield from self._property_values(value_node, (key,))
+        metadata = _mapping_value(spec, "metadata")
+        loop_marker = _mapping_value(metadata, "codexbridge-loop")
+        version = _mapping_value(loop_marker, "version")
+        mode = _scalar_text(_mapping_value(loop_marker, "mode"))
+        if (
+            isinstance(version, ScalarNode)
+            and version.tag == "tag:yaml.org,2002:int"
+            and version.value == "1"
+            and mode in {"while", "repeat-until"}
+        ):
+            for key in ("condition", "max_iterations"):
+                value = _mapping_value(loop_marker, key)
+                if isinstance(value, ScalarNode):
+                    yield from self._property_values(value, ("metadata", "codexbridge-loop", key))
 
     def _property_values(
         self, node: Node, path: tuple[YamlPathSegment, ...]
@@ -471,15 +496,23 @@ class _GraphBuilder:
                     child_exit = f"@scope:{child.pointer}:exit"
                     if node.loop_mode in {"for", "while", "repeat-until"}:
                         self._add(node.pointer, child_entry, "loop_body")
-                        self._add(node.pointer, continuation, "loop_exit", "zero iterations")
+                        if node.loop_mode != "repeat-until":
+                            self._add(node.pointer, continuation, "loop_exit", "zero iterations")
                         if child.tasks:
                             self._add(
                                 child_exit,
                                 child.tasks[0].node.pointer,
                                 "loop_repeat",
-                                "repeat",
+                                "until condition is false"
+                                if node.loop_mode == "repeat-until"
+                                else "repeat",
                             )
-                        self._add(child_exit, continuation, "loop_exit", _then(task.spec))
+                        exit_label = (
+                            "until condition or limit"
+                            if node.loop_mode == "repeat-until"
+                            else _then(task.spec)
+                        )
+                        self._add(child_exit, continuation, "loop_exit", exit_label)
                     else:
                         self._add(node.pointer, child_entry, "scope_entry")
                         self._add(

@@ -3,7 +3,7 @@
 - **状態:** 承認済みI4-A scopeを実装し、focused verification済み。D8 formal designは **DRAFT**。manual GUI dogfoodは未実施でI7に残す。
 - **基点:** `codex/workflow-d8-i0-design`、開始HEAD `d13fb06263b0e518248723990a977a4ef7bc4232`。
 - **正本:** OWS YAML。既存`WorkflowDefinitionsDialog.yaml_editor`がdraft sourceを保持し、Graph viewはそのsourceから毎回local projectionを作る。
-- **範囲外:** I4-Bのnode/edge/branch/scope構造変更、I5 execution GUI、保存layout、API/MCP/DBOS/runtime変更、追加YAML依存。
+- **I4-A範囲外:** node/edge/branch/scope構造変更（I4-Bで別途実装。詳細は[I4-B記録](D8-I4B-graphical-structure-editing.md)）、I5 execution GUI、保存layout、API/MCP/DBOS/runtime変更、追加YAML依存。
 
 ## 1. 実装
 
@@ -47,7 +47,7 @@ Ruff check、Ruff format check、変更4 source fileのmypy、対象source/test 
 
 ## 3. 残件と境界
 
-- **I4-B:** node追加/削除/移動、edge/branch編集、structured scope操作、非対応構造を保った構造round-trip。
+- **I4-B:** この記録の後続sliceで構造編集を実装済み。操作範囲とYAML fallback条件は[I4-B graphical structure editing](D8-I4B-graphical-structure-editing.md)を参照。
 - **I5:** 実行schema 2のnode/iteration/tree/drilldown表示。
 - **I7:** I3/I4 GUIのmanual dogfoodと統合受入。既存D7実機runは再実行しない。
 - **I2-B2:** C/Dの直接観測でD8目的を満たすためD8範囲から除外。pickle checkpoint本文を読まない。
