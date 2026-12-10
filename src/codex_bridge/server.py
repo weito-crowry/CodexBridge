@@ -36,6 +36,7 @@ from .final_answers import FinalAnswerStore
 from .git_tools import git_diff as run_git_diff
 from .git_tools import git_status as run_git_status
 from .lan_auth import McpAuthMiddleware
+from .lifecycle_state import BridgeLifecycleState
 from .logging_utils import configure_logging, log_event
 from .mcp_events import McpEventsAdapter
 from .mcp_events_auth import LocalMcpEventsAuthenticationBackend
@@ -276,6 +277,7 @@ def build_runtime(
     config: BridgeConfig,
     *,
     shutdown_callback: ShutdownCallback | None = None,
+    lifecycle_state: BridgeLifecycleState | None = None,
     final_answer_database_path: Path | None = None,
 ) -> BridgeRuntime:
     config = prepare_config(config)
@@ -322,6 +324,7 @@ def build_runtime(
             activity_store,
             config,
             shutdown_callback=shutdown_callback,
+            lifecycle_state=lifecycle_state,
             workflow_service=workflow_service,
             workflow_definitions=workflow_definitions,
         ),
@@ -465,6 +468,7 @@ def create_app(
     )
     observer = observability or ObservabilityLogger()
     runtime_holder: dict[str, RuntimeLike | None] = {"runtime": None}
+    lifecycle_state = BridgeLifecycleState()
 
     def bridge() -> Bridge:
         runtime = runtime_holder["runtime"]
@@ -479,7 +483,7 @@ def create_app(
             return
         category = type(error).__name__
         app.state.lifespan_failure = (phase, category)
-        app.state.lifespan_state = "failed"
+        lifecycle_state.update("failed")
         log_event(
             "bridge.lifespan.failure",
             state=phase,
@@ -1028,7 +1032,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        app.state.lifespan_state = "starting"
+        lifecycle_state.update("starting")
         app.state.lifespan_failure = None
         log_event("bridge.lifespan.start", state="starting", process_id=os.getpid())
         observer_started = False
@@ -1045,7 +1049,11 @@ def create_app(
                 try:
                     runtime: RuntimeLike
                     if runtime_factory is None:
-                        runtime = build_runtime(config, shutdown_callback=shutdown_callback)
+                        runtime = build_runtime(
+                            config,
+                            shutdown_callback=shutdown_callback,
+                            lifecycle_state=lifecycle_state,
+                        )
                     else:
                         runtime = runtime_factory(config)
                     runtime_holder["runtime"] = runtime
@@ -1068,10 +1076,10 @@ def create_app(
                     execution_router_start_attempted = True
                     await execution_router.start()
                     ready = True
-                    app.state.lifespan_state = "ready"
+                    lifecycle_state.update("ready")
                     log_event("bridge.lifespan.ready", state="ready", process_id=os.getpid())
                     yield
-                    app.state.lifespan_state = "stopping"
+                    lifecycle_state.update("stopping")
                     log_event(
                         "bridge.lifespan.shutdown_begin",
                         state="normal",
@@ -1152,7 +1160,7 @@ def create_app(
                     if outer_error is None:
                         raise observer_error
             failed = app.state.lifespan_failure is not None
-            app.state.lifespan_state = "failed" if failed else "stopped"
+            lifecycle_state.update("failed" if failed else "stopped")
             log_event(
                 "bridge.lifespan.end",
                 state="failed" if failed else "normal",
@@ -1211,8 +1219,9 @@ def create_app(
     app.state.mcp_events = mcp_events
     app.state.runtime = None
     app.state.bridge = None
-    app.state.lifespan_state = "stopped"
+    app.state.bridge_lifecycle = lifecycle_state
     app.state.lifespan_failure = None
+    lifecycle_state.subscribe(lambda state: setattr(app.state, "lifespan_state", state))
     return app
 
 

@@ -212,14 +212,31 @@ class BridgeRuntimeObserver:
             return
         if window._stop_outcome_uncertain:
             fresh_observations = window._health_observed and window._status_observed
-            if fresh_observations and ready:
+            transition_coordinator = getattr(window, "_bridge_transition_coordinator", None)
+            shutdown_acknowledged = bool(
+                getattr(transition_coordinator, "shutdown_acknowledged", False)
+            )
+            lifecycle_state = getattr(window, "_bridge_lifecycle_state", None)
+            lifecycle_stopping = lifecycle_state in {"stopping", "failed", "stopped"}
+            if (
+                fresh_observations
+                and ready
+                and not shutdown_acknowledged
+                and lifecycle_state in {None, "ready"}
+            ):
                 window._stop_outcome_uncertain = False
                 window._bridge_transition_coordinator.clear_pending_action()
             elif fresh_observations and (
-                not window._health_ok and not window._bridge_ready and not window._app_server_ready
+                shutdown_acknowledged
+                or lifecycle_stopping
+                or (
+                    not window._health_ok
+                    and not window._bridge_ready
+                    and not window._app_server_ready
+                )
             ):
-                # HTTP loss is not stop evidence; continue with read-only process and listener
-                # checks after the stop confirmation deadline has already expired.
+                # Readiness and HTTP reachability are separate. Keep an acknowledged stop pending
+                # and use process/listener evidence even if an HTTP endpoint still answers.
                 set_tunnel_bridge_ready(window, False)
                 controller = getattr(window, "_bridge_lifecycle_controller", None)
                 poll_managed_stop = getattr(controller, "poll_managed_stop", None)

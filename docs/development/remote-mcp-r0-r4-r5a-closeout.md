@@ -9,6 +9,7 @@
 | R2 | Lifespan failure requests outer Uvicorn exit before cleanup; cleanup stages are independently bounded and attempted, with errors and timeout categories logged. Real Uvicorn port-0 tests verify listener release after failure. | A cancellation-resistant OS operation or task may still require an external process supervisor to guarantee termination. |
 | R3 | Console waits for the managed process and configured listeners, retries launch conflicts finitely, and can terminate only an identity-verified managed process after grace. Windows child-process/ephemeral-listener tests cover the launcher/listener PID split. | Managed identity is session-local. Console restart persistence is not implemented; an unowned/unknown port remains a visible conflict for manual recovery. |
 | R4 | Existing structured events now expose the fields needed to join owner, lifespan, cleanup, and Console recovery observations. | There is no single incident ID shared across the Bridge and Console log files; use process identity and timestamps. |
+| R5-B1 | The Console receives the detached Bridge PID directly from `subprocess.Popen`; UI readiness now follows the shared Bridge lifecycle, and stop/restart callbacks retain one pending generation through shutdown confirmation. | The post-fix ordinary restart has not been run in the live Console. The reported 78.9-second Workflow shutdown wait is a separate B2 investigation. |
 
 The 2026-12-04 chain is not claimed as fully proven. Its first trigger and whether shutdown was
 explicit remain unknown. The isolated R0 reproduction establishes one credible failure path, and
@@ -68,6 +69,16 @@ lifespan failure directly into R3 Console recovery; no oversized composition fix
 
 ## R5-B live dogfood handoff
 
+The first ordinary R5-B restart attempt failed before B1: the Console reported the Bridge connected and
+App Server ready, then timed out waiting for stop; the UI continued to show restart-in-progress. The
+Bridge log reported an explicit shutdown request, then a `runtime.workflow_manager` cleanup timeout
+after about 78.9 seconds, followed by outer lifespan failure. Both configured ports were later
+observed free. The Console log then repeated `bridge.restart.requested` without reaching a new launch.
+Restarting the Console restored the connection. This was user-reported live evidence; no production
+restart or fault injection was performed during B1.
+
+R5-B1 fixes the confirmed PID and lifecycle-state causes and adds isolated Windows Popen and
+stop-transition regressions. The exact Workflow-manager wait remains unknown and is not changed here.
 After ChatGPT review and user coordination:
 
 1. Start the Bridge and Console normally; verify health and one native MCP operation.
@@ -81,4 +92,6 @@ After ChatGPT review and user coordination:
 5. Do not inject a deliberate fault into production. The half-dead lifecycle fault has isolated
    regression coverage; R5-B checks ordinary operation and log quality only.
 
-R5-B has not been performed. R5-A is isolated acceptance, not live-runtime acceptance.
+The post-B1 live restart is pending. R5-A and B1 are isolated acceptance, not live-runtime acceptance.
+See [R5-B1 Console PID and stop lifecycle](remote-mcp-r5-b1-console-pid-lifecycle.md) for the
+reported failure sequence, implementation contract, regression evidence, and B2 handoff.

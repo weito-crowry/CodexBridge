@@ -1150,11 +1150,13 @@ def test_advanced_controls_are_hidden_by_default_and_preserve_individual_actions
 
 def _owned_window(
     tunnel: StableTunnel | None = None,
+    *,
+    pid: int | None = 1234,
 ) -> tuple[MainWindow, FakeClient, FakeLauncher]:
     _application()
     client = FakeClient()
     probe = FakeCodexProbe()
-    launcher = FakeLauncher()
+    launcher = FakeLauncher(pid=pid)
     tunnel = tunnel or StableTunnel()
     window = MainWindow(
         _config(),
@@ -1543,7 +1545,7 @@ def test_process_identity_access_denied_keeps_slow_launch_waiting(monkeypatch) -
     window.close()
 
 
-def test_stop_timeout_recovers_to_owned_ready_without_relaunch() -> None:
+def test_acknowledged_stop_timeout_ignores_ready_poll_until_process_stop_is_proven() -> None:
     window, client, launcher = _owned_window()
     old_token = launcher.control_tokens[0]
 
@@ -1553,10 +1555,14 @@ def test_stop_timeout_recovers_to_owned_ready_without_relaunch() -> None:
     window._on_stop_confirmation_tick()
 
     assert window.runtime_state == "stop_timed_out"
-    client.result("health", {"status": "ok"})
-    client.result("bridge-status", {"bridge": "ready", "app_server": "ready"})
+    client.result("health", {"status": "ok", "lifecycle": "ready"})
+    client.result(
+        "bridge-status",
+        {"bridge": "ready", "app_server": "ready", "lifecycle": "ready"},
+    )
 
-    assert window.runtime_state == "console_started"
+    assert window.runtime_state == "stop_timed_out"
+    assert window._stop_outcome_uncertain
     assert window._control_token == old_token
     assert len(launcher.calls) == 1
     assert window.stop_bridge_button.isEnabled()
@@ -1711,6 +1717,157 @@ def test_control_failure_does_not_trigger_duplicate_launch() -> None:
     assert window._bridge_stop_confirmation.active
     assert len(launcher.calls) == 1
     assert not window.start_bridge_button.isEnabled()
+    window.close()
+
+
+def test_missing_launch_pid_uses_resolved_shutdown_grace_and_keeps_control_recovery(
+    monkeypatch,
+) -> None:
+    runtime_config = BridgeRuntimeConfig(
+        endpoints=(
+            BridgeEndpoint("mcp", "127.0.0.1", 39131),
+            BridgeEndpoint("ui", "127.0.0.1", 39132),
+        ),
+        shutdown_grace_seconds=3.0,
+    )
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "resolve_bridge_runtime_config",
+        lambda _config: runtime_config,
+    )
+    window, client, launcher = _owned_window(pid=None)
+    window._bridge_stop_confirmation._clock = lambda: 100.0
+
+    assert launcher.calls == [("C:/Codex/codex.exe", 8001)]
+    assert window._detached_launch_started
+    assert window._detached_pid is None
+    assert window._managed_bridge_identity is None
+    assert window._managed_bridge_runtime_config == runtime_config
+    assert window._bridge_lifecycle_controller.stop_confirmation_timeout() == 55.0
+
+    window.stop_bridge_button.click()
+    client.control_failure("control:shutdown")
+
+    assert window._bridge_stop_confirmation.active
+    assert window._bridge_stop_confirmation.deadline == 155.0
+    assert window.runtime_state == "recovering"
+    assert len(launcher.calls) == 1
+    window.close()
+
+
+def test_missing_launch_pid_records_free_ports_without_claiming_process_exit(monkeypatch) -> None:
+    runtime_config = BridgeRuntimeConfig(
+        endpoints=(
+            BridgeEndpoint("mcp", "127.0.0.1", 39141),
+            BridgeEndpoint("ui", "127.0.0.1", 39142),
+        ),
+        shutdown_grace_seconds=3.0,
+    )
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "resolve_bridge_runtime_config",
+        lambda _config: runtime_config,
+    )
+    records: list[tuple[str, dict[str, object]]] = []
+
+    class RecordingObserver:
+        def bridge_recovery_observation(self, event: str, **fields: object) -> None:
+            records.append((event, fields))
+
+    monkeypatch.setattr(lifecycle_actions_module, "get_observer", lambda: RecordingObserver())
+    window, client, launcher = _owned_window(pid=None)
+    clock = [100.0]
+    window._bridge_stop_confirmation._clock = lambda: clock[0]
+
+    window.stop_bridge_button.click()
+    client.control_failure("control:shutdown")
+    clock[0] = window._bridge_stop_confirmation.deadline
+    window._on_stop_confirmation_tick()
+
+    assert window.runtime_state == "recovery_failed"
+    assert window._stop_outcome_uncertain
+    assert window._bridge_transition_coordinator.pending_action == "stop"
+    assert len(launcher.calls) == 1
+    failure = next(
+        fields
+        for event, fields in records
+        if event == "bridge.recovery.failed"
+        and fields.get("reason") == "identity_unavailable_ports_free"
+    )
+    assert failure["port_release"] is True
+    assert failure["mcp_port"] == 39141
+    assert failure["ui_port"] == 39142
+    assert window.retry_now_button.isEnabled()
+    assert not window._closing
+    assert not window._launch_in_progress
+    assert not window._bridge_transition
+    assert window._detached_launch_started
+    assert window._control_token is not None
+
+    window._retry_now()
+
+    assert len(client.control_requests) == 2
+    assert window._bridge_transition_coordinator.pending_action == "restart"
+    assert len(launcher.calls) == 1
+    window.close()
+
+
+def test_healthy_ready_observations_prevent_grace_timeout_kill(monkeypatch) -> None:
+    window, client, _launcher = _owned_window()
+    termination_calls: list[int] = []
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "terminate_process_if_identity",
+        lambda process_id, **_identity: termination_calls.append(process_id) or True,
+    )
+    clock = [200.0]
+    window._bridge_stop_confirmation._clock = lambda: clock[0]
+
+    window.stop_bridge_button.click()
+    client.control_success("control:shutdown")
+    client.result("health", {"status": "ok", "lifecycle": "ready"})
+    client.result(
+        "bridge-status",
+        {"bridge": "ready", "app_server": "ready", "lifecycle": "ready"},
+    )
+    clock[0] = window._bridge_stop_confirmation.deadline
+    window._on_stop_confirmation_tick()
+
+    assert termination_calls == []
+    assert window.runtime_state == "stop_timed_out"
+    assert window._bridge_stop_confirmation.active is False
+    window.close()
+
+
+def test_http_reachable_stopping_state_allows_managed_kill_after_grace(monkeypatch) -> None:
+    window, client, _launcher = _owned_window()
+    termination_calls: list[tuple[int, dict[str, object]]] = []
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "terminate_process_if_identity",
+        lambda process_id, **identity: termination_calls.append((process_id, identity)) or True,
+    )
+    clock = [300.0]
+    window._bridge_stop_confirmation._clock = lambda: clock[0]
+
+    window.stop_bridge_button.click()
+    client.control_success("control:shutdown")
+    client.result("health", {"status": "stopping", "lifecycle": "stopping"})
+    client.result(
+        "bridge-status",
+        {"bridge": "stopping", "app_server": "ready", "lifecycle": "stopping"},
+    )
+    assert not window._bridge_stop_confirmation.health_unavailable
+    assert not window._bridge_stop_confirmation.status_unavailable
+    assert not window._bridge_stop_confirmation.health_ready
+    assert not window._bridge_stop_confirmation.status_ready
+
+    clock[0] = window._bridge_stop_confirmation.deadline
+    window._on_stop_confirmation_tick()
+
+    assert [process_id for process_id, _identity in termination_calls] == [1234]
+    assert window._stop_termination_requested
+    assert window._bridge_stop_confirmation.active
     window.close()
 
 

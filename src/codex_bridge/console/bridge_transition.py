@@ -30,6 +30,7 @@ class BridgeTransitionCoordinator:
         self._pending_action: Literal["stop", "restart"] | None = None
         self._restart_tunnel_was_running = False
         self._control_request_pending = False
+        self._shutdown_acknowledged = False
 
     @property
     def pending_action(self) -> Literal["stop", "restart"] | None:
@@ -43,12 +44,17 @@ class BridgeTransitionCoordinator:
     def control_request_pending(self) -> bool:
         return self._control_request_pending
 
+    @property
+    def shutdown_acknowledged(self) -> bool:
+        return self._shutdown_acknowledged
+
     def begin_transition(
         self,
         action: Literal["stop", "restart"],
         *,
         tunnel_running: bool,
     ) -> None:
+        self._shutdown_acknowledged = False
         self._pending_action = action
         self._restart_tunnel_was_running = tunnel_running
         self._on_transition_started(action)
@@ -77,33 +83,42 @@ class BridgeTransitionCoordinator:
             or context.stop_confirmation_active
         ):
             return
-        token = context.control_token
-        if token is None:
-            self._on_request_failure()
-            return
         self._control_request_pending = True
-        if not self._post_shutdown(token):
-            self._control_request_pending = False
-            self._on_request_failure()
+        accepted = False
+        if context.control_token is not None:
+            try:
+                accepted = self._post_shutdown(context.control_token)
+            except Exception:
+                accepted = False
+        if not accepted and self._control_request_pending:
+            try:
+                self._on_request_failure()
+            finally:
+                self._control_request_pending = False
 
     def acknowledge_shutdown_success(self) -> bool:
         if not self._control_request_pending:
             return False
         self._control_request_pending = False
+        self._shutdown_acknowledged = True
         return True
 
     def mark_shutdown_failed(self) -> bool:
         if not self._control_request_pending:
             return False
         self._control_request_pending = False
+        self._shutdown_acknowledged = False
         return True
 
     def clear_pending_action(self) -> None:
         self._pending_action = None
+        self._shutdown_acknowledged = False
 
     def reset_for_launch(self) -> None:
         self._pending_action = None
         self._restart_tunnel_was_running = False
+        self._control_request_pending = False
+        self._shutdown_acknowledged = False
 
     def clear_restart_flag(self) -> None:
         self._restart_tunnel_was_running = False

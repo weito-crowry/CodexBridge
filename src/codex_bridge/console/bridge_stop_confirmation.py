@@ -34,6 +34,10 @@ class BridgeStopConfirmationCoordinator:
         self._active = False
         self._health_unavailable = False
         self._status_unavailable = False
+        self._health_ready = False
+        self._status_ready = False
+        self._health_observed = False
+        self._status_observed = False
         self._deadline = 0.0
 
     @property
@@ -49,6 +53,22 @@ class BridgeStopConfirmationCoordinator:
         return self._status_unavailable
 
     @property
+    def health_ready(self) -> bool:
+        return self._health_ready
+
+    @property
+    def status_ready(self) -> bool:
+        return self._status_ready
+
+    @property
+    def health_observed(self) -> bool:
+        return self._health_observed
+
+    @property
+    def status_observed(self) -> bool:
+        return self._status_observed
+
+    @property
     def deadline(self) -> float:
         return self._deadline
 
@@ -59,22 +79,32 @@ class BridgeStopConfirmationCoordinator:
     def begin(self, *, timeout_seconds: float = _STOP_CONFIRMATION_TIMEOUT_SECONDS) -> None:
         if timeout_seconds <= 0:
             raise ValueError("stop confirmation timeout must be positive")
+        if self._active:
+            return
         self._active = True
         self._health_unavailable = False
         self._status_unavailable = False
+        self._health_ready = False
+        self._status_ready = False
+        self._health_observed = False
+        self._status_observed = False
         self._deadline = self._clock() + timeout_seconds
         self._timer.start()
 
-    def observe_health(self, available: bool) -> None:
+    def observe_health(self, available: bool, *, ready: bool | None = None) -> None:
         if not self._active:
             return
+        self._health_observed = True
         self._health_unavailable = not available
+        self._health_ready = available if ready is None else ready
         self.maybe_finish()
 
-    def observe_status(self, available: bool) -> None:
+    def observe_status(self, available: bool, *, ready: bool | None = None) -> None:
         if not self._active:
             return
+        self._status_observed = True
         self._status_unavailable = not available
+        self._status_ready = available if ready is None else ready
         self.maybe_finish()
 
     def maybe_finish(self) -> None:
@@ -106,8 +136,16 @@ class BridgeStopConfirmationCoordinator:
 
     def cancel(self) -> None:
         self._active = False
+        self._health_ready = False
+        self._status_ready = False
+        self._health_observed = False
+        self._status_observed = False
         self._timer.stop()
 
     def complete(self) -> None:
         self._active = False
+        self._health_ready = False
+        self._status_ready = False
+        self._health_observed = False
+        self._status_observed = False
         self._timer.stop()

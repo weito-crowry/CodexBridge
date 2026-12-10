@@ -199,6 +199,41 @@ def test_mark_shutdown_failed_clears_pending_request() -> None:
     assert not coordinator.control_request_pending
 
 
+def test_synchronous_rejection_invokes_failure_callback_while_request_is_pending() -> None:
+    coordinator, _context, _tunnel, client, _transitions, _failures = make_coordinator()
+    client.accept = False
+    consumed: list[bool] = []
+
+    coordinator._on_request_failure = lambda: consumed.append(coordinator.mark_shutdown_failed())
+    coordinator.begin_transition("restart", tunnel_running=False)
+
+    assert consumed == [True]
+    assert not coordinator.control_request_pending
+    assert not coordinator.shutdown_acknowledged
+
+
+def test_shutdown_request_exception_uses_one_failure_callback() -> None:
+    coordinator, _context, _tunnel, client, _transitions, failures = make_coordinator()
+
+    def raise_request(_token: str) -> bool:
+        raise OSError("request rejected before send")
+
+    coordinator._post_shutdown = raise_request
+    coordinator.begin_transition("stop", tunnel_running=False)
+
+    assert failures == ["failed"]
+    assert not coordinator.control_request_pending
+
+
+def test_shutdown_acknowledgement_is_retained_until_action_completion() -> None:
+    coordinator, _context, _tunnel, _client, _transitions, _failures = make_coordinator()
+    coordinator.request_shutdown()
+
+    assert coordinator.acknowledge_shutdown_success()
+    assert coordinator.shutdown_acknowledged
+    assert not coordinator.acknowledge_shutdown_success()
+
+
 def test_pending_and_restart_flags_can_be_reset_cleared_and_consumed() -> None:
     coordinator, _, _, _, _, _ = make_coordinator()
     coordinator.begin_transition("restart", tunnel_running=True)

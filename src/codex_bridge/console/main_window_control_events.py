@@ -95,7 +95,7 @@ def apply_control_failure(window: MainWindow, key: str, message: str) -> None:
         return
     if not window._bridge_transition_coordinator.mark_shutdown_failed():
         return
-    if window._detached_launch_started and window._managed_bridge_identity is not None:
+    if window._detached_launch_started and window._managed_bridge_runtime_config is not None:
         window._bridge_transition = True
         window._set_runtime_state("recovering")
         window.bottom_status_label.setText(

@@ -10,6 +10,15 @@ from .i18n import tr
 if TYPE_CHECKING:
     from .main_window import MainWindow
 
+_BRIDGE_LIFECYCLE_STATES = frozenset({"starting", "ready", "stopping", "failed", "stopped"})
+
+
+def _observe_lifecycle(window: MainWindow, payload: object) -> str | None:
+    value = payload.get("lifecycle") if isinstance(payload, Mapping) else None
+    state = value if isinstance(value, str) and value in _BRIDGE_LIFECYCLE_STATES else None
+    window._bridge_lifecycle_state = state
+    return state
+
 
 class ApiResultDispatcher:
     def __init__(
@@ -39,14 +48,29 @@ class ApiResultDispatcher:
             return
         if window._bridge_stop_confirmation.active and key in {"health", "bridge-status"}:
             if key == "health":
+                lifecycle = _observe_lifecycle(window, payload)
                 window._health_observed = True
-                window._health_ok = isinstance(payload, Mapping) and payload.get("status") == "ok"
-                window._bridge_stop_confirmation.observe_health(True)
+                window._health_ok = (
+                    isinstance(payload, Mapping)
+                    and payload.get("status") == "ok"
+                    and lifecycle in {None, "ready"}
+                )
+                window._bridge_stop_confirmation.observe_health(True, ready=window._health_ok)
             elif isinstance(payload, Mapping):
+                lifecycle = _observe_lifecycle(window, payload)
+                lifecycle_ready = lifecycle in {None, "ready"}
                 window._status_observed = True
-                window._bridge_ready = payload.get("bridge") in {"ready", "connected"}
-                window._app_server_ready = payload.get("app_server") in {"ready", "connected"}
-                window._bridge_stop_confirmation.observe_status(True)
+                window._bridge_ready = lifecycle_ready and payload.get("bridge") in {
+                    "ready",
+                    "connected",
+                }
+                window._app_server_ready = lifecycle_ready and payload.get("app_server") in {
+                    "ready",
+                    "connected",
+                }
+                window._bridge_stop_confirmation.observe_status(
+                    True, ready=window._bridge_ready and window._app_server_ready
+                )
                 auth_controller = getattr(window, "_account_auth_controller", None)
                 if auth_controller is not None:
                     auth_controller.on_connection_changed(
@@ -55,8 +79,13 @@ class ApiResultDispatcher:
             window._maybe_finish_stop_confirmation()
             return
         if key == "health":
+            lifecycle = _observe_lifecycle(window, payload)
             window._health_observed = True
-            window._health_ok = isinstance(payload, Mapping) and payload.get("status") == "ok"
+            window._health_ok = (
+                isinstance(payload, Mapping)
+                and payload.get("status") == "ok"
+                and lifecycle in {None, "ready"}
+            )
             if window._health_ok:
                 window.bottom_status_label.setText(tr("Bridge reachable"))
             window._apply_runtime_observation()
@@ -67,10 +96,15 @@ class ApiResultDispatcher:
             window._status_observed = True
             was_ready = window._bridge_ready and window._app_server_ready
             if isinstance(payload, Mapping):
+                lifecycle = _observe_lifecycle(window, payload)
+                lifecycle_ready = lifecycle in {None, "ready"}
                 bridge = payload.get("bridge")
                 app_server = payload.get("app_server")
-                window._bridge_ready = bridge in {"ready", "connected"}
-                window._app_server_ready = app_server in {"ready", "connected"}
+                window._bridge_ready = lifecycle_ready and bridge in {"ready", "connected"}
+                window._app_server_ready = lifecycle_ready and app_server in {
+                    "ready",
+                    "connected",
+                }
                 window.bridge_status_label.setText(
                     tr("Bridge: connected") if window._bridge_ready else tr("Bridge: disconnected")
                 )

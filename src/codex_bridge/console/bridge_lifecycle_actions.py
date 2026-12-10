@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from ..observability import get_observer
 from ..workflows.process_identity import get_process_identity, terminate_process_if_identity
 from .bridge_process_recovery import (
+    BridgeRuntimeConfig,
     EndpointListenerObservation,
     ListenerState,
     ManagedBridgeIdentity,
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 
 _STOP_GRACE_MULTIPLIER = 15
 _STOP_GRACE_MARGIN_SECONDS = 10.0
+_DEFAULT_SHUTDOWN_GRACE_SECONDS = 3.0
 
 
 class BridgeLifecycleController:
@@ -113,6 +115,7 @@ class BridgeLifecycleController:
             return
         window._launch_generation += 1
         advance_bridge_generation(window)
+        window._managed_bridge_runtime_config = runtime_config
         control_token = self._generate_control_token()
         window._control_token = control_token
         window._launch_in_progress = True
@@ -138,6 +141,7 @@ class BridgeLifecycleController:
             window._control_token = None
             window._detached_process_creation_time_100ns = None
             window._managed_bridge_identity = None
+            window._managed_bridge_runtime_config = None
             window._bridge_transition = False
             window._set_runtime_state("launch_failed")
             window.bottom_status_label.setText(tr("Bridge launch failed"))
@@ -148,6 +152,7 @@ class BridgeLifecycleController:
             window._control_token = None
             window._detached_process_creation_time_100ns = None
             window._managed_bridge_identity = None
+            window._managed_bridge_runtime_config = None
             window._bridge_transition = False
             window._set_runtime_state("launch_failed")
             window.bottom_status_label.setText(tr("Bridge launch failed"))
@@ -179,9 +184,14 @@ class BridgeLifecycleController:
             "bridge.launch.identity_recorded",
             reason="console_launch",
             identity=window._managed_bridge_identity,
+            runtime_config=runtime_config,
+            launch_generation=window._launch_generation,
             recovery_state=(
-                "managed" if window._managed_bridge_identity is not None else "identity_unknown"
+                "managed"
+                if window._managed_bridge_identity is not None and creation_time is not None
+                else "identity_unknown"
             ),
+            error_category=(None if creation_time is not None else "process_identity_unavailable"),
             relaunch_result="started",
         )
         window._bridge_readiness.begin(window._launch_generation)
@@ -241,6 +251,7 @@ class BridgeLifecycleController:
         window._detached_pid = None
         window._detached_process_creation_time_100ns = None
         window._managed_bridge_identity = None
+        window._managed_bridge_runtime_config = None
         window._control_token = None
         window._bridge_runtime_observer.reset_loss_count()
         window.bridge_status_label.setText(tr("Bridge: disconnected"))
@@ -316,6 +327,8 @@ class BridgeLifecycleController:
             "bridge.recovery.failed",
             reason="shutdown_timeout",
             identity=window._managed_bridge_identity,
+            runtime_config=window._managed_bridge_runtime_config,
+            launch_generation=window._launch_generation,
             listeners=window._last_bridge_listener_observations,
             recovery_state=failure_state,
             kill_result=("requested" if window._stop_termination_requested else None),
@@ -327,6 +340,9 @@ class BridgeLifecycleController:
         window._stop_outcome_uncertain = True
         window._health_observed = False
         window._status_observed = False
+        window._health_ok = False
+        window._bridge_ready = False
+        window._app_server_ready = False
         window._set_runtime_state(failure_state)
         if failure_state == "port_conflict":
             window.bottom_status_label.setText(
@@ -345,17 +361,45 @@ class BridgeLifecycleController:
 
     def stop_confirmation_timeout(self) -> float:
         identity = self._window._managed_bridge_identity
-        if identity is None:
-            return 10.0
-        return (
-            _STOP_GRACE_MULTIPLIER * identity.runtime_config.shutdown_grace_seconds
-            + _STOP_GRACE_MARGIN_SECONDS
+        runtime_config = (
+            identity.runtime_config
+            if identity is not None
+            else self._window._managed_bridge_runtime_config
         )
+        grace_seconds = (
+            _DEFAULT_SHUTDOWN_GRACE_SECONDS
+            if runtime_config is None
+            else runtime_config.shutdown_grace_seconds
+        )
+        return _STOP_GRACE_MULTIPLIER * grace_seconds + _STOP_GRACE_MARGIN_SECONDS
 
     def poll_managed_stop(self, deadline_reached: bool) -> bool:
         window = self._window
         identity = window._managed_bridge_identity
         if identity is None:
+            runtime_config = window._managed_bridge_runtime_config
+            if runtime_config is None:
+                return False
+            listeners = observe_endpoint_listeners(runtime_config.endpoints, managed_pid=None)
+            window._last_bridge_listener_observations = listeners
+            if not deadline_reached:
+                return False
+            ports_free = all(item.state is ListenerState.FREE for item in listeners)
+            recovery_state = "recovery_failed" if ports_free else "port_conflict"
+            window._bridge_recovery_failure_state = recovery_state
+            self._record_recovery(
+                "bridge.recovery.failed" if ports_free else "bridge.recovery.port_conflict",
+                reason=(
+                    "identity_unavailable_ports_free"
+                    if ports_free
+                    else "identity_unavailable_listener_present"
+                ),
+                runtime_config=runtime_config,
+                launch_generation=window._launch_generation,
+                listeners=listeners,
+                recovery_state=recovery_state,
+                port_release=ports_free,
+            )
             return False
         process_state = observe_managed_process(identity, process_reader=get_process_identity)
         managed_pid = identity.pid if process_state is ProcessState.ACTIVE else None
@@ -408,6 +452,19 @@ class BridgeLifecycleController:
                 kill_result="exit_or_port_release_timeout",
             )
             return False
+        if process_state is ProcessState.UNKNOWN:
+            window._bridge_recovery_failure_state = "recovery_failed"
+            self._record_recovery(
+                "bridge.recovery.failed",
+                reason="process_identity_unavailable",
+                identity=identity,
+                runtime_config=identity.runtime_config,
+                launch_generation=identity.generation,
+                listeners=listeners,
+                recovery_state="recovery_failed",
+                port_release=all(item.state is ListenerState.FREE for item in listeners),
+            )
+            return False
         if any(item.state not in {ListenerState.FREE, ListenerState.OWNED} for item in listeners):
             window._bridge_recovery_failure_state = "port_conflict"
             self._record_recovery(
@@ -419,14 +476,13 @@ class BridgeLifecycleController:
             )
             return False
         if (
-            process_state
-            in {ProcessState.REUSED, ProcessState.IDENTITY_MISMATCH, ProcessState.UNKNOWN}
-            or not window._bridge_stop_confirmation.health_unavailable
-            or not window._bridge_stop_confirmation.status_unavailable
+            process_state in {ProcessState.REUSED, ProcessState.IDENTITY_MISMATCH}
+            or not window._bridge_stop_confirmation.health_observed
+            or not window._bridge_stop_confirmation.status_observed
+            or window._bridge_stop_confirmation.health_ready
+            or window._bridge_stop_confirmation.status_ready
         ):
-            window._bridge_recovery_failure_state = (
-                "recovery_failed" if process_state is ProcessState.UNKNOWN else "stop_timed_out"
-            )
+            window._bridge_recovery_failure_state = "stop_timed_out"
             return False
         if identity.creation_time_100ns is None:
             window._bridge_recovery_failure_state = "recovery_failed"
@@ -434,6 +490,8 @@ class BridgeLifecycleController:
                 "bridge.recovery.failed",
                 reason="process_identity_unavailable",
                 identity=identity,
+                runtime_config=identity.runtime_config,
+                launch_generation=identity.generation,
                 listeners=listeners,
                 recovery_state="recovery_failed",
             )
@@ -540,6 +598,7 @@ class BridgeLifecycleController:
         window._detached_pid = None
         window._detached_process_creation_time_100ns = None
         window._managed_bridge_identity = None
+        window._managed_bridge_runtime_config = None
         window._last_bridge_listener_observations = ()
         window._stop_termination_requested = False
         window._bridge_recovery_failure_state = None
@@ -584,6 +643,7 @@ class BridgeLifecycleController:
         window._detached_pid = None
         window._detached_process_creation_time_100ns = None
         window._managed_bridge_identity = None
+        window._managed_bridge_runtime_config = None
         window._bridge_recovery_failure_state = (
             "port_conflict" if reason == "port_not_free" else "recovery_failed"
         )
@@ -674,6 +734,8 @@ class BridgeLifecycleController:
         *,
         reason: str,
         identity: ManagedBridgeIdentity | None = None,
+        runtime_config: BridgeRuntimeConfig | None = None,
+        launch_generation: int | None = None,
         listeners: tuple[EndpointListenerObservation, ...] = (),
         recovery_state: str,
         error_category: str | None = None,
@@ -685,7 +747,7 @@ class BridgeLifecycleController:
             record = getattr(get_observer(), "bridge_recovery_observation", None)
             if not callable(record):
                 return
-            runtime_config = None if identity is None else identity.runtime_config
+            runtime_config = identity.runtime_config if identity is not None else runtime_config
             mcp = next((item for item in listeners if item.endpoint.name == "mcp"), None)
             ui = next((item for item in listeners if item.endpoint.name == "ui"), None)
             record(
@@ -693,7 +755,9 @@ class BridgeLifecycleController:
                 reason=reason,
                 bridge_pid=None if identity is None else identity.pid,
                 creation_time_100ns=None if identity is None else identity.creation_time_100ns,
-                launch_generation=None if identity is None else identity.generation,
+                launch_generation=(
+                    identity.generation if identity is not None else launch_generation
+                ),
                 mcp_host=None if runtime_config is None else runtime_config.endpoints[0].host,
                 mcp_port=None if runtime_config is None else runtime_config.endpoints[0].port,
                 ui_host=None if runtime_config is None else runtime_config.endpoints[1].host,

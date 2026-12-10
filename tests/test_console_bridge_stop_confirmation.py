@@ -40,19 +40,19 @@ def _coordinator() -> tuple[BridgeStopConfirmationCoordinator, FakeTimer, FakeCl
     return coordinator, timer, clock, events
 
 
-def test_begin_sets_configured_deadline_and_resets_observations() -> None:
+def test_duplicate_begin_keeps_original_deadline_and_observations() -> None:
     coordinator, timer, clock, _events = _coordinator()
 
     coordinator.begin(timeout_seconds=15.0)
     coordinator.observe_health(False)
     clock.now = 25.0
-    coordinator.begin()
+    coordinator.begin(timeout_seconds=2.0)
 
     assert coordinator.active
     assert coordinator.deadline == 35.0
-    assert not coordinator.health_unavailable
+    assert coordinator.health_unavailable
     assert not coordinator.status_unavailable
-    assert timer.starts == 2
+    assert timer.starts == 1
     assert timer.running
 
 

@@ -1441,14 +1441,42 @@ def test_codex_continue_description_explains_new_turn_on_existing_thread(tmp_pat
 async def test_lifespan_starts_and_shutdowns_one_runtime(tmp_path) -> None:
     runtime = FakeRuntime()
     app = create_app(config(tmp_path), runtime_factory=lambda _: runtime)
+    lifecycle_state = app.state.bridge_lifecycle
+    assert lifecycle_state.state == "stopped"
 
     async with app.router.lifespan_context(app):
         assert runtime.start_count == 1
         assert app.state.bridge is runtime.bridge
         assert app.state.lifespan_state == "ready"
+        assert lifecycle_state.state == "ready"
     assert runtime.shutdown_count == 1
     assert app.state.lifespan_state == "stopped"
+    assert lifecycle_state.state == "stopped"
     assert app.state.lifespan_failure is None
+
+
+@pytest.mark.asyncio
+async def test_create_app_shares_its_lifecycle_state_with_runtime_builder(
+    tmp_path, monkeypatch
+) -> None:
+    runtime = FakeRuntime()
+    received: list[object] = []
+
+    def fake_build_runtime(_config, *, shutdown_callback, lifecycle_state):
+        del shutdown_callback
+        received.append(lifecycle_state)
+        return runtime
+
+    monkeypatch.setattr(server_module, "build_runtime", fake_build_runtime)
+    app = create_app(config(tmp_path))
+
+    async with app.router.lifespan_context(app):
+        assert received == [app.state.bridge_lifecycle]
+        assert app.state.bridge_lifecycle.state == "ready"
+        assert app.state.lifespan_state == "ready"
+
+    assert app.state.bridge_lifecycle.state == "stopped"
+    assert app.state.lifespan_state == "stopped"
 
 
 @pytest.mark.asyncio
@@ -1576,6 +1604,7 @@ async def test_lifespan_attempts_later_cleanup_stages_after_failures(tmp_path) -
     assert app.state.runtime is None
     assert app.state.bridge is None
     assert app.state.lifespan_failure == ("shutdown", "ValueError")
+    assert app.state.bridge_lifecycle.state == "failed"
 
 
 @pytest.mark.asyncio
@@ -1699,6 +1728,7 @@ def test_build_runtime_passes_shutdown_callback_to_ui_app(tmp_path, monkeypatch)
         captured.append(
             {
                 "shutdown_callback": kwargs.get("shutdown_callback"),
+                "lifecycle_state": kwargs.get("lifecycle_state"),
                 "workflow_service": kwargs.get("workflow_service"),
                 "workflow_definitions": kwargs.get("workflow_definitions"),
             }
@@ -1710,13 +1740,16 @@ def test_build_runtime_passes_shutdown_callback_to_ui_app(tmp_path, monkeypatch)
     def callback() -> None:
         pass
 
+    lifecycle_state = server_module.BridgeLifecycleState()
     runtime = build_runtime(
         config(tmp_path),
         shutdown_callback=callback,
+        lifecycle_state=lifecycle_state,
         final_answer_database_path=tmp_path / "runtime-final-answers.sqlite3",
     )
 
     assert captured[0]["shutdown_callback"] is callback
+    assert captured[0]["lifecycle_state"] is lifecycle_state
     assert captured[0]["workflow_service"] is runtime.workflow_service
     assert captured[0]["workflow_service"]._worker_manager is runtime.workflow_manager
     assert captured[0]["workflow_definitions"] is runtime.workflow_definitions

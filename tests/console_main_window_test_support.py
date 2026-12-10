@@ -243,8 +243,9 @@ class FakeCodexUpdateProbe:
 
 
 class FakeLauncher:
-    def __init__(self, *, started: bool = True) -> None:
+    def __init__(self, *, started: bool = True, pid: int | None = 1234) -> None:
         self.started = started
+        self.pid = pid
         self.calls: list[tuple[str, int]] = []
         self.control_tokens: list[str] = []
         self.managed_config_paths: list[str | None] = []
@@ -263,7 +264,7 @@ class FakeLauncher:
         self.calls.append((codex_executable, ui_port))
         self.control_tokens.append(control_token)
         self.managed_config_paths.append(managed_config_path)
-        return DetachedLaunchResult(self.started, 1234 if self.started else None)
+        return DetachedLaunchResult(self.started, self.pid if self.started else None)
 
     def close(self) -> None:
         self.closes += 1

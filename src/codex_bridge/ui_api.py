@@ -27,6 +27,7 @@ from .bridge import ApprovalConflictError, Bridge, BridgeError
 from .config import BridgeConfig
 from .history import HistoryValidationError, project_thread_metadata, validate_cursor
 from .jsonrpc import JsonRpcClosedError
+from .lifecycle_state import BridgeLifecycleState
 from .logging_utils import log_event
 from .models import ApprovalDecision, RequestId
 from .paths import PathPolicyError
@@ -324,21 +325,27 @@ def create_ui_app(
     config: BridgeConfig,
     *,
     shutdown_callback: ShutdownCallback | None = None,
+    lifecycle_state: BridgeLifecycleState | None = None,
     workflow_service: WorkflowService | None = None,
     workflow_definitions: WorkflowDefinitionRepository | None = None,
 ) -> Starlette:
     async def healthz(request: Request) -> Response:
-        return JSONResponse({"status": "ok"})
+        if lifecycle_state is None:
+            return JSONResponse({"status": "ok"})
+        state = lifecycle_state.state
+        return JSONResponse({"status": "ok" if state == "ready" else state, "lifecycle": state})
 
     async def status(request: Request) -> Response:
-        return JSONResponse(
-            {
-                "bridge": "ready",
-                "app_server": "ready" if _app_server_ready(bridge) else "failed",
-                "ui_host": "127.0.0.1",
-                "ui_port": config.ui_port,
-            }
-        )
+        state = None if lifecycle_state is None else lifecycle_state.state
+        payload: dict[str, object] = {
+            "bridge": "ready" if state in {None, "ready"} else state,
+            "app_server": "ready" if _app_server_ready(bridge) else "failed",
+            "ui_host": "127.0.0.1",
+            "ui_port": config.ui_port,
+        }
+        if state is not None:
+            payload["lifecycle"] = state
+        return JSONResponse(payload)
 
     async def threads(request: Request) -> Response:
         try:
@@ -592,6 +599,8 @@ def create_ui_app(
             return JSONResponse({"error": "forbidden"}, status_code=403)
 
         assert shutdown_callback is not None
+        if lifecycle_state is not None:
+            lifecycle_state.update("stopping")
         log_event("bridge.control.shutdown.requested", reason="control_api")
 
         async def run_shutdown() -> None:
@@ -696,4 +705,7 @@ def create_ui_app(
     app.state.bridge = bridge
     app.state.activity_store = activity_store
     app.state.config = config
+    if lifecycle_state is not None:
+        app.state.bridge_lifecycle = lifecycle_state
+        lifecycle_state.subscribe(lambda state: setattr(app.state, "lifespan_state", state))
     return app

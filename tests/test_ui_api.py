@@ -13,6 +13,7 @@ from codex_bridge.bridge import ApprovalConflictError
 from codex_bridge.config import BridgeConfig
 from codex_bridge.history import HistoryValidationError
 from codex_bridge.jsonrpc import JsonRpcClosedError, JsonRpcRemoteError
+from codex_bridge.lifecycle_state import BridgeLifecycleState
 from codex_bridge.paths import PathPolicyError
 from codex_bridge.ui_api import create_ui_app
 
@@ -914,6 +915,44 @@ async def test_ui_status_reports_failed_app_server_without_diagnostics(tmp_path)
     }
 
 
+@pytest.mark.asyncio
+async def test_ui_lifecycle_state_keeps_reachable_shutdown_distinct_from_ready(
+    tmp_path,
+) -> None:
+    lifecycle_state = BridgeLifecycleState()
+    lifecycle_state.update("ready")
+    app = create_ui_app(
+        FakeBridge(),
+        ActivityStore(),
+        config(tmp_path),
+        lifecycle_state=lifecycle_state,
+    )
+
+    ready_health = await _route(app, "/healthz").endpoint(_request("/healthz"))
+    lifecycle_state.update("stopping")
+    stopping_health = await _route(app, "/healthz").endpoint(_request("/healthz"))
+    stopping_status = await _route(app, "/ui-api/status").endpoint(_request("/ui-api/status"))
+
+    assert await _json_response(ready_health) == {"status": "ok", "lifecycle": "ready"}
+    assert await _json_response(stopping_health) == {
+        "status": "stopping",
+        "lifecycle": "stopping",
+    }
+    assert await _json_response(stopping_status) == {
+        "bridge": "stopping",
+        "app_server": "ready",
+        "ui_host": "127.0.0.1",
+        "ui_port": 8001,
+        "lifecycle": "stopping",
+    }
+    assert lifecycle_state.state == "stopping"
+    assert lifecycle_state.update("failed")
+    assert not lifecycle_state.update("ready")
+    failed_health = await _route(app, "/healthz").endpoint(_request("/healthz"))
+    assert await _json_response(failed_health) == {"status": "failed", "lifecycle": "failed"}
+    assert app.state.lifespan_state == "failed"
+
+
 def test_ui_app_has_only_read_routes_plus_thread_rename_and_no_mcp_route(tmp_path) -> None:
     app = create_ui_app(FakeBridge(), ActivityStore(), config(tmp_path))
 
@@ -984,7 +1023,15 @@ async def test_control_route_authenticates_and_runs_shutdown_after_response(tmp_
     async def shutdown() -> None:
         calls.append("shutdown")
 
-    app = create_ui_app(FakeBridge(), ActivityStore(), settings, shutdown_callback=shutdown)
+    lifecycle_state = BridgeLifecycleState()
+    lifecycle_state.update("ready")
+    app = create_ui_app(
+        FakeBridge(),
+        ActivityStore(),
+        settings,
+        shutdown_callback=shutdown,
+        lifecycle_state=lifecycle_state,
+    )
     route = _route(app, "/ui-api/control/shutdown")
 
     response = await route.endpoint(
@@ -997,6 +1044,8 @@ async def test_control_route_authenticates_and_runs_shutdown_after_response(tmp_
 
     assert response.status_code == 202
     assert json.loads(response.body) == {"status": "shutdown_requested"}
+    assert lifecycle_state.state == "stopping"
+    assert app.state.lifespan_state == "stopping"
     assert calls == []
     assert response.background is not None
     await response.background()
