@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -441,4 +442,236 @@ async def test_disconnect_keeps_provider_reconnectable_before_next_call() -> Non
     assert FakeSession.instances[0].list_call_count == 2
     assert FakeSession.instances[1].list_call_count == 0
     assert FakeSession.instances[1].calls[0][:2] == ("read_tool", {})
+    await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation_cancels_only_its_remote_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call_started = asyncio.Event()
+    call_cancelled = asyncio.Event()
+
+    async def controlled_call(
+        _session: FakeSession,
+        name: str,
+        arguments: dict[str, Any] | None,
+        **_kwargs: Any,
+    ) -> types.CallToolResult:
+        if name == "blocked":
+            call_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                call_cancelled.set()
+                raise
+        return types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+
+    monkeypatch.setattr(FakeSession, "call_tool", controlled_call)
+    provider = RemoteMcpProvider(
+        settings(),
+        http_client_factory=lambda **kwargs: FakeHttpClient(kwargs["headers"]),
+        transport_factory=fake_transport,
+        client_factory=FakeClient,
+    )
+    await provider.start()
+
+    abandoned = asyncio.create_task(provider.call_tool("blocked", {}))
+    await asyncio.wait_for(call_started.wait(), timeout=2)
+    next_call = asyncio.create_task(provider.call_tool("next", {}))
+    async with asyncio.timeout(2):
+        while provider._owner_queue is None or provider._owner_queue.qsize() != 1:
+            await asyncio.sleep(0)
+    abandoned.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await abandoned
+    await asyncio.wait_for(call_cancelled.wait(), timeout=2)
+
+    result = await asyncio.wait_for(next_call, timeout=2)
+
+    assert result.content[0].text == "ok"
+    assert provider.connected is True
+    assert provider._owner_task is not None and not provider._owner_task.done()
+    await provider.close()
+    assert provider._owner_task is None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_calls_remain_serialized(monkeypatch: pytest.MonkeyPatch) -> None:
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    active_calls = 0
+    max_active_calls = 0
+    call_order: list[str] = []
+
+    async def controlled_call(
+        _session: FakeSession,
+        name: str,
+        _arguments: dict[str, Any] | None,
+        **_kwargs: Any,
+    ) -> types.CallToolResult:
+        nonlocal active_calls, max_active_calls
+        active_calls += 1
+        max_active_calls = max(max_active_calls, active_calls)
+        call_order.append(name)
+        try:
+            if name == "first":
+                first_started.set()
+                await release_first.wait()
+            return types.CallToolResult(content=[types.TextContent(type="text", text=name)])
+        finally:
+            active_calls -= 1
+
+    monkeypatch.setattr(FakeSession, "call_tool", controlled_call)
+    provider = RemoteMcpProvider(
+        settings(),
+        http_client_factory=lambda **kwargs: FakeHttpClient(kwargs["headers"]),
+        transport_factory=fake_transport,
+        client_factory=FakeClient,
+    )
+    await provider.start()
+    first = asyncio.create_task(provider.call_tool("first", {}))
+    await asyncio.wait_for(first_started.wait(), timeout=2)
+    second = asyncio.create_task(provider.call_tool("second", {}))
+    async with asyncio.timeout(2):
+        while provider._owner_queue is None or provider._owner_queue.qsize() != 1:
+            await asyncio.sleep(0)
+    assert call_order == ["first"]
+
+    release_first.set()
+    first_result, second_result = await asyncio.wait_for(asyncio.gather(first, second), timeout=2)
+
+    assert first_result.content[0].text == "first"
+    assert second_result.content[0].text == "second"
+    assert call_order == ["first", "second"]
+    assert max_active_calls == 1
+    await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_owner_failure_resolves_active_and_pending_requests_then_recreates_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call_started = asyncio.Event()
+    call_cancelled = asyncio.Event()
+
+    async def controlled_call(
+        _session: FakeSession,
+        name: str,
+        arguments: dict[str, Any] | None,
+        **_kwargs: Any,
+    ) -> types.CallToolResult:
+        if name == "blocked":
+            call_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                call_cancelled.set()
+                raise
+        return types.CallToolResult(content=[types.TextContent(type="text", text="reconnected")])
+
+    monkeypatch.setattr(FakeSession, "call_tool", controlled_call)
+    provider = RemoteMcpProvider(
+        settings(),
+        http_client_factory=lambda **kwargs: FakeHttpClient(kwargs["headers"]),
+        transport_factory=fake_transport,
+        client_factory=FakeClient,
+    )
+    await provider.start()
+    active = asyncio.create_task(provider.call_tool("blocked", {}))
+    await asyncio.wait_for(call_started.wait(), timeout=2)
+    pending = asyncio.create_task(provider.call_tool("queued", {}))
+    async with asyncio.timeout(2):
+        while provider._owner_queue is None or provider._owner_queue.qsize() != 1:
+            await asyncio.sleep(0)
+    owner = provider._owner_task
+    assert owner is not None
+    owner.cancel()
+
+    with pytest.raises(RemoteMcpError, match="outcome unknown"):
+        await asyncio.wait_for(active, timeout=2)
+    with pytest.raises(RemoteMcpError, match="disconnected"):
+        await asyncio.wait_for(pending, timeout=2)
+    await asyncio.wait_for(call_cancelled.wait(), timeout=2)
+    assert provider.connected is False
+
+    result = await asyncio.wait_for(provider.call_tool("after_owner_failure", {}), timeout=2)
+
+    assert result.content[0].text == "reconnected"
+    assert len(FakeClient.instances) == 2
+    await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_stale_connection_callback_cannot_disconnect_replacement() -> None:
+    provider = RemoteMcpProvider(
+        settings(),
+        http_client_factory=lambda **kwargs: FakeHttpClient(kwargs["headers"]),
+        transport_factory=fake_transport,
+        client_factory=FakeClient,
+    )
+    await provider.start()
+    stale_handler = FakeClient.instances[0].kwargs["message_handler"]
+    await provider.handle_transport_failure(ConnectionError("closed"))
+
+    await provider.call_tool("read_tool", {})
+    await stale_handler(ConnectionError("old connection callback"))
+
+    assert provider.connected is True
+    assert len(FakeClient.instances) == 2
+    await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_close_resolves_pending_calls_and_only_explicit_start_reopens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call_started = asyncio.Event()
+    call_cancelled = asyncio.Event()
+
+    async def controlled_call(
+        _session: FakeSession,
+        name: str,
+        arguments: dict[str, Any] | None,
+        **_kwargs: Any,
+    ) -> types.CallToolResult:
+        if name == "blocked":
+            call_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                call_cancelled.set()
+                raise
+        return types.CallToolResult(content=[types.TextContent(type="text", text="restarted")])
+
+    monkeypatch.setattr(FakeSession, "call_tool", controlled_call)
+    provider = RemoteMcpProvider(
+        settings(),
+        http_client_factory=lambda **kwargs: FakeHttpClient(kwargs["headers"]),
+        transport_factory=fake_transport,
+        client_factory=FakeClient,
+    )
+    await provider.start()
+    active = asyncio.create_task(provider.call_tool("blocked", {}))
+    await asyncio.wait_for(call_started.wait(), timeout=2)
+    pending = asyncio.create_task(provider.call_tool("queued", {}))
+    async with asyncio.timeout(2):
+        while provider._owner_queue is None or provider._owner_queue.qsize() != 1:
+            await asyncio.sleep(0)
+    await asyncio.wait_for(provider.close(), timeout=2)
+
+    with pytest.raises(RemoteMcpError, match="outcome unknown"):
+        await asyncio.wait_for(active, timeout=2)
+    with pytest.raises(RemoteMcpError, match="disconnected"):
+        await asyncio.wait_for(pending, timeout=2)
+    await asyncio.wait_for(call_cancelled.wait(), timeout=2)
+    with pytest.raises(RemoteMcpError, match="disconnected"):
+        await provider.call_tool("must_not_reopen", {})
+
+    await provider.close()
+    await provider.start()
+    result = await provider.call_tool("explicit_restart", {})
+
+    assert result.content[0].text == "restarted"
+    assert len(FakeClient.instances) == 2
     await provider.close()
