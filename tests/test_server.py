@@ -170,6 +170,19 @@ def config(tmp_path) -> BridgeConfig:
     )
 
 
+def test_server_shutdown_budget_replaces_the_manager_grace_slot(tmp_path) -> None:
+    settings = config(tmp_path)
+
+    assert server_module._shutdown_budget(settings) == 44.5
+    assert (
+        server_module._shutdown_budget(
+            replace(settings, shutdown_grace_seconds=7.0),
+            manager_budget_seconds=23.0,
+        )
+        == 79.0
+    )
+
+
 def test_prepare_config_keeps_cli_codex_before_process_environment(tmp_path, monkeypatch) -> None:
     cli_executable = tmp_path / "cli-codex.exe"
     env_executable = tmp_path / "env-codex.exe"
@@ -1916,10 +1929,60 @@ async def test_runtime_shutdown_skips_interrupts_when_workflow_turn_ownership_is
         workflow_manager=StubWorkflowManager(),
     )
 
-    await runtime.shutdown()
+    with pytest.raises(RuntimeError, match="workflow shutdown ownership is incomplete"):
+        await runtime.shutdown()
 
     assert "interrupt" not in calls
     assert calls == ["shutdown", "shutdown"]
+
+
+@pytest.mark.asyncio
+async def test_runtime_manager_stage_uses_manager_shutdown_budget(tmp_path, monkeypatch) -> None:
+    import codex_bridge.server as server_module
+
+    captured: dict[str, float] = {}
+    original = server_module._run_cleanup_stage
+
+    async def record_budget(stage, operation, timeout):
+        if stage == "runtime.workflow_manager":
+            captured[stage] = timeout
+        return await original(stage, operation, timeout)
+
+    monkeypatch.setattr(server_module, "_run_cleanup_stage", record_budget)
+
+    class StubBridge:
+        async def interrupt_active_turns(self, **_kwargs) -> None:
+            return None
+
+        async def drain_final_answer_writes(self, *, close: bool = False) -> None:
+            assert close
+
+    class StubResource:
+        async def shutdown(self, *_args) -> None:
+            return None
+
+    class StubActivityStore:
+        def close_subscriptions(self) -> None:
+            return None
+
+    class StubWorkflowManager:
+        shutdown_budget_seconds = 23.0
+
+        async def shutdown(self):
+            return WorkflowShutdownReport(frozenset(), True)
+
+    runtime = server_module.BridgeRuntime(
+        bridge=StubBridge(),
+        app_server=StubResource(),
+        activity_store=StubActivityStore(),
+        config=replace(config(tmp_path), shutdown_grace_seconds=7.0),
+        ui_server=StubResource(),
+        workflow_manager=StubWorkflowManager(),
+    )
+
+    await runtime.shutdown()
+
+    assert captured == {"runtime.workflow_manager": 23.0}
 
 
 @pytest.mark.asyncio

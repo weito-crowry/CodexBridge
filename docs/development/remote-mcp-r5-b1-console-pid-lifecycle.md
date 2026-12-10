@@ -33,8 +33,9 @@ not established by this phase.
 - Shutdown callbacks consume the pending request exactly once for synchronous rejection, callback
   failure, exception, success, and late duplicate results. Acknowledged shutdown is not canceled by
   stale ready polls. Stop confirmation retains its original deadline when a duplicate begin arrives.
-- The stop budget uses the launch's resolved `shutdown_grace_seconds` as
-  `15 × grace + 10 seconds` even when process identity is unavailable. Without identity, a free-port
+- The stop budget uses the launch's resolved `shutdown_grace_seconds` and the B2-derived manager
+  budget as `14 × grace + manager_budget + 10 seconds`, even when process identity is unavailable.
+  Without identity, a free-port
   observation is logged as port release only; it does not prove that the old process exited, does
   not enable relaunch, and never permits a kill. Recovery remains terminal until an explicit retry
   or verified stop. Existing same-handle identity validation and foreign-process protection remain
@@ -79,6 +80,7 @@ for 204 source files; compileall and `git diff --check` passed. The four listed 
 run separately and failed with the same assertions already recorded for the baseline. The full
 pytest suite was not rerun.
 
-The separate B2 work must identify the Workflow-manager shutdown wait without weakening active
-workflow ownership protection. Neither that wait nor the first trigger of the 2026-12-04 incident
-is claimed as resolved.
+B2 now aligns the Workflow Manager, BridgeRuntime, and Console stop deadlines and bounds the
+read-only ownership scan without weakening active-workflow ownership protection. The exact cause of
+the observed 78.9-second wait and the first trigger of the 2026-12-04 incident remain unconfirmed;
+see the [R5-B2 shutdown record](remote-mcp-r5-b2-workflow-shutdown.md).

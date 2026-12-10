@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from datetime import datetime
 from typing import Any
@@ -9,9 +10,11 @@ logger = logging.getLogger("codex_bridge")
 _SAFE_FIELDS = {
     "catalog_sha256",
     "codex_version",
+    "complete",
     "connection_generation",
     "decision",
     "duration",
+    "budget_seconds",
     "error_category",
     "error_type",
     "exposed_remote_tool_count",
@@ -25,17 +28,22 @@ _SAFE_FIELDS = {
     "provider",
     "reconnect",
     "process_alive",
+    "owned_turn_count",
+    "run_count",
     "process_id",
     "reason",
     "request_id",
     "serialized_schema_bytes",
     "state",
+    "thread_alive",
+    "timed_out",
     "target_id",
     "thread_id",
     "tool_name",
     "total_tool_count",
     "turn_id",
     "upstream_tool_count",
+    "worker_count",
     "stderr_had_output",
     "stderr_line_count",
 }
@@ -84,6 +92,19 @@ def log_event(event: str, **fields: Any) -> None:
         if key == "outcome" and value not in _SAFE_REMOTE_OUTCOMES:
             continue
         if key == "reconnect" and not isinstance(value, bool):
+            continue
+        if key in {"complete", "thread_alive", "timed_out"} and not isinstance(value, bool):
+            continue
+        if key in {"worker_count", "run_count", "owned_turn_count"} and (
+            isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2_147_483_647
+        ):
+            continue
+        if key == "budget_seconds" and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
             continue
         if key in {"process_alive", "stderr_had_output"} and not isinstance(value, bool):
             continue

@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 from ..observability import get_observer
+from ..shutdown_budget import console_stop_confirmation_budget, workflow_manager_shutdown_budget
 from ..workflows.process_identity import get_process_identity, terminate_process_if_identity
 from .bridge_process_recovery import (
     BridgeRuntimeConfig,
@@ -23,8 +24,6 @@ from .i18n import tr
 if TYPE_CHECKING:
     from .main_window import MainWindow
 
-_STOP_GRACE_MULTIPLIER = 15
-_STOP_GRACE_MARGIN_SECONDS = 10.0
 _DEFAULT_SHUTDOWN_GRACE_SECONDS = 3.0
 
 
@@ -371,7 +370,11 @@ class BridgeLifecycleController:
             if runtime_config is None
             else runtime_config.shutdown_grace_seconds
         )
-        return _STOP_GRACE_MULTIPLIER * grace_seconds + _STOP_GRACE_MARGIN_SECONDS
+        manager_budget = workflow_manager_shutdown_budget(grace_seconds)
+        return console_stop_confirmation_budget(
+            grace_seconds,
+            manager_budget_seconds=manager_budget.total_seconds,
+        )
 
     def poll_managed_stop(self, deadline_reached: bool) -> bool:
         window = self._window

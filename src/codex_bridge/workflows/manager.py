@@ -7,14 +7,24 @@ import os
 import re
 import sqlite3
 import sys
+import threading
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
+from ..logging_utils import log_event
 from ..paths import AllowedPathPolicy, PathPolicyError
 from ..runtime_mode import WORKFLOW_WORKER_FLAG
+from ..shutdown_budget import (
+    DEFAULT_GRACEFUL_WORKER_SHUTDOWN_SECONDS,
+    LIFECYCLE_SYNC_DRAIN_SECONDS,
+    LIFECYCLE_WRITE_DRAIN_SECONDS,
+    WorkflowManagerShutdownBudget,
+    workflow_manager_shutdown_budget,
+)
 from .agent_ledger import AgentInvocationLedger
 from .agent_runtime import (
     build_codex_agent_runtime,
@@ -44,8 +54,6 @@ from .task_tree import (
 
 WorkerMode = Literal["start", "recover"]
 _RUN_ID_RE = re.compile(r"^run-[0-9a-f]{32}$")
-_LIFECYCLE_SYNC_DRAIN_SECONDS = 1.0
-_LIFECYCLE_WRITE_DRAIN_SECONDS = 10.5
 _LOGGER = logging.getLogger(__name__)
 _WORKFLOW_DEPENDENCIES = ("dbos", "jq", "jsonschema", "yaml")
 _CHILD_ENVIRONMENT_KEYS = (
@@ -124,6 +132,37 @@ class _ManagedWorker:
     shutdown_requested: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _ShutdownRunSnapshot:
+    run_dir: Path
+    live: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _ShutdownOwnershipSnapshot:
+    state_root: Path
+    allowed_roots: tuple[str, ...]
+    runs: tuple[_ShutdownRunSnapshot, ...]
+    worker_shutdown_complete: bool
+    lifecycle_sync_drained: bool
+
+
+class _ShutdownScanProgress:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._owned_turns: set[tuple[str, str]] = set()
+        self._run_count = 0
+
+    def publish(self, owned_turns: set[tuple[str, str]], *, run_count: int) -> None:
+        with self._lock:
+            self._owned_turns.update(owned_turns)
+            self._run_count = max(self._run_count, run_count)
+
+    def snapshot(self) -> tuple[frozenset[tuple[str, str]], int]:
+        with self._lock:
+            return frozenset(self._owned_turns), self._run_count
+
+
 @dataclass(slots=True)
 class WorkflowWorkerHandle:
     _manager: WorkflowWorkerManager = field(repr=False)
@@ -160,14 +199,17 @@ class WorkflowWorkerManager:
         control_token: str | None = None,
         python_executable: str | None = None,
         frozen: bool | None = None,
-        graceful_shutdown_seconds: float = 2.0,
+        graceful_shutdown_seconds: float = DEFAULT_GRACEFUL_WORKER_SHUTDOWN_SECONDS,
+        shutdown_grace_seconds: float = 3.0,
         enable_isolated_strict_runtime: bool = False,
         enable_isolated_strict_codex_jobs: bool = False,
         enable_strict_agent: bool = False,
         enable_strict_child_workflows: bool = False,
     ) -> None:
-        if not 0.05 <= graceful_shutdown_seconds <= 30:
-            raise ValueError("workflow worker shutdown wait must be from 0.05 to 30 seconds")
+        shutdown_budget = workflow_manager_shutdown_budget(
+            shutdown_grace_seconds,
+            graceful_worker_wait_seconds=graceful_shutdown_seconds,
+        )
         self.state_root = (
             Path(state_root or default_workflow_state_root()).expanduser().resolve(strict=False)
         )
@@ -176,6 +218,7 @@ class WorkflowWorkerManager:
         self._python_executable = python_executable or sys.executable
         self._frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
         self._graceful_shutdown_seconds = graceful_shutdown_seconds
+        self._shutdown_budget: WorkflowManagerShutdownBudget = shutdown_budget
         self.enable_isolated_strict_runtime = bool(enable_isolated_strict_runtime)
         self._enable_isolated_strict_codex_jobs = bool(enable_isolated_strict_codex_jobs)
         self.enable_strict_agent = bool(enable_strict_agent)
@@ -272,15 +315,21 @@ class WorkflowWorkerManager:
         if error is not None:
             _LOGGER.warning("workflow worker lifecycle task failed (%s)", type(error).__name__)
 
-    async def _drain_lifecycle_sync_tasks(self) -> bool:
+    async def _drain_lifecycle_sync_tasks(self, *, deadline: float | None = None) -> bool:
         pending = set(self._lifecycle_sync_tasks)
         if not pending:
             return True
-        _done, pending = await asyncio.wait(pending, timeout=_LIFECYCLE_SYNC_DRAIN_SECONDS)
+        initial_timeout = LIFECYCLE_SYNC_DRAIN_SECONDS
+        if deadline is not None:
+            initial_timeout = min(initial_timeout, max(0.0, deadline - time.monotonic()))
+        _done, pending = await asyncio.wait(pending, timeout=initial_timeout)
         for task in pending:
             task.cancel()
         if pending:
-            _done, pending = await asyncio.wait(pending, timeout=_LIFECYCLE_WRITE_DRAIN_SECONDS)
+            write_timeout = LIFECYCLE_WRITE_DRAIN_SECONDS
+            if deadline is not None:
+                write_timeout = min(write_timeout, max(0.0, deadline - time.monotonic()))
+            _done, pending = await asyncio.wait(pending, timeout=write_timeout)
         return not pending
 
     def __repr__(self) -> str:
@@ -699,246 +748,361 @@ class WorkflowWorkerManager:
             launch_id=record.launch_id,
         )
 
+    @property
+    def shutdown_budget_seconds(self) -> float:
+        return self._shutdown_budget.total_seconds
+
     async def shutdown(self) -> WorkflowShutdownReport:
-        async with self._lifecycle_lock:
-            if self._shutdown_report is not None:
-                return self._shutdown_report
-            if self._shutdown_task is None:
-                self._accepting = False
-                records = tuple(self._records.values())
-                running = tuple(record for record in records if record.state == "running")
-                self._shutdown_task = asyncio.create_task(self._finish_shutdown(running, records))
-            shutdown_task = self._shutdown_task
-        return await asyncio.shield(shutdown_task)
+        if self._shutdown_report is not None:
+            return self._shutdown_report
+        if self._shutdown_task is None:
+            self._accepting = False
+            task = asyncio.create_task(self._finish_shutdown_coordinated())
+            task.add_done_callback(self._consume_shutdown_task)
+            self._shutdown_task = task
+        return await asyncio.shield(self._shutdown_task)
+
+    async def _finish_shutdown_coordinated(self) -> WorkflowShutdownReport:
+        started = time.monotonic()
+        deadline = started + self._shutdown_budget.total_seconds
+        lock_started = time.monotonic()
+        try:
+            await asyncio.wait_for(
+                self._lifecycle_lock.acquire(),
+                timeout=max(0.0, deadline - time.monotonic()),
+            )
+        except TimeoutError:
+            self._shutdown_report = WorkflowShutdownReport(
+                frozenset(), False, ("workflow lifecycle lock acquisition timed out",)
+            )
+            _log_shutdown_stage(
+                "lifecycle_lock",
+                duration=time.monotonic() - lock_started,
+                budget_seconds=self._shutdown_budget.total_seconds,
+                complete=False,
+                timed_out=True,
+                error_category="TimeoutError",
+            )
+            return self._shutdown_report
+        try:
+            records = tuple(self._records.values())
+            running = tuple(record for record in records if record.state == "running")
+        finally:
+            self._lifecycle_lock.release()
+        _log_shutdown_stage(
+            "lifecycle_lock",
+            duration=time.monotonic() - lock_started,
+            budget_seconds=self._shutdown_budget.total_seconds,
+            complete=True,
+        )
+        try:
+            return await self._finish_shutdown(
+                running,
+                records,
+                started_at=started,
+                deadline=deadline,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self._shutdown_report = WorkflowShutdownReport(
+                frozenset(), False, ("workflow manager shutdown failed",)
+            )
+            _log_shutdown_stage(
+                "manager",
+                duration=time.monotonic() - started,
+                budget_seconds=self._shutdown_budget.total_seconds,
+                complete=False,
+                timed_out=time.monotonic() >= deadline,
+                error_category=type(error).__name__,
+            )
+            return self._shutdown_report
+
+    @staticmethod
+    def _consume_shutdown_task(task: asyncio.Task[WorkflowShutdownReport]) -> None:
+        if task.cancelled():
+            return
+        try:
+            error = task.exception()
+        except asyncio.CancelledError:
+            return
+        if error is not None:
+            _LOGGER.error("workflow shutdown task failed (%s)", type(error).__name__)
 
     async def _finish_shutdown(
         self,
         running: tuple[_ManagedWorker, ...],
         records: tuple[_ManagedWorker, ...],
+        *,
+        started_at: float,
+        deadline: float,
     ) -> WorkflowShutdownReport:
-        for record in running:
-            record.shutdown_requested = True
+        budget = self._shutdown_budget
+        pre_scan_deadline = started_at + budget.pre_scan_seconds
+        lifecycle_event_failures = 0
+        _log_shutdown_stage(
+            "begin",
+            duration=0.0,
+            budget_seconds=budget.total_seconds,
+            complete=True,
+            worker_count=len(running),
+        )
+
+        def append_event(record: _ManagedWorker, event: str, **fields: object) -> None:
+            nonlocal lifecycle_event_failures
             try:
-                _write_shutdown_signal(record.shutdown_file)
-            except OSError as error:
-                record.error = "workflow worker shutdown signal could not be written"
                 append_lifecycle_event(
                     record.run_dir,
                     source="bridge",
-                    event="shutdown_signal_failed",
+                    event=event,
                     run_id=record.run_dir.name,
                     workflow_id=record.workflow_id,
                     launch_id=record.launch_id,
                     mode=record.mode,
+                    **fields,
+                )
+            except Exception as error:
+                lifecycle_event_failures += 1
+                _LOGGER.warning("workflow lifecycle event write failed (%s)", type(error).__name__)
+
+        signal_started = time.monotonic()
+        signal_failures = 0
+        for index, record in enumerate(running):
+            if time.monotonic() >= pre_scan_deadline:
+                signal_failures += len(running) - index
+                break
+            record.shutdown_requested = True
+            try:
+                _write_shutdown_signal(record.shutdown_file)
+            except OSError as error:
+                signal_failures += 1
+                record.error = "workflow worker shutdown signal could not be written"
+                append_event(
+                    record,
+                    "shutdown_signal_failed",
                     pid=None if record.process is None else record.process.pid,
                     reason_code="shutdown_signal_write_failed",
                     exception_class=type(error).__name__,
                 )
             else:
-                append_lifecycle_event(
-                    record.run_dir,
-                    source="bridge",
-                    event="shutdown_signal_requested",
-                    run_id=record.run_dir.name,
-                    workflow_id=record.workflow_id,
-                    launch_id=record.launch_id,
-                    mode=record.mode,
+                append_event(
+                    record,
+                    "shutdown_signal_requested",
                     pid=None if record.process is None else record.process.pid,
                 )
+        _log_shutdown_stage(
+            "worker_signal",
+            duration=time.monotonic() - signal_started,
+            budget_seconds=max(0.0, pre_scan_deadline - signal_started),
+            complete=signal_failures == 0,
+            timed_out=time.monotonic() >= pre_scan_deadline,
+            worker_count=len(running),
+            error_category="OSError" if signal_failures else None,
+        )
 
         tasks = [record.exit_task for record in running if record.exit_task is not None]
-        pending = await _wait_tasks(tasks, self._graceful_shutdown_seconds)
+        graceful_started = time.monotonic()
+        graceful_timeout = min(
+            budget.graceful_worker_wait_seconds,
+            max(0.0, pre_scan_deadline - graceful_started),
+        )
+        pending = await _wait_tasks(tasks, graceful_timeout)
+        _log_shutdown_stage(
+            "worker_graceful_wait",
+            duration=time.monotonic() - graceful_started,
+            budget_seconds=graceful_timeout,
+            complete=not pending,
+            timed_out=bool(pending),
+            worker_count=len(tasks),
+        )
+
+        terminate_started = time.monotonic()
+        terminate_failures = 0
         for record in running:
             if record.exit_task not in pending or record.process is None:
                 continue
-            append_lifecycle_event(
-                record.run_dir,
-                source="bridge",
-                event="worker_terminate_requested",
-                run_id=record.run_dir.name,
-                workflow_id=record.workflow_id,
-                launch_id=record.launch_id,
-                mode=record.mode,
-                pid=record.process.pid,
-            )
+            if time.monotonic() >= pre_scan_deadline:
+                break
+            append_event(record, "worker_terminate_requested", pid=record.process.pid)
             try:
                 record.process.terminate()
             except ProcessLookupError as error:
-                append_lifecycle_event(
-                    record.run_dir,
-                    source="bridge",
-                    event="worker_terminate_failed",
-                    run_id=record.run_dir.name,
-                    workflow_id=record.workflow_id,
-                    launch_id=record.launch_id,
-                    mode=record.mode,
+                terminate_failures += 1
+                append_event(
+                    record,
+                    "worker_terminate_failed",
                     pid=record.process.pid,
                     reason_code="process_already_exited",
                     exception_class=type(error).__name__,
                 )
             except Exception as error:
-                append_lifecycle_event(
-                    record.run_dir,
-                    source="bridge",
-                    event="worker_terminate_failed",
-                    run_id=record.run_dir.name,
-                    workflow_id=record.workflow_id,
-                    launch_id=record.launch_id,
-                    mode=record.mode,
+                terminate_failures += 1
+                append_event(
+                    record,
+                    "worker_terminate_failed",
                     pid=record.process.pid,
                     reason_code="terminate_failed",
                     exception_class=type(error).__name__,
                 )
-                raise
-        pending = await _wait_tasks(pending, min(1.0, self._graceful_shutdown_seconds))
+        terminate_wait = min(
+            budget.terminate_wait_seconds,
+            max(0.0, pre_scan_deadline - time.monotonic()),
+        )
+        pending = await _wait_tasks(pending, terminate_wait)
+        _log_shutdown_stage(
+            "worker_terminate",
+            duration=time.monotonic() - terminate_started,
+            budget_seconds=terminate_wait,
+            complete=not pending and terminate_failures == 0,
+            timed_out=bool(pending),
+            worker_count=len(tasks),
+            error_category="ProcessError" if terminate_failures else None,
+        )
+
+        kill_started = time.monotonic()
+        kill_failures = 0
         for record in running:
             if record.exit_task not in pending or record.process is None:
                 continue
-            append_lifecycle_event(
-                record.run_dir,
-                source="bridge",
-                event="worker_kill_requested",
-                run_id=record.run_dir.name,
-                workflow_id=record.workflow_id,
-                launch_id=record.launch_id,
-                mode=record.mode,
-                pid=record.process.pid,
-            )
+            if time.monotonic() >= pre_scan_deadline:
+                break
+            append_event(record, "worker_kill_requested", pid=record.process.pid)
             try:
                 record.process.kill()
             except ProcessLookupError as error:
-                append_lifecycle_event(
-                    record.run_dir,
-                    source="bridge",
-                    event="worker_kill_failed",
-                    run_id=record.run_dir.name,
-                    workflow_id=record.workflow_id,
-                    launch_id=record.launch_id,
-                    mode=record.mode,
+                kill_failures += 1
+                append_event(
+                    record,
+                    "worker_kill_failed",
                     pid=record.process.pid,
                     reason_code="process_already_exited",
                     exception_class=type(error).__name__,
                 )
             except Exception as error:
-                append_lifecycle_event(
-                    record.run_dir,
-                    source="bridge",
-                    event="worker_kill_failed",
-                    run_id=record.run_dir.name,
-                    workflow_id=record.workflow_id,
-                    launch_id=record.launch_id,
-                    mode=record.mode,
+                kill_failures += 1
+                append_event(
+                    record,
+                    "worker_kill_failed",
                     pid=record.process.pid,
                     reason_code="kill_failed",
                     exception_class=type(error).__name__,
                 )
-                raise
-        pending = await _wait_tasks(pending, 1.0)
+        kill_wait = min(
+            budget.kill_wait_seconds,
+            max(0.0, pre_scan_deadline - time.monotonic()),
+        )
+        pending = await _wait_tasks(pending, kill_wait)
+        _log_shutdown_stage(
+            "worker_kill",
+            duration=time.monotonic() - kill_started,
+            budget_seconds=kill_wait,
+            complete=not pending and kill_failures == 0,
+            timed_out=bool(pending),
+            worker_count=len(tasks),
+            error_category="ProcessError" if kill_failures else None,
+        )
+
+        worker_shutdown_complete = not pending
+        worker_errors: list[str] = []
+        if pending:
+            worker_errors.append("workflow workers did not stop")
         for record in running:
             if record.exit_task in pending:
                 record.state = "shutdown_failed"
                 record.error = "workflow worker did not exit after terminate and kill"
-                append_lifecycle_event(
-                    record.run_dir,
-                    source="bridge",
-                    event="worker_shutdown_failed",
-                    run_id=record.run_dir.name,
-                    workflow_id=record.workflow_id,
-                    launch_id=record.launch_id,
-                    mode=record.mode,
+                append_event(
+                    record,
+                    "worker_shutdown_failed",
                     pid=None if record.process is None else record.process.pid,
                     reason_code="worker_did_not_exit",
                 )
 
         self._lifecycle_sync_closing = True
-        lifecycle_sync_drained = await self._drain_lifecycle_sync_tasks()
+        lifecycle_drain_started = time.monotonic()
+        lifecycle_drain_budget = min(
+            budget.lifecycle_sync_wait_seconds + budget.lifecycle_write_wait_seconds,
+            max(0.0, pre_scan_deadline - lifecycle_drain_started),
+        )
+        lifecycle_sync_drained = await self._drain_lifecycle_sync_tasks(deadline=pre_scan_deadline)
+        _log_shutdown_stage(
+            "lifecycle_drain",
+            duration=time.monotonic() - lifecycle_drain_started,
+            budget_seconds=lifecycle_drain_budget,
+            complete=lifecycle_sync_drained,
+            timed_out=not lifecycle_sync_drained,
+            worker_count=len(self._lifecycle_sync_tasks),
+        )
 
-        owned_turns: set[tuple[str, str]] = set()
-        ownership_complete = True
-        errors: list[str] = []
-        if not lifecycle_sync_drained:
-            ownership_complete = False
-            errors.append("worker lifecycle sync did not drain")
-        ownership_runs: dict[Path, bool] = {record.run_dir: record.live for record in records}
-        persisted_runs, persisted_complete = _persisted_live_run_directories(
-            self.state_root,
+        snapshot = _ShutdownOwnershipSnapshot(
+            state_root=self.state_root,
             allowed_roots=self.allowed_roots,
+            runs=tuple(_ShutdownRunSnapshot(record.run_dir, record.live) for record in records),
+            worker_shutdown_complete=worker_shutdown_complete,
+            lifecycle_sync_drained=lifecycle_sync_drained,
         )
-        if not persisted_complete:
-            ownership_complete = False
-            errors.append("persisted workflow run list is incomplete")
-        for run_dir in persisted_runs:
-            ownership_runs.setdefault(run_dir, True)
-
-        for run_dir, live in ownership_runs.items():
-            if not live:
-                continue
-            database_path = run_dir / "codex_jobs.sqlite"
-            turns: set[tuple[str, str]]
-            try:
-                persisted_manifest = self._read_manifest(run_dir)
-                if persisted_manifest.get("run_format_version") == 3:
-                    # D6 Agent ownership is inventoried from its verified root/child ledgers below.
-                    # D6 intentionally does not create the legacy codex_jobs.sqlite database.
-                    continue
-                if persisted_manifest.get("run_format_version") == 2:
-                    verification = self._verify_strict_run(run_dir)
-                    pinned = verification._definition
-                    if pinned is None or type(pinned.definition) is not dict:
-                        raise WorkflowManagerError("strict workflow definition is unavailable")
-                    classification = classify_task_tree(pinned.definition, strict_contract=True)
-                    if classification.kind is StrictTaskTreeKind.STRICT_AGENT:
-                        # Agent ownership is read from every reserved strict run below.
-                        continue
-                from .codex_job_adapter import CodexJobAdapter
-
-                if database_path.is_symlink() or not database_path.is_file():
-                    turns, complete = set(), False
-                else:
-                    expected_workflow_id = None
-                    expected_task_identities: tuple[str, ...] | None = None
-                    try:
-                        persisted_manifest = self._read_manifest(run_dir)
-                        if persisted_manifest.get("run_format_version") == 2:
-                            expected_workflow_id = str(persisted_manifest["workflow_id"])
-                            verification = self._verify_strict_run(run_dir)
-                            pinned = verification._definition
-                            if pinned is None or pinned.contract is None:
-                                raise WorkflowManagerError(
-                                    "strict workflow definition is unavailable"
-                                )
-                            from .interpreter import _strict_codex_job_task_identities
-
-                            expected_task_identities = _strict_codex_job_task_identities(
-                                pinned.definition,
-                                verification._normalized_input,
-                                pinned.max_live_codex_jobs,
-                            )
-                    except WorkflowManagerError:
-                        expected_workflow_id = ""
-                    turns, complete = CodexJobAdapter.read_shutdown_ownership(
-                        database_path,
-                        expected_workflow_id=expected_workflow_id,
-                        expected_task_identities=expected_task_identities,
-                    )
-            except Exception:
-                turns, complete = set(), False
-            owned_turns.update(turns)
-            if not complete:
-                ownership_complete = False
-                errors.append("workflow turn ownership is incomplete")
-        agent_turns, agent_complete = _persisted_reserved_strict_agent_turns(
-            self.state_root,
-            allowed_roots=self.allowed_roots,
+        scan_started = time.monotonic()
+        scan_deadline = deadline - budget.margin_seconds
+        scan_timeout = min(
+            budget.ownership_scan_wait_seconds,
+            max(0.0, scan_deadline - scan_started),
         )
-        owned_turns.update(agent_turns)
-        if not agent_complete:
-            ownership_complete = False
-            errors.append("strict Agent turn ownership is incomplete")
-        self._shutdown_report = WorkflowShutdownReport(
-            frozenset(owned_turns), ownership_complete, tuple(dict.fromkeys(errors))
+        if scan_timeout <= 0:
+            scan_errors = list(worker_errors)
+            if not lifecycle_sync_drained:
+                scan_errors.append("worker lifecycle sync did not drain")
+            scan_errors.append("persisted workflow ownership scan timed out")
+            run_count = 0
+            report = WorkflowShutdownReport(
+                frozenset(),
+                False,
+                tuple(dict.fromkeys(scan_errors)),
+            )
+            scan_timed_out = True
+            scan_thread_alive = False
+        else:
+            report, scan_timed_out, scan_thread_alive, run_count = await _run_shutdown_scan_daemon(
+                snapshot,
+                timeout=scan_timeout,
+            )
+        _log_shutdown_stage(
+            "ownership_scan",
+            duration=time.monotonic() - scan_started,
+            budget_seconds=scan_timeout,
+            complete=report.ownership_complete,
+            timed_out=scan_timed_out,
+            worker_count=len(running),
+            run_count=run_count,
+            owned_turn_count=len(report.owned_turns),
+            thread_alive=scan_thread_alive,
+            error_category=(
+                "TimeoutError"
+                if scan_timed_out
+                else "WorkflowOwnershipIncomplete"
+                if not report.ownership_complete
+                else None
+            ),
         )
-        return self._shutdown_report
+        if lifecycle_event_failures:
+            worker_errors.append("workflow lifecycle event persistence failed")
+        if worker_errors:
+            report = WorkflowShutdownReport(
+                report.owned_turns,
+                False,
+                tuple(dict.fromkeys((*report.errors, *worker_errors))),
+            )
+        self._shutdown_report = report
+        _log_shutdown_stage(
+            "complete" if report.ownership_complete else "incomplete",
+            duration=time.monotonic() - started_at,
+            budget_seconds=self._shutdown_budget.total_seconds,
+            complete=report.ownership_complete,
+            timed_out=time.monotonic() >= deadline,
+            worker_count=len(running),
+            run_count=run_count,
+            owned_turn_count=len(report.owned_turns),
+            error_category="WorkflowShutdownIncomplete" if not report.ownership_complete else None,
+        )
+        return report
 
     async def _observe_exit(self, record: _ManagedWorker) -> int:
         process = record.process
@@ -1000,115 +1164,15 @@ class WorkflowWorkerManager:
         *,
         verify_d6: bool = True,
     ) -> dict[str, object]:
-        manifest_path = run_dir / "manifest.json"
-        if manifest_path.is_symlink() or not manifest_path.is_file():
-            raise WorkflowManagerError("workflow run manifest is unavailable")
-        try:
-            manifest_bytes = manifest_path.read_bytes()
-            value = json.loads(
-                manifest_bytes,
-                object_pairs_hook=_unique_json_object,
-            )
-        except (OSError, ValueError):
-            raise WorkflowManagerError("workflow run manifest is invalid") from None
-        if not isinstance(value, dict):
-            raise WorkflowManagerError("workflow run manifest must be an object")
-        if "run_format_version" in value:
-            run_format_version = value.get("run_format_version")
-            if type(run_format_version) is not int or run_format_version not in {2, 3}:
-                raise WorkflowManagerError("workflow run format is unsupported")
-            if run_format_version == 3:
-                try:
-                    from .d6_child_bindings import parse_d6_root_manifest_v3
-
-                    manifest = parse_d6_root_manifest_v3(manifest_bytes)
-                    run_format = classify_readonly(
-                        run_dir.parent,
-                        run_dir.name,
-                        manifest_bytes,
-                        expected_workflow_id=manifest.workflow_id,
-                        expected_request_digest=manifest.request_digest,
-                    )
-                    if run_format is not RunFormatVersion.STRICT_V3:
-                        raise ValueError
-                    if verify_d6:
-                        verified = self._verify_d6_run(
-                            run_dir,
-                            historical_readonly=True,
-                        )
-                        return cast(dict[str, object], verified.context.manifest.to_dict())
-                    return manifest.to_dict()
-                except Exception:
-                    raise WorkflowManagerError("workflow request binding is invalid") from None
-            workflow_id = value.get("workflow_id")
-            request_digest = value.get("request_digest")
-            if type(workflow_id) is not str or type(request_digest) is not str:
-                raise WorkflowManagerError("workflow request binding is invalid")
-            try:
-                verification = verify_strict_reserved_readonly(
-                    run_dir.parent,
-                    run_dir.name,
-                    manifest_bytes,
-                    expected_workflow_id=workflow_id,
-                    expected_request_digest=request_digest,
-                    allowed_roots=self.allowed_roots,
-                )
-            except StrictReaderGateError:
-                raise WorkflowManagerError("workflow request binding is invalid") from None
-            if verification is None:
-                raise WorkflowManagerError("workflow request binding is invalid")
-            return verification.manifest.to_dict()
-
-        request_database = run_dir.parent / "requests.sqlite"
-        try:
-            if request_database.is_symlink():
-                raise WorkflowManagerError("workflow request storage is unavailable")
-            if request_database.exists():
-                if not request_database.is_file():
-                    raise WorkflowManagerError("workflow request storage is unavailable")
-                workflow_id = value.get("workflow_id")
-                request_digest = value.get("request_digest")
-                if type(workflow_id) is not str or type(request_digest) is not str:
-                    raise WorkflowManagerError("workflow request binding is invalid")
-                run_format = classify_readonly(
-                    run_dir.parent,
-                    run_dir.name,
-                    manifest_bytes,
-                    expected_workflow_id=workflow_id,
-                    expected_request_digest=request_digest,
-                )
-                if run_format is not RunFormatVersion.LEGACY_V1:
-                    raise WorkflowManagerError("workflow run format is unsupported")
-        except WorkflowManagerError:
-            raise
-        except Exception:
-            raise WorkflowManagerError("workflow request binding is invalid") from None
-        return value
+        return _read_manifest_readonly(
+            run_dir,
+            state_root=self.state_root,
+            allowed_roots=self.allowed_roots,
+            verify_d6=verify_d6,
+        )
 
     def _verify_strict_run(self, run_dir: Path) -> StrictWorkflowSnapshotVerification:
-        manifest_path = run_dir / "manifest.json"
-        try:
-            manifest_bytes = manifest_path.read_bytes()
-            value = json.loads(manifest_bytes, object_pairs_hook=_unique_json_object)
-            if not isinstance(value, dict):
-                raise ValueError
-            workflow_id = value.get("workflow_id")
-            request_digest = value.get("request_digest")
-            if type(workflow_id) is not str or type(request_digest) is not str:
-                raise ValueError
-            verification = verify_strict_reserved_readonly(
-                run_dir.parent,
-                run_dir.name,
-                manifest_bytes,
-                expected_workflow_id=workflow_id,
-                expected_request_digest=request_digest,
-                allowed_roots=self.allowed_roots,
-            )
-            if verification is None or verification.reservation_verified is not True:
-                raise ValueError
-            return verification
-        except Exception:
-            raise WorkflowManagerError("workflow request binding is invalid") from None
+        return _verify_strict_run_readonly(run_dir, self.allowed_roots)
 
     def _verify_d6_run(
         self,
@@ -1216,6 +1280,384 @@ class WorkflowWorkerManager:
         )
 
 
+def _log_shutdown_stage(
+    state: str,
+    *,
+    duration: float,
+    budget_seconds: float,
+    complete: bool,
+    timed_out: bool = False,
+    worker_count: int | None = None,
+    run_count: int | None = None,
+    owned_turn_count: int | None = None,
+    thread_alive: bool | None = None,
+    error_category: str | None = None,
+) -> None:
+    log_event(
+        "workflow.manager.shutdown.stage",
+        state=state,
+        duration=max(0.0, duration),
+        budget_seconds=max(0.0, budget_seconds),
+        complete=complete,
+        timed_out=timed_out,
+        worker_count=worker_count,
+        run_count=run_count,
+        owned_turn_count=owned_turn_count,
+        thread_alive=thread_alive,
+        error_category=error_category,
+        process_id=os.getpid(),
+    )
+
+
+def _read_manifest_readonly(
+    run_dir: Path,
+    *,
+    state_root: Path,
+    allowed_roots: tuple[str, ...],
+    verify_d6: bool = True,
+) -> dict[str, object]:
+    manifest_path = run_dir / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise WorkflowManagerError("workflow run manifest is unavailable")
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+        value = json.loads(manifest_bytes, object_pairs_hook=_unique_json_object)
+    except (OSError, ValueError):
+        raise WorkflowManagerError("workflow run manifest is invalid") from None
+    if not isinstance(value, dict):
+        raise WorkflowManagerError("workflow run manifest must be an object")
+    if "run_format_version" in value:
+        run_format_version = value.get("run_format_version")
+        if type(run_format_version) is not int or run_format_version not in {2, 3}:
+            raise WorkflowManagerError("workflow run format is unsupported")
+        if run_format_version == 3:
+            try:
+                from .d6_child_bindings import parse_d6_root_manifest_v3
+
+                manifest = parse_d6_root_manifest_v3(manifest_bytes)
+                run_format = classify_readonly(
+                    run_dir.parent,
+                    run_dir.name,
+                    manifest_bytes,
+                    expected_workflow_id=manifest.workflow_id,
+                    expected_request_digest=manifest.request_digest,
+                )
+                if run_format is not RunFormatVersion.STRICT_V3:
+                    raise ValueError
+                if verify_d6:
+                    from .d6_reservation import D6RootReservationCoordinator
+
+                    verified = D6RootReservationCoordinator(
+                        state_root,
+                        allowed_roots,
+                    ).verify_reserved_d6(run_dir.name, historical_readonly=True)
+                    return verified.context.manifest.to_dict()
+                return manifest.to_dict()
+            except Exception:
+                raise WorkflowManagerError("workflow request binding is invalid") from None
+        workflow_id = value.get("workflow_id")
+        request_digest = value.get("request_digest")
+        if type(workflow_id) is not str or type(request_digest) is not str:
+            raise WorkflowManagerError("workflow request binding is invalid")
+        try:
+            verification = verify_strict_reserved_readonly(
+                run_dir.parent,
+                run_dir.name,
+                manifest_bytes,
+                expected_workflow_id=workflow_id,
+                expected_request_digest=request_digest,
+                allowed_roots=allowed_roots,
+            )
+        except StrictReaderGateError:
+            raise WorkflowManagerError("workflow request binding is invalid") from None
+        if verification is None:
+            raise WorkflowManagerError("workflow request binding is invalid")
+        return verification.manifest.to_dict()
+
+    request_database = run_dir.parent / "requests.sqlite"
+    try:
+        if request_database.is_symlink():
+            raise WorkflowManagerError("workflow request storage is unavailable")
+        if request_database.exists():
+            if not request_database.is_file():
+                raise WorkflowManagerError("workflow request storage is unavailable")
+            workflow_id = value.get("workflow_id")
+            request_digest = value.get("request_digest")
+            if type(workflow_id) is not str or type(request_digest) is not str:
+                raise WorkflowManagerError("workflow request binding is invalid")
+            run_format = classify_readonly(
+                run_dir.parent,
+                run_dir.name,
+                manifest_bytes,
+                expected_workflow_id=workflow_id,
+                expected_request_digest=request_digest,
+            )
+            if run_format is not RunFormatVersion.LEGACY_V1:
+                raise WorkflowManagerError("workflow run format is unsupported")
+    except WorkflowManagerError:
+        raise
+    except Exception:
+        raise WorkflowManagerError("workflow request binding is invalid") from None
+    return value
+
+
+def _verify_strict_run_readonly(
+    run_dir: Path,
+    allowed_roots: tuple[str, ...],
+) -> StrictWorkflowSnapshotVerification:
+    manifest_path = run_dir / "manifest.json"
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+        value = json.loads(manifest_bytes, object_pairs_hook=_unique_json_object)
+        if not isinstance(value, dict):
+            raise ValueError
+        workflow_id = value.get("workflow_id")
+        request_digest = value.get("request_digest")
+        if type(workflow_id) is not str or type(request_digest) is not str:
+            raise ValueError
+        verification = verify_strict_reserved_readonly(
+            run_dir.parent,
+            run_dir.name,
+            manifest_bytes,
+            expected_workflow_id=workflow_id,
+            expected_request_digest=request_digest,
+            allowed_roots=allowed_roots,
+        )
+        if verification is None or verification.reservation_verified is not True:
+            raise ValueError
+        return verification
+    except Exception:
+        raise WorkflowManagerError("workflow request binding is invalid") from None
+
+
+def _shutdown_scan_cancelled(cancel_event: threading.Event, deadline: float) -> bool:
+    return cancel_event.is_set() or time.monotonic() >= deadline
+
+
+def _shutdown_scan_sql_timeout(deadline: float) -> float:
+    return max(0.001, min(2.0, deadline - time.monotonic()))
+
+
+def _collect_shutdown_ownership(
+    snapshot: _ShutdownOwnershipSnapshot,
+    cancel_event: threading.Event,
+    deadline: float,
+    progress: _ShutdownScanProgress,
+) -> WorkflowShutdownReport:
+    from .codex_job_adapter import CodexJobAdapter
+
+    owned_turns: set[tuple[str, str]] = set()
+    errors: list[str] = []
+    ownership_complete = True
+    if not snapshot.worker_shutdown_complete:
+        ownership_complete = False
+        errors.append("workflow workers did not stop")
+    if not snapshot.lifecycle_sync_drained:
+        ownership_complete = False
+        errors.append("worker lifecycle sync did not drain")
+
+    ownership_runs: dict[Path, bool] = {run.run_dir: run.live for run in snapshot.runs}
+    if _shutdown_scan_cancelled(cancel_event, deadline):
+        errors.append("persisted workflow ownership scan timed out")
+        return WorkflowShutdownReport(frozenset(), False, tuple(errors))
+    persisted_runs, persisted_complete = _persisted_live_run_directories(
+        snapshot.state_root,
+        allowed_roots=snapshot.allowed_roots,
+        shutdown_deadline=deadline,
+        cancel_event=cancel_event,
+    )
+    if not persisted_complete:
+        ownership_complete = False
+        errors.append("persisted workflow run list is incomplete")
+    for run_dir in persisted_runs:
+        ownership_runs.setdefault(run_dir, True)
+
+    for run_count, (run_dir, live) in enumerate(ownership_runs.items(), start=1):
+        if _shutdown_scan_cancelled(cancel_event, deadline):
+            ownership_complete = False
+            errors.append("persisted workflow ownership scan timed out")
+            break
+        if not live:
+            progress.publish(owned_turns, run_count=run_count)
+            continue
+        database_path = run_dir / "codex_jobs.sqlite"
+        try:
+            persisted_manifest = _read_manifest_readonly(
+                run_dir,
+                state_root=snapshot.state_root,
+                allowed_roots=snapshot.allowed_roots,
+            )
+            if persisted_manifest.get("run_format_version") == 3:
+                # D6 Agent ownership is inventoried from its verified root/child ledgers below.
+                # D6 intentionally does not create the legacy codex_jobs.sqlite database.
+                progress.publish(owned_turns, run_count=run_count)
+                continue
+            if persisted_manifest.get("run_format_version") == 2:
+                verification = _verify_strict_run_readonly(run_dir, snapshot.allowed_roots)
+                pinned = verification._definition
+                if pinned is None or type(pinned.definition) is not dict:
+                    raise WorkflowManagerError("strict workflow definition is unavailable")
+                classification = classify_task_tree(pinned.definition, strict_contract=True)
+                if classification.kind is StrictTaskTreeKind.STRICT_AGENT:
+                    # Agent ownership is read from every reserved strict run below.
+                    progress.publish(owned_turns, run_count=run_count)
+                    continue
+
+            turns: set[tuple[str, str]]
+            if database_path.is_symlink() or not database_path.is_file():
+                turns, complete = set(), False
+            else:
+                expected_workflow_id: str | None = None
+                expected_task_identities: tuple[str, ...] | None = None
+                try:
+                    persisted_manifest = _read_manifest_readonly(
+                        run_dir,
+                        state_root=snapshot.state_root,
+                        allowed_roots=snapshot.allowed_roots,
+                    )
+                    if persisted_manifest.get("run_format_version") == 2:
+                        expected_workflow_id = str(persisted_manifest["workflow_id"])
+                        verification = _verify_strict_run_readonly(run_dir, snapshot.allowed_roots)
+                        pinned = verification._definition
+                        if pinned is None or pinned.contract is None:
+                            raise WorkflowManagerError("strict workflow definition is unavailable")
+                        from .interpreter import _strict_codex_job_task_identities
+
+                        expected_task_identities = _strict_codex_job_task_identities(
+                            pinned.definition,
+                            verification._normalized_input,
+                            pinned.max_live_codex_jobs,
+                        )
+                except WorkflowManagerError:
+                    expected_workflow_id = ""
+                turns, complete = CodexJobAdapter.read_shutdown_ownership(
+                    database_path,
+                    expected_workflow_id=expected_workflow_id,
+                    expected_task_identities=expected_task_identities,
+                    timeout_seconds=_shutdown_scan_sql_timeout(deadline),
+                    cancellation_check=lambda: _shutdown_scan_cancelled(cancel_event, deadline),
+                )
+        except Exception:
+            turns, complete = set(), False
+        owned_turns.update(turns)
+        progress.publish(owned_turns, run_count=run_count)
+        if not complete:
+            ownership_complete = False
+            errors.append("workflow turn ownership is incomplete")
+
+    agent_turns, agent_complete = _persisted_reserved_strict_agent_turns(
+        snapshot.state_root,
+        allowed_roots=snapshot.allowed_roots,
+        shutdown_deadline=deadline,
+        cancel_event=cancel_event,
+        progress_callback=lambda turns: progress.publish(
+            owned_turns | turns,
+            run_count=len(ownership_runs),
+        ),
+    )
+    owned_turns.update(agent_turns)
+    progress.publish(owned_turns, run_count=len(ownership_runs))
+    if not agent_complete:
+        ownership_complete = False
+        errors.append(
+            "persisted workflow ownership scan timed out"
+            if _shutdown_scan_cancelled(cancel_event, deadline)
+            else "strict Agent turn ownership is incomplete"
+        )
+    if _shutdown_scan_cancelled(cancel_event, deadline):
+        ownership_complete = False
+        if "persisted workflow ownership scan timed out" not in errors:
+            errors.append("persisted workflow ownership scan timed out")
+    return WorkflowShutdownReport(
+        frozenset(owned_turns),
+        ownership_complete,
+        tuple(dict.fromkeys(errors)),
+    )
+
+
+async def _run_shutdown_scan_daemon(
+    snapshot: _ShutdownOwnershipSnapshot,
+    *,
+    timeout: float,
+) -> tuple[WorkflowShutdownReport, bool, bool, int]:
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[WorkflowShutdownReport] = loop.create_future()
+    cancel_event = threading.Event()
+    progress = _ShutdownScanProgress()
+    thread_deadline = time.monotonic() + timeout
+
+    def deliver(report: WorkflowShutdownReport) -> None:
+        if not future.done():
+            future.set_result(report)
+
+    def run() -> None:
+        try:
+            report = _collect_shutdown_ownership(
+                snapshot,
+                cancel_event,
+                thread_deadline,
+                progress,
+            )
+        except Exception as error:
+            owned_turns, _ = progress.snapshot()
+            report = WorkflowShutdownReport(
+                owned_turns,
+                False,
+                (f"persisted workflow ownership scan failed ({type(error).__name__})",),
+            )
+        try:
+            loop.call_soon_threadsafe(deliver, report)
+        except RuntimeError:
+            # The event loop may close after the caller deadline; this daemon thread is read-only.
+            return
+
+    thread = threading.Thread(
+        target=run,
+        name="workflow-shutdown-ownership-scan",
+        daemon=True,
+    )
+    try:
+        thread.start()
+    except Exception as error:
+        return (
+            WorkflowShutdownReport(
+                frozenset(),
+                False,
+                (f"persisted workflow ownership scan could not start ({type(error).__name__})",),
+            ),
+            False,
+            False,
+            0,
+        )
+
+    try:
+        done, _pending = await asyncio.wait({future}, timeout=timeout)
+    except BaseException:
+        cancel_event.set()
+        if not future.done():
+            future.cancel()
+        raise
+    if future in done and time.monotonic() <= thread_deadline:
+        return future.result(), False, thread.is_alive(), progress.snapshot()[1]
+
+    cancel_event.set()
+    if not future.done():
+        future.cancel()
+    owned_turns, run_count = progress.snapshot()
+    errors: list[str] = []
+    if not snapshot.worker_shutdown_complete:
+        errors.append("workflow workers did not stop")
+    if not snapshot.lifecycle_sync_drained:
+        errors.append("worker lifecycle sync did not drain")
+    errors.append("persisted workflow ownership scan timed out")
+    return (
+        WorkflowShutdownReport(owned_turns, False, tuple(dict.fromkeys(errors))),
+        True,
+        thread.is_alive(),
+        run_count,
+    )
+
+
 def default_workflow_state_root() -> Path:
     local_app_data = os.environ.get("LOCALAPPDATA")
     if not local_app_data:
@@ -1227,6 +1669,9 @@ def _persisted_reserved_strict_agent_turns(
     state_root: Path,
     *,
     allowed_roots: tuple[str, ...],
+    shutdown_deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_callback: Callable[[set[tuple[str, str]]], None] | None = None,
 ) -> tuple[set[tuple[str, str]], bool]:
     """Read Agent ownership from every reserved strict run using stable pages."""
     root = Path(state_root)
@@ -1247,10 +1692,36 @@ def _persisted_reserved_strict_agent_turns(
         return set(), False
 
     connection: sqlite3.Connection | None = None
-    try:
-        connection = sqlite3.connect(
-            database.resolve(strict=True).as_uri() + "?mode=ro", uri=True, timeout=2.0
+    turns: set[tuple[str, str]] = set()
+
+    def scan_cancelled() -> bool:
+        return shutdown_deadline is not None and (
+            time.monotonic() >= shutdown_deadline
+            or (cancel_event is not None and cancel_event.is_set())
         )
+
+    def publish_progress() -> None:
+        if progress_callback is not None:
+            progress_callback(turns)
+
+    if scan_cancelled():
+        publish_progress()
+        return turns, False
+    try:
+        timeout = (
+            2.0
+            if shutdown_deadline is None
+            else max(0.001, min(2.0, shutdown_deadline - time.monotonic()))
+        )
+        connection = sqlite3.connect(
+            database.resolve(strict=True).as_uri() + "?mode=ro", uri=True, timeout=timeout
+        )
+        if shutdown_deadline is not None:
+            connection.execute(f"PRAGMA busy_timeout={max(1, int(timeout * 1000))}")
+            connection.set_progress_handler(
+                lambda: int(scan_cancelled()),
+                1_000,
+            )
         connection.execute("PRAGMA query_only = ON")
         tables = {
             str(row[0])
@@ -1259,10 +1730,12 @@ def _persisted_reserved_strict_agent_turns(
         if "workflow_requests" not in tables:
             return set(), False
         has_binding_table = "workflow_request_contract_bindings" in tables
-        turns: set[tuple[str, str]] = set()
         complete = True
         after_run_id = ""
         while True:
+            if scan_cancelled():
+                publish_progress()
+                return turns, False
             if has_binding_table:
                 rows = connection.execute(
                     "SELECT r.workflow_id,r.run_id,r.request_digest,b.workflow_id,b.request_digest "
@@ -1280,6 +1753,9 @@ def _persisted_reserved_strict_agent_turns(
                 break
             after_run_id = str(rows[-1][1])
             for workflow_id, run_id, request_digest, binding_workflow_id, binding_digest in rows:
+                if scan_cancelled():
+                    publish_progress()
+                    return turns, False
                 try:
                     if (
                         type(workflow_id) is not str
@@ -1420,7 +1896,19 @@ def _persisted_reserved_strict_agent_turns(
                     }
                     after: tuple[int, str] | None = None
                     while True:
-                        invocations = ledger.list_invocations(limit=100, after=after)
+                        if scan_cancelled():
+                            complete = False
+                            break
+                        invocations = ledger.list_invocations(
+                            limit=100,
+                            after=after,
+                            read_timeout_seconds=_shutdown_scan_sql_timeout(shutdown_deadline)
+                            if shutdown_deadline is not None
+                            else None,
+                            cancellation_check=scan_cancelled
+                            if shutdown_deadline is not None
+                            else None,
+                        )
                         for record in invocations:
                             task = pinned.get(record.node_pointer)
                             wire = task.get("with") if type(task) is dict else None
@@ -1449,9 +1937,18 @@ def _persisted_reserved_strict_agent_turns(
                         after = (last.created_ms, last.invocation_id)
                     after_invocation_id: str | None = None
                     while True:
+                        if scan_cancelled():
+                            complete = False
+                            break
                         handles = ledger.list_owned_handles(
                             limit=100,
                             after_invocation_id=after_invocation_id,
+                            read_timeout_seconds=_shutdown_scan_sql_timeout(shutdown_deadline)
+                            if shutdown_deadline is not None
+                            else None,
+                            cancellation_check=scan_cancelled
+                            if shutdown_deadline is not None
+                            else None,
                         )
                         for owned in handles:
                             handle = owned.handle
@@ -1469,11 +1966,13 @@ def _persisted_reserved_strict_agent_turns(
                         after_invocation_id = handles[-1].invocation_id
                 except Exception:
                     complete = False
+                publish_progress()
             if len(rows) < 100:
                 break
         return turns, complete
     except (OSError, sqlite3.Error, ValueError):
-        return set(), False
+        publish_progress()
+        return turns, False
     finally:
         if connection is not None:
             connection.close()
@@ -1483,8 +1982,18 @@ def _persisted_live_run_directories(
     state_root: Path,
     *,
     allowed_roots: tuple[str, ...] = (),
+    shutdown_deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[tuple[Path, ...], bool]:
+    def scan_cancelled() -> bool:
+        return shutdown_deadline is not None and (
+            time.monotonic() >= shutdown_deadline
+            or (cancel_event is not None and cancel_event.is_set())
+        )
+
     root = Path(state_root)
+    if scan_cancelled():
+        return (), False
     if root.is_symlink():
         return (), False
     if not root.exists():
@@ -1505,8 +2014,18 @@ def _persisted_live_run_directories(
     connection: sqlite3.Connection | None = None
     try:
         uri = request_database.resolve(strict=True).as_uri() + "?mode=ro"
-        connection = sqlite3.connect(uri, uri=True, timeout=2.0)
+        timeout = (
+            2.0
+            if shutdown_deadline is None
+            else max(0.001, min(2.0, shutdown_deadline - time.monotonic()))
+        )
+        connection = sqlite3.connect(uri, uri=True, timeout=timeout)
+        if shutdown_deadline is not None:
+            connection.execute(f"PRAGMA busy_timeout={max(1, int(timeout * 1000))}")
+            connection.set_progress_handler(lambda: int(scan_cancelled()), 1_000)
         connection.execute("PRAGMA query_only = ON")
+        if scan_cancelled():
+            return (), False
         tables = {
             str(row[0])
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -1529,6 +2048,8 @@ def _persisted_live_run_directories(
     persisted: list[Path] = []
     complete = True
     for raw_workflow_id, raw_run_id, raw_digest, raw_state in rows:
+        if scan_cancelled():
+            return tuple(persisted), False
         workflow_id = str(raw_workflow_id)
         run_id = str(raw_run_id)
         request_digest = str(raw_digest)
@@ -1575,6 +2096,8 @@ def _persisted_live_run_directories(
                 and type(manifest_claim.get("run_format_version")) is int
                 and manifest_claim.get("run_format_version") == 3
             ):
+                if scan_cancelled():
+                    return tuple(persisted), False
                 run_format = classify_readonly(
                     canonical_root,
                     run_id,
@@ -1587,6 +2110,8 @@ def _persisted_live_run_directories(
                     continue
                 from .d6_reservation import D6RootReservationCoordinator
 
+                if scan_cancelled():
+                    return tuple(persisted), False
                 D6RootReservationCoordinator(
                     canonical_root,
                     allowed_roots,

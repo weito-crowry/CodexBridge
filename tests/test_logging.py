@@ -110,6 +110,47 @@ def test_shutdown_event_keeps_only_fixed_reason_and_safe_process_statistics(capl
     assert "private-token" not in caplog.text
 
 
+def test_workflow_shutdown_stage_logs_only_bounded_statistics(caplog) -> None:
+    caplog.set_level(logging.INFO, logger="codex_bridge")
+
+    log_event(
+        "workflow.manager.shutdown.stage",
+        state="ownership_scan",
+        duration=0.25,
+        budget_seconds=3.0,
+        complete=False,
+        timed_out=True,
+        worker_count=2,
+        run_count=17,
+        owned_turn_count=4,
+        thread_alive=True,
+        error_category="TimeoutError",
+        path="C:/private/workflow-state",
+        turn_content="private turn content",
+        payload="private payload",
+    )
+    log_event(
+        "workflow.manager.shutdown.stage",
+        state="invalid",
+        budget_seconds=float("nan"),
+        complete="private",
+        worker_count=True,
+        run_count=-1,
+        token="private-token",
+    )
+
+    assert "state=ownership_scan" in caplog.text
+    assert "budget_seconds=3.0" in caplog.text
+    assert "complete=False" in caplog.text
+    assert "run_count=17" in caplog.text
+    assert "owned_turn_count=4" in caplog.text
+    assert "thread_alive=True" in caplog.text
+    assert "C:/private/workflow-state" not in caplog.text
+    assert "private turn content" not in caplog.text
+    assert "private payload" not in caplog.text
+    assert "private-token" not in caplog.text
+
+
 def test_smoke_requires_explicit_opt_in() -> None:
     result = subprocess.run(
         [sys.executable, "scripts/integration_smoke.py", "--help"],

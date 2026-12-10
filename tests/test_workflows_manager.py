@@ -4,6 +4,8 @@ import asyncio
 import json
 import sqlite3
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -638,6 +640,170 @@ async def test_concurrent_shutdown_calls_share_one_shutdown_signal(
     assert first_report is second_report
     assert process.terminated
     assert manager.get_status(run_dir.name).state == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_scan_timeout_keeps_loop_live_and_discards_late_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import codex_bridge.workflows.manager as manager_module
+
+    entered = threading.Event()
+    release = threading.Event()
+    scan_threads: list[threading.Thread] = []
+    scan_count = 0
+
+    def blocking_scan(snapshot, cancel_event, deadline, progress):
+        nonlocal scan_count
+        scan_count += 1
+        thread = threading.current_thread()
+        scan_threads.append(thread)
+        assert thread.daemon
+        progress.publish({("known-thread", "known-turn")}, run_count=1)
+        entered.set()
+        release.wait(timeout=2.0)
+        return manager_module.WorkflowShutdownReport(
+            frozenset({("late-thread", "late-turn")}),
+            True,
+        )
+
+    monkeypatch.setattr(manager_module, "_collect_shutdown_ownership", blocking_scan)
+    manager = WorkflowWorkerManager(
+        state_root=tmp_path / "state",
+        shutdown_grace_seconds=0.1,
+        graceful_shutdown_seconds=0.05,
+    )
+    loop = asyncio.get_running_loop()
+    previous_exception_handler = loop.get_exception_handler()
+    loop_exceptions: list[dict[str, object]] = []
+    loop.set_exception_handler(lambda _loop, context: loop_exceptions.append(context))
+    heartbeat_count = 0
+
+    async def heartbeat() -> None:
+        nonlocal heartbeat_count
+        while True:
+            heartbeat_count += 1
+            await asyncio.sleep(0.005)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    first_shutdown = asyncio.create_task(manager.shutdown())
+    try:
+        deadline = time.monotonic() + 1.0
+        while not entered.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
+        assert entered.is_set()
+        heartbeat_before_wait = heartbeat_count
+        await asyncio.sleep(0.03)
+        assert heartbeat_count > heartbeat_before_wait
+
+        first_shutdown.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_shutdown
+
+        report = await asyncio.wait_for(manager.shutdown(), timeout=1.0)
+        assert report.ownership_complete is False
+        assert report.owned_turns == {("known-thread", "known-turn")}
+        assert "persisted workflow ownership scan timed out" in report.errors
+
+        release.set()
+        thread_deadline = time.monotonic() + 1.0
+        while scan_threads[0].is_alive() and time.monotonic() < thread_deadline:
+            await asyncio.sleep(0.005)
+        assert not scan_threads[0].is_alive()
+        assert await manager.shutdown() is report
+        assert scan_count == 1
+        assert report.owned_turns == {("known-thread", "known-turn")}
+    finally:
+        release.set()
+        heartbeat_task.cancel()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
+        loop.set_exception_handler(previous_exception_handler)
+    await asyncio.sleep(0)
+    assert not loop_exceptions
+
+
+@pytest.mark.asyncio
+async def test_shutdown_scan_sqlite_lock_is_bounded_and_keeps_loop_live(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import codex_bridge.workflows.manager as manager_module
+
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    database = state_root / "requests.sqlite"
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA journal_mode=DELETE")
+        connection.execute(
+            "CREATE TABLE workflow_requests ("
+            "workflow_id TEXT, run_id TEXT, request_digest TEXT, state TEXT, created_at TEXT)"
+        )
+    locker = sqlite3.connect(database)
+    locker.execute("BEGIN EXCLUSIVE")
+
+    scan_started = threading.Event()
+    scan_finished = threading.Event()
+    scan_count = 0
+    original_scan = manager_module._collect_shutdown_ownership
+
+    def observed_scan(snapshot, cancel_event, deadline, progress):
+        nonlocal scan_count
+        scan_count += 1
+        scan_started.set()
+        try:
+            return original_scan(snapshot, cancel_event, deadline, progress)
+        finally:
+            scan_finished.set()
+
+    monkeypatch.setattr(manager_module, "_collect_shutdown_ownership", observed_scan)
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        shutdown_grace_seconds=0.1,
+        graceful_shutdown_seconds=0.05,
+    )
+    heartbeat_count = 0
+
+    async def heartbeat() -> None:
+        nonlocal heartbeat_count
+        while True:
+            heartbeat_count += 1
+            await asyncio.sleep(0.005)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    try:
+        shutdown_task = asyncio.create_task(manager.shutdown())
+        loop_deadline = time.monotonic() + 1.0
+        while not scan_started.is_set() and time.monotonic() < loop_deadline:
+            await asyncio.sleep(0.005)
+        assert scan_started.is_set()
+        heartbeat_before_wait = heartbeat_count
+        await asyncio.sleep(0.03)
+        assert heartbeat_count > heartbeat_before_wait
+
+        report = await asyncio.wait_for(shutdown_task, timeout=1.0)
+        assert report.ownership_complete is False
+        assert "persisted workflow run list is incomplete" in report.errors or (
+            "persisted workflow ownership scan timed out" in report.errors
+        )
+        assert scan_count == 1
+
+        locker.rollback()
+        locker.close()
+        finish_deadline = time.monotonic() + 1.0
+        while not scan_finished.is_set() and time.monotonic() < finish_deadline:
+            await asyncio.sleep(0.005)
+        assert scan_finished.is_set()
+        assert await manager.shutdown() is report
+        assert scan_count == 1
+    finally:
+        try:
+            locker.rollback()
+        except sqlite3.Error:
+            pass
+        locker.close()
+        heartbeat_task.cancel()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,7 @@ import re
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -1355,6 +1356,8 @@ class CodexJobAdapter:
         *,
         expected_workflow_id: str | None = None,
         expected_task_identities: tuple[str, ...] | None = None,
+        timeout_seconds: float = 2.0,
+        cancellation_check: Callable[[], bool] | None = None,
     ) -> tuple[set[tuple[str, str]], bool]:
         database_path = Path(database_path)
         if expected_task_identities is not None and (
@@ -1369,48 +1372,88 @@ class CodexJobAdapter:
             return set(), False
         if database_path.is_symlink() or not database_path.is_file():
             return set(), False
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or timeout_seconds <= 0
+        ):
+            return set(), False
+        timeout = min(float(timeout_seconds), 2.0)
+        busy_timeout_ms = max(1, int(timeout * 1000))
         database_uri = f"{database_path.resolve(strict=True).as_uri()}?mode=ro"
-        with sqlite3.connect(database_uri, uri=True, timeout=2.0) as connection:
+        owned: set[tuple[str, str]] = set()
+        complete = True
+        connection: sqlite3.Connection | None = None
+        cursor: sqlite3.Cursor | None = None
+        try:
+            if cancellation_check is not None and cancellation_check():
+                return owned, False
+            connection = sqlite3.connect(database_uri, uri=True, timeout=timeout)
+            if cancellation_check is not None:
+                connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+                connection.set_progress_handler(
+                    lambda: int(cancellation_check()),
+                    1_000,
+                )
             tables = {
                 str(row[0])
                 for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
             }
             if "jobs" not in tables:
-                return set(), False
+                return owned, False
             if expected_workflow_id is None:
-                rows = connection.execute("SELECT state, thread_id, turn_id FROM jobs").fetchall()
+                cursor = connection.execute("SELECT state, thread_id, turn_id FROM jobs")
             else:
-                rows = connection.execute(
+                cursor = connection.execute(
                     "SELECT state, thread_id, turn_id, workflow_id, request_key, task_identity "
                     "FROM jobs"
-                ).fetchall()
-        owned: set[tuple[str, str]] = set()
-        complete = True
-        for row in rows:
-            state, thread_id, turn_id = row[:3]
-            if expected_workflow_id is not None:
-                workflow_id, request_key, task_identity = row[3:]
-                if (
-                    workflow_id != expected_workflow_id
-                    or not isinstance(task_identity, str)
-                    or not task_identity
-                    or request_key != f"{expected_workflow_id}::{task_identity}"
-                    or (
-                        expected_task_identities is not None
-                        and task_identity not in expected_task_identities
-                    )
-                ):
+                )
+            while True:
+                if cancellation_check is not None and cancellation_check():
                     complete = False
-                    continue
-            if state == "MAYBE_SENT":
-                complete = False
-            elif state in {"ACCEPTED", "RUNNING"}:
-                if cls._valid_id(thread_id) and cls._valid_id(turn_id):
-                    owned.add((str(thread_id), str(turn_id)))
-                else:
-                    complete = False
-            elif state not in {"PREPARED", "SUCCEEDED", "FAILED"}:
-                complete = False
+                    break
+                rows = cursor.fetchmany(100)
+                if not rows:
+                    break
+                for row in rows:
+                    if cancellation_check is not None and cancellation_check():
+                        complete = False
+                        break
+                    state, thread_id, turn_id = row[:3]
+                    if expected_workflow_id is not None:
+                        workflow_id, request_key, task_identity = row[3:]
+                        if (
+                            workflow_id != expected_workflow_id
+                            or not isinstance(task_identity, str)
+                            or not task_identity
+                            or request_key != f"{expected_workflow_id}::{task_identity}"
+                            or (
+                                expected_task_identities is not None
+                                and task_identity not in expected_task_identities
+                            )
+                        ):
+                            complete = False
+                            continue
+                    if state == "MAYBE_SENT":
+                        complete = False
+                    elif state in {"ACCEPTED", "RUNNING"}:
+                        if cls._valid_id(thread_id) and cls._valid_id(turn_id):
+                            owned.add((str(thread_id), str(turn_id)))
+                        else:
+                            complete = False
+                    elif state not in {"PREPARED", "SUCCEEDED", "FAILED"}:
+                        complete = False
+                if not complete and cancellation_check is not None and cancellation_check():
+                    break
+        except sqlite3.Error:
+            if cancellation_check is not None and cancellation_check():
+                return owned, False
+            raise
+        finally:
+            if cursor is not None:
+                cursor.close()
+            if connection is not None:
+                connection.close()
         return owned, complete
 
     def read_events(self, *, after_id: int = 0, limit: int = 100) -> list[dict[str, Any]]:

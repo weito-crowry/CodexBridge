@@ -10,7 +10,7 @@ import hashlib
 import re
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -751,6 +751,8 @@ class AgentInvocationLedger:
         *,
         limit: int = 50,
         after: tuple[int, str] | None = None,
+        read_timeout_seconds: float | None = None,
+        cancellation_check: Callable[[], bool] | None = None,
     ) -> tuple[AgentInvocationRecord, ...]:
         page_size = _page_size(limit)
         if after is not None:
@@ -758,7 +760,10 @@ class AgentInvocationLedger:
                 raise AgentLedgerIntegrityError("Agent invocation cursor is invalid")
             timestamp = _sqlite_timestamp(after[0])
             _validate_invocation_id(after[1])
-        with self._read_connection() as connection:
+        with self._read_connection(
+            timeout_seconds=read_timeout_seconds,
+            cancellation_check=cancellation_check,
+        ) as connection:
             _check_schema(connection)
             _validate_run_binding(connection, self._binding_json, self._target_context_json)
             if after is None:
@@ -785,11 +790,16 @@ class AgentInvocationLedger:
         *,
         limit: int = 50,
         after_invocation_id: str | None = None,
+        read_timeout_seconds: float | None = None,
+        cancellation_check: Callable[[], bool] | None = None,
     ) -> tuple[AgentOwnedHandle, ...]:
         page_size = _page_size(limit)
         if after_invocation_id is not None:
             _validate_invocation_id(after_invocation_id)
-        with self._read_connection() as connection:
+        with self._read_connection(
+            timeout_seconds=read_timeout_seconds,
+            cancellation_check=cancellation_check,
+        ) as connection:
             _check_schema(connection)
             _validate_run_binding(connection, self._binding_json, self._target_context_json)
             if after_invocation_id is None:
@@ -850,21 +860,36 @@ class AgentInvocationLedger:
         return database
 
     @contextmanager
-    def _read_connection(self) -> Iterator[sqlite3.Connection]:
+    def _read_connection(
+        self,
+        *,
+        timeout_seconds: float | None = None,
+        cancellation_check: Callable[[], bool] | None = None,
+    ) -> Iterator[sqlite3.Connection]:
         database = self._database_path()
         connection: sqlite3.Connection | None = None
+        timeout = _BUSY_TIMEOUT_MS / 1000 if timeout_seconds is None else timeout_seconds
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise AgentLedgerIntegrityError("Agent ledger read timeout is invalid")
+        timeout = min(timeout, _BUSY_TIMEOUT_MS / 1000)
+        busy_timeout_ms = max(1, int(timeout * 1000))
         try:
             connection = sqlite3.connect(
                 database.resolve(strict=True).as_uri() + "?mode=ro",
                 uri=True,
-                timeout=_BUSY_TIMEOUT_MS / 1000,
+                timeout=timeout,
                 isolation_level=None,
             )
             connection.row_factory = sqlite3.Row
-            connection.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
             connection.execute("PRAGMA query_only=ON")
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA synchronous=FULL")
+            if cancellation_check is not None:
+                connection.set_progress_handler(
+                    lambda: int(cancellation_check()),
+                    1_000,
+                )
         except Exception:
             if connection is not None:
                 connection.close()

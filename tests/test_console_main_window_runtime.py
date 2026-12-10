@@ -1743,13 +1743,13 @@ def test_missing_launch_pid_uses_resolved_shutdown_grace_and_keeps_control_recov
     assert window._detached_pid is None
     assert window._managed_bridge_identity is None
     assert window._managed_bridge_runtime_config == runtime_config
-    assert window._bridge_lifecycle_controller.stop_confirmation_timeout() == 55.0
+    assert window._bridge_lifecycle_controller.stop_confirmation_timeout() == 72.5
 
     window.stop_bridge_button.click()
     client.control_failure("control:shutdown")
 
     assert window._bridge_stop_confirmation.active
-    assert window._bridge_stop_confirmation.deadline == 155.0
+    assert window._bridge_stop_confirmation.deadline == 172.5
     assert window.runtime_state == "recovering"
     assert len(launcher.calls) == 1
     window.close()

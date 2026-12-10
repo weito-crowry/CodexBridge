@@ -46,6 +46,7 @@ from .models import ApprovalDecision, ApprovalsReviewer, SandboxMode
 from .observability import MCPObservabilityMiddleware, ObservabilityLogger
 from .paths import AllowedPathPolicy, PathPolicyError
 from .server_instructions import MCP_SERVER_INSTRUCTIONS
+from .shutdown_budget import bridge_runtime_shutdown_budget, workflow_manager_shutdown_budget
 from .state import StateStore
 from .ui_api import ShutdownCallback, create_ui_app
 from .ui_server import LocalUiServer, UvicornShutdownController
@@ -101,8 +102,17 @@ async def _run_cleanup_stage(
     return result, failure
 
 
-def _shutdown_budget(config: BridgeConfig, stage_count: int = 9) -> float:
-    return config.shutdown_grace_seconds * stage_count
+def _shutdown_budget(
+    config: BridgeConfig,
+    stage_count: int = 9,
+    *,
+    manager_budget_seconds: float | None = None,
+) -> float:
+    return bridge_runtime_shutdown_budget(
+        config.shutdown_grace_seconds,
+        stage_count=stage_count,
+        manager_budget_seconds=manager_budget_seconds,
+    )
 
 
 @dataclass(slots=True)
@@ -170,10 +180,17 @@ class BridgeRuntime:
 
             ownership = WorkflowShutdownReport(frozenset(), self.workflow_manager is None)
             if self.workflow_manager is not None:
+                manager_budget_seconds = getattr(
+                    self.workflow_manager,
+                    "shutdown_budget_seconds",
+                    workflow_manager_shutdown_budget(
+                        self.config.shutdown_grace_seconds
+                    ).total_seconds,
+                )
                 report, error = await _run_cleanup_stage(
                     "runtime.workflow_manager",
                     self.workflow_manager.shutdown,
-                    self.config.shutdown_grace_seconds,
+                    manager_budget_seconds,
                 )
                 shutdown_error = shutdown_error or error
                 if isinstance(report, WorkflowShutdownReport) and error is None:
@@ -203,7 +220,16 @@ class BridgeRuntime:
                 )
                 shutdown_error = shutdown_error or error
             else:
-                log_event("workflow.shutdown.ownership_unknown")
+                log_event(
+                    "workflow.shutdown.ownership_unknown",
+                    state="incomplete",
+                    owned_turn_count=len(ownership.owned_turns),
+                    error_category="WorkflowShutdownIncomplete",
+                    process_id=os.getpid(),
+                )
+                shutdown_error = shutdown_error or RuntimeError(
+                    "workflow shutdown ownership is incomplete"
+                )
 
             _, error = await _run_cleanup_stage(
                 "runtime.ui_server",
@@ -304,6 +330,7 @@ def build_runtime(
     workflow_manager = WorkflowWorkerManager(
         allowed_roots=config.allowed_roots,
         control_token=config.control_token,
+        shutdown_grace_seconds=config.shutdown_grace_seconds,
         enable_isolated_strict_runtime=config.workflow_strict_runtime_enabled,
         enable_isolated_strict_codex_jobs=config.workflow_strict_codex_jobs_enabled,
         enable_strict_agent=config.workflow_strict_agent_enabled,
@@ -1115,10 +1142,25 @@ def create_app(
                                 config.shutdown_grace_seconds,
                             )
                         if runtime_start_attempted:
+                            manager = getattr(
+                                runtime_holder.get("runtime"),
+                                "workflow_manager",
+                                None,
+                            )
+                            manager_budget_seconds = getattr(
+                                manager,
+                                "shutdown_budget_seconds",
+                                workflow_manager_shutdown_budget(
+                                    config.shutdown_grace_seconds
+                                ).total_seconds,
+                            )
                             await attempt_cleanup(
                                 "lifespan.runtime",
                                 runtime.shutdown,
-                                _shutdown_budget(config),
+                                _shutdown_budget(
+                                    config,
+                                    manager_budget_seconds=manager_budget_seconds,
+                                ),
                             )
                         if router_start_attempted:
                             await attempt_cleanup(

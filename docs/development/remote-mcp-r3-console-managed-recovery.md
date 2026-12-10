@@ -14,9 +14,10 @@ launch generation, effective endpoints, and shutdown grace. Stop and restart fir
 authenticated control request. HTTP health/status failure does not prove shutdown: the Console
 waits for the managed process to exit and both configured listener endpoints to be free.
 
-The stop deadline is `15 × shutdown_grace_seconds + 10 seconds`. The 15 grace intervals cover the
-R2 modeled `14 × grace` lifespan cleanup plus Uvicorn's separate graceful-request interval; the
-additional 10 seconds is an explicit allowance for scheduling and process exit. If both HTTP checks
+The stop deadline is `14 × shutdown_grace_seconds + manager_budget + 10 seconds`. The 14 grace
+intervals cover the R2 modeled `13 × grace + manager_budget` lifespan cleanup plus Uvicorn's
+separate graceful-request interval; the additional 10 seconds is an explicit allowance for process
+exit. If both HTTP checks
 remain unavailable after that deadline, the Console may terminate only a process whose identity is
 confirmed. The termination helper opens one Windows process handle and validates creation time,
 image path when captured, and active state before `TerminateProcess`. A venv launcher may own the
