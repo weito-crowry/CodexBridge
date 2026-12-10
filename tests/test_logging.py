@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -47,6 +48,37 @@ def test_mcp_observability_fields_are_recorded_without_payloads(caplog) -> None:
     assert "do not log arguments" not in caplog.text
     assert "do not log result" not in caplog.text
     assert "do not log pat" not in caplog.text
+
+
+def test_remote_mcp_generations_and_outcome_are_logged_without_payloads(caplog) -> None:
+    caplog.set_level(logging.INFO, logger="codex_bridge")
+
+    log_event(
+        "mcp.mount.connect.end",
+        provider="github",
+        owner_generation=3,
+        connection_generation=7,
+        outcome="connected",
+        reconnect=True,
+        payload="private tool input",
+    )
+    log_event(
+        "mcp.mount.connect.end",
+        owner_generation=True,
+        connection_generation="private",
+        outcome="private outcome",
+        reconnect="private",
+    )
+
+    assert "owner_generation=3" in caplog.text
+    assert "connection_generation=7" in caplog.text
+    assert "outcome=connected" in caplog.text
+    assert "reconnect=True" in caplog.text
+    assert f"process_id={os.getpid()}" in caplog.text
+    assert "private tool input" not in caplog.text
+    assert "private outcome" not in caplog.text
+    assert "connection_generation=private" not in caplog.text
+    assert "reconnect=private" not in caplog.text
 
 
 def test_shutdown_event_keeps_only_fixed_reason_and_safe_process_statistics(caplog) -> None:

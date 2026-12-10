@@ -278,6 +278,7 @@
   "Bridge launch failed": "Bridgeの起動に失敗しました",
   "Bridge port conflict: {p0}": "Bridgeのポート競合: {p0}",
   "Bridge endpoint observation failed": "Bridgeの接続先を確認できませんでした",
+  "unknown endpoint owner": "接続先の所有プロセスは不明です",
   "Bridge recovery failed": "Bridgeの復旧に失敗しました",
   "Bridge recovery stopping managed process": "管理対象Bridgeの停止を確認中です",
   "Runtime: started by Console": "ランタイム: Consoleから起動",

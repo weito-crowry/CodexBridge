@@ -218,15 +218,20 @@ class BridgeRuntimeObserver:
             elif fresh_observations and (
                 not window._health_ok and not window._bridge_ready and not window._app_server_ready
             ):
-                # A failed HTTP observation is not proof that the managed process or its
-                # listeners have stopped. The stop coordinator verifies both independently.
+                # HTTP loss is not stop evidence; continue with read-only process and listener
+                # checks after the stop confirmation deadline has already expired.
                 set_tunnel_bridge_ready(window, False)
+                controller = getattr(window, "_bridge_lifecycle_controller", None)
+                poll_managed_stop = getattr(controller, "poll_managed_stop", None)
+                if callable(poll_managed_stop):
+                    poll_managed_stop(False)
                 return
             else:
                 set_tunnel_bridge_ready(window, False)
                 return
         set_tunnel_bridge_ready(window, ready)
         if ready:
+            window._bridge_recovery_failure_state = None
             window._bridge_managed_retry_coordinator.reset_after_ready()
             window._bridge_seen_ready = True
             if window._detached_launch_started:
@@ -238,6 +243,13 @@ class BridgeRuntimeObserver:
                 window._restore_restarted_tunnel()
             else:
                 window._set_runtime_state("external")
+            return
+        if getattr(window, "_bridge_recovery_failure_state", None) in {
+            "port_conflict",
+            "recovery_failed",
+            "stop_timed_out",
+        }:
+            set_tunnel_bridge_ready(window, False)
             return
         if window._detached_launch_started:
             if not window._launch_in_progress and window._runtime_state != "launch_timed_out":
@@ -297,6 +309,20 @@ class BridgeRuntimeObserver:
     def recover_bridge_after_loss(self) -> None:
         window = self._window
         self._bridge_loss_count = _BRIDGE_LOSS_THRESHOLD
+        if window._closing or window._bridge_transition or window._launch_in_progress:
+            return
+        if window._stop_outcome_uncertain:
+            controller = getattr(window, "_bridge_lifecycle_controller", None)
+            poll_managed_stop = getattr(controller, "poll_managed_stop", None)
+            if callable(poll_managed_stop):
+                poll_managed_stop(False)
+            return
+        if getattr(window, "_bridge_recovery_failure_state", None) in {
+            "port_conflict",
+            "recovery_failed",
+            "stop_timed_out",
+        }:
+            return
         if window._detached_launch_started and window._control_token is not None:
             window._bridge_managed_retry_coordinator.activate()
             self._log_status_event(

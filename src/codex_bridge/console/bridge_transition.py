@@ -92,8 +92,11 @@ class BridgeTransitionCoordinator:
         self._control_request_pending = False
         return True
 
-    def mark_shutdown_failed(self) -> None:
+    def mark_shutdown_failed(self) -> bool:
+        if not self._control_request_pending:
+            return False
         self._control_request_pending = False
+        return True
 
     def clear_pending_action(self) -> None:
         self._pending_action = None

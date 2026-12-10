@@ -70,3 +70,29 @@ Result: 355 passed. `uv run ruff check src tests scripts`,
 files), `python -B -m compileall -q src tests scripts` with bytecode directed to TEMP, and
 `git diff --check` all passed. The full pytest suite was not run; known unrelated Console failures
 from the prior R1/R2 record were not changed or reclassified.
+
+## R3 review follow-up and R5-A (2026-12-11)
+
+Automatic recovery now stays terminal after a managed stop failure. Further failed status polls do
+not issue another shutdown, reset the stop grace, or repeat a kill. They may perform read-only
+process/listener checks; if the managed PID exits and both configured endpoints are free, the
+existing pending stop/restart action can complete. A late shutdown failure callback is ignored
+unless a shutdown request is still pending, so it cannot restart an active stop confirmation.
+
+Launch preflight conflicts use the existing finite 2/5/10-second retry coordinator. The conflict
+state and last observed owner PID remain visible through ordinary polls. After retries are exhausted,
+the explicit Retry action performs a new endpoint observation; a released endpoint can then launch.
+A newly healthy external Bridge still follows the existing external ownership path. The Japanese
+catalog now includes the R3 `unknown endpoint owner` message.
+
+New focused regressions cover repeated poll after terminal stop failure, no repeated termination,
+natural process exit and pending restart, finite conflict retries plus explicit retry, and a stale
+shutdown failure callback. The R3 Windows child/ephemeral-listener process recovery test remains in
+the run. The Windows wrapper run of the original 18 suites plus
+`test_workflows_manager.py` and `test_execution_targets.py` completed with **438 passed** in
+48.34 seconds. It included the R1 real SDK reconnect test, R2 real Uvicorn port-0 tests, and R3
+Windows native child/port-0 recovery test as separate fixtures; it did not compose an injected R2
+lifespan fault into one live-console recovery fixture. R5-B live dogfood is still unrun.
+
+See [R0-R4 closeout and R5-A evidence](remote-mcp-r0-r4-r5a-closeout.md) for the diagnostic
+field audit, full-suite failure names, updated static checks, remaining constraints, and R5-B steps.

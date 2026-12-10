@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime
 from typing import Any
 
@@ -8,6 +9,7 @@ logger = logging.getLogger("codex_bridge")
 _SAFE_FIELDS = {
     "catalog_sha256",
     "codex_version",
+    "connection_generation",
     "decision",
     "duration",
     "error_category",
@@ -16,9 +18,12 @@ _SAFE_FIELDS = {
     "exit_code",
     "method",
     "native_tool_count",
+    "owner_generation",
+    "outcome",
     "notification",
     "page",
     "provider",
+    "reconnect",
     "process_alive",
     "process_id",
     "reason",
@@ -35,6 +40,9 @@ _SAFE_FIELDS = {
     "stderr_line_count",
 }
 _SAFE_CONTROL_REASONS = frozenset({"control_api"})
+_SAFE_REMOTE_OUTCOMES = frozenset(
+    {"cancelled", "close_error", "closed", "connected", "failed", "startup_failed", "stopped"}
+)
 
 
 class _IsoTimestampFormatter(logging.Formatter):
@@ -57,6 +65,8 @@ def configure_logging() -> None:
 
 
 def log_event(event: str, **fields: Any) -> None:
+    if event.startswith("mcp.mount."):
+        fields["process_id"] = os.getpid()
     safe_fields: dict[str, str | int | float | bool] = {}
     for key, value in fields.items():
         if key not in _SAFE_FIELDS or not isinstance(value, (str, int, float, bool)):
@@ -66,6 +76,14 @@ def log_event(event: str, **fields: Any) -> None:
         if key == "process_id" and (
             isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 4_294_967_295
         ):
+            continue
+        if key in {"owner_generation", "connection_generation"} and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            continue
+        if key == "outcome" and value not in _SAFE_REMOTE_OUTCOMES:
+            continue
+        if key == "reconnect" and not isinstance(value, bool):
             continue
         if key in {"process_alive", "stderr_had_output"} and not isinstance(value, bool):
             continue

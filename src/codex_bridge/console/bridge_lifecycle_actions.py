@@ -383,7 +383,10 @@ class BridgeLifecycleController:
                 recovery_state="stopped",
                 port_release=True,
             )
-            window._bridge_stop_confirmation.confirm_process_and_ports_stopped()
+            if window._bridge_stop_confirmation.active:
+                window._bridge_stop_confirmation.confirm_process_and_ports_stopped()
+            elif window._stop_outcome_uncertain:
+                self.confirm_bridge_stopped()
             return False
         if not deadline_reached:
             return False
@@ -592,7 +595,8 @@ class BridgeLifecycleController:
             )
         else:
             window.bottom_status_label.setText(tr("Bridge endpoint observation failed"))
-        window._bridge_managed_retry_coordinator.reset_after_ready()
+        if window._bridge_managed_retry_coordinator.managed_active:
+            window._bridge_managed_retry_coordinator.schedule_retry()
         self._record_recovery(
             "bridge.launch.port_conflict",
             reason=(

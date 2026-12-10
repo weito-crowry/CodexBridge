@@ -193,7 +193,8 @@ def test_mark_shutdown_failed_clears_pending_request() -> None:
     coordinator, _, _, _, _, _ = make_coordinator()
     coordinator.request_shutdown()
 
-    coordinator.mark_shutdown_failed()
+    assert coordinator.mark_shutdown_failed()
+    assert not coordinator.mark_shutdown_failed()
 
     assert not coordinator.control_request_pending
 
