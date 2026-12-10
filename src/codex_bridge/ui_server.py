@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any, Protocol, cast
 
 import uvicorn
 from starlette.applications import Starlette
+
+from .logging_utils import log_event
 
 
 class UvicornServerLike(Protocol):
@@ -25,11 +28,33 @@ class UvicornShutdownController:
 
     def __init__(self) -> None:
         self._server: OuterUvicornServerLike | None = None
+        self._lifespan_failure: tuple[str, str] | None = None
 
     def bind(self, server: OuterUvicornServerLike) -> None:
         self._server = server
 
+    @property
+    def lifespan_failure(self) -> tuple[str, str] | None:
+        return self._lifespan_failure
+
     def request_shutdown(self) -> None:
+        log_event(
+            "bridge.outer.shutdown_request",
+            state="explicit",
+            process_id=os.getpid(),
+        )
+        if self._server is not None:
+            self._server.should_exit = True
+
+    def request_lifespan_failure(self, phase: str, error_category: str) -> None:
+        if self._lifespan_failure is None:
+            self._lifespan_failure = (phase, error_category)
+            log_event(
+                "bridge.outer.shutdown_request",
+                state=phase,
+                error_category=error_category,
+                process_id=os.getpid(),
+            )
         if self._server is not None:
             self._server.should_exit = True
 

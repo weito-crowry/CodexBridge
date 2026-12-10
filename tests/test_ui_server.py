@@ -28,6 +28,24 @@ def test_uvicorn_shutdown_controller_requests_outer_server_exit() -> None:
     controller.request_shutdown()
 
     assert server.should_exit is True
+    assert controller.lifespan_failure is None
+
+
+def test_uvicorn_shutdown_controller_preserves_lifespan_failure_reason() -> None:
+    class FakeOuterServer:
+        should_exit = False
+
+    server = FakeOuterServer()
+    controller = UvicornShutdownController()
+    controller.bind(server)  # type: ignore[arg-type]
+
+    controller.request_lifespan_failure("active", "RuntimeError")
+
+    assert server.should_exit is True
+    assert controller.lifespan_failure == ("active", "RuntimeError")
+
+    controller.request_shutdown()
+    assert controller.lifespan_failure == ("active", "RuntimeError")
 
 
 class FakeUvicornServer:

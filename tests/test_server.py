@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 from dataclasses import dataclass, replace
@@ -207,7 +208,9 @@ async def test_run_server_uses_configured_graceful_timeout_and_shared_log_format
     monkeypatch.setattr(
         server_module,
         "create_app",
-        lambda _config, shutdown_callback: captured.setdefault("callback", shutdown_callback),
+        lambda _config, shutdown_callback, lifespan_failure_callback=None: captured.setdefault(
+            "callback", shutdown_callback
+        ),
     )
     monkeypatch.setattr(server_module, "configure_logging", lambda: None, raising=False)
     monkeypatch.setattr(uvicorn, "Server", FakeServer)
@@ -224,6 +227,39 @@ async def test_run_server_uses_configured_graceful_timeout_and_shared_log_format
     config_used = captured["config"]
     assert config_used.timeout_graceful_shutdown == settings.shutdown_grace_seconds
     assert config_used.log_config is None
+
+
+@pytest.mark.asyncio
+async def test_run_server_raises_after_lifespan_failure_requests_exit(
+    tmp_path, monkeypatch
+) -> None:
+    settings = config(tmp_path)
+    captured: dict[str, Any] = {}
+
+    class FakeServer:
+        def __init__(self, _uvicorn_config: uvicorn.Config) -> None:
+            self.should_exit = False
+
+        async def serve(self) -> None:
+            captured["failure_callback"]("active", "RuntimeError")
+
+    def capture_app(
+        _config: BridgeConfig,
+        *,
+        shutdown_callback,
+        lifespan_failure_callback,
+    ) -> object:
+        captured["shutdown_callback"] = shutdown_callback
+        captured["failure_callback"] = lifespan_failure_callback
+        return object()
+
+    monkeypatch.setattr(server_module, "prepare_config", lambda value: value)
+    monkeypatch.setattr(server_module, "create_app", capture_app)
+    monkeypatch.setattr(server_module, "configure_logging", lambda: None, raising=False)
+    monkeypatch.setattr(uvicorn, "Server", FakeServer)
+
+    with pytest.raises(RuntimeError, match="lifespan failed"):
+        await server_module.run_server(settings)
 
 
 def test_server_registers_twenty_native_tools_plus_local_probe_tools(tmp_path) -> None:
@@ -950,6 +986,40 @@ async def test_enabled_github_mount_starts_before_runtime_and_closes_afterwards(
     assert runtime.shutdown_count == 1
 
 
+@pytest.mark.asyncio
+async def test_lifespan_closes_remote_provider_after_runtime_shutdown_failure(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = replace(
+        config(tmp_path),
+        github_mcp=GitHubMcpConfig(enabled=True, pat="fixture-secret"),
+    )
+    provider = FakeRemoteProvider(settings.github_mcp)
+
+    class BrokenRuntime(FakeRuntime):
+        async def shutdown(self) -> None:
+            self.shutdown_count += 1
+            raise RuntimeError("runtime shutdown fixture failure")
+
+    runtime = BrokenRuntime()
+    monkeypatch.setattr(
+        "codex_bridge.server.RemoteMcpProvider",
+        lambda _settings, *, shutdown_timeout: provider,
+    )
+    app = create_app(settings, runtime_factory=lambda _: runtime)
+
+    with pytest.raises(BaseExceptionGroup) as error_group:
+        async with app.router.lifespan_context(app):
+            pass
+
+    assert error_group.value.subgroup(RuntimeError) is not None
+    assert provider.start_count == 1
+    assert provider.close_count == 1
+    assert runtime.shutdown_count == 1
+    assert app.state.runtime is None
+    assert app.state.bridge is None
+
+
 def test_server_publishes_codex_delegation_instructions(tmp_path) -> None:
     runtime = FakeRuntime()
     app = create_app(config(tmp_path), runtime_factory=lambda _: runtime)
@@ -1375,7 +1445,189 @@ async def test_lifespan_starts_and_shutdowns_one_runtime(tmp_path) -> None:
     async with app.router.lifespan_context(app):
         assert runtime.start_count == 1
         assert app.state.bridge is runtime.bridge
+        assert app.state.lifespan_state == "ready"
     assert runtime.shutdown_count == 1
+    assert app.state.lifespan_state == "stopped"
+    assert app.state.lifespan_failure is None
+
+
+@pytest.mark.asyncio
+async def test_real_uvicorn_stops_listener_after_mcp_manager_child_failure(tmp_path) -> None:
+    runtime = FakeRuntime()
+    settings = replace(config(tmp_path), port=0)
+    controller = server_module.UvicornShutdownController()
+    app = create_app(
+        settings,
+        runtime_factory=lambda _: runtime,
+        lifespan_failure_callback=controller.request_lifespan_failure,
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=0,
+            lifespan="on",
+            log_config=None,
+            log_level="critical",
+            access_log=False,
+            timeout_graceful_shutdown=0.25,
+        )
+    )
+    controller.bind(server)
+    server_task = asyncio.create_task(server.serve())
+    try:
+        async with asyncio.timeout(3):
+            while not server.started:
+                await asyncio.sleep(0.01)
+        assert runtime.start_count == 1
+        assert server.servers
+        port = server.servers[0].sockets[0].getsockname()[1]
+        session_manager = app.state.mcp_lowlevel_server.session_manager
+        task_group = session_manager._task_group
+        assert task_group is not None
+
+        async def fail_owned_child() -> None:
+            raise RuntimeError("fixture child failure")
+
+        task_group.start_soon(fail_owned_child)
+
+        done, _ = await asyncio.wait({server_task}, timeout=0.4)
+        if not done:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            payload = (
+                b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":'
+                b'{"protocolVersion":"2025-11-25","capabilities":{},'
+                b'"clientInfo":{"name":"r2-fixture","version":"1"}}}'
+            )
+            writer.write(
+                b"POST /mcp HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Accept: application/json, text/event-stream\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(payload)}\r\n\r\n".encode()
+                + payload
+            )
+            await writer.drain()
+            status_line = await asyncio.wait_for(reader.readline(), timeout=1)
+            writer.close()
+            await writer.wait_closed()
+            pytest.fail(
+                "Uvicorn listener survived MCP manager failure; "
+                f"POST /mcp returned {status_line.decode(errors='replace').strip()}"
+            )
+
+        await asyncio.wait_for(asyncio.shield(server_task), timeout=2)
+        assert controller.lifespan_failure is not None
+        assert controller.lifespan_failure[0] == "active"
+        assert server.should_exit is True
+        assert server.servers is not None
+        assert all(not listener.sockets for listener in server.servers)
+        assert app.state.mcp_lowlevel_server.session_manager._task_group is None
+        assert runtime.shutdown_count == 1
+        assert app.state.runtime is None
+        assert app.state.bridge is None
+        with pytest.raises(OSError):
+            await asyncio.open_connection("127.0.0.1", port)
+    finally:
+        if not server_task.done():
+            server.should_exit = True
+            try:
+                await asyncio.wait_for(asyncio.shield(server_task), timeout=2)
+            except TimeoutError:
+                server_task.cancel()
+                try:
+                    await asyncio.wait_for(server_task, timeout=1)
+                except (asyncio.CancelledError, TimeoutError):
+                    pass
+
+
+@pytest.mark.asyncio
+async def test_lifespan_attempts_later_cleanup_stages_after_failures(tmp_path) -> None:
+    calls: list[str] = []
+
+    class BrokenRuntime(FakeRuntime):
+        async def shutdown(self) -> None:
+            calls.append("runtime")
+            raise RuntimeError("runtime cleanup failed")
+
+    runtime = BrokenRuntime()
+    app = create_app(
+        config(tmp_path),
+        runtime_factory=lambda _: runtime,
+    )
+
+    async def execution_close() -> None:
+        calls.append("execution")
+        raise ValueError("execution cleanup failed")
+
+    async def router_shutdown() -> None:
+        calls.append("router")
+        raise LookupError("router cleanup failed")
+
+    app.state.execution_target_router.close = execution_close
+    app.state.mcp_router.shutdown = router_shutdown
+
+    with pytest.raises(BaseExceptionGroup) as error_group:
+        async with app.router.lifespan_context(app):
+            assert app.state.runtime is runtime
+
+    assert error_group.value.subgroup(ValueError) is not None
+    assert calls == ["execution", "runtime", "router"]
+    assert app.state.runtime is None
+    assert app.state.bridge is None
+    assert app.state.lifespan_failure == ("shutdown", "ValueError")
+
+
+@pytest.mark.asyncio
+async def test_lifespan_cleans_runtime_after_partial_start_failure(tmp_path) -> None:
+    runtime = FakeRuntime()
+    failures: list[tuple[str, str]] = []
+
+    async def fail_start() -> None:
+        runtime.start_count += 1
+        raise RuntimeError("runtime start failed")
+
+    runtime.start = fail_start
+    app = create_app(
+        config(tmp_path),
+        runtime_factory=lambda _: runtime,
+        lifespan_failure_callback=lambda phase, category: failures.append((phase, category)),
+    )
+
+    with pytest.raises(BaseExceptionGroup) as error_group:
+        async with app.router.lifespan_context(app):
+            pytest.fail("a failed runtime startup must not yield")
+
+    assert error_group.value.subgroup(RuntimeError) is not None
+    assert runtime.start_count == 1
+    assert runtime.shutdown_count == 1
+    assert app.state.runtime is None
+    assert app.state.bridge is None
+    assert failures == [("startup", "RuntimeError")]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_cleanup_stage_timeout_still_runs_later_stages(tmp_path) -> None:
+    runtime = FakeRuntime()
+    settings = replace(config(tmp_path), shutdown_grace_seconds=0.03)
+    app = create_app(settings, runtime_factory=lambda _: runtime)
+    blocked = asyncio.Event()
+
+    async def stuck_execution_close() -> None:
+        await blocked.wait()
+
+    app.state.execution_target_router.close = stuck_execution_close
+
+    with pytest.raises(BaseExceptionGroup) as error_group:
+        async with asyncio.timeout(1):
+            async with app.router.lifespan_context(app):
+                pass
+
+    assert error_group.value.subgroup(TimeoutError) is not None
+    assert runtime.shutdown_count == 1
+    assert app.state.runtime is None
+    assert app.state.bridge is None
+    assert app.state.lifespan_failure == ("shutdown", "TimeoutError")
 
 
 @pytest.mark.asyncio
@@ -1690,3 +1942,148 @@ async def test_runtime_shutdown_cleans_worker_and_servers_when_monitor_close_fai
         "server_shutdown",
         "server_shutdown",
     ]
+
+
+@pytest.mark.asyncio
+async def test_runtime_shutdown_propagates_cancellation_after_later_cleanup(tmp_path) -> None:
+    import codex_bridge.server as server_module
+
+    calls: list[str] = []
+    monitor_started = asyncio.Event()
+    release_monitor = asyncio.Event()
+
+    class StubBridge:
+        async def interrupt_active_turns(self, **_kwargs) -> None:
+            calls.append("interrupt")
+
+        async def drain_final_answer_writes(self, *, close: bool = False) -> None:
+            calls.append("final_answers")
+
+    class StubResource:
+        async def shutdown(self, *_args) -> None:
+            calls.append("server")
+
+    class StubActivityStore:
+        def close_subscriptions(self) -> None:
+            calls.append("activity")
+
+    class StubMonitor:
+        async def close(self) -> None:
+            calls.append("monitor")
+            monitor_started.set()
+            await release_monitor.wait()
+
+    runtime = server_module.BridgeRuntime(
+        bridge=StubBridge(),
+        app_server=StubResource(),
+        activity_store=StubActivityStore(),
+        config=config(tmp_path),
+        ui_server=StubResource(),
+        external_monitor=StubMonitor(),
+    )
+    shutdown_task = asyncio.create_task(runtime.shutdown())
+    await asyncio.wait_for(monitor_started.wait(), timeout=1)
+    shutdown_task.cancel()
+    await asyncio.sleep(0.02)
+    release_monitor.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(shutdown_task, timeout=2)
+
+    assert calls == [
+        "activity",
+        "monitor",
+        "interrupt",
+        "server",
+        "server",
+        "final_answers",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_runtime_auth_disconnect_failure_does_not_skip_appserver_or_final_answers(
+    tmp_path,
+) -> None:
+    import codex_bridge.server as server_module
+
+    calls: list[str] = []
+
+    class StubBridge:
+        def disconnect_account_auth(self) -> None:
+            calls.append("auth")
+            raise RuntimeError("auth close failed")
+
+        async def interrupt_active_turns(self, **_kwargs) -> None:
+            calls.append("interrupt")
+
+        async def drain_final_answer_writes(self, *, close: bool = False) -> None:
+            calls.append("final_answers")
+
+    class StubResource:
+        async def shutdown(self, *_args) -> None:
+            calls.append("server")
+
+    class StubActivityStore:
+        def close_subscriptions(self) -> None:
+            calls.append("activity")
+
+    runtime = server_module.BridgeRuntime(
+        bridge=StubBridge(),
+        app_server=StubResource(),
+        activity_store=StubActivityStore(),
+        config=config(tmp_path),
+        ui_server=StubResource(),
+    )
+
+    with pytest.raises(RuntimeError, match="auth close failed"):
+        await runtime.shutdown()
+
+    assert calls == ["activity", "interrupt", "server", "auth", "server", "final_answers"]
+
+
+@pytest.mark.asyncio
+async def test_runtime_start_rollback_is_not_repeated_by_shutdown(tmp_path) -> None:
+    import codex_bridge.server as server_module
+
+    calls: list[str] = []
+
+    class StubBridge:
+        async def interrupt_active_turns(self, **_kwargs) -> None:
+            calls.append("interrupt")
+
+        async def drain_final_answer_writes(self, *, close: bool = False) -> None:
+            calls.append("final_answers")
+
+    class StubAppServer:
+        async def start(self) -> None:
+            calls.append("appserver_start")
+
+        async def shutdown(self, *_args) -> None:
+            calls.append("appserver_shutdown")
+
+    class BrokenUiServer:
+        async def start(self) -> None:
+            calls.append("ui_start")
+            raise RuntimeError("ui start failed")
+
+        async def shutdown(self, *_args) -> None:
+            calls.append("ui_shutdown")
+
+    class StubActivityStore:
+        def close_subscriptions(self) -> None:
+            calls.append("activity")
+
+    runtime = server_module.BridgeRuntime(
+        bridge=StubBridge(),
+        app_server=StubAppServer(),
+        activity_store=StubActivityStore(),
+        config=config(tmp_path),
+        ui_server=BrokenUiServer(),
+    )
+
+    with pytest.raises(RuntimeError, match="ui start failed"):
+        await runtime.start()
+    await runtime.shutdown()
+
+    assert calls.count("appserver_shutdown") == 1
+    assert calls.count("final_answers") == 1

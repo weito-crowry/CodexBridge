@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from importlib.resources import files as package_files
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
+import anyio
 from mcp.server import MCPServer
 from mcp.server.apps import Apps, ResourceCsp, client_supports_apps
 from mcp.server.lowlevel import Server as LowLevelServer
@@ -66,6 +68,42 @@ class RuntimeLike(Protocol):
     async def shutdown(self) -> None: ...
 
 
+CleanupOperation = Callable[[], Awaitable[Any]]
+LifespanFailureCallback = Callable[[str, str], None]
+
+
+async def _run_cleanup_stage(
+    stage: str,
+    operation: CleanupOperation,
+    timeout: float,
+) -> tuple[Any | None, BaseException | None]:
+    """Run one cleanup action shielded from its parent, with a local deadline."""
+    started = asyncio.get_running_loop().time()
+    result: Any | None = None
+    failure: BaseException | None = None
+    with anyio.CancelScope(shield=True):
+        with anyio.move_on_after(timeout) as deadline:
+            try:
+                result = await operation()
+            except BaseException as error:
+                failure = error
+        if deadline.cancel_called:
+            failure = TimeoutError(f"cleanup stage {stage} exceeded its deadline")
+        if failure is not None:
+            log_event(
+                "bridge.cleanup.failure",
+                state=stage,
+                error_category=type(failure).__name__,
+                duration=asyncio.get_running_loop().time() - started,
+                process_id=os.getpid(),
+            )
+    return result, failure
+
+
+def _shutdown_budget(config: BridgeConfig, stage_count: int = 9) -> float:
+    return config.shutdown_grace_seconds * stage_count
+
+
 @dataclass(slots=True)
 class BridgeRuntime:
     bridge: Bridge
@@ -77,14 +115,25 @@ class BridgeRuntime:
     workflow_manager: WorkflowWorkerManager | None = None
     workflow_service: WorkflowService | None = None
     workflow_definitions: WorkflowDefinitionRepository | None = None
+    _startup_rollback: set[str] = field(default_factory=set, init=False, repr=False)
 
     async def start(self) -> None:
         await self.app_server.start()
         try:
             await self.ui_server.start()
         except BaseException:
-            await self.app_server.shutdown(self.config.shutdown_grace_seconds)
-            await self.bridge.drain_final_answer_writes(close=True)
+            with anyio.CancelScope(shield=True):
+                self._startup_rollback.update({"app_server", "final_answers"})
+                await _run_cleanup_stage(
+                    "runtime_start.app_server_rollback",
+                    lambda: self.app_server.shutdown(self.config.shutdown_grace_seconds),
+                    self.config.shutdown_grace_seconds,
+                )
+                await _run_cleanup_stage(
+                    "runtime_start.final_answers_rollback",
+                    lambda: self.bridge.drain_final_answer_writes(close=True),
+                    self.config.shutdown_grace_seconds,
+                )
             raise
         refresh_account_auth = getattr(self.bridge, "refresh_account_auth", None)
         if callable(refresh_account_auth):
@@ -95,57 +144,104 @@ class BridgeRuntime:
 
     async def shutdown(self) -> None:
         shutdown_error: BaseException | None = None
-        try:
-            self.activity_store.close_subscriptions()
-        except BaseException as error:
-            shutdown_error = error
-        if self.external_monitor is not None:
-            try:
-                await self.external_monitor.close()
-            except BaseException as error:
-                shutdown_error = shutdown_error or error
-        ownership = WorkflowShutdownReport(frozenset(), True)
-        if self.workflow_manager is not None:
-            try:
-                ownership = await self.workflow_manager.shutdown()
-            except BaseException as error:
-                ownership = WorkflowShutdownReport(
-                    frozenset(), False, ("workflow worker shutdown failed",)
+        with anyio.CancelScope(shield=True):
+
+            async def close_subscriptions() -> None:
+                self.activity_store.close_subscriptions()
+
+            _, error = await _run_cleanup_stage(
+                "runtime.activity_subscriptions",
+                close_subscriptions,
+                self.config.shutdown_grace_seconds,
+            )
+            shutdown_error = shutdown_error or error
+
+            if self.external_monitor is not None:
+                _, error = await _run_cleanup_stage(
+                    "runtime.external_monitor",
+                    self.external_monitor.close,
+                    self.config.shutdown_grace_seconds,
                 )
                 shutdown_error = shutdown_error or error
-            if ownership.ownership_complete:
-                try:
-                    await self.bridge.interrupt_active_turns(
-                        wait_seconds=min(0.5, self.config.shutdown_grace_seconds),
-                        exclude_turns=ownership.owned_turns,
+
+            ownership = WorkflowShutdownReport(frozenset(), self.workflow_manager is None)
+            if self.workflow_manager is not None:
+                report, error = await _run_cleanup_stage(
+                    "runtime.workflow_manager",
+                    self.workflow_manager.shutdown,
+                    self.config.shutdown_grace_seconds,
+                )
+                shutdown_error = shutdown_error or error
+                if isinstance(report, WorkflowShutdownReport) and error is None:
+                    ownership = report
+                else:
+                    ownership = WorkflowShutdownReport(
+                        frozenset(), False, ("workflow worker shutdown failed",)
                     )
-                except BaseException as error:
-                    shutdown_error = shutdown_error or error
+
+            if ownership.ownership_complete:
+
+                async def interrupt_active_turns() -> None:
+                    if self.workflow_manager is not None:
+                        await self.bridge.interrupt_active_turns(
+                            wait_seconds=min(0.5, self.config.shutdown_grace_seconds),
+                            exclude_turns=ownership.owned_turns,
+                        )
+                    else:
+                        await self.bridge.interrupt_active_turns(
+                            wait_seconds=min(0.5, self.config.shutdown_grace_seconds)
+                        )
+
+                _, error = await _run_cleanup_stage(
+                    "runtime.interrupt_active_turns",
+                    interrupt_active_turns,
+                    self.config.shutdown_grace_seconds,
+                )
+                shutdown_error = shutdown_error or error
             else:
                 log_event("workflow.shutdown.ownership_unknown")
-        else:
-            try:
-                await self.bridge.interrupt_active_turns(
-                    wait_seconds=min(0.5, self.config.shutdown_grace_seconds)
+
+            _, error = await _run_cleanup_stage(
+                "runtime.ui_server",
+                lambda: self.ui_server.shutdown(self.config.shutdown_grace_seconds),
+                self.config.shutdown_grace_seconds,
+            )
+            shutdown_error = shutdown_error or error
+
+            disconnect_account_auth = getattr(self.bridge, "disconnect_account_auth", None)
+            if callable(disconnect_account_auth):
+
+                async def disconnect_auth() -> None:
+                    disconnect_account_auth()
+
+                _, error = await _run_cleanup_stage(
+                    "runtime.account_auth",
+                    disconnect_auth,
+                    self.config.shutdown_grace_seconds,
                 )
-            except BaseException as error:
                 shutdown_error = shutdown_error or error
-        try:
-            await self.ui_server.shutdown(self.config.shutdown_grace_seconds)
-        except BaseException as error:
-            shutdown_error = shutdown_error or error
-        disconnect_account_auth = getattr(self.bridge, "disconnect_account_auth", None)
-        if callable(disconnect_account_auth):
-            disconnect_account_auth()
-        try:
-            await self.app_server.shutdown(self.config.shutdown_grace_seconds)
-        except BaseException as error:
-            shutdown_error = shutdown_error or error
-        try:
-            await self.bridge.drain_final_answer_writes(close=True)
-        except BaseException as error:
-            shutdown_error = shutdown_error or error
-        log_event("bridge.shutdown")
+
+            if "app_server" not in self._startup_rollback:
+                _, error = await _run_cleanup_stage(
+                    "runtime.app_server",
+                    lambda: self.app_server.shutdown(self.config.shutdown_grace_seconds),
+                    self.config.shutdown_grace_seconds,
+                )
+                shutdown_error = shutdown_error or error
+
+            if "final_answers" not in self._startup_rollback:
+                _, error = await _run_cleanup_stage(
+                    "runtime.final_answers",
+                    lambda: self.bridge.drain_final_answer_writes(close=True),
+                    self.config.shutdown_grace_seconds,
+                )
+                shutdown_error = shutdown_error or error
+
+            log_event(
+                "bridge.shutdown",
+                state="failed" if shutdown_error is not None else "complete",
+                process_id=os.getpid(),
+            )
         if shutdown_error is not None:
             raise shutdown_error
 
@@ -344,6 +440,7 @@ def create_app(
     *,
     runtime_factory: Callable[[BridgeConfig], RuntimeLike] | None = None,
     shutdown_callback: ShutdownCallback | None = None,
+    lifespan_failure_callback: LifespanFailureCallback | None = None,
     observability: ObservabilityLogger | None = None,
 ) -> Starlette:
     apps = Apps()
@@ -373,6 +470,29 @@ def create_app(
         return runtime.bridge
 
     execution_router = ExecutionTargetRouter(config.targets, bridge)
+
+    def report_lifespan_failure(app: Starlette, phase: str, error: BaseException) -> None:
+        if app.state.lifespan_failure is not None:
+            return
+        category = type(error).__name__
+        app.state.lifespan_failure = (phase, category)
+        app.state.lifespan_state = "failed"
+        log_event(
+            "bridge.lifespan.failure",
+            state=phase,
+            error_category=category,
+            process_id=os.getpid(),
+        )
+        if lifespan_failure_callback is not None:
+            try:
+                lifespan_failure_callback(phase, category)
+            except BaseException as callback_error:
+                log_event(
+                    "bridge.lifespan.failure_notify_error",
+                    state=phase,
+                    error_category=type(callback_error).__name__,
+                    process_id=os.getpid(),
+                )
 
     @apps.tool(
         resource_uri=app_resource_uri,
@@ -905,21 +1025,34 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        observer.server_start()
+        app.state.lifespan_state = "starting"
+        app.state.lifespan_failure = None
+        log_event("bridge.lifespan.start", state="starting", process_id=os.getpid())
+        observer_started = False
+        ready = False
+        outer_error: BaseException | None = None
         try:
+            observer.server_start()
+            observer_started = True
             async with wire_server.session_manager.run():
-                runtime: RuntimeLike
-                if runtime_factory is None:
-                    runtime = build_runtime(config, shutdown_callback=shutdown_callback)
-                else:
-                    runtime = runtime_factory(config)
-                runtime_holder["runtime"] = runtime
-                app.state.runtime = runtime
-                app.state.bridge = runtime.bridge
-                runtime_started = False
+                router_start_attempted = False
+                mcp_events_start_attempted = False
+                runtime_start_attempted = False
+                execution_router_start_attempted = False
                 try:
+                    runtime: RuntimeLike
+                    if runtime_factory is None:
+                        runtime = build_runtime(config, shutdown_callback=shutdown_callback)
+                    else:
+                        runtime = runtime_factory(config)
+                    runtime_holder["runtime"] = runtime
+                    app.state.runtime = runtime
+                    app.state.bridge = runtime.bridge
+
+                    router_start_attempted = True
                     await router.start()
                     if mcp_events is not None:
+                        mcp_events_start_attempted = True
                         await mcp_events.start()
                         set_event_publisher = getattr(runtime.bridge, "set_event_publisher", None)
                         if callable(set_event_publisher):
@@ -927,24 +1060,101 @@ def create_app(
                                 mcp_events.publish_terminal,
                                 target_id=local_target_id,
                             )
+                    runtime_start_attempted = True
                     await runtime.start()
-                    runtime_started = True
+                    execution_router_start_attempted = True
                     await execution_router.start()
+                    ready = True
+                    app.state.lifespan_state = "ready"
+                    log_event("bridge.lifespan.ready", state="ready", process_id=os.getpid())
                     yield
+                    app.state.lifespan_state = "stopping"
+                    log_event(
+                        "bridge.lifespan.shutdown_begin",
+                        state="normal",
+                        process_id=os.getpid(),
+                    )
+                except BaseException as error:
+                    report_lifespan_failure(app, "active" if ready else "startup", error)
+                    raise
                 finally:
-                    try:
-                        if mcp_events is not None:
-                            await mcp_events.stop()
-                    finally:
-                        await execution_router.close()
-                        if runtime_started:
-                            await runtime.shutdown()
-                        await router.shutdown()
-                    runtime_holder["runtime"] = None
-                    app.state.runtime = None
-                    app.state.bridge = None
+                    with anyio.CancelScope(shield=True):
+                        failure_before_cleanup = app.state.lifespan_failure
+                        cleanup_error: BaseException | None = None
+
+                        async def attempt_cleanup(
+                            stage: str, operation: CleanupOperation, timeout: float
+                        ) -> None:
+                            nonlocal cleanup_error
+                            _, error = await _run_cleanup_stage(stage, operation, timeout)
+                            if error is not None:
+                                cleanup_error = cleanup_error or error
+                                report_lifespan_failure(app, "shutdown", error)
+
+                        if mcp_events is not None and mcp_events_start_attempted:
+                            await attempt_cleanup(
+                                "lifespan.mcp_events",
+                                mcp_events.stop,
+                                config.shutdown_grace_seconds,
+                            )
+                        if execution_router_start_attempted:
+                            await attempt_cleanup(
+                                "lifespan.execution_router",
+                                execution_router.close,
+                                config.shutdown_grace_seconds,
+                            )
+                        if runtime_start_attempted:
+                            await attempt_cleanup(
+                                "lifespan.runtime",
+                                runtime.shutdown,
+                                _shutdown_budget(config),
+                            )
+                        if router_start_attempted:
+                            await attempt_cleanup(
+                                "lifespan.tool_router",
+                                router.shutdown,
+                                config.shutdown_grace_seconds,
+                            )
+
+                        async def clear_runtime_state() -> None:
+                            runtime_holder["runtime"] = None
+                            app.state.runtime = None
+                            app.state.bridge = None
+
+                        await attempt_cleanup(
+                            "lifespan.state_clear",
+                            clear_runtime_state,
+                            config.shutdown_grace_seconds,
+                        )
+                        if cleanup_error is not None and failure_before_cleanup is None:
+                            raise cleanup_error
+        except BaseException as error:
+            outer_error = error
+            if app.state.lifespan_failure is None:
+                report_lifespan_failure(app, "active" if ready else "startup", error)
+            raise
         finally:
-            observer.server_shutdown()
+            if observer_started:
+
+                async def stop_observer() -> None:
+                    observer.server_shutdown()
+
+                _, observer_error = await _run_cleanup_stage(
+                    "lifespan.observer",
+                    stop_observer,
+                    config.shutdown_grace_seconds,
+                )
+                if observer_error is not None:
+                    report_lifespan_failure(app, "shutdown", observer_error)
+                    if outer_error is None:
+                        raise observer_error
+            failed = app.state.lifespan_failure is not None
+            app.state.lifespan_state = "failed" if failed else "stopped"
+            log_event(
+                "bridge.lifespan.end",
+                state="failed" if failed else "normal",
+                process_id=os.getpid(),
+            )
 
     middleware = [Middleware(MCPObservabilityMiddleware, observer=observer)]
     middleware.append(
@@ -998,6 +1208,8 @@ def create_app(
     app.state.mcp_events = mcp_events
     app.state.runtime = None
     app.state.bridge = None
+    app.state.lifespan_state = "stopped"
+    app.state.lifespan_failure = None
     return app
 
 
@@ -1007,7 +1219,11 @@ async def run_server(config: BridgeConfig) -> None:
     configure_logging()
     config = prepare_config(config)
     controller = UvicornShutdownController()
-    app = create_app(config, shutdown_callback=controller.request_shutdown)
+    app = create_app(
+        config,
+        shutdown_callback=controller.request_shutdown,
+        lifespan_failure_callback=controller.request_lifespan_failure,
+    )
     server = uvicorn.Server(
         uvicorn.Config(
             app,
@@ -1020,3 +1236,6 @@ async def run_server(config: BridgeConfig) -> None:
     )
     controller.bind(server)
     await server.serve()
+    if controller.lifespan_failure is not None:
+        phase, category = controller.lifespan_failure
+        raise RuntimeError(f"Bridge lifespan failed during {phase} ({category})")
