@@ -141,3 +141,74 @@ def isolate_fake_client_main_window_processes(monkeypatch: pytest.MonkeyPatch) -
         return original_init(self, config, parent, *args, **kwargs)
 
     monkeypatch.setattr(main_window_module.MainWindow, "__init__", isolated_init)
+
+
+@pytest.fixture(autouse=True)
+def isolate_console_bridge_process_observations(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use port-0/process fakes in Console lifecycle tests; never inspect host Bridge ports."""
+    if request.path.name not in {
+        "test_console_main_window_runtime.py",
+        "test_console_bridge_lifecycle_actions.py",
+        "test_console_tray_controller.py",
+    }:
+        return
+    from codex_bridge.console import bridge_lifecycle_actions as lifecycle_actions
+    from codex_bridge.console import bridge_runtime_observer as runtime_observer
+    from codex_bridge.console.bridge_process_recovery import (
+        BridgeEndpoint,
+        BridgeRuntimeConfig,
+        EndpointListenerObservation,
+        ListenerState,
+    )
+
+    runtime_config = BridgeRuntimeConfig(
+        endpoints=(
+            BridgeEndpoint("mcp", "127.0.0.1", 0),
+            BridgeEndpoint("ui", "127.0.0.1", 0),
+        ),
+        shutdown_grace_seconds=0.1,
+    )
+
+    class _NoopConsoleObserver:
+        def bridge_launch_observation(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def bridge_status_observation(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def bridge_recovery_observation(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    noop_observer = _NoopConsoleObserver()
+    monkeypatch.setattr(lifecycle_actions, "get_observer", lambda: noop_observer)
+    monkeypatch.setattr(runtime_observer, "get_observer", lambda: noop_observer)
+    monkeypatch.setattr(
+        lifecycle_actions,
+        "resolve_bridge_runtime_config",
+        lambda _config: runtime_config,
+    )
+    monkeypatch.setattr(
+        lifecycle_actions,
+        "observe_endpoint_listeners",
+        lambda endpoints, *, managed_pid: tuple(
+            EndpointListenerObservation(
+                endpoint,
+                ListenerState.FREE if managed_pid is None else ListenerState.OWNED,
+                () if managed_pid is None else (managed_pid,),
+            )
+            for endpoint in endpoints
+        ),
+    )
+    monkeypatch.setattr(
+        lifecycle_actions,
+        "get_process_identity",
+        lambda process_id, include_image_path=True: {
+            "pid": process_id,
+            "creation_time_100ns": 1,
+            "image_path": "C:/test/python.exe" if include_image_path else None,
+            "active": True,
+        },
+    )
+    monkeypatch.setattr(lifecycle_actions, "terminate_process_if_identity", lambda *_a, **_k: True)

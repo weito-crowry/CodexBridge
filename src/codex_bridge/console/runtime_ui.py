@@ -19,6 +19,9 @@ _RUNTIME_LABELS = {
     "stopped": "Runtime: stopped",
     "control_failed": "Runtime: control failed",
     "stop_timed_out": "Runtime: stop timed out",
+    "recovering": "Runtime: recovering managed Bridge",
+    "port_conflict": "Runtime: Bridge port conflict",
+    "recovery_failed": "Runtime: recovery failed",
 }
 
 
@@ -106,12 +109,28 @@ class RuntimeUiPresenter:
 
     def _update_bridge_controls(self) -> None:
         window = self._window
-        enabled = (
-            not window._closing
-            and window._runtime_state == "console_started"
+        ready = (
+            window._runtime_state == "console_started"
             and window._bridge_ready
             and window._app_server_ready
+        )
+        recoverable_managed = (
+            getattr(window, "_detached_launch_started", False)
             and window._control_token is not None
+            and window._runtime_state
+            in {
+                "console_started_unreachable",
+                "control_failed",
+                "stop_timed_out",
+                "port_conflict",
+                "recovery_failed",
+            }
+        )
+        enabled = (
+            not window._closing
+            and (ready or recoverable_managed)
+            and (not ready or window._control_token is not None)
+            and (not recoverable_managed or window._control_token is not None)
             and not window._bridge_transition
             and not window._tunnel_is_transitioning()
         )
@@ -187,6 +206,7 @@ class RuntimeUiPresenter:
                 "launching",
                 "restarting",
                 "stopping",
+                "recovering",
                 "external_unreachable",
                 "console_started_unreachable",
             }
@@ -196,6 +216,8 @@ class RuntimeUiPresenter:
             "launch_failed",
             "control_failed",
             "stop_timed_out",
+            "port_conflict",
+            "recovery_failed",
         }:
             state = tr("Error")
         elif not window._health_observed and not window._status_observed:

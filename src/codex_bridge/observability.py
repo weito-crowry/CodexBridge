@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -65,6 +66,61 @@ _BRIDGE_LAUNCH_EVENTS = frozenset(
 _BRIDGE_LAUNCH_REASONS = frozenset(
     {"console_launch", "readiness_timeout", "late_ready", "child_exit"}
 )
+_BRIDGE_RECOVERY_EVENTS = frozenset(
+    {
+        "bridge.launch.identity_recorded",
+        "bridge.launch.port_conflict",
+        "bridge.recovery.stop_waiting",
+        "bridge.recovery.grace_expired",
+        "bridge.recovery.terminate_requested",
+        "bridge.recovery.terminate_failed",
+        "bridge.recovery.port_conflict",
+        "bridge.recovery.failed",
+        "bridge.recovery.stopped",
+        "bridge.recovery.relaunch_result",
+    }
+)
+_BRIDGE_RECOVERY_REASONS = frozenset(
+    {
+        "console_launch",
+        "configuration_unavailable",
+        "port_not_free",
+        "port_observation_unknown",
+        "control_shutdown_acknowledged",
+        "control_request_failed",
+        "process_exit_and_ports_free",
+        "shutdown_grace_expired",
+        "listener_not_owned_or_free",
+        "terminated_process_not_released",
+        "shutdown_timeout",
+        "process_identity_unavailable",
+        "termination_failed",
+        "managed_process_unresponsive",
+        "stop_confirmed",
+    }
+)
+_BRIDGE_RECOVERY_STATES = frozenset(
+    {
+        "managed",
+        "identity_unknown",
+        "port_conflict",
+        "recovery_failed",
+        "stopping",
+        "active",
+        "exited",
+        "reused",
+        "identity_mismatch",
+        "unknown",
+        "recovering",
+        "stopped",
+        "relaunching",
+    }
+)
+_LISTENER_STATES = frozenset({"free", "owned", "foreign", "unknown"})
+_BRIDGE_RECOVERY_KILL_RESULTS = frozenset({"failed", "requested", "exit_or_port_release_timeout"})
+_BRIDGE_RECOVERY_RELAUNCH_RESULTS = frozenset(
+    {"blocked", "requested", "not_requested", "started", "failed"}
+)
 _ALLOWED_FIELDS = {
     "method",
     "path",
@@ -88,6 +144,21 @@ _ALLOWED_FIELDS = {
     "managed",
     "bridge_pid",
     "launch_generation",
+    "creation_time_100ns",
+    "mcp_host",
+    "mcp_port",
+    "ui_host",
+    "ui_port",
+    "mcp_listener_state",
+    "ui_listener_state",
+    "mcp_listener_pid",
+    "ui_listener_pid",
+    "recovery_state",
+    "error_category",
+    "grace_seconds",
+    "kill_result",
+    "port_release",
+    "relaunch_result",
 }
 _observer: ObservabilityLogger | None = None
 
@@ -254,6 +325,53 @@ class ObservabilityLogger:
             reason=reason,
             launch_generation=launch_generation,
             bridge_pid=bridge_pid,
+        )
+
+    def bridge_recovery_observation(
+        self,
+        event: str,
+        *,
+        reason: str,
+        bridge_pid: int | None = None,
+        creation_time_100ns: int | None = None,
+        launch_generation: int | None = None,
+        mcp_host: str | None = None,
+        mcp_port: int | None = None,
+        ui_host: str | None = None,
+        ui_port: int | None = None,
+        mcp_listener_state: str | None = None,
+        ui_listener_state: str | None = None,
+        mcp_listener_pid: int | None = None,
+        ui_listener_pid: int | None = None,
+        recovery_state: str | None = None,
+        error_category: str | None = None,
+        grace_seconds: float | None = None,
+        kill_result: str | None = None,
+        port_release: bool | None = None,
+        relaunch_result: str | None = None,
+    ) -> None:
+        if event not in _BRIDGE_RECOVERY_EVENTS or reason not in _BRIDGE_RECOVERY_REASONS:
+            return
+        self._emit(
+            event,
+            reason=reason,
+            bridge_pid=bridge_pid,
+            creation_time_100ns=creation_time_100ns,
+            launch_generation=launch_generation,
+            mcp_host=mcp_host,
+            mcp_port=mcp_port,
+            ui_host=ui_host,
+            ui_port=ui_port,
+            mcp_listener_state=mcp_listener_state,
+            ui_listener_state=ui_listener_state,
+            mcp_listener_pid=mcp_listener_pid,
+            ui_listener_pid=ui_listener_pid,
+            recovery_state=recovery_state,
+            error_category=error_category,
+            grace_seconds=grace_seconds,
+            kill_result=kill_result,
+            port_release=port_release,
+            relaunch_result=relaunch_result,
         )
 
     def mcp_request_start(
@@ -426,6 +544,8 @@ class ObservabilityLogger:
                         if event in _BRIDGE_STATUS_EVENTS
                         else _BRIDGE_LAUNCH_REASONS
                         if event in _BRIDGE_LAUNCH_EVENTS
+                        else _BRIDGE_RECOVERY_REASONS
+                        if event in _BRIDGE_RECOVERY_EVENTS
                         else frozenset()
                     )
                     if not isinstance(value, str) or value not in allowed_reasons:
@@ -439,21 +559,27 @@ class ObservabilityLogger:
                     "consecutive_failures",
                     "bridge_pid",
                     "launch_generation",
+                    "creation_time_100ns",
+                    "mcp_port",
+                    "ui_port",
+                    "mcp_listener_pid",
+                    "ui_listener_pid",
                 }:
                     if isinstance(value, bool) or not isinstance(value, int):
                         value = None
-                    elif (
-                        key
-                        in {
-                            "attempt_id",
-                            "tunnel_pid",
-                            "recovery_delay_ms",
-                            "consecutive_failures",
-                            "bridge_pid",
-                            "launch_generation",
-                        }
-                        and value < 1
-                    ):
+                    elif key in {
+                        "attempt_id",
+                        "tunnel_pid",
+                        "recovery_delay_ms",
+                        "consecutive_failures",
+                        "bridge_pid",
+                        "launch_generation",
+                        "creation_time_100ns",
+                        "mcp_port",
+                        "ui_port",
+                        "mcp_listener_pid",
+                        "ui_listener_pid",
+                    } and value < (0 if key == "creation_time_100ns" else 1):
                         value = None
                     elif (
                         key
@@ -465,6 +591,8 @@ class ObservabilityLogger:
                         and value > 4_294_967_295
                     ):
                         value = None
+                    elif key in {"mcp_port", "ui_port"} and value > 65_535:
+                        value = None
                 elif key in {
                     "health_ok",
                     "bridge_ready",
@@ -473,6 +601,32 @@ class ObservabilityLogger:
                 }:
                     if not isinstance(value, bool):
                         value = None
+                elif key == "port_release" and not isinstance(value, bool):
+                    value = None
+                elif key in {"mcp_host", "ui_host", "error_category"}:
+                    value = self._safe_string(value)
+                elif key == "recovery_state":
+                    if not isinstance(value, str) or value not in _BRIDGE_RECOVERY_STATES:
+                        value = None
+                elif key in {"mcp_listener_state", "ui_listener_state"}:
+                    if not isinstance(value, str) or value not in _LISTENER_STATES:
+                        value = None
+                elif key == "kill_result":
+                    if not isinstance(value, str) or value not in _BRIDGE_RECOVERY_KILL_RESULTS:
+                        value = None
+                elif key == "relaunch_result":
+                    if not isinstance(value, str) or value not in _BRIDGE_RECOVERY_RELAUNCH_RESULTS:
+                        value = None
+                elif key == "grace_seconds":
+                    if (
+                        not isinstance(value, (int, float))
+                        or isinstance(value, bool)
+                        or not math.isfinite(float(value))
+                        or value <= 0
+                    ):
+                        value = None
+                    else:
+                        value = round(float(value), 3)
                 elif key == "duration_ms":
                     if not isinstance(value, (int, float)) or isinstance(value, bool):
                         value = None

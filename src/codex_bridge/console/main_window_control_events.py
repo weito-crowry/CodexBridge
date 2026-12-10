@@ -73,7 +73,7 @@ def apply_control_success(window: MainWindow, key: str) -> None:
         window._bridge_transition_coordinator.acknowledge_shutdown_success()
     ):
         return
-    window._bridge_stop_confirmation.begin()
+    window._begin_stop_confirmation()
     window.bottom_status_label.setText(tr("Bridge shutdown requested"))
     window._request_health()
 
@@ -94,6 +94,15 @@ def apply_control_failure(window: MainWindow, key: str, message: str) -> None:
     if key != "control:shutdown":
         return
     window._bridge_transition_coordinator.mark_shutdown_failed()
+    if window._detached_launch_started and window._managed_bridge_identity is not None:
+        window._bridge_transition = True
+        window._set_runtime_state("recovering")
+        window.bottom_status_label.setText(
+            tr("Bridge control request failed; checking managed process")
+        )
+        window._begin_stop_confirmation(reason="control_request_failed")
+        window._request_health()
+        return
     window._bridge_stop_confirmation.cancel()
     if window._exit_shutdown_pending:
         window._finish_exit()

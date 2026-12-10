@@ -45,6 +45,7 @@ from .api_result_dispatcher import ApiResultDispatcher
 from .appearance import AppearanceController, install_appearance
 from .bridge_lifecycle_actions import BridgeLifecycleController
 from .bridge_managed_retry import BridgeManagedRetryCoordinator
+from .bridge_process_recovery import EndpointListenerObservation, ManagedBridgeIdentity
 from .bridge_readiness import BridgeReadinessCoordinator
 from .bridge_runtime_observer import BridgeRuntimeObserver
 from .bridge_stop_confirmation import BridgeStopConfirmationCoordinator
@@ -314,6 +315,10 @@ class MainWindow(QMainWindow):
         self._detached_launch_started = False
         self._detached_pid: int | None = None
         self._detached_process_creation_time_100ns: int | None = None
+        self._managed_bridge_identity: ManagedBridgeIdentity | None = None
+        self._last_bridge_listener_observations: tuple[EndpointListenerObservation, ...] = ()
+        self._stop_termination_requested = False
+        self._bridge_recovery_failure_state: str | None = None
         self._control_token: str | None = None
         self._control_token_dialog: ControlTokenDialog | None = None
         self._approval_control_pending = False
@@ -389,6 +394,7 @@ class MainWindow(QMainWindow):
             on_confirmed=self._on_stop_confirmation_confirmed,
             on_timed_out=self._on_stop_confirmation_timed_out,
             request_health=self._request_health,
+            poll_managed_process=self._bridge_lifecycle_controller.poll_managed_stop,
             clock=monotonic,
         )
         self._bridge_transition_coordinator = BridgeTransitionCoordinator(
@@ -1155,8 +1161,20 @@ class MainWindow(QMainWindow):
     def _maybe_finish_stop_confirmation(self) -> None:
         self._bridge_stop_confirmation.maybe_finish()
 
+    def _begin_stop_confirmation(self, *, reason: str = "control_shutdown_acknowledged") -> None:
+        timeout = self._bridge_lifecycle_controller.begin_stop_confirmation(reason=reason)
+        self._bridge_stop_confirmation.begin(timeout_seconds=timeout)
+        if self._exit_shutdown_pending:
+            self._exit_deadline = monotonic() + timeout + 1.0
+            self.exit_timer.start(int((timeout + 1.0) * 1_000))
+
     def _on_stop_confirmation_tick(self) -> None:
         self._bridge_stop_confirmation.tick()
+        if self._exit_shutdown_pending and self._bridge_stop_confirmation.active:
+            deadline = self._bridge_stop_confirmation.deadline + 1.0
+            if deadline > self._exit_deadline:
+                self._exit_deadline = deadline
+                self.exit_timer.start(max(1, int((deadline - monotonic()) * 1_000)))
 
     def _on_stop_confirmation_confirmed(self) -> None:
         if self._exit_shutdown_pending:
@@ -1442,11 +1460,19 @@ class MainWindow(QMainWindow):
             return
         if self._detached_launch_started and self._control_token is not None:
             self._exit_shutdown_pending = True
+            if self._managed_bridge_identity is not None:
+                timeout = self._bridge_lifecycle_controller.stop_confirmation_timeout()
+                self._exit_deadline = monotonic() + timeout + 1.0
+                self.exit_timer.start(max(1, int((timeout + 1.0) * 1_000)))
             self._request_bridge_shutdown(allow_closing=True)
             return
         self._finish_exit()
 
     def _on_exit_timeout(self) -> None:
+        if self._bridge_stop_confirmation.active:
+            self._exit_deadline = self._bridge_stop_confirmation.deadline + 1.0
+            self.exit_timer.start(max(1, int((self._exit_deadline - monotonic()) * 1_000)))
+            return
         self._finish_exit()
 
     def _finish_exit(self) -> None:

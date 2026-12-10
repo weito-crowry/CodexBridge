@@ -6,6 +6,12 @@ from codex_bridge.console import bridge_lifecycle_actions as lifecycle_actions_m
 from codex_bridge.console import bridge_readiness as bridge_readiness_module
 from codex_bridge.console import bridge_runtime_observer as runtime_observer_module
 from codex_bridge.console import main_window as main_window_module
+from codex_bridge.console.bridge_process_recovery import (
+    BridgeEndpoint,
+    BridgeRuntimeConfig,
+    EndpointListenerObservation,
+    ListenerState,
+)
 from codex_bridge.console.codex_resolver import CodexResolution
 from codex_bridge.console.config import ConsoleConfig
 from codex_bridge.console.main_window import MainWindow
@@ -585,6 +591,8 @@ def test_managed_tunnel_profile_is_rechecked_after_bridge_restart(tmp_path, monk
     client.control_success("control:shutdown")
     client.failure("health", "Bridge unavailable")
     client.failure("bridge-status", "Bridge unavailable")
+    _mark_managed_process_exited(monkeypatch)
+    window._on_stop_confirmation_tick()
     assert len(generator_calls) == 1
     assert window._tunnel_profile_status == "not_run"
     assert "Managed profile generation and doctor: Not run" in (
@@ -737,7 +745,7 @@ def test_managed_launch_readiness_soft_timeout_keeps_owned_launch_waiting(monkey
     window.close()
 
 
-def test_close_aborts_probe_and_readiness_only_without_stopping_bridge() -> None:
+def test_close_waits_for_managed_process_and_listener_shutdown(monkeypatch) -> None:
     _application()
     client = FakeClient()
     probe = FakeCodexProbe()
@@ -761,6 +769,9 @@ def test_close_aborts_probe_and_readiness_only_without_stopping_bridge() -> None
     client.control_success("control:shutdown")
     client.failure("health", "Bridge unavailable")
     client.failure("bridge-status", "Bridge unavailable")
+    assert not client.aborted_all
+    _mark_managed_process_exited(monkeypatch)
+    window._on_stop_confirmation_tick()
     assert client.aborted_all
     assert probe.aborts == 1
     assert launcher.closes == 1
@@ -1103,6 +1114,10 @@ def _owned_window(
     return window, client, launcher
 
 
+def _mark_managed_process_exited(monkeypatch) -> None:
+    monkeypatch.setattr(lifecycle_actions_module, "get_process_identity", lambda *_a, **_k: None)
+
+
 def test_owned_ready_bridge_enables_stop_and_restart_with_process_local_token() -> None:
     window, client, launcher = _owned_window()
 
@@ -1218,7 +1233,7 @@ def test_two_failed_external_bridge_status_observations_take_over_without_shutdo
     window.close()
 
 
-def test_stop_requires_bridge_disappearance_after_202_and_clears_ownership() -> None:
+def test_stop_requires_process_exit_and_listener_release_after_202(monkeypatch) -> None:
     window, client, launcher = _owned_window()
     old_token = launcher.control_tokens[0]
 
@@ -1230,6 +1245,9 @@ def test_stop_requires_bridge_disappearance_after_202_and_clears_ownership() -> 
     client.failure("health", "Bridge unavailable")
     assert window.runtime_state == "stopping"
     client.failure("bridge-status", "Bridge unavailable")
+    assert window.runtime_state == "stopping"
+    _mark_managed_process_exited(monkeypatch)
+    window._on_stop_confirmation_tick()
 
     assert window.runtime_state == "stopped"
     assert window._control_token is None
@@ -1497,11 +1515,11 @@ def test_stop_timeout_late_unavailable_confirms_stopped_and_allows_start() -> No
     client.failure("health", "Bridge unavailable")
     client.failure("bridge-status", "Bridge unavailable")
 
-    assert window.runtime_state == "stopped"
-    assert window._control_token is None
-    assert window._detached_pid is None
-    assert not window._detached_launch_started
-    assert window.start_bridge_button.isEnabled()
+    assert window.runtime_state == "stop_timed_out"
+    assert window._control_token is not None
+    assert window._detached_pid is not None
+    assert window._detached_launch_started
+    assert not window.start_bridge_button.isEnabled()
     assert len(launcher.calls) == 1
     window.close()
 
@@ -1518,10 +1536,10 @@ def test_restart_timeout_late_stop_does_not_automatically_relaunch() -> None:
     client.failure("health", "Bridge unavailable")
     client.failure("bridge-status", "Bridge unavailable")
 
-    assert window.runtime_state == "stopped"
+    assert window.runtime_state == "stop_timed_out"
     assert len(launcher.calls) == 1
     assert tunnel.started == 0
-    assert window.start_bridge_button.isEnabled()
+    assert window._detached_launch_started
     window.close()
 
 
@@ -1533,8 +1551,8 @@ def test_unexpected_unreachable_owned_bridge_does_not_reenable_start() -> None:
 
     assert window.runtime_state == "console_started_unreachable"
     assert not window.start_bridge_button.isEnabled()
-    assert not window.stop_bridge_button.isEnabled()
-    assert not window.restart_bridge_button.isEnabled()
+    assert window.stop_bridge_button.isEnabled()
+    assert window.restart_bridge_button.isEnabled()
     window.close()
 
 
@@ -1544,13 +1562,14 @@ def test_control_failure_does_not_trigger_duplicate_launch() -> None:
     window.stop_bridge_button.click()
     client.control_failure("control:shutdown")
 
-    assert window.runtime_state == "control_failed"
+    assert window.runtime_state == "recovering"
+    assert window._bridge_stop_confirmation.active
     assert len(launcher.calls) == 1
     assert not window.start_bridge_button.isEnabled()
     window.close()
 
 
-def test_restart_relaunches_after_confirmed_stop_with_fresh_token() -> None:
+def test_restart_relaunches_after_confirmed_stop_with_fresh_token(monkeypatch) -> None:
     window, client, launcher = _owned_window()
     old_token = launcher.control_tokens[0]
 
@@ -1559,6 +1578,8 @@ def test_restart_relaunches_after_confirmed_stop_with_fresh_token() -> None:
     client.control_success("control:shutdown")
     client.failure("health", "Bridge unavailable")
     client.failure("bridge-status", "Bridge unavailable")
+    _mark_managed_process_exited(monkeypatch)
+    window._on_stop_confirmation_tick()
 
     assert len(launcher.calls) == 2
     assert launcher.control_tokens[1] != old_token
@@ -1571,7 +1592,7 @@ def test_restart_relaunches_after_confirmed_stop_with_fresh_token() -> None:
     window.close()
 
 
-def test_restart_restores_managed_tunnel_once_after_new_bridge_ready() -> None:
+def test_restart_restores_managed_tunnel_once_after_new_bridge_ready(monkeypatch) -> None:
     tunnel = ManagedTunnel()
     window, client, launcher = _owned_window(tunnel)
 
@@ -1580,6 +1601,8 @@ def test_restart_restores_managed_tunnel_once_after_new_bridge_ready() -> None:
     client.control_success("control:shutdown")
     client.failure("health", "Bridge unavailable")
     client.failure("bridge-status", "Bridge unavailable")
+    _mark_managed_process_exited(monkeypatch)
+    window._on_stop_confirmation_tick()
     client.result("launch:health", {"status": "ok"})
     client.result("launch:status", {"bridge": "ready", "app_server": "ready"})
 
@@ -1589,13 +1612,15 @@ def test_restart_restores_managed_tunnel_once_after_new_bridge_ready() -> None:
     window.close()
 
 
-def test_restart_with_stopped_tunnel_does_not_start_it_after_readiness() -> None:
+def test_restart_with_stopped_tunnel_does_not_start_it_after_readiness(monkeypatch) -> None:
     window, client, launcher = _owned_window()
 
     window.restart_bridge_button.click()
     client.control_success("control:shutdown")
     client.failure("health", "Bridge unavailable")
     client.failure("bridge-status", "Bridge unavailable")
+    _mark_managed_process_exited(monkeypatch)
+    window._on_stop_confirmation_tick()
     client.result("launch:health", {"status": "ok"})
     client.result("launch:status", {"bridge": "ready", "app_server": "ready"})
 
@@ -1604,7 +1629,7 @@ def test_restart_with_stopped_tunnel_does_not_start_it_after_readiness() -> None
     window.close()
 
 
-def test_restart_relaunch_failure_does_not_start_managed_tunnel() -> None:
+def test_restart_relaunch_failure_does_not_start_managed_tunnel(monkeypatch) -> None:
     tunnel = ManagedTunnel()
     window, client, launcher = _owned_window(tunnel)
     launcher.started = False
@@ -1613,8 +1638,312 @@ def test_restart_relaunch_failure_does_not_start_managed_tunnel() -> None:
     client.control_success("control:shutdown")
     client.failure("health", "Bridge unavailable")
     client.failure("bridge-status", "Bridge unavailable")
+    _mark_managed_process_exited(monkeypatch)
+    window._on_stop_confirmation_tick()
 
     assert window.runtime_state == "launch_failed"
     assert tunnel.started == 0
     assert len(launcher.control_tokens) == 2
+    window.close()
+
+
+def test_managed_recovery_waits_for_grace_then_terminates_exact_identity_once(monkeypatch) -> None:
+    now = [100.0]
+    monkeypatch.setattr(main_window_module, "monotonic", lambda: now[0])
+    window, client, launcher = _owned_window()
+    termination_calls: list[tuple[int, dict[str, object]]] = []
+
+    def terminate(process_id: int, **identity: object) -> bool:
+        termination_calls.append((process_id, identity))
+        return True
+
+    monkeypatch.setattr(lifecycle_actions_module, "terminate_process_if_identity", terminate)
+    timeout = window._bridge_lifecycle_controller.stop_confirmation_timeout()
+
+    window.restart_bridge_button.click()
+    client.control_failure("control:shutdown")
+    client.failure("health", "Bridge unavailable")
+    client.failure("bridge-status", "Bridge unavailable")
+    now[0] += timeout - 0.01
+    window._on_stop_confirmation_tick()
+
+    assert termination_calls == []
+    assert window.runtime_state == "recovering"
+    assert len(launcher.calls) == 1
+
+    now[0] += 0.02
+    window._on_stop_confirmation_tick()
+
+    assert len(termination_calls) == 1
+    assert termination_calls[0][0] == 1234
+    assert termination_calls[0][1] == {
+        "expected_creation_time_100ns": 1,
+        "expected_image_path": "C:/test/python.exe",
+        "expected_parent_pid": None,
+        "expected_parent_creation_time_100ns": None,
+    }
+    assert window.runtime_state == "recovering"
+    assert len(launcher.calls) == 1
+
+    _mark_managed_process_exited(monkeypatch)
+    now[0] += 0.35
+    window._on_stop_confirmation_tick()
+
+    assert len(termination_calls) == 1
+    assert len(launcher.calls) == 2
+    assert window.runtime_state == "launching"
+    window.close()
+
+
+def test_healthy_http_observations_prevent_force_termination(monkeypatch) -> None:
+    now = [500.0]
+    monkeypatch.setattr(main_window_module, "monotonic", lambda: now[0])
+    window, client, _launcher = _owned_window()
+    termination_calls: list[int] = []
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "terminate_process_if_identity",
+        lambda process_id, **_identity: termination_calls.append(process_id) or True,
+    )
+
+    window.restart_bridge_button.click()
+    client.control_failure("control:shutdown")
+    client.result("health", {"status": "ok"})
+    client.result("bridge-status", {"bridge": "ready", "app_server": "ready"})
+    now[0] = window._stop_confirmation_deadline
+    window._on_stop_confirmation_tick()
+
+    assert termination_calls == []
+    assert window._detached_launch_started
+    assert window.runtime_state == "stop_timed_out"
+    window.close()
+
+
+def test_managed_venv_listener_child_is_terminated_only_with_verified_parent_identity(
+    monkeypatch,
+) -> None:
+    now = [900.0]
+    monkeypatch.setattr(main_window_module, "monotonic", lambda: now[0])
+    window, client, launcher = _owned_window()
+    child_killed = False
+    termination_calls: list[tuple[int, dict[str, object]]] = []
+
+    def process_identity(process_id: int, include_image_path: bool = True):
+        if child_killed:
+            return None
+        if process_id == 1234:
+            return {
+                "pid": 1234,
+                "creation_time_100ns": 1,
+                "image_path": "C:/test/python.exe" if include_image_path else None,
+                "active": True,
+            }
+        if process_id == 5678:
+            return {
+                "pid": 5678,
+                "creation_time_100ns": 2,
+                "image_path": "C:/base/python.exe" if include_image_path else None,
+                "active": True,
+                "parent_pid": 1234,
+            }
+        return None
+
+    def observe_listeners(endpoints, *, managed_pid, managed_pids=None):
+        if child_killed:
+            return tuple(
+                EndpointListenerObservation(endpoint, ListenerState.FREE) for endpoint in endpoints
+            )
+        known = set(managed_pids or ())
+        if managed_pid is not None:
+            known.add(managed_pid)
+        state = ListenerState.OWNED if {5678}.issubset(known) else ListenerState.FOREIGN
+        return tuple(
+            EndpointListenerObservation(
+                endpoint,
+                state,
+                (5678,),
+            )
+            for endpoint in endpoints
+        )
+
+    def terminate(process_id: int, **identity: object) -> bool:
+        nonlocal child_killed
+        termination_calls.append((process_id, identity))
+        child_killed = True
+        return True
+
+    monkeypatch.setattr(lifecycle_actions_module, "get_process_identity", process_identity)
+    monkeypatch.setattr(lifecycle_actions_module, "observe_endpoint_listeners", observe_listeners)
+    monkeypatch.setattr(lifecycle_actions_module, "terminate_process_if_identity", terminate)
+    window.restart_bridge_button.click()
+    client.control_failure("control:shutdown")
+    client.failure("health", "Bridge unavailable")
+    client.failure("bridge-status", "Bridge unavailable")
+    now[0] = window._stop_confirmation_deadline
+    window._on_stop_confirmation_tick()
+
+    assert termination_calls == [
+        (
+            5678,
+            {
+                "expected_creation_time_100ns": 2,
+                "expected_image_path": "C:/base/python.exe",
+                "expected_parent_pid": 1234,
+                "expected_parent_creation_time_100ns": 1,
+            },
+        )
+    ]
+    assert len(launcher.calls) == 1
+
+    now[0] += 0.1
+    window._on_stop_confirmation_tick()
+
+    assert len(launcher.calls) == 2
+    assert window.runtime_state == "launching"
+    window.close()
+
+
+def test_foreign_listener_blocks_kill_and_relaunch(monkeypatch) -> None:
+    now = [800.0]
+    monkeypatch.setattr(main_window_module, "monotonic", lambda: now[0])
+    window, client, launcher = _owned_window()
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "observe_endpoint_listeners",
+        lambda endpoints, *, managed_pid: tuple(
+            EndpointListenerObservation(endpoint, ListenerState.FOREIGN, (9876,))
+            for endpoint in endpoints
+        ),
+    )
+    termination_calls: list[int] = []
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "terminate_process_if_identity",
+        lambda process_id, **_identity: termination_calls.append(process_id) or True,
+    )
+
+    window.restart_bridge_button.click()
+    client.control_failure("control:shutdown")
+    client.failure("health", "Bridge unavailable")
+    client.failure("bridge-status", "Bridge unavailable")
+    now[0] = window._stop_confirmation_deadline
+    window._on_stop_confirmation_tick()
+
+    assert termination_calls == []
+    assert window.runtime_state == "port_conflict"
+    assert window.restart_bridge_button.isEnabled()
+    assert len(launcher.calls) == 1
+    assert "9876" in window.bottom_status_label.text()
+    window.close()
+
+
+def test_launch_preflight_reports_foreign_listener_without_starting_process(monkeypatch) -> None:
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "observe_endpoint_listeners",
+        lambda endpoints, *, managed_pid: tuple(
+            EndpointListenerObservation(endpoint, ListenerState.FOREIGN, (6543,))
+            for endpoint in endpoints
+        ),
+    )
+    client = FakeClient()
+    probe = FakeCodexProbe()
+    launcher = FakeLauncher()
+    window = MainWindow(
+        _config(),
+        api_client=client,
+        codex_probe=probe,
+        runtime_launcher=launcher,
+        tray_available=False,
+    )
+    probe.result(CodexResolution("C:/Codex/codex.exe", "1.2.3", "path"))
+    client.failure("health", "Bridge unavailable")
+    client.failure("bridge-status", "Bridge unavailable")
+
+    assert launcher.calls == []
+    assert window.runtime_state == "port_conflict"
+    assert "6543" in window.bottom_status_label.text()
+    window.close()
+
+
+def test_recovery_diagnostic_failure_does_not_block_port_conflict_state(monkeypatch) -> None:
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "get_observer",
+        lambda: (_ for _ in ()).throw(OSError("diagnostic destination unavailable")),
+    )
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "observe_endpoint_listeners",
+        lambda endpoints, *, managed_pid: tuple(
+            EndpointListenerObservation(endpoint, ListenerState.FOREIGN, (6543,))
+            for endpoint in endpoints
+        ),
+    )
+    client = FakeClient()
+    probe = FakeCodexProbe()
+    launcher = FakeLauncher()
+    window = MainWindow(
+        _config(),
+        api_client=client,
+        codex_probe=probe,
+        runtime_launcher=launcher,
+        tray_available=False,
+    )
+    probe.result(CodexResolution("C:/Codex/codex.exe", "1.2.3", "path"))
+    client.failure("health", "Bridge unavailable")
+    client.failure("bridge-status", "Bridge unavailable")
+
+    assert launcher.calls == []
+    assert window.runtime_state == "port_conflict"
+    window.close()
+
+
+def test_config_change_uses_old_endpoints_for_stop_and_new_endpoints_for_relaunch(
+    monkeypatch,
+) -> None:
+    from dataclasses import replace
+
+    old_config = BridgeRuntimeConfig(
+        endpoints=(
+            BridgeEndpoint("mcp", "127.0.0.1", 39121),
+            BridgeEndpoint("ui", "127.0.0.1", 39122),
+        ),
+        shutdown_grace_seconds=0.2,
+    )
+    new_config = BridgeRuntimeConfig(
+        endpoints=(
+            BridgeEndpoint("mcp", "127.0.0.1", 39221),
+            BridgeEndpoint("ui", "127.0.0.1", 39222),
+        ),
+        shutdown_grace_seconds=0.2,
+    )
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "resolve_bridge_runtime_config",
+        lambda config: old_config if config.port == 8001 else new_config,
+    )
+    window, client, launcher = _owned_window()
+    window._config = replace(window._config, port=39222)
+    observed_endpoints: list[tuple[BridgeEndpoint, ...]] = []
+
+    def observe(endpoints, *, managed_pid):
+        observed_endpoints.append(endpoints)
+        state = ListenerState.FREE if endpoints == old_config.endpoints else ListenerState.FOREIGN
+        owners = () if state is ListenerState.FREE else (7654,)
+        return tuple(EndpointListenerObservation(endpoint, state, owners) for endpoint in endpoints)
+
+    monkeypatch.setattr(lifecycle_actions_module, "observe_endpoint_listeners", observe)
+    window.restart_bridge_button.click()
+    client.control_success("control:shutdown")
+    client.failure("health", "Bridge unavailable")
+    client.failure("bridge-status", "Bridge unavailable")
+    _mark_managed_process_exited(monkeypatch)
+    window._on_stop_confirmation_tick()
+
+    assert old_config.endpoints in observed_endpoints
+    assert new_config.endpoints in observed_endpoints
+    assert len(launcher.calls) == 1
+    assert window.runtime_state == "port_conflict"
+    assert "7654" in window.bottom_status_label.text()
     window.close()

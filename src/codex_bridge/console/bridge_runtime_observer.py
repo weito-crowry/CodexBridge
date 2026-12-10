@@ -218,7 +218,9 @@ class BridgeRuntimeObserver:
             elif fresh_observations and (
                 not window._health_ok and not window._bridge_ready and not window._app_server_ready
             ):
-                window._confirm_bridge_stopped()
+                # A failed HTTP observation is not proof that the managed process or its
+                # listeners have stopped. The stop coordinator verifies both independently.
+                set_tunnel_bridge_ready(window, False)
                 return
             else:
                 set_tunnel_bridge_ready(window, False)

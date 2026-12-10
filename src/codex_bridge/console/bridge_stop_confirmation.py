@@ -5,6 +5,7 @@ from time import monotonic
 from typing import Protocol
 
 _STOP_CONFIRMATION_TIMEOUT_SECONDS = 10.0
+_POST_TERMINATION_TIMEOUT_SECONDS = 10.0
 
 
 class StopConfirmationTimer(Protocol):
@@ -21,12 +22,14 @@ class BridgeStopConfirmationCoordinator:
         on_confirmed: Callable[[], None],
         on_timed_out: Callable[[], None],
         request_health: Callable[[], None],
+        poll_managed_process: Callable[[bool], bool] | None = None,
         clock: Callable[[], float] = monotonic,
     ) -> None:
         self._timer = timer
         self._on_confirmed = on_confirmed
         self._on_timed_out = on_timed_out
         self._request_health = request_health
+        self._poll_managed_process = poll_managed_process or (lambda _deadline_reached: False)
         self._clock = clock
         self._active = False
         self._health_unavailable = False
@@ -53,11 +56,13 @@ class BridgeStopConfirmationCoordinator:
     def deadline(self, value: float) -> None:
         self._deadline = value
 
-    def begin(self) -> None:
+    def begin(self, *, timeout_seconds: float = _STOP_CONFIRMATION_TIMEOUT_SECONDS) -> None:
+        if timeout_seconds <= 0:
+            raise ValueError("stop confirmation timeout must be positive")
         self._active = True
         self._health_unavailable = False
         self._status_unavailable = False
-        self._deadline = self._clock() + _STOP_CONFIRMATION_TIMEOUT_SECONDS
+        self._deadline = self._clock() + timeout_seconds
         self._timer.start()
 
     def observe_health(self, available: bool) -> None:
@@ -73,21 +78,31 @@ class BridgeStopConfirmationCoordinator:
         self.maybe_finish()
 
     def maybe_finish(self) -> None:
-        if self._active and self._health_unavailable and self._status_unavailable:
-            self.complete()
-            self._on_confirmed()
+        # HTTP reachability alone cannot prove that the managed process and listeners stopped.
+        return
 
     def tick(self) -> None:
         if not self._active:
             self._timer.stop()
-        elif self._health_unavailable and self._status_unavailable:
-            self.complete()
-            self._on_confirmed()
-        elif self._clock() >= self._deadline:
+            return
+        now = self._clock()
+        deadline_reached = now >= self._deadline
+        if self._poll_managed_process(deadline_reached):
+            self._deadline = now + _POST_TERMINATION_TIMEOUT_SECONDS
+            return
+        if not self._active:
+            return
+        if deadline_reached:
             self.cancel()
             self._on_timed_out()
         else:
             self._request_health()
+
+    def confirm_process_and_ports_stopped(self) -> None:
+        if not self._active:
+            return
+        self.complete()
+        self._on_confirmed()
 
     def cancel(self) -> None:
         self._active = False

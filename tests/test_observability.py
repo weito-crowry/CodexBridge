@@ -201,6 +201,45 @@ def test_tunnel_observability_omits_invalid_field_types(tmp_path) -> None:
     assert "recovery_delay_ms" not in record
 
 
+def test_bridge_recovery_observability_records_identity_endpoints_and_result(tmp_path) -> None:
+    from codex_bridge.observability import ObservabilityLogger
+
+    log_path = tmp_path / "recovery.jsonl"
+    observer = ObservabilityLogger(log_path)
+    observer.bridge_recovery_observation(
+        "bridge.recovery.terminate_requested",
+        reason="managed_process_unresponsive",
+        bridge_pid=4321,
+        creation_time_100ns=133_800_000_000_000_000,
+        launch_generation=7,
+        mcp_host="127.0.0.1",
+        mcp_port=39101,
+        ui_host="127.0.0.1",
+        ui_port=39102,
+        mcp_listener_state="owned",
+        ui_listener_state="owned",
+        mcp_listener_pid=4321,
+        ui_listener_pid=4321,
+        recovery_state="recovering",
+        grace_seconds=0.4,
+        kill_result="requested",
+    )
+
+    record = json.loads(log_path.read_text(encoding="utf-8").strip())
+
+    assert record["event"] == "bridge.recovery.terminate_requested"
+    assert record["reason"] == "managed_process_unresponsive"
+    assert record["bridge_pid"] == 4321
+    assert record["creation_time_100ns"] == 133_800_000_000_000_000
+    assert record["launch_generation"] == 7
+    assert record["mcp_host"] == "127.0.0.1"
+    assert record["mcp_port"] == 39101
+    assert record["ui_port"] == 39102
+    assert record["mcp_listener_state"] == "owned"
+    assert record["kill_result"] == "requested"
+    assert not any("token" in key for key in record)
+
+
 @pytest.mark.asyncio
 async def test_mcp_request_records_status_duration_and_protocol_without_payloads(tmp_path) -> None:
     from codex_bridge.observability import MCPObservabilityMiddleware, ObservabilityLogger

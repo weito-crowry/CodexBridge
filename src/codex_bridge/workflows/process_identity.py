@@ -234,3 +234,54 @@ def terminate_spawned_python(
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         _kernel32.CloseHandle(handle)
+
+
+def terminate_process_if_identity(
+    process_id: int,
+    *,
+    expected_creation_time_100ns: int,
+    expected_image_path: str | None = None,
+    expected_parent_pid: int | None = None,
+    expected_parent_creation_time_100ns: int | None = None,
+    exit_code: int = 1,
+) -> bool:
+    """Terminate one process only after revalidating it on the same Windows handle."""
+    if os.name != "nt":
+        raise RuntimeError("process termination requires Windows")
+    if not 0 <= exit_code <= 0xFFFFFFFF:
+        raise ValueError("process exit code is outside the DWORD range")
+    if (expected_parent_pid is None) != (expected_parent_creation_time_100ns is None):
+        raise ValueError("parent PID and creation time must be provided together")
+    handle = _open_process(
+        process_id,
+        _PROCESS_TERMINATE | _PROCESS_QUERY_LIMITED_INFORMATION | _SYNCHRONIZE,
+    )
+    if handle is None:
+        return False
+    try:
+        if _creation_time(handle) != expected_creation_time_100ns:
+            raise RuntimeError(f"refusing to terminate reused PID {process_id}")
+        if expected_image_path is not None:
+            image_path = _image_path(handle)
+            if os.path.normcase(image_path) != os.path.normcase(expected_image_path):
+                raise RuntimeError(f"refusing to terminate PID {process_id}: image changed")
+        if not _is_active_handle(handle):
+            return False
+        if expected_parent_pid is not None and expected_parent_creation_time_100ns is not None:
+            if process_parent_pid(process_id) != expected_parent_pid:
+                raise RuntimeError(f"refusing to terminate PID {process_id}: parent changed")
+            parent_identity = get_process_identity(expected_parent_pid, include_image_path=False)
+            if (
+                parent_identity is None
+                or parent_identity["creation_time_100ns"] != expected_parent_creation_time_100ns
+            ):
+                raise RuntimeError(
+                    f"refusing to terminate PID {process_id}: parent identity changed"
+                )
+            if not _is_active_handle(handle):
+                return False
+        if not _kernel32.TerminateProcess(handle, exit_code):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return True
+    finally:
+        _kernel32.CloseHandle(handle)

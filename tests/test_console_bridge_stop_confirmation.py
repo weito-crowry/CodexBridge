@@ -40,10 +40,10 @@ def _coordinator() -> tuple[BridgeStopConfirmationCoordinator, FakeTimer, FakeCl
     return coordinator, timer, clock, events
 
 
-def test_begin_sets_ten_second_deadline_and_resets_observations() -> None:
+def test_begin_sets_configured_deadline_and_resets_observations() -> None:
     coordinator, timer, clock, _events = _coordinator()
 
-    coordinator.begin()
+    coordinator.begin(timeout_seconds=15.0)
     coordinator.observe_health(False)
     clock.now = 25.0
     coordinator.begin()
@@ -56,7 +56,7 @@ def test_begin_sets_ten_second_deadline_and_resets_observations() -> None:
     assert timer.running
 
 
-def test_observations_confirm_once_only_after_both_endpoints_are_unavailable() -> None:
+def test_http_disappearance_does_not_confirm_process_shutdown() -> None:
     coordinator, timer, _clock, events = _coordinator()
     coordinator.begin()
 
@@ -72,6 +72,11 @@ def test_observations_confirm_once_only_after_both_endpoints_are_unavailable() -
 
     coordinator.observe_status(False)
     coordinator.observe_health(False)
+
+    assert coordinator.active
+    assert events == []
+
+    coordinator.confirm_process_and_ports_stopped()
 
     assert not coordinator.active
     assert timer.stops == 1
@@ -114,7 +119,7 @@ def test_tick_repolls_then_times_out_once() -> None:
     assert events == ["health", "timed_out"]
 
 
-def test_tick_confirms_unavailability_before_checking_expired_deadline() -> None:
+def test_tick_does_not_confirm_unavailability_without_process_and_port_evidence() -> None:
     coordinator, timer, clock, events = _coordinator()
     coordinator.begin()
     coordinator._health_unavailable = True
@@ -123,9 +128,37 @@ def test_tick_confirms_unavailability_before_checking_expired_deadline() -> None
 
     coordinator.tick()
 
-    assert events == ["confirmed"]
+    assert events == ["timed_out"]
     assert not coordinator.active
     assert not timer.running
+
+
+def test_tick_allows_one_finite_post_termination_observation_window() -> None:
+    timer = FakeTimer()
+    clock = FakeClock(0.0)
+    events: list[str] = []
+    requests: list[bool] = []
+    coordinator = BridgeStopConfirmationCoordinator(
+        timer,
+        on_confirmed=lambda: events.append("confirmed"),
+        on_timed_out=lambda: events.append("timed_out"),
+        request_health=lambda: None,
+        poll_managed_process=lambda deadline: requests.append(deadline) or len(requests) == 1,
+        clock=clock,
+    )
+    coordinator.begin(timeout_seconds=1.0)
+    clock.now = 1.0
+    coordinator.tick()
+
+    assert coordinator.active
+    assert coordinator.deadline == 11.0
+    assert events == []
+    assert requests == [True]
+
+    clock.now = 11.0
+    coordinator.tick()
+    assert events == ["timed_out"]
+    assert not coordinator.active
 
 
 def test_cancel_complete_inactive_tick_and_deadline_setter() -> None:

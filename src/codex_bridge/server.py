@@ -123,17 +123,20 @@ class BridgeRuntime:
             await self.ui_server.start()
         except BaseException:
             with anyio.CancelScope(shield=True):
-                self._startup_rollback.update({"app_server", "final_answers"})
-                await _run_cleanup_stage(
+                _, app_server_error = await _run_cleanup_stage(
                     "runtime_start.app_server_rollback",
                     lambda: self.app_server.shutdown(self.config.shutdown_grace_seconds),
                     self.config.shutdown_grace_seconds,
                 )
-                await _run_cleanup_stage(
+                if app_server_error is None:
+                    self._startup_rollback.add("app_server")
+                _, final_answers_error = await _run_cleanup_stage(
                     "runtime_start.final_answers_rollback",
                     lambda: self.bridge.drain_final_answer_writes(close=True),
                     self.config.shutdown_grace_seconds,
                 )
+                if final_answers_error is None:
+                    self._startup_rollback.add("final_answers")
             raise
         refresh_account_auth = getattr(self.bridge, "refresh_account_auth", None)
         if callable(refresh_account_auth):

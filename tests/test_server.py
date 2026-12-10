@@ -2042,7 +2042,7 @@ async def test_runtime_auth_disconnect_failure_does_not_skip_appserver_or_final_
 
 
 @pytest.mark.asyncio
-async def test_runtime_start_rollback_is_not_repeated_by_shutdown(tmp_path) -> None:
+async def test_runtime_start_rollback_retries_only_failed_cleanup_during_shutdown(tmp_path) -> None:
     import codex_bridge.server as server_module
 
     calls: list[str] = []
@@ -2055,11 +2055,16 @@ async def test_runtime_start_rollback_is_not_repeated_by_shutdown(tmp_path) -> N
             calls.append("final_answers")
 
     class StubAppServer:
+        shutdown_calls = 0
+
         async def start(self) -> None:
             calls.append("appserver_start")
 
         async def shutdown(self, *_args) -> None:
             calls.append("appserver_shutdown")
+            self.shutdown_calls += 1
+            if self.shutdown_calls == 1:
+                raise RuntimeError("rollback shutdown failed")
 
     class BrokenUiServer:
         async def start(self) -> None:
@@ -2085,5 +2090,5 @@ async def test_runtime_start_rollback_is_not_repeated_by_shutdown(tmp_path) -> N
         await runtime.start()
     await runtime.shutdown()
 
-    assert calls.count("appserver_shutdown") == 1
+    assert calls.count("appserver_shutdown") == 2
     assert calls.count("final_answers") == 1

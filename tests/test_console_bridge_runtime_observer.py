@@ -213,7 +213,7 @@ def test_uncertain_stop_with_fresh_ready_observations_restores_ownership() -> No
     assert all(event[0] != "begin_transition" for event in window.trace)
 
 
-def test_uncertain_stop_with_fresh_unavailable_observations_confirms_stop() -> None:
+def test_uncertain_stop_with_http_unavailability_waits_for_process_evidence() -> None:
     window = _Window()
     window._health_observed = True
     window._status_observed = True
@@ -222,7 +222,8 @@ def test_uncertain_stop_with_fresh_unavailable_observations_confirms_stop() -> N
 
     observer.apply_runtime_observation()
 
-    assert window.trace == [("confirm_stopped",)]
+    assert window._stop_outcome_uncertain
+    assert window.trace == [("tunnel", False)]
 
 
 @pytest.mark.parametrize("observed", ["health", "status"])
