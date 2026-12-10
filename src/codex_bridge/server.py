@@ -869,7 +869,10 @@ def create_app(
             lambda: execution_router.codex_final_answer(thread_id, turn_id, target_id)
         )
 
-    remote_provider = RemoteMcpProvider(config.github_mcp)
+    remote_provider = RemoteMcpProvider(
+        config.github_mcp,
+        shutdown_timeout=config.shutdown_grace_seconds,
+    )
     router = ToolRouter(mcp, remote_provider)
     wire_server = LowLevelServer(
         "CodexBridge",

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+import gc
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -446,6 +447,252 @@ async def test_disconnect_keeps_provider_reconnectable_before_next_call() -> Non
 
 
 @pytest.mark.asyncio
+async def test_cancelled_caller_during_reconnect_is_not_sent() -> None:
+    reconnect_entered = asyncio.Event()
+    release_reconnect = asyncio.Event()
+    factory_calls = 0
+
+    class ReconnectGateHttpClient:
+        def __init__(self, headers: dict[str, str], *, gated: bool) -> None:
+            self.client = FakeHttpClient(headers)
+            self.gated = gated
+
+        async def __aenter__(self) -> ReconnectGateHttpClient:
+            if self.gated:
+                reconnect_entered.set()
+                await release_reconnect.wait()
+            await self.client.__aenter__()
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            await self.client.__aexit__()
+
+    def http_client_factory(**kwargs: Any) -> ReconnectGateHttpClient:
+        nonlocal factory_calls
+        factory_calls += 1
+        return ReconnectGateHttpClient(kwargs["headers"], gated=factory_calls == 2)
+
+    provider = RemoteMcpProvider(
+        settings(),
+        http_client_factory=http_client_factory,
+        transport_factory=fake_transport,
+        client_factory=FakeClient,
+    )
+    try:
+        await provider.start()
+        await provider.handle_transport_failure(ConnectionError("closed"))
+        abandoned = asyncio.create_task(provider.call_tool("must_not_send", {}))
+        await asyncio.wait_for(reconnect_entered.wait(), timeout=2)
+        abandoned.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await abandoned
+
+        release_reconnect.set()
+        result = await asyncio.wait_for(provider.call_tool("next_call", {}), timeout=2)
+
+        assert result.content[0].text == "ok"
+        assert [call[0] for call in FakeSession.instances[-1].calls] == ["next_call"]
+        assert provider._owner_task is not None and not provider._owner_task.done()
+    finally:
+        release_reconnect.set()
+        await asyncio.wait_for(provider.close(), timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_close_during_reconnect_reports_unsent_call_as_disconnected() -> None:
+    reconnect_entered = asyncio.Event()
+    release_reconnect = asyncio.Event()
+    factory_calls = 0
+
+    class ReconnectGateHttpClient:
+        def __init__(self, headers: dict[str, str], *, gated: bool) -> None:
+            self.client = FakeHttpClient(headers)
+            self.gated = gated
+
+        async def __aenter__(self) -> ReconnectGateHttpClient:
+            if self.gated:
+                reconnect_entered.set()
+                await release_reconnect.wait()
+            await self.client.__aenter__()
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            await self.client.__aexit__()
+
+    def http_client_factory(**kwargs: Any) -> ReconnectGateHttpClient:
+        nonlocal factory_calls
+        factory_calls += 1
+        return ReconnectGateHttpClient(kwargs["headers"], gated=factory_calls == 2)
+
+    provider = RemoteMcpProvider(
+        settings(),
+        http_client_factory=http_client_factory,
+        transport_factory=fake_transport,
+        client_factory=FakeClient,
+    )
+    call: asyncio.Task[Any] | None = None
+    try:
+        await provider.start()
+        await provider.handle_transport_failure(ConnectionError("closed"))
+        call = asyncio.create_task(provider.call_tool("must_not_send", {}))
+        await asyncio.wait_for(reconnect_entered.wait(), timeout=2)
+
+        await asyncio.wait_for(provider.close(), timeout=2)
+
+        with pytest.raises(RemoteMcpError, match="disconnected"):
+            await asyncio.wait_for(call, timeout=2)
+        assert all(not session.calls for session in FakeSession.instances)
+        assert provider._owner_task is None
+    finally:
+        release_reconnect.set()
+        if call is not None and not call.done():
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+        await asyncio.wait_for(provider.close(), timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_reconnect_future_is_retrieved_when_owner_fails() -> None:
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    loop_errors: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+    reconnect_entered = asyncio.Event()
+    release_reconnect = asyncio.Event()
+    factory_calls = 0
+
+    class ReconnectGateHttpClient:
+        def __init__(self, headers: dict[str, str], *, gated: bool) -> None:
+            self.client = FakeHttpClient(headers)
+            self.gated = gated
+
+        async def __aenter__(self) -> ReconnectGateHttpClient:
+            if self.gated:
+                reconnect_entered.set()
+                await release_reconnect.wait()
+            await self.client.__aenter__()
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            await self.client.__aexit__()
+
+    def http_client_factory(**kwargs: Any) -> ReconnectGateHttpClient:
+        nonlocal factory_calls
+        factory_calls += 1
+        return ReconnectGateHttpClient(kwargs["headers"], gated=factory_calls == 2)
+
+    provider = RemoteMcpProvider(
+        settings(),
+        http_client_factory=http_client_factory,
+        transport_factory=fake_transport,
+        client_factory=FakeClient,
+    )
+    abandoned: asyncio.Task[Any] | None = None
+    owner: asyncio.Task[None] | None = None
+    try:
+        await provider.start()
+        await provider.handle_transport_failure(ConnectionError("closed"))
+        abandoned = asyncio.create_task(provider.call_tool("cancel_then_fail", {}))
+        await asyncio.wait_for(reconnect_entered.wait(), timeout=2)
+        request = provider._active_request
+        assert request is not None
+        abandoned_future = request.future
+        owner = provider._owner_task
+        assert owner is not None
+
+        abandoned.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await abandoned
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(owner, timeout=2)
+        await asyncio.sleep(0)
+        gc.collect()
+
+        assert abandoned_future.cancelled()
+        assert not loop_errors
+
+        result = await asyncio.wait_for(provider.call_tool("next_call", {}), timeout=2)
+        assert result.content[0].text == "ok"
+        assert [call[0] for call in FakeSession.instances[-1].calls] == ["next_call"]
+    finally:
+        release_reconnect.set()
+        if abandoned is not None and not abandoned.done():
+            abandoned.cancel()
+            with suppress(asyncio.CancelledError):
+                await abandoned
+        if owner is not None and not owner.done():
+            owner.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(owner, timeout=2)
+        await asyncio.wait_for(provider.close(), timeout=2)
+        loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
+async def test_caller_cancel_racing_call_result_leaves_no_unretrieved_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    loop_errors: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+    call_started = asyncio.Event()
+    release_call = asyncio.Event()
+
+    async def controlled_call(
+        _session: FakeSession,
+        _name: str,
+        _arguments: dict[str, Any] | None,
+        **_kwargs: Any,
+    ) -> types.CallToolResult:
+        call_started.set()
+        await release_call.wait()
+        return types.CallToolResult(content=[types.TextContent(type="text", text="raced")])
+
+    monkeypatch.setattr(FakeSession, "call_tool", controlled_call)
+    provider = RemoteMcpProvider(
+        settings(),
+        http_client_factory=lambda **kwargs: FakeHttpClient(kwargs["headers"]),
+        transport_factory=fake_transport,
+        client_factory=FakeClient,
+    )
+    caller: asyncio.Task[Any] | None = None
+    try:
+        await provider.start()
+        caller = asyncio.create_task(provider.call_tool("race", {}))
+        await asyncio.wait_for(call_started.wait(), timeout=2)
+        request = provider._active_request
+        assert request is not None
+        request_future = request.future
+        release_call.set()
+        caller.cancel()
+        try:
+            await caller
+        except asyncio.CancelledError:
+            pass
+        async with asyncio.timeout(2):
+            while not request_future.done():
+                await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        gc.collect()
+
+        assert request_future.done()
+        assert not loop_errors
+        result = await asyncio.wait_for(provider.call_tool("after_race", {}), timeout=2)
+        assert result.content[0].text == "raced"
+    finally:
+        release_call.set()
+        if caller is not None and not caller.done():
+            caller.cancel()
+            with suppress(asyncio.CancelledError):
+                await caller
+        await asyncio.wait_for(provider.close(), timeout=2)
+        loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
 async def test_caller_cancellation_cancels_only_its_remote_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -675,3 +922,141 @@ async def test_close_resolves_pending_calls_and_only_explicit_start_reopens(
     assert result.content[0].text == "restarted"
     assert len(FakeClient.instances) == 2
     await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_close_deadline_keeps_blocked_owner_closed_until_exit_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exit_entered = asyncio.Event()
+    release_exit = asyncio.Event()
+    original_exit = FakeClient.__aexit__
+
+    async def blocked_exit(self: FakeClient, *args: object) -> None:
+        exit_entered.set()
+        try:
+            await release_exit.wait()
+        except asyncio.CancelledError:
+            await release_exit.wait()
+        await original_exit(self, *args)
+
+    monkeypatch.setattr(FakeClient, "__aexit__", blocked_exit)
+    provider = RemoteMcpProvider(
+        settings(),
+        http_client_factory=lambda **kwargs: FakeHttpClient(kwargs["headers"]),
+        transport_factory=fake_transport,
+        client_factory=FakeClient,
+        shutdown_timeout=0.05,
+    )
+    close_task: asyncio.Task[None] | None = None
+    owner: asyncio.Task[None] | None = None
+    try:
+        await provider.start()
+        owner = provider._owner_task
+        assert owner is not None
+        close_task = asyncio.create_task(provider.close())
+        await asyncio.wait_for(exit_entered.wait(), timeout=2)
+
+        done, _ = await asyncio.wait({close_task}, timeout=0.25)
+        assert close_task in done, "close must return within its configured shutdown budget"
+        with pytest.raises(RemoteMcpError, match="timed out"):
+            await close_task
+        assert provider._closed is True
+        assert provider.connected is False
+        assert not owner.done()
+        with pytest.raises(RemoteMcpError, match="shutdown"):
+            await asyncio.wait_for(provider.start(), timeout=0.25)
+        assert len(FakeClient.instances) == 1
+
+        release_exit.set()
+        await asyncio.wait_for(owner, timeout=2)
+        await asyncio.sleep(0)
+        assert provider._owner_task is None
+
+        await provider.start()
+        result = await asyncio.wait_for(provider.call_tool("after_close", {}), timeout=2)
+        assert result.content[0].text == "ok"
+        assert len(FakeClient.instances) == 2
+    finally:
+        release_exit.set()
+        if close_task is not None and not close_task.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(close_task, timeout=2)
+        if owner is not None and not owner.done():
+            owner.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(owner, timeout=2)
+        await asyncio.wait_for(provider.close(), timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_close_waiter_propagates_and_cleanup_continues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exit_entered = asyncio.Event()
+    release_exit = asyncio.Event()
+    original_exit = FakeClient.__aexit__
+
+    async def blocked_exit(self: FakeClient, *args: object) -> None:
+        exit_entered.set()
+        try:
+            await release_exit.wait()
+        except asyncio.CancelledError:
+            await release_exit.wait()
+        await original_exit(self, *args)
+
+    monkeypatch.setattr(FakeClient, "__aexit__", blocked_exit)
+    provider = RemoteMcpProvider(
+        settings(),
+        http_client_factory=lambda **kwargs: FakeHttpClient(kwargs["headers"]),
+        transport_factory=fake_transport,
+        client_factory=FakeClient,
+        shutdown_timeout=0.05,
+    )
+    close_task: asyncio.Task[None] | None = None
+    owner: asyncio.Task[None] | None = None
+    retry_task: asyncio.Task[None] | None = None
+    start_waiter: asyncio.Task[None] | None = None
+    try:
+        await provider.start()
+        owner = provider._owner_task
+        assert owner is not None
+        close_task = asyncio.create_task(provider.close())
+        await asyncio.wait_for(exit_entered.wait(), timeout=2)
+        close_task.cancel()
+
+        done, _ = await asyncio.wait({close_task}, timeout=0.2)
+        assert close_task in done, "close must propagate caller cancellation promptly"
+        with pytest.raises(asyncio.CancelledError):
+            await close_task
+        assert not owner.done()
+
+        start_waiter = asyncio.create_task(provider.start())
+        await asyncio.sleep(0)
+        assert not start_waiter.done()
+        start_waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_waiter
+        assert not owner.done()
+
+        retry_task = asyncio.create_task(provider.close())
+        done, _ = await asyncio.wait({retry_task}, timeout=0.2)
+        assert retry_task in done, "a repeated close must use a finite shutdown budget"
+        with pytest.raises(RemoteMcpError, match="timed out"):
+            await retry_task
+
+        release_exit.set()
+        await asyncio.wait_for(owner, timeout=2)
+        await provider.close()
+        assert provider._owner_task is None
+    finally:
+        release_exit.set()
+        for task in (close_task, retry_task, start_waiter):
+            if task is not None and not task.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=2)
+        if owner is not None and not owner.done():
+            owner.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(owner, timeout=2)
+        await asyncio.wait_for(provider.close(), timeout=2)

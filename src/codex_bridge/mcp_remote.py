@@ -34,6 +34,7 @@ class RemoteMcpError(RuntimeError):
 
 
 _CALL_CANCELLED = object()
+_CALL_CLOSED = object()
 
 
 @dataclass(slots=True)
@@ -73,7 +74,10 @@ class RemoteMcpProvider:
         http_client_factory: Callable[..., Any] | None = None,
         transport_factory: Callable[..., Any] = streamable_http_client,
         client_factory: Callable[..., Any] | None = None,
+        shutdown_timeout: float = 3.0,
     ) -> None:
+        if shutdown_timeout <= 0:
+            raise ValueError("shutdown_timeout must be positive")
         self.config = config
         self._http_client_factory = http_client_factory or create_mcp_http_client
         self._transport_factory = transport_factory
@@ -92,6 +96,8 @@ class RemoteMcpProvider:
         self._active_request: _OwnerRequest | None = None
         self._close_requested = asyncio.Event()
         self._close_future: asyncio.Future[Any] | None = None
+        self._shutdown_timeout = shutdown_timeout
+        self._owner_cleanup_failed_generation: int | None = None
         self._connection_generation = 0
 
     @property
@@ -105,21 +111,33 @@ class RemoteMcpProvider:
     async def start(self) -> None:
         if not self.config.enabled:
             return
+        deadline = asyncio.get_running_loop().time() + self._shutdown_timeout
         while True:
-            wait_for_close: asyncio.Future[Any] | None = None
-            wait_for_owner: asyncio.Task[None] | None = None
+            wait_for: set[asyncio.Future[Any] | asyncio.Task[None]] = set()
+            owner: asyncio.Task[None] | None = None
+            owner_generation = self._owner_generation
+            owner_queue = self._owner_queue
             async with self._state_lock:
-                if (
-                    self._closed
-                    and self._close_future is not None
-                    and not self._close_future.done()
-                ):
-                    wait_for_close = self._close_future
-                    wait_for_owner = self._owner_task
-                elif self._closed and self._owner_task is not None and not self._owner_task.done():
-                    wait_for_owner = self._owner_task
+                owner = self._owner_task
+                owner_generation = self._owner_generation
+                owner_queue = self._owner_queue
+                if owner is not None and owner.done():
+                    self._owner_finished(owner, owner_generation, owner_queue)
+                    owner = self._owner_task
+                    owner_queue = self._owner_queue
+                if self._closed and owner is not None and not owner.done():
+                    wait_for.add(owner)
+                    if self._close_future is not None and not self._close_future.done():
+                        wait_for.add(self._close_future)
                 else:
                     if self._closed:
+                        if self._owner_cleanup_failed_generation == owner_generation:
+                            raise RemoteMcpError("GitHub Remote MCP shutdown failed")
+                        if self._close_future is not None and self._close_future.done():
+                            try:
+                                self._close_future.result()
+                            except BaseException:
+                                raise RemoteMcpError("GitHub Remote MCP shutdown failed") from None
                         self._closed = False
                         self._close_future = None
                         self._close_requested = asyncio.Event()
@@ -130,20 +148,40 @@ class RemoteMcpProvider:
                     queue.put_nowait(request)
                     owner = self._owner_task
                     break
-            if wait_for_close is not None:
-                await asyncio.shield(wait_for_close)
-            if wait_for_owner is not None:
-                with suppress(asyncio.CancelledError):
-                    await asyncio.shield(wait_for_owner)
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0 or not wait_for:
+                log_event(
+                    "mcp.mount.start.wait_timeout",
+                    provider="github",
+                    owner_generation=owner_generation,
+                )
+                raise RemoteMcpError("GitHub Remote MCP shutdown is still in progress")
+            done, _ = await asyncio.wait(wait_for, timeout=remaining)
+            if not done and owner is not None and not owner.done():
+                log_event(
+                    "mcp.mount.start.wait_timeout",
+                    provider="github",
+                    owner_generation=owner_generation,
+                )
+                raise RemoteMcpError("GitHub Remote MCP shutdown is still in progress")
+            if owner is not None and owner.done():
+                self._owner_finished(owner, owner_generation, owner_queue)
 
         try:
             await self._wait_for_request(request)
         except RemoteMcpError:
-            # A failed initial connect has no live SDK scope. Let the owner finish
-            # before the next independent call creates a fresh one.
             if owner is not None:
-                with suppress(asyncio.CancelledError):
-                    await asyncio.shield(owner)
+                cleanup_deadline = asyncio.get_running_loop().time() + self._shutdown_timeout
+                remaining = cleanup_deadline - asyncio.get_running_loop().time()
+                done, _ = await asyncio.wait({owner}, timeout=max(0.0, remaining))
+                if not done:
+                    owner.cancel()
+                    log_event(
+                        "mcp.mount.start.cleanup_timeout",
+                        provider="github",
+                        owner_generation=self._owner_generation,
+                    )
+                    raise RemoteMcpError("GitHub Remote MCP startup cleanup timed out") from None
                 self._owner_finished(owner, self._owner_generation, self._owner_queue)
             raise
 
@@ -164,6 +202,7 @@ class RemoteMcpProvider:
         if owner is None or queue is None:
             self._owner_generation += 1
             generation = self._owner_generation
+            self._owner_cleanup_failed_generation = None
             queue = asyncio.Queue()
             self._owner_queue = queue
             owner = asyncio.create_task(
@@ -180,9 +219,14 @@ class RemoteMcpProvider:
 
     async def _wait_for_request(self, request: _OwnerRequest) -> Any:
         try:
-            return await asyncio.shield(request.future)
+            return await request.future
         except asyncio.CancelledError:
             request.cancelled.set()
+            if request.future.done():
+                if not request.future.cancelled():
+                    request.future.exception()
+            else:
+                request.future.cancel()
             raise
 
     @staticmethod
@@ -222,7 +266,7 @@ class RemoteMcpProvider:
                     if request.action == "start":
                         if not self._connected:
                             connection_generation = self._connection_generation + 1
-                            request.phase = "open"
+                            request.phase = "connecting"
                             log_event(
                                 "mcp.mount.connect",
                                 provider="github",
@@ -262,8 +306,15 @@ class RemoteMcpProvider:
                         self._set_result(request)
                     elif request.action == "close":
                         self._mark_disconnected("shutdown")
-                        await self._close_stack(owner_generation=owner_generation)
-                        self._set_result(request)
+                        closed = await self._close_stack(owner_generation=owner_generation)
+                        if closed:
+                            self._set_result(request)
+                        else:
+                            self._set_error(
+                                request, RemoteMcpError("GitHub Remote MCP shutdown failed")
+                            )
+                            outcome = "close_error"
+                            return
                         outcome = "closed"
                         return
                     else:
@@ -271,6 +322,9 @@ class RemoteMcpProvider:
                             request, RemoteMcpError("GitHub Remote MCP is disconnected")
                         )
                 except asyncio.CancelledError:
+                    if self._closed:
+                        outcome = "closed"
+                        break
                     outcome = "cancelled"
                     raise
                 except Exception as exc:
@@ -281,14 +335,18 @@ class RemoteMcpProvider:
         except asyncio.CancelledError:
             if self._closed:
                 outcome = "closed"
-            raise
+            else:
+                raise
         except Exception:
             outcome = "failed"
             raise
         finally:
             try:
-                await self._close_stack(owner_generation=owner_generation)
+                closed = await self._close_stack(owner_generation=owner_generation)
+                if not closed:
+                    outcome = "close_error"
             except BaseException as exc:
+                self._owner_cleanup_failed_generation = owner_generation
                 log_event(
                     "mcp.mount.disconnect",
                     provider="github",
@@ -319,9 +377,17 @@ class RemoteMcpProvider:
             failure = owner.exception()
         except asyncio.CancelledError as exc:
             failure = exc
+        cleanup_failed = self._owner_cleanup_failed_generation == owner_generation
         if failure is not None and not self._closed:
             self._connection_generation += 1
             self._mark_disconnected(type(failure).__name__)
+            log_event(
+                "mcp.mount.owner.error",
+                provider="github",
+                owner_generation=owner_generation,
+                error_category=type(failure).__name__,
+            )
+        elif failure is not None and not isinstance(failure, asyncio.CancelledError):
             log_event(
                 "mcp.mount.owner.error",
                 provider="github",
@@ -332,7 +398,10 @@ class RemoteMcpProvider:
         active = self._active_request
         if active is not None:
             if active.action == "close":
-                self._set_result(active)
+                if failure is not None or cleanup_failed:
+                    self._set_error(active, RemoteMcpError("GitHub Remote MCP shutdown failed"))
+                else:
+                    self._set_result(active)
             elif active.action == "start":
                 log_event(
                     "mcp.mount.connect.end",
@@ -346,20 +415,23 @@ class RemoteMcpProvider:
                 )
                 self._set_error(active, RemoteMcpError("GitHub Remote MCP startup failed"))
             elif active.action == "call":
+                if active.phase == "possibly_sent":
+                    category = "outcome_unknown"
+                    error = RemoteMcpError(
+                        "GitHub Remote MCP call outcome unknown; the request was not retried"
+                    )
+                else:
+                    category = "disconnected"
+                    error = RemoteMcpError("GitHub Remote MCP is disconnected")
                 log_event(
                     "mcp.mount.call.error",
                     provider="github",
                     tool_name=active.payload["upstream_name"],
                     owner_generation=owner_generation,
                     connection_generation=self._connection_generation,
-                    error_category="outcome_unknown",
+                    error_category=category,
                 )
-                self._set_error(
-                    active,
-                    RemoteMcpError(
-                        "GitHub Remote MCP call outcome unknown; the request was not retried"
-                    ),
-                )
+                self._set_error(active, error)
             else:
                 self._set_error(active, RemoteMcpError("GitHub Remote MCP is disconnected"))
             self._active_request = None
@@ -371,7 +443,12 @@ class RemoteMcpProvider:
                 except asyncio.QueueEmpty:
                     break
                 if pending.action == "close":
-                    self._set_result(pending)
+                    if failure is not None or cleanup_failed:
+                        self._set_error(
+                            pending, RemoteMcpError("GitHub Remote MCP shutdown failed")
+                        )
+                    else:
+                        self._set_result(pending)
                 elif pending.action == "start":
                     self._set_error(pending, RemoteMcpError("GitHub Remote MCP startup failed"))
                 elif pending.action == "call":
@@ -380,7 +457,8 @@ class RemoteMcpProvider:
                     self._set_result(pending)
 
     async def _open(self, *, fetch_tools: bool, owner_generation: int) -> None:
-        await self._close_stack(owner_generation=owner_generation)
+        if not await self._close_stack(owner_generation=owner_generation):
+            raise RemoteMcpError("GitHub Remote MCP could not close its previous connection")
         stack = AsyncExitStack()
         self._stack = stack
         connection_generation = self._connection_generation
@@ -496,7 +574,7 @@ class RemoteMcpProvider:
     ) -> types.CallToolResult | types.InputRequiredResult | object:
         upstream_name = request.payload["upstream_name"]
         if not self._connected:
-            request.phase = "open"
+            request.phase = "connecting"
             next_generation = self._connection_generation + 1
             log_event(
                 "mcp.mount.connect",
@@ -526,13 +604,18 @@ class RemoteMcpProvider:
                 outcome="connected",
             )
 
+        if request.cancelled.is_set():
+            request.future.cancel()
+            return _CALL_CANCELLED
+        if self._closed or self._close_requested.is_set():
+            raise RemoteMcpError("GitHub Remote MCP is disconnected")
+
         session = self._session
         if session is None:
             raise RemoteMcpError("GitHub Remote MCP is disconnected")
 
         started = perf_counter()
         connection_generation = self._connection_generation
-        request.phase = "call"
         log_event(
             "mcp.mount.call.start",
             provider="github",
@@ -540,15 +623,27 @@ class RemoteMcpProvider:
             owner_generation=owner_generation,
             connection_generation=connection_generation,
         )
+
+        async def call_if_admitted() -> object:
+            if request.cancelled.is_set():
+                return _CALL_CANCELLED
+            if self._closed or self._close_requested.is_set():
+                return _CALL_CLOSED
+            request.phase = "possibly_sent"
+            return cast(
+                types.CallToolResult | types.InputRequiredResult,
+                await session.call_tool(
+                    upstream_name,
+                    request.payload["arguments"],
+                    input_responses=request.payload["input_responses"],
+                    request_state=request.payload["request_state"],
+                    meta=request.payload["meta"],
+                    allow_input_required=True,
+                ),
+            )
+
         call_task = asyncio.create_task(
-            session.call_tool(
-                upstream_name,
-                request.payload["arguments"],
-                input_responses=request.payload["input_responses"],
-                request_state=request.payload["request_state"],
-                meta=request.payload["meta"],
-                allow_input_required=True,
-            ),
+            call_if_admitted(),
             name=f"remote-mcp-call-{owner_generation}",
             context=Context(),
         )
@@ -566,6 +661,8 @@ class RemoteMcpProvider:
                 if request.cancelled.is_set():
                     request.future.cancel()
                     return _CALL_CANCELLED
+                if request.phase != "possibly_sent":
+                    raise RemoteMcpError("GitHub Remote MCP is disconnected")
                 log_event(
                     "mcp.mount.call.error",
                     provider="github",
@@ -580,6 +677,20 @@ class RemoteMcpProvider:
                 )
             try:
                 result = call_task.result()
+                if result is _CALL_CANCELLED:
+                    request.future.cancel()
+                    return _CALL_CANCELLED
+                if result is _CALL_CLOSED:
+                    log_event(
+                        "mcp.mount.call.error",
+                        provider="github",
+                        tool_name=upstream_name,
+                        duration=perf_counter() - started,
+                        owner_generation=owner_generation,
+                        connection_generation=connection_generation,
+                        error_category="disconnected",
+                    )
+                    raise RemoteMcpError("GitHub Remote MCP is disconnected")
             except MCPError as exc:
                 if exc.code == types.CONNECTION_CLOSED:
                     self._mark_disconnected("connection_closed", connection_generation)
@@ -619,6 +730,8 @@ class RemoteMcpProvider:
                     error_code=exc.code,
                     error_data=safe_data,
                 ) from None
+            except RemoteMcpError:
+                raise
             except asyncio.CancelledError:
                 if request.cancelled.is_set():
                     request.future.cancel()
@@ -702,7 +815,7 @@ class RemoteMcpProvider:
             )
             self._disconnect_logged = True
 
-    async def _close_stack(self, *, owner_generation: int | None = None) -> None:
+    async def _close_stack(self, *, owner_generation: int | None = None) -> bool:
         stack = self._stack
         self._stack = None
         self._client = None
@@ -712,7 +825,9 @@ class RemoteMcpProvider:
         if stack is not None:
             try:
                 await stack.aclose()
-            except Exception:
+            except asyncio.CancelledError:
+                if owner_generation is not None:
+                    self._owner_cleanup_failed_generation = owner_generation
                 log_event(
                     "mcp.mount.disconnect",
                     provider="github",
@@ -720,39 +835,144 @@ class RemoteMcpProvider:
                     connection_generation=self._connection_generation - 1,
                     error_category="close_error",
                 )
+                raise
+            except Exception:
+                if owner_generation is not None:
+                    self._owner_cleanup_failed_generation = owner_generation
+                log_event(
+                    "mcp.mount.disconnect",
+                    provider="github",
+                    owner_generation=owner_generation,
+                    connection_generation=self._connection_generation - 1,
+                    error_category="close_error",
+                )
+                return False
+        return True
+
+    @staticmethod
+    def _consume_future_exception(future: asyncio.Future[Any]) -> None:
+        if not future.cancelled():
+            future.exception()
+
+    def _resolve_requests_on_shutdown_timeout(
+        self,
+        owner_generation: int,
+        queue: asyncio.Queue[_OwnerRequest] | None,
+    ) -> None:
+        active = self._active_request
+        if active is not None and active.action != "close":
+            if active.action == "call":
+                if active.phase == "possibly_sent":
+                    error = RemoteMcpError(
+                        "GitHub Remote MCP call outcome unknown; the request was not retried"
+                    )
+                    category = "outcome_unknown"
+                else:
+                    error = RemoteMcpError("GitHub Remote MCP is disconnected")
+                    category = "disconnected"
+                log_event(
+                    "mcp.mount.call.error",
+                    provider="github",
+                    tool_name=active.payload["upstream_name"],
+                    owner_generation=owner_generation,
+                    connection_generation=self._connection_generation,
+                    error_category=category,
+                )
+            elif active.action == "start":
+                error = RemoteMcpError("GitHub Remote MCP startup failed")
+            else:
+                error = RemoteMcpError("GitHub Remote MCP is disconnected")
+            self._set_error(active, error)
+
+        if queue is None:
+            return
+        close_requests: list[_OwnerRequest] = []
+        while True:
+            try:
+                pending = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if pending.action == "close":
+                close_requests.append(pending)
+            elif pending.action == "start":
+                self._set_error(pending, RemoteMcpError("GitHub Remote MCP startup failed"))
+            elif pending.action == "call":
+                self._set_error(pending, RemoteMcpError("GitHub Remote MCP is disconnected"))
+            else:
+                self._set_result(pending)
+        for request in close_requests:
+            queue.put_nowait(request)
 
     async def close(self) -> None:
-        if not self.config.enabled or self._closed:
-            if self._close_future is not None:
-                with suppress(asyncio.CancelledError):
-                    await asyncio.shield(self._close_future)
+        if not self.config.enabled:
             return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._shutdown_timeout
+        close_future: asyncio.Future[Any] | None
+        owner: asyncio.Task[None] | None
+        owner_generation: int
+        queue: asyncio.Queue[_OwnerRequest] | None
         async with self._state_lock:
-            if self._closed:
-                close_future = self._close_future
-                owner = self._owner_task
-            else:
+            if not self._closed:
                 self._closed = True
                 self._close_requested.set()
+                self._mark_disconnected("shutdown")
+            owner = self._owner_task
+            queue = self._owner_queue
+            owner_generation = self._owner_generation
+            if owner is not None and owner.done():
+                self._owner_finished(owner, owner_generation, queue)
                 owner = self._owner_task
-                if owner is None:
-                    self._mark_disconnected("shutdown")
-                    return
-                request = self._new_request("close")
-                self._close_future = request.future
                 queue = self._owner_queue
+            close_future = self._close_future
+            if owner is None:
+                self._mark_disconnected("shutdown")
+                if close_future is None:
+                    return
+            elif close_future is None:
+                request = self._new_request("close")
+                request.future.add_done_callback(self._consume_future_exception)
+                self._close_future = request.future
                 if queue is None:
-                    self._set_result(request)
+                    self._set_error(request, RemoteMcpError("GitHub Remote MCP shutdown failed"))
                 else:
                     queue.put_nowait(request)
                 close_future = request.future
-                active = self._active_request
-                if active is not None and active.phase == "open" and owner is not None:
-                    owner.cancel()
-        if close_future is not None:
-            with suppress(asyncio.CancelledError):
-                await asyncio.shield(close_future)
-        if owner is not None:
-            with suppress(asyncio.CancelledError):
-                await asyncio.shield(owner)
-            self._owner_finished(owner, self._owner_generation, self._owner_queue)
+            active = self._active_request
+            if owner is not None and active is not None and active.phase == "connecting":
+                owner.cancel()
+
+        wait_for: set[asyncio.Future[Any] | asyncio.Task[None]] = set()
+        if close_future is not None and not close_future.done():
+            wait_for.add(close_future)
+        if owner is not None and not owner.done():
+            wait_for.add(owner)
+        remaining = deadline - loop.time()
+        done, _ = (
+            await asyncio.wait(wait_for, timeout=max(0.0, remaining))
+            if wait_for
+            else (set(), set())
+        )
+        if wait_for and not wait_for.issubset(done):
+            if owner is not None and not owner.done():
+                owner.cancel()
+            self._resolve_requests_on_shutdown_timeout(owner_generation, queue)
+            log_event(
+                "mcp.mount.close.timeout",
+                provider="github",
+                owner_generation=owner_generation,
+            )
+            raise RemoteMcpError("GitHub Remote MCP shutdown timed out")
+        if owner is not None and owner.done():
+            self._owner_finished(owner, owner_generation, queue)
+        if close_future is not None and close_future.done():
+            try:
+                close_future.result()
+            except BaseException:
+                log_event(
+                    "mcp.mount.close.error",
+                    provider="github",
+                    owner_generation=owner_generation,
+                    error_category="close_error",
+                )
+                raise RemoteMcpError("GitHub Remote MCP shutdown failed") from None

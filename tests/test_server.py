@@ -930,8 +930,15 @@ async def test_enabled_github_mount_starts_before_runtime_and_closes_afterwards(
         github_mcp=GitHubMcpConfig(enabled=True, pat="secret"),
     )
     provider = FakeRemoteProvider(settings.github_mcp)
-    monkeypatch.setattr("codex_bridge.server.RemoteMcpProvider", lambda _settings: provider)
+    shutdown_timeouts: list[float] = []
+
+    def remote_provider_factory(_settings, *, shutdown_timeout: float) -> FakeRemoteProvider:
+        shutdown_timeouts.append(shutdown_timeout)
+        return provider
+
+    monkeypatch.setattr("codex_bridge.server.RemoteMcpProvider", remote_provider_factory)
     app = create_app(settings, runtime_factory=lambda _: runtime)
+    assert shutdown_timeouts == [settings.shutdown_grace_seconds]
 
     async with app.router.lifespan_context(app):
         assert provider.start_count == 1
