@@ -93,7 +93,8 @@ the run. The Windows wrapper run of the original 18 suites plus
 `test_workflows_manager.py` and `test_execution_targets.py` completed with **438 passed** in
 48.34 seconds. It included the R1 real SDK reconnect test, R2 real Uvicorn port-0 tests, and R3
 Windows native child/port-0 recovery test as separate fixtures; it did not compose an injected R2
-lifespan fault into one live-console recovery fixture. R5-B live dogfood is still unrun.
+lifespan fault into one live-console recovery fixture. The isolated end-to-end normal restart is
+recorded in [R5-B3](remote-mcp-r5-b3-isolated-restart.md); live R5-B4 dogfood is still unrun.
 
 See [R0-R4 closeout and R5-A evidence](remote-mcp-r0-r4-r5a-closeout.md) for the diagnostic
 field audit, full-suite failure names, updated static checks, remaining constraints, and R5-B steps.

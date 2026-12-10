@@ -86,15 +86,15 @@ Ruff format reported 493 files already formatted; mypy passed for 205 source fil
 `git diff --check` passed.
 
 R1's real SDK reconnect, R2's real Uvicorn port-0 failure supervision, and R3's Windows child and
-port-0 process identity checks remain separate isolated fixtures; B2 does not claim a single
-end-to-end B3 restart. The four known Console baseline nodes were rerun and still fail with the same
+port-0 process identity checks remain separate isolated fixtures. The later B3 record now covers
+an end-to-end normal Console restart with real Popen, both Bridge listeners, Workflow Manager,
+Windows PID/port observation, and a local JSON-RPC App Server child; live acceptance is deferred to B4. The
+four known Console baseline nodes were rerun and still fail with the same
 recorded assertions: the health-poll request keys and three profile-generation readiness cases.
 They are unchanged by B2 and are listed in [the B1 record](remote-mcp-r5-b1-console-pid-lifecycle.md).
 The full pytest suite was not run.
 
-Live restart/ordinary shutdown and exact `78.9`-second attribution are deferred. B3 should first
-confirm Bridge and Console are running the reviewed B2 commit, then exercise an ordinary restart
-without fault injection and inspect the bounded manager stage records for worker waits, lifecycle
-drain, ownership scan duration/budget/completeness, and any daemon thread still alive. It should
-verify non-workflow active turns are interrupted only after complete ownership and confirm the
-Console observes process exit plus both effective ports released.
+The exact `78.9`-second attribution remains unknown. See the [B3 isolated restart
+record](remote-mcp-r5-b3-isolated-restart.md) for the Windows end-to-end idle restart. Live ordinary
+shutdown/restart is reserved for B4 after review and user coordination; no production fault
+injection is planned.
