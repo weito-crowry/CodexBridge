@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -23,58 +22,10 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import tr
+from .workflow_definition_messages import saved_workflow_run_error_message
+from .workflow_definition_session import SavedWorkflowRevision
 
 _MAX_SAVED_RUN_INPUT_BYTES = 96 * 1024
-
-
-@dataclass(frozen=True, slots=True)
-class SavedWorkflowRevision:
-    definition_id: str
-    revision: int
-    document_name: str
-    has_contract: bool
-    max_live_codex_jobs: int
-    input_schema_json: str | None
-
-
-def saved_workflow_run_error_message(code: str) -> str:
-    return tr(
-        {
-            "forbidden": "Saved workflow run was not authorized",
-            "workflow_not_found": "Saved workflow definition was not found",
-            "workflow_definition_not_found": "Saved workflow definition was not found",
-            "not_found": "Saved workflow definition was not found",
-            "workflow_input_invalid": "Workflow input does not match the saved contract",
-            "workflow_capacity_reached": "Workflow capacity is reached",
-            "workflow_resource_limit": "Workflow input exceeds the server resource limit",
-            "payload_too_large": "Saved run request exceeded the size limit",
-            "request_id_conflict": "Saved run request ID conflicts with an earlier request",
-            "workflow_needs_reconciliation": "Saved run result is unknown and needs reconciliation",
-            "workflow_worker_not_ready": (
-                "Saved run result is unknown because worker startup failed"
-            ),
-            "workflow_service_unavailable": (
-                "Saved run result may be unknown because the service is unavailable"
-            ),
-            "workflow_contract_unavailable": (
-                "Saved run result may be unknown because the contract service is unavailable"
-            ),
-            "bridge_not_ready": "Saved run result may be unknown because Bridge was not ready",
-            "invalid_workflow_request": "Saved workflow run request is invalid",
-            "invalid": "Saved workflow run request is invalid",
-            "workflow_not_authorized": "Saved workflow run was not authorized",
-            "timeout": "Saved run result is unknown after a timeout",
-            "network_error": "Saved run result is unknown after a connection failure",
-            "invalid_json": "Saved run response was invalid; the run may have started",
-            "invalid_response": "Saved run response was invalid; the run may have started",
-            "response_too_large": (
-                "Saved run response exceeded the size limit; the run may have started"
-            ),
-            "request_too_large": "Saved run request exceeded the size limit",
-            "invalid_request": "Saved run request is invalid",
-            "http_error": "Saved run result may be unknown after a server error",
-        }.get(code, "Saved workflow run request failed")
-    )
 
 
 class SavedWorkflowRunDialog(QDialog):

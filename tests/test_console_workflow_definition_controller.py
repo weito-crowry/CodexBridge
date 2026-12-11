@@ -7,7 +7,7 @@ from uuid import UUID
 import pytest
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
-from codex_bridge.console.workflow_definition_controller import WorkflowDefinitionController
+from codex_bridge.console.workflow_definitions_v1_adapter import WorkflowDefinitionsV1Adapter
 
 
 class Signal:
@@ -137,20 +137,28 @@ def _detail(
     return payload
 
 
-def _controller() -> tuple[FakeWindow, FakeDefinitionClient, WorkflowDefinitionController]:
+def _controller() -> tuple[FakeWindow, FakeDefinitionClient, WorkflowDefinitionsV1Adapter]:
     _app()
     window = FakeWindow()
     client = FakeDefinitionClient()
-    controller = WorkflowDefinitionController(window, client)
+    controller = WorkflowDefinitionsV1Adapter(
+        window,
+        client,
+        (),
+        lambda: (
+            window._can_display_control_token(),
+            window._control_token if window._ready else None,
+        ),
+    )
     controller.open()
     return window, client, controller
 
 
 @pytest.fixture
 def managed_controller() -> Iterator[Any]:
-    controllers: list[WorkflowDefinitionController] = []
+    controllers: list[WorkflowDefinitionsV1Adapter] = []
 
-    def create() -> tuple[FakeWindow, FakeDefinitionClient, WorkflowDefinitionController]:
+    def create() -> tuple[FakeWindow, FakeDefinitionClient, WorkflowDefinitionsV1Adapter]:
         result = _controller()
         controllers.append(result[2])
         return result
@@ -162,7 +170,7 @@ def managed_controller() -> Iterator[Any]:
 
 def _load_one_definition(
     client: FakeDefinitionClient,
-    controller: WorkflowDefinitionController,
+    controller: WorkflowDefinitionsV1Adapter,
     *,
     definition_id: str,
     revision: int = 2,
@@ -204,7 +212,7 @@ def test_definitions_controller_manual_paging_deduplicates_and_loads_exact_detai
     assert controller.dialog.definition_list.count() == 2
     assert controller.dialog.current_definition_id == first_id
     assert controller.dialog.latest_revision == 4
-    assert controller._definition_rows[first_id]["latest_revision"] == 4
+    assert controller.controller._definition_rows[first_id]["latest_revision"] == 4
     assert controller.is_open
     assert window._ready
 
@@ -239,7 +247,10 @@ def test_controller_accepts_unverified_summary_then_marks_latest_detail(
     client.succeed(detail_call, 200, detail)
 
     row_item = controller.dialog._item_for_definition(definition_id)
-    assert controller._definition_rows[definition_id]["verification_status"] == "revision_verified"
+    assert (
+        controller.controller._definition_rows[definition_id]["verification_status"]
+        == "revision_verified"
+    )
     assert row_item is not None and "Verified latest name" in row_item.text()
     assert row_item is not None and "Latest revision verified" in row_item.text()
 
@@ -289,7 +300,7 @@ def test_definitions_controller_create_unknown_retries_same_frozen_body_then_rel
     saved_detail["document_name"] = "exact saved text"
     client.succeed(detail_call, 200, saved_detail)
     assert controller.dialog.current_definition_id == created_id
-    saved_row = controller._definition_rows[created_id]
+    saved_row = controller.controller._definition_rows[created_id]
     assert saved_row["document_name"] == "exact saved text"
     item = controller.dialog._item_for_definition(created_id)
     assert item is not None and "exact saved text" in item.text()
@@ -318,7 +329,7 @@ def test_historical_detail_does_not_replace_latest_list_name(managed_controller:
     client.succeed(historical_detail, 200, historical_payload)
 
     assert controller.dialog.selected_revision == 2
-    assert controller._definition_rows[definition_id]["document_name"] == "Current name"
+    assert controller.controller._definition_rows[definition_id]["document_name"] == "Current name"
     item = controller.dialog._item_for_definition(definition_id)
     assert item is not None and "Current name" in item.text()
 
@@ -400,7 +411,7 @@ def test_definitions_controller_token_change_does_not_retry_mutation_and_close_a
 
 def _open_saved_run_dialog(
     client: FakeDefinitionClient,
-    controller: WorkflowDefinitionController,
+    controller: WorkflowDefinitionsV1Adapter,
     *,
     definition_id: str = "00000000-0000-4000-8000-000000000001",
     latest_revision: int = 3,

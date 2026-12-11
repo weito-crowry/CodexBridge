@@ -14,7 +14,7 @@ from .workflow_controller import (
     WorkflowManagementController,
     WorkflowStartSession,
 )
-from .workflow_definition_controller import WorkflowDefinitionController
+from .workflow_definitions_v1_adapter import WorkflowDefinitionsV1Adapter
 from .workflow_execution_projection import ExecutionIdentity
 from .workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from .workflow_graph_widget import WorkflowExecutionGraphWidget
@@ -230,11 +230,11 @@ class WorkflowManagementV1Adapter(WorkflowManagementController):
             self._dialog.graph_widget,
             self._dialog.graph_v2_widget,
         )
-        self._definitions_controller = WorkflowDefinitionController(
-            window,
+        self._definitions_adapter = WorkflowDefinitionsV1Adapter(
+            self._dialog,
             client,
-            allowed_roots=allowed_roots,
-            parent=self._dialog,
+            allowed_roots,
+            self._readiness_snapshot,
         )
         self._parent_close_pending = False
         super().__init__(
@@ -244,7 +244,7 @@ class WorkflowManagementV1Adapter(WorkflowManagementController):
             view=self._view_port,
             graph=self._graph_port,
             start_sessions=_WorkflowStartSessionFactory(self._dialog),
-            definitions=self._definitions_controller,
+            definitions=self._definitions_adapter,
             parent=window,
         )
         self._dialog.refresh_requested.connect(self.refresh)
@@ -259,13 +259,18 @@ class WorkflowManagementV1Adapter(WorkflowManagementController):
         self._dialog.graph_v2_widget.scope_changed.connect(self._on_execution_scope_changed)
         self._dialog.saved_definitions_close_requested.connect(self._close_after_definitions)
         self._dialog.finished.connect(self._on_parent_dialog_closed)
-        self._definitions_controller.opened.connect(self.definitions_opened)
-        self._definitions_controller.closed.connect(self._on_definitions_closed)
-        self._definitions_controller.saved_run_accepted.connect(self.saved_run_accepted)
+        self._definitions_adapter.opened.connect(self.definitions_opened)
+        self._definitions_adapter.closed.connect(self._on_definitions_closed)
+        self._definitions_adapter.saved_run_accepted.connect(self.saved_run_accepted)
 
     @property
     def dialog(self) -> WorkflowManagementDialog:
         return self._dialog
+
+    @property
+    def _definitions_controller(self) -> WorkflowDefinitionsV1Adapter:
+        """Backward-compatible name for existing Console integrations and tests."""
+        return self._definitions_adapter
 
     @property
     def timer(self) -> QTimer:
@@ -315,9 +320,9 @@ class WorkflowManagementV1Adapter(WorkflowManagementController):
             self._dialog.close()
 
     def _close_after_definitions(self) -> None:
-        if not self._definitions_controller.is_open or self._parent_close_pending:
+        if not self._definitions_adapter.is_open or self._parent_close_pending:
             return
         self._parent_close_pending = True
-        self._definitions_controller.close()
-        if self._definitions_controller.is_open:
+        self._definitions_adapter.close()
+        if self._definitions_adapter.is_open:
             self._parent_close_pending = False

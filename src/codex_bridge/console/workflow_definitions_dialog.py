@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QFontDatabase, QTextCursor
@@ -42,46 +39,14 @@ from .workflow_definition_graph_edit import (
 )
 from .workflow_definition_graph_model import apply_node_property_fragment
 from .workflow_definition_graph_widget import WorkflowDefinitionGraphWidget
-from .workflow_saved_run_dialog import SavedWorkflowRevision
+from .workflow_definition_messages import workflow_definition_error_message
+from .workflow_definition_session import (
+    DefinitionDraftValue,
+    DefinitionEditingSession,
+    SavedWorkflowRevision,
+)
 
-_MAX_SOURCE_YAML_BYTES = 64 * 1024
-_MAX_HTTP_REQUEST_BYTES = 128 * 1024
-_SAFE_ETAG = re.compile(r'^"workflow-definition-v[12]-[0-9a-f]{64}"\Z', re.ASCII)
 _SAFE_SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
-
-
-def workflow_definition_error_message(code: str) -> str:
-    key = {
-        "forbidden": "Saved definition request was not authorized",
-        "not_found": "Saved definition was not found",
-        "invalid": "Saved definition request is invalid",
-        "mutation_conflict": "Saved definition mutation conflicts with an earlier request",
-        "precondition_failed": "Saved definition changed on the server; reload it before saving",
-        "precondition_required": "The current saved revision is required to create a new revision",
-        "workflow_contract_invalid": "The workflow contract is invalid",
-        "workflow_contract_required": "A workflow contract is required for this definition",
-        "workflow_contract_unavailable": "Workflow contract storage is unavailable",
-        "payload_too_large": "Saved definition request exceeded the size limit",
-        "response_too_large": "Saved definition response exceeded the size limit",
-        "request_too_large": "Saved definition request exceeded the size limit",
-        "unapplied_graph_fragment": (
-            "Apply or discard the property fragment before validating or saving"
-        ),
-        "timeout": "Saved definition request timed out",
-        "network_error": "Saved definition connection failed",
-        "invalid_json": "Saved definition response was invalid",
-        "invalid_response": "Saved definition response was invalid",
-        "http_error": "Saved definition request failed",
-        "internal": "Saved definition request failed",
-        "repository_unavailable": "Saved definition storage is unavailable",
-        "invalid_source": "Workflow YAML is not valid UTF-8 text",
-        "source_too_large": "Workflow YAML exceeds 64 KiB",
-        "invalid_profile": "Maximum live Codex jobs must be between 1 and 3",
-        "contract_required": "A workflow contract is required",
-        "invalid_contract_json": "Workflow contract must be a JSON object",
-        "invalid_request": "Saved definition request is invalid",
-    }.get(code, "Saved definition request failed")
-    return tr(key)
 
 
 class WorkflowDefinitionsDialog(QDialog):
@@ -101,30 +66,20 @@ class WorkflowDefinitionsDialog(QDialog):
     close_requested = Signal()
     run_saved_revision_requested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        session: DefinitionEditingSession | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._session = session or DefinitionEditingSession()
         self.setWindowTitle(tr("Saved workflow definitions"))
         self.setModal(False)
         self.resize(1120, 760)
         self._suppress_changes = False
         self._rows: dict[str, dict[str, object]] = {}
         self._has_more = False
-        self._current_definition_id: str | None = None
-        self._latest_revision = 0
-        self._selected_revision = 0
-        self._etag: str | None = None
-        self._draft_kind = "none"
-        self._baseline: tuple[str, int, bool, str] | None = None
-        self._contract_is_saved = False
-        self._selected_revision_read_only = False
-        self._latest_available = False
-        self._mutation_in_flight = False
-        self._unknown_mutation = False
-        self._definition_busy = False
-        self._bridge_ready = False
-        self._saved_start_busy = False
-        self._document_name: str | None = None
-        self._input_schema_json: str | None = None
         self._force_close = False
 
         root = QVBoxLayout(self)
@@ -291,40 +246,97 @@ class WorkflowDefinitionsDialog(QDialog):
         self._clear_editor()
 
     @property
+    def _current_definition_id(self) -> str | None:
+        return self._session.current_definition_id
+
+    @property
+    def _latest_revision(self) -> int:
+        return self._session.latest_revision
+
+    @property
+    def _selected_revision(self) -> int:
+        return self._session.selected_revision
+
+    @property
+    def _etag(self) -> str | None:
+        return self._session.etag
+
+    @property
+    def _draft_kind(self) -> str:
+        return self._session.draft_kind
+
+    @property
+    def _baseline(self) -> DefinitionDraftValue | None:
+        return self._session.baseline
+
+    @property
+    def _contract_is_saved(self) -> bool:
+        return self._session.contract_is_saved
+
+    @property
+    def _selected_revision_read_only(self) -> bool:
+        return self._session.read_only
+
+    @property
+    def _latest_available(self) -> bool:
+        return self._session.latest_available
+
+    @property
+    def _mutation_in_flight(self) -> bool:
+        return self._session.mutation_state == "in_flight"
+
+    @property
+    def _unknown_mutation(self) -> bool:
+        return self._session.mutation_state == "unknown"
+
+    @property
+    def _definition_busy(self) -> bool:
+        return self._session.definition_busy
+
+    @property
+    def _saved_start_busy(self) -> bool:
+        return self._session.saved_start_busy
+
+    @property
+    def _document_name(self) -> str | None:
+        return self._session.document_name
+
+    @property
+    def _input_schema_json(self) -> str | None:
+        return self._session.input_schema_json
+
+    @property
     def current_definition_id(self) -> str | None:
-        return self._current_definition_id
+        return self._session.current_definition_id
 
     @property
     def latest_revision(self) -> int:
-        return self._latest_revision
+        return self._session.latest_revision
 
     @property
     def selected_revision(self) -> int:
-        return self._selected_revision
+        return self._session.selected_revision
 
     @property
     def etag(self) -> str | None:
-        return self._etag
+        return self._session.etag
 
     @property
     def is_new_draft(self) -> bool:
-        return self._draft_kind == "new"
+        return self._session.is_new_draft
 
     @property
     def is_dirty(self) -> bool:
-        if self.graph_widget.has_unapplied_property_fragment:
-            return True
-        if self._draft_kind == "none" or self._baseline is None:
-            return False
-        return self._draft_value() != self._baseline
+        self._session.set_graph_fragment_pending(self.graph_widget.has_unapplied_property_fragment)
+        return self._session.is_dirty
 
     @property
     def mutation_locked(self) -> bool:
-        return self._mutation_in_flight or self._unknown_mutation
+        return self._session.mutation_locked
 
     @property
     def definition_busy(self) -> bool:
-        return self._definition_busy
+        return self._session.definition_busy
 
     def set_status(self, message: str) -> None:
         self.status_label.setText(message)
@@ -401,17 +413,10 @@ class WorkflowDefinitionsDialog(QDialog):
         return self._rows.get(definition_id)
 
     def begin_new_draft(self) -> None:
-        self._current_definition_id = None
-        self._latest_revision = 0
-        self._selected_revision = 0
-        self._etag = None
-        self._draft_kind = "new"
-        self._contract_is_saved = False
-        self._selected_revision_read_only = False
-        self._latest_available = False
-        self._document_name = None
-        self._input_schema_json = None
-        self._baseline = ("", 1, False, "")
+        self._session.begin_new_draft()
+        self.render_new_draft()
+
+    def render_new_draft(self) -> None:
         self._suppress_changes = True
         self._clear_editor()
         self.definition_id_label.setText(tr("New definition"))
@@ -432,106 +437,78 @@ class WorkflowDefinitionsDialog(QDialog):
         latest_revision: int,
         selected_revision: int,
     ) -> bool:
-        if not self._valid_revision_payload(
+        if not self._session.load_revision_payload(
             payload,
             definition_id=definition_id,
             latest_revision=latest_revision,
             selected_revision=selected_revision,
         ):
             return False
-        source = payload.get("source_yaml")
-        profile = payload.get("max_live_codex_jobs")
-        etag = payload.get("etag")
-        if not isinstance(source, str) or type(profile) is not int or not isinstance(etag, str):
-            return False
-        has_contract = "contract" in payload
-        contract_text = (
-            json.dumps(payload["contract"], ensure_ascii=False, indent=2) if has_contract else ""
-        )
-        self._current_definition_id = definition_id
-        self._latest_revision = latest_revision
-        self._selected_revision = selected_revision
-        self._etag = etag
-        self._draft_kind = "loaded"
-        self._contract_is_saved = has_contract
-        self._selected_revision_read_only = selected_revision < latest_revision
-        self._latest_available = False
-        document_name = payload.get("document_name")
-        self._document_name = document_name if isinstance(document_name, str) else None
-        contract_value = payload.get("contract")
-        input_schema = (
-            contract_value.get("input_schema") if isinstance(contract_value, Mapping) else None
-        )
-        try:
-            self._input_schema_json = (
-                json.dumps(input_schema, ensure_ascii=False, indent=2, allow_nan=False)
-                if input_schema is not None
-                else None
-            )
-        except (TypeError, ValueError, RecursionError):
-            self._input_schema_json = None
-        self._baseline = (source, profile, has_contract, contract_text)
+        self.render_revision(payload)
+        return True
+
+    def render_revision(self, payload: Mapping[str, object]) -> None:
+        state = self._session.snapshot()
+        draft = state.draft
+        definition_id = state.current_definition_id
+        if definition_id is None:
+            return
         self._suppress_changes = True
         self.definition_id_label.setText(definition_id)
-        self.latest_revision_label.setText(str(latest_revision))
-        self.revision_spin.setRange(1, latest_revision)
-        self.revision_spin.setValue(selected_revision)
-        self.revision_spin.setEnabled(latest_revision > 1)
-        self.yaml_editor.setPlainText(source)
-        self.job_count_spin.setValue(profile)
-        self.contract_checkbox.setChecked(has_contract)
-        self.contract_checkbox.setEnabled(not has_contract)
-        self.contract_editor.setPlainText(contract_text)
+        self.latest_revision_label.setText(str(state.latest_revision))
+        self.revision_spin.setRange(1, state.latest_revision)
+        self.revision_spin.setValue(state.selected_revision)
+        self.revision_spin.setEnabled(state.latest_revision > 1)
+        self.yaml_editor.setPlainText(draft.source_yaml)
+        self.job_count_spin.setValue(draft.max_live_codex_jobs)
+        self.contract_checkbox.setChecked(draft.has_contract)
+        self.contract_checkbox.setEnabled(not state.contract_is_saved)
+        self.contract_editor.setPlainText(draft.contract_json)
         self._set_metadata(payload)
         self._suppress_changes = False
         self.validation_label.setText(tr("Not validated"))
         self.set_status(tr("Saved revision loaded"))
         self._update_editor_state()
-        return True
 
     def set_latest_revision(self, revision: int) -> None:
+        self._session.update_latest_revision(revision)
+        self.render_latest_revision(revision)
+
+    def render_latest_revision(self, revision: int) -> None:
         if type(revision) is int and revision >= 1:
-            self._latest_revision = revision
             self.latest_revision_label.setText(str(revision))
             self.revision_spin.setRange(1, revision)
             self.revision_spin.setEnabled(revision > 1)
-            self._selected_revision_read_only = self._selected_revision < revision
             self._update_editor_state()
 
     def set_latest_available(self, available: bool) -> None:
-        self._latest_available = available
+        self._session.set_latest_available(available)
+        self.render_latest_available(available)
+
+    def render_latest_available(self, available: bool) -> None:
+        _ = available
         self._update_editor_state()
 
     def set_definition_busy(self, busy: bool) -> None:
-        self._definition_busy = busy
+        self._session.set_definition_busy(busy)
+        self.render_definition_busy(busy)
+
+    def render_definition_busy(self, busy: bool) -> None:
+        _ = busy
         self._update_editor_state()
 
     def set_saved_run_availability(self, *, bridge_ready: bool, busy: bool) -> None:
-        self._bridge_ready = bridge_ready
-        self._saved_start_busy = busy
+        self._session.set_saved_run_availability(bridge_ready=bridge_ready, busy=busy)
+        self.render_saved_run_availability(bridge_ready=bridge_ready, busy=busy)
+
+    def render_saved_run_availability(self, *, bridge_ready: bool, busy: bool) -> None:
+        _ = (bridge_ready, busy)
         self._update_editor_state()
 
     def saved_run_revision(self) -> SavedWorkflowRevision | None:
-        if (
-            self._draft_kind != "loaded"
-            or self._current_definition_id is None
-            or self._selected_revision < 1
-            or self._document_name is None
-            or self.is_dirty
-            or self.mutation_locked
-            or self._definition_busy
-            or not self._bridge_ready
-            or self._saved_start_busy
-        ):
-            return None
-        return SavedWorkflowRevision(
-            definition_id=self._current_definition_id,
-            revision=self._selected_revision,
-            document_name=self._document_name,
-            has_contract=self._contract_is_saved,
-            max_live_codex_jobs=self.job_count_spin.value(),
-            input_schema_json=self._input_schema_json,
-        )
+        self._session.set_graph_fragment_pending(self.graph_widget.has_unapplied_property_fragment)
+        self._session.set_draft(self._draft_value_from_controls())
+        return self._session.saved_run_revision()
 
     def restore_revision_selector(self) -> None:
         self._suppress_changes = True
@@ -559,25 +536,18 @@ class WorkflowDefinitionsDialog(QDialog):
         return True
 
     def discard_draft(self) -> None:
+        self._session.discard_draft()
+        self.render_discarded_draft()
+
+    def render_discarded_draft(self) -> None:
         self.graph_widget.clear_unapplied_property_fragment()
-        if self._draft_kind == "new":
-            self._draft_kind = "none"
-            self._baseline = None
+        if self._session.draft_kind == "none":
             self._clear_editor()
-            self._current_definition_id = None
-            self._latest_revision = 0
-            self._selected_revision = 0
-            self._etag = None
-            self._selected_revision_read_only = False
-            self._contract_is_saved = False
-            self._document_name = None
-            self._input_schema_json = None
             self.definition_id_label.setText(tr("Not available"))
             self.latest_revision_label.setText(tr("Not available"))
             self._set_metadata(None)
-        elif self._baseline is not None:
-            source, profile, has_contract, contract_text = self._baseline
-            self._set_draft_value((source, profile, has_contract, contract_text))
+        else:
+            self._set_draft_value(self._session.draft)
         self.validation_label.setText(tr("Not validated"))
         self._update_editor_state()
 
@@ -587,61 +557,13 @@ class WorkflowDefinitionsDialog(QDialog):
         return self._current_definition_id, self._selected_revision
 
     def draft_payload(self) -> tuple[dict[str, object] | None, str | None]:
-        if self.graph_widget.has_unapplied_property_fragment:
-            return None, "unapplied_graph_fragment"
-        source_yaml = self.yaml_editor.toPlainText()
-        try:
-            source_size = len(source_yaml.encode("utf-8", errors="strict"))
-        except UnicodeEncodeError:
-            return None, "invalid_source"
-        if source_size > _MAX_SOURCE_YAML_BYTES:
-            return None, "source_too_large"
-        profile = self.job_count_spin.value()
-        if type(profile) is not int or not 1 <= profile <= 3:
-            return None, "invalid_profile"
-        payload: dict[str, object] = {
-            "source_yaml": source_yaml,
-            "max_live_codex_jobs": profile,
-        }
-        if self.contract_checkbox.isChecked():
-            raw_contract = self.contract_editor.toPlainText()
-            if not raw_contract.strip():
-                return None, "contract_required"
-            try:
-                contract = json.loads(
-                    raw_contract,
-                    object_pairs_hook=_unique_object,
-                    parse_constant=_reject_json_constant,
-                )
-            except (json.JSONDecodeError, ValueError, TypeError, RecursionError):
-                return None, "invalid_contract_json"
-            if not isinstance(contract, dict):
-                return None, "invalid_contract_json"
-            payload["contract"] = contract
-        try:
-            encoded_size = len(
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            )
-        except (UnicodeEncodeError, TypeError, ValueError, RecursionError):
-            return None, "invalid_request"
-        if encoded_size > _MAX_HTTP_REQUEST_BYTES - 128:
-            return None, "request_too_large"
-        return payload, None
+        self._session.set_graph_fragment_pending(self.graph_widget.has_unapplied_property_fragment)
+        self._session.set_draft(self._draft_value_from_controls())
+        return self._session.draft_payload()
 
     def draft_fingerprint(self) -> str:
-        payload, error = self.draft_payload()
-        material: object
-        if error is not None or payload is None:
-            material = [
-                self.yaml_editor.toPlainText(),
-                self.job_count_spin.value(),
-                self.contract_checkbox.isChecked(),
-                self.contract_editor.toPlainText(),
-            ]
-        else:
-            material = payload
-        encoded = json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+        self.draft_payload()
+        return self._session.draft_fingerprint()
 
     def set_validation_result(
         self,
@@ -649,23 +571,24 @@ class WorkflowDefinitionsDialog(QDialog):
         *,
         fingerprint: str,
     ) -> bool:
-        if fingerprint != self.draft_fingerprint():
+        self.draft_payload()
+        valid = self._session.apply_validation_response(payload, fingerprint=fingerprint)
+        self.render_validation_result(payload)
+        return valid
+
+    def render_validation_result(self, payload: object) -> None:
+        if self._session.validation_status == "stale":
             self.validation_label.setText(tr("Validation result is stale"))
-            return False
-        if not isinstance(payload, Mapping) or payload.get("valid") is not True:
+            return
+        if self._session.validation_status != "validated":
             self.validation_label.setText(tr("Validation response was invalid"))
-            return False
-        source_hash = payload.get("source_sha256")
-        canonical_hash = payload.get("canonical_sha256")
-        if (
-            not isinstance(source_hash, str)
-            or not _SAFE_SHA256.fullmatch(source_hash)
-            or not isinstance(canonical_hash, str)
-            or not _SAFE_SHA256.fullmatch(canonical_hash)
-            or payload.get("max_live_codex_jobs") != self.job_count_spin.value()
-        ):
+            return
+        state = self._session.snapshot()
+        source_hash = state.validation_source_hash
+        canonical_hash = state.validation_canonical_hash
+        if source_hash is None or canonical_hash is None:
             self.validation_label.setText(tr("Validation response was invalid"))
-            return False
+            return
         self.validation_label.setText(
             tr(
                 "Validated · source {p0} · canonical {p1}",
@@ -673,9 +596,12 @@ class WorkflowDefinitionsDialog(QDialog):
                 p1=canonical_hash[:12],
             )
         )
-        return True
 
     def set_validation_error(self, code: str) -> None:
+        self._session.set_validation_error()
+        self.render_validation_error(code)
+
+    def render_validation_error(self, code: str) -> None:
         self.validation_label.setText(workflow_definition_error_message(code))
 
     def set_mutation_state(
@@ -685,8 +611,25 @@ class WorkflowDefinitionsDialog(QDialog):
         unknown: bool = False,
         retry_allowed: bool = False,
     ) -> None:
-        self._mutation_in_flight = in_flight
-        self._unknown_mutation = unknown
+        if in_flight:
+            self._session.set_mutation_state("in_flight")
+        elif unknown:
+            self._session.set_mutation_state("unknown")
+        else:
+            self._session.set_mutation_state("idle")
+        self.render_mutation_state(
+            in_flight=in_flight,
+            unknown=unknown,
+            retry_allowed=retry_allowed,
+        )
+
+    def render_mutation_state(
+        self,
+        *,
+        in_flight: bool = False,
+        unknown: bool = False,
+        retry_allowed: bool = False,
+    ) -> None:
         self.retry_button.setVisible(unknown and retry_allowed)
         self.discard_pending_button.setVisible(unknown)
         if in_flight:
@@ -698,7 +641,8 @@ class WorkflowDefinitionsDialog(QDialog):
         self._update_editor_state()
 
     def clear_mutation_state(self) -> None:
-        self.set_mutation_state()
+        self._session.set_mutation_state("idle")
+        self.render_mutation_state()
 
     def set_request_status(self, text: str) -> None:
         self.set_status(text)
@@ -731,8 +675,11 @@ class WorkflowDefinitionsDialog(QDialog):
     def _draft_changed(self, *_args: object) -> None:
         if self._suppress_changes:
             return
+        self._session.set_draft(self._draft_value_from_controls())
+        self._session.set_graph_fragment_pending(self.graph_widget.has_unapplied_property_fragment)
         if self.validation_label.text().startswith(tr("Validated")):
             self.validation_label.setText(tr("Validation result is stale"))
+        self._session.set_validation_fingerprint(None)
         self._update_editor_state()
 
     def _graph_is_visible(self) -> bool:
@@ -997,21 +944,24 @@ class WorkflowDefinitionsDialog(QDialog):
         self._update_editor_state()
         return True
 
-    def _draft_value(self) -> tuple[str, int, bool, str]:
-        return (
-            self.yaml_editor.toPlainText(),
-            self.job_count_spin.value(),
-            self.contract_checkbox.isChecked(),
-            self.contract_editor.toPlainText(),
+    def _draft_value(self) -> DefinitionDraftValue:
+        return self._session.draft
+
+    def _draft_value_from_controls(self) -> DefinitionDraftValue:
+        return DefinitionDraftValue(
+            source_yaml=self.yaml_editor.toPlainText(),
+            max_live_codex_jobs=self.job_count_spin.value(),
+            has_contract=self.contract_checkbox.isChecked(),
+            contract_json=self.contract_editor.toPlainText(),
         )
 
-    def _set_draft_value(self, value: tuple[str, int, bool, str]) -> None:
-        source, profile, has_contract, contract_text = value
+    def _set_draft_value(self, value: DefinitionDraftValue) -> None:
+        self._session.set_draft(value)
         self._suppress_changes = True
-        self.yaml_editor.setPlainText(source)
-        self.job_count_spin.setValue(profile)
-        self.contract_checkbox.setChecked(has_contract)
-        self.contract_editor.setPlainText(contract_text)
+        self.yaml_editor.setPlainText(value.source_yaml)
+        self.job_count_spin.setValue(value.max_live_codex_jobs)
+        self.contract_checkbox.setChecked(value.has_contract)
+        self.contract_editor.setPlainText(value.contract_json)
         self._suppress_changes = False
         self._update_editor_state()
 
@@ -1051,42 +1001,8 @@ class WorkflowDefinitionsDialog(QDialog):
             " · ".join(contract_parts) if contract_parts else tr("No saved contract metadata")
         )
 
-    @staticmethod
-    def _valid_revision_payload(
-        payload: Mapping[str, object],
-        *,
-        definition_id: str,
-        latest_revision: int,
-        selected_revision: int,
-    ) -> bool:
-        source = payload.get("source_yaml")
-        profile = payload.get("max_live_codex_jobs")
-        etag = payload.get("etag")
-        revision = payload.get("revision")
-        if (
-            payload.get("definition_id") != definition_id
-            or type(revision) is not int
-            or revision != selected_revision
-            or not 1 <= selected_revision <= latest_revision
-            or not isinstance(source, str)
-            or not isinstance(profile, int)
-            or type(profile) is not int
-            or not 1 <= profile <= 3
-            or not isinstance(etag, str)
-            or not _SAFE_ETAG.fullmatch(etag)
-        ):
-            return False
-        try:
-            if len(source.encode("utf-8", errors="strict")) > _MAX_SOURCE_YAML_BYTES:
-                return False
-            if "contract" in payload:
-                json.dumps(payload["contract"], allow_nan=False)
-        except (UnicodeEncodeError, TypeError, ValueError, RecursionError):
-            return False
-        return isinstance(payload.get("document_name"), str)
-
     def _update_editor_state(self) -> None:
-        graph_fragment_pending = self.graph_widget.has_unapplied_property_fragment
+        graph_fragment_pending = self._session.graph_fragment_pending
         editable = (
             self._draft_kind != "none"
             and not self._selected_revision_read_only
@@ -1171,19 +1087,6 @@ class WorkflowDefinitionsDialog(QDialog):
 
     def prepare_open(self) -> None:
         self._force_close = False
-
-
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate contract field")
-        result[key] = value
-    return result
-
-
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(value)
 
 
 def _qt_cursor_position(text: str, python_index: int) -> int:
