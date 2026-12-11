@@ -66,6 +66,8 @@ from .codex_resolver import (
 )
 from .codex_update_controller import CodexUpdateController
 from .codex_updates import CodexUpdateProbe
+from .common.activity_state import ActivityState
+from .common.approval_controller import ApprovalContext, ApprovalController
 from .common.thread_session import ThreadSession
 from .composer_controller import create_composer_controller
 from .config import ConsoleConfig
@@ -301,6 +303,8 @@ class MainWindow(QMainWindow):
         self._exit_finished = False
         self._thread_session = ThreadSession()
         self._history_timeline = HistoryTimelineState()
+        self._activity_state = ActivityState()
+        self._approval_controller = ApprovalController()
         self._external_running_threads: dict[str, dict[str, object]] = {}
         self._external_thread_monitor = external_thread_monitor
         self._runtime_state = "unavailable"
@@ -328,7 +332,6 @@ class MainWindow(QMainWindow):
         self._bridge_recovery_failure_state: str | None = None
         self._control_token: str | None = None
         self._control_token_dialog: ControlTokenDialog | None = None
-        self._approval_control_pending = False
         self._launch_generation = 0
         self._bridge_transition = False
         self._stop_outcome_uncertain = False
@@ -434,10 +437,13 @@ class MainWindow(QMainWindow):
             self._history_refresh_timer,
         )
         self._history_stream = HistoryStreamCoordinator(
-            self.activity_pane,
-            self.stream_status_label,
-            self.bottom_status_label,
             context_provider=self._history_stream_context,
+            apply_status_snapshot=self.activity_pane.set_snapshot,
+            accept_activity=self._activity_state.accept_activity,
+            set_error=self.activity_pane.set_error,
+            observe_approval_resolved=self._observe_approval_resolved_activity,
+            set_stream_status=self.stream_status_label.setText,
+            set_bottom_status=self.bottom_status_label.setText,
             request_selected_status=self._request_selected_status,
             schedule_selected_history_refresh=self._schedule_selected_history_refresh,
             set_thread_active=self._set_thread_active,
@@ -485,6 +491,23 @@ class MainWindow(QMainWindow):
     @_selection_generation.setter
     def _selection_generation(self, value: int) -> None:
         self._thread_session.selection_generation = value
+
+    @property
+    def _approval_control_pending(self) -> bool:
+        return self._approval_controller.in_flight is not None
+
+    def _approval_context(self) -> ApprovalContext:
+        return ApprovalContext(
+            selected_thread_id=self._selected_thread_id,
+            selection_generation=self._selection_generation,
+            bridge_generation=self._bridge_generation,
+            control_available=(
+                self._runtime_state == "console_started"
+                and self._control_token is not None
+                and not self._closing
+            ),
+            closing=self._closing,
+        )
 
     @property
     def _selected_thread_id(self) -> str | None:
@@ -575,6 +598,7 @@ class MainWindow(QMainWindow):
             generation=self._selection_generation,
             thread_id=self._selected_thread_id,
             closing=self._closing,
+            bridge_generation=self._bridge_generation,
         )
 
     def _new_codex_probe(self) -> CodexVersionProbe:
@@ -1443,14 +1467,9 @@ class MainWindow(QMainWindow):
         self._api_result_dispatcher.apply_error(key, message)
 
     def _apply_activity(self, generation: int, payload: object) -> None:
-        self._history_stream.apply_activity(generation, payload)
-        if (
-            self._closing
-            or generation != self._selection_generation
-            or not isinstance(payload, Mapping)
-            or payload.get("thread_id") != self._selected_thread_id
-        ):
+        if not self._history_stream.apply_activity(generation, payload):
             return
+        assert isinstance(payload, Mapping)
         thread_id = payload.get("thread_id")
         if not isinstance(thread_id, str):
             return
@@ -1458,11 +1477,12 @@ class MainWindow(QMainWindow):
         self._update_thread_status_from_activity(payload)
 
     def _sync_approval_controls(self) -> None:
-        self.activity_pane.set_control_available(
-            self._runtime_state == "console_started"
-            and self._control_token is not None
-            and not self._closing
-        )
+        self.activity_pane.set_control_available(self._approval_context().control_available)
+
+    def _observe_approval_resolved_activity(self, payload: Mapping[str, object]) -> bool:
+        resolved = self._approval_controller.observe_resolved_activity(payload)
+        self.activity_pane.refresh_approval_state()
+        return resolved
 
     def _resolve_approval(self, request_id: object, decision: str) -> None:
         resolve_approval(self, request_id, decision)

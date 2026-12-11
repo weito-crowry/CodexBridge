@@ -440,13 +440,32 @@ def test_japanese_already_resolved_approval_uses_existing_control_branch(tmp_pat
     reply = FakeReply(b'{"error":"already_resolved"}', status=409)
     client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
     client.control_failed.connect(window._apply_control_failure)
-    window._approval_control_pending = True
+    window._selected_thread_id = "thread-1"
+    window._selection_generation = 1
+    window._runtime_state = "console_started"
+    window._control_token = "A" * 32
+    window._sync_approval_controls()
+    window.activity_pane.set_snapshot(
+        {
+            "thread_id": "thread-1",
+            "state": "needs_approval",
+            "pending_request": {
+                "request_id": "raw-id",
+                "method": "item/commandExecution/requestApproval",
+                "thread_id": "thread-1",
+                "turn_id": "turn-1",
+            },
+        }
+    )
+    window._resolve_approval("raw-id", "accept")
+    request = window._approval_controller.in_flight
+    assert request is not None
     try:
         assert client.post_control_approval(
-            "A" * 32, request_id="raw-id", decision="accept", key="control:approval"
+            "A" * 32, request_id="raw-id", decision="accept", key=request.key
         )
         reply.finished.emit()
-        assert window.activity_pane._approval_resolved
+        assert window._approval_controller.state.resolved
         assert not window._approval_control_pending
         assert window.activity_pane._approval_feedback.text() == tr(
             "Approval already resolved. Refreshing status…"

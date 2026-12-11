@@ -262,7 +262,11 @@ def build_main_window_ui(window: MainWindow) -> None:
     conversation_layout.setSpacing(0)
     conversation_layout.addWidget(window.history_pane, 1)
     conversation_layout.addWidget(composer_widget)
-    window.activity_pane = ActivityPane()
+    window.activity_pane = ActivityPane(
+        activity_state=window._activity_state,
+        approval_controller=window._approval_controller,
+        approval_context_provider=window._approval_context,
+    )
     window.splitter = QSplitter(Qt.Orientation.Horizontal)
     window.splitter.addWidget(window.thread_pane)
     window.splitter.addWidget(conversation_pane)

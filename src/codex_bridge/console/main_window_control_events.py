@@ -63,10 +63,18 @@ def connect_runtime(window: MainWindow) -> None:
 
 
 def apply_control_success(window: MainWindow, key: str) -> None:
-    if key == "control:approval" and window._approval_control_pending:
-        window._approval_control_pending = False
-        window.activity_pane.set_approval_busy(False)
-        window.activity_pane.set_approval_feedback(tr("Approval sent. Refreshing status…"))
+    if key.startswith("control:approval:"):
+        completion = window._approval_controller.complete_request(
+            key,
+            success=True,
+            selected_thread_id=window._selected_thread_id,
+            selection_generation=window._selection_generation,
+            bridge_generation=window._bridge_generation,
+            closing=window._closing,
+        )
+        if not completion.matched:
+            return
+        window.activity_pane.refresh_approval_state()
         window._request_selected_status()
         return
     if key != "control:shutdown" or not (
@@ -79,17 +87,21 @@ def apply_control_success(window: MainWindow, key: str) -> None:
 
 
 def apply_control_failure(window: MainWindow, key: str, message: str) -> None:
-    if key == "control:approval" and window._approval_control_pending:
-        window._approval_control_pending = False
-        window.activity_pane.set_approval_busy(False)
-        if "already resolved" in message.casefold():
-            window.activity_pane.mark_approval_resolved()
-            window.activity_pane.set_approval_feedback(
-                tr("Approval already resolved. Refreshing status…")
-            )
+    if key.startswith("control:approval:"):
+        completion = window._approval_controller.complete_request(
+            key,
+            success=False,
+            selected_thread_id=window._selected_thread_id,
+            selection_generation=window._selection_generation,
+            bridge_generation=window._bridge_generation,
+            message=message,
+            closing=window._closing,
+        )
+        if not completion.matched:
+            return
+        window.activity_pane.refresh_approval_state()
+        if completion.refresh_status:
             window._request_selected_status()
-        else:
-            window.activity_pane.set_approval_feedback(tr("Approval request failed"))
         return
     if key != "control:shutdown":
         return
@@ -114,24 +126,28 @@ def apply_control_failure(window: MainWindow, key: str, message: str) -> None:
 
 
 def resolve_approval(window: MainWindow, request_id: object, decision: str) -> None:
-    if (
-        window._closing
-        or window._approval_control_pending
-        or window._runtime_state != "console_started"
-        or window._control_token is None
-        or request_id != window.activity_pane.approval_request_id
-        or isinstance(request_id, bool)
-        or not isinstance(request_id, (int, str))
-        or decision not in {"accept", "acceptForSession", "decline", "cancel"}
-    ):
-        return
-    window._approval_control_pending = True
-    window.activity_pane.set_approval_busy(True)
-    accepted = window._client.post_control_approval(
-        window._control_token,
-        request_id=request_id,
-        decision=cast(ApprovalDecision, decision),
-        key="control:approval",
+    context = window._approval_context()
+    token = window._control_token
+    request = window._approval_controller.begin_request(
+        request_id,
+        decision,
+        selected_thread_id=context.selected_thread_id,
+        selection_generation=context.selection_generation,
+        bridge_generation=context.bridge_generation,
+        control_available=context.control_available and token is not None,
+        closing=context.closing,
     )
-    if not accepted and window._approval_control_pending:
-        window._apply_control_failure("control:approval", tr("Bridge control request failed"))
+    if request is None:
+        return
+    window.activity_pane.refresh_approval_state()
+    if token is None or window._control_token != token or window._approval_context() != context:
+        window._apply_control_failure(request.key, tr("Bridge control request failed"))
+        return
+    accepted = window._client.post_control_approval(
+        token,
+        request_id=request.request_id,
+        decision=cast(ApprovalDecision, request.decision),
+        key=request.key,
+    )
+    if not accepted:
+        window._apply_control_failure(request.key, tr("Bridge control request failed"))

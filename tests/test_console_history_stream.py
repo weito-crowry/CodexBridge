@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -10,7 +10,6 @@ from codex_bridge.console.history_stream import (
     HistoryStreamContext,
     HistoryStreamCoordinator,
 )
-from codex_bridge.console.widgets import ActivityPane
 
 
 class _LabelRecorder:
@@ -101,10 +100,13 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
     )
 
     coordinator = HistoryStreamCoordinator(
-        cast(ActivityPane, activity_pane),
-        cast(Any, stream_label),
-        cast(Any, bottom_label),
         context_provider=lambda: context[0],
+        apply_status_snapshot=activity_pane.set_snapshot,
+        accept_activity=activity_pane.append_activity,
+        set_error=activity_pane.set_error,
+        observe_approval_resolved=lambda _payload: activity_pane.mark_approval_resolved() is None,
+        set_stream_status=stream_label.setText,
+        set_bottom_status=bottom_label.setText,
         request_selected_status=lambda: status_requests.append(None),
         schedule_selected_history_refresh=lambda: refreshes.append(None),
         set_thread_active=lambda thread_id, active: thread_active.append((thread_id, active)),
@@ -294,6 +296,40 @@ def test_reconnect_is_deduplicated_delayed_and_rejected_when_stale(harness: _Har
     harness.timers[1][1]()
     assert harness.status_requests == [None]
     assert harness.coordinator._stream_sync_pending is True
+
+
+def test_old_reconnect_callback_does_not_clear_new_selection_reservation(harness: _Harness) -> None:
+    harness.coordinator.reset_selection("thread-a")
+    harness.coordinator.schedule_reconnect(3)
+    stale_callback = harness.timers[0][1]
+
+    harness.context[0] = HistoryStreamContext(4, "thread-b", closing=False)
+    harness.coordinator.reset_selection("thread-b")
+    harness.coordinator.schedule_reconnect(4)
+    current_callback = harness.timers[1][1]
+
+    stale_callback()
+    assert harness.coordinator._reconnect_scheduled is True
+
+    current_callback()
+    assert harness.status_requests == [None]
+
+
+def test_old_bridge_stream_event_is_rejected_and_status_starts_new_stream(
+    harness: _Harness,
+) -> None:
+    harness.coordinator.reset_selection("thread-a")
+    harness.coordinator.apply_status({"thread_id": "thread-a", "state": "in_progress"})
+    old_stream_generation = harness.streams[0][1]
+    event = {"thread_id": "thread-a", "type": "turn_completed", "status": "completed"}
+
+    harness.context[0] = HistoryStreamContext(3, "thread-a", False, bridge_generation=1)
+    assert not harness.coordinator.apply_activity(old_stream_generation, event)
+    harness.coordinator.apply_status({"thread_id": "thread-a", "state": "in_progress"})
+
+    assert harness.activity_pane.activities == []
+    assert harness.streams == [("thread-a", 3), ("thread-a", 4)]
+    assert not harness.coordinator.apply_activity(old_stream_generation, event)
 
 
 def test_status_failure_without_pending_stream_does_not_schedule_retry(harness: _Harness) -> None:

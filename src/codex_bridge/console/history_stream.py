@@ -4,11 +4,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QLabel
 
 from .api_error_presentation import format_api_error
 from .i18n import tr
-from .widgets import ActivityPane
 
 _RECONNECT_MS = 1_500
 _HISTORY_REFRESH_ACTIVITY_TYPES = frozenset(
@@ -33,16 +31,20 @@ class HistoryStreamContext:
     generation: int
     thread_id: str | None
     closing: bool
+    bridge_generation: int = 0
 
 
 class HistoryStreamCoordinator:
     def __init__(
         self,
-        activity_pane: ActivityPane,
-        stream_status_label: QLabel,
-        bottom_status_label: QLabel,
         *,
         context_provider: Callable[[], HistoryStreamContext],
+        apply_status_snapshot: Callable[[Mapping[str, object]], None],
+        accept_activity: Callable[[Mapping[str, object]], object],
+        set_error: Callable[[str], None],
+        observe_approval_resolved: Callable[[Mapping[str, object]], bool],
+        set_stream_status: Callable[[str], None],
+        set_bottom_status: Callable[[str], None],
         request_selected_status: Callable[[], None],
         schedule_selected_history_refresh: Callable[[], None],
         set_thread_active: Callable[[str, bool], None],
@@ -51,10 +53,13 @@ class HistoryStreamCoordinator:
         sync_approval_controls: Callable[[], None],
         start_stream: Callable[[str, int], None],
     ) -> None:
-        self._activity_pane = activity_pane
-        self._stream_status_label = stream_status_label
-        self._bottom_status_label = bottom_status_label
         self._context_provider = context_provider
+        self._apply_status_snapshot = apply_status_snapshot
+        self._accept_activity = accept_activity
+        self._set_error = set_error
+        self._observe_approval_resolved = observe_approval_resolved
+        self._set_stream_status = set_stream_status
+        self._set_bottom_status = set_bottom_status
         self._request_selected_status = request_selected_status
         self._schedule_selected_history_refresh = schedule_selected_history_refresh
         self._set_thread_active = set_thread_active
@@ -66,47 +71,63 @@ class HistoryStreamCoordinator:
         self._reconnect_scheduled = False
         self._stream_connected = False
         self._stream_ever_connected = False
+        self._reconnect_generation: int | None = None
+        self._stream_generation = 0
+        self._active_selection_generation: int | None = None
+        self._active_bridge_generation: int | None = None
 
     def reset_selection(self, thread_id: str | None) -> None:
+        context = self._context_provider()
+        self._stream_generation = max(self._stream_generation + 1, context.generation)
+        self._active_selection_generation = context.generation
+        self._active_bridge_generation = context.bridge_generation
         self._stream_connected = False
         self._stream_ever_connected = False
         self._stream_sync_pending = thread_id is not None
         self._reconnect_scheduled = False
+        self._reconnect_generation = None
 
     def apply_status(self, payload: object) -> None:
         if not isinstance(payload, Mapping):
             return
         context = self._context_provider()
+        if context.closing:
+            return
+        self._synchronize_context(context)
         thread_id = payload.get("thread_id")
         if not isinstance(thread_id, str):
             thread_id = context.thread_id
+        elif context.thread_id is not None and thread_id != context.thread_id:
+            return
         state = payload.get("state")
         if isinstance(thread_id, str) and isinstance(state, str):
             self._update_thread_activity(thread_id, state)
-        self._activity_pane.set_snapshot(payload)
+        self._apply_status_snapshot(payload)
         self._sync_approval_controls()
-        self._bottom_status_label.setText(tr("Thread snapshot updated"))
+        self._set_bottom_status(tr("Thread snapshot updated"))
         if self._stream_sync_pending and context.thread_id is not None:
             self._stream_sync_pending = False
-            self._start_stream(context.thread_id, context.generation)
+            self._start_stream(context.thread_id, self._stream_generation)
 
-    def apply_activity(self, generation: int, payload: object) -> None:
+    def apply_activity(self, generation: int, payload: object) -> bool:
         context = self._context_provider()
         if (
             context.closing
-            or generation != context.generation
+            or generation != self._stream_generation
+            or self._active_selection_generation != context.generation
+            or self._active_bridge_generation != context.bridge_generation
             or context.thread_id is None
             or not isinstance(payload, Mapping)
             or payload.get("thread_id") != context.thread_id
         ):
-            return
+            return False
         thread_id = payload.get("thread_id")
         activity_type = payload.get("type")
         activity_status = payload.get("status")
         turn_id = payload.get("turn_id")
         if isinstance(activity_type, str) and activity_type in {"item_started", "item_completed"}:
             self._schedule_selected_history_refresh()
-            return
+            return True
         if isinstance(thread_id, str) and isinstance(activity_type, str):
             if (
                 activity_type == "turn_started"
@@ -129,25 +150,31 @@ class HistoryStreamCoordinator:
             if activity_type == "approval_requested" and activity_status == "requested":
                 self._request_selected_status()
             elif activity_type == "approval_resolved" and activity_status == "resolved":
-                self._activity_pane.mark_approval_resolved()
+                self._observe_approval_resolved(payload)
                 self._request_selected_status()
-        self._activity_pane.append_activity(payload)
+        self._accept_activity(payload)
         if isinstance(activity_type, str) and activity_type in _HISTORY_REFRESH_ACTIVITY_TYPES:
             self._schedule_selected_history_refresh()
+        return True
 
     def status_request_failed(self, message: str) -> None:
-        self._activity_pane.set_error(format_api_error(message))
+        self._set_error(format_api_error(message))
         if self._stream_sync_pending:
-            self.schedule_reconnect(self._context_provider().generation)
+            self.schedule_reconnect(self._stream_generation)
 
     def apply_stream_state(self, generation: int, state: str) -> None:
         context = self._context_provider()
-        if context.closing or generation != context.generation:
+        if (
+            context.closing
+            or generation != self._stream_generation
+            or self._active_selection_generation != context.generation
+            or self._active_bridge_generation != context.bridge_generation
+        ):
             return
         if state == "disconnected" and context.thread_id is None:
-            self._stream_status_label.setText(tr("Stream: idle"))
+            self._set_stream_status(tr("Stream: idle"))
         else:
-            self._stream_status_label.setText(tr("Stream: {p0}", p0=tr(state)))
+            self._set_stream_status(tr("Stream: {p0}", p0=tr(state)))
         if state == "connected":
             is_reconnected = self._stream_ever_connected and not self._stream_connected
             self._stream_connected = True
@@ -160,16 +187,49 @@ class HistoryStreamCoordinator:
             self.schedule_reconnect(generation)
 
     def schedule_reconnect(self, generation: int) -> None:
-        if self._reconnect_scheduled or self._context_provider().closing:
+        context = self._context_provider()
+        if (
+            context.closing
+            or generation != self._stream_generation
+            or self._active_selection_generation != context.generation
+            or self._active_bridge_generation != context.bridge_generation
+        ):
+            return
+        if self._reconnect_scheduled and self._reconnect_generation == generation:
             return
         self._reconnect_scheduled = True
-        self._stream_status_label.setText(tr("Stream: reconnecting"))
+        self._reconnect_generation = generation
+        self._set_stream_status(tr("Stream: reconnecting"))
         QTimer.singleShot(_RECONNECT_MS, lambda: self.reconnect(generation))
 
     def reconnect(self, generation: int) -> None:
+        if self._reconnect_generation != generation:
+            return
         self._reconnect_scheduled = False
+        self._reconnect_generation = None
         context = self._context_provider()
-        if context.closing or generation != context.generation or context.thread_id is None:
+        if (
+            context.closing
+            or generation != self._stream_generation
+            or self._active_selection_generation != context.generation
+            or self._active_bridge_generation != context.bridge_generation
+            or context.thread_id is None
+        ):
             return
         self._stream_sync_pending = True
         self._request_selected_status()
+
+    def _synchronize_context(self, context: HistoryStreamContext) -> None:
+        if (
+            self._active_selection_generation == context.generation
+            and self._active_bridge_generation == context.bridge_generation
+        ):
+            return
+        self._stream_generation = max(self._stream_generation + 1, context.generation)
+        self._active_selection_generation = context.generation
+        self._active_bridge_generation = context.bridge_generation
+        self._stream_connected = False
+        self._stream_ever_connected = False
+        self._stream_sync_pending = context.thread_id is not None
+        self._reconnect_scheduled = False
+        self._reconnect_generation = None

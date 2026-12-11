@@ -257,6 +257,7 @@
   "Approval required": "承認が必要",
   "Input required": "入力が必要",
   "Resolving approval…": "承認を処理中…",
+  "Another approval is being resolved…": "別の承認を処理中です…",
   "Summary / command: {p0}": "概要 / コマンド: {p0}",
   "Sandbox: WARNING — Full Access (danger-full-access)": "サンドボックス: 警告 — Full Access (danger-full-access)",
   "Current diff:\n{p0}": "現在の差分:\n{p0}",
