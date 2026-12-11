@@ -4,7 +4,6 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 from .api_error_presentation import format_api_error
-from .history_timeline import ACTIVE_TURN_STATES
 from .i18n import tr
 
 if TYPE_CHECKING:
@@ -161,35 +160,12 @@ class ApiResultDispatcher:
                         }
                     )
                 threads = [thread for thread in payload["threads"] if isinstance(thread, Mapping)]
-                thread_ids = {
-                    thread_id
-                    for thread in threads
-                    if isinstance((thread_id := thread.get("id")), str)
-                }
-                statuses = {
-                    thread_id: state
-                    for thread_id, state in window._thread_turn_statuses.items()
-                    if thread_id in thread_ids
-                }
-                for thread in threads:
-                    thread_id = thread.get("id")
-                    if not isinstance(thread_id, str):
-                        continue
-                    observed, state = self._observe_thread_status(thread)
-                    if observed:
-                        if state is None:
-                            statuses.pop(thread_id, None)
-                        else:
-                            statuses[thread_id] = state
-                window._thread_turn_statuses = statuses
-                window._active_thread_ids = {
-                    thread_id
-                    for thread_id, state in statuses.items()
-                    if state in ACTIVE_TURN_STATES
-                }
+                snapshot = window._thread_session.merge_thread_list_statuses(
+                    threads, self._observe_thread_status
+                )
                 window.thread_pane.set_threads(
                     threads,
-                    thread_statuses=window._thread_turn_statuses,
+                    thread_statuses=snapshot.thread_turn_statuses,
                     project_names=self._read_project_names(),
                 )
                 if not threads and window.thread_pane.thread_count == 0:
@@ -197,45 +173,7 @@ class ApiResultDispatcher:
                 window._sync_empty_state()
             return
 
-        selection = window._is_current_selection(key)
-        if selection is None:
-            return
-        _, suffix = selection
-        live_refresh = suffix.startswith("history:")
-        if live_refresh:
-            suffix = suffix.removeprefix("history:")
-        if suffix == "detail":
-            return
-        if suffix == "turns":
-            has_active_turn = window._history_timeline.apply_turns(
-                payload, live_refresh=live_refresh
-            )
-            if has_active_turn is not None:
-                if window._selected_thread_id is not None:
-                    active_states = [
-                        state
-                        for state in window._turn_statuses.values()
-                        if state in ACTIVE_TURN_STATES
-                    ]
-                    if active_states:
-                        window._update_thread_activity(
-                            window._selected_thread_id, active_states[-1]
-                        )
-                    else:
-                        window._update_thread_activity(window._selected_thread_id, "completed")
-                window._render_timeline()
-            window._finish_selected_history_request(key)
-            return
-        if suffix == "items":
-            window._apply_items(payload, prepend=False, live_refresh=live_refresh)
-            window._finish_selected_history_request(key)
-            return
-        if suffix == "status":
-            window._apply_status(payload)
-            return
-        if suffix.startswith("older:"):
-            window._apply_items(payload, prepend=True)
-            window._finish_selected_history_request(key)
+        window._selection_result_controller.apply_success(key, payload)
 
     def apply_error(self, key: str, message: str) -> None:
         window = self._window
@@ -301,20 +239,7 @@ class ApiResultDispatcher:
         if key == "usage":
             window._usage_requests.apply_error(message)
             return
-        selection = window._is_current_selection(key)
-        if selection is None:
-            return
-        _, suffix = selection
-        live_refresh = suffix.startswith("history:")
-        if live_refresh:
-            suffix = suffix.removeprefix("history:")
-        window.bottom_status_label.setText(format_api_error(message))
-        if suffix in {"items", "turns"} or suffix.startswith("older:"):
-            if not live_refresh:
-                window.history_pane.set_error(format_api_error(message))
-        if suffix == "status":
-            window._history_stream.status_request_failed(message)
-        window._finish_selected_history_request(key)
+        window._selection_result_controller.apply_error(key, message)
 
 
 def _current_generation_key(window: MainWindow, key: str) -> str | None:

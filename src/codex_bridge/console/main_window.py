@@ -41,6 +41,7 @@ from PySide6.QtWidgets import QMessageBox as QMessageBox
 from ..tunnel_profile import generate_tunnel_profile
 from .account_auth_controller import AccountAuthController
 from .api_client import ApiClient
+from .api_error_presentation import format_api_error
 from .api_result_dispatcher import ApiResultDispatcher
 from .appearance import AppearanceController, install_appearance
 from .bridge_lifecycle_actions import BridgeLifecycleController
@@ -65,6 +66,7 @@ from .codex_resolver import (
 )
 from .codex_update_controller import CodexUpdateController
 from .codex_updates import CodexUpdateProbe
+from .common.thread_session import ThreadSession
 from .composer_controller import create_composer_controller
 from .config import ConsoleConfig
 from .control_token_dialog import ControlTokenDialog
@@ -75,11 +77,12 @@ from .history_requests import (
     HistoryRequestContext,
     HistoryRequestCoordinator,
 )
+from .history_results import SelectionResultController
 from .history_stream import (
     HistoryStreamContext,
     HistoryStreamCoordinator,
 )
-from .history_timeline import ACTIVE_TURN_STATES, HistoryTimelineState
+from .history_timeline import HistoryTimelineState
 from .i18n import initialize_language, tr
 from .main_window_control_events import (
     apply_control_failure,
@@ -151,6 +154,7 @@ class MainWindow(QMainWindow):
     diagnostics_timer: QTimer
     exit_timer: QTimer
     signal_timer: QTimer
+    _thread_session: ThreadSession
 
     bridge_status_label: QLabel
     app_server_status_label: QLabel
@@ -295,11 +299,8 @@ class MainWindow(QMainWindow):
         self._tray_notified = False
         self._closing = False
         self._exit_finished = False
-        self._selection_generation = 0
-        self._selected_thread_id: str | None = None
+        self._thread_session = ThreadSession()
         self._history_timeline = HistoryTimelineState()
-        self._active_thread_ids: set[str] = set()
-        self._thread_turn_statuses: dict[str, str] = {}
         self._external_running_threads: dict[str, dict[str, object]] = {}
         self._external_thread_monitor = external_thread_monitor
         self._runtime_state = "unavailable"
@@ -338,7 +339,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("CodexBridge Console")
         self._build_ui()
-        self.thread_pane.set_thread_statuses(self._thread_turn_statuses)
+        self.thread_pane.set_thread_statuses(self._thread_session.snapshot().thread_turn_statuses)
         install_appearance(self, appearance_settings, appearance_system_scheme_getter)
         self._account_auth_controller = AccountAuthController(self)
         self._settings_controller = SettingsActionController(self)
@@ -445,6 +446,21 @@ class MainWindow(QMainWindow):
             sync_approval_controls=self._sync_approval_controls,
             start_stream=self._client.start_stream,
         )
+        self._selection_result_controller = SelectionResultController(
+            self._thread_session,
+            self._history_timeline,
+            apply_items=lambda payload, prepend, live_refresh: self._apply_items(
+                payload, prepend=prepend, live_refresh=live_refresh
+            ),
+            apply_status=self._apply_status,
+            update_thread_activity=self._update_thread_activity,
+            render_timeline=self._render_timeline,
+            finish_request=self._finish_selected_history_request,
+            format_error=format_api_error,
+            set_bottom_error=self.bottom_status_label.setText,
+            set_history_error=self.history_pane.set_error,
+            status_request_failed=self._history_stream.status_request_failed,
+        )
         self._start_global_stream()
         self._composer_controller = create_composer_controller(self, self._client)
         self._connect_runtime()
@@ -461,6 +477,38 @@ class MainWindow(QMainWindow):
     @property
     def runtime_state(self) -> str:
         return self._runtime_state
+
+    @property
+    def _selection_generation(self) -> int:
+        return self._thread_session.selection_generation
+
+    @_selection_generation.setter
+    def _selection_generation(self, value: int) -> None:
+        self._thread_session.selection_generation = value
+
+    @property
+    def _selected_thread_id(self) -> str | None:
+        return self._thread_session.selected_thread_id
+
+    @_selected_thread_id.setter
+    def _selected_thread_id(self, value: str | None) -> None:
+        self._thread_session.selected_thread_id = value
+
+    @property
+    def _active_thread_ids(self) -> set[str]:
+        return self._thread_session.active_thread_ids
+
+    @_active_thread_ids.setter
+    def _active_thread_ids(self, value: set[str]) -> None:
+        self._thread_session.replace_active_thread_ids(value)
+
+    @property
+    def _thread_turn_statuses(self) -> dict[str, str]:
+        return self._thread_session.thread_turn_statuses
+
+    @_thread_turn_statuses.setter
+    def _thread_turn_statuses(self, value: Mapping[str, str]) -> None:
+        self._thread_session.replace_thread_turn_statuses(value)
 
     @property
     def _pending_rename_names(self) -> dict[str, str]:
@@ -1310,7 +1358,7 @@ class MainWindow(QMainWindow):
 
     @property
     def _timeline_entries(self) -> list[TimelineEntry]:
-        return self._history_timeline.entries
+        return list(self._history_timeline.entries)
 
     @_timeline_entries.setter
     def _timeline_entries(self, value: list[TimelineEntry]) -> None:
@@ -1360,10 +1408,16 @@ class MainWindow(QMainWindow):
                 )
 
     def _render_timeline(self, *, prepend: bool = False) -> None:
-        self._history_timeline.render(
-            self.history_pane,
+        snapshot = self._history_timeline.render(
             selected_thread_id=self._selected_thread_id,
             usage_snapshots=self._usage_snapshots,
+        )
+        self.history_pane.set_timeline(
+            snapshot.entries,
+            has_older=snapshot.has_older,
+            turn_statuses=snapshot.turn_statuses,
+            turn_model_metadata=snapshot.turn_model_metadata,
+            turn_usage_snapshots=snapshot.turn_usage_snapshots,
             prepend=prepend,
         )
 
@@ -1374,19 +1428,11 @@ class MainWindow(QMainWindow):
                 self.thread_pane.set_last_turn(thread_id, last)
 
     def _set_thread_active(self, thread_id: str, active: bool) -> None:
-        if active:
-            self._active_thread_ids.add(thread_id)
-        else:
-            self._active_thread_ids.discard(thread_id)
+        self._thread_session.set_thread_active(thread_id, active)
 
     def _update_thread_activity(self, thread_id: str, state: str) -> None:
-        if state in ACTIVE_TURN_STATES:
-            self._thread_turn_statuses[thread_id] = state
-            self._active_thread_ids.add(thread_id)
-        else:
-            self._thread_turn_statuses.pop(thread_id, None)
-            self._active_thread_ids.discard(thread_id)
-        self.thread_pane.set_thread_statuses(self._thread_turn_statuses)
+        self._thread_session.update_thread_activity(thread_id, state)
+        self.thread_pane.set_thread_statuses(self._thread_session.snapshot().thread_turn_statuses)
 
     def load_older(self) -> None:
         if self._selected_thread_id is None or self._next_cursor is None:

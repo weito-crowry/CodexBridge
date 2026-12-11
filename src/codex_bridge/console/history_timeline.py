@@ -1,22 +1,25 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 
+from .common.thread_session import ACTIVE_TURN_STATES as ACTIVE_TURN_STATES
+from .history_data import TimelineEntry, timeline_entries
 from .history_metadata import (
     _turn_access_metadata_from_payload,
     _turn_model_metadata_from_payload,
 )
 from .usage import CodexUsageSnapshot
-from .widgets import HistoryPane, TimelineEntry, timeline_entries
 
-ACTIVE_TURN_STATES = frozenset(
-    {
-        "in_progress",
-        "needs_approval",
-        "needs_input",
-        "needs_user_input",
-    }
-)
+
+@dataclass(frozen=True, slots=True)
+class HistoryTimelineSnapshot:
+    entries: tuple[TimelineEntry, ...]
+    has_older: bool
+    turn_statuses: Mapping[str, str]
+    turn_model_metadata: Mapping[str, Mapping[str, object]]
+    turn_usage_snapshots: Mapping[str, CodexUsageSnapshot]
 
 
 class HistoryTimelineState:
@@ -129,22 +132,37 @@ class HistoryTimelineState:
 
     def render(
         self,
-        history_pane: HistoryPane,
         *,
         selected_thread_id: str | None,
         usage_snapshots: Mapping[tuple[str, str], CodexUsageSnapshot | None],
-        prepend: bool = False,
-    ) -> None:
+    ) -> HistoryTimelineSnapshot:
         turn_usage_snapshots = {
             turn_id: snapshot
             for (thread_id, turn_id), snapshot in usage_snapshots.items()
             if thread_id == selected_thread_id and snapshot is not None
         }
-        history_pane.set_timeline(
-            self._entries,
+        turn_model_metadata = {
+            turn_id: MappingProxyType(
+                {
+                    **metadata,
+                    **(
+                        {
+                            "model_candidates": [
+                                dict(candidate) if isinstance(candidate, Mapping) else candidate
+                                for candidate in candidates
+                            ]
+                        }
+                        if isinstance((candidates := metadata.get("model_candidates")), list)
+                        else {}
+                    ),
+                }
+            )
+            for turn_id, metadata in self._turn_model_metadata.items()
+        }
+        return HistoryTimelineSnapshot(
+            entries=tuple(self._entries),
             has_older=self._next_cursor is not None,
-            turn_statuses=self._turn_statuses,
-            turn_model_metadata=self._turn_model_metadata,
-            turn_usage_snapshots=turn_usage_snapshots,
-            prepend=prepend,
+            turn_statuses=MappingProxyType(dict(self._turn_statuses)),
+            turn_model_metadata=MappingProxyType(turn_model_metadata),
+            turn_usage_snapshots=MappingProxyType(turn_usage_snapshots),
         )

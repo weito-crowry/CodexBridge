@@ -7,6 +7,8 @@ from urllib.parse import quote
 from PySide6.QtWidgets import QInputDialog, QLineEdit
 
 from .codex_links import codex_thread_uri
+from .common.thread_selection import ThreadSelectionController
+from .common.thread_session import ThreadSession
 from .i18n import tr
 from .widgets import TimelineEntry, format_thread_content, timeline_entries
 
@@ -20,6 +22,29 @@ class ThreadInteractionController:
         self._pending_rename_names: dict[str, str] = {}
         self._thread_copy_sequence = 0
         self._pending_thread_copies: dict[str, tuple[str, list[TimelineEntry]]] = {}
+        self._selection_controller = ThreadSelectionController(
+            window._thread_session,
+            reset_history_requests=lambda: window._history_requests.reset(),
+            reset_history_stream=lambda thread_id: window._history_stream.reset_selection(
+                thread_id
+            ),
+            reset_history_timeline=window._history_timeline.reset,
+            abort_selection_requests=lambda: window._client.abort_json_group("selection:"),
+            stop_selected_stream=window._client.stop_stream,
+            stop_status_timer=window.selected_status_timer.stop,
+            show_empty_state=self._show_empty_selection,
+            show_loading_state=self._show_loading_selection,
+            start_status_timer=window.selected_status_timer.start,
+            request_snapshot=self._request_snapshot,
+        )
+
+    def _show_empty_selection(self) -> None:
+        self._window.stream_status_label.setText(tr("Stream: idle"))
+        self._window._sync_empty_state()
+
+    def _show_loading_selection(self) -> None:
+        self._window.history_pane.set_empty_state(tr("Loading history…"))
+        self._window.activity_pane.set_loading_state(tr("Loading activity…"))
 
     def _rename_thread(
         self,
@@ -145,37 +170,11 @@ class ThreadInteractionController:
         window._client.get_json(self._thread_path("/status"), key=key, query={"activity_limit": 50})
 
     def select_thread(self, thread_id: str | None) -> None:
-        window = self._window
-        window._selection_generation += 1
-        generation = window._selection_generation
-        window._selected_thread_id = thread_id
-        window._history_requests.reset()
-        window._history_stream.reset_selection(thread_id)
-        window._history_timeline.reset()
-        window._client.abort_json_group("selection:")
-        window._client.stop_stream()
-        window.selected_status_timer.stop()
-        if thread_id is None:
-            window.stream_status_label.setText(tr("Stream: idle"))
-            window._sync_empty_state()
-            return
-        window.history_pane.set_empty_state(tr("Loading history…"))
-        window.activity_pane.set_loading_state(tr("Loading activity…"))
-        window.selected_status_timer.start()
-        self._request_snapshot(generation)
+        self._selection_controller.select_thread(thread_id)
 
     @staticmethod
     def _selection_key(key: str) -> tuple[int, str] | None:
-        parts = key.split(":", 2)
-        if len(parts) != 3 or parts[0] != "selection":
-            return None
-        try:
-            return int(parts[1]), parts[2]
-        except ValueError:
-            return None
+        return ThreadSession.parse_selection_key(key)
 
     def _is_current_selection(self, key: str) -> tuple[int, str] | None:
-        parsed = self._selection_key(key)
-        if parsed is None or parsed[0] != self._window._selection_generation:
-            return None
-        return parsed
+        return self._window._thread_session.current_selection(key)
