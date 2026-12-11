@@ -718,6 +718,7 @@ class WorkflowDefinitionsDialog(QDialog):
             or self._selected_revision_read_only
             or self.mutation_locked
             or self._definition_busy
+            or self._session.definition_sync_state != "ready"
             or self._saved_start_busy
         )
 
@@ -733,6 +734,7 @@ class WorkflowDefinitionsDialog(QDialog):
             or self._selected_revision_read_only
             or self.mutation_locked
             or self._definition_busy
+            or self._session.definition_sync_state != "ready"
             or self._saved_start_busy
             or not isinstance(property_path, tuple)
             or self.yaml_editor.toPlainText() != expected_source
@@ -768,6 +770,7 @@ class WorkflowDefinitionsDialog(QDialog):
             or self._selected_revision_read_only
             or self.mutation_locked
             or self._definition_busy
+            or self._session.definition_sync_state != "ready"
             or self._saved_start_busy
         ):
             self.graph_widget.mark_source_stale()
@@ -939,6 +942,7 @@ class WorkflowDefinitionsDialog(QDialog):
             or self._selected_revision_read_only
             or self.mutation_locked
             or self._definition_busy
+            or self._session.definition_sync_state != "ready"
             or self._saved_start_busy
         )
         self._update_editor_state()
@@ -1005,6 +1009,7 @@ class WorkflowDefinitionsDialog(QDialog):
         graph_fragment_pending = self._session.graph_fragment_pending
         editable = (
             self._draft_kind != "none"
+            and self._session.definition_sync_state == "ready"
             and not self._selected_revision_read_only
             and not self.mutation_locked
             and not self._definition_busy
@@ -1017,6 +1022,7 @@ class WorkflowDefinitionsDialog(QDialog):
         self.contract_editor.setEnabled(editable and self.contract_checkbox.isChecked())
         can_validate = (
             self._draft_kind != "none"
+            and self._session.definition_sync_state == "ready"
             and not self.mutation_locked
             and not self._definition_busy
             and not graph_fragment_pending

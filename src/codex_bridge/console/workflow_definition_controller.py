@@ -5,7 +5,7 @@ import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from PySide6.QtCore import QObject, Signal
 
@@ -55,6 +55,26 @@ class _DefinitionRequest:
     payload: Mapping[str, object] | None = None
     etag: str | None = None
     mutation_id: str | None = None
+    draft_generation: int | None = None
+
+
+@dataclass(frozen=True)
+class _PendingRevisionSync:
+    definition_id: str
+    revision: int
+    etag: str
+    selection_generation: int
+    draft_generation: int
+
+
+@dataclass(frozen=True)
+class _InterruptedRead:
+    kind: Literal["list", "detail"]
+    selection_generation: int
+    definition_id: str | None = None
+    revision: int | None = None
+    latest_revision: int | None = None
+    draft_generation: int | None = None
 
 
 class WorkflowDefinitionViewPort(Protocol):
@@ -192,8 +212,8 @@ class WorkflowDefinitionController(QObject):
         self._pending_saved_run: _DefinitionRequest | None = None
         self._saved_revision: SavedWorkflowRevision | None = None
         self._saved_run_session: WorkflowSavedRunSession | None = None
-        self._reload_after_save = False
-        self._pending_revision_reload: tuple[str, int] | None = None
+        self._pending_revision_sync: _PendingRevisionSync | None = None
+        self._interrupted_read: _InterruptedRead | None = None
         self._session_alive = False
         self._view_active = True
         self._shutdown = False
@@ -227,8 +247,10 @@ class WorkflowDefinitionController(QObject):
         self._view.activateWindow()
         self.opened.emit()
         self._update_saved_run_availability()
-        if self._pending_revision_reload is not None:
+        if self._pending_revision_sync is not None:
             self._continue_pending_revision_reload()
+        elif self._interrupted_read is not None:
+            self._resume_interrupted_read()
         elif self._pending_mutation is None:
             self.refresh()
         else:
@@ -242,30 +264,34 @@ class WorkflowDefinitionController(QObject):
         snapshot = self._readiness_snapshot()
         if snapshot == self._availability:
             self._update_saved_run_availability()
-            if snapshot[0] and self._view_active:
-                self._continue_pending_revision_reload()
+            if snapshot[0] and self._view_active and self._session_alive:
+                self._resume_pending_reads()
             return
         old_token = self._availability[1]
         self._availability = snapshot
         self._epoch += 1
         request = self._inflight
         if request is not None:
-            self._cancel_inflight(mark_mutation_unknown=True)
+            self._cancel_inflight(
+                mark_mutation_unknown=True,
+                preserve_read_intent=True,
+            )
         if self._auth_blocked_token is not None and snapshot[1] != self._auth_blocked_token:
             self._auth_blocked_token = None
         self._view.set_status(
             tr("Bridge ready for saved definitions") if snapshot[0] else tr("Bridge unavailable")
         )
         self._update_saved_run_availability()
-        if (
-            snapshot[0]
-            and self._view_active
-            and old_token != snapshot[1]
-            and self._pending_saved_run is None
-        ):
-            self._request_list(append=False, cursor=None)
-        if snapshot[0] and self._view_active:
-            self._continue_pending_revision_reload()
+        if snapshot[0] and self._view_active and self._session_alive:
+            resumed = self._resume_pending_reads()
+            if (
+                not resumed
+                and self._pending_revision_sync is None
+                and old_token != snapshot[1]
+                and self._pending_saved_run is None
+                and self._inflight is None
+            ):
+                self._request_list(append=False, cursor=None)
 
     def activate_view(self) -> None:
         if self._shutdown or not self._session_alive:
@@ -274,7 +300,7 @@ class WorkflowDefinitionController(QObject):
         self.notify_readiness_changed()
         self._update_saved_run_availability()
         if self._availability[0]:
-            self._continue_pending_revision_reload()
+            self._resume_pending_reads()
 
     def deactivate_view(self) -> None:
         if not self._session_alive or not self._view_active:
@@ -282,12 +308,18 @@ class WorkflowDefinitionController(QObject):
         self._view_active = False
         request = self._inflight
         if request is not None and request.kind in {"list", "detail", "validate"}:
-            self._cancel_inflight()
+            self._cancel_inflight(preserve_read_intent=True)
 
     def refresh(self) -> None:
         self.notify_readiness_changed()
         if not self.is_open or not self._view_active or not self._availability[0]:
             self._view.set_status(tr("Bridge unavailable"))
+            return
+        if self._pending_revision_sync is not None:
+            if self._session.definition_sync_state == "failed":
+                self._retry_saved_revision_sync()
+            else:
+                self._continue_pending_revision_reload()
             return
         if self._pending_mutation is not None or self.has_inflight_mutation:
             self._view.set_status(
@@ -295,6 +327,7 @@ class WorkflowDefinitionController(QObject):
             )
             return
         self._auth_blocked_token = None
+        self._interrupted_read = None
         if self._inflight is not None:
             self._cancel_inflight()
         self._next_cursor = None
@@ -380,7 +413,12 @@ class WorkflowDefinitionController(QObject):
         )
 
     def _request_detail(
-        self, definition_id: str, *, revision: int | None, latest_revision: int
+        self,
+        definition_id: str,
+        *,
+        revision: int | None,
+        latest_revision: int,
+        draft_generation: int | None = None,
     ) -> None:
         self._session.set_definition_busy(True)
         self._view.set_definition_busy(True)
@@ -389,24 +427,104 @@ class WorkflowDefinitionController(QObject):
             definition_id=definition_id,
             revision=revision,
             latest_revision=latest_revision,
+            draft_generation=(
+                self._session.draft_generation if draft_generation is None else draft_generation
+            ),
             send=lambda key, token: self._client.get_control_workflow_definition(
                 definition_id, token, key=key, revision=revision
             ),
         )
 
-    def _continue_pending_revision_reload(self) -> None:
-        pending = self._pending_revision_reload
-        if pending is None or self._inflight is not None or not self._can_request():
-            return
-        definition_id, revision = pending
-        if definition_id != self._selected_definition_id:
-            return
-        self._pending_revision_reload = None
+    def _continue_pending_revision_reload(self) -> bool:
+        pending = self._pending_revision_sync
+        if pending is None or self._session.definition_sync_state != "pending":
+            return False
+        if (
+            pending.selection_generation != self._selection_generation
+            or pending.definition_id != self._selected_definition_id
+            or pending.definition_id != self._session.current_definition_id
+        ):
+            self._abandon_pending_revision_sync()
+            return False
+        if self._inflight is not None or not self._can_request():
+            return False
         self._request_detail(
-            definition_id,
-            revision=revision,
-            latest_revision=revision,
+            pending.definition_id,
+            revision=pending.revision,
+            latest_revision=pending.revision,
+            draft_generation=pending.draft_generation,
         )
+        return self._inflight is not None and self._inflight.kind == "detail"
+
+    def _resume_interrupted_read(self) -> bool:
+        intent = self._interrupted_read
+        if intent is None or self._inflight is not None or not self._can_request():
+            return False
+        self._interrupted_read = None
+        if intent.kind == "list":
+            if intent.selection_generation != self._selection_generation:
+                return False
+            self._request_list(append=False, cursor=None)
+            return self._inflight is not None and self._inflight.kind == "list"
+        if (
+            intent.selection_generation != self._selection_generation
+            or intent.definition_id != self._selected_definition_id
+            or intent.draft_generation != self._session.draft_generation
+        ):
+            self._session.set_definition_busy(False)
+            self._view.set_definition_busy(False)
+            return False
+        if intent.definition_id is None or intent.latest_revision is None:
+            self._session.set_definition_busy(False)
+            self._view.set_definition_busy(False)
+            return False
+        self._request_detail(
+            intent.definition_id,
+            revision=intent.revision,
+            latest_revision=intent.latest_revision,
+            draft_generation=intent.draft_generation,
+        )
+        return self._inflight is not None and self._inflight.kind == "detail"
+
+    def _resume_pending_reads(self) -> bool:
+        if self._pending_revision_sync is not None:
+            return self._continue_pending_revision_reload()
+        if self._interrupted_read is not None:
+            return self._resume_interrupted_read()
+        return False
+
+    def _retry_saved_revision_sync(self) -> bool:
+        self.notify_readiness_changed()
+        pending = self._pending_revision_sync
+        if pending is None or not self._can_request():
+            return False
+        if (
+            pending.selection_generation != self._selection_generation
+            or pending.definition_id != self._selected_definition_id
+            or pending.definition_id != self._session.current_definition_id
+        ):
+            self._abandon_pending_revision_sync()
+            return False
+        if self._inflight is not None:
+            if self._inflight.kind in {"list", "detail", "validate"}:
+                self._cancel_inflight(preserve_read_intent=False)
+            else:
+                return False
+        self._session.set_definition_sync_state("pending")
+        self._session.set_definition_busy(True)
+        self._view.set_definition_busy(True)
+        return self._continue_pending_revision_reload()
+
+    def _abandon_pending_revision_sync(self) -> None:
+        pending = self._pending_revision_sync
+        if pending is None:
+            return
+        self._pending_revision_sync = None
+        if self._inflight is not None and self._inflight.kind == "detail":
+            self._cancel_inflight(preserve_read_intent=False)
+        self._session.set_definition_sync_state("failed")
+        self._session.set_definition_busy(False)
+        self._view.set_definition_busy(False)
 
     def _send_request(
         self,
@@ -416,6 +534,7 @@ class WorkflowDefinitionController(QObject):
         definition_id: str | None = None,
         revision: int | None = None,
         latest_revision: int | None = None,
+        draft_generation: int | None = None,
         fingerprint: str | None = None,
         payload: Mapping[str, object] | None = None,
         etag: str | None = None,
@@ -424,7 +543,7 @@ class WorkflowDefinitionController(QObject):
     ) -> None:
         token = self._availability[1]
         if not isinstance(token, str) or not self._can_request():
-            if kind == "detail":
+            if kind == "detail" and self._pending_revision_sync is None:
                 self._session.set_definition_busy(False)
                 self._view.set_definition_busy(False)
             self._view.set_status(tr("Bridge unavailable"))
@@ -451,6 +570,11 @@ class WorkflowDefinitionController(QObject):
             revision=revision,
             latest_revision=latest_revision,
             append=append,
+            draft_generation=(
+                self._session.draft_generation
+                if kind == "detail" and draft_generation is None
+                else draft_generation
+            ),
             fingerprint=fingerprint,
             payload=copy.deepcopy(payload) if payload is not None else None,
             etag=etag,
@@ -469,21 +593,27 @@ class WorkflowDefinitionController(QObject):
             if kind in {"create", "update"}:
                 self._session.set_mutation_state("idle")
                 self._view.clear_mutation_state()
-            self._view.set_status(workflow_definition_error_message("invalid_request"))
+            if kind == "detail":
+                self._session.set_definition_busy(False)
+                self._view.set_definition_busy(False)
+                self._set_detail_response_failure("invalid_request", request)
+            else:
+                self._view.set_status(workflow_definition_error_message("invalid_request"))
 
     def _select_definition(self, definition_id: str) -> None:
         if self._pending_mutation is not None or self.has_inflight_mutation:
             self._view.select_list_definition(self._session.current_definition_id)
             return
-        if self._session.is_dirty and not self._confirm_discard(tr("changing definitions")):
-            self._view.select_list_definition(self._session.current_definition_id)
-            return
-        self._session.discard_draft()
-        self._view.render_discarded_draft()
         row = self._definition_rows.get(definition_id)
         if row is None:
             self._view.select_list_definition(self._session.current_definition_id)
             return
+        if self._session.is_dirty and not self._confirm_discard(tr("changing definitions")):
+            self._view.select_list_definition(self._session.current_definition_id)
+            return
+        self._abandon_pending_revision_sync()
+        self._session.discard_draft()
+        self._view.render_discarded_draft()
         latest = row["latest_revision"]
         if type(latest) is not int:
             return
@@ -498,6 +628,7 @@ class WorkflowDefinitionController(QObject):
         if self._session.is_dirty and not self._confirm_discard(tr("changing revisions")):
             self._view.restore_revision_selector()
             return
+        self._abandon_pending_revision_sync()
         self._session.discard_draft()
         self._view.render_discarded_draft()
         latest = self._session.latest_revision
@@ -519,6 +650,7 @@ class WorkflowDefinitionController(QObject):
         if self._session.is_dirty and not self._confirm_discard(tr("loading the latest revision")):
             self._view.restore_revision_selector()
             return
+        self._abandon_pending_revision_sync()
         if self._inflight is not None:
             self._cancel_inflight()
         self._session.discard_draft()
@@ -532,8 +664,7 @@ class WorkflowDefinitionController(QObject):
             return
         if self._session.is_dirty and not self._confirm_discard(tr("starting a new definition")):
             return
-        if self._inflight is not None:
-            self._cancel_inflight()
+        self._abandon_pending_revision_sync()
         if self._inflight is not None:
             self._cancel_inflight()
         self._selection_generation += 1
@@ -544,6 +675,12 @@ class WorkflowDefinitionController(QObject):
 
     def _reload_selected(self) -> None:
         if self._pending_mutation is not None or self.has_inflight_mutation:
+            return
+        if self._pending_revision_sync is not None:
+            if self._session.definition_sync_state == "failed":
+                self._retry_saved_revision_sync()
+            else:
+                self._continue_pending_revision_reload()
             return
         if self._session.is_dirty and not self._confirm_discard(tr("reloading this revision")):
             return
@@ -565,6 +702,7 @@ class WorkflowDefinitionController(QObject):
             self._pending_mutation is not None
             or self.has_inflight_mutation
             or self._session.definition_busy
+            or self._session.definition_sync_state != "ready"
         ):
             return
         payload, error = self._session.draft_payload()
@@ -740,6 +878,7 @@ class WorkflowDefinitionController(QObject):
             self._pending_mutation is not None
             or self.has_inflight_mutation
             or self._session.definition_busy
+            or self._session.definition_sync_state != "ready"
         ):
             return
         if self._inflight is not None:
@@ -864,12 +1003,21 @@ class WorkflowDefinitionController(QObject):
                 self._view.set_mutation_state(unknown=True, retry_allowed=True)
             elif request.kind == "saved_start":
                 self._mark_saved_run_unknown(request, "invalid_response")
+            elif (
+                request.kind == "detail"
+                and request.selection_generation == self._selection_generation
+                and request.definition_id == self._selected_definition_id
+                and self._pending_revision_sync is None
+            ):
+                self._session.set_definition_busy(False)
+                self._view.set_definition_busy(False)
             return
         if request.kind == "list":
             self._apply_list_response(request, payload)
         elif request.kind == "detail":
-            self._session.set_definition_busy(False)
-            self._view.set_definition_busy(False)
+            if not self._is_pending_revision_sync_request(request):
+                self._session.set_definition_busy(False)
+                self._view.set_definition_busy(False)
             self._apply_detail_response(request, payload)
         elif request.kind == "validate":
             self._session.apply_validation_response(payload, fingerprint=request.fingerprint or "")
@@ -915,19 +1063,32 @@ class WorkflowDefinitionController(QObject):
             if type(latest) is int:
                 self._session.update_latest_revision(latest)
                 self._view.set_latest_revision(latest)
-        elif valid_rows:
+        elif valid_rows and self._session.draft_kind == "none":
             first_id = valid_rows[0]["definition_id"]
             if isinstance(first_id, str):
                 self._view.select_list_definition(first_id)
                 self._select_definition(first_id)
 
+    def _is_pending_revision_sync_request(self, request: _DefinitionRequest) -> bool:
+        pending = self._pending_revision_sync
+        return (
+            pending is not None
+            and request.kind == "detail"
+            and request.definition_id == pending.definition_id
+            and request.revision == pending.revision
+            and request.selection_generation == pending.selection_generation
+            and request.draft_generation == pending.draft_generation
+        )
+
     def _apply_detail_response(self, request: _DefinitionRequest, payload: object) -> None:
+        sync_request = self._is_pending_revision_sync_request(request)
+        pending = self._pending_revision_sync if sync_request else None
         if request.definition_id is None or not isinstance(payload, Mapping):
-            self._set_detail_response_failure("invalid_response")
+            self._set_detail_response_failure("invalid_response", request)
             return
         row = self._definition_rows.get(request.definition_id)
         if row is None:
-            self._set_detail_response_failure("invalid_response")
+            self._set_detail_response_failure("invalid_response", request)
             return
         latest = (
             request.latest_revision
@@ -935,12 +1096,12 @@ class WorkflowDefinitionController(QObject):
             else row.get("latest_revision")
         )
         if type(latest) is not int:
-            self._set_detail_response_failure("invalid_response")
+            self._set_detail_response_failure("invalid_response", request)
             return
         revision = payload.get("revision")
         if request.revision is None:
             if type(revision) is not int or revision < latest:
-                self._set_detail_response_failure("invalid_response")
+                self._set_detail_response_failure("invalid_response", request)
                 return
             selected = revision
             latest = revision
@@ -948,14 +1109,23 @@ class WorkflowDefinitionController(QObject):
         else:
             selected = request.revision
             latest = max(latest, selected)
-        if not self._session.load_revision_payload(
+        if pending is not None and payload.get("etag") != pending.etag:
+            self._set_detail_response_failure("invalid_response", request)
+            return
+        preserve_draft = (
+            pending is not None and request.draft_generation != self._session.draft_generation
+        )
+        if not self._session.load_revision_payload_preserving_draft(
             payload,
             definition_id=request.definition_id,
             latest_revision=latest,
             selected_revision=selected,
+            preserve_draft=preserve_draft,
         ):
-            self._set_detail_response_failure("invalid_response")
+            self._set_detail_response_failure("invalid_response", request)
             return
+        if sync_request:
+            self._pending_revision_sync = None
         self._view.render_revision(payload)
         if selected == latest:
             document_name = payload.get("document_name")
@@ -967,15 +1137,18 @@ class WorkflowDefinitionController(QObject):
                 self._view.set_definition_rows([row], self._next_cursor, append=True)
         self._view.select_list_definition(request.definition_id)
         self._selected_definition_id = request.definition_id
-        saved_after_mutation = self._reload_after_save
-        self._reload_after_save = False
+        saved_after_mutation = pending is not None
         self._view.set_status(
             tr("Definition saved") if saved_after_mutation else tr("Saved revision loaded")
         )
 
-    def _set_detail_response_failure(self, code: str) -> None:
-        if self._reload_after_save:
-            self._reload_after_save = False
+    def _set_detail_response_failure(
+        self, code: str, request: _DefinitionRequest | None = None
+    ) -> None:
+        if request is not None and self._is_pending_revision_sync_request(request):
+            self._session.set_definition_sync_state("failed")
+            self._session.set_definition_busy(False)
+            self._view.set_definition_busy(False)
             self._view.set_status(tr("Definition saved; revision details could not be loaded"))
         else:
             self._view.set_status(workflow_definition_error_message(code))
@@ -1004,8 +1177,25 @@ class WorkflowDefinitionController(QObject):
             self._mark_mutation_unknown(request)
             return
         self._pending_mutation = None
+        self._selected_definition_id = definition_id
+        self._selection_generation += 1
+        self._session.acknowledge_saved_revision(
+            definition_id=definition_id,
+            revision=revision,
+            etag=etag,
+        )
+        self._pending_revision_sync = _PendingRevisionSync(
+            definition_id=definition_id,
+            revision=revision,
+            etag=etag,
+            selection_generation=self._selection_generation,
+            draft_generation=self._session.draft_generation,
+        )
+        self._interrupted_read = None
         self._session.set_mutation_state("idle")
         self._view.clear_mutation_state()
+        self._session.set_definition_busy(True)
+        self._view.set_definition_busy(True)
         self._view.set_status(tr("Definition saved; loading the saved revision…"))
         self._definition_rows[definition_id] = {
             **self._definition_rows.get(definition_id, {}),
@@ -1017,13 +1207,8 @@ class WorkflowDefinitionController(QObject):
             [self._definition_rows[definition_id]], self._next_cursor, append=True
         )
         self._view.select_list_definition(definition_id)
-        self._selected_definition_id = definition_id
-        self._selection_generation += 1
-        self._reload_after_save = True
         if self._view_active:
-            self._request_detail(definition_id, revision=revision, latest_revision=revision)
-        else:
-            self._pending_revision_reload = (definition_id, revision)
+            self._continue_pending_revision_reload()
 
     def _apply_saved_start_response(
         self, request: _DefinitionRequest, status_code: int, payload: object
@@ -1076,6 +1261,14 @@ class WorkflowDefinitionController(QObject):
             return
         self._inflight = None
         if not self._request_is_current(request):
+            if (
+                request.kind == "detail"
+                and request.selection_generation == self._selection_generation
+                and request.definition_id == self._selected_definition_id
+                and self._pending_revision_sync is None
+            ):
+                self._session.set_definition_busy(False)
+                self._view.set_definition_busy(False)
             return
         if code == "forbidden" or status_code == 403:
             self._auth_blocked_token = request.token
@@ -1123,13 +1316,14 @@ class WorkflowDefinitionController(QObject):
             self._view.set_validation_error(code)
         else:
             if request.kind == "detail":
-                self._session.set_definition_busy(False)
-                self._view.set_definition_busy(False)
-                self._set_detail_response_failure(code)
+                if self._is_pending_revision_sync_request(request):
+                    self._set_detail_response_failure(code, request)
+                else:
+                    self._session.set_definition_busy(False)
+                    self._view.set_definition_busy(False)
+                    self._set_detail_response_failure(code, request)
             else:
                 self._view.set_status(workflow_definition_error_message(code))
-            if self._reload_after_save and request.kind != "detail":
-                self._reload_after_save = False
 
     def _mark_mutation_unknown(self, request: _DefinitionRequest) -> None:
         self._pending_mutation = request
@@ -1147,9 +1341,19 @@ class WorkflowDefinitionController(QObject):
         ):
             return False
         if request.kind in {"detail", "validate"}:
-            if request.kind == "detail" and request.definition_id != self._selected_definition_id:
+            if request.selection_generation != self._selection_generation:
                 return False
-            return request.selection_generation == self._selection_generation
+            if request.kind == "detail":
+                if request.definition_id != self._selected_definition_id:
+                    return False
+                if self._is_pending_revision_sync_request(request):
+                    pending = self._pending_revision_sync
+                    return (
+                        pending is not None
+                        and request.definition_id == self._session.current_definition_id
+                    )
+                return request.draft_generation == self._session.draft_generation
+            return True
         if request.kind == "saved_start":
             return (
                 self._pending_saved_run is request
@@ -1160,7 +1364,12 @@ class WorkflowDefinitionController(QObject):
             )
         return True
 
-    def _cancel_inflight(self, *, mark_mutation_unknown: bool = False) -> None:
+    def _cancel_inflight(
+        self,
+        *,
+        mark_mutation_unknown: bool = False,
+        preserve_read_intent: bool = False,
+    ) -> None:
         request = self._inflight
         self._inflight = None
         if request is None:
@@ -1173,11 +1382,28 @@ class WorkflowDefinitionController(QObject):
             self._session.set_mutation_state("unknown")
             self._view.set_mutation_state(unknown=True, retry_allowed=True)
         elif request.kind == "validate":
-            self._session.set_validation_error()
-            self._view.set_validation_error("network_error")
+            if not preserve_read_intent:
+                self._session.set_validation_error()
+                self._view.set_validation_error("network_error")
         elif request.kind == "detail":
-            self._session.set_definition_busy(False)
-            self._view.set_definition_busy(False)
+            if not self._is_pending_revision_sync_request(request):
+                if preserve_read_intent:
+                    self._interrupted_read = _InterruptedRead(
+                        kind="detail",
+                        selection_generation=request.selection_generation,
+                        definition_id=request.definition_id,
+                        revision=request.revision,
+                        latest_revision=request.latest_revision,
+                        draft_generation=request.draft_generation,
+                    )
+                else:
+                    self._session.set_definition_busy(False)
+                    self._view.set_definition_busy(False)
+        elif request.kind == "list" and preserve_read_intent:
+            self._interrupted_read = _InterruptedRead(
+                kind="list",
+                selection_generation=request.selection_generation,
+            )
         elif request.kind == "saved_start":
             self._mark_saved_run_unknown(request, "network_error", retry_allowed=False)
         self._update_saved_run_availability()
@@ -1191,10 +1417,20 @@ class WorkflowDefinitionController(QObject):
             self._view.render_discarded_draft()
 
     def on_view_closed(self) -> None:
-        self._epoch += 1
-        self._selection_generation += 1
         if self._inflight is not None:
             self._cancel_inflight(mark_mutation_unknown=True)
+        self._epoch += 1
+        self._selection_generation += 1
+        self._interrupted_read = None
+        if self._pending_revision_sync is not None:
+            pending = self._pending_revision_sync
+            self._pending_revision_sync = _PendingRevisionSync(
+                definition_id=pending.definition_id,
+                revision=pending.revision,
+                etag=pending.etag,
+                selection_generation=self._selection_generation,
+                draft_generation=pending.draft_generation,
+            )
         self._session_alive = False
         self._view_active = False
         self.closed.emit()

@@ -284,13 +284,14 @@ def test_definitions_controller_create_unknown_retries_same_frozen_body_then_rel
     assert retry[3] == first_payload
 
     created_id = "00000000-0000-4000-8000-000000000003"
+    created_etag = '"workflow-definition-v2-' + "e" * 64 + '"'
     client.succeed(
         retry,
         201,
         {
             "definition_id": created_id,
             "revision": 1,
-            "etag": '"workflow-definition-v2-' + "e" * 64 + '"',
+            "etag": created_etag,
         },
     )
     detail_call = client.calls[-1]
@@ -298,6 +299,7 @@ def test_definitions_controller_create_unknown_retries_same_frozen_body_then_rel
     assert detail_call[3] == (created_id, 1)
     saved_detail = _detail(created_id, 1, source)
     saved_detail["document_name"] = "exact saved text"
+    saved_detail["etag"] = created_etag
     client.succeed(detail_call, 200, saved_detail)
     assert controller.dialog.current_definition_id == created_id
     saved_row = controller.controller._definition_rows[created_id]

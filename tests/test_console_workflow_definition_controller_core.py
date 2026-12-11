@@ -159,6 +159,7 @@ class _SavedRunFactory:
 
 _DEFINITION_ID = "00000000-0000-4000-8000-000000000001"
 _ETAG = '"workflow-definition-v2-' + "d" * 64 + '"'
+_ETAG_2 = '"workflow-definition-v2-' + "e" * 64 + '"'
 
 
 def _summary() -> dict[str, object]:
@@ -174,11 +175,16 @@ def _summary() -> dict[str, object]:
     }
 
 
-def _detail(revision: int, *, source: str = "document:\n  name: Recipe\n") -> dict[str, object]:
+def _detail(
+    revision: int,
+    *,
+    source: str = "document:\n  name: Recipe\n",
+    etag: str = _ETAG,
+) -> dict[str, object]:
     return {
         "definition_id": _DEFINITION_ID,
         "revision": revision,
-        "etag": _ETAG,
+        "etag": etag,
         "source_yaml": source,
         "max_live_codex_jobs": 2,
         "document_name": "Recipe",
@@ -194,15 +200,17 @@ def _loaded_controller() -> tuple[
     DefinitionEditingSession,
     WorkflowDefinitionController,
     _SavedRunFactory,
+    list[tuple[bool, str | None]],
 ]:
     client = _Client()
     view = _View()
     session = DefinitionEditingSession()
     saved_runs = _SavedRunFactory()
+    readiness = [(True, "token")]
     controller = WorkflowDefinitionController(
         client=client,
         allowed_roots=("C:\\workspace",),
-        readiness_provider=lambda: (True, "token"),
+        readiness_provider=lambda: readiness[0],
         view=view,  # type: ignore[arg-type]
         session=session,
         confirm_discard=lambda _action: True,
@@ -212,11 +220,11 @@ def _loaded_controller() -> tuple[
     controller.open()
     client.succeed(client.calls[-1], 200, {"definitions": [_summary()], "next_cursor": None})
     client.succeed(client.calls[-1], 200, _detail(1))
-    return client, view, session, controller, saved_runs
+    return client, view, session, controller, saved_runs, readiness
 
 
 def test_common_controller_defers_only_post_save_detail_while_view_is_inactive() -> None:
-    client, _view, session, controller, _saved_runs = _loaded_controller()
+    client, _view, session, controller, _saved_runs, _readiness = _loaded_controller()
     session.set_draft(DefinitionDraftValue("document:\n  name: Edited\n", 2, False, ""))
     controller._save_draft()
     save_call = client.calls[-1]
@@ -233,7 +241,8 @@ def test_common_controller_defers_only_post_save_detail_while_view_is_inactive()
         },
     )
     assert session.mutation_state == "idle"
-    assert session.selected_revision == 1
+    assert session.selected_revision == 2
+    assert session.etag == _ETAG
     assert client.calls[-1] == save_call
 
     controller.activate_view()
@@ -247,8 +256,275 @@ def test_common_controller_defers_only_post_save_detail_while_view_is_inactive()
     controller.shutdown()
 
 
+def test_saved_ack_detail_sync_survives_hide_while_detail_is_in_flight() -> None:
+    client, _view, session, controller, _saved_runs, _readiness = _loaded_controller()
+    session.set_draft(DefinitionDraftValue("document:\n  name: Edited\n", 2, False, ""))
+    controller._save_draft()
+    save_call = client.calls[-1]
+    client.succeed(
+        save_call,
+        200,
+        {"definition_id": _DEFINITION_ID, "revision": 2, "etag": _ETAG_2},
+    )
+    first_detail = client.calls[-1]
+    assert first_detail[0] == "detail"
+    assert session.definition_busy
+    assert session.selected_revision == 2
+    assert session.etag == _ETAG_2
+
+    controller.deactivate_view()
+    controller.activate_view()
+    resumed_detail = client.calls[-1]
+    assert resumed_detail[0] == "detail"
+    assert resumed_detail[3] == (_DEFINITION_ID, 2)
+    assert resumed_detail[1] != first_detail[1]
+    assert len([call for call in client.calls if call[0] == "update"]) == 1
+
+    client.succeed(
+        first_detail,
+        200,
+        _detail(2, source="document:\n  name: stale\n", etag=_ETAG_2),
+    )
+    assert session.draft.source_yaml == "document:\n  name: Edited\n"
+    assert session.definition_busy
+    client.succeed(
+        resumed_detail,
+        200,
+        _detail(2, source="document:\n  name: Edited\n", etag=_ETAG_2),
+    )
+    assert session.selected_revision == 2
+    assert session.etag == _ETAG_2
+    assert not session.is_dirty
+    controller.shutdown()
+
+
+def test_hidden_save_ack_detail_can_be_hidden_and_resumed_repeatedly() -> None:
+    client, _view, session, controller, _saved_runs, _readiness = _loaded_controller()
+    session.set_draft(DefinitionDraftValue("document:\n  name: Edited\n", 2, False, ""))
+    controller._save_draft()
+    save_call = client.calls[-1]
+    controller.deactivate_view()
+    client.succeed(
+        save_call,
+        200,
+        {"definition_id": _DEFINITION_ID, "revision": 2, "etag": _ETAG_2},
+    )
+    controller.activate_view()
+    first_detail = client.calls[-1]
+    assert first_detail[0] == "detail" and first_detail[3] == (_DEFINITION_ID, 2)
+
+    controller.deactivate_view()
+    controller.activate_view()
+    second_detail = client.calls[-1]
+    assert second_detail[0] == "detail" and second_detail[3] == (_DEFINITION_ID, 2)
+    assert second_detail[1] != first_detail[1]
+    assert len([call for call in client.calls if call[0] == "update"]) == 1
+    client.succeed(
+        second_detail,
+        200,
+        _detail(2, source="document:\n  name: Edited\n", etag=_ETAG_2),
+    )
+    assert not session.definition_busy
+    assert session.selected_revision == 2
+    controller.shutdown()
+
+
+def test_saved_ack_detail_sync_survives_explicit_close_and_reopen() -> None:
+    client, _view, session, controller, _saved_runs, _readiness = _loaded_controller()
+    session.set_draft(DefinitionDraftValue("document:\n  name: Edited\n", 2, False, ""))
+    controller._save_draft()
+    save_call = client.calls[-1]
+    client.succeed(
+        save_call,
+        200,
+        {"definition_id": _DEFINITION_ID, "revision": 2, "etag": _ETAG_2},
+    )
+    first_detail = client.calls[-1]
+    assert first_detail[0] == "detail"
+
+    controller.on_view_closed()
+    assert not controller.is_open
+    assert first_detail[1] in client.aborted
+    assert session.definition_sync_state == "pending"
+
+    controller.open()
+    resumed_detail = client.calls[-1]
+    assert resumed_detail[0] == "detail"
+    assert resumed_detail[3] == (_DEFINITION_ID, 2)
+    assert len([call for call in client.calls if call[0] == "update"]) == 1
+    client.succeed(
+        resumed_detail,
+        200,
+        _detail(2, source="document:\n  name: Edited\n", etag=_ETAG_2),
+    )
+    assert session.definition_sync_state == "ready"
+    assert session.selected_revision == 2
+    controller.shutdown()
+
+
+def test_saved_ack_detail_sync_preserves_a_newer_draft_without_reusing_old_etag() -> None:
+    client, _view, session, controller, _saved_runs, _readiness = _loaded_controller()
+    saved_draft = DefinitionDraftValue("document:\n  name: Saved\n", 2, False, "")
+    session.set_draft(saved_draft)
+    controller._save_draft()
+    save_call = client.calls[-1]
+    client.succeed(
+        save_call,
+        200,
+        {"definition_id": _DEFINITION_ID, "revision": 2, "etag": _ETAG_2},
+    )
+    detail_call = client.calls[-1]
+    new_draft = DefinitionDraftValue("document:\n  name: New edit\n", 2, False, "")
+    session.set_draft(new_draft)
+
+    client.succeed(
+        detail_call,
+        200,
+        _detail(2, source=saved_draft.source_yaml, etag=_ETAG_2),
+    )
+    assert session.draft == new_draft
+    assert session.baseline == saved_draft
+    assert session.is_dirty
+    assert session.can_save
+
+    controller._save_draft()
+    follow_up_save = client.calls[-1]
+    assert follow_up_save[0] == "update"
+    assert follow_up_save[3][2] == _ETAG_2
+    controller.shutdown()
+
+
+def test_saved_ack_detail_sync_waits_through_readiness_loss_and_recovers_from_explicit_reload() -> (
+    None
+):
+    client, view, session, controller, _saved_runs, readiness = _loaded_controller()
+    session.set_draft(DefinitionDraftValue("document:\n  name: Edited\n", 2, False, ""))
+    controller._save_draft()
+    save_call = client.calls[-1]
+    client.succeed(
+        save_call,
+        200,
+        {"definition_id": _DEFINITION_ID, "revision": 2, "etag": _ETAG_2},
+    )
+    first_detail = client.calls[-1]
+    readiness[0] = (False, None)
+    controller.notify_readiness_changed()
+    readiness[0] = (True, "token")
+    controller.notify_readiness_changed()
+    resumed_detail = client.calls[-1]
+    assert resumed_detail[0] == "detail"
+    assert resumed_detail[3] == (_DEFINITION_ID, 2)
+    assert resumed_detail[1] != first_detail[1]
+
+    client.fail(resumed_detail, 500, "http_error")
+    assert session.definition_sync_state == "failed"
+    assert not session.can_save
+    assert session.saved_run_revision() is None
+    assert (
+        "set_status",
+        ("Definition saved; revision details could not be loaded",),
+        {},
+    ) in view.calls
+    call_count = len(client.calls)
+    controller._save_draft()
+    assert len(client.calls) == call_count
+    controller._validate_draft()
+    assert len(client.calls) == call_count
+    controller._open_saved_run_dialog()
+    assert not any(call[0] == "saved_start" for call in client.calls)
+    assert len([call for call in client.calls if call[0] == "update"]) == 1
+
+    controller._reload_selected()
+    recovery_detail = client.calls[-1]
+    assert recovery_detail[0] == "detail"
+    assert recovery_detail[3] == (_DEFINITION_ID, 2)
+    assert len([call for call in client.calls if call[0] == "update"]) == 1
+    client.succeed(
+        recovery_detail,
+        200,
+        _detail(2, source="document:\n  name: Edited\n", etag=_ETAG_2),
+    )
+    assert session.definition_sync_state == "ready"
+    assert session.selected_revision == 2
+    assert session.etag == _ETAG_2
+    controller.shutdown()
+
+
+def test_interrupted_detail_resumes_same_revision_and_ignores_aborted_response() -> None:
+    client, _view, session, controller, _saved_runs, _readiness = _loaded_controller()
+    controller._reload_selected()
+    first_detail = client.calls[-1]
+    assert first_detail[0] == "detail"
+    controller.deactivate_view()
+    controller.activate_view()
+    resumed_detail = client.calls[-1]
+    assert resumed_detail[0] == "detail"
+    assert resumed_detail[3] == (_DEFINITION_ID, 1)
+    assert resumed_detail[1] != first_detail[1]
+
+    client.succeed(first_detail, 200, _detail(1, source="document:\n  name: stale\n"))
+    assert session.draft.source_yaml == "document:\n  name: Recipe\n"
+    client.succeed(resumed_detail, 200, _detail(1))
+    assert not session.definition_busy
+    controller.shutdown()
+
+
+def test_interrupted_list_resumes_without_discarding_dirty_draft_or_graph_fragment() -> None:
+    client, _view, session, controller, _saved_runs, _readiness = _loaded_controller()
+    controller._new_definition()
+    draft = DefinitionDraftValue("document:\n  name: local\n", 2, False, "")
+    session.set_draft(draft)
+    session.set_graph_fragment_pending(True)
+    controller.refresh()
+    first_list = client.calls[-1]
+    assert first_list[0] == "list"
+    controller.deactivate_view()
+    controller.activate_view()
+    resumed_list = client.calls[-1]
+    assert resumed_list[0] == "list"
+    assert resumed_list[1] != first_list[1]
+    assert resumed_list[3] == {"cursor": None, "limit": 50}
+    prior_detail_calls = [call for call in client.calls if call[0] == "detail"]
+
+    client.succeed(
+        resumed_list,
+        200,
+        {"definitions": [_summary()], "next_cursor": None},
+    )
+    assert session.draft == draft
+    assert session.graph_fragment_pending
+    assert session.is_dirty
+    assert [call for call in client.calls if call[0] == "detail"] == prior_detail_calls
+    controller.shutdown()
+
+
+def test_display_switch_does_not_discard_completed_validation() -> None:
+    client, _view, session, controller, _saved_runs, _readiness = _loaded_controller()
+    controller._validate_draft()
+    validation = client.calls[-1]
+    assert validation[0] == "validate"
+    client.succeed(
+        validation,
+        200,
+        {
+            "valid": True,
+            "source_sha256": "a" * 64,
+            "canonical_sha256": "b" * 64,
+            "max_live_codex_jobs": 2,
+        },
+    )
+    assert session.validation_status == "validated"
+    controller.deactivate_view()
+    controller.activate_view()
+    assert session.validation_status == "validated"
+    assert not any(
+        call[0] == "validate" for call in client.calls[client.calls.index(validation) + 1 :]
+    )
+    controller.shutdown()
+
+
 def test_common_controller_keeps_hidden_save_failure_unknown_until_same_request_retry() -> None:
-    client, _view, session, controller, _saved_runs = _loaded_controller()
+    client, _view, session, controller, _saved_runs, _readiness = _loaded_controller()
     session.set_draft(DefinitionDraftValue("document:\n  name: Edited\n", 2, False, ""))
     controller._save_draft()
     save_call = client.calls[-1]
@@ -272,7 +548,7 @@ def test_common_controller_keeps_hidden_save_failure_unknown_until_same_request_
 
 
 def test_common_controller_preserves_hidden_saved_start_acceptance_and_unknown_request() -> None:
-    client, _view, _session, controller, factory = _loaded_controller()
+    client, _view, _session, controller, factory, _readiness = _loaded_controller()
     accepted: list[str] = []
     controller.saved_run_accepted.connect(accepted.append)
     controller._open_saved_run_dialog()
@@ -293,7 +569,7 @@ def test_common_controller_preserves_hidden_saved_start_acceptance_and_unknown_r
     assert controller._pending_saved_run.payload == frozen_body
     controller.shutdown()
 
-    client, _view, _session, controller, factory = _loaded_controller()
+    client, _view, _session, controller, factory, _readiness = _loaded_controller()
     accepted = []
     controller.saved_run_accepted.connect(accepted.append)
     controller._open_saved_run_dialog()

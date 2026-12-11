@@ -10,6 +10,7 @@ from typing import Literal
 DefinitionDraftKind = Literal["none", "new", "loaded"]
 DefinitionMutationState = Literal["idle", "in_flight", "unknown"]
 DefinitionValidationState = Literal["none", "stale", "invalid", "validated"]
+DefinitionSyncState = Literal["ready", "pending", "failed"]
 
 _MAX_SOURCE_YAML_BYTES = 64 * 1024
 _MAX_HTTP_REQUEST_BYTES = 128 * 1024
@@ -63,6 +64,7 @@ class DefinitionEditingSnapshot:
     read_only: bool
     latest_available: bool
     definition_busy: bool
+    definition_sync_state: DefinitionSyncState
     mutation_state: DefinitionMutationState
     document_name: str | None
     input_schema_json: str | None
@@ -73,6 +75,7 @@ class DefinitionEditingSnapshot:
     validation_canonical_hash: str | None
     bridge_ready: bool
     saved_start_busy: bool
+    draft_generation: int
 
     @property
     def is_dirty(self) -> bool:
@@ -104,7 +107,12 @@ class DefinitionEditingSnapshot:
                 and self.etag is not None
                 and _SAFE_ETAG.fullmatch(self.etag) is not None
             )
-        ) and not (self.graph_fragment_pending or self.definition_busy or self.mutation_locked)
+        ) and not (
+            self.graph_fragment_pending
+            or self.definition_busy
+            or self.definition_sync_state != "ready"
+            or self.mutation_locked
+        )
 
     @property
     def can_start_saved_run(self) -> bool:
@@ -116,6 +124,7 @@ class DefinitionEditingSnapshot:
             and not self.is_dirty
             and not self.mutation_locked
             and not self.definition_busy
+            and self.definition_sync_state == "ready"
             and self.bridge_ready
             and not self.saved_start_busy
         )
@@ -136,6 +145,7 @@ class DefinitionEditingSession:
         self._read_only = False
         self._latest_available = False
         self._definition_busy = False
+        self._definition_sync_state: DefinitionSyncState = "ready"
         self._mutation_state: DefinitionMutationState = "idle"
         self._document_name: str | None = None
         self._input_schema_json: str | None = None
@@ -146,6 +156,7 @@ class DefinitionEditingSession:
         self._validation_canonical_hash: str | None = None
         self._bridge_ready = False
         self._saved_start_busy = False
+        self._draft_generation = 0
 
     def snapshot(self) -> DefinitionEditingSnapshot:
         return DefinitionEditingSnapshot(
@@ -160,6 +171,7 @@ class DefinitionEditingSession:
             read_only=self._read_only,
             latest_available=self._latest_available,
             definition_busy=self._definition_busy,
+            definition_sync_state=self._definition_sync_state,
             mutation_state=self._mutation_state,
             document_name=self._document_name,
             input_schema_json=self._input_schema_json,
@@ -170,6 +182,7 @@ class DefinitionEditingSession:
             validation_canonical_hash=self._validation_canonical_hash,
             bridge_ready=self._bridge_ready,
             saved_start_busy=self._saved_start_busy,
+            draft_generation=self._draft_generation,
         )
 
     @property
@@ -249,6 +262,14 @@ class DefinitionEditingSession:
         return self._saved_start_busy
 
     @property
+    def definition_sync_state(self) -> DefinitionSyncState:
+        return self._definition_sync_state
+
+    @property
+    def draft_generation(self) -> int:
+        return self._draft_generation
+
+    @property
     def is_dirty(self) -> bool:
         return self.snapshot().is_dirty
 
@@ -269,6 +290,7 @@ class DefinitionEditingSession:
         return self.snapshot().can_save
 
     def begin_new_draft(self) -> None:
+        self._draft_generation += 1
         self._current_definition_id = None
         self._latest_revision = 0
         self._selected_revision = 0
@@ -279,6 +301,8 @@ class DefinitionEditingSession:
         self._contract_is_saved = False
         self._read_only = False
         self._latest_available = False
+        self._definition_busy = False
+        self._definition_sync_state = "ready"
         self._document_name = None
         self._input_schema_json = None
         self._graph_fragment_pending = False
@@ -347,6 +371,29 @@ class DefinitionEditingSession:
         )
         return True
 
+    def load_revision_payload_preserving_draft(
+        self,
+        payload: Mapping[str, object],
+        *,
+        definition_id: str,
+        latest_revision: int,
+        selected_revision: int,
+        preserve_draft: bool,
+    ) -> bool:
+        draft = self._draft
+        fragment_pending = self._graph_fragment_pending
+        if not self.load_revision_payload(
+            payload,
+            definition_id=definition_id,
+            latest_revision=latest_revision,
+            selected_revision=selected_revision,
+        ):
+            return False
+        if preserve_draft:
+            self._draft = draft
+            self._graph_fragment_pending = fragment_pending
+        return True
+
     def load_revision(
         self,
         *,
@@ -358,6 +405,7 @@ class DefinitionEditingSession:
         document_name: str,
         input_schema_json: str | None,
     ) -> None:
+        self._draft_generation += 1
         self._current_definition_id = definition_id
         self._latest_revision = latest_revision
         self._selected_revision = selected_revision
@@ -368,6 +416,8 @@ class DefinitionEditingSession:
         self._contract_is_saved = draft.has_contract
         self._read_only = selected_revision < latest_revision
         self._latest_available = False
+        self._definition_busy = False
+        self._definition_sync_state = "ready"
         self._document_name = document_name
         self._input_schema_json = input_schema_json
         self._graph_fragment_pending = False
@@ -383,6 +433,7 @@ class DefinitionEditingSession:
         self._saved_start_busy = False
 
     def clear_definition(self) -> None:
+        self._draft_generation += 1
         self._current_definition_id = None
         self._latest_revision = 0
         self._selected_revision = 0
@@ -393,6 +444,8 @@ class DefinitionEditingSession:
         self._contract_is_saved = False
         self._read_only = False
         self._latest_available = False
+        self._definition_busy = False
+        self._definition_sync_state = "ready"
         self._document_name = None
         self._input_schema_json = None
         self._graph_fragment_pending = False
@@ -414,12 +467,15 @@ class DefinitionEditingSession:
         self._validation_canonical_hash = None
 
     def set_draft(self, draft: DefinitionDraftValue) -> None:
-        self._draft = DefinitionDraftValue(
+        value = DefinitionDraftValue(
             source_yaml=draft.source_yaml,
             max_live_codex_jobs=draft.max_live_codex_jobs,
             has_contract=draft.has_contract,
             contract_json=draft.contract_json,
         )
+        if value != self._draft:
+            self._draft_generation += 1
+        self._draft = value
         if self._validation_status == "validated":
             self._validation_status = "stale"
         self._validation_fingerprint = None
@@ -437,11 +493,35 @@ class DefinitionEditingSession:
     def set_definition_busy(self, busy: bool) -> None:
         self._definition_busy = busy
 
+    def acknowledge_saved_revision(self, *, definition_id: str, revision: int, etag: str) -> None:
+        """Record a successful save ACK before canonical detail is synchronized."""
+        self._current_definition_id = definition_id
+        self._latest_revision = revision
+        self._selected_revision = revision
+        self._etag = etag
+        self._draft_kind = "loaded"
+        self._baseline = self._draft
+        self._contract_is_saved = self._draft.has_contract
+        self._read_only = False
+        self._latest_available = False
+        self._definition_busy = True
+        self._definition_sync_state = "pending"
+        self._validation_fingerprint = None
+        self._validation_status = "none"
+        self._validation_source_hash = None
+        self._validation_canonical_hash = None
+
+    def set_definition_sync_state(self, state: DefinitionSyncState) -> None:
+        self._definition_sync_state = state
+
     def set_mutation_state(self, state: DefinitionMutationState) -> None:
         self._mutation_state = state
 
     def set_graph_fragment_pending(self, pending: bool) -> None:
-        self._graph_fragment_pending = bool(pending)
+        value = bool(pending)
+        if value != self._graph_fragment_pending:
+            self._draft_generation += 1
+        self._graph_fragment_pending = value
 
     def set_validation_fingerprint(self, fingerprint: str | None) -> None:
         self._validation_fingerprint = fingerprint
