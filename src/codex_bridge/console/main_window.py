@@ -132,7 +132,7 @@ from .widgets import (
     TimelineEntry,
     copy_to_clipboard,
 )
-from .workflow_controller import WorkflowManagementController
+from .workflow_management_v1_adapter import WorkflowManagementV1Adapter
 
 _EXIT_TIMEOUT_SECONDS = 12.0
 
@@ -210,7 +210,7 @@ class MainWindow(QMainWindow):
     _appearance_actions: dict[str, QAction]
     _appearance_controller: AppearanceController
     _appearance_settings: QSettings
-    _workflow_management_controller: WorkflowManagementController
+    _workflow_management_controller: WorkflowManagementV1Adapter
     _settings_controller: SettingsActionController
     _account_auth_controller: AccountAuthController
     _bridge_lifecycle_controller: BridgeLifecycleController
@@ -386,7 +386,7 @@ class MainWindow(QMainWindow):
         self._bulk_thread_naming = BulkThreadNamingController(self)
         self._diagnostics_panel = DiagnosticsPanelController(self)
         self._connect_client()
-        self._workflow_management_controller = WorkflowManagementController(
+        self._workflow_management_controller = WorkflowManagementV1Adapter(
             self,
             self._client,
             config.allowed_roots,

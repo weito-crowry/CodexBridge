@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 from .i18n import tr
 from .workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from .workflow_graph_widget import WorkflowExecutionGraphWidget
+from .workflow_messages import workflow_error_message
 
 _MAX_WORKFLOW_YAML_BYTES = 64 * 1024
 _KNOWN_WORKFLOW_STATUSES = frozenset(
@@ -612,37 +613,6 @@ class WorkflowManagementDialog(QDialog):
         super().closeEvent(event)
 
 
-def workflow_error_message(code: str) -> str:
-    key = {
-        "forbidden": "Workflow request was not authorized",
-        "workflow_not_found": "Workflow was not found",
-        "workflow_needs_reconciliation": "Workflow needs reconciliation",
-        "workflow_failed_to_start": "Workflow failed to start",
-        "workflow_failed": "Workflow failed",
-        "workflow_state_unknown": "Workflow state is unknown",
-        "workflow_capacity_reached": "Workflow capacity is reached",
-        "workflow_worker_not_ready": "Workflow worker is not ready",
-        "workflow_service_unavailable": "Workflow service is unavailable",
-        "bridge_not_ready": "Bridge is not ready",
-        "invalid_workflow_request": "Workflow request is invalid",
-        "request_id_conflict": "Request ID conflicts with an existing workflow",
-        "timeout": "Workflow request timed out",
-        "network_error": "Workflow connection failed",
-        "invalid_json": "Workflow response was invalid",
-        "invalid_response": "Workflow response was invalid",
-        "response_too_large": "Workflow response exceeded the size limit",
-        "request_too_large": "Workflow request exceeded the size limit",
-        "http_error": "Workflow request failed",
-        "invalid_request": "Workflow request is invalid",
-        "workflow_in_progress": "Workflow is still running",
-        "failed": "Workflow status: failed",
-        "failed_to_start": "Workflow status: failed to start",
-        "needs_reconciliation": "Workflow status: needs reconciliation",
-        "unknown": "Workflow status: unknown",
-    }.get(code, "Workflow request failed")
-    return tr(key)
-
-
 class StartWorkflowDialog(QDialog):
     """Collects a YAML file and workspace path for a single workflow request."""
 
@@ -727,6 +697,11 @@ class StartWorkflowDialog(QDialog):
     @property
     def has_unknown_outcome(self) -> bool:
         return self._outcome_unknown and self._payload is not None
+
+    def present(self) -> None:
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
     def _update_job_count_notice(self, *_args: object) -> None:
         self.job_count_notice.setVisible(self.job_count_combo.currentData() == 2)

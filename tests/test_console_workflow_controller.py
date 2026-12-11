@@ -8,7 +8,9 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
-from codex_bridge.console.workflow_controller import WorkflowManagementController
+from codex_bridge.console.workflow_management_v1_adapter import (
+    WorkflowManagementV1Adapter as WorkflowManagementController,
+)
 
 
 class Signal:
@@ -1274,6 +1276,46 @@ def test_workflow_controller_suppresses_overlapping_poll_and_retries_same_start_
     assert client.calls[-1][0] == "list"
     client.succeed(client.calls[-1], 200, _list_payload("workflow-new"))
     assert controller.dialog.selected_workflow_id == "workflow-new"
+    assert client.calls[-1][0] == "detail"
+    controller.shutdown()
+
+
+def test_workflow_controller_deactivation_keeps_start_response_for_reactivation(
+    managed_controller: ControllerFactory,
+    tmp_path: Path,
+) -> None:
+    _window, client, controller = managed_controller()
+    initial_list = client.calls[-1]
+    controller.deactivate()
+    assert initial_list[1] in client.aborted
+    assert not controller.timer.isActive()
+
+    controller.activate()
+    reactivated_list = client.calls[-1]
+    assert reactivated_list[0] == "list"
+    client.succeed(reactivated_list, 200, _list_payload())
+    controller.dialog.start_button.click()
+    start_dialog = controller._active_start_dialog
+    assert start_dialog is not None
+    yaml_file = tmp_path / "workflow.yaml"
+    yaml_file.write_bytes(b"name: hidden-start\n")
+    start_dialog.yaml_path_edit.setText(str(yaml_file))
+    start_dialog.workspace_path_edit.setText(str(tmp_path))
+    start_dialog.submit_button.click()
+    start_request = client.calls[-1]
+    assert start_request[0] == "start"
+
+    controller.deactivate()
+    assert start_request[1] not in client.aborted
+    calls_before_response = len(client.calls)
+    client.succeed(start_request, 202, {"workflow_id": "workflow-hidden", "status": "queued"})
+    assert controller._pending_selected_workflow_id == "workflow-hidden"
+    assert len(client.calls) == calls_before_response
+
+    controller.activate()
+    assert client.calls[-1][0] == "list"
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-hidden"))
+    assert controller.dialog.selected_workflow_id == "workflow-hidden"
     assert client.calls[-1][0] == "detail"
     controller.shutdown()
 

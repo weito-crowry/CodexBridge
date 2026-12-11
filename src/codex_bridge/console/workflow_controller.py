@@ -1,21 +1,348 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
 
 from PySide6.QtCore import QObject, QTimer
 
 from .i18n import tr
-from .workflow_definition_controller import WorkflowDefinitionController
-from .workflows_dialog import (
-    StartWorkflowDialog,
-    WorkflowManagementDialog,
-    workflow_error_message,
-)
+from .workflow_execution_projection import ExecutionIdentity
+from .workflow_messages import workflow_error_message
 
-if TYPE_CHECKING:
-    from .main_window import MainWindow
+WorkflowScalar = str | int | float | bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowRunSummary:
+    workflow_id: str
+    status: WorkflowScalar = None
+    status_verified: WorkflowScalar = None
+    created_at: WorkflowScalar = None
+    updated_at: WorkflowScalar = None
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, object]) -> WorkflowRunSummary:
+        workflow_id = payload.get("workflow_id")
+        if not isinstance(workflow_id, str):
+            raise ValueError("workflow summary is missing its identity")
+        return cls(
+            workflow_id=workflow_id,
+            status=_snapshot_scalar(payload.get("status")),
+            status_verified=_snapshot_scalar(payload.get("status_verified")),
+            created_at=_snapshot_scalar(payload.get("created_at")),
+            updated_at=_snapshot_scalar(payload.get("updated_at")),
+        )
+
+    def view_mapping(self) -> Mapping[str, object]:
+        return {
+            "workflow_id": self.workflow_id,
+            "status": self.status,
+            "status_verified": self.status_verified,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowJobSnapshot:
+    task_identity: WorkflowScalar = None
+    state: WorkflowScalar = None
+    job_id: WorkflowScalar = None
+    thread_id: WorkflowScalar = None
+    turn_id: WorkflowScalar = None
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, object]) -> WorkflowJobSnapshot:
+        return cls(
+            task_identity=_snapshot_scalar(payload.get("task_identity")),
+            state=_snapshot_scalar(payload.get("state")),
+            job_id=_snapshot_scalar(payload.get("job_id")),
+            thread_id=_snapshot_scalar(payload.get("thread_id")),
+            turn_id=_snapshot_scalar(payload.get("turn_id")),
+        )
+
+    def view_mapping(self) -> Mapping[str, object]:
+        return {
+            "task_identity": self.task_identity,
+            "state": self.state,
+            "job_id": self.job_id,
+            "thread_id": self.thread_id,
+            "turn_id": self.turn_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowDetailSnapshot:
+    workflow_id: str
+    run_id: WorkflowScalar = None
+    status: WorkflowScalar = None
+    created_at: WorkflowScalar = None
+    updated_at: WorkflowScalar = None
+    job_id: WorkflowScalar = None
+    thread_id: WorkflowScalar = None
+    worker_state: WorkflowScalar = None
+    terminal: WorkflowScalar = None
+    max_live_codex_jobs: int | None = None
+    jobs: tuple[WorkflowJobSnapshot, ...] = ()
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, object]) -> WorkflowDetailSnapshot:
+        workflow_id = payload.get("workflow_id")
+        if not isinstance(workflow_id, str):
+            raise ValueError("workflow detail is missing its identity")
+        max_jobs = payload.get("max_live_codex_jobs")
+        jobs_value = payload.get("jobs")
+        jobs = (
+            tuple(
+                WorkflowJobSnapshot.from_payload(job)
+                for job in jobs_value[:2]
+                if isinstance(job, Mapping)
+            )
+            if isinstance(jobs_value, list)
+            else ()
+        )
+        return cls(
+            workflow_id=workflow_id,
+            run_id=_snapshot_scalar(payload.get("run_id")),
+            status=_snapshot_scalar(payload.get("status")),
+            created_at=_snapshot_scalar(payload.get("created_at")),
+            updated_at=_snapshot_scalar(payload.get("updated_at")),
+            job_id=_snapshot_scalar(payload.get("job_id")),
+            thread_id=_snapshot_scalar(payload.get("thread_id")),
+            worker_state=_snapshot_scalar(payload.get("worker_state")),
+            terminal=_snapshot_scalar(payload.get("terminal")),
+            max_live_codex_jobs=max_jobs if type(max_jobs) is int else None,
+            jobs=jobs,
+        )
+
+    def view_mapping(self) -> Mapping[str, object]:
+        return {
+            "workflow_id": self.workflow_id,
+            "run_id": self.run_id,
+            "status": self.status,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "job_id": self.job_id,
+            "thread_id": self.thread_id,
+            "worker_state": self.worker_state,
+            "terminal": self.terminal,
+            "max_live_codex_jobs": self.max_live_codex_jobs,
+            "jobs": [job.view_mapping() for job in self.jobs],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowListUpdate:
+    selected_workflow_id: str | None
+    selected_row_changed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowGraphSnapshot:
+    run_id: str
+    workflow_status: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowGraphEvents:
+    cursor: int
+    coverage: str | None = None
+    has_more: bool = False
+    retry_pending: bool = False
+    reset_required: bool = False
+    truncated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowManagementSnapshot:
+    workflows: tuple[WorkflowRunSummary, ...]
+    selected_workflow_id: str | None
+    selection_generation: int
+    pending_selected_workflow_id: str | None
+    pending_detail_workflow_id: str | None
+    manual_detail_refresh_id: str | None
+    detail: WorkflowDetailSnapshot | None
+    result_loaded_for: str | None
+    availability_ready: bool
+    epoch: int
+    authentication_blocked: bool
+    in_flight_kind: str | None
+    in_flight_key: str | None
+    in_flight_workflow_id: str | None
+    in_flight_epoch: int | None
+    in_flight_selection_generation: int | None
+    in_flight_projection_version: int | None
+    in_flight_after_id: int | None
+    graph_run_id: str | None
+    graph_projection_version: int
+    graph_event_cursor: int
+    graph_scope_generation: int
+    graph_scope_identity: ExecutionIdentity | None
+    graph_terminal_complete: bool
+    graph_terminal_run_id: str | None
+    display_active: bool
+    definitions_open: bool
+    start_session_open: bool
+    start_outcome: Literal["idle", "sending", "unknown", "failed", "accepted"]
+    start_retry_available: bool
+    status_message: str
+    can_start: bool
+    can_open_definitions: bool
+
+
+class WorkflowManagementViewPort(Protocol):
+    def set_bridge_ready(self, ready: bool) -> None: ...
+
+    def set_message(self, message: str) -> None: ...
+
+    def set_workflows(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        *,
+        selected_workflow_id: str | None,
+    ) -> WorkflowListUpdate: ...
+
+    def clear_detail(self) -> None: ...
+
+    def clear_result(self) -> None: ...
+
+    def set_detail(self, detail: WorkflowDetailSnapshot) -> None: ...
+
+    def set_error_classification(self, code: str) -> None: ...
+
+    def set_result(self, payload: object) -> None: ...
+
+    def set_start_enabled(self, enabled: bool) -> None: ...
+
+    def set_definitions_enabled(self, enabled: bool) -> None: ...
+
+    def set_saved_definitions_open(self, opened: bool) -> None: ...
+
+
+class WorkflowGraphPort(Protocol):
+    @property
+    def active(self) -> bool: ...
+
+    @property
+    def selected_scope_identity(self) -> ExecutionIdentity | None: ...
+
+    @property
+    def selected_scope_is_child(self) -> bool: ...
+
+    def event_cursor(self, projection_version: int) -> int: ...
+
+    def has_child_graph(self, definition_id: str, revision: int) -> bool: ...
+
+    def is_child_graph_unavailable(self, definition_id: str, revision: int) -> bool: ...
+
+    def clear_child_graph_unavailable_cache(self) -> None: ...
+
+    def clear_child_graph_cache(self) -> None: ...
+
+    def set_snapshot(
+        self, workflow_id: str, payload: object, projection_version: int
+    ) -> WorkflowGraphSnapshot | None: ...
+
+    def set_events(
+        self, projection_version: int, after_id: int, payload: object
+    ) -> WorkflowGraphEvents | None: ...
+
+    def set_child_graph(self, definition_id: str, revision: int, payload: object) -> bool: ...
+
+    def set_child_graph_unavailable(self, definition_id: str, revision: int) -> None: ...
+
+    def set_stale(self, projection_version: int, message: str) -> None: ...
+
+    def set_error(self, projection_version: int, message: str) -> None: ...
+
+    def clear_projection(self, projection_version: int) -> None: ...
+
+    def clear(self) -> None: ...
+
+    def show_schema(self, version: int) -> None: ...
+
+
+class WorkflowStartSession(Protocol):
+    @property
+    def has_unknown_outcome(self) -> bool: ...
+
+    def present(self) -> None: ...
+
+    def set_retry_allowed(self, allowed: bool) -> None: ...
+
+    def show_request_failure(
+        self, code: str, *, outcome_unknown: bool, retry_allowed: bool
+    ) -> None: ...
+
+    def show_request_accepted(self) -> None: ...
+
+    def force_close(self) -> None: ...
+
+
+class WorkflowStartSessionFactory(Protocol):
+    def open(
+        self,
+        allowed_roots: Sequence[str],
+        on_submit: Callable[[str, object], None],
+        on_closed: Callable[[WorkflowStartSession], None],
+    ) -> WorkflowStartSession: ...
+
+
+class WorkflowDefinitionPort(Protocol):
+    @property
+    def is_open(self) -> bool: ...
+
+    def open(self) -> None: ...
+
+    def close(self, *, force: bool = False) -> None: ...
+
+    def notify_readiness_changed(self) -> None: ...
+
+    def shutdown(self) -> None: ...
+
+
+class WorkflowManagementClient(Protocol):
+    @property
+    def workflow_succeeded(self) -> object: ...
+
+    @property
+    def workflow_failed(self) -> object: ...
+
+    def get_control_workflows(self, token: str, *, key: str) -> bool: ...
+
+    def get_control_workflow_detail(self, workflow_id: str, token: str, *, key: str) -> bool: ...
+
+    def get_control_workflow_result(self, workflow_id: str, token: str, *, key: str) -> bool: ...
+
+    def get_control_workflow_tasks(
+        self, workflow_id: str, token: str, *, key: str, projection_version: int
+    ) -> bool: ...
+
+    def get_control_workflow_task_events(
+        self,
+        workflow_id: str,
+        token: str,
+        *,
+        after_id: int,
+        limit: int,
+        key: str,
+        projection_version: int,
+    ) -> bool: ...
+
+    def get_control_workflow_definition_graph(
+        self, definition_id: str, revision: int, token: str, *, key: str
+    ) -> bool: ...
+
+    def post_control_workflow(
+        self, token: str, payload: Mapping[str, object], *, key: str
+    ) -> bool: ...
+
+    def abort_workflow_request(self, key: str) -> None: ...
+
+
+def _snapshot_scalar(value: object) -> WorkflowScalar:
+    return value if value is None or isinstance(value, (str, int, float, bool)) else None
 
 
 @dataclass(frozen=True)
@@ -23,7 +350,7 @@ class _WorkflowRequest:
     key: str
     kind: str
     epoch: int
-    token: str
+    token: str = field(repr=False)
     selection_generation: int
     workflow_id: str | None = None
     projection_version: int | None = None
@@ -34,40 +361,27 @@ class _WorkflowRequest:
 
 
 class WorkflowManagementController(QObject):
-    """Owns the workflow dialog, polling, and stale-response guards."""
+    """Owns Workflow run state and API request lifecycles independently of a view."""
 
     def __init__(
         self,
-        window: MainWindow,
-        client: Any,
+        client: WorkflowManagementClient,
         allowed_roots: Sequence[str],
+        readiness_provider: Callable[[], tuple[bool, str | None]],
+        view: WorkflowManagementViewPort,
+        graph: WorkflowGraphPort,
+        start_sessions: WorkflowStartSessionFactory,
+        definitions: WorkflowDefinitionPort,
+        parent: QObject | None = None,
     ) -> None:
-        super().__init__(window)
-        self._window = window
+        super().__init__(parent)
         self._client = client
         self._allowed_roots = tuple(allowed_roots)
-        self._dialog = WorkflowManagementDialog(window)
-        self._definitions_controller = WorkflowDefinitionController(
-            window,
-            client,
-            allowed_roots=allowed_roots,
-            parent=self._dialog,
-        )
-        self._dialog.refresh_requested.connect(self.refresh)
-        self._dialog.start_requested.connect(self._start_new_workflow)
-        self._dialog.saved_definitions_requested.connect(self._open_saved_definitions)
-        self._dialog.result_requested.connect(self._request_selected_result)
-        self._dialog.workflow_selected.connect(self._select_workflow)
-        self._dialog.selection_cleared.connect(self._clear_workflow_selection)
-        self._dialog.graph_visibility_changed.connect(self._on_graph_visibility_changed)
-        self._dialog.graph_v2_widget.child_graph_requested.connect(self._request_child_graph)
-        self._dialog.graph_v2_widget.refresh_events_requested.connect(self._reload_graph_events)
-        self._dialog.graph_v2_widget.scope_changed.connect(self._on_execution_scope_changed)
-        self._dialog.saved_definitions_close_requested.connect(self._close_after_definitions)
-        self._dialog.finished.connect(self._on_dialog_closed)
-        self._definitions_controller.opened.connect(self._on_definitions_opened)
-        self._definitions_controller.closed.connect(self._on_definitions_closed)
-        self._definitions_controller.saved_run_accepted.connect(self._on_saved_run_accepted)
+        self._readiness_provider = readiness_provider
+        self._view = view
+        self._graph = graph
+        self._start_sessions = start_sessions
+        self._definitions = definitions
         self._signal_connections: list[tuple[Any, Any]] = []
         self._timer = QTimer(self)
         self._timer.setInterval(3_000)
@@ -82,7 +396,12 @@ class WorkflowManagementController(QObject):
         self._pending_detail_workflow_id: str | None = None
         self._manual_detail_refresh_id: str | None = None
         self._result_loaded_for: str | None = None
-        self._active_start_dialog: StartWorkflowDialog | None = None
+        self._workflows: tuple[WorkflowRunSummary, ...] = ()
+        self._detail: WorkflowDetailSnapshot | None = None
+        self._status_message = ""
+        self._active_start_dialog: WorkflowStartSession | None = None
+        self._start_outcome: Literal["idle", "sending", "unknown", "failed", "accepted"] = "idle"
+        self._start_retry_available = False
         self._auth_blocked_token: str | None = None
         self._graph_event_cursor = 0
         self._graph_run_id: str | None = None
@@ -92,11 +411,8 @@ class WorkflowManagementController(QObject):
         self._graph_terminal_complete = False
         self._graph_terminal_run_id: str | None = None
         self._shutdown = False
-        self._parent_close_pending = False
-
-    @property
-    def dialog(self) -> WorkflowManagementDialog:
-        return self._dialog
+        self._display_active = False
+        self._list_refresh_pending = False
 
     @property
     def timer(self) -> QTimer:
@@ -106,15 +422,114 @@ class WorkflowManagementController(QObject):
     def has_inflight_request(self) -> bool:
         return self._inflight is not None
 
-    def show(self) -> None:
+    @property
+    def snapshot(self) -> WorkflowManagementSnapshot:
+        request = self._inflight
+        definitions_open = self._definitions.is_open
+        return WorkflowManagementSnapshot(
+            workflows=self._workflows,
+            selected_workflow_id=self._selected_workflow_id,
+            selection_generation=self._selection_generation,
+            pending_selected_workflow_id=self._pending_selected_workflow_id,
+            pending_detail_workflow_id=self._pending_detail_workflow_id,
+            manual_detail_refresh_id=self._manual_detail_refresh_id,
+            detail=self._detail,
+            result_loaded_for=self._result_loaded_for,
+            availability_ready=self._availability[0],
+            epoch=self._epoch,
+            authentication_blocked=self._auth_blocked_token == self._availability[1]
+            and self._auth_blocked_token is not None,
+            in_flight_kind=request.kind if request is not None else None,
+            in_flight_key=request.key if request is not None else None,
+            in_flight_workflow_id=request.workflow_id if request is not None else None,
+            in_flight_epoch=request.epoch if request is not None else None,
+            in_flight_selection_generation=(
+                request.selection_generation if request is not None else None
+            ),
+            in_flight_projection_version=(
+                request.projection_version if request is not None else None
+            ),
+            in_flight_after_id=request.after_id if request is not None else None,
+            graph_run_id=self._graph_run_id,
+            graph_projection_version=self._graph_projection_version,
+            graph_event_cursor=self._graph_event_cursor,
+            graph_scope_generation=self._graph_scope_generation,
+            graph_scope_identity=self._graph.selected_scope_identity,
+            graph_terminal_complete=self._graph_terminal_complete,
+            graph_terminal_run_id=self._graph_terminal_run_id,
+            display_active=self._display_active,
+            definitions_open=definitions_open,
+            start_session_open=self._active_start_dialog is not None,
+            start_outcome=self._start_outcome,
+            start_retry_available=self._start_retry_available,
+            status_message=self._status_message,
+            can_start=self._can_start(),
+            can_open_definitions=self._can_open_definitions(),
+        )
+
+    def activate(self) -> None:
         if self._shutdown:
             return
+        self._display_active = True
         self._connect_client_signals()
-        self._dialog.show()
-        self._dialog.raise_()
-        self._dialog.activateWindow()
         self.notify_readiness_changed()
-        self.refresh()
+        self._refresh_active(reset_authentication_block=False)
+
+    def deactivate(self) -> None:
+        if not self._display_active or self._shutdown:
+            return
+        self._display_active = False
+        self._timer.stop()
+        request = self._inflight
+        if request is not None and request.kind != "start":
+            if request.kind == "list":
+                self._list_refresh_pending = True
+            elif request.kind in {"detail", "result"}:
+                self._pending_detail_workflow_id = request.workflow_id
+            self._cancel_inflight()
+        self._update_buttons()
+
+    def close(self) -> None:
+        """Handle a real V1 close, which invalidates reads and clears the selection."""
+        if self._shutdown:
+            return
+        self._display_active = False
+        self._timer.stop()
+        self._disconnect_client_signals()
+        self._epoch += 1
+        self._cancel_inflight()
+        self._selected_workflow_id = None
+        self._detail = None
+        self._workflows = ()
+        self._pending_selected_workflow_id = None
+        self._pending_detail_workflow_id = None
+        self._manual_detail_refresh_id = None
+        self._result_loaded_for = None
+        self._list_refresh_pending = False
+        self._reset_graph_state(clear_widget=True)
+        active = self._active_start_dialog
+        if active is not None:
+            active.force_close()
+            self._active_start_dialog = None
+        self._update_buttons()
+
+    def shutdown(self) -> None:
+        if self._shutdown:
+            return
+        self._shutdown = True
+        self._definitions.shutdown()
+        self._display_active = False
+        self._timer.stop()
+        self._epoch += 1
+        self._cancel_inflight()
+        self._pending_detail_workflow_id = None
+        self._manual_detail_refresh_id = None
+        active = self._active_start_dialog
+        if active is not None:
+            active.force_close()
+            self._active_start_dialog = None
+        self._reset_graph_state(clear_widget=True)
+        self._disconnect_client_signals()
 
     def _connect_client_signals(self) -> None:
         if self._signal_connections:
@@ -142,27 +557,30 @@ class WorkflowManagementController(QObject):
     def _sync_timer(self) -> None:
         if (
             self._shutdown
-            or not self._dialog.isVisible()
+            or not self._display_active
             or not self._availability[0]
             or self._auth_blocked_token == self._availability[1]
-            or self._definitions_controller.is_open
+            or self._definitions.is_open
         ):
             self._timer.stop()
         elif not self._timer.isActive():
             self._timer.start()
 
     def _readiness_snapshot(self) -> tuple[bool, str | None]:
-        can_use = getattr(self._window, "_can_display_control_token", None)
-        token = getattr(self._window, "_control_token", None)
-        ready = bool(callable(can_use) and can_use())
-        return (ready and isinstance(token, str) and bool(token.strip()), token if ready else None)
+        ready, token = self._readiness_provider()
+        has_token = isinstance(token, str) and bool(token.strip())
+        return (bool(ready and has_token), token if ready and has_token else None)
+
+    def _set_message(self, message: str) -> None:
+        self._status_message = message
+        self._view.set_message(message)
 
     def notify_readiness_changed(self) -> None:
         if self._shutdown:
             return
         snapshot = self._readiness_snapshot()
         if snapshot == self._availability:
-            self._definitions_controller.notify_readiness_changed()
+            self._definitions.notify_readiness_changed()
             self._update_buttons()
             self._sync_timer()
             return
@@ -177,25 +595,26 @@ class WorkflowManagementController(QObject):
         self._reset_graph_state(clear_widget=True)
         if self._auth_blocked_token is not None and snapshot[1] != self._auth_blocked_token:
             self._auth_blocked_token = None
-        self._dialog.set_bridge_ready(ready)
-        self._definitions_controller.notify_readiness_changed()
-        self._dialog.set_message(
-            tr("Bridge ready for workflows") if ready else tr("Bridge unavailable")
-        )
+        self._view.set_bridge_ready(ready)
+        self._definitions.notify_readiness_changed()
+        self._set_message(tr("Bridge ready for workflows") if ready else tr("Bridge unavailable"))
         self._update_buttons()
         self._sync_timer()
         active = self._active_start_dialog
         if active is not None and active.has_unknown_outcome:
             active.set_retry_allowed(ready)
-        if ready and self._dialog.isVisible() and old_token != snapshot[1]:
+        if ready and self._display_active and old_token != snapshot[1]:
             self._request_list()
 
     def refresh(self) -> None:
+        self._refresh_active(reset_authentication_block=True)
+
+    def _refresh_active(self, *, reset_authentication_block: bool) -> None:
         self.notify_readiness_changed()
-        if not self._dialog.isVisible():
+        if not self._display_active:
             return
         if not self._availability[0]:
-            self._dialog.set_message(tr("Bridge unavailable"))
+            self._set_message(tr("Bridge unavailable"))
             return
         if self._inflight is not None and self._inflight.kind in {
             "tasks",
@@ -203,18 +622,20 @@ class WorkflowManagementController(QObject):
             "child_graph",
         }:
             self._cancel_inflight()
-        self._dialog.graph_v2_widget.clear_child_graph_unavailable_cache()
+        self._graph.clear_child_graph_unavailable_cache()
         self._graph_terminal_complete = False
         self._graph_terminal_run_id = None
         self._manual_detail_refresh_id = self._selected_workflow_id
         # This is an explicit user request. Authentication failures suppress polling,
         # while a manual refresh remains available after reviewing the message.
-        self._auth_blocked_token = None
+        if reset_authentication_block:
+            self._auth_blocked_token = None
+        self._list_refresh_pending = False
         self._sync_timer()
         self._request_list()
 
     def _refresh_if_ready(self) -> None:
-        if self._shutdown or not self._dialog.isVisible():
+        if self._shutdown or not self._display_active:
             self._timer.stop()
             return
         before = self._availability
@@ -225,7 +646,13 @@ class WorkflowManagementController(QObject):
             self._request_list()
 
     def _request_list(self) -> None:
-        if not self._can_request() or self._inflight is not None:
+        if (
+            not self._can_request()
+            or self._inflight is not None
+            or (
+                self._active_start_dialog is not None and self._start_outcome in {"idle", "sending"}
+            )
+        ):
             return
         self._send_request(
             "list", None, lambda key, token: self._client.get_control_workflows(token, key=key)
@@ -236,6 +663,9 @@ class WorkflowManagementController(QObject):
             return
         self._selection_generation += 1
         self._selected_workflow_id = workflow_id
+        self._detail = None
+        self._view.clear_detail()
+        self._view.clear_result()
         self._reset_graph_state(clear_widget=True)
         self._result_loaded_for = None
         if self._manual_detail_refresh_id != workflow_id:
@@ -265,6 +695,7 @@ class WorkflowManagementController(QObject):
             return
         self._selection_generation += 1
         self._selected_workflow_id = None
+        self._detail = None
         self._reset_graph_state(clear_widget=True)
         self._pending_selected_workflow_id = None
         self._pending_detail_workflow_id = None
@@ -326,7 +757,7 @@ class WorkflowManagementController(QObject):
                 "child_graph",
             }:
                 self._cancel_inflight()
-            self._dialog.graph_v2_widget.clear_child_graph_cache()
+            self._graph.clear_child_graph_cache()
             return
         self._graph_terminal_complete = False
         self._request_graph_tasks()
@@ -335,7 +766,7 @@ class WorkflowManagementController(QObject):
         workflow_id = self._selected_workflow_id
         if (
             workflow_id is None
-            or not self._dialog.graph_tab_active
+            or not self._graph.active
             or self._active_start_dialog is not None
             or self._inflight is not None
             or not self._can_request()
@@ -343,7 +774,7 @@ class WorkflowManagementController(QObject):
         ):
             return
         version = self._graph_projection_version
-        self._dialog.show_execution_schema(version)
+        self._graph.show_schema(version)
         self._send_request(
             "tasks",
             workflow_id,
@@ -356,7 +787,7 @@ class WorkflowManagementController(QObject):
     def _request_graph_events(self, workflow_id: str) -> None:
         if (
             workflow_id != self._selected_workflow_id
-            or not self._dialog.graph_tab_active
+            or not self._graph.active
             or self._active_start_dialog is not None
             or self._inflight is not None
             or not self._can_request()
@@ -364,11 +795,7 @@ class WorkflowManagementController(QObject):
         ):
             return
         version = self._graph_projection_version
-        after_id = (
-            self._dialog.graph_v2_widget.event_cursor
-            if version == 2
-            else self._dialog.graph_widget.event_cursor
-        )
+        after_id = self._graph.event_cursor(version)
         self._graph_event_cursor = after_id
         self._send_request(
             "task_events",
@@ -386,16 +813,15 @@ class WorkflowManagementController(QObject):
         )
 
     def _request_child_graph(self, definition_id: str, revision: int) -> None:
-        widget = self._dialog.graph_v2_widget
-        identity = widget.selected_scope_identity
+        identity = self._graph.selected_scope_identity
         if (
             identity is None
-            or not widget.selected_scope_is_child
+            or not self._graph.selected_scope_is_child
             or (identity.definition_id, identity.definition_revision) != (definition_id, revision)
-            or widget.has_child_graph(definition_id, revision)
-            or widget.is_child_graph_unavailable(definition_id, revision)
+            or self._graph.has_child_graph(definition_id, revision)
+            or self._graph.is_child_graph_unavailable(definition_id, revision)
             or self._selected_workflow_id is None
-            or not self._dialog.graph_tab_active
+            or not self._graph.active
             or not self._can_request()
         ):
             return
@@ -406,7 +832,7 @@ class WorkflowManagementController(QObject):
                 return
         method = getattr(self._client, "get_control_workflow_definition_graph", None)
         if not callable(method):
-            widget.set_child_graph_unavailable(definition_id, revision)
+            self._graph.set_child_graph_unavailable(definition_id, revision)
             return
         self._send_request(
             "child_graph",
@@ -419,16 +845,16 @@ class WorkflowManagementController(QObject):
 
     def _on_execution_scope_changed(self, _identity: object) -> None:
         if _identity != self._graph_scope_identity:
-            self._dialog.graph_v2_widget.clear_child_graph_unavailable_cache()
+            self._graph.clear_child_graph_unavailable_cache()
             self._graph_scope_identity = _identity
         self._graph_scope_generation += 1
         if self._inflight is not None and self._inflight.kind == "child_graph":
             self._cancel_inflight()
 
     def _request_selected_child_graph(self) -> None:
-        if not self._dialog.graph_v2_widget.selected_scope_is_child:
+        if not self._graph.selected_scope_is_child:
             return
-        identity = self._dialog.graph_v2_widget.selected_scope_identity
+        identity = self._graph.selected_scope_identity
         if identity is not None:
             self._request_child_graph(identity.definition_id, identity.definition_revision)
 
@@ -436,7 +862,7 @@ class WorkflowManagementController(QObject):
         workflow_id = self._selected_workflow_id
         self._graph_terminal_complete = False
         self._graph_event_cursor = 0
-        if workflow_id is not None and self._dialog.graph_tab_active:
+        if workflow_id is not None and self._graph.active:
             self._request_graph_events(workflow_id)
 
     def _reset_graph_state(self, *, clear_widget: bool) -> None:
@@ -448,15 +874,14 @@ class WorkflowManagementController(QObject):
         self._graph_terminal_complete = False
         self._graph_terminal_run_id = None
         if clear_widget:
-            self._dialog.graph_widget.clear_data()
-            self._dialog.graph_v2_widget.clear_data()
-            self._dialog.show_execution_schema(1)
+            self._graph.clear()
+            self._graph.show_schema(1)
 
     def _send_request(
         self,
         kind: str,
         workflow_id: str | None,
-        send: Any,
+        send: Callable[[str, str], bool],
         *,
         projection_version: int | None = None,
         after_id: int | None = None,
@@ -487,40 +912,34 @@ class WorkflowManagementController(QObject):
         accepted = send(key, token)
         if not accepted and self._inflight == request:
             self._inflight = None
-            self._dialog.set_message(workflow_error_message("invalid_request"))
+            self._set_message(workflow_error_message("invalid_request"))
             self._update_buttons()
 
     def _can_request(self) -> bool:
         ready, token = self._readiness_snapshot()
         return (
             not self._shutdown
-            and self._dialog.isVisible()
+            and self._display_active
             and ready
             and isinstance(token, str)
             and token == self._availability[1]
             and self._auth_blocked_token != token
-            and not self._definitions_controller.is_open
+            and not self._definitions.is_open
         )
 
     def _request_is_current(self, request: _WorkflowRequest) -> bool:
         ready, token = self._readiness_snapshot()
-        if (
-            self._shutdown
-            or not self._dialog.isVisible()
-            or self._definitions_controller.is_open
-            or not ready
-            or token != request.token
-            or request.epoch != self._epoch
-        ):
+        if self._shutdown or not ready or token != request.token or request.epoch != self._epoch:
+            return False
+        if request.kind == "start":
+            return self._active_start_dialog is not None
+        if not self._display_active or self._definitions.is_open:
             return False
         if request.kind in {"detail", "result", "tasks", "task_events", "child_graph"}:
-            if (
-                request.kind in {"tasks", "task_events", "child_graph"}
-                and not self._dialog.graph_tab_active
-            ):
+            if request.kind in {"tasks", "task_events", "child_graph"} and not self._graph.active:
                 return False
             if request.kind == "child_graph":
-                identity = self._dialog.graph_v2_widget.selected_scope_identity
+                identity = self._graph.selected_scope_identity
                 return (
                     request.selection_generation == self._selection_generation
                     and request.workflow_id == self._selected_workflow_id
@@ -533,8 +952,6 @@ class WorkflowManagementController(QObject):
                 request.selection_generation == self._selection_generation
                 and request.workflow_id == self._selected_workflow_id
             )
-        if request.kind == "start":
-            return self._active_start_dialog is not None
         return True
 
     def _on_workflow_succeeded(self, key: str, status_code: int, payload: object) -> None:
@@ -559,27 +976,38 @@ class WorkflowManagementController(QObject):
             self._apply_child_graph(request, payload)
         elif request.kind == "start":
             self._apply_start_response(payload)
-        if self._inflight is None and self._dialog.graph_tab_active:
+        if self._inflight is None and self._graph.active:
             self._request_selected_child_graph()
 
     def _apply_workflow_list(self, payload: object) -> None:
         rows_value = payload.get("workflows") if isinstance(payload, Mapping) else None
         if not isinstance(rows_value, list):
-            self._dialog.set_message(workflow_error_message("invalid_json"))
+            self._set_message(workflow_error_message("invalid_json"))
             return
-        rows = [
-            row
-            for row in rows_value[:50]
-            if isinstance(row, Mapping) and isinstance(row.get("workflow_id"), str)
-        ]
+        rows: list[WorkflowRunSummary] = []
+        seen_ids: set[str] = set()
+        for row in rows_value[:50]:
+            if not isinstance(row, Mapping):
+                continue
+            workflow_id = row.get("workflow_id")
+            if not isinstance(workflow_id, str) or workflow_id in seen_ids:
+                continue
+            seen_ids.add(workflow_id)
+            rows.append(WorkflowRunSummary.from_payload(row))
+        frozen_rows = tuple(rows)
+        self._workflows = frozen_rows
         pending_detail_id = self._pending_detail_workflow_id
         self._pending_detail_workflow_id = None
         manual_detail_id = self._manual_detail_refresh_id
         self._manual_detail_refresh_id = None
         selected = self._pending_selected_workflow_id or self._selected_workflow_id
         self._pending_selected_workflow_id = None
-        selected_row_changed = self._dialog.set_workflows(rows, selected_workflow_id=selected)
-        selected_after_update = self._dialog.selected_workflow_id
+        update = self._view.set_workflows(
+            tuple(row.view_mapping() for row in frozen_rows),
+            selected_workflow_id=selected,
+        )
+        selected_row_changed = update.selected_row_changed
+        selected_after_update = update.selected_workflow_id
         if selected_after_update is None:
             self._clear_workflow_selection()
         elif selected_after_update != self._selected_workflow_id:
@@ -591,7 +1019,8 @@ class WorkflowManagementController(QObject):
         ):
             self._request_detail_if_idle(selected_after_update)
         truncated = isinstance(payload, Mapping) and payload.get("truncated") is True
-        self._dialog.set_message(
+        self._list_refresh_pending = False
+        self._set_message(
             tr("Showing the newest 50 workflows") if truncated else tr("Workflow list updated")
         )
         if self._inflight is None:
@@ -599,7 +1028,12 @@ class WorkflowManagementController(QObject):
 
     def _apply_workflow_detail(self, request: _WorkflowRequest, payload: object) -> None:
         if not isinstance(payload, Mapping) or payload.get("workflow_id") != request.workflow_id:
-            self._dialog.set_message(workflow_error_message("invalid_json"))
+            self._set_message(workflow_error_message("invalid_json"))
+            return
+        try:
+            detail = WorkflowDetailSnapshot.from_payload(payload)
+        except ValueError:
+            self._set_message(workflow_error_message("invalid_json"))
             return
         run_id = payload.get("run_id")
         if (
@@ -608,8 +1042,9 @@ class WorkflowManagementController(QObject):
             and run_id != self._graph_run_id
         ):
             self._reset_graph_state(clear_widget=True)
-        self._dialog.set_detail(payload)
-        status = payload.get("status")
+        self._detail = detail
+        self._view.set_detail(detail)
+        status = detail.status
         if status == "succeeded" and request.workflow_id != self._result_loaded_for:
             self._request_result(request.workflow_id or "")
         if self._inflight is None and request.workflow_id is not None:
@@ -622,33 +1057,30 @@ class WorkflowManagementController(QObject):
         payload: object,
     ) -> None:
         if status_code == 202:
-            self._dialog.set_message(workflow_error_message("workflow_in_progress"))
+            self._set_message(workflow_error_message("workflow_in_progress"))
             if request.workflow_id is not None:
                 self._request_graph_tasks()
             return
         if not isinstance(payload, Mapping):
-            self._dialog.set_message(workflow_error_message("invalid_json"))
+            self._set_message(workflow_error_message("invalid_json"))
             return
-        self._dialog.set_result(payload)
+        self._view.set_result(payload)
         self._result_loaded_for = request.workflow_id
-        self._dialog.set_message(tr("Workflow result updated"))
+        self._set_message(tr("Workflow result updated"))
         if request.workflow_id is not None:
             self._request_graph_tasks()
 
     def _apply_workflow_tasks(self, request: _WorkflowRequest, payload: object) -> None:
         workflow_id = request.workflow_id
         if workflow_id is None or not isinstance(payload, Mapping):
-            self._dialog.graph_v2_widget.set_error(workflow_error_message("invalid_response"))
+            self._graph.set_error(2, workflow_error_message("invalid_response"))
             return
         schema_version = payload.get("schema_version")
         if request.projection_version == 2 and schema_version == 2:
-            if not self._dialog.graph_v2_widget.set_snapshot(workflow_id, payload):
-                return
-            self._dialog.show_execution_schema(2)
-            snapshot = self._dialog.graph_v2_widget.snapshot
+            snapshot = self._graph.set_snapshot(workflow_id, payload, 2)
             if snapshot is None:
-                self._dialog.graph_v2_widget.set_error(workflow_error_message("invalid_response"))
                 return
+            self._graph.show_schema(2)
             if self._graph_run_id != snapshot.run_id:
                 self._graph_run_id = snapshot.run_id
                 self._graph_event_cursor = 0
@@ -665,22 +1097,18 @@ class WorkflowManagementController(QObject):
             if request.projection_version == 2:
                 # Current servers intentionally negotiate schema 1 for legacy and strict v2 runs.
                 self._graph_projection_version = 1
-                self._dialog.graph_v2_widget.clear_data()
-            if not self._dialog.graph_widget.set_snapshot(workflow_id, payload):
-                self._dialog.graph_widget.set_error(workflow_error_message("invalid_response"))
+                self._graph.clear_projection(2)
+            snapshot = self._graph.set_snapshot(workflow_id, payload, 1)
+            if snapshot is None:
                 return
-            self._dialog.show_execution_schema(1)
-            identity = self._dialog.graph_widget.snapshot_identity
-            if identity is None:
-                self._dialog.graph_widget.set_error(workflow_error_message("invalid_response"))
-                return
-            _identity_workflow, run_id, _version = identity
+            self._graph.show_schema(1)
+            run_id = snapshot.run_id
             if self._graph_run_id != run_id:
-                self._graph_event_cursor = self._dialog.graph_widget.event_cursor
+                self._graph_event_cursor = self._graph.event_cursor(1)
                 self._graph_run_id = run_id
             self._request_graph_events(workflow_id)
             return
-        self._dialog.graph_v2_widget.set_error(workflow_error_message("invalid_response"))
+        self._graph.set_error(2, workflow_error_message("invalid_response"))
 
     def _apply_workflow_task_events(self, request: _WorkflowRequest, payload: object) -> None:
         workflow_id = request.workflow_id
@@ -692,12 +1120,12 @@ class WorkflowManagementController(QObject):
                 return
             after_id = request.after_id
             if after_id is None:
-                self._dialog.graph_v2_widget.set_error(workflow_error_message("invalid_response"))
+                self._graph.set_error(2, workflow_error_message("invalid_response"))
                 return
-            page = self._dialog.graph_v2_widget.set_events(after_id, payload)
+            page = self._graph.set_events(2, after_id, payload)
             if page is None:
                 return
-            self._graph_event_cursor = self._dialog.graph_v2_widget.event_cursor
+            self._graph_event_cursor = page.cursor
             if (
                 self._graph_terminal_run_id == self._graph_run_id
                 and page.coverage != "unavailable"
@@ -708,18 +1136,19 @@ class WorkflowManagementController(QObject):
             ):
                 self._graph_terminal_complete = True
             return
-        if not self._dialog.graph_widget.set_events(payload):
-            self._dialog.graph_widget.set_error(workflow_error_message("invalid_response"))
+        page = self._graph.set_events(1, request.after_id or 0, payload)
+        if page is None:
+            self._graph.set_error(1, workflow_error_message("invalid_response"))
             return
-        self._graph_event_cursor = self._dialog.graph_widget.event_cursor
+        self._graph_event_cursor = page.cursor
 
     def _apply_child_graph(self, request: _WorkflowRequest, payload: object) -> None:
         definition_id = request.definition_id
         revision = request.definition_revision
         if definition_id is None or revision is None:
             return
-        if not self._dialog.graph_v2_widget.set_child_graph(definition_id, revision, payload):
-            self._dialog.graph_v2_widget.set_child_graph_unavailable(definition_id, revision)
+        if not self._graph.set_child_graph(definition_id, revision, payload):
+            self._graph.set_child_graph_unavailable(definition_id, revision)
         if self._inflight is None and request.workflow_id is not None:
             self._request_graph_events(request.workflow_id)
 
@@ -729,9 +1158,8 @@ class WorkflowManagementController(QObject):
         self._graph_projection_version = 1
         self._graph_event_cursor = 0
         self._graph_terminal_complete = False
-        self._dialog.graph_v2_widget.clear_data()
-        self._dialog.graph_widget.clear_data()
-        self._dialog.show_execution_schema(1)
+        self._graph.clear()
+        self._graph.show_schema(1)
         self._request_graph_tasks()
 
     def _on_workflow_failed(self, key: str, status_code: int, code: str) -> None:
@@ -756,24 +1184,21 @@ class WorkflowManagementController(QObject):
         if request.kind in {"tasks", "task_events"}:
             if code == "forbidden" or status_code == 403:
                 self._reset_graph_state(clear_widget=True)
-            if self._graph_projection_version == 2:
-                self._dialog.graph_v2_widget.set_stale(message)
-            else:
-                self._dialog.graph_widget.set_error(message)
+            self._graph.set_stale(self._graph_projection_version, message)
         elif request.kind == "child_graph":
             if request.definition_id is not None and request.definition_revision is not None:
-                self._dialog.graph_v2_widget.set_child_graph_unavailable(
+                self._graph.set_child_graph_unavailable(
                     request.definition_id, request.definition_revision
                 )
-            self._dialog.graph_v2_widget.set_stale(message)
+            self._graph.set_stale(2, message)
             if request.workflow_id is not None and self._inflight is None:
                 self._request_graph_events(request.workflow_id)
         elif request.kind == "detail" and isinstance(request.workflow_id, str):
-            self._dialog.set_error_classification(code)
-            self._dialog.set_message(message)
+            self._view.set_error_classification(code)
+            self._set_message(message)
         elif request.kind == "result":
-            self._dialog.set_message(message)
-            self._dialog.set_error_classification(code)
+            self._set_message(message)
+            self._view.set_error_classification(code)
         elif request.kind == "start" and self._active_start_dialog is not None:
             outcome_unknown = (
                 code
@@ -781,22 +1206,26 @@ class WorkflowManagementController(QObject):
                 or status_code >= 500
             )
             retry_allowed = status_code != 403 and code != "forbidden"
+            self._start_outcome = "unknown" if outcome_unknown else "failed"
+            self._start_retry_available = retry_allowed
             self._active_start_dialog.show_request_failure(
                 code,
                 outcome_unknown=outcome_unknown,
                 retry_allowed=retry_allowed,
             )
             if outcome_unknown:
-                self._dialog.set_message(tr("Workflow start result is unknown"))
+                self._set_message(tr("Workflow start result is unknown"))
+            else:
+                self._set_message(message)
         else:
-            self._dialog.set_message(message)
+            self._set_message(message)
         self._update_buttons()
         self._sync_timer()
 
     def _start_new_workflow(self) -> None:
         self.notify_readiness_changed()
-        if self._definitions_controller.is_open:
-            self._dialog.set_message(tr("Close saved definitions before starting a run"))
+        if self._definitions.is_open:
+            self._set_message(tr("Close saved definitions before starting a run"))
             return
         if self._inflight is not None and self._inflight.kind in {
             "tasks",
@@ -805,64 +1234,59 @@ class WorkflowManagementController(QObject):
         }:
             self._cancel_inflight()
         if self._inflight is not None:
-            self._dialog.set_message(tr("A workflow request is already in progress"))
+            self._set_message(tr("A workflow request is already in progress"))
             return
         if not self._availability[0] or self._auth_blocked_token == self._availability[1]:
-            self._dialog.set_message(tr("Bridge unavailable"))
+            self._set_message(tr("Bridge unavailable"))
             return
         active = self._active_start_dialog
-        if active is not None and active.isVisible():
-            active.raise_()
-            active.activateWindow()
+        if active is not None:
+            active.present()
             return
-        dialog = StartWorkflowDialog(self._allowed_roots, self._dialog)
-        self._active_start_dialog = dialog
-        dialog.submitted.connect(self._submit_workflow)
-        dialog.finished.connect(lambda _result, dialog=dialog: self._forget_start_dialog(dialog))
-        dialog.show()
+        self._start_outcome = "idle"
+        self._start_retry_available = False
+        self._active_start_dialog = self._start_sessions.open(
+            self._allowed_roots,
+            self._submit_workflow,
+            self._forget_start_dialog,
+        )
+        self._update_buttons()
 
     def _open_saved_definitions(self) -> None:
         self.notify_readiness_changed()
         if self._active_start_dialog is not None or (
             self._inflight is not None and self._inflight.kind == "start"
         ):
-            self._dialog.set_message(tr("Close the new run dialog before opening definitions"))
+            self._set_message(tr("Close the new run dialog before opening definitions"))
             return
-        self._definitions_controller.open()
+        self._definitions.open()
 
-    def _on_definitions_opened(self) -> None:
-        self._dialog.set_saved_definitions_open(True)
+    def definitions_opened(self) -> None:
+        self._view.set_saved_definitions_open(True)
         self._timer.stop()
         if self._inflight is not None and self._inflight.kind != "start":
+            if self._inflight.kind in {"detail", "result"}:
+                self._pending_detail_workflow_id = self._inflight.workflow_id
+            self._list_refresh_pending = True
             self._cancel_inflight()
         self._update_buttons()
 
-    def _on_definitions_closed(self) -> None:
-        self._dialog.set_saved_definitions_open(False)
-        if self._parent_close_pending:
-            self._parent_close_pending = False
-            self._dialog.close()
-            return
+    def definitions_closed(self) -> None:
+        self._view.set_saved_definitions_open(False)
         self._sync_timer()
         self._update_buttons()
-
-    def _on_saved_run_accepted(self, workflow_id: str) -> None:
-        self._pending_selected_workflow_id = workflow_id
-        self._definitions_controller.close()
-        if self._dialog.isVisible():
+        if self._list_refresh_pending and self._display_active:
             self._request_list()
 
-    def _close_after_definitions(self) -> None:
-        if not self._definitions_controller.is_open or self._parent_close_pending:
-            return
-        self._parent_close_pending = True
-        self._definitions_controller.close()
-        if self._definitions_controller.is_open:
-            self._parent_close_pending = False
+    def saved_run_accepted(self, workflow_id: str) -> None:
+        self._pending_selected_workflow_id = workflow_id
+        self._definitions.close()
+        if self._display_active:
+            self._request_list()
 
     def _submit_workflow(self, request_id: str, payload: object) -> None:
-        dialog = self._active_start_dialog
-        if dialog is None or not isinstance(payload, Mapping):
+        session = self._active_start_dialog
+        if session is None or not isinstance(payload, Mapping):
             return
         if self._inflight is not None and self._inflight.kind in {
             "tasks",
@@ -871,11 +1295,20 @@ class WorkflowManagementController(QObject):
         }:
             self._cancel_inflight()
         if self._inflight is not None:
-            dialog.show_request_failure("network_error", outcome_unknown=True, retry_allowed=True)
+            if self._inflight.kind == "start":
+                return
+            self._start_outcome = "failed"
+            self._start_retry_available = True
+            session.show_request_failure("network_error", outcome_unknown=False, retry_allowed=True)
+            self._set_message(workflow_error_message("network_error"))
             return
         token = self._availability[1]
         if not self._can_request() or not isinstance(token, str):
-            dialog.show_request_failure("network_error", outcome_unknown=False, retry_allowed=False)
+            self._start_outcome = "failed"
+            self._start_retry_available = False
+            session.show_request_failure(
+                "network_error", outcome_unknown=False, retry_allowed=False
+            )
             return
         self._request_number += 1
         key = f"workflows:start:{self._request_number}"
@@ -886,19 +1319,26 @@ class WorkflowManagementController(QObject):
             token=token,
             selection_generation=self._selection_generation,
         )
+        self._start_outcome = "sending"
+        self._start_retry_available = False
         self._inflight = request
         self._update_buttons()
         accepted = self._client.post_control_workflow(token, payload, key=key)
         if not accepted and self._inflight == request:
             self._inflight = None
-            dialog.show_request_failure(
+            self._start_outcome = "failed"
+            self._start_retry_available = True
+            session.show_request_failure(
                 "invalid_request", outcome_unknown=False, retry_allowed=True
             )
+            self._set_message(workflow_error_message("invalid_request"))
         self._update_buttons()
 
     def _apply_start_response(self, payload: object) -> None:
         if not isinstance(payload, Mapping) or not isinstance(payload.get("workflow_id"), str):
             if self._active_start_dialog is not None:
+                self._start_outcome = "unknown"
+                self._start_retry_available = True
                 self._active_start_dialog.show_request_failure(
                     "invalid_response", outcome_unknown=True, retry_allowed=True
                 )
@@ -906,38 +1346,48 @@ class WorkflowManagementController(QObject):
         workflow_id = payload["workflow_id"]
         if not workflow_id:
             if self._active_start_dialog is not None:
+                self._start_outcome = "unknown"
+                self._start_retry_available = True
                 self._active_start_dialog.show_request_failure(
                     "invalid_response", outcome_unknown=True, retry_allowed=True
                 )
             return
+        self._start_outcome = "accepted"
+        self._start_retry_available = False
         self._pending_selected_workflow_id = workflow_id
         if self._active_start_dialog is not None:
             self._active_start_dialog.show_request_accepted()
-        self._dialog.set_message(tr("Workflow request accepted"))
-        self._request_list()
+        self._set_message(tr("Workflow request accepted"))
+        if self._display_active:
+            self._request_list()
+        else:
+            self._list_refresh_pending = True
 
-    def _forget_start_dialog(self, dialog: StartWorkflowDialog) -> None:
-        if self._active_start_dialog is dialog:
+    def _forget_start_dialog(self, session: WorkflowStartSession) -> None:
+        if self._active_start_dialog is session:
             self._active_start_dialog = None
             self._update_buttons()
-        dialog.deleteLater()
 
     def _update_buttons(self) -> None:
-        ready = self._availability[0]
-        enabled = (
-            ready
+        self._view.set_start_enabled(self._can_start())
+        self._view.set_definitions_enabled(self._can_open_definitions())
+
+    def _can_start(self) -> bool:
+        return (
+            self._availability[0]
             and (
                 self._inflight is None
                 or self._inflight.kind in {"tasks", "task_events", "child_graph"}
             )
             and self._auth_blocked_token != self._availability[1]
             and self._active_start_dialog is None
-            and not self._definitions_controller.is_open
+            and not self._definitions.is_open
             and not self._shutdown
         )
-        self._dialog.set_start_enabled(enabled)
-        self._dialog.set_definitions_enabled(
-            ready
+
+    def _can_open_definitions(self) -> bool:
+        return (
+            self._availability[0]
             and self._active_start_dialog is None
             and (self._inflight is None or self._inflight.kind != "start")
             and not self._shutdown
@@ -965,36 +1415,6 @@ class WorkflowManagementController(QObject):
                     outcome_unknown=True,
                     retry_allowed=retry_allowed,
                 )
-                self._dialog.set_message(tr("Workflow start result is unknown"))
-
-    def _on_dialog_closed(self, _result: int) -> None:
-        self._timer.stop()
-        self._disconnect_client_signals()
-        self._epoch += 1
-        self._cancel_inflight()
-        self._selected_workflow_id = None
-        self._reset_graph_state(clear_widget=True)
-        self._pending_detail_workflow_id = None
-        self._manual_detail_refresh_id = None
-        self._result_loaded_for = None
-        active = self._active_start_dialog
-        if active is not None:
-            active.force_close()
-            self._active_start_dialog = None
-
-    def shutdown(self) -> None:
-        if self._shutdown:
-            return
-        self._shutdown = True
-        self._definitions_controller.shutdown()
-        self._timer.stop()
-        self._epoch += 1
-        self._cancel_inflight()
-        self._pending_detail_workflow_id = None
-        self._manual_detail_refresh_id = None
-        active = self._active_start_dialog
-        if active is not None:
-            active.force_close()
-            self._active_start_dialog = None
-        self._dialog.close()
-        self._disconnect_client_signals()
+                self._start_outcome = "unknown"
+                self._start_retry_available = retry_allowed
+                self._set_message(tr("Workflow start result is unknown"))
