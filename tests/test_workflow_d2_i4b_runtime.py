@@ -802,6 +802,89 @@ def test_shutdown_agent_ownership_pages_past_100_and_ignores_foreign_handles(
     assert turns == {("thread_owned_123", "turn_owned_456")}
 
 
+@pytest.mark.asyncio
+async def test_shutdown_scan_keeps_reserved_agent_ownership_after_grace(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import sqlite3
+    import threading
+    import time
+
+    from codex_bridge.workflows import manager as manager_module
+    from codex_bridge.workflows.agent_contracts import (
+        AgentRequest,
+        DispatchReceipt,
+        PreparedProviderRequest,
+    )
+    from codex_bridge.workflows.agent_ledger import AgentInvocationLedger
+    from codex_bridge.workflows.manager import WorkflowWorkerManager
+
+    adapter, run_dir, allowed_roots, context = _reserved_agent_run(
+        tmp_path,
+        [_agent_task("invoke")],
+    )
+    ledger = AgentInvocationLedger.open_existing(
+        run_dir,
+        adapter.checkpoint_identity,
+        context,
+    )
+    request = AgentRequest(
+        operation="invoke",
+        provider="codex",
+        target="default",
+        target_context=context,
+        session={"mode": "new"},
+        handle=None,
+        options={},
+        prompt="shutdown ownership fixture",
+        response={"format": "text"},
+        wait=False,
+        timeout_seconds=None,
+    )
+    prepared = PreparedProviderRequest(request, context)
+    invocation = ledger.prepare_invoke("/do/0/invoke", [], prepared, created_ms=2000)
+    assert ledger.claim_dispatch(invocation.invocation_id, invocation.request_sha256)
+    ledger.save_dispatch_receipt(
+        invocation.invocation_id,
+        DispatchReceipt.accepted(
+            handle={"thread_id": "thread_owned_123", "turn_id": "turn_owned_456"},
+            remote_state="in_progress",
+        ),
+    )
+    with sqlite3.connect(run_dir.parent / "requests.sqlite") as connection:
+        connection.execute(
+            "UPDATE workflow_requests SET state='succeeded' WHERE run_id=?",
+            (run_dir.name,),
+        )
+
+    original_verify = manager_module.verify_strict_reserved_readonly
+    scan_finished = threading.Event()
+
+    def slow_verify(*args: Any, **kwargs: Any) -> Any:
+        try:
+            time.sleep(3.2)
+            return original_verify(*args, **kwargs)
+        finally:
+            scan_finished.set()
+
+    monkeypatch.setattr(manager_module, "verify_strict_reserved_readonly", slow_verify)
+    manager = WorkflowWorkerManager(
+        state_root=run_dir.parent,
+        allowed_roots=tuple(allowed_roots),
+    )
+    started = time.monotonic()
+    try:
+        report = await asyncio.wait_for(manager.shutdown(), timeout=10.0)
+    finally:
+        await asyncio.wait_for(asyncio.to_thread(scan_finished.wait), timeout=5.0)
+
+    assert report.ownership_complete is True
+    assert report.owned_turns == {("thread_owned_123", "turn_owned_456")}
+    assert 3.0 < time.monotonic() - started < 10.0
+
+
 def test_shutdown_agent_ownership_reports_a_missing_v2_reservation_binding(
     tmp_path: Any,
 ) -> None:

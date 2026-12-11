@@ -14,23 +14,26 @@ The first trigger of the 2026-12-04 incident also remains unknown.
 
 For worker graceful wait `W` and configured shutdown grace `G`, the manager allowance is:
 
-`M = W + 1 + 1 + 1 + 10.5 + max(0.1, G) + 2 seconds`.
+`M = W + 1 + 1 + 1 + 10.5 + max(35, G) + 2 seconds`.
 
 The terms are the existing graceful worker wait, fixed 1-second terminate wait, 1-second kill wait,
 lifecycle synchronous drain, lifecycle write drain, ownership scan allowance, and a 2-second
 coordination margin. The
-normal defaults are `W=2` and `G=3`, so the manager budget is 20.5 seconds, including the 3-second
+normal defaults are `W=2` and `G=3`, so the manager budget is 52.5 seconds, including the 35-second
 scan allowance and 2-second margin. Existing worker wait and lifecycle drain behavior remains
 unchanged; each stage proceeds early when its work finishes early.
 
 The BridgeRuntime allowance replaces its former one grace-sized Workflow Manager slot:
-`8 × G + M` (44.5 seconds at the defaults). The Console stop-confirmation deadline likewise
+`8 × G + M` (76.5 seconds at the defaults). The Console stop-confirmation deadline likewise
 replaces one of its former 15 grace slots and retains the 10-second process-exit allowance:
-`14 × G + M + 10` (72.5 seconds at the defaults). For `G=7`, `W=0.5`, the derived values are
-`M=23`, BridgeRuntime `79`, and Console stop confirmation `131` seconds. The outer lifespan
+`14 × G + M + 10` (104.5 seconds at the defaults). For `G=7`, `W=0.5`, the derived values are
+`M=51`, BridgeRuntime `107`, and Console stop confirmation `159` seconds. The outer lifespan
 model is `13 × G + M`, with Uvicorn's separate active-request graceful wait still `G`.
 
-The manager reserves the configured scan allowance after worker and lifecycle drain, then keeps
+The 35-second scan allowance is based on the B4 read-only measurement: 8 of 20 historical request
+rows were processed in 11.65 seconds after a 3.4-second scan prelude. Linear extrapolation is
+about 32.5 seconds; this allowance is provisional until the next B4 live shutdown confirms a
+complete scan. The manager reserves the configured scan allowance after worker and lifecycle drain, then keeps
 the 2-second margin for report delivery and stage completion. BridgeRuntime uses the same manager
 budget for its Workflow Manager stage. This aligns the independent manager task and outer stage
 deadline: a caller cancellation leaves the shared manager task running, while the scan deadline

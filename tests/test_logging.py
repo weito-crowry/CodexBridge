@@ -125,6 +125,11 @@ def test_workflow_shutdown_stage_logs_only_bounded_statistics(caplog) -> None:
         owned_turn_count=4,
         thread_alive=True,
         error_category="TimeoutError",
+        phase="reserved_agent_ownership",
+        substage="d6_root_verify",
+        processed_count=4,
+        target_count=20,
+        process_id=4321,
         path="C:/private/workflow-state",
         turn_content="private turn content",
         payload="private payload",
@@ -145,6 +150,11 @@ def test_workflow_shutdown_stage_logs_only_bounded_statistics(caplog) -> None:
     assert "run_count=17" in caplog.text
     assert "owned_turn_count=4" in caplog.text
     assert "thread_alive=True" in caplog.text
+    assert "phase=reserved_agent_ownership" in caplog.text
+    assert "substage=d6_root_verify" in caplog.text
+    assert "processed_count=4" in caplog.text
+    assert "target_count=20" in caplog.text
+    assert "process_id=4321" in caplog.text
     assert "C:/private/workflow-state" not in caplog.text
     assert "private turn content" not in caplog.text
     assert "private payload" not in caplog.text

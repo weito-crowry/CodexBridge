@@ -46,8 +46,38 @@ _SAFE_FIELDS = {
     "worker_count",
     "stderr_had_output",
     "stderr_line_count",
+    "phase",
+    "substage",
+    "processed_count",
+    "target_count",
+    "progress_duration",
 }
 _SAFE_CONTROL_REASONS = frozenset({"control_api"})
+_SAFE_SHUTDOWN_SCAN_PHASES = frozenset(
+    {
+        "adapter_import",
+        "persisted_live_runs",
+        "active_run_ownership",
+        "reserved_agent_ownership",
+        "complete",
+        "unknown",
+    }
+)
+_SAFE_SHUTDOWN_SCAN_SUBSTAGES = frozenset(
+    {
+        "start",
+        "import",
+        "request_query",
+        "manifest_validate",
+        "strict_run_verify",
+        "d6_root_verify",
+        "codex_jobs_read",
+        "d6_agent_inventory",
+        "strict_agent_ledger",
+        "complete",
+        "unknown",
+    }
+)
 _SAFE_REMOTE_OUTCOMES = frozenset(
     {"cancelled", "close_error", "closed", "connected", "failed", "startup_failed", "stopped"}
 )
@@ -91,6 +121,10 @@ def log_event(event: str, **fields: Any) -> None:
             continue
         if key == "outcome" and value not in _SAFE_REMOTE_OUTCOMES:
             continue
+        if key == "phase" and value not in _SAFE_SHUTDOWN_SCAN_PHASES:
+            continue
+        if key == "substage" and value not in _SAFE_SHUTDOWN_SCAN_SUBSTAGES:
+            continue
         if key == "reconnect" and not isinstance(value, bool):
             continue
         if key in {"complete", "thread_alive", "timed_out"} and not isinstance(value, bool):
@@ -99,7 +133,18 @@ def log_event(event: str, **fields: Any) -> None:
             isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2_147_483_647
         ):
             continue
+        if key in {"processed_count", "target_count"} and (
+            isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2_147_483_647
+        ):
+            continue
         if key == "budget_seconds" and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            continue
+        if key == "progress_duration" and (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
             or not math.isfinite(value)

@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,13 @@ from codex_bridge.workflows.manager import WorkflowManagerError, WorkflowWorkerM
 from codex_bridge.workflows.service import _initialize_write_connection
 
 _DUMMY_TOKEN = "phase5b-test-token-never-persist"
+
+
+def _set_test_shutdown_scan_budget(manager: WorkflowWorkerManager, seconds: float) -> None:
+    manager._shutdown_budget = replace(
+        manager._shutdown_budget,
+        ownership_scan_wait_seconds=seconds,
+    )
 
 
 class FakeProcess:
@@ -646,9 +654,13 @@ async def test_concurrent_shutdown_calls_share_one_shutdown_signal(
 async def test_shutdown_scan_timeout_keeps_loop_live_and_discards_late_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    import logging
+
     import codex_bridge.workflows.manager as manager_module
 
+    caplog.set_level(logging.INFO, logger="codex_bridge")
     entered = threading.Event()
     release = threading.Event()
     scan_threads: list[threading.Thread] = []
@@ -660,7 +672,13 @@ async def test_shutdown_scan_timeout_keeps_loop_live_and_discards_late_result(
         thread = threading.current_thread()
         scan_threads.append(thread)
         assert thread.daemon
+        progress.begin_phase(
+            "reserved_agent_ownership",
+            substage="d6_root_verify",
+            target_count=20,
+        )
         progress.publish({("known-thread", "known-turn")}, run_count=1)
+        progress.set_processed_count(4)
         entered.set()
         release.wait(timeout=2.0)
         return manager_module.WorkflowShutdownReport(
@@ -674,6 +692,7 @@ async def test_shutdown_scan_timeout_keeps_loop_live_and_discards_late_result(
         shutdown_grace_seconds=0.1,
         graceful_shutdown_seconds=0.05,
     )
+    _set_test_shutdown_scan_budget(manager, 0.1)
     loop = asyncio.get_running_loop()
     previous_exception_handler = loop.get_exception_handler()
     loop_exceptions: list[dict[str, object]] = []
@@ -721,6 +740,103 @@ async def test_shutdown_scan_timeout_keeps_loop_live_and_discards_late_result(
         loop.set_exception_handler(previous_exception_handler)
     await asyncio.sleep(0)
     assert not loop_exceptions
+    assert "phase=reserved_agent_ownership" in caplog.text
+    assert "substage=d6_root_verify" in caplog.text
+    assert "processed_count=4" in caplog.text
+    assert "target_count=20" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_shutdown_scan_can_finish_after_grace_without_marking_ownership_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    import codex_bridge.workflows.manager as manager_module
+
+    caplog.set_level(logging.INFO, logger="codex_bridge")
+    scan_finished = threading.Event()
+
+    def slow_but_complete_scan(snapshot, cancel_event, deadline, progress):
+        del snapshot, cancel_event, deadline, progress
+        time.sleep(3.2)
+        scan_finished.set()
+        return manager_module.WorkflowShutdownReport(frozenset(), True)
+
+    monkeypatch.setattr(manager_module, "_collect_shutdown_ownership", slow_but_complete_scan)
+    manager = WorkflowWorkerManager(
+        state_root=tmp_path / "state",
+        shutdown_grace_seconds=3.0,
+        graceful_shutdown_seconds=0.05,
+    )
+
+    report = await asyncio.wait_for(manager.shutdown(), timeout=6.0)
+    assert report.ownership_complete is True
+    assert scan_finished.is_set()
+    assert "state=ownership_scan" in caplog.text
+    assert "budget_seconds=35.0" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("worker_shutdown_complete", "lifecycle_sync_drained", "expected_verify_d6"),
+    [(True, True, False), (False, True, True), (True, False, True)],
+)
+async def test_shutdown_scan_skips_only_duplicate_d6_verification_after_drain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker_shutdown_complete: bool,
+    lifecycle_sync_drained: bool,
+    expected_verify_d6: bool,
+) -> None:
+    import codex_bridge.workflows.manager as manager_module
+
+    run_id = "run-" + "a" * 32
+    run_dir = tmp_path / "state" / run_id
+    run_dir.mkdir(parents=True)
+    observed_verify_d6: list[bool] = []
+
+    def persisted_live_runs(
+        _state_root,
+        *,
+        verified_d6_run_ids=None,
+        **_kwargs,
+    ):
+        if verified_d6_run_ids is not None:
+            verified_d6_run_ids.add(run_id)
+        return (run_dir.resolve(),), True
+
+    def read_manifest(_run_dir, *, verify_d6=True, **_kwargs):
+        observed_verify_d6.append(verify_d6)
+        return {"run_format_version": 3}
+
+    monkeypatch.setattr(manager_module, "_persisted_live_run_directories", persisted_live_runs)
+    monkeypatch.setattr(manager_module, "_read_manifest_readonly", read_manifest)
+    monkeypatch.setattr(
+        manager_module,
+        "_persisted_reserved_strict_agent_turns",
+        lambda *_args, **_kwargs: (set(), True),
+    )
+    snapshot = manager_module._ShutdownOwnershipSnapshot(
+        state_root=tmp_path / "state",
+        allowed_roots=(),
+        runs=(),
+        worker_shutdown_complete=worker_shutdown_complete,
+        lifecycle_sync_drained=lifecycle_sync_drained,
+    )
+    progress = manager_module._ShutdownScanProgress(budget_seconds=5.0)
+
+    report = manager_module._collect_shutdown_ownership(
+        snapshot,
+        threading.Event(),
+        time.monotonic() + 5.0,
+        progress,
+    )
+
+    assert observed_verify_d6 == [expected_verify_d6]
+    assert report.ownership_complete is (worker_shutdown_complete and lifecycle_sync_drained)
 
 
 @pytest.mark.asyncio
@@ -762,6 +878,7 @@ async def test_shutdown_scan_sqlite_lock_is_bounded_and_keeps_loop_live(
         shutdown_grace_seconds=0.1,
         graceful_shutdown_seconds=0.05,
     )
+    _set_test_shutdown_scan_budget(manager, 0.1)
     heartbeat_count = 0
 
     async def heartbeat() -> None:

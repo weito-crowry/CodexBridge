@@ -147,11 +147,30 @@ class _ShutdownOwnershipSnapshot:
     lifecycle_sync_drained: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _ShutdownScanProgressSnapshot:
+    phase: str
+    substage: str
+    phase_duration_seconds: float
+    phase_budget_seconds: float
+    target_count: int | None
+    processed_count: int
+
+
 class _ShutdownScanProgress:
-    def __init__(self) -> None:
+    def __init__(self, *, budget_seconds: float) -> None:
         self._lock = threading.Lock()
         self._owned_turns: set[tuple[str, str]] = set()
         self._run_count = 0
+        self._deadline = time.monotonic() + budget_seconds
+        self._phase = "unknown"
+        self._substage = "start"
+        self._phase_started_at = time.monotonic()
+        self._phase_budget_seconds = budget_seconds
+        self._phase_duration_seconds = 0.0
+        self._target_count: int | None = None
+        self._processed_count = 0
+        self._phase_active = False
 
     def publish(self, owned_turns: set[tuple[str, str]], *, run_count: int) -> None:
         with self._lock:
@@ -161,6 +180,81 @@ class _ShutdownScanProgress:
     def snapshot(self) -> tuple[frozenset[tuple[str, str]], int]:
         with self._lock:
             return frozenset(self._owned_turns), self._run_count
+
+    def begin_phase(
+        self,
+        phase: str,
+        *,
+        substage: str,
+        target_count: int | None = None,
+    ) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._phase = phase
+            self._substage = substage
+            self._phase_started_at = now
+            self._phase_budget_seconds = max(0.0, self._deadline - now)
+            self._phase_duration_seconds = 0.0
+            self._target_count = target_count
+            self._processed_count = 0
+            self._phase_active = True
+
+    def set_substage(self, substage: str) -> None:
+        with self._lock:
+            self._substage = substage
+
+    def set_target_count(self, target_count: int | None) -> None:
+        with self._lock:
+            self._target_count = target_count
+
+    def set_processed_count(self, processed_count: int) -> None:
+        with self._lock:
+            self._processed_count = max(self._processed_count, processed_count)
+
+    def end_phase(
+        self,
+        *,
+        complete: bool,
+        timed_out: bool = False,
+        error_category: str | None = None,
+    ) -> None:
+        with self._lock:
+            if not self._phase_active:
+                return
+            self._phase_duration_seconds = max(0.0, time.monotonic() - self._phase_started_at)
+            self._phase_active = False
+            phase = self._phase
+            substage = self._substage
+            duration = self._phase_duration_seconds
+            budget_seconds = self._phase_budget_seconds
+            target_count = self._target_count
+            processed_count = self._processed_count
+        _log_shutdown_stage(
+            "ownership_scan_phase",
+            duration=duration,
+            budget_seconds=budget_seconds,
+            complete=complete,
+            timed_out=timed_out,
+            error_category=error_category,
+            phase=phase,
+            substage=substage,
+            processed_count=processed_count,
+            target_count=target_count,
+        )
+
+    def diagnostic_snapshot(self) -> _ShutdownScanProgressSnapshot:
+        with self._lock:
+            duration = self._phase_duration_seconds
+            if self._phase_active:
+                duration = max(0.0, time.monotonic() - self._phase_started_at)
+            return _ShutdownScanProgressSnapshot(
+                phase=self._phase,
+                substage=self._substage,
+                phase_duration_seconds=duration,
+                phase_budget_seconds=self._phase_budget_seconds,
+                target_count=self._target_count,
+                processed_count=self._processed_count,
+            )
 
 
 @dataclass(slots=True)
@@ -1059,11 +1153,22 @@ class WorkflowWorkerManager:
             )
             scan_timed_out = True
             scan_thread_alive = False
-        else:
-            report, scan_timed_out, scan_thread_alive, run_count = await _run_shutdown_scan_daemon(
-                snapshot,
-                timeout=scan_timeout,
+            scan_progress = _ShutdownScanProgressSnapshot(
+                phase="unknown",
+                substage="unknown",
+                phase_duration_seconds=0.0,
+                phase_budget_seconds=0.0,
+                target_count=None,
+                processed_count=0,
             )
+        else:
+            (
+                report,
+                scan_timed_out,
+                scan_thread_alive,
+                run_count,
+                scan_progress,
+            ) = await _run_shutdown_scan_daemon(snapshot, timeout=scan_timeout)
         _log_shutdown_stage(
             "ownership_scan",
             duration=time.monotonic() - scan_started,
@@ -1074,6 +1179,11 @@ class WorkflowWorkerManager:
             run_count=run_count,
             owned_turn_count=len(report.owned_turns),
             thread_alive=scan_thread_alive,
+            phase=scan_progress.phase,
+            substage=scan_progress.substage,
+            processed_count=scan_progress.processed_count,
+            target_count=scan_progress.target_count,
+            progress_duration=scan_progress.phase_duration_seconds,
             error_category=(
                 "TimeoutError"
                 if scan_timed_out
@@ -1292,6 +1402,11 @@ def _log_shutdown_stage(
     owned_turn_count: int | None = None,
     thread_alive: bool | None = None,
     error_category: str | None = None,
+    phase: str | None = None,
+    substage: str | None = None,
+    processed_count: int | None = None,
+    target_count: int | None = None,
+    progress_duration: float | None = None,
 ) -> None:
     log_event(
         "workflow.manager.shutdown.stage",
@@ -1305,6 +1420,11 @@ def _log_shutdown_stage(
         owned_turn_count=owned_turn_count,
         thread_alive=thread_alive,
         error_category=error_category,
+        phase=phase,
+        substage=substage,
+        processed_count=processed_count,
+        target_count=target_count,
+        progress_duration=progress_duration,
         process_id=os.getpid(),
     )
 
@@ -1444,7 +1564,13 @@ def _collect_shutdown_ownership(
     deadline: float,
     progress: _ShutdownScanProgress,
 ) -> WorkflowShutdownReport:
-    from .codex_job_adapter import CodexJobAdapter
+    progress.begin_phase("adapter_import", substage="import")
+    try:
+        from .codex_job_adapter import CodexJobAdapter
+    except Exception as error:
+        progress.end_phase(complete=False, error_category=type(error).__name__)
+        raise
+    progress.end_phase(complete=True)
 
     owned_turns: set[tuple[str, str]] = set()
     errors: list[str] = []
@@ -1459,12 +1585,32 @@ def _collect_shutdown_ownership(
     ownership_runs: dict[Path, bool] = {run.run_dir: run.live for run in snapshot.runs}
     if _shutdown_scan_cancelled(cancel_event, deadline):
         errors.append("persisted workflow ownership scan timed out")
+        progress.begin_phase("persisted_live_runs", substage="request_query")
+        progress.end_phase(complete=False, timed_out=True, error_category="TimeoutError")
         return WorkflowShutdownReport(frozenset(), False, tuple(errors))
+    verified_d6_run_ids: set[str] | None = (
+        set() if snapshot.worker_shutdown_complete and snapshot.lifecycle_sync_drained else None
+    )
+    progress.begin_phase("persisted_live_runs", substage="request_query")
     persisted_runs, persisted_complete = _persisted_live_run_directories(
         snapshot.state_root,
         allowed_roots=snapshot.allowed_roots,
         shutdown_deadline=deadline,
         cancel_event=cancel_event,
+        progress=progress,
+        verified_d6_run_ids=verified_d6_run_ids,
+    )
+    persisted_timed_out = _shutdown_scan_cancelled(cancel_event, deadline)
+    progress.end_phase(
+        complete=persisted_complete,
+        timed_out=not persisted_complete and persisted_timed_out,
+        error_category=(
+            "TimeoutError"
+            if not persisted_complete and persisted_timed_out
+            else "WorkflowOwnershipIncomplete"
+            if not persisted_complete
+            else None
+        ),
     )
     if not persisted_complete:
         ownership_complete = False
@@ -1472,27 +1618,40 @@ def _collect_shutdown_ownership(
     for run_dir in persisted_runs:
         ownership_runs.setdefault(run_dir, True)
 
+    progress.begin_phase(
+        "active_run_ownership",
+        substage="manifest_validate",
+        target_count=len(ownership_runs),
+    )
+    active_scan_complete = True
     for run_count, (run_dir, live) in enumerate(ownership_runs.items(), start=1):
+        progress.set_processed_count(run_count - 1)
         if _shutdown_scan_cancelled(cancel_event, deadline):
             ownership_complete = False
+            active_scan_complete = False
             errors.append("persisted workflow ownership scan timed out")
             break
         if not live:
             progress.publish(owned_turns, run_count=run_count)
+            progress.set_processed_count(run_count)
             continue
         database_path = run_dir / "codex_jobs.sqlite"
         try:
+            progress.set_substage("manifest_validate")
             persisted_manifest = _read_manifest_readonly(
                 run_dir,
                 state_root=snapshot.state_root,
                 allowed_roots=snapshot.allowed_roots,
+                verify_d6=(verified_d6_run_ids is None or run_dir.name not in verified_d6_run_ids),
             )
             if persisted_manifest.get("run_format_version") == 3:
                 # D6 Agent ownership is inventoried from its verified root/child ledgers below.
                 # D6 intentionally does not create the legacy codex_jobs.sqlite database.
                 progress.publish(owned_turns, run_count=run_count)
+                progress.set_processed_count(run_count)
                 continue
             if persisted_manifest.get("run_format_version") == 2:
+                progress.set_substage("strict_run_verify")
                 verification = _verify_strict_run_readonly(run_dir, snapshot.allowed_roots)
                 pinned = verification._definition
                 if pinned is None or type(pinned.definition) is not dict:
@@ -1501,6 +1660,7 @@ def _collect_shutdown_ownership(
                 if classification.kind is StrictTaskTreeKind.STRICT_AGENT:
                     # Agent ownership is read from every reserved strict run below.
                     progress.publish(owned_turns, run_count=run_count)
+                    progress.set_processed_count(run_count)
                     continue
 
             turns: set[tuple[str, str]]
@@ -1510,6 +1670,7 @@ def _collect_shutdown_ownership(
                 expected_workflow_id: str | None = None
                 expected_task_identities: tuple[str, ...] | None = None
                 try:
+                    progress.set_substage("manifest_validate")
                     persisted_manifest = _read_manifest_readonly(
                         run_dir,
                         state_root=snapshot.state_root,
@@ -1517,6 +1678,7 @@ def _collect_shutdown_ownership(
                     )
                     if persisted_manifest.get("run_format_version") == 2:
                         expected_workflow_id = str(persisted_manifest["workflow_id"])
+                        progress.set_substage("strict_run_verify")
                         verification = _verify_strict_run_readonly(run_dir, snapshot.allowed_roots)
                         pinned = verification._definition
                         if pinned is None or pinned.contract is None:
@@ -1530,6 +1692,7 @@ def _collect_shutdown_ownership(
                         )
                 except WorkflowManagerError:
                     expected_workflow_id = ""
+                progress.set_substage("codex_jobs_read")
                 turns, complete = CodexJobAdapter.read_shutdown_ownership(
                     database_path,
                     expected_workflow_id=expected_workflow_id,
@@ -1539,20 +1702,48 @@ def _collect_shutdown_ownership(
                 )
         except Exception:
             turns, complete = set(), False
+        if not complete:
+            active_scan_complete = False
         owned_turns.update(turns)
         progress.publish(owned_turns, run_count=run_count)
+        progress.set_processed_count(run_count)
         if not complete:
             ownership_complete = False
             errors.append("workflow turn ownership is incomplete")
 
+    progress.end_phase(
+        complete=active_scan_complete,
+        timed_out=not active_scan_complete and _shutdown_scan_cancelled(cancel_event, deadline),
+        error_category=(
+            "TimeoutError"
+            if not active_scan_complete and _shutdown_scan_cancelled(cancel_event, deadline)
+            else "WorkflowOwnershipIncomplete"
+            if not active_scan_complete
+            else None
+        ),
+    )
+    progress.begin_phase("reserved_agent_ownership", substage="request_query")
     agent_turns, agent_complete = _persisted_reserved_strict_agent_turns(
         snapshot.state_root,
         allowed_roots=snapshot.allowed_roots,
         shutdown_deadline=deadline,
         cancel_event=cancel_event,
+        progress=progress,
         progress_callback=lambda turns: progress.publish(
             owned_turns | turns,
             run_count=len(ownership_runs),
+        ),
+    )
+    agent_timed_out = not agent_complete and _shutdown_scan_cancelled(cancel_event, deadline)
+    progress.end_phase(
+        complete=agent_complete,
+        timed_out=agent_timed_out,
+        error_category=(
+            "TimeoutError"
+            if agent_timed_out
+            else "WorkflowOwnershipIncomplete"
+            if not agent_complete
+            else None
         ),
     )
     owned_turns.update(agent_turns)
@@ -1568,6 +1759,18 @@ def _collect_shutdown_ownership(
         ownership_complete = False
         if "persisted workflow ownership scan timed out" not in errors:
             errors.append("persisted workflow ownership scan timed out")
+    progress.begin_phase("complete", substage="complete")
+    progress.end_phase(
+        complete=ownership_complete,
+        timed_out=not ownership_complete and _shutdown_scan_cancelled(cancel_event, deadline),
+        error_category=(
+            "TimeoutError"
+            if not ownership_complete and _shutdown_scan_cancelled(cancel_event, deadline)
+            else "WorkflowOwnershipIncomplete"
+            if not ownership_complete
+            else None
+        ),
+    )
     return WorkflowShutdownReport(
         frozenset(owned_turns),
         ownership_complete,
@@ -1579,11 +1782,11 @@ async def _run_shutdown_scan_daemon(
     snapshot: _ShutdownOwnershipSnapshot,
     *,
     timeout: float,
-) -> tuple[WorkflowShutdownReport, bool, bool, int]:
+) -> tuple[WorkflowShutdownReport, bool, bool, int, _ShutdownScanProgressSnapshot]:
     loop = asyncio.get_running_loop()
     future: asyncio.Future[WorkflowShutdownReport] = loop.create_future()
     cancel_event = threading.Event()
-    progress = _ShutdownScanProgress()
+    progress = _ShutdownScanProgress(budget_seconds=timeout)
     thread_deadline = time.monotonic() + timeout
 
     def deliver(report: WorkflowShutdownReport) -> None:
@@ -1599,6 +1802,7 @@ async def _run_shutdown_scan_daemon(
                 progress,
             )
         except Exception as error:
+            progress.end_phase(complete=False, error_category=type(error).__name__)
             owned_turns, _ = progress.snapshot()
             report = WorkflowShutdownReport(
                 owned_turns,
@@ -1628,6 +1832,7 @@ async def _run_shutdown_scan_daemon(
             False,
             False,
             0,
+            progress.diagnostic_snapshot(),
         )
 
     try:
@@ -1638,7 +1843,13 @@ async def _run_shutdown_scan_daemon(
             future.cancel()
         raise
     if future in done and time.monotonic() <= thread_deadline:
-        return future.result(), False, thread.is_alive(), progress.snapshot()[1]
+        return (
+            future.result(),
+            False,
+            thread.is_alive(),
+            progress.snapshot()[1],
+            progress.diagnostic_snapshot(),
+        )
 
     cancel_event.set()
     if not future.done():
@@ -1655,6 +1866,7 @@ async def _run_shutdown_scan_daemon(
         True,
         thread.is_alive(),
         run_count,
+        progress.diagnostic_snapshot(),
     )
 
 
@@ -1671,6 +1883,7 @@ def _persisted_reserved_strict_agent_turns(
     allowed_roots: tuple[str, ...],
     shutdown_deadline: float | None = None,
     cancel_event: threading.Event | None = None,
+    progress: _ShutdownScanProgress | None = None,
     progress_callback: Callable[[set[tuple[str, str]]], None] | None = None,
 ) -> tuple[set[tuple[str, str]], bool]:
     """Read Agent ownership from every reserved strict run using stable pages."""
@@ -1708,6 +1921,8 @@ def _persisted_reserved_strict_agent_turns(
         publish_progress()
         return turns, False
     try:
+        if progress is not None:
+            progress.set_substage("request_query")
         timeout = (
             2.0
             if shutdown_deadline is None
@@ -1729,9 +1944,15 @@ def _persisted_reserved_strict_agent_turns(
         }
         if "workflow_requests" not in tables:
             return set(), False
+        total_request_rows = int(
+            connection.execute("SELECT COUNT(*) FROM workflow_requests").fetchone()[0]
+        )
+        if progress is not None:
+            progress.set_target_count(total_request_rows)
         has_binding_table = "workflow_request_contract_bindings" in tables
         complete = True
         after_run_id = ""
+        processed_count = 0
         while True:
             if scan_cancelled():
                 publish_progress()
@@ -1752,7 +1973,15 @@ def _persisted_reserved_strict_agent_turns(
             if not rows:
                 break
             after_run_id = str(rows[-1][1])
-            for workflow_id, run_id, request_digest, binding_workflow_id, binding_digest in rows:
+            for row_index, (
+                workflow_id,
+                run_id,
+                request_digest,
+                binding_workflow_id,
+                binding_digest,
+            ) in enumerate(rows, start=1):
+                if progress is not None:
+                    progress.set_processed_count(processed_count + row_index - 1)
                 if scan_cancelled():
                     publish_progress()
                     return turns, False
@@ -1806,6 +2035,8 @@ def _persisted_reserved_strict_agent_turns(
                         or not manifest_path.is_file()
                     ):
                         raise ValueError
+                    if progress is not None:
+                        progress.set_substage("manifest_validate")
                     manifest_bytes = manifest_path.read_bytes()
                     try:
                         manifest_claim = json.loads(
@@ -1824,6 +2055,8 @@ def _persisted_reserved_strict_agent_turns(
                         from .d6_reservation import D6RootReservationCoordinator
 
                         try:
+                            if progress is not None:
+                                progress.set_substage("manifest_validate")
                             run_format = classify_readonly(
                                 canonical_root,
                                 run_id,
@@ -1833,6 +2066,8 @@ def _persisted_reserved_strict_agent_turns(
                             )
                             if run_format is not RunFormatVersion.STRICT_V3:
                                 raise ValueError
+                            if progress is not None:
+                                progress.set_substage("d6_root_verify")
                             reserved = D6RootReservationCoordinator(
                                 canonical_root,
                                 allowed_roots,
@@ -1842,6 +2077,8 @@ def _persisted_reserved_strict_agent_turns(
                             )
                             if not reserved.context.graph_plan.requires_agent:
                                 continue
+                            if progress is not None:
+                                progress.set_substage("d6_agent_inventory")
                             authority_path = run_dir / "agent-authority.json"
                             if authority_path.is_symlink() or not authority_path.is_file():
                                 raise ValueError
@@ -1867,6 +2104,8 @@ def _persisted_reserved_strict_agent_turns(
                         except Exception:
                             complete = False
                         continue
+                    if progress is not None:
+                        progress.set_substage("strict_run_verify")
                     verification = verify_strict_reserved_readonly(
                         canonical_root,
                         run_id,
@@ -1895,6 +2134,8 @@ def _persisted_reserved_strict_agent_turns(
                         call.node_pointer: call.task_spec for call in classification.agent_calls
                     }
                     after: tuple[int, str] | None = None
+                    if progress is not None:
+                        progress.set_substage("strict_agent_ledger")
                     while True:
                         if scan_cancelled():
                             complete = False
@@ -1967,6 +2208,9 @@ def _persisted_reserved_strict_agent_turns(
                 except Exception:
                     complete = False
                 publish_progress()
+            processed_count += len(rows)
+            if progress is not None:
+                progress.set_processed_count(processed_count)
             if len(rows) < 100:
                 break
         return turns, complete
@@ -1984,6 +2228,8 @@ def _persisted_live_run_directories(
     allowed_roots: tuple[str, ...] = (),
     shutdown_deadline: float | None = None,
     cancel_event: threading.Event | None = None,
+    progress: _ShutdownScanProgress | None = None,
+    verified_d6_run_ids: set[str] | None = None,
 ) -> tuple[tuple[Path, ...], bool]:
     def scan_cancelled() -> bool:
         return shutdown_deadline is not None and (
@@ -2013,6 +2259,8 @@ def _persisted_live_run_directories(
         return (), False
     connection: sqlite3.Connection | None = None
     try:
+        if progress is not None:
+            progress.set_substage("request_query")
         uri = request_database.resolve(strict=True).as_uri() + "?mode=ro"
         timeout = (
             2.0
@@ -2043,11 +2291,18 @@ def _persisted_live_run_directories(
         if connection is not None:
             connection.close()
     if len(rows) > 100:
+        if progress is not None:
+            progress.set_target_count(len(rows))
         return (), False
 
     persisted: list[Path] = []
     complete = True
-    for raw_workflow_id, raw_run_id, raw_digest, raw_state in rows:
+    if progress is not None:
+        progress.set_target_count(len(rows))
+        progress.set_substage("manifest_validate")
+    for index, (raw_workflow_id, raw_run_id, raw_digest, raw_state) in enumerate(rows, start=1):
+        if progress is not None:
+            progress.set_processed_count(index - 1)
         if scan_cancelled():
             return tuple(persisted), False
         workflow_id = str(raw_workflow_id)
@@ -2096,6 +2351,8 @@ def _persisted_live_run_directories(
                 and type(manifest_claim.get("run_format_version")) is int
                 and manifest_claim.get("run_format_version") == 3
             ):
+                if progress is not None:
+                    progress.set_substage("d6_root_verify")
                 if scan_cancelled():
                     return tuple(persisted), False
                 run_format = classify_readonly(
@@ -2119,8 +2376,12 @@ def _persisted_live_run_directories(
                     run_id,
                     historical_readonly=True,
                 )
+                if verified_d6_run_ids is not None:
+                    verified_d6_run_ids.add(run_id)
                 persisted.append(resolved)
                 continue
+            if progress is not None:
+                progress.set_substage("strict_run_verify")
             verification = verify_strict_reserved_readonly(
                 canonical_root,
                 run_id,
@@ -2182,6 +2443,8 @@ def _persisted_live_run_directories(
             complete = False
             continue
         persisted.append(resolved)
+    if progress is not None:
+        progress.set_processed_count(len(rows))
     return tuple(persisted), complete
 
 

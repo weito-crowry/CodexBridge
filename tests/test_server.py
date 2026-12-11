@@ -173,7 +173,7 @@ def config(tmp_path) -> BridgeConfig:
 def test_server_shutdown_budget_replaces_the_manager_grace_slot(tmp_path) -> None:
     settings = config(tmp_path)
 
-    assert server_module._shutdown_budget(settings) == 44.5
+    assert server_module._shutdown_budget(settings) == 76.5
     assert (
         server_module._shutdown_budget(
             replace(settings, shutdown_grace_seconds=7.0),

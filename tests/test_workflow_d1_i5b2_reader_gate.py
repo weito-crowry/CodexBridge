@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -256,6 +257,36 @@ def _make_request_database(
     return database
 
 
+def _request_database_snapshot(database: Path) -> tuple[object, ...]:
+    uri = database.resolve(strict=True).as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        requests = tuple(
+            tuple(row)
+            for row in connection.execute(
+                "SELECT * FROM workflow_requests ORDER BY run_id"
+            ).fetchall()
+        )
+        tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        bindings = (
+            tuple(
+                tuple(row)
+                for row in connection.execute(
+                    "SELECT * FROM workflow_request_contract_bindings ORDER BY run_id"
+                ).fetchall()
+            )
+            if "workflow_request_contract_bindings" in tables
+            else None
+        )
+    return user_version, requests, bindings
+
+
 def _write_legacy_manifest(
     run_dir: Path,
     *,
@@ -464,13 +495,20 @@ async def test_persisted_legacy_v0_and_v1_runs_keep_shutdown_turn_ownership(
     db_bytes_before = (state_root / "requests.sqlite").read_bytes()
 
     persisted, complete = _persisted_live_run_directories(state_root)
+    assert (state_root / "requests.sqlite").read_bytes() == db_bytes_before, (
+        "live-run enumeration modified the read-only request database"
+    )
+    request_snapshot_before_shutdown = _request_database_snapshot(state_root / "requests.sqlite")
     report = await WorkflowWorkerManager(state_root=state_root).shutdown()
 
     assert complete is True
     assert persisted == (run_dir.resolve(),)
     assert report.ownership_complete is True
     assert report.owned_turns == {("legacy-thread-123", "legacy-turn-123")}
-    assert (state_root / "requests.sqlite").read_bytes() == db_bytes_before
+    assert (
+        _request_database_snapshot(state_root / "requests.sqlite")
+        == request_snapshot_before_shutdown
+    )
 
 
 @pytest.mark.parametrize("case", ["strict-v2", "mismatched-legacy", "malformed-manifest"])
