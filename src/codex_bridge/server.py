@@ -178,10 +178,46 @@ class BridgeRuntime:
                 )
                 shutdown_error = shutdown_error or error
 
+            interrupt_candidates: tuple[tuple[str, str], ...] | None = None
+            snapshotter = getattr(self.bridge, "interrupt_candidates_snapshot", None)
+            snapshot_error: BaseException | None = None
+            if callable(snapshotter):
+                try:
+                    interrupt_candidates = tuple(snapshotter())
+                except Exception as snapshot_exception:
+                    snapshot_error = snapshot_exception
+            log_event(
+                "workflow.shutdown.interrupt_candidates",
+                state="available" if interrupt_candidates is not None else "unavailable",
+                interrupt_candidate_count=(
+                    len(interrupt_candidates) if interrupt_candidates is not None else None
+                ),
+                skip_reason=("no_interrupt_candidates" if interrupt_candidates == () else None),
+                error_category=(
+                    type(snapshot_error).__name__
+                    if snapshot_error is not None
+                    else "SnapshotUnavailable"
+                    if interrupt_candidates is None
+                    else None
+                ),
+                process_id=os.getpid(),
+            )
+
             ownership = WorkflowShutdownReport(frozenset(), self.workflow_manager is None)
             if self.workflow_manager is not None:
+                manager = self.workflow_manager
+                shutdown_operation: Callable[[], Awaitable[WorkflowShutdownReport]] = (
+                    manager.shutdown
+                )
+                skip_ownership_scan = interrupt_candidates == ()
+                if skip_ownership_scan:
+
+                    async def shutdown_idle_manager() -> WorkflowShutdownReport:
+                        return await manager.shutdown(ownership_scan_required=False)
+
+                    shutdown_operation = shutdown_idle_manager
                 manager_budget_seconds = getattr(
-                    self.workflow_manager,
+                    manager,
                     "shutdown_budget_seconds",
                     workflow_manager_shutdown_budget(
                         self.config.shutdown_grace_seconds
@@ -189,7 +225,7 @@ class BridgeRuntime:
                 )
                 report, error = await _run_cleanup_stage(
                     "runtime.workflow_manager",
-                    self.workflow_manager.shutdown,
+                    shutdown_operation,
                     manager_budget_seconds,
                 )
                 shutdown_error = shutdown_error or error
@@ -197,28 +233,65 @@ class BridgeRuntime:
                     ownership = report
                 else:
                     ownership = WorkflowShutdownReport(
-                        frozenset(), False, ("workflow worker shutdown failed",)
+                        frozenset(),
+                        False,
+                        ("workflow worker shutdown failed",),
+                        cleanup_complete=False,
                     )
 
-            if ownership.ownership_complete:
-
-                async def interrupt_active_turns() -> None:
-                    if self.workflow_manager is not None:
-                        await self.bridge.interrupt_active_turns(
-                            wait_seconds=min(0.5, self.config.shutdown_grace_seconds),
-                            exclude_turns=ownership.owned_turns,
-                        )
-                    else:
-                        await self.bridge.interrupt_active_turns(
-                            wait_seconds=min(0.5, self.config.shutdown_grace_seconds)
-                        )
-
-                _, error = await _run_cleanup_stage(
-                    "runtime.interrupt_active_turns",
-                    interrupt_active_turns,
-                    self.config.shutdown_grace_seconds,
+            if self.workflow_manager is not None:
+                scan_status = (
+                    "skipped"
+                    if ownership.ownership_scan_skipped
+                    else "complete"
+                    if ownership.ownership_complete
+                    else "incomplete"
                 )
-                shutdown_error = shutdown_error or error
+                log_event(
+                    "workflow.shutdown.ownership_scan",
+                    scan_status=scan_status,
+                    ownership_scan_skipped=ownership.ownership_scan_skipped,
+                    cleanup_complete=ownership.cleanup_complete,
+                    interrupt_candidate_count=(
+                        len(interrupt_candidates) if interrupt_candidates is not None else None
+                    ),
+                    skip_reason=(
+                        "no_interrupt_candidates" if ownership.ownership_scan_skipped else None
+                    ),
+                    process_id=os.getpid(),
+                )
+
+            if ownership.ownership_scan_skipped:
+                if not ownership.cleanup_complete:
+                    shutdown_error = shutdown_error or RuntimeError(
+                        "workflow manager cleanup is incomplete"
+                    )
+                elif not (interrupt_candidates == () and shutdown_error is None):
+                    shutdown_error = shutdown_error or RuntimeError(
+                        "workflow shutdown ownership scan was skipped"
+                    )
+            elif ownership.ownership_complete:
+                if interrupt_candidates == ():
+                    pass
+                else:
+
+                    async def interrupt_active_turns() -> None:
+                        if self.workflow_manager is not None:
+                            await self.bridge.interrupt_active_turns(
+                                wait_seconds=min(0.5, self.config.shutdown_grace_seconds),
+                                exclude_turns=ownership.owned_turns,
+                            )
+                        else:
+                            await self.bridge.interrupt_active_turns(
+                                wait_seconds=min(0.5, self.config.shutdown_grace_seconds)
+                            )
+
+                    _, error = await _run_cleanup_stage(
+                        "runtime.interrupt_active_turns",
+                        interrupt_active_turns,
+                        self.config.shutdown_grace_seconds,
+                    )
+                    shutdown_error = shutdown_error or error
             else:
                 log_event(
                     "workflow.shutdown.ownership_unknown",

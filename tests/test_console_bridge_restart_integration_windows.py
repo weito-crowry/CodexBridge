@@ -169,6 +169,11 @@ def _workflow_shutdown_stages(path: Path, process_id: int) -> list[dict[str, obj
         for field in ("run_count", "owned_turn_count", "worker_count"):
             if field in fields:
                 stage[field] = int(fields[field])
+        for field in ("ownership_scan_skipped", "cleanup_complete"):
+            if field in fields:
+                stage[field] = fields[field] == "True"
+        if "scan_status" in fields:
+            stage["scan_status"] = fields["scan_status"]
         if "thread_alive" in fields:
             stage["thread_alive"] = fields["thread_alive"] == "True"
         stages.append(stage)
@@ -588,19 +593,16 @@ def test_windows_real_console_bridge_normal_restart_isolated(
         stages_for_old = _workflow_shutdown_stages(bridge_stderr_log, old_listener_runtime_pid)
         stages_for_new = _workflow_shutdown_stages(bridge_stderr_log, new_listener_runtime_pid)
         for stages in (stages_for_old, stages_for_new):
-            scan_stages = [stage for stage in stages if stage.get("state") == "ownership_scan"]
-            complete_stages = [stage for stage in stages if stage.get("state") == "complete"]
+            skipped_stages = [stage for stage in stages if stage.get("ownership_scan_skipped")]
             assert stages
-            assert all(
-                stage.get("complete") is True and stage.get("timed_out") is False
-                for stage in stages
-            )
-            assert len(scan_stages) == 1 and scan_stages[0].get("complete") is True
-            assert len(complete_stages) == 1 and complete_stages[0].get("complete") is True
-            assert scan_stages[0].get("run_count") == 0
-            assert scan_stages[0].get("owned_turn_count") == 0
-            assert scan_stages[0].get("worker_count") == 0
-            assert isinstance(scan_stages[0].get("thread_alive"), bool)
+            assert all(stage.get("timed_out") is False for stage in stages)
+            assert len(skipped_stages) == 1
+            assert skipped_stages[0].get("state") == "skipped"
+            assert skipped_stages[0].get("scan_status") == "skipped"
+            assert skipped_stages[0].get("complete") is False
+            assert skipped_stages[0].get("cleanup_complete") is True
+            assert not [stage for stage in stages if stage.get("state") == "ownership_scan"]
+            assert not [stage for stage in stages if stage.get("state") == "incomplete"]
         assert "bridge.cleanup.failure state=runtime.workflow_manager" not in stderr_text
 
         remaining_child_states: list[str] = []

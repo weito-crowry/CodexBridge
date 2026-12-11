@@ -15,6 +15,7 @@ _SAFE_FIELDS = {
     "decision",
     "duration",
     "budget_seconds",
+    "cleanup_complete",
     "error_category",
     "error_type",
     "exposed_remote_tool_count",
@@ -32,6 +33,10 @@ _SAFE_FIELDS = {
     "run_count",
     "process_id",
     "reason",
+    "scan_status",
+    "skip_reason",
+    "ownership_scan_skipped",
+    "interrupt_candidate_count",
     "request_id",
     "serialized_schema_bytes",
     "state",
@@ -78,6 +83,8 @@ _SAFE_SHUTDOWN_SCAN_SUBSTAGES = frozenset(
         "unknown",
     }
 )
+_SAFE_SHUTDOWN_SCAN_STATUSES = frozenset({"complete", "incomplete", "skipped"})
+_SAFE_SHUTDOWN_SCAN_SKIP_REASONS = frozenset({"no_interrupt_candidates"})
 _SAFE_REMOTE_OUTCOMES = frozenset(
     {"cancelled", "close_error", "closed", "connected", "failed", "startup_failed", "stopped"}
 )
@@ -121,19 +128,29 @@ def log_event(event: str, **fields: Any) -> None:
             continue
         if key == "outcome" and value not in _SAFE_REMOTE_OUTCOMES:
             continue
+        if key == "scan_status" and value not in _SAFE_SHUTDOWN_SCAN_STATUSES:
+            continue
+        if key == "skip_reason" and value not in _SAFE_SHUTDOWN_SCAN_SKIP_REASONS:
+            continue
         if key == "phase" and value not in _SAFE_SHUTDOWN_SCAN_PHASES:
             continue
         if key == "substage" and value not in _SAFE_SHUTDOWN_SCAN_SUBSTAGES:
             continue
         if key == "reconnect" and not isinstance(value, bool):
             continue
-        if key in {"complete", "thread_alive", "timed_out"} and not isinstance(value, bool):
+        if key in {
+            "complete",
+            "cleanup_complete",
+            "ownership_scan_skipped",
+            "thread_alive",
+            "timed_out",
+        } and not isinstance(value, bool):
             continue
         if key in {"worker_count", "run_count", "owned_turn_count"} and (
             isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2_147_483_647
         ):
             continue
-        if key in {"processed_count", "target_count"} and (
+        if key in {"processed_count", "target_count", "interrupt_candidate_count"} and (
             isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2_147_483_647
         ):
             continue

@@ -885,6 +885,76 @@ async def test_shutdown_scan_keeps_reserved_agent_ownership_after_grace(
     assert 3.0 < time.monotonic() - started < 10.0
 
 
+@pytest.mark.asyncio
+async def test_idle_shutdown_skips_scan_with_nonempty_strict_agent_history(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from codex_bridge.workflows import manager as manager_module
+    from codex_bridge.workflows.agent_contracts import (
+        AgentRequest,
+        DispatchReceipt,
+        PreparedProviderRequest,
+    )
+    from codex_bridge.workflows.agent_ledger import AgentInvocationLedger
+    from codex_bridge.workflows.manager import WorkflowWorkerManager
+
+    with socket.socket() as port_socket:
+        port_socket.bind(("127.0.0.1", 0))
+        port = int(port_socket.getsockname()[1])
+    adapter, run_dir, allowed_roots, context = _reserved_agent_run(
+        tmp_path,
+        [_agent_task("invoke")],
+        port=port,
+    )
+    ledger = AgentInvocationLedger.open_existing(
+        run_dir,
+        adapter.checkpoint_identity,
+        context,
+    )
+    request = AgentRequest(
+        operation="invoke",
+        provider="codex",
+        target="default",
+        target_context=context,
+        session={"mode": "new"},
+        handle=None,
+        options={},
+        prompt="idle shutdown fixture",
+        response={"format": "text"},
+        wait=False,
+        timeout_seconds=None,
+    )
+    prepared = PreparedProviderRequest(request, context)
+    invocation = ledger.prepare_invoke("/do/0/invoke", [], prepared, created_ms=2000)
+    assert ledger.claim_dispatch(invocation.invocation_id, invocation.request_sha256)
+    ledger.save_dispatch_receipt(
+        invocation.invocation_id,
+        DispatchReceipt.accepted(
+            handle={"thread_id": "thread_owned_123", "turn_id": "turn_owned_456"},
+            remote_state="in_progress",
+        ),
+    )
+
+    def fail_if_scanned(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("idle shutdown must not scan persisted strict Agent history")
+
+    monkeypatch.setattr(manager_module, "_run_shutdown_scan_daemon", fail_if_scanned)
+    manager = WorkflowWorkerManager(
+        state_root=run_dir.parent,
+        allowed_roots=tuple(allowed_roots),
+    )
+
+    report = await manager.shutdown(ownership_scan_required=False)
+
+    assert report.ownership_scan_skipped is True
+    assert report.ownership_complete is False
+    assert report.cleanup_complete is True
+    assert report.owned_turns == frozenset()
+
+
 def test_shutdown_agent_ownership_reports_a_missing_v2_reservation_binding(
     tmp_path: Any,
 ) -> None:

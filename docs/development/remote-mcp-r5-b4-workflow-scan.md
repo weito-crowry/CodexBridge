@@ -96,11 +96,63 @@ The full pytest suite was not run. The four previously recorded Console baseline
 outside this change. Tracked-file Ruff check/format, mypy for 205 source files, compileall, and
 `git diff --check` passed.
 
-## Remaining acceptance conditions
+## Latest B4 observation and idle shutdown follow-up
 
-The next B4 normal restart must show the Workflow ownership scan completing within 35 seconds with
-`complete=True`, `thread_alive=False`, and a fully populated final ownership result; normal Bridge
-shutdown must then finish without lifespan failure. Preserve the new phase logs and correlate them
-with the managed PID and endpoint. Do not infer the old process exit code or runtime SHA from the
-prior report. The exact 78.9-second cause, the first 2026-12-04 trigger, cancellation-resistant OS
-operations, and Console-restart-crossing identity persistence remain unresolved.
+The user-reported 2026-12-11 JST restart began shutdown at 12:02:55.482. The old managed process
+(PID `84440`) exited and both endpoints were free at 12:03:32.489. The replacement was PID
+`74536`, with listener PID `73108`; it became ready at 12:03:54.930 and the Tunnel started at
+12:03:55.207. No forced termination or repeated restart request loop was observed. The old exit
+code, exact runtime SHA, and numeric HTTP status for the acknowledged shutdown were not observed.
+No App Server-specific timeout was observed. Native and mounted GitHub MCP calls succeeded before
+and after the restart according to the user-reported acceptance evidence.
+
+That old Bridge did not complete a normal shutdown: its ownership scan used the unchanged 35-second
+allowance and timed out after 35.030 seconds at 16 of 20 history records in `strict_agent_ledger`;
+a late progress record reached 17 of 20 and also timed out. The scan reported
+`worker_count=0`, `run_count=1`, `owned_turn_count=4`, `complete=False`, and
+`thread_alive=True`. Persisted live-run enumeration took 2.887 seconds and active-run handling
+0.014 seconds; historical reservation verification dominated. These counts do not establish
+whether a worker or turn was active. Console recovery was accepted, but normal Bridge shutdown was
+not. The exact reason earlier 12/11 shutdowns took 78.9 seconds and the first 2026-12-04 trigger
+remain unknown.
+
+The idle path now snapshots interrupt candidates directly from the Bridge `StateStore` before
+Workflow manager shutdown. If that snapshot is empty, this Bridge shutdown explicitly skips the
+whole-history ownership scan and sends no interrupt RPC, including for any turn that appears later
+in the shutdown. Worker stop and lifecycle drain still run and must report cleanup success; a
+cleanup failure remains a shutdown failure. The report records `ownership_scan_skipped=True` and
+`ownership_complete=False`, so skipped work is not presented as complete ownership. The ordinary
+no-argument `WorkflowWorkerManager.shutdown()` contract still performs the full scan. A nonempty
+candidate snapshot or snapshot failure uses the existing full scan, ownership exclusion, and
+unknown-ownership interrupt suppression. The scan allowance remains 35 seconds; this change does
+not resolve slow history scans when active interrupt candidates exist.
+
+## Isolated verification of the idle path
+
+The focused Windows-venv run used a short isolated TEMP and isolated APPDATA, LOCALAPPDATA,
+CODEX_HOME, and cache. Related Workflow manager, strict Agent, Bridge StateStore, BridgeRuntime,
+server, and logging suites passed: **158 passed**. This includes a nonempty strict Agent history
+fixture proving explicit idle shutdown does not start the scan daemon, plus regressions for the
+default full-scan path, late turns, snapshot fallback, cleanup failure, and diagnostic allowlisting.
+An initial run with a longer TEMP prefix had one unrelated `WinError 206` while a durable-request
+fixture created a nested directory; rerunning the same group under a short TEMP root passed. An
+attempt to place the idle assertion inside the D6 production fixture failed earlier in its existing
+`_reserve_d6_root` setup; the unmodified base version failed at the same point, so that fixture was
+left unchanged. The new nonempty strict Agent regression uses the existing D2 fixture instead.
+
+The opt-in B3 Windows integration was run once after this change: **1 passed in 33.22 seconds**.
+It exercised the real Popen launcher, PySide Console restart controller, HTTP shutdown, Bridge
+MCP/UI listeners, PID/port observation, and native MCP probe with ephemeral ports and a local App
+Server fixture. Idle Workflow shutdown reported a skipped scan and successful cleanup for each
+Bridge generation; old process exit and port release preceded replacement readiness. Tunnel and
+Codex discovery remained fakes. This was an isolated integration test, not a production restart.
+The final 158-test rerun disabled pytest's cache provider. The earlier B3 invocation did not; the
+repository's ignored `.pytest_cache` may have been updated, and was preserved because its initial
+contents were not known.
+
+Active-candidate shutdown still needs a later B4 observation. For the idle normal-shutdown path,
+acceptance now requires a skipped scan status, successful worker/lifecycle cleanup, no spurious
+`ownership_unknown` or lifespan failure, and successful completion of subsequent cleanup. The
+active-history scan's performance, the exact 78.9-second cause, the first 2026-12-04 trigger,
+cancellation-resistant OS operations, and Console-restart-crossing identity persistence remain
+unresolved.

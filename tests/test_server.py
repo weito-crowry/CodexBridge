@@ -1894,6 +1894,194 @@ async def test_runtime_shutdown_stops_worker_before_interrupting_other_turns(tmp
 
 
 @pytest.mark.asyncio
+async def test_runtime_idle_shutdown_skips_scan_and_never_interrupts_late_turn(tmp_path) -> None:
+    from codex_bridge.bridge import Bridge
+    from codex_bridge.paths import AllowedPathPolicy
+    from codex_bridge.state import StateStore
+    from tests.bridge_test_fakes import FakeAppServer
+
+    calls: list[object] = []
+    app = FakeAppServer()
+    state = StateStore()
+    bridge = Bridge(app, state, AllowedPathPolicy((str(tmp_path),)))
+
+    class StubResource:
+        async def shutdown(self, *_args) -> None:
+            calls.append("shutdown")
+
+    class StubActivityStore:
+        def close_subscriptions(self) -> None:
+            calls.append("close_subscriptions")
+
+    class StubWorkflowManager:
+        async def shutdown(self, *, ownership_scan_required: bool = True):
+            calls.append(("worker_shutdown", ownership_scan_required))
+            assert ownership_scan_required is False
+            state.ensure_turn("late-thread", "late-turn").state = "in_progress"
+            return WorkflowShutdownReport(
+                frozenset(),
+                False,
+                (),
+                cleanup_complete=True,
+                ownership_scan_skipped=True,
+            )
+
+    runtime = server_module.BridgeRuntime(
+        bridge=bridge,
+        app_server=StubResource(),
+        activity_store=StubActivityStore(),
+        config=config(tmp_path),
+        ui_server=StubResource(),
+        workflow_manager=StubWorkflowManager(),
+    )
+
+    await runtime.shutdown()
+
+    assert bridge.interrupt_candidates_snapshot() == (("late-thread", "late-turn"),)
+    assert ("worker_shutdown", False) in calls
+    assert "turn/interrupt" not in app.methods
+    assert calls.index("close_subscriptions") < calls.index(("worker_shutdown", False))
+    assert calls.count("shutdown") == 2
+
+
+@pytest.mark.asyncio
+async def test_runtime_does_not_treat_unexpected_skipped_report_as_full_ownership(tmp_path) -> None:
+    from codex_bridge.bridge import Bridge
+    from codex_bridge.paths import AllowedPathPolicy
+    from codex_bridge.state import StateStore
+    from tests.bridge_test_fakes import FakeAppServer
+
+    app = FakeAppServer()
+    state = StateStore()
+    state.ensure_turn("active-thread", "active-turn").state = "needs_approval"
+    bridge = Bridge(app, state, AllowedPathPolicy((str(tmp_path),)))
+
+    class StubResource:
+        async def shutdown(self, *_args) -> None:
+            return None
+
+    class StubActivityStore:
+        def close_subscriptions(self) -> None:
+            return None
+
+    class StubWorkflowManager:
+        async def shutdown(self, *, ownership_scan_required: bool = True):
+            del ownership_scan_required
+            return WorkflowShutdownReport(
+                frozenset(),
+                False,
+                (),
+                cleanup_complete=True,
+                ownership_scan_skipped=True,
+            )
+
+    runtime = server_module.BridgeRuntime(
+        bridge=bridge,
+        app_server=StubResource(),
+        activity_store=StubActivityStore(),
+        config=config(tmp_path),
+        ui_server=StubResource(),
+        workflow_manager=StubWorkflowManager(),
+    )
+
+    with pytest.raises(RuntimeError, match="workflow shutdown ownership scan was skipped"):
+        await runtime.shutdown()
+
+    assert "turn/interrupt" not in app.methods
+
+
+@pytest.mark.asyncio
+async def test_runtime_idle_skip_preserves_worker_cleanup_failure_and_later_cleanup(
+    tmp_path,
+) -> None:
+    from codex_bridge.bridge import Bridge
+    from codex_bridge.paths import AllowedPathPolicy
+    from codex_bridge.state import StateStore
+    from tests.bridge_test_fakes import FakeAppServer
+
+    calls: list[str] = []
+    app = FakeAppServer()
+    bridge = Bridge(app, StateStore(), AllowedPathPolicy((str(tmp_path),)))
+
+    class StubResource:
+        async def shutdown(self, *_args) -> None:
+            calls.append("shutdown")
+
+    class StubActivityStore:
+        def close_subscriptions(self) -> None:
+            calls.append("activity")
+
+    class StubWorkflowManager:
+        async def shutdown(self, *, ownership_scan_required: bool = True):
+            assert ownership_scan_required is False
+            calls.append("worker_shutdown")
+            return WorkflowShutdownReport(
+                frozenset(),
+                False,
+                ("worker lifecycle sync did not drain",),
+                cleanup_complete=False,
+                ownership_scan_skipped=True,
+            )
+
+    runtime = server_module.BridgeRuntime(
+        bridge=bridge,
+        app_server=StubResource(),
+        activity_store=StubActivityStore(),
+        config=config(tmp_path),
+        ui_server=StubResource(),
+        workflow_manager=StubWorkflowManager(),
+    )
+
+    with pytest.raises(RuntimeError, match="workflow manager cleanup is incomplete"):
+        await runtime.shutdown()
+
+    assert calls == ["activity", "worker_shutdown", "shutdown", "shutdown"]
+    assert "turn/interrupt" not in app.methods
+
+
+@pytest.mark.asyncio
+async def test_runtime_snapshot_failure_falls_back_to_full_ownership_path(tmp_path) -> None:
+    calls: list[str] = []
+
+    class StubBridge:
+        def interrupt_candidates_snapshot(self) -> tuple[tuple[str, str], ...]:
+            raise OSError("snapshot unavailable")
+
+        async def interrupt_active_turns(self, **_kwargs) -> None:
+            calls.append("interrupt")
+
+        async def drain_final_answer_writes(self, *, close: bool = False) -> None:
+            assert close
+
+    class StubResource:
+        async def shutdown(self, *_args) -> None:
+            calls.append("shutdown")
+
+    class StubActivityStore:
+        def close_subscriptions(self) -> None:
+            calls.append("activity")
+
+    class StubWorkflowManager:
+        async def shutdown(self):
+            calls.append("full_scan")
+            return WorkflowShutdownReport(frozenset(), True)
+
+    runtime = server_module.BridgeRuntime(
+        bridge=StubBridge(),
+        app_server=StubResource(),
+        activity_store=StubActivityStore(),
+        config=config(tmp_path),
+        ui_server=StubResource(),
+        workflow_manager=StubWorkflowManager(),
+    )
+
+    await runtime.shutdown()
+
+    assert calls.index("full_scan") < calls.index("interrupt")
+    assert calls.count("shutdown") == 2
+
+
+@pytest.mark.asyncio
 async def test_runtime_shutdown_skips_interrupts_when_workflow_turn_ownership_is_unknown(
     tmp_path,
 ) -> None:

@@ -901,6 +901,10 @@ class Bridge:
         log_event("user_input.resolved", request_id=request_id)
         return self._public_snapshot(pending.thread_id, pending.turn_id)
 
+    def interrupt_candidates_snapshot(self) -> tuple[tuple[str, str], ...]:
+        """Return the StateStore's active-turn candidates without side effects."""
+        return self._state.active_turns()
+
     async def interrupt(self, thread_id: str, turn_id: str) -> dict[str, Any]:
         await self._app_server.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
         self._turn_outcomes.stops.add((thread_id, turn_id))

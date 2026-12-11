@@ -158,6 +158,27 @@ def test_workflow_shutdown_stage_logs_only_bounded_statistics(caplog) -> None:
     assert "C:/private/workflow-state" not in caplog.text
     assert "private turn content" not in caplog.text
     assert "private payload" not in caplog.text
+
+
+def test_workflow_shutdown_scan_skip_logs_only_allowlisted_status(caplog) -> None:
+    caplog.set_level(logging.INFO, logger="codex_bridge")
+
+    log_event(
+        "workflow.shutdown.ownership_scan",
+        scan_status="skipped",
+        ownership_scan_skipped=True,
+        cleanup_complete=True,
+        interrupt_candidate_count=0,
+        skip_reason="no_interrupt_candidates",
+        payload="private payload",
+    )
+
+    assert "scan_status=skipped" in caplog.text
+    assert "ownership_scan_skipped=True" in caplog.text
+    assert "cleanup_complete=True" in caplog.text
+    assert "interrupt_candidate_count=0" in caplog.text
+    assert "skip_reason=no_interrupt_candidates" in caplog.text
+    assert "private payload" not in caplog.text
     assert "private-token" not in caplog.text
 
 

@@ -386,6 +386,22 @@ async def test_interrupt_active_turns_waits_for_terminal_notification(allowed_di
     assert store.snapshot("thread", "turn")["state"] == "interrupted"
 
 
+def test_interrupt_candidates_snapshot_contains_only_active_turn_states(allowed_dir) -> None:
+    bridge, _app, store = make_bridge(allowed_dir)
+    store.ensure_turn("running", "turn").state = "in_progress"
+    store.ensure_turn("approval", "turn").state = "needs_approval"
+    store.ensure_turn("input", "turn").state = "needs_input"
+    store.ensure_turn("completed", "turn").state = "completed"
+    store.ensure_turn("failed", "turn").state = "failed"
+    store.ensure_turn("interrupted", "turn").state = "interrupted"
+
+    assert bridge.interrupt_candidates_snapshot() == (
+        ("running", "turn"),
+        ("approval", "turn"),
+        ("input", "turn"),
+    )
+
+
 @pytest.mark.asyncio
 async def test_interrupt_active_turns_bounds_hung_interrupt_request(allowed_dir) -> None:
     bridge, app, store = make_bridge(allowed_dir)

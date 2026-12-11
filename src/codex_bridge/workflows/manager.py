@@ -111,6 +111,8 @@ class WorkflowShutdownReport:
     owned_turns: frozenset[tuple[str, str]]
     ownership_complete: bool
     errors: tuple[str, ...] = ()
+    cleanup_complete: bool = True
+    ownership_scan_skipped: bool = False
 
 
 @dataclass(slots=True)
@@ -846,17 +848,21 @@ class WorkflowWorkerManager:
     def shutdown_budget_seconds(self) -> float:
         return self._shutdown_budget.total_seconds
 
-    async def shutdown(self) -> WorkflowShutdownReport:
+    async def shutdown(self, *, ownership_scan_required: bool = True) -> WorkflowShutdownReport:
         if self._shutdown_report is not None:
             return self._shutdown_report
         if self._shutdown_task is None:
             self._accepting = False
-            task = asyncio.create_task(self._finish_shutdown_coordinated())
+            task = asyncio.create_task(
+                self._finish_shutdown_coordinated(ownership_scan_required=ownership_scan_required)
+            )
             task.add_done_callback(self._consume_shutdown_task)
             self._shutdown_task = task
         return await asyncio.shield(self._shutdown_task)
 
-    async def _finish_shutdown_coordinated(self) -> WorkflowShutdownReport:
+    async def _finish_shutdown_coordinated(
+        self, *, ownership_scan_required: bool
+    ) -> WorkflowShutdownReport:
         started = time.monotonic()
         deadline = started + self._shutdown_budget.total_seconds
         lock_started = time.monotonic()
@@ -867,7 +873,10 @@ class WorkflowWorkerManager:
             )
         except TimeoutError:
             self._shutdown_report = WorkflowShutdownReport(
-                frozenset(), False, ("workflow lifecycle lock acquisition timed out",)
+                frozenset(),
+                False,
+                ("workflow lifecycle lock acquisition timed out",),
+                cleanup_complete=False,
             )
             _log_shutdown_stage(
                 "lifecycle_lock",
@@ -895,12 +904,16 @@ class WorkflowWorkerManager:
                 records,
                 started_at=started,
                 deadline=deadline,
+                ownership_scan_required=ownership_scan_required,
             )
         except asyncio.CancelledError:
             raise
         except Exception as error:
             self._shutdown_report = WorkflowShutdownReport(
-                frozenset(), False, ("workflow manager shutdown failed",)
+                frozenset(),
+                False,
+                ("workflow manager shutdown failed",),
+                cleanup_complete=False,
             )
             _log_shutdown_stage(
                 "manager",
@@ -930,6 +943,7 @@ class WorkflowWorkerManager:
         *,
         started_at: float,
         deadline: float,
+        ownership_scan_required: bool,
     ) -> WorkflowShutdownReport:
         budget = self._shutdown_budget
         pre_scan_deadline = started_at + budget.pre_scan_seconds
@@ -1127,6 +1141,11 @@ class WorkflowWorkerManager:
             worker_count=len(self._lifecycle_sync_tasks),
         )
 
+        if not lifecycle_sync_drained:
+            worker_errors.append("worker lifecycle sync did not drain")
+        if lifecycle_event_failures:
+            worker_errors.append("workflow lifecycle event persistence failed")
+
         snapshot = _ShutdownOwnershipSnapshot(
             state_root=self.state_root,
             allowed_roots=self.allowed_roots,
@@ -1135,74 +1154,103 @@ class WorkflowWorkerManager:
             lifecycle_sync_drained=lifecycle_sync_drained,
         )
         scan_started = time.monotonic()
-        scan_deadline = deadline - budget.margin_seconds
-        scan_timeout = min(
-            budget.ownership_scan_wait_seconds,
-            max(0.0, scan_deadline - scan_started),
-        )
-        if scan_timeout <= 0:
-            scan_errors = list(worker_errors)
-            if not lifecycle_sync_drained:
-                scan_errors.append("worker lifecycle sync did not drain")
-            scan_errors.append("persisted workflow ownership scan timed out")
-            run_count = 0
+        if not ownership_scan_required:
+            run_count = None
             report = WorkflowShutdownReport(
                 frozenset(),
                 False,
-                tuple(dict.fromkeys(scan_errors)),
+                tuple(dict.fromkeys(worker_errors)),
+                cleanup_complete=not worker_errors,
+                ownership_scan_skipped=True,
             )
-            scan_timed_out = True
+            scan_timed_out = False
             scan_thread_alive = False
-            scan_progress = _ShutdownScanProgressSnapshot(
-                phase="unknown",
-                substage="unknown",
-                phase_duration_seconds=0.0,
-                phase_budget_seconds=0.0,
-                target_count=None,
-                processed_count=0,
-            )
         else:
-            (
-                report,
-                scan_timed_out,
-                scan_thread_alive,
-                run_count,
-                scan_progress,
-            ) = await _run_shutdown_scan_daemon(snapshot, timeout=scan_timeout)
-        _log_shutdown_stage(
-            "ownership_scan",
-            duration=time.monotonic() - scan_started,
-            budget_seconds=scan_timeout,
-            complete=report.ownership_complete,
-            timed_out=scan_timed_out,
-            worker_count=len(running),
-            run_count=run_count,
-            owned_turn_count=len(report.owned_turns),
-            thread_alive=scan_thread_alive,
-            phase=scan_progress.phase,
-            substage=scan_progress.substage,
-            processed_count=scan_progress.processed_count,
-            target_count=scan_progress.target_count,
-            progress_duration=scan_progress.phase_duration_seconds,
-            error_category=(
-                "TimeoutError"
-                if scan_timed_out
-                else "WorkflowOwnershipIncomplete"
-                if not report.ownership_complete
-                else None
-            ),
-        )
-        if lifecycle_event_failures:
-            worker_errors.append("workflow lifecycle event persistence failed")
-        if worker_errors:
+            scan_deadline = deadline - budget.margin_seconds
+            scan_timeout = min(
+                budget.ownership_scan_wait_seconds,
+                max(0.0, scan_deadline - scan_started),
+            )
+            if scan_timeout <= 0:
+                scan_errors = list(worker_errors)
+                if not lifecycle_sync_drained:
+                    scan_errors.append("worker lifecycle sync did not drain")
+                scan_errors.append("persisted workflow ownership scan timed out")
+                run_count = 0
+                report = WorkflowShutdownReport(
+                    frozenset(),
+                    False,
+                    tuple(dict.fromkeys(scan_errors)),
+                )
+                scan_timed_out = True
+                scan_thread_alive = False
+                scan_progress = _ShutdownScanProgressSnapshot(
+                    phase="unknown",
+                    substage="unknown",
+                    phase_duration_seconds=0.0,
+                    phase_budget_seconds=0.0,
+                    target_count=None,
+                    processed_count=0,
+                )
+            else:
+                (
+                    report,
+                    scan_timed_out,
+                    scan_thread_alive,
+                    run_count,
+                    scan_progress,
+                ) = await _run_shutdown_scan_daemon(snapshot, timeout=scan_timeout)
+            _log_shutdown_stage(
+                "ownership_scan",
+                duration=time.monotonic() - scan_started,
+                budget_seconds=scan_timeout,
+                complete=report.ownership_complete,
+                timed_out=scan_timed_out,
+                worker_count=len(running),
+                run_count=run_count,
+                owned_turn_count=len(report.owned_turns),
+                thread_alive=scan_thread_alive,
+                phase=scan_progress.phase,
+                substage=scan_progress.substage,
+                processed_count=scan_progress.processed_count,
+                target_count=scan_progress.target_count,
+                progress_duration=scan_progress.phase_duration_seconds,
+                error_category=(
+                    "TimeoutError"
+                    if scan_timed_out
+                    else "WorkflowOwnershipIncomplete"
+                    if not report.ownership_complete
+                    else None
+                ),
+                ownership_scan_skipped=False,
+                scan_status="complete" if report.ownership_complete else "incomplete",
+            )
+        cleanup_complete = not worker_errors
+        if ownership_scan_required:
             report = WorkflowShutdownReport(
                 report.owned_turns,
-                False,
+                report.ownership_complete and cleanup_complete,
                 tuple(dict.fromkeys((*report.errors, *worker_errors))),
+                cleanup_complete=cleanup_complete,
+            )
+        else:
+            report = WorkflowShutdownReport(
+                frozenset(),
+                False,
+                tuple(dict.fromkeys(worker_errors)),
+                cleanup_complete=cleanup_complete,
+                ownership_scan_skipped=True,
             )
         self._shutdown_report = report
+        final_state = (
+            "complete"
+            if report.ownership_complete
+            else "skipped"
+            if report.ownership_scan_skipped and report.cleanup_complete
+            else "incomplete"
+        )
         _log_shutdown_stage(
-            "complete" if report.ownership_complete else "incomplete",
+            final_state,
             duration=time.monotonic() - started_at,
             budget_seconds=self._shutdown_budget.total_seconds,
             complete=report.ownership_complete,
@@ -1210,7 +1258,22 @@ class WorkflowWorkerManager:
             worker_count=len(running),
             run_count=run_count,
             owned_turn_count=len(report.owned_turns),
-            error_category="WorkflowShutdownIncomplete" if not report.ownership_complete else None,
+            error_category=(
+                "WorkflowShutdownIncomplete"
+                if not report.ownership_complete and not report.ownership_scan_skipped
+                else "WorkflowCleanupIncomplete"
+                if not report.cleanup_complete
+                else None
+            ),
+            ownership_scan_skipped=report.ownership_scan_skipped,
+            cleanup_complete=report.cleanup_complete,
+            scan_status=(
+                "skipped"
+                if report.ownership_scan_skipped
+                else "complete"
+                if report.ownership_complete
+                else "incomplete"
+            ),
         )
         return report
 
@@ -1407,6 +1470,9 @@ def _log_shutdown_stage(
     processed_count: int | None = None,
     target_count: int | None = None,
     progress_duration: float | None = None,
+    ownership_scan_skipped: bool | None = None,
+    cleanup_complete: bool | None = None,
+    scan_status: str | None = None,
 ) -> None:
     log_event(
         "workflow.manager.shutdown.stage",
@@ -1425,6 +1491,9 @@ def _log_shutdown_stage(
         processed_count=processed_count,
         target_count=target_count,
         progress_duration=progress_duration,
+        ownership_scan_skipped=ownership_scan_skipped,
+        cleanup_complete=cleanup_complete,
+        scan_status=scan_status,
         process_id=os.getpid(),
     )
 

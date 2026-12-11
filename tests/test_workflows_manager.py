@@ -747,6 +747,73 @@ async def test_shutdown_scan_timeout_keeps_loop_live_and_discards_late_result(
 
 
 @pytest.mark.asyncio
+async def test_shutdown_can_skip_ownership_scan_without_claiming_full_ownership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    import codex_bridge.workflows.manager as manager_module
+
+    caplog.set_level(logging.INFO, logger="codex_bridge")
+    manager = WorkflowWorkerManager(state_root=tmp_path / "state")
+    run_dir = manager.create_run_directory()
+    _write_manifest(run_dir, live=True)
+    scan_calls = 0
+
+    async def unexpected_scan(*_args: object, **_kwargs: object) -> None:
+        nonlocal scan_calls
+        scan_calls += 1
+        raise AssertionError("ownership scan must be skipped for an explicit idle shutdown")
+
+    monkeypatch.setattr(manager_module, "_run_shutdown_scan_daemon", unexpected_scan)
+
+    report = await manager.shutdown(ownership_scan_required=False)
+
+    assert scan_calls == 0
+    assert report.ownership_scan_skipped is True
+    assert report.ownership_complete is False
+    assert report.cleanup_complete is True
+    assert report.errors == ()
+    assert await manager.shutdown() is report
+    assert report.ownership_scan_skipped is True
+    assert "state=skipped" in caplog.text
+    assert "ownership_scan_skipped=True" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_skipped_ownership_scan_still_reports_lifecycle_drain_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import codex_bridge.workflows.manager as manager_module
+
+    manager = WorkflowWorkerManager(state_root=tmp_path / "state")
+    scan_calls = 0
+
+    async def unexpected_scan(*_args: object, **_kwargs: object) -> None:
+        nonlocal scan_calls
+        scan_calls += 1
+        raise AssertionError("ownership scan must remain skipped")
+
+    async def failed_drain(*, deadline: float) -> bool:
+        del deadline
+        return False
+
+    monkeypatch.setattr(manager_module, "_run_shutdown_scan_daemon", unexpected_scan)
+    monkeypatch.setattr(manager, "_drain_lifecycle_sync_tasks", failed_drain)
+
+    report = await manager.shutdown(ownership_scan_required=False)
+
+    assert scan_calls == 0
+    assert report.ownership_scan_skipped is True
+    assert report.ownership_complete is False
+    assert report.cleanup_complete is False
+    assert "worker lifecycle sync did not drain" in report.errors
+
+
+@pytest.mark.asyncio
 async def test_shutdown_scan_can_finish_after_grace_without_marking_ownership_unknown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
