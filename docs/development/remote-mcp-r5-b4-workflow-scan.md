@@ -150,9 +150,56 @@ The final 158-test rerun disabled pytest's cache provider. The earlier B3 invoca
 repository's ignored `.pytest_cache` may have been updated, and was preserved because its initial
 contents were not known.
 
-Active-candidate shutdown still needs a later B4 observation. For the idle normal-shutdown path,
-acceptance now requires a skipped scan status, successful worker/lifecycle cleanup, no spurious
-`ownership_unknown` or lifespan failure, and successful completion of subsequent cleanup. The
-active-history scan's performance, the exact 78.9-second cause, the first 2026-12-04 trigger,
-cancellation-resistant OS operations, and Console-restart-crossing identity persistence remain
-unresolved.
+## Final idle production acceptance
+
+**PASS: the 2026-12-11 14:19 JST ordinary idle restart completed successfully.** The observed
+sequence was:
+
+| Event | JST |
+| --- | --- |
+| Shutdown acknowledgement / stop confirmation began | 14:19:07.008 |
+| Old managed process exited; both endpoints free | 14:19:07.724 |
+| Replacement launch requested | 14:19:07.808 |
+| Replacement Bridge ready | 14:19:26.743 |
+| Console late-ready observation | 14:19:26.857 |
+| Tunnel started | 14:19:27.249 |
+
+Stop confirmation took 0.716 seconds; shutdown start to Tunnel start took 20.241 seconds. The
+replacement logged a readiness soft timeout before its later ready observation. No forced
+termination or repeated restart request was recorded.
+
+The old managed PID was `19364`, with recorded creation time `134414399154582513`; its Bridge
+lifespan PID was `32684`. The replacement managed PID was `66380`, with recorded creation time
+`134414399477420839`; its listener PID was `89732`. The old listener PID and old process exit code
+were not recorded. A read-only OS check after restart showed PID `89732` listening on both
+`127.0.0.1:18000` and `127.0.0.1:18001`. The numeric HTTP status was not logged, although Bridge
+shutdown acceptance and Console's `control_shutdown_acknowledged` state were recorded. The running
+runtime build SHA was not independently established from logs.
+
+For old Bridge lifespan PID `32684`, the logs showed `interrupt_candidate_count=0`;
+`scan_status=skipped`, `ownership_scan_skipped=True`, and `cleanup_complete=True`; manager final
+state `skipped`, `ownership_complete=False`, `complete=False`, `timed_out=False`; and successful
+worker and lifecycle drain stages. No ownership scan ran. There was no `ownership_unknown`,
+`WorkflowShutdownIncomplete`, cleanup failure, lifespan failure, or App Server-specific timeout
+for this generation. Bridge shutdown completed and lifespan ended normally. The separately
+reported ChatGPT observation
+confirmed native `git_status`, mounted GitHub `get_commit` for this checkout, `running_only=0`,
+and external execution ready at `2026-12-11T05:19:48.089102Z` (14:19:48.089 JST). No production
+fault injection was performed.
+
+Compared with the separate 12:02:55.482 attempt, whose stop confirmation took 37.007 seconds, the
+14:19 attempt took 0.716 seconds (98.1% lower). This compares two distinct attempts and is not a
+general performance guarantee.
+
+The same log window also contains earlier failures from other generations: PID `73108` had a
+35.023-second ownership scan timeout at 16/20 records, and another Console generation had a
+control-request failure followed by grace expiry with listener PID `86200`. Those failures remain
+part of the incident history and are not attributed to the successful 14:19 generation.
+
+R5-B4 idle normal restart is accepted. Active-candidate shutdown and full-history scan performance
+remain outside this acceptance and are tracked in [Issue #251](https://github.com/weito-crowry/CodexBridge/issues/251).
+The 2026-12-04 initial trigger, the exact earlier 78.9-second cause, Console-restart-crossing
+identity persistence, and cancellation-resistant OS operations remain unresolved. Full pytest was
+not run; the known four Console failures and D6 fixture failure reproduced at base remain unchanged.
+No isolated end-to-end fixture chaining an R2 lifespan failure into R3 Console recovery was run;
+B3's local App Server fixture and fake Tunnel/Codex discovery limits remain as recorded above.

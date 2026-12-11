@@ -9,9 +9,10 @@
 | R2 | Lifespan failure requests outer Uvicorn exit before cleanup; cleanup stages are independently bounded and attempted, with errors and timeout categories logged. Real Uvicorn port-0 tests verify listener release after failure. | A cancellation-resistant OS operation or task may still require an external process supervisor to guarantee termination. |
 | R3 | Console waits for the managed process and configured listeners, retries launch conflicts finitely, and can terminate only an identity-verified managed process after grace. Windows child-process/ephemeral-listener tests cover the launcher/listener PID split. | Managed identity is session-local. Console restart persistence is not implemented; an unowned/unknown port remains a visible conflict for manual recovery. |
 | R4 | Existing structured events now expose the fields needed to join owner, lifespan, cleanup, and Console recovery observations. | There is no single incident ID shared across the Bridge and Console log files; use process identity and timestamps. |
-| R5-B1 | The Console receives the detached Bridge PID directly from `subprocess.Popen`; UI readiness now follows the shared Bridge lifecycle, and stop/restart callbacks retain one pending generation through shutdown confirmation. | B3 verifies the isolated normal restart. The 78.9-second Workflow shutdown wait remains unattributed; live acceptance is B4. |
-| R5-B2 | Workflow Manager and Bridge/Console shutdown budgets now share one derived manager allowance; persisted ownership verification runs in one read-only daemon scan with a finite wait and incomplete ownership blocks interrupts. The related isolated set passed 498 tests with one Windows permission skip. | B3 verifies idle ownership scan and normal shutdown/relaunch; non-empty ownership and SQLite-lock behavior remain separate B2 tests. The 2026-12-11 78.9-second cause remains unconfirmed. |
+| R5-B1 | The Console receives the detached Bridge PID directly from `subprocess.Popen`; UI readiness now follows the shared Bridge lifecycle, and stop/restart callbacks retain one pending generation through shutdown confirmation. | B3 verifies the isolated normal restart; B4 later accepted the live idle path. The 78.9-second Workflow shutdown wait remains unattributed. |
+| R5-B2 | Workflow Manager and Bridge/Console shutdown budgets now share one derived manager allowance; persisted ownership verification runs in one read-only daemon scan with a finite wait and incomplete ownership blocks interrupts. The related isolated set passed 498 tests with one Windows permission skip. | B3 verified the earlier idle full-scan path; B4 later accepted the idle skip path. Non-empty ownership and SQLite-lock behavior remain separate B2 tests. The 2026-12-11 78.9-second cause remains unconfirmed. |
 | R5-B3 | An opt-in Windows integration test passed with real Popen launch, PySide MainWindow/ApiClient, MCP and UI Uvicorn listeners, Workflow Manager, OS PID/port observation, a local JSON-RPC App Server child, and native MCP reads before and after a Console restart. | Live production restart and actual Codex App Server shutdown are not run in the accepted fixture. Active/non-empty workflow ownership is not part of the idle end-to-end run; Console restart identity persistence and the historical 78.9-second cause remain unresolved. |
+| R5-B4 idle | The 2026-12-11 14:19 JST ordinary production restart passed: an empty StateStore interrupt-candidate snapshot skipped ownership scan and interrupts; worker/lifecycle cleanup, old process exit, both-port release, replacement readiness, Tunnel, and MCP recovery were observed. See the [B4 log closeout](remote-mcp-r5-b4-workflow-scan.md). | Active-candidate full-scan performance is tracked in [Issue #251](https://github.com/weito-crowry/CodexBridge/issues/251). Runtime build SHA, old exit code, old listener PID, and numeric HTTP status were not observed. Earlier distinct failures remain recorded. |
 
 The 2026-12-04 chain is not claimed as fully proven. Its first trigger and whether shutdown was
 explicit remain unknown. The isolated R0 reproduction establishes one credible failure path, and
@@ -69,7 +70,7 @@ The R1 real SDK reconnect, R2 real Uvicorn port-0 supervision, and R3 native Win
 recovery are separate hermetic fixtures included in these runs. No single test chains an R2
 lifespan failure directly into R3 Console recovery; no oversized composition fixture was added.
 
-## R5-B4 live dogfood handoff
+## R5-B4 live dogfood history and closeout
 
 The first ordinary R5-B restart attempt failed before B1: the Console reported the Bridge connected and
 App Server ready, then timed out waiting for stop; the UI continued to show restart-in-progress. The
@@ -81,21 +82,11 @@ restart or fault injection was performed during B1.
 
 R5-B1 fixes the confirmed PID and lifecycle-state causes, B2 aligns shutdown budgets, and B3 passes
 the isolated real-process restart described in the [B3 record](remote-mcp-r5-b3-isolated-restart.md).
-The exact historical Workflow-manager wait remains unknown. After ChatGPT review and user
-coordination, perform one normal live acceptance without fault injection:
-
-1. Start the Bridge and Console normally; verify health and one native MCP operation.
-2. Perform a read-only GitHub MCP operation. Do not expose PAT or request contents in diagnostic
-   output.
-3. Use the ordinary Console restart path and verify that the managed process exits, configured
-   endpoints are released, and Console starts the new process.
-4. Review sanitized Bridge and Console logs. Correlate by Bridge PID, process creation time,
-   launch generation, configured endpoints, timestamps, and the local MCP owner/connection
-   generations.
-5. Do not inject a deliberate fault into production. The half-dead lifecycle fault has isolated
-   regression coverage; B4 checks ordinary operation and log quality only.
-
-R5-B4 live restart is pending. R5-A and B3 are isolated acceptance, not live-runtime acceptance.
+The R5-B4 ordinary idle production restart is now accepted; the timestamped evidence and remaining
+limits are in the [B4 log closeout](remote-mcp-r5-b4-workflow-scan.md). The same log window contains
+earlier failed generations, which remain distinct from the accepted 14:19 restart. R5-A and B3
+remain isolated acceptance only; R5-B4 is the live idle-path acceptance. Active-candidate full-scan
+performance is tracked separately in [Issue #251](https://github.com/weito-crowry/CodexBridge/issues/251).
 See [R5-B1 Console PID and stop lifecycle](remote-mcp-r5-b1-console-pid-lifecycle.md) for the
 reported PID/lifecycle failure sequence, and [R5-B2 Workflow shutdown](remote-mcp-r5-b2-workflow-shutdown.md)
 for the budget and ownership-scan contract.
