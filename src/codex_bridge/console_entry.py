@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import signal
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TextIO, cast
 
+from .console.common import ConsoleApplication
 from .console.config import ConsoleConfig, ConsoleConfigurationError
 from .runtime_mode import INTERNAL_RUNTIME_FLAG, WORKFLOW_WORKER_FLAG
 
@@ -96,6 +96,12 @@ def _load_gui() -> tuple[type[Any], type[Any]]:
     return QApplication, MainWindow
 
 
+def _load_api_client_factory() -> Callable[[str, Any], Any]:
+    from .console.api_client import ApiClient
+
+    return ApiClient
+
+
 def _load_application_icon() -> Any:
     from PySide6.QtGui import QIcon
 
@@ -146,22 +152,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             explicit_tunnel_profile=args.tunnel_profile,
         )
         QApplication, MainWindow = _load_gui()
+        api_client_factory = _load_api_client_factory()
     except (ConsoleConfigurationError, ConsoleDependencyError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
     _set_windows_app_user_model_id()
-    application = QApplication([sys.argv[0]])
-    application.setStyle("Fusion")
-    application.setWindowIcon(_load_application_icon())
-    window = MainWindow(config, enable_external_thread_monitor=False)
-    window.show()
-    previous_sigint = signal.getsignal(signal.SIGINT)
-    signal.signal(signal.SIGINT, lambda *_args: window.request_sigint())
-    try:
-        return int(application.exec())
-    finally:
-        signal.signal(signal.SIGINT, previous_sigint)
+    application = ConsoleApplication(
+        config,
+        application_factory=QApplication,
+        main_window_factory=MainWindow,
+        api_client_factory=api_client_factory,
+        icon_factory=_load_application_icon,
+    )
+    return application.run()
 
 
 if __name__ == "__main__":

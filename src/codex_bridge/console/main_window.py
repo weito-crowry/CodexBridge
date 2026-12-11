@@ -255,7 +255,7 @@ class MainWindow(QMainWindow):
             default_usage_history_path() if usage_history_path is None else usage_history_path
         )
         self._usage_history_window: UsageHistoryWindow | None = None
-        self._client = api_client or ApiClient(config.base_url, self)
+        self._client = api_client if api_client is not None else ApiClient(config.base_url, self)
         self._codex_probe = codex_probe if codex_probe is not None else self._new_codex_probe()
         self._codex_update_probe = (
             codex_update_probe if codex_update_probe is not None else CodexUpdateProbe(parent=self)
