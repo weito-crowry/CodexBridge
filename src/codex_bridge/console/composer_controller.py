@@ -3,14 +3,12 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 from urllib.parse import quote
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, Qt, QTimer
-from PySide6.QtWidgets import QMessageBox, QTreeWidget, QTreeWidgetItem
+from PySide6.QtCore import QObject, QTimer, Signal
 
-from .composer_widget import ComposerWidget
 from .history_metadata import (
     HistoryAccessSummary,
     HistoryModelSummary,
@@ -21,7 +19,6 @@ from .i18n import tr
 
 if TYPE_CHECKING:
     from .api_client import ApiClient
-    from .main_window import MainWindow
 
 _ACTIVE_STATES = frozenset({"in_progress", "needs_approval", "needs_input"})
 _TERMINAL_STATES = frozenset({"completed", "interrupted", "failed"})
@@ -33,6 +30,60 @@ class DraftOptions:
     model: str | None = None
     effort: str | None = None
     access: str = "inherit"
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionContext:
+    thread_id: str | None
+    generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class ControlContext:
+    available: bool
+    token: str | None
+    generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class ComposerModelOption:
+    label: str
+    model_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ComposerReadonlyMetadata:
+    model: str | None
+    effort: str | None
+    access: str | None
+    model_tooltip: str | None = None
+    effort_tooltip: str | None = None
+    access_tooltip: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ComposerState:
+    draft_key: str
+    is_new_draft: bool
+    thread_id: str | None
+    target: str
+    prompt: str
+    attachments: tuple[str, ...]
+    allowed_cwds: tuple[str, ...]
+    cwd: str | None
+    model_options: tuple[ComposerModelOption, ...]
+    model: str | None
+    effort_options: tuple[str, ...]
+    effort: str | None
+    access: str
+    readonly_metadata: ComposerReadonlyMetadata
+    capabilities_available: bool
+    control_available: bool
+    status: str
+    status_is_error: bool
+    send_enabled: bool
+    stop_visible: bool
+    stop_enabled: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,25 +126,36 @@ class ThreadMetadataSnapshot:
 
 
 class ComposerController(QObject):
-    """Owns per-thread drafts and the authenticated Composer operations."""
+    """Owns Composer drafts, state, and authenticated operations without a view."""
+
+    state_changed = Signal(object)
 
     def __init__(
         self,
-        window: MainWindow,
-        widget: ComposerWidget,
         api_client: ApiClient,
         *,
         allowed_roots: Sequence[str] = (),
+        selection_context: Callable[[], SelectionContext],
+        control_context: Callable[[], ControlContext],
+        thread_lookup: Callable[[str], Mapping[str, object] | None],
+        refresh_threads: Callable[[], None],
+        refresh_selected_status: Callable[[], None],
+        request_thread_selection: Callable[[str], bool],
         full_access_confirmation: Callable[[], bool] | None = None,
         activity_is_current: Callable[[int, object], bool] | None = None,
+        parent: QObject | None = None,
     ) -> None:
-        super().__init__(widget)
-        self._window = window
-        self._widget = widget
+        super().__init__(parent)
         self._client = api_client
+        self._selection_context = selection_context
+        self._control_context = control_context
+        self._thread_lookup_callback = thread_lookup
+        self._refresh_threads_callback = refresh_threads
+        self._refresh_selected_status_callback = refresh_selected_status
+        self._request_thread_selection = request_thread_selection
         self._activity_is_current = activity_is_current
         self._allowed_roots = tuple(allowed_roots)
-        self._confirm_full_access = full_access_confirmation or self._ask_full_access
+        self._confirm_full_access = full_access_confirmation or (lambda: False)
         self._drafts: dict[str, str] = {"new:unselected": ""}
         self._draft_attachments: dict[str, tuple[str, ...]] = {"new:unselected": ()}
         self._draft_options: dict[str, DraftOptions] = {}
@@ -124,25 +186,18 @@ class ComposerController(QObject):
         self._status_request_sequence = 0
         self._stop_waiting_for_status: tuple[str, str] | None = None
         self._stop_target: tuple[str, str] | None = None
+        self._stop_target_selection: SelectionContext | None = None
         self._current_state: tuple[str | None, str | None, bool] | None = None
         self._pending_create_selection: tuple[str, str] | None = None
         self._pending_create_notice_shown = False
         self._status_messages: dict[str, tuple[str, bool]] = {}
-
-        widget.input.textChanged.connect(self._on_prompt_changed)
-        widget.attachments_changed.connect(self._on_attachments_changed)
-        widget.attachment_notice.connect(self._on_attachment_notice)
-        widget.send_requested.connect(self.send)
-        widget.stop_requested.connect(self.stop)
-        widget.new_thread_requested.connect(self._start_new_thread_from_selection)
-        widget.cwd_changed.connect(self._change_cwd)
-        widget.model_changed.connect(self._change_model)
-        widget.effort_changed.connect(self._change_effort)
-        widget.access_changed.connect(self._change_access)
-        window.thread_pane.thread_selected.connect(self.select_thread)
+        self._last_published_state: ComposerState | None = None
         self._connect_api_signals()
-        self._render()
-        self._update_controls()
+        self._publish_state()
+
+    @property
+    def state(self) -> ComposerState:
+        return self._build_state()
 
     @property
     def control_available(self) -> bool:
@@ -164,13 +219,20 @@ class ComposerController(QObject):
         can_call_control = callable(getattr(self._client, "get_control_json", None)) and callable(
             getattr(self._client, "post_control_json", None)
         )
-        token = getattr(self._window, "_control_token", None)
-        available = bool(available and can_call_control and isinstance(token, str) and token)
+        context = self._control_context()
+        available = bool(
+            available
+            and context.available
+            and can_call_control
+            and isinstance(context.token, str)
+            and context.token
+        )
         if available == self._control_available:
-            self._update_controls()
+            self._publish_state()
             return
         self._control_available = available
         self._stop_target = None
+        self._stop_target_selection = None
         self._stop_waiting_for_status = None
         if available:
             self._request_capabilities()
@@ -178,21 +240,19 @@ class ComposerController(QObject):
             self._capabilities_available = False
             self._capabilities_key = None
             self._models.clear()
-        self._render()
-        self._update_controls()
+        self._publish_state()
 
     def sync_bridge_ownership(self) -> None:
-        self.set_control_available(self._window._bridge_control_allowed())
+        self.set_control_available(self._control_context().available)
 
     def select_thread(self, thread_id: str | None) -> None:
-        self._save_visible_draft()
         self._pending_create_selection = None
         self._pending_create_notice_shown = False
         self._current_thread_id = thread_id
-        generation = getattr(self._window, "_selection_generation", None)
+        selection = self._selection_context()
         self._metadata_selection = (
-            (thread_id, generation)
-            if isinstance(thread_id, str) and isinstance(generation, int)
+            (thread_id, selection.generation)
+            if isinstance(thread_id, str) and selection.thread_id == thread_id
             else None
         )
         self._active_thread_metadata = None
@@ -205,11 +265,11 @@ class ComposerController(QObject):
         self._draft_attachments.setdefault(self._current_draft_key, ())
         self._current_state = None
         self._stop_target = None
+        self._stop_target_selection = None
         self._stop_waiting_for_status = None
         if thread_id is not None:
             self._thread_states.pop(thread_id, None)
-        self._render()
-        self._update_controls()
+        self._publish_state()
 
     def apply_history_model_metadata(
         self,
@@ -233,20 +293,18 @@ class ComposerController(QObject):
             and status.selection_generation == selection_generation
             and status.state == "not_loaded"
         ):
-            self._render()
+            self._publish_state()
 
     def _is_current_metadata_selection(self, thread_id: str, generation: int) -> bool:
         return (
             not self._is_new_draft
             and self._current_thread_id == thread_id
             and self._metadata_selection == (thread_id, generation)
-            and getattr(self._window, "_selected_thread_id", None) == thread_id
-            and getattr(self._window, "_selection_generation", None) == generation
+            and self._selection_context() == SelectionContext(thread_id, generation)
         )
 
     def open_new_thread_draft(self, cwd: str | None) -> None:
         """Open a local draft; no API request is made until the first Send."""
-        self._save_visible_draft()
         self._pending_create_selection = None
         self._pending_create_notice_shown = False
         self._current_thread_id = None
@@ -254,25 +312,25 @@ class ComposerController(QObject):
         self._history_access_summary = None
         self._is_new_draft = True
         candidate = cwd if isinstance(cwd, str) and cwd.strip() else None
-        self._current_cwd = candidate
-        self._current_draft_key = self._new_draft_key(candidate)
+        draft_key = self._new_draft_key(candidate)
+        self._current_cwd = self._draft_cwds.get(draft_key, candidate)
+        self._current_draft_key = draft_key
         self._drafts.setdefault(self._current_draft_key, "")
         self._draft_attachments.setdefault(self._current_draft_key, ())
         self._draft_options.setdefault(self._current_draft_key, DraftOptions())
-        self._draft_cwds[self._current_draft_key] = candidate
+        self._draft_cwds.setdefault(self._current_draft_key, candidate)
         self._current_state = None
         self._stop_target = None
-        self._render()
-        self._update_controls()
+        self._stop_target_selection = None
+        self._publish_state()
 
-    def _start_new_thread_from_selection(self) -> None:
+    def start_new_thread_from_selection(self) -> None:
         if self._is_new_draft:
             self.open_new_thread_draft(self._current_cwd)
             return
         cwd: str | None = None
-        thread_id = getattr(self._window, "_selected_thread_id", None)
-        pane = self._window.thread_pane
-        thread = pane._thread_for_id(thread_id) if isinstance(thread_id, str) else None
+        thread_id = self._selection_context().thread_id
+        thread = self._thread_for_id(thread_id)
         raw_cwd = thread.get("cwd") if isinstance(thread, Mapping) else None
         if isinstance(raw_cwd, str) and os.path.isabs(raw_cwd) and os.path.isdir(raw_cwd):
             cwd = raw_cwd
@@ -286,40 +344,41 @@ class ComposerController(QObject):
         canonical = os.path.normcase(canonical)
         return f"new:{canonical}"
 
-    def _save_visible_draft(self) -> None:
-        if hasattr(self, "_current_draft_key"):
-            self._drafts[self._current_draft_key] = self._widget.prompt_text
-            self._draft_attachments[self._current_draft_key] = self._widget.attachments
+    def update_prompt(self, prompt: str) -> None:
+        if self._drafts.get(self._current_draft_key) == prompt:
+            return
+        self._drafts[self._current_draft_key] = prompt
+        self._publish_state()
 
-    def _on_prompt_changed(self) -> None:
-        self._save_visible_draft()
-        self._update_controls()
+    def update_attachments(self, paths: Sequence[str]) -> None:
+        attachments = tuple(paths)
+        if self._draft_attachments.get(self._current_draft_key, ()) == attachments:
+            return
+        self._draft_attachments[self._current_draft_key] = attachments
+        self._publish_state()
 
-    def _on_attachments_changed(self, _paths: object) -> None:
-        self._save_visible_draft()
-        self._update_controls()
-
-    def _on_attachment_notice(self, message: str) -> None:
+    def report_attachment_notice(self, message: str) -> None:
         self._set_status(message, error=True)
 
-    def _change_cwd(self, value: str) -> None:
+    def change_cwd(self, value: str) -> None:
         if not self._is_new_draft:
             return
-        self._save_visible_draft()
-        self._current_cwd = value if value.strip() else None
-        self._current_draft_key = self._new_draft_key(self._current_cwd)
+        cwd = value if value.strip() else None
+        self._draft_cwds[self._current_draft_key] = self._current_cwd
+        self._current_draft_key = self._new_draft_key(cwd)
+        self._current_cwd = self._draft_cwds.get(self._current_draft_key, cwd)
         self._drafts.setdefault(self._current_draft_key, "")
         self._draft_attachments.setdefault(self._current_draft_key, ())
         self._draft_options.setdefault(self._current_draft_key, DraftOptions())
-        self._draft_cwds[self._current_draft_key] = self._current_cwd
-        self._render()
-        self._update_controls()
+        self._draft_cwds.setdefault(self._current_draft_key, self._current_cwd)
+        self._publish_state()
 
-    def _change_model(self) -> None:
+    def select_model(self, model: str | None) -> None:
         if not self._is_new_draft:
             return
+        if model is not None and model not in self._models:
+            return
         options = self._draft_options.get(self._current_draft_key, DraftOptions())
-        model = self._widget.selected_model
         effort = options.effort
         if model is None:
             effort = None
@@ -332,51 +391,56 @@ class ComposerController(QObject):
         self._draft_options[self._current_draft_key] = DraftOptions(
             model=model, effort=effort, access=options.access
         )
-        self._render()
-        self._update_controls()
+        self._publish_state()
 
-    def _change_effort(self) -> None:
+    def select_effort(self, effort: str | None) -> None:
         if not self._is_new_draft:
             return
         options = self._draft_options.get(self._current_draft_key, DraftOptions())
-        model = self._widget.selected_model
-        effort = self._widget.selected_effort
+        model = options.model
         supported = self._models.get(model, ("", (), None))[1] if model is not None else ()
         if effort not in supported:
             effort = None
         self._draft_options[self._current_draft_key] = DraftOptions(
             model=model, effort=effort, access=options.access
         )
+        self._publish_state()
 
-    def _change_access(self) -> None:
-        if not self._is_new_draft:
+    def select_access(self, access: str) -> None:
+        if not self._is_new_draft or access not in {"inherit", "danger-full-access"}:
             return
         options = self._draft_options.get(self._current_draft_key, DraftOptions())
         self._draft_options[self._current_draft_key] = DraftOptions(
             model=options.model,
             effort=options.effort,
-            access=self._widget.selected_access,
+            access=access,
         )
+        self._publish_state()
 
     def _request_capabilities(self) -> None:
-        token = getattr(self._window, "_control_token", None)
+        control = self._control_context()
         getter = getattr(self._client, "get_control_json", None)
-        if not isinstance(token, str) or not token or not callable(getter):
+        if (
+            not self._control_available
+            or not control.available
+            or not isinstance(control.token, str)
+            or not control.token
+            or not callable(getter)
+        ):
             return
         self._capabilities_sequence += 1
         key = f"composer:capabilities:{self._capabilities_sequence}"
         self._capabilities_key = key
-        if not getter("/ui-api/control/capabilities", token, key=key):
+        if not getter("/ui-api/control/capabilities", control.token, key=key):
             self._capabilities_key = None
             self._capabilities_available = False
-            self._render()
+            self._publish_state()
 
     def _apply_capabilities(self, payload: object) -> None:
         if not isinstance(payload, Mapping):
             self._capabilities_available = False
             self._models.clear()
-            self._render()
-            self._update_controls()
+            self._publish_state()
             return
         raw_models = payload.get("models")
         raw_defaults = payload.get("defaults")
@@ -426,78 +490,12 @@ class ComposerController(QObject):
             effort = options.effort
             if effort is not None and effort not in supported:
                 self._draft_options[key] = DraftOptions(model=options.model, access=options.access)
-        self._render()
-        self._update_controls()
-
-    def _render(self) -> None:
-        self._widget.set_draft_mode(self._is_new_draft)
-        self._widget.set_prompt_text(self._drafts.get(self._current_draft_key, ""))
-        self._widget.set_attachments(self._draft_attachments.get(self._current_draft_key, ()))
-        if self._is_new_draft:
-            options = self._draft_options.setdefault(self._current_draft_key, DraftOptions())
-            self._widget.set_target(self._new_target_text(self._current_cwd))
-            self._widget.set_cwd_options(self._allowed_roots, self._current_cwd)
-            model_options = [
-                (f"{label} ({model})" if label != model else model, model)
-                for model, (label, _efforts, _default) in self._models.items()
-            ]
-            self._widget.set_model_options(
-                model_options, options.model, available=self._capabilities_available
-            )
-            efforts: list[tuple[str, str]] = []
-            if options.model in self._models:
-                efforts = [(effort, effort) for effort in self._models[options.model][1]]
-            self._widget.set_effort_options(efforts, options.effort)
-            self._widget.set_access(options.access)
-        else:
-            thread_id = self._current_thread_id
-            thread = self._thread_for_id(thread_id)
-            self._widget.set_cwd_options(self._allowed_roots, None)
-            if thread_id is None:
-                self._widget.set_target(tr("Select a thread or start a new thread"))
-                self._widget.set_readonly_metadata(None, None, None)
-            else:
-                self._widget.set_target(self._existing_target_text(thread_id, thread))
-                snapshot = self._active_thread_metadata
-                if (
-                    snapshot is not None
-                    and snapshot.thread_id == thread_id
-                    and self._metadata_selection == (thread_id, snapshot.selection_generation)
-                    and self._is_current_metadata_selection(
-                        thread_id, snapshot.selection_generation
-                    )
-                ):
-                    if snapshot.state == "not_loaded":
-                        summary = self._history_model_summary
-                        access_summary = self._history_access_summary
-                        self._widget.set_readonly_metadata(
-                            summary.model if summary is not None else None,
-                            summary.effort if summary is not None else None,
-                            access_summary.access if access_summary is not None else None,
-                            model_tooltip=(summary.model_tooltip if summary is not None else None),
-                            effort_tooltip=(
-                                summary.effort_tooltip if summary is not None else None
-                            ),
-                            access_tooltip=(
-                                access_summary.tooltip if access_summary is not None else None
-                            ),
-                        )
-                    else:
-                        self._widget.set_readonly_metadata(
-                            snapshot.model, snapshot.effort, snapshot.sandbox_mode
-                        )
-                else:
-                    self._widget.set_readonly_metadata(None, None, None)
-        message, is_error = self._status_messages.get(self._current_draft_key, ("", False))
-        if not message and not self._control_available:
-            message = tr("Connect to a Console-managed Bridge to use Send / Stop")
-        self._widget.set_status(message, error=is_error)
+        self._publish_state()
 
     def _thread_for_id(self, thread_id: str | None) -> Mapping[str, object] | None:
         if thread_id is None:
             return None
-        pane = getattr(self._window, "thread_pane", None)
-        thread = pane._thread_for_id(thread_id) if pane is not None else None
+        thread = self._thread_lookup_callback(thread_id)
         return thread if isinstance(thread, Mapping) else None
 
     @staticmethod
@@ -514,10 +512,50 @@ class ComposerController(QObject):
 
     def _set_status(self, text: str, *, error: bool = False) -> None:
         self._status_messages[self._current_draft_key] = (text, error)
-        self._widget.set_status(text, error=error)
+        self._publish_state()
 
-    def _update_controls(self) -> None:
-        prompt = self._widget.prompt_text
+    def _has_control_access(self) -> bool:
+        context = self._control_context()
+        return bool(
+            self._control_available
+            and context.available
+            and isinstance(context.token, str)
+            and context.token
+            and callable(getattr(self._client, "get_control_json", None))
+            and callable(getattr(self._client, "post_control_json", None))
+        )
+
+    def _readonly_metadata(self) -> ComposerReadonlyMetadata:
+        if self._is_new_draft:
+            return ComposerReadonlyMetadata(None, None, None)
+        thread_id = self._current_thread_id
+        if thread_id is None:
+            return ComposerReadonlyMetadata(None, None, None)
+        snapshot = self._active_thread_metadata
+        if (
+            snapshot is not None
+            and snapshot.thread_id == thread_id
+            and self._metadata_selection == (thread_id, snapshot.selection_generation)
+            and self._is_current_metadata_selection(thread_id, snapshot.selection_generation)
+        ):
+            if snapshot.state == "not_loaded":
+                model_summary = self._history_model_summary
+                access_summary = self._history_access_summary
+                return ComposerReadonlyMetadata(
+                    model_summary.model if model_summary is not None else None,
+                    model_summary.effort if model_summary is not None else None,
+                    access_summary.access if access_summary is not None else None,
+                    model_summary.model_tooltip if model_summary is not None else None,
+                    model_summary.effort_tooltip if model_summary is not None else None,
+                    access_summary.tooltip if access_summary is not None else None,
+                )
+            return ComposerReadonlyMetadata(snapshot.model, snapshot.effort, snapshot.sandbox_mode)
+        return ComposerReadonlyMetadata(None, None, None)
+
+    def _build_state(self) -> ComposerState:
+        prompt = self._drafts.get(self._current_draft_key, "")
+        attachments = tuple(self._draft_attachments.get(self._current_draft_key, ()))
+        options = self._draft_options.get(self._current_draft_key, DraftOptions())
         has_content = bool(prompt.strip())
         under_limit = len(prompt) <= _MAX_PROMPT_CHARS
         has_target = self._current_thread_id is not None or (
@@ -527,8 +565,9 @@ class ComposerController(QObject):
         if self._current_state is not None:
             state, _turn_id, pending = self._current_state
             blocked_state = pending or state in _ACTIVE_STATES
+        control_available = self._has_control_access()
         can_send = (
-            self._control_available
+            control_available
             and has_content
             and under_limit
             and has_target
@@ -541,28 +580,83 @@ class ComposerController(QObject):
                 and self._current_thread_id in self._awaiting_turns
             )
         )
-        self._widget.set_send_enabled(can_send)
+        selection = self._selection_context()
         target_matches = (
             self._stop_target is not None
             and not self._is_new_draft
             and self._current_thread_id == self._stop_target[0]
+            and selection.thread_id == self._stop_target[0]
+            and self._stop_target_selection == selection
         )
         stop_visible = bool(target_matches and not (self._current_state or (None, None, False))[2])
-        self._widget.set_stop_state(
-            visible=stop_visible,
-            enabled=bool(
-                self._control_available
-                and target_matches
+        stop_enabled = False
+        if target_matches and self._stop_target is not None:
+            stop_enabled = bool(
+                control_available
+                and self._current_state == ("in_progress", self._stop_target[1], False)
                 and self._active_stop_key is None
                 and self._stop_waiting_for_status is None
-            ),
+            )
+        message, is_error = self._status_messages.get(self._current_draft_key, ("", False))
+        if not message and not control_available:
+            message = tr("Connect to a Console-managed Bridge to use Send / Stop")
+        target = (
+            self._new_target_text(self._current_cwd)
+            if self._is_new_draft
+            else self._existing_target_text(
+                self._current_thread_id,
+                self._thread_for_id(self._current_thread_id),
+            )
+            if self._current_thread_id is not None
+            else tr("Select a thread or start a new thread")
+        )
+        model_options = tuple(
+            ComposerModelOption(
+                f"{label} ({model})" if label != model else model,
+                model,
+            )
+            for model, (label, _efforts, _default) in self._models.items()
+        )
+        effort_options = (
+            self._models[options.model][1]
+            if self._is_new_draft and options.model is not None and options.model in self._models
+            else ()
+        )
+        return ComposerState(
+            draft_key=self._current_draft_key,
+            is_new_draft=self._is_new_draft,
+            thread_id=self._current_thread_id,
+            target=target,
+            prompt=prompt,
+            attachments=attachments,
+            allowed_cwds=tuple(self._allowed_roots),
+            cwd=self._current_cwd if self._is_new_draft else None,
+            model_options=model_options,
+            model=options.model if self._is_new_draft else None,
+            effort_options=tuple(effort_options) if self._is_new_draft else (),
+            effort=options.effort if self._is_new_draft else None,
+            access=options.access if self._is_new_draft else "inherit",
+            readonly_metadata=self._readonly_metadata(),
+            capabilities_available=self._capabilities_available,
+            control_available=control_available,
+            status=message,
+            status_is_error=is_error,
+            send_enabled=can_send,
+            stop_visible=stop_visible,
+            stop_enabled=stop_enabled,
         )
 
+    def _publish_state(self) -> None:
+        state = self._build_state()
+        if state == self._last_published_state:
+            return
+        self._last_published_state = state
+        self.state_changed.emit(state)
+
     def send(self) -> bool:
-        self._save_visible_draft()
-        self._update_controls()
-        if not self._widget.send_button.isEnabled():
-            prompt = self._widget.prompt_text
+        state = self._build_state()
+        if not state.send_enabled:
+            prompt = state.prompt
             if len(prompt) > _MAX_PROMPT_CHARS:
                 self._set_status(tr("Enter no more than 32,000 characters"), error=True)
             elif not prompt.strip():
@@ -572,9 +666,41 @@ class ComposerController(QObject):
             return False
 
         options = self._draft_options.get(self._current_draft_key, DraftOptions())
+        confirmation_context = (
+            self._current_draft_key,
+            self._current_thread_id,
+            self._current_cwd,
+            self._is_new_draft,
+            state.prompt,
+            state.attachments,
+            options,
+            self._selection_context(),
+            self._control_context(),
+            self._control_available,
+        )
         if self._is_new_draft and options.access == "danger-full-access":
             if not self._confirm_full_access():
-                self._set_status(tr("Confirm Full Access before sending"))
+                self._set_status_for_key(state.draft_key, tr("Confirm Full Access before sending"))
+                return False
+            current_confirmation_context = (
+                self._current_draft_key,
+                self._current_thread_id,
+                self._current_cwd,
+                self._is_new_draft,
+                self._drafts.get(self._current_draft_key, ""),
+                self._draft_attachments.get(self._current_draft_key, ()),
+                self._draft_options.get(self._current_draft_key, DraftOptions()),
+                self._selection_context(),
+                self._control_context(),
+                self._control_available,
+            )
+            if (
+                current_confirmation_context != confirmation_context
+                or not self._build_state().send_enabled
+            ):
+                self._set_status_for_key(
+                    state.draft_key, tr("Composer changed while confirming Full Access"), error=True
+                )
                 return False
         request_id = str(uuid4())
         key = f"composer:send:{request_id}"
@@ -583,8 +709,8 @@ class ComposerController(QObject):
             key=key,
             request_id=request_id,
             draft_key=self._current_draft_key,
-            prompt=self._widget.prompt_text,
-            attachments=self._draft_attachments.get(self._current_draft_key, ()),
+            prompt=state.prompt,
+            attachments=state.attachments,
             thread_id=thread_id,
             cwd=self._current_cwd if self._is_new_draft else None,
             model=options.model if self._is_new_draft else None,
@@ -606,41 +732,35 @@ class ComposerController(QObject):
             path = "/ui-api/control/threads"
         else:
             path = f"/ui-api/control/threads/{quote(thread_id, safe='')}/turns"
-        token = getattr(self._window, "_control_token", None)
+        control = self._control_context()
+        token = control.token
         post = getattr(self._client, "post_control_json", None)
-        if not isinstance(token, str) or not token or not callable(post):
+        if not self._has_control_access() or not isinstance(token, str) or not callable(post):
             self._set_status(tr("No connection to a Console-managed Bridge"), error=True)
-            self._update_controls()
             return False
         self._send_contexts[key] = context
         self._active_send_key = key
         self._set_status(tr("Sending…"))
-        self._update_controls()
         if not post(path, payload, token, key=key):
             if key in self._send_contexts:
                 self._send_contexts.pop(key, None)
                 self._active_send_key = None
                 self._set_status(tr("Could not start the send request"), error=True)
-                self._update_controls()
                 return False
             return True
         return True
 
     def stop(self) -> bool:
-        if (
-            not self._control_available
-            or self._stop_target is None
-            or self._active_stop_key is not None
-            or self._stop_waiting_for_status is not None
-        ):
+        if not self._build_state().stop_enabled or self._stop_target is None:
             return False
         thread_id, turn_id = self._stop_target
         request_id = str(uuid4())
         key = f"composer:stop:{request_id}"
         context = StopContext(key, request_id, thread_id, turn_id)
-        token = getattr(self._window, "_control_token", None)
+        control = self._control_context()
+        token = control.token
         post = getattr(self._client, "post_control_json", None)
-        if not isinstance(token, str) or not token or not callable(post):
+        if not self._has_control_access() or not isinstance(token, str) or not callable(post):
             return False
         path = (
             f"/ui-api/control/threads/{quote(thread_id, safe='')}/turns/"
@@ -649,30 +769,19 @@ class ComposerController(QObject):
         self._stop_contexts[key] = context
         self._active_stop_key = key
         self._set_status(tr("Sending Stop request…"))
-        self._update_controls()
         if not post(path, {"client_request_id": request_id}, token, key=key):
             if key in self._stop_contexts:
                 self._stop_contexts.pop(key, None)
                 self._active_stop_key = None
                 if self._current_thread_id == thread_id and not self._is_new_draft:
                     self._stop_target = None
+                    self._stop_target_selection = None
                     self._stop_waiting_for_status = None
                     self._set_status(tr("Stop result is unknown. Refresh Status"), error=True)
-                    self._update_controls()
                 self._request_status(thread_id, confirms_stop=True)
                 return False
             return True
         return True
-
-    def _ask_full_access(self) -> bool:
-        answer = QMessageBox.question(
-            self._widget,
-            tr("Confirm Full Access"),
-            tr("Start this new thread with Full Access. Continue?"),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        return answer == QMessageBox.StandardButton.Yes
 
     def _on_composer_success(self, key: str, payload: object) -> None:
         if key == self._capabilities_key:
@@ -697,8 +806,6 @@ class ComposerController(QObject):
             self._capabilities_available = False
             self._models.clear()
             self._set_status(tr("Model catalog unavailable; using Default"))
-            self._render()
-            self._update_controls()
             return
         send_context = self._send_contexts.pop(key, None)
         if send_context is not None:
@@ -712,6 +819,7 @@ class ComposerController(QObject):
                 self._active_stop_key = None
             if self._current_thread_id == stop_context.thread_id and not self._is_new_draft:
                 self._stop_target = None
+                self._stop_target_selection = None
                 self._stop_waiting_for_status = None
                 self._set_status_for_key(
                     f"thread:{stop_context.thread_id}",
@@ -719,7 +827,7 @@ class ComposerController(QObject):
                     error=True,
                 )
             self._request_status(stop_context.thread_id, confirms_stop=True)
-            self._update_controls()
+            self._publish_state()
 
     def _complete_send(self, context: SendContext, payload: object) -> None:
         if not isinstance(payload, Mapping):
@@ -742,12 +850,8 @@ class ComposerController(QObject):
         self._awaiting_turns[thread_id] = turn_id
         if self._drafts.get(context.draft_key) == context.prompt:
             self._drafts[context.draft_key] = ""
-            if self._current_draft_key == context.draft_key:
-                self._widget.set_prompt_text("")
         if self._draft_attachments.get(context.draft_key, ()) == context.attachments:
             self._draft_attachments[context.draft_key] = ()
-            if self._current_draft_key == context.draft_key:
-                self._widget.set_attachments(())
         if context.thread_id is None:
             if self._current_draft_key == context.draft_key and self._is_new_draft:
                 self._pending_create_selection = (thread_id, context.draft_key)
@@ -759,10 +863,10 @@ class ComposerController(QObject):
             self._set_status_for_key(context.draft_key, tr("Send accepted. Checking turn status"))
         self._refresh_threads()
         if context.thread_id is not None:
-            if getattr(self._window, "_selected_thread_id", None) == context.thread_id:
+            if self._selection_context().thread_id == context.thread_id:
                 self._request_selected_status()
             self._request_status(context.thread_id)
-        self._update_controls()
+        self._publish_state()
 
     def _complete_stop(self, context: StopContext, payload: object) -> None:
         state = payload.get("state") if isinstance(payload, Mapping) else None
@@ -775,18 +879,19 @@ class ComposerController(QObject):
         ):
             if self._current_thread_id == context.thread_id and not self._is_new_draft:
                 self._stop_target = None
+                self._stop_target_selection = None
                 self._stop_waiting_for_status = None
                 self._set_status(tr("Stop result is unknown. Refreshing Status"), error=True)
             self._request_status(context.thread_id, confirms_stop=True)
-            self._update_controls()
+            self._publish_state()
             return
-        if getattr(self._window, "_selected_thread_id", None) == context.thread_id:
+        if self._selection_context().thread_id == context.thread_id:
             if self._current_thread_id == context.thread_id and not self._is_new_draft:
                 self._stop_waiting_for_status = (context.thread_id, context.turn_id)
                 self._set_status(tr("Stop request accepted. Checking turn status"))
             self._request_selected_status()
         self._request_status(context.thread_id, confirms_stop=True)
-        self._update_controls()
+        self._publish_state()
 
     def _handle_send_failure(self, context: SendContext, category: str) -> None:
         validation_messages = {
@@ -827,7 +932,7 @@ class ComposerController(QObject):
         self._refresh_threads()
         if context.thread_id is not None:
             self._request_status(context.thread_id)
-        self._update_controls()
+        self._publish_state()
 
     def _on_json_success(self, key: str, payload: object) -> None:
         if key == "threads" and self._pending_create_selection is not None:
@@ -837,9 +942,8 @@ class ComposerController(QObject):
         if request is not None:
             current_selection = (
                 request.selection_generation is not None
-                and request.selection_generation
-                == getattr(self._window, "_selection_generation", None)
-                and request.thread_id == getattr(self._window, "_selected_thread_id", None)
+                and request.selection_generation == self._selection_context().generation
+                and request.thread_id == self._selection_context().thread_id
                 and request.thread_id == self._current_thread_id
                 and not self._is_new_draft
             )
@@ -854,9 +958,10 @@ class ComposerController(QObject):
         if status is not None:
             generation, thread_id, current_selection = status
             if current_selection:
-                if generation != getattr(self._window, "_selection_generation", generation):
+                selection = self._selection_context()
+                if generation != selection.generation:
                     return
-                selected_thread = getattr(self._window, "_selected_thread_id", None)
+                selected_thread = selection.thread_id
                 if not isinstance(selected_thread, str):
                     return
                 thread_id = selected_thread
@@ -868,31 +973,32 @@ class ComposerController(QObject):
             self._thread_states.pop(request.thread_id, None)
             current_selection = (
                 request.selection_generation is not None
-                and request.selection_generation
-                == getattr(self._window, "_selection_generation", None)
-                and request.thread_id == getattr(self._window, "_selected_thread_id", None)
+                and request.selection_generation == self._selection_context().generation
+                and request.thread_id == self._selection_context().thread_id
                 and request.thread_id == self._current_thread_id
                 and not self._is_new_draft
             )
             if current_selection:
                 self._current_state = None
                 self._stop_target = None
+                self._stop_target_selection = None
                 if request.confirms_stop:
                     self._stop_waiting_for_status = None
                     self._set_status(
                         tr("Stop result is unknown. Check Threads and Activity"),
                         error=True,
                     )
-                self._update_controls()
+                self._publish_state()
             return
         status = self._status_key(key)
         if status is None:
             return
         generation, thread_id, current_selection = status
         if current_selection:
-            if generation != getattr(self._window, "_selection_generation", generation):
+            selection = self._selection_context()
+            if generation != selection.generation:
                 return
-            selected_thread = getattr(self._window, "_selected_thread_id", None)
+            selected_thread = selection.thread_id
             if not isinstance(selected_thread, str):
                 return
             thread_id = selected_thread
@@ -900,7 +1006,8 @@ class ComposerController(QObject):
         if current_selection and not self._is_new_draft and self._current_thread_id == thread_id:
             self._current_state = None
             self._stop_target = None
-            self._update_controls()
+            self._stop_target_selection = None
+            self._publish_state()
 
     @staticmethod
     def _status_key(key: str) -> tuple[int, str, bool] | None:
@@ -937,7 +1044,7 @@ class ComposerController(QObject):
             metadata.get("sandbox_mode") if isinstance(metadata.get("sandbox_mode"), str) else None
         )
         state = payload.get("state") if isinstance(payload.get("state"), str) else None
-        generation = getattr(self._window, "_selection_generation", None)
+        generation = self._selection_context().generation
         if (
             current_selection
             and isinstance(generation, int)
@@ -966,15 +1073,17 @@ class ComposerController(QObject):
                 and not fresh_stop_confirmation
             ):
                 self._stop_target = None
-                self._render()
-                self._update_controls()
+                self._stop_target_selection = None
+                self._publish_state()
                 return
             if wait_for_turn is not None and wait_for_turn[0] == thread_id:
                 self._stop_waiting_for_status = None
             if state == "in_progress" and turn_id and not pending:
                 self._stop_target = (thread_id, turn_id)
+                self._stop_target_selection = self._selection_context()
             else:
                 self._stop_target = None
+                self._stop_target_selection = None
             if pending:
                 self._set_status(tr("Approval or input required. Check the Activity pane"))
             elif state == "in_progress":
@@ -983,8 +1092,7 @@ class ComposerController(QObject):
                 self._set_status(tr("Turn has ended"))
             else:
                 self._set_status("")
-            self._render()
-            self._update_controls()
+            self._publish_state()
 
     def _on_activity(self, generation: int, payload: object) -> None:
         if (
@@ -997,7 +1105,7 @@ class ComposerController(QObject):
         if self._activity_is_current is not None:
             if not self._activity_is_current(generation, payload):
                 return
-        elif generation != getattr(self._window, "_selection_generation", generation):
+        elif generation != self._selection_context().generation:
             return
         thread_id = self._current_thread_id
         activity_type = payload.get("type")
@@ -1010,8 +1118,10 @@ class ComposerController(QObject):
             waiting = self._stop_waiting_for_status
             if waiting == (thread_id, turn_id):
                 self._stop_target = None
+                self._stop_target_selection = None
             else:
                 self._stop_target = (thread_id, turn_id)
+                self._stop_target_selection = self._selection_context()
                 if waiting is not None and waiting[0] == thread_id:
                     self._stop_waiting_for_status = None
             self._awaiting_turns.pop(thread_id, None)
@@ -1030,14 +1140,15 @@ class ComposerController(QObject):
                 and isinstance(current_state[1], str)
                 and current_state[1] != turn_id
             ):
-                self._update_controls()
+                self._publish_state()
                 return
             waiting = self._stop_waiting_for_status
             if waiting is not None and waiting != (thread_id, turn_id):
-                self._update_controls()
+                self._publish_state()
                 return
             self._current_state = (str(status), turn_id, False)
             self._stop_target = None
+            self._stop_target_selection = None
             self._stop_waiting_for_status = None
             if self._awaiting_turns.get(thread_id) == turn_id:
                 self._awaiting_turns.pop(thread_id, None)
@@ -1053,18 +1164,15 @@ class ComposerController(QObject):
                 True,
             )
             self._stop_target = None
+            self._stop_target_selection = None
             self._set_status(tr("Approval or input required. Check the Activity pane"))
-        self._update_controls()
+        self._publish_state()
 
     def _refresh_threads(self) -> None:
-        refresh = getattr(self._window, "_request_threads", None)
-        if callable(refresh):
-            refresh()
+        self._refresh_threads_callback()
 
     def _request_selected_status(self) -> None:
-        request = getattr(self._window, "_request_selected_status", None)
-        if callable(request):
-            request()
+        self._refresh_selected_status_callback()
 
     def _request_status(self, thread_id: str, *, confirms_stop: bool = False) -> None:
         getter = getattr(self._client, "get_json", None)
@@ -1072,8 +1180,9 @@ class ComposerController(QObject):
             return
         self._status_request_sequence += 1
         key = f"composer:refresh-status:{self._status_request_sequence}"
-        selected = getattr(self._window, "_selected_thread_id", None) == thread_id
-        generation = getattr(self._window, "_selection_generation", None) if selected else None
+        selection = self._selection_context()
+        selected = selection.thread_id == thread_id
+        generation = selection.generation if selected else None
         self._status_requests[key] = StatusRequestContext(
             thread_id,
             generation if isinstance(generation, int) else None,
@@ -1095,56 +1204,18 @@ class ComposerController(QObject):
             self._pending_create_selection = None
             self._pending_create_notice_shown = False
             return
-        pane = self._window.thread_pane
-        item = self._find_thread_item(pane, thread_id)
-        if item is not None:
+        if self._request_thread_selection(thread_id):
             self._pending_create_selection = None
             self._pending_create_notice_shown = False
-            pane.list_widget.setCurrentItem(item)
-            pane.thread_selected.emit(thread_id)
         elif not self._pending_create_notice_shown:
             self._pending_create_notice_shown = True
             self._set_status(
                 tr("Thread not found in the list. Refresh Threads"),
                 error=True,
             )
-        self._update_controls()
-
-    @staticmethod
-    def _find_thread_item(pane: object, thread_id: str) -> QTreeWidgetItem | None:
-        tree = cast(QTreeWidget | None, getattr(pane, "list_widget", None))
-        if tree is None:
-            return None
-        for index in range(tree.topLevelItemCount()):
-            parent = tree.topLevelItem(index)
-            if parent is None:
-                continue
-            for child_index in range(parent.childCount()):
-                child = parent.child(child_index)
-                if child is None:
-                    continue
-                if child.data(0, Qt.ItemDataRole.UserRole) == thread_id:
-                    parent.setExpanded(True)
-                    return child
-        return None
+        self._publish_state()
 
     def _set_status_for_key(self, key: str, text: str, *, error: bool = False) -> None:
         self._status_messages[key] = (text, error)
         if key == self._current_draft_key:
-            self._widget.set_status(text, error=error)
-
-
-def create_composer_controller(
-    window: MainWindow,
-    api_client: ApiClient,
-    *,
-    activity_is_current: Callable[[int, object], bool] | None = None,
-) -> ComposerController:
-    widget = cast(ComposerWidget, window.composer_widget)
-    return ComposerController(
-        window,
-        widget,
-        api_client,
-        allowed_roots=window._config.allowed_roots,
-        activity_is_current=activity_is_current,
-    )
+            self._publish_state()

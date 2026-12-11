@@ -5,10 +5,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QObject
 from PySide6.QtWidgets import QApplication
 
-from codex_bridge.console.composer_controller import ComposerController
+from codex_bridge.console.composer_adapter import create_composer_view_adapter
 from codex_bridge.console.composer_widget import ComposerWidget
 from codex_bridge.console.widgets import ThreadListPane
 
@@ -57,13 +57,15 @@ class FakeClient:
         self.composer_json_failed.emit(key, category)
 
 
-class FakeWindow:
+class FakeWindow(QObject):
     def __init__(self, roots: tuple[str, ...], client: FakeClient) -> None:
+        super().__init__()
         self._config = SimpleNamespace(allowed_roots=roots)
         self._client = client
         self._selected_thread_id: str | None = None
         self._selection_generation = 0
         self._control_token = "fake-control-token"
+        self._bridge_generation = 1
         self._closing = False
         self.thread_pane = ThreadListPane()
         self.thread_pane.set_threads(
@@ -74,6 +76,10 @@ class FakeWindow:
         )
         self.thread_pane.thread_selected.connect(self.select_thread)
         self.refreshes = 0
+        self.composer_widget: ComposerWidget | None = None
+
+    def _bridge_control_allowed(self) -> bool:
+        return self._control_token is not None and not self._closing
 
     def select_thread(self, thread_id: str | None) -> None:
         self._selected_thread_id = thread_id
@@ -103,13 +109,14 @@ def _controller(
     client = FakeClient()
     window = FakeWindow(roots, client)
     widget = ComposerWidget(roots)
-    controller = ComposerController(
+    window.composer_widget = widget
+    adapter = create_composer_view_adapter(
         window,
-        widget,
         client,
-        allowed_roots=roots,
         full_access_confirmation=lambda: confirm,
     )
+    window._composer_adapter = adapter
+    controller = adapter.controller
     controller.set_control_available(True)
     return controller, window, widget, client, roots[0]
 
@@ -194,12 +201,18 @@ def test_new_thread_draft_is_local_and_first_send_uses_confirmed_options(tmp_pat
     )
 
     controller.open_new_thread_draft(root)
+    assert widget.is_new_draft
+    assert widget.access_combo.count() == 2
     widget.input.setPlainText("最初のメッセージ")
     assert client.post_calls == []
     widget.model_combo.setCurrentIndex(widget.model_combo.findData("model-a"))
     widget.effort_combo.setCurrentIndex(widget.effort_combo.findData("high"))
     assert widget.selected_effort == "high"
-    widget.access_combo.setCurrentIndex(widget.access_combo.findData("danger-full-access"))
+    full_access_index = widget.access_combo.findData("danger-full-access")
+    assert full_access_index >= 0
+    widget.access_combo.setCurrentIndex(full_access_index)
+    assert widget.selected_access == "danger-full-access"
+    assert controller.state.access == "danger-full-access"
 
     controller.send()
 
@@ -686,3 +699,43 @@ def test_prompt_validation_rejects_whitespace_and_more_than_32000_characters(
     assert not widget.send_button.isEnabled()
     assert not controller.send()
     assert client.post_calls == []
+
+
+def test_v1_state_render_does_not_echo_prompt_or_rebuild_model_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _application()
+    controller, window, widget, _client, root = _controller(tmp_path)
+    controller.open_new_thread_draft(root)
+    model_option_updates = 0
+    set_model_options = widget.set_model_options
+
+    def count_model_option_updates(*args: Any, **kwargs: Any) -> None:
+        nonlocal model_option_updates
+        model_option_updates += 1
+        set_model_options(*args, **kwargs)
+
+    monkeypatch.setattr(widget, "set_model_options", count_model_option_updates)
+    prompt_events: list[str] = []
+    widget.prompt_changed.connect(prompt_events.append)
+
+    widget.input.setPlainText("new draft")
+    assert controller.state.prompt == "new draft"
+    assert model_option_updates == 0
+    assert prompt_events == ["new draft"]
+
+    window.thread_pane.thread_selected.emit("thread-a")
+    assert widget.prompt_text == ""
+    assert prompt_events == ["new draft"]
+    widget.input.setPlainText("thread A draft")
+    assert prompt_events == ["new draft", "thread A draft"]
+
+    window.thread_pane.thread_selected.emit("thread-b")
+    assert widget.prompt_text == ""
+    assert prompt_events == ["new draft", "thread A draft"]
+    window.thread_pane.thread_selected.emit("thread-a")
+    assert widget.prompt_text == "thread A draft"
+    assert prompt_events == ["new draft", "thread A draft"]
+
+    controller.open_new_thread_draft(root)
+    assert widget.prompt_text == "new draft"

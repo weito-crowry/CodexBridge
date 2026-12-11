@@ -69,7 +69,7 @@ from .codex_updates import CodexUpdateProbe
 from .common.activity_state import ActivityState
 from .common.approval_controller import ApprovalContext, ApprovalController
 from .common.thread_session import ThreadSession
-from .composer_controller import create_composer_controller
+from .composer_adapter import create_composer_view_adapter
 from .config import ConsoleConfig
 from .control_token_dialog import ControlTokenDialog
 from .diagnostics import DiagnosticsReader
@@ -468,11 +468,12 @@ class MainWindow(QMainWindow):
             status_request_failed=self._history_stream.status_request_failed,
         )
         self._start_global_stream()
-        self._composer_controller = create_composer_controller(
+        self._composer_adapter = create_composer_view_adapter(
             self,
             self._client,
             activity_is_current=self._history_stream.is_current_activity,
         )
+        self._composer_controller = self._composer_adapter.controller
         self._connect_runtime()
         self._tray_controller = TrayController(self)
         self._build_tray()

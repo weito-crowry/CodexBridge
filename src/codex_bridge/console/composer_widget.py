@@ -74,10 +74,11 @@ class ComposerWidget(QWidget):
     send_requested = Signal()
     stop_requested = Signal()
     new_thread_requested = Signal()
+    prompt_changed = Signal(str)
     cwd_changed = Signal(str)
-    model_changed = Signal()
-    effort_changed = Signal()
-    access_changed = Signal()
+    model_changed = Signal(object)
+    effort_changed = Signal(object)
+    access_changed = Signal(object)
     attachments_changed = Signal(object)
     attachment_notice = Signal(str)
 
@@ -133,6 +134,7 @@ class ComposerWidget(QWidget):
 
         self.input = ComposerInput(self)
         self.input.send_requested.connect(self.send_requested.emit)
+        self.input.textChanged.connect(self._emit_prompt_changed)
         self.attachment_bar = ComposerAttachmentBar(
             self,
             allowed_roots=self._allowed_roots,
@@ -435,14 +437,17 @@ class ComposerWidget(QWidget):
         if not self._rendering:
             self.cwd_changed.emit(value)
 
+    def _emit_prompt_changed(self) -> None:
+        self.prompt_changed.emit(self.prompt_text)
+
     def _emit_model_changed(self, _index: int) -> None:
         if not self._rendering:
-            self.model_changed.emit()
+            self.model_changed.emit(self.selected_model)
 
     def _emit_effort_changed(self, _index: int) -> None:
         if not self._rendering:
-            self.effort_changed.emit()
+            self.effort_changed.emit(self.selected_effort)
 
     def _emit_access_changed(self, _index: int) -> None:
         if not self._rendering:
-            self.access_changed.emit()
+            self.access_changed.emit(self.selected_access)

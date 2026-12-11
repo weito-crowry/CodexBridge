@@ -735,6 +735,9 @@ def test_composer_uses_current_stream_identity_after_bridge_generation_changes(
     assert first_stream_generation == selection_generation
 
     window._control_token = "owned-token"
+    window._detached_launch_started = True
+    window._runtime_state = "console_started"
+    assert window._bridge_control_allowed()
     window._bridge_generation += 1
     stale_before_restart = {
         "activity_id": "stale-before-restart",
@@ -761,7 +764,7 @@ def test_composer_uses_current_stream_identity_after_bridge_generation_changes(
         lambda path, token, *, key: True,
         raising=False,
     )
-    window._composer_controller.set_control_available(True)
+    window._composer_controller.sync_bridge_ownership()
 
     client.activity(first_stream_generation, stale_before_restart)
     assert window._composer_controller._current_state == (
