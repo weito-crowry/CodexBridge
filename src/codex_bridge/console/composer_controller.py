@@ -85,11 +85,13 @@ class ComposerController(QObject):
         *,
         allowed_roots: Sequence[str] = (),
         full_access_confirmation: Callable[[], bool] | None = None,
+        activity_is_current: Callable[[int, object], bool] | None = None,
     ) -> None:
         super().__init__(widget)
         self._window = window
         self._widget = widget
         self._client = api_client
+        self._activity_is_current = activity_is_current
         self._allowed_roots = tuple(allowed_roots)
         self._confirm_full_access = full_access_confirmation or self._ask_full_access
         self._drafts: dict[str, str] = {"new:unselected": ""}
@@ -986,12 +988,16 @@ class ComposerController(QObject):
 
     def _on_activity(self, generation: int, payload: object) -> None:
         if (
-            generation != getattr(self._window, "_selection_generation", generation)
-            or not isinstance(payload, Mapping)
+            not isinstance(payload, Mapping)
             or payload.get("thread_id") != self._current_thread_id
             or self._is_new_draft
             or not isinstance(self._current_thread_id, str)
         ):
+            return
+        if self._activity_is_current is not None:
+            if not self._activity_is_current(generation, payload):
+                return
+        elif generation != getattr(self._window, "_selection_generation", generation):
             return
         thread_id = self._current_thread_id
         activity_type = payload.get("type")
@@ -1128,8 +1134,17 @@ class ComposerController(QObject):
             self._widget.set_status(text, error=error)
 
 
-def create_composer_controller(window: MainWindow, api_client: ApiClient) -> ComposerController:
+def create_composer_controller(
+    window: MainWindow,
+    api_client: ApiClient,
+    *,
+    activity_is_current: Callable[[int, object], bool] | None = None,
+) -> ComposerController:
     widget = cast(ComposerWidget, window.composer_widget)
     return ComposerController(
-        window, widget, api_client, allowed_roots=window._config.allowed_roots
+        window,
+        widget,
+        api_client,
+        allowed_roots=window._config.allowed_roots,
+        activity_is_current=activity_is_current,
     )

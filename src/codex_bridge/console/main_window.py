@@ -468,7 +468,11 @@ class MainWindow(QMainWindow):
             status_request_failed=self._history_stream.status_request_failed,
         )
         self._start_global_stream()
-        self._composer_controller = create_composer_controller(self, self._client)
+        self._composer_controller = create_composer_controller(
+            self,
+            self._client,
+            activity_is_current=self._history_stream.is_current_activity,
+        )
         self._connect_runtime()
         self._tray_controller = TrayController(self)
         self._build_tray()

@@ -110,17 +110,9 @@ class HistoryStreamCoordinator:
             self._start_stream(context.thread_id, self._stream_generation)
 
     def apply_activity(self, generation: int, payload: object) -> bool:
-        context = self._context_provider()
-        if (
-            context.closing
-            or generation != self._stream_generation
-            or self._active_selection_generation != context.generation
-            or self._active_bridge_generation != context.bridge_generation
-            or context.thread_id is None
-            or not isinstance(payload, Mapping)
-            or payload.get("thread_id") != context.thread_id
-        ):
+        if not self.is_current_activity(generation, payload):
             return False
+        assert isinstance(payload, Mapping)
         thread_id = payload.get("thread_id")
         activity_type = payload.get("type")
         activity_status = payload.get("status")
@@ -156,6 +148,18 @@ class HistoryStreamCoordinator:
         if isinstance(activity_type, str) and activity_type in _HISTORY_REFRESH_ACTIVITY_TYPES:
             self._schedule_selected_history_refresh()
         return True
+
+    def is_current_activity(self, generation: int, payload: object) -> bool:
+        context = self._context_provider()
+        return (
+            not context.closing
+            and generation == self._stream_generation
+            and self._active_selection_generation == context.generation
+            and self._active_bridge_generation == context.bridge_generation
+            and context.thread_id is not None
+            and isinstance(payload, Mapping)
+            and payload.get("thread_id") == context.thread_id
+        )
 
     def status_request_failed(self, message: str) -> None:
         self._set_error(format_api_error(message))

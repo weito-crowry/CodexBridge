@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from codex_bridge.console.common.activity_state import ActivityState
 from codex_bridge.console.common.approval_controller import ApprovalController
 
@@ -313,3 +315,136 @@ def test_approval_controller_only_resolves_matching_thread_turn_and_request() ->
         {"thread_id": "thread-a", "turn_id": "turn-a", "request_id": 11}
     )
     assert controller.state.resolved
+
+
+def test_successful_approval_ack_stays_resolved_during_same_snapshot_polling() -> None:
+    controller = ApprovalController()
+    context = {
+        "selected_thread_id": "thread-a",
+        "selection_generation": 4,
+        "bridge_generation": 6,
+        "control_available": True,
+    }
+    snapshot = {
+        "thread_id": "thread-a",
+        "state": "needs_approval",
+        "pending_request": {
+            "request_id": 27,
+            "method": "item/commandExecution/requestApproval",
+            "thread_id": "thread-a",
+            "turn_id": "turn-a",
+        },
+    }
+    controller.apply_snapshot(snapshot, **context)
+    request = controller.begin_request(27, "accept", **context)
+    assert request is not None
+
+    completion = controller.complete_request(
+        request.key,
+        success=True,
+        selected_thread_id=context["selected_thread_id"],
+        selection_generation=context["selection_generation"],
+        bridge_generation=context["bridge_generation"],
+    )
+
+    assert completion.refresh_status
+    assert controller.state.resolved
+    assert not controller.state.can_resolve
+    feedback = controller.state.feedback
+    controller.apply_snapshot(snapshot, **context)
+    assert controller.state.resolved
+    assert not controller.state.can_resolve
+    assert controller.state.feedback == feedback
+    assert controller.begin_request(27, "accept", **context) is None
+
+
+@pytest.mark.parametrize(
+    ("success", "message", "refresh_status"),
+    [
+        (True, "", True),
+        (False, "Approval request failed", False),
+        (False, "Approval already resolved", True),
+    ],
+)
+def test_late_approval_result_does_not_reopen_matching_resolved_sse(
+    success: bool, message: str, refresh_status: bool
+) -> None:
+    controller = ApprovalController()
+    context = {
+        "selected_thread_id": "thread-a",
+        "selection_generation": 9,
+        "bridge_generation": 12,
+        "control_available": True,
+    }
+    snapshot = {
+        "thread_id": "thread-a",
+        "state": "needs_approval",
+        "pending_request": {
+            "request_id": "approval-late-result",
+            "method": "item/fileChange/requestApproval",
+            "thread_id": "thread-a",
+            "turn_id": "turn-a",
+        },
+    }
+    controller.apply_snapshot(snapshot, **context)
+    request = controller.begin_request("approval-late-result", "decline", **context)
+    assert request is not None
+    assert controller.observe_resolved_activity(
+        {
+            "thread_id": "thread-a",
+            "turn_id": "turn-a",
+            "request_id": "approval-late-result",
+        }
+    )
+
+    completion = controller.complete_request(
+        request.key,
+        success=success,
+        selected_thread_id=context["selected_thread_id"],
+        selection_generation=context["selection_generation"],
+        bridge_generation=context["bridge_generation"],
+        message=message,
+    )
+
+    assert completion.matched
+    assert completion.refresh_status is refresh_status
+    assert controller.state.resolved
+    assert not controller.state.can_resolve
+    controller.apply_snapshot(snapshot, **context)
+    assert controller.state.resolved
+    assert not controller.state.can_resolve
+
+
+def test_unresolved_approval_failure_allows_retry() -> None:
+    controller = ApprovalController()
+    context = {
+        "selected_thread_id": "thread-a",
+        "selection_generation": 10,
+        "bridge_generation": 13,
+        "control_available": True,
+    }
+    snapshot = {
+        "thread_id": "thread-a",
+        "state": "needs_approval",
+        "pending_request": {
+            "request_id": 28,
+            "method": "item/commandExecution/requestApproval",
+            "thread_id": "thread-a",
+            "turn_id": "turn-a",
+        },
+    }
+    controller.apply_snapshot(snapshot, **context)
+    request = controller.begin_request(28, "accept", **context)
+    assert request is not None
+    controller.complete_request(
+        request.key,
+        success=False,
+        selected_thread_id=context["selected_thread_id"],
+        selection_generation=context["selection_generation"],
+        bridge_generation=context["bridge_generation"],
+        message="Approval request failed",
+    )
+
+    assert not controller.state.resolved
+    retry = controller.begin_request(28, "accept", **context)
+    assert retry is not None

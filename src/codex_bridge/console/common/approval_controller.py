@@ -317,9 +317,9 @@ class ApprovalController:
             and selection_generation == context.selection_generation
             and bridge_generation == context.bridge_generation
         )
-        if target_is_current:
+        if target_is_current and not self._resolved:
             if success:
-                self._resolved = False
+                self._resolved = True
                 self._feedback = tr("Approval sent. Refreshing status…")
             elif conflict:
                 self._resolved = True

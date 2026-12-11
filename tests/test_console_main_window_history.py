@@ -715,6 +715,131 @@ def test_idless_approval_resolved_event_refreshes_without_resolving_current_requ
     window.close()
 
 
+def test_composer_uses_current_stream_identity_after_bridge_generation_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _application()
+    client = FakeClient()
+    window = MainWindow(_config(), api_client=client, tray_available=False)
+    window.thread_pane.thread_selected.emit("thread-a")
+    selection_generation = window._selection_generation
+    status_key = next(key for key, _, _ in client.requests if key.endswith(":status"))
+    initial_status = {
+        "thread_id": "thread-a",
+        "state": "completed",
+        "turn_id": "turn-before-restart",
+        "recent_activities": [],
+    }
+    client.result(status_key, initial_status)
+    first_stream_generation = client.streams[-1][1]
+    assert first_stream_generation == selection_generation
+
+    window._control_token = "owned-token"
+    window._bridge_generation += 1
+    stale_before_restart = {
+        "activity_id": "stale-before-restart",
+        "thread_id": "thread-a",
+        "type": "turn_started",
+        "status": "in_progress",
+        "turn_id": "stale-turn",
+    }
+    client.activity(first_stream_generation, stale_before_restart)
+    assert window._composer_controller._current_state == (
+        "completed",
+        "turn-before-restart",
+        False,
+    )
+
+    window._request_selected_status()
+    restarted_status_key = client.requests[-1][0]
+    client.result(restarted_status_key, initial_status)
+    current_stream_generation = client.streams[-1][1]
+    assert current_stream_generation != selection_generation
+    monkeypatch.setattr(
+        client,
+        "get_control_json",
+        lambda path, token, *, key: True,
+        raising=False,
+    )
+    window._composer_controller.set_control_available(True)
+
+    client.activity(first_stream_generation, stale_before_restart)
+    assert window._composer_controller._current_state == (
+        "completed",
+        "turn-before-restart",
+        False,
+    )
+
+    window.composer_widget.input.setPlainText("continue after restart")
+    running_activity = {
+        "activity_id": "current-turn-started",
+        "thread_id": "thread-a",
+        "type": "turn_started",
+        "status": "in_progress",
+        "turn_id": "turn-after-restart",
+    }
+    client.activity(current_stream_generation, running_activity)
+    assert window._composer_controller._current_state == (
+        "in_progress",
+        "turn-after-restart",
+        False,
+    )
+    assert window.composer_widget.stop_button.isEnabled()
+    assert not window.composer_widget.send_button.isEnabled()
+    assert (
+        sum(row.activity_id == "current-turn-started" for row in window._activity_state.rows) == 1
+    )
+    assert window._composer_controller.stop()
+    stop_path, _stop_payload, _token, stop_key = client.control_json_posts[-1]
+    assert stop_path == ("/ui-api/control/threads/thread-a/turns/turn-after-restart/interrupt")
+    client.control_json_result(
+        stop_key,
+        {
+            "thread_id": "thread-a",
+            "turn_id": "turn-after-restart",
+            "state": "in_progress",
+        },
+    )
+
+    client.activity(
+        current_stream_generation,
+        {
+            "activity_id": "current-turn-completed",
+            "thread_id": "thread-a",
+            "type": "turn_completed",
+            "status": "completed",
+            "turn_id": "turn-after-restart",
+        },
+    )
+    assert window._composer_controller._current_state == (
+        "completed",
+        "turn-after-restart",
+        False,
+    )
+    assert window.composer_widget.stop_button.isHidden()
+    assert window.composer_widget.send_button.isEnabled()
+    assert window._composer_controller.send()
+    assert client.control_json_posts[-1][1]["prompt"] == "continue after restart"
+
+    for activity_id, activity_type, turn_id, expected_state in (
+        ("current-approval-requested", "approval_requested", "approval-turn", "needs_approval"),
+        ("current-input-requested", "user_input_requested", "input-turn", "needs_input"),
+    ):
+        client.activity(
+            current_stream_generation,
+            {
+                "activity_id": activity_id,
+                "thread_id": "thread-a",
+                "type": activity_type,
+                "status": "requested",
+                "turn_id": turn_id,
+            },
+        )
+        assert window._composer_controller._current_state == (expected_state, turn_id, True)
+        assert window.composer_widget.stop_button.isHidden()
+    window.close()
+
+
 @pytest.mark.parametrize("outcome", ["success", "failure"])
 def test_old_approval_result_does_not_update_new_selection(outcome: str) -> None:
     _application()
