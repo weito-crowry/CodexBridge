@@ -537,6 +537,8 @@
   "Settings reload failed; current settings remain active": "設定の再読み込みに失敗しました。現在の設定を維持します",
   "Allowed roots are ready; settings are current": "許可フォルダーの準備が完了しています。設定は最新です",
   "Loading history…": "履歴を読み込み中…",
+  "No conversation history.": "会話履歴はありません。",
+  "Scroll to latest": "最新へスクロール",
   "Loading activity…": "アクティビティを読み込み中…",
   "Could not open thread in Codex App. Check that the codex:// URI handler is available.": "Codex Appでスレッドを開けませんでした。codex:// URIハンドラーを確認してください。",
   "Threads": "スレッド",

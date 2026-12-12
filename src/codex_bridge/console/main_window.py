@@ -128,6 +128,7 @@ from .project_folder_actions import (
 )
 from .project_names import read_local_project_names
 from .runtime_ui import _RUNTIME_LABELS, RuntimeUiPresenter
+from .selection_read_binding import SelectionReadBinding
 from .settings_actions import SettingsActionController, SettingsActionState
 from .thread_interactions import ThreadInteractionController
 from .thread_state_observations import (
@@ -413,6 +414,12 @@ class MainWindow(QMainWindow):
         self._codex_uri_opener = codex_uri_opener or open_codex_uri
         self._tray_state = TrayState()
         self._thread_session = ThreadSession()
+        self._selection_read_binding = SelectionReadBinding(
+            self._client,
+            self._thread_session,
+            bridge_generation=lambda: self._bridge_generation,
+            is_closing=lambda: self._closing,
+        )
         self._history_timeline = HistoryTimelineState()
         self._activity_state = ActivityState()
         self._approval_controller = ApprovalController()
@@ -586,7 +593,7 @@ class MainWindow(QMainWindow):
             )
         )
         self._history_requests = HistoryRequestCoordinator(
-            self._client,
+            self._selection_read_binding,
             self._history_refresh_timer,
         )
         self._history_stream = HistoryStreamCoordinator(
@@ -620,6 +627,9 @@ class MainWindow(QMainWindow):
             set_bottom_error=self.bottom_status_label.setText,
             set_history_error=self.history_pane.set_error,
             status_request_failed=self._history_stream.status_request_failed,
+        )
+        self._selection_read_binding.set_bridge_generation_changed_handler(
+            self._thread_interactions.on_bridge_generation_changed
         )
         self._start_global_stream()
         self._composer_adapter = create_composer_view_adapter(

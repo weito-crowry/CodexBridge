@@ -24,25 +24,34 @@ from PySide6.QtWidgets import (
 )
 
 from ..api_client import ApiClient
+from ..api_error_presentation import format_api_error
 from ..appearance import install_appearance
 from ..codex_links import codex_thread_uri, open_codex_uri
+from ..common.activity_state import ActivityState
 from ..common.runtime import RuntimeController, RuntimeExitCallbacks, RuntimeViewCallbacks
 from ..common.runtime_binding import bind_runtime_services
 from ..common.thread_list_activity import (
     ThreadListActivityCoordinator,
     ThreadListProjection,
 )
+from ..common.thread_selection import ThreadSelectionController
 from ..common.thread_session import ThreadSession
 from ..common.ui_version import UIVersion, install_ui_version_menu
 from ..config import ConsoleConfig
+from ..history_requests import HistoryRequestContext, HistoryRequestCoordinator
+from ..history_results import SelectionResultController
+from ..history_stream import HistoryStreamContext, HistoryStreamCoordinator
+from ..history_timeline import HistoryTimelineState
 from ..i18n import initialize_language, install_language_menu, tr
 from ..notification_controller import NotificationController
 from ..project_folder_actions import ProjectFolderActionsController, ProjectFolderActionsPorts
 from ..project_names import read_local_project_names
+from ..selection_read_binding import SelectionReadBinding
 from ..thread_list_pane import ThreadListPane
 from ..thread_state_observations import observe_runtime_thread_status
 from ..timer_bootstrap import RuntimeTimerCallbacks, build_runtime_timers
 from ..tray_controller import TrayController, TrayControllerPorts, TrayState
+from ..widgets import HistoryPane
 
 _EXIT_TIMEOUT_SECONDS = 12.0
 _DEFAULT_NAVIGATION_WIDTH = 280
@@ -108,6 +117,18 @@ class MainWindow(QMainWindow):
         self._global_stream_retries = 0
         self._last_selected_thread_name_id: str | None = None
         self._last_selected_thread_name = ""
+        self._selected_detail_name_id: str | None = None
+        self._selected_detail_name = ""
+        self._thread_context_cwd = ""
+        self._history_timeline = HistoryTimelineState()
+        self._activity_state = ActivityState()
+        self._selection_read_binding = SelectionReadBinding(
+            self._client,
+            self._thread_session,
+            bridge_generation=lambda: self._runtime_controller._bridge_generation,
+            is_closing=lambda: self._runtime_controller._closing,
+            allow_untracked_responses=False,
+        )
         self._navigation_width = _DEFAULT_NAVIGATION_WIDTH
         self._navigation_collapsed = False
         application = QApplication.instance()
@@ -127,7 +148,10 @@ class MainWindow(QMainWindow):
             RuntimeTimerCallbacks(
                 request_health=self._request_health,
                 request_threads=self._request_threads,
+                request_selected_status=self._request_selected_status,
+                request_selected_history=self._request_selected_history,
                 global_stream_retry=self._retry_global_stream,
+                selected_stream_retry=self._on_history_stream_retry,
                 readiness_tick=self._runtime_controller._on_readiness_tick,
                 bridge_start_retry_timeout=self._on_bridge_start_retry_timeout,
                 stop_confirmation_tick=self._runtime_controller._on_stop_confirmation_tick,
@@ -174,6 +198,62 @@ class MainWindow(QMainWindow):
             activate_console=self._tray_controller.show_console,
             play_sound=self._play_notification_sound,
         )
+        self._history_requests = HistoryRequestCoordinator(
+            self._selection_read_binding,
+            self._timers.history_refresh_timer,
+        )
+        self._history_stream = HistoryStreamCoordinator(
+            context_provider=self._history_stream_context,
+            apply_status_snapshot=self._apply_activity_snapshot,
+            accept_activity=self._accept_selected_activity,
+            set_error=self._set_history_bottom_error,
+            observe_approval_resolved=lambda _activity: False,
+            set_stream_status=self._history_stream_status_label.setText,
+            set_bottom_status=self._bottom_status_label.setText,
+            request_selected_status=self._request_selected_status,
+            schedule_selected_history_refresh=self._schedule_selected_history_refresh,
+            set_thread_active=self._set_thread_active,
+            update_thread_activity=self._update_thread_activity,
+            schedule_turn_usage_snapshot=_ignore_runtime_callback,
+            sync_approval_controls=_ignore_runtime_callback,
+            start_stream=self._client.start_stream,
+            reconnect_timer=self._timers.selected_stream_retry_timer,
+        )
+        self._selection_result_controller = SelectionResultController(
+            self._thread_session,
+            self._history_timeline,
+            apply_items=lambda payload, prepend, live_refresh: self._apply_items(
+                payload, prepend=prepend, live_refresh=live_refresh
+            ),
+            apply_status=self._apply_selected_status,
+            update_thread_activity=self._update_thread_activity,
+            render_timeline=self._render_timeline,
+            finish_request=self._finish_history_request,
+            format_error=format_api_error,
+            set_bottom_error=self._bottom_status_label.setText,
+            set_history_error=self._set_initial_history_error,
+            status_request_failed=self._history_stream.status_request_failed,
+            apply_detail=self._apply_selected_detail,
+            set_detail_error=self._set_detail_error,
+            set_live_history_error=self._set_live_history_error,
+        )
+        self._thread_selection_controller = ThreadSelectionController(
+            self._thread_session,
+            reset_history_requests=self._history_requests.reset,
+            reset_history_stream=self._history_stream.reset_selection,
+            reset_history_timeline=self._reset_history_timeline,
+            abort_selection_requests=self._selection_read_binding.abort_selection_requests,
+            stop_selected_stream=self._client.stop_stream,
+            stop_status_timer=self._timers.selected_status_timer.stop,
+            show_empty_state=self._show_empty_selection,
+            show_loading_state=self._show_loading_selection,
+            start_status_timer=self._timers.selected_status_timer.start,
+            request_snapshot=self._request_snapshot,
+        )
+        self._selection_read_binding.set_bridge_generation_changed_handler(
+            self._on_selection_bridge_generation_changed
+        )
+        self._connect_selected_history_stream()
         self._connect_global_activity()
         self._runtime_controller._codex_probe_controller.attach(
             self._runtime_controller.codex_probe
@@ -199,6 +279,10 @@ class MainWindow(QMainWindow):
     @property
     def connection_status_label(self) -> QLabel:
         return self._connection_status_label
+
+    @property
+    def history_status_label(self) -> QLabel:
+        return self._history_status_label
 
     @property
     def navigation_splitter(self) -> QSplitter:
@@ -243,6 +327,10 @@ class MainWindow(QMainWindow):
     @property
     def thread_list_activity(self) -> ThreadListActivityCoordinator:
         return self._thread_list_activity
+
+    @property
+    def history_pane(self) -> HistoryPane:
+        return self._history_pane
 
     def _build_ui(self) -> None:
         root = QWidget(self)
@@ -342,14 +430,32 @@ class MainWindow(QMainWindow):
         self._thread_presence_label.hide()
         thread_heading.addWidget(self._thread_title_label, 1)
         thread_heading.addWidget(self._thread_presence_label)
+        self._history_stream_status_label = QLabel(tr("Stream: idle"), self._thread_page)
+        self._history_stream_status_label.setObjectName("v2HistoryStreamStatus")
+        thread_heading.addWidget(self._history_stream_status_label)
         thread_heading.addWidget(self._thread_status_label)
         thread_layout.addLayout(thread_heading)
-        self._thread_conversation_placeholder = QLabel(
-            tr("Thread view is under development."), self._thread_page
+        self._thread_context_label = QLabel(self._thread_page)
+        self._thread_context_label.setObjectName("v2ThreadContext")
+        self._thread_context_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        self._thread_conversation_placeholder.setObjectName("v2Placeholder")
-        self._thread_conversation_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        thread_layout.addWidget(self._thread_conversation_placeholder, 1)
+        self._thread_context_label.hide()
+        thread_layout.addWidget(self._thread_context_label)
+        self._history_status_label = QLabel(self._thread_page)
+        self._history_status_label.setObjectName("v2HistoryStatus")
+        self._history_status_label.setWordWrap(True)
+        self._history_status_label.hide()
+        thread_layout.addWidget(self._history_status_label)
+        self._history_pane = HistoryPane(
+            self._thread_page,
+            floating_newest_button=True,
+            center_content_max_width=960,
+        )
+        self._history_pane.setObjectName("v2HistoryPane")
+        self._history_pane.activity_toggle_button.hide()
+        self._history_pane.older_requested.connect(self._request_older_history)
+        thread_layout.addWidget(self._history_pane, 1)
         self._workflow_page = self._placeholder_page(
             "Workflow view is under development.", self._page_stack
         )
@@ -538,6 +644,12 @@ class MainWindow(QMainWindow):
     def _refresh_runtime_and_threads(self) -> None:
         self._request_health()
         self._request_threads()
+        thread_id = self._thread_session.selected_thread_id
+        if thread_id is not None:
+            self._selection_read_binding.request_refresh(
+                self._thread_session.selection_generation,
+                self._request_selected_history,
+            )
 
     def _request_threads(self) -> None:
         if self._thread_list_activity.request_threads():
@@ -546,14 +658,201 @@ class MainWindow(QMainWindow):
     def _apply_api_result(self, key: str, payload: object) -> None:
         if self._runtime_binding.apply_result(key, payload):
             return
-        if key == "threads" and not self._thread_list_activity.apply_thread_list(payload):
-            self._render_thread_list_load_status()
+        if key == "threads":
+            if not self._thread_list_activity.apply_thread_list(payload):
+                self._render_thread_list_load_status()
+            return
+        if key.startswith("selection:"):
+            if not self._selection_read_binding.is_current_response(key):
+                return
+            self._selection_read_binding.finish_response(key)
+            self._selection_result_controller.apply_success(key, payload)
 
     def _apply_api_error(self, key: str, message: str) -> None:
         if self._runtime_binding.apply_error(key, message):
             return
         if key == "threads":
             self._set_thread_list_error()
+            return
+        if key.startswith("selection:"):
+            if not self._selection_read_binding.is_current_response(key):
+                return
+            self._selection_read_binding.finish_response(key)
+            self._selection_result_controller.apply_error(key, message)
+
+    def _history_request_context(self) -> HistoryRequestContext:
+        return HistoryRequestContext(
+            generation=self._thread_session.selection_generation,
+            selected_thread_id=self._thread_session.selected_thread_id,
+            next_cursor=self._history_timeline.next_cursor,
+            closing=self._runtime_controller._closing,
+        )
+
+    def _history_stream_context(self) -> HistoryStreamContext:
+        return HistoryStreamContext(
+            generation=self._thread_session.selection_generation,
+            thread_id=self._thread_session.selected_thread_id,
+            closing=self._runtime_controller._closing,
+            bridge_generation=self._runtime_controller._bridge_generation,
+        )
+
+    def _request_snapshot(self, generation: int) -> None:
+        self._selection_read_binding.request_snapshot(
+            generation,
+            self._request_history_snapshot,
+        )
+
+    def _request_history_snapshot(self, generation: int) -> None:
+        self._history_requests.request_snapshot(generation, self._history_request_context())
+
+    def _request_selected_status(self) -> None:
+        self._selection_read_binding.request_selected_status()
+
+    def _request_selected_history(self) -> None:
+        self._history_requests.request_selected_history(self._history_request_context())
+
+    def _schedule_selected_history_refresh(self) -> None:
+        self._history_requests.schedule_selected_history_refresh(self._history_request_context())
+
+    def _finish_history_request(self, key: str) -> None:
+        self._history_requests.finish_request(key, self._history_request_context())
+
+    def _request_older_history(self) -> None:
+        self._history_requests.request_older(self._history_request_context())
+
+    def _on_history_stream_retry(self) -> None:
+        self._history_stream.on_reconnect_timeout()
+
+    def _connect_selected_history_stream(self) -> None:
+        activity_received = getattr(self._client, "activity_received", None)
+        if activity_received is not None:
+            activity_received.connect(self._history_stream.apply_activity)
+        stream_state_changed = getattr(self._client, "stream_state_changed", None)
+        if stream_state_changed is not None:
+            stream_state_changed.connect(self._history_stream.apply_stream_state)
+
+    def _on_selection_bridge_generation_changed(self, _previous: int, _current: int) -> None:
+        if self._runtime_controller._closing:
+            return
+        self._history_requests.reset()
+        self._history_stream.reset_selection(self._thread_session.selected_thread_id)
+        self._timers.selected_stream_retry_timer.stop()
+        self._client.stop_stream()
+        if self._thread_session.selected_thread_id is not None:
+            self._selection_read_binding.request_refresh(
+                self._thread_session.selection_generation,
+                self._request_selected_history,
+            )
+
+    def _reset_history_timeline(self) -> None:
+        self._history_timeline.reset()
+        self._activity_state.reset()
+        self._selected_detail_name_id = None
+        self._selected_detail_name = ""
+        self._thread_context_cwd = ""
+        self._thread_context_label.clear()
+        self._thread_context_label.hide()
+
+    def _show_empty_selection(self) -> None:
+        self._history_status_label.clear()
+        self._history_status_label.hide()
+        self._history_stream_status_label.setText(tr("Stream: idle"))
+        self._history_pane.set_empty_state(tr("Select a thread to view history."))
+
+    def _show_loading_selection(self) -> None:
+        message = tr("Loading history…")
+        self._history_status_label.setText(message)
+        self._history_status_label.show()
+        self._history_pane.set_empty_state(message)
+
+    def _set_history_feedback(self, message: str) -> None:
+        self._history_status_label.setText(message)
+        self._history_status_label.setVisible(bool(message))
+
+    def _set_initial_history_error(self, message: str) -> None:
+        if self._history_timeline.entries:
+            self._set_live_history_error(message)
+            return
+        self._history_pane.set_error(message)
+        self._set_history_feedback(message)
+
+    def _set_live_history_error(self, message: str) -> None:
+        self._set_history_feedback(message)
+
+    def _set_detail_error(self, message: str) -> None:
+        self._set_history_feedback(message)
+
+    def _set_history_bottom_error(self, message: str) -> None:
+        self._bottom_status_label.setText(message)
+        self._set_live_history_error(message)
+
+    def _apply_selected_detail(self, payload: object) -> None:
+        thread_id = self._thread_session.selected_thread_id
+        if thread_id is None or not isinstance(payload, Mapping):
+            return
+        detail: Mapping[str, object] = payload
+        nested = payload.get("thread")
+        if isinstance(nested, Mapping):
+            detail = nested
+        response_id = detail.get("id")
+        if isinstance(response_id, str) and response_id != thread_id:
+            return
+        name = detail.get("name")
+        if isinstance(name, str) and name.strip():
+            self._selected_detail_name_id = thread_id
+            self._selected_detail_name = name.strip()
+            self._last_selected_thread_name_id = thread_id
+            self._last_selected_thread_name = name.strip()
+        cwd = detail.get("cwd")
+        if isinstance(cwd, str) and cwd.strip():
+            self._thread_context_cwd = cwd.strip()
+            self._thread_context_label.setText(self._thread_context_cwd)
+            self._thread_context_label.show()
+        self._present_selected_thread()
+
+    def _accept_selected_activity(self, activity: Mapping[str, object]) -> object:
+        acceptance = self._activity_state.accept_activity(activity)
+        if acceptance.accepted:
+            self._thread_list_activity.update_thread_status_from_activity(activity)
+            self._notification_controller.handle_activity(activity)
+        return acceptance
+
+    def _apply_activity_snapshot(self, snapshot: Mapping[str, object]) -> None:
+        self._activity_state.apply_snapshot(snapshot)
+
+    def _apply_selected_status(self, payload: object) -> None:
+        self._history_stream.apply_status(payload)
+        if isinstance(payload, Mapping) and isinstance(last := payload.get("last_turn"), Mapping):
+            thread_id = payload.get("thread_id")
+            if isinstance(thread_id, str):
+                self._thread_pane.set_last_turn(thread_id, last)
+
+    def _apply_items(self, payload: object, *, prepend: bool, live_refresh: bool = False) -> None:
+        if not self._history_timeline.apply_items(
+            payload, prepend=prepend, live_refresh=live_refresh
+        ):
+            return
+        self._render_timeline(prepend=prepend)
+        if not self._history_timeline.entries:
+            self._history_pane.set_empty_message(tr("No conversation history."))
+        self._set_history_feedback("")
+
+    def _render_timeline(self, *, prepend: bool = False) -> None:
+        snapshot = self._history_timeline.render(
+            selected_thread_id=self._thread_session.selected_thread_id,
+            usage_snapshots={},
+        )
+        self._history_pane.set_timeline(
+            snapshot.entries,
+            has_older=snapshot.has_older,
+            turn_statuses=snapshot.turn_statuses,
+            turn_model_metadata=snapshot.turn_model_metadata,
+            turn_usage_snapshots=snapshot.turn_usage_snapshots,
+            prepend=prepend,
+        )
+
+    def _set_thread_active(self, thread_id: str, active: bool) -> None:
+        self._thread_session.set_thread_active(thread_id, active)
 
     def _set_thread_list_error(self) -> None:
         if not self._thread_list_activity.mark_thread_list_failed():
@@ -615,8 +914,7 @@ class MainWindow(QMainWindow):
         self._present_selected_thread()
 
     def _on_thread_selected(self, thread_id: str) -> None:
-        if self._thread_session.selected_thread_id != thread_id:
-            self._thread_session.select_thread(thread_id)
+        self._thread_selection_controller.select_thread(thread_id)
         self._present_selected_thread()
 
     def _update_thread_activity(self, thread_id: str, status: str) -> None:
@@ -634,10 +932,14 @@ class MainWindow(QMainWindow):
             self._thread_status_label.setText(tr("Unknown"))
             self._thread_presence_label.clear()
             self._thread_presence_label.hide()
+            self._thread_context_label.clear()
+            self._thread_context_label.hide()
             return
         self._remember_selected_thread_name(thread_id)
         name = (
-            self._last_selected_thread_name
+            self._selected_detail_name
+            if self._selected_detail_name_id == thread_id
+            else self._last_selected_thread_name
             if self._last_selected_thread_name_id == thread_id
             else ""
         )
@@ -823,7 +1125,7 @@ class MainWindow(QMainWindow):
                 abort_codex_update_probe=_ignore_runtime_callback,
                 invalidate_usage_sequence=_ignore_runtime_callback,
                 disable_composer_controls=_ignore_runtime_callback,
-                reset_history_requests=_ignore_runtime_callback,
+                reset_history_requests=self._reset_selected_requests_for_exit,
                 cleanup_view_resources=self._cleanup_view_resources,
                 show_restart_failure=self._show_restart_failure,
                 quit_application=self._quit_application,
@@ -841,6 +1143,7 @@ class MainWindow(QMainWindow):
         self._runtime_controller._bridge_managed_retry_coordinator.on_retry_timeout()
 
     def _present_runtime_snapshot(self, snapshot: Any) -> None:
+        self._selection_read_binding.synchronize_bridge_generation()
         if snapshot.closing:
             state = tr("Closing")
         elif snapshot.launch_in_progress:
@@ -936,6 +1239,12 @@ class MainWindow(QMainWindow):
         self._timers.thread_timer.stop()
         self._timers.external_thread_timer.stop()
         self._thread_list_activity.stop_global_stream()
+
+    def _reset_selected_requests_for_exit(self) -> None:
+        self._history_requests.reset()
+        self._selection_read_binding.abort_selection_requests()
+        self._history_stream.reset_selection(None)
+        self._client.stop_stream()
 
     def _cleanup_view_resources(self) -> None:
         self._save_window_state()

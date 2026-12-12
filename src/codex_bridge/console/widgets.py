@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from math import ceil
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QHideEvent,
     QPainter,
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QTextBrowser,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -240,7 +241,13 @@ class HistoryPane(QWidget):
     _BOTTOM_FOLLOW_THRESHOLD = 20
     _TOP_THRESHOLD = 2
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        floating_newest_button: bool = False,
+        center_content_max_width: int | None = None,
+    ) -> None:
         super().__init__(parent)
         self._mode = "Conversation"
         self._expanded_conversation_items: set[tuple[str, str]] = set()
@@ -301,6 +308,9 @@ class HistoryPane(QWidget):
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setWidget(self._content)
+        if center_content_max_width is not None:
+            self._content.setMaximumWidth(max(1, center_content_max_width))
+            self._scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         self._follow_newest = True
         self._has_older = False
         self._scroll_update_pending = False
@@ -317,6 +327,9 @@ class HistoryPane(QWidget):
         self._scroll_restore_timer.timeout.connect(self._advance_timeline_scroll_restore)
         scrollbar = self._scroll.verticalScrollBar()
         scrollbar.valueChanged.connect(self._on_scroll_value_changed)
+        scrollbar.rangeChanged.connect(
+            lambda _minimum, _maximum: self._update_floating_newest_button()
+        )
         scrollbar.sliderPressed.connect(self._on_slider_pressed)
         scrollbar.sliderReleased.connect(self._on_slider_released)
         layout = QVBoxLayout(self)
@@ -326,6 +339,27 @@ class HistoryPane(QWidget):
         layout.addWidget(self.load_older_button)
         layout.addWidget(self._empty_label)
         layout.addWidget(self._scroll, 1)
+        self._floating_newest_button: QToolButton | None = None
+        if floating_newest_button:
+            button = QToolButton(self._scroll.viewport())
+            button.setObjectName("v2HistoryScrollToNewest")
+            button.setText("↓")
+            button.setAccessibleName(tr("Scroll to latest"))
+            button.setToolTip(tr("Scroll to latest"))
+            button.setFixedSize(40, 40)
+            button.setAutoRaise(True)
+            button.setStyleSheet(
+                "QToolButton#v2HistoryScrollToNewest {"
+                "border: 1px solid palette(mid); border-radius: 20px;"
+                "background: palette(highlight); color: palette(highlighted-text);"
+                "font-size: 20px; font-weight: bold; }"
+                "QToolButton#v2HistoryScrollToNewest:hover {"
+                "background: palette(midlight); }"
+            )
+            button.clicked.connect(self._jump_to_newest)
+            self._floating_newest_button = button
+            self._scroll.viewport().installEventFilter(self)
+            button.hide()
 
     @property
     def mode(self) -> str:
@@ -375,6 +409,17 @@ class HistoryPane(QWidget):
         )
         self._scroll_restore_stage = 0
         self._scroll_restore_timer.start(0)
+        self._update_floating_newest_button()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self._scroll.viewport() and event.type() in {
+            QEvent.Type.Resize,
+            QEvent.Type.Show,
+            QEvent.Type.Hide,
+        }:
+            self._position_floating_newest_button()
+            self._update_floating_newest_button()
+        return super().eventFilter(watched, event)
 
     def _visible_scroll_anchor(self) -> tuple[tuple[str, ...], int] | None:
         scroll_value = self._scroll.verticalScrollBar().value()
@@ -652,7 +697,11 @@ class HistoryPane(QWidget):
         if self._timeline_render_signature == render_signature:
             return
 
-        self._mode_scroll_anchor = None
+        self._mode_scroll_anchor = (
+            self._visible_scroll_anchor()
+            if prepend and self._floating_newest_button is not None
+            else None
+        )
         scrollbar = self._scroll.verticalScrollBar()
         old_value = scrollbar.value()
         old_maximum = scrollbar.maximum()
@@ -688,6 +737,7 @@ class HistoryPane(QWidget):
         )
         self._scroll_restore_stage = 0
         self._scroll_restore_timer.start(0)
+        self._update_floating_newest_button()
 
     def _advance_timeline_scroll_restore(self) -> None:
         state = self._scroll_restore_state
@@ -729,7 +779,15 @@ class HistoryPane(QWidget):
             return
         scrollbar = self._scroll.verticalScrollBar()
         if prepend:
-            if old_value <= self._TOP_THRESHOLD and old_maximum <= self._TOP_THRESHOLD:
+            if self._mode_scroll_anchor is not None:
+                anchor_key, offset = self._mode_scroll_anchor
+                anchor_widget = self._timeline_row_widgets.get(anchor_key)
+                target = (
+                    anchor_widget.geometry().top() - offset
+                    if anchor_widget is not None
+                    else old_value
+                )
+            elif old_value <= self._TOP_THRESHOLD and old_maximum <= self._TOP_THRESHOLD:
                 target = 0
             else:
                 target = old_value + (scrollbar.maximum() - old_maximum)
@@ -760,6 +818,11 @@ class HistoryPane(QWidget):
     ) -> None:
         if generation != self._render_generation:
             return
+        if prepend and self._mode_scroll_anchor is not None:
+            anchor_key, offset = self._mode_scroll_anchor
+            anchor_widget = self._timeline_row_widgets.get(anchor_key)
+            if anchor_widget is not None:
+                self._set_programmatic_scroll(anchor_widget.geometry().top() - offset)
         if not prepend and should_follow and has_entries and not self._user_scrolling:
             self._set_programmatic_scroll(self._scroll.verticalScrollBar().maximum())
             self._follow_newest = True
@@ -768,6 +831,65 @@ class HistoryPane(QWidget):
         self._update_load_older_visibility()
         self._scroll_update_pending = False
         self._mode_scroll_anchor = None
+        self._update_floating_newest_button()
+
+    def _jump_to_newest(self) -> None:
+        if self._floating_newest_button is None:
+            return
+        self._render_generation += 1
+        generation = self._render_generation
+        self._scroll_restore_timer.stop()
+        self._scroll_restore_state = None
+        self._scroll_restore_stage = 0
+        self._scroll_update_pending = False
+        self._mode_scroll_anchor = None
+        self._user_scrolling = False
+        self._follow_newest = True
+        self._set_programmatic_scroll(self._scroll.verticalScrollBar().maximum())
+        self._update_load_older_visibility()
+        self._update_floating_newest_button()
+        QTimer.singleShot(0, lambda: self._finish_jump_to_newest(generation))
+
+    def _finish_jump_to_newest(self, generation: int) -> None:
+        if generation != self._render_generation or self._floating_newest_button is None:
+            return
+        self._set_programmatic_scroll(self._scroll.verticalScrollBar().maximum())
+        self._follow_newest = True
+        self._update_load_older_visibility()
+        self._update_floating_newest_button()
+
+    def _position_floating_newest_button(self) -> None:
+        button = self._floating_newest_button
+        if button is None:
+            return
+        viewport = self._scroll.viewport()
+        button.move(
+            QPoint(
+                max(0, (viewport.width() - button.width()) // 2),
+                max(0, viewport.height() - button.height() - 12),
+            )
+        )
+        button.raise_()
+
+    def _update_floating_newest_button(self) -> None:
+        button = self._floating_newest_button
+        if button is None:
+            return
+        scrollbar = self._scroll.verticalScrollBar()
+        has_visible_entries = self._has_visible_timeline_entries()
+        at_bottom = scrollbar.maximum() - scrollbar.value() <= self._BOTTOM_FOLLOW_THRESHOLD
+        should_show = (
+            self.isVisible()
+            and self._scroll.isVisible()
+            and has_visible_entries
+            and scrollbar.maximum() > scrollbar.minimum()
+            and not at_bottom
+        )
+        self._position_floating_newest_button()
+        button.setVisible(should_show)
+
+    def set_empty_message(self, text: str) -> None:
+        self._empty_label.setText(text)
 
     def _set_programmatic_scroll(self, value: int) -> None:
         scrollbar = self._scroll.verticalScrollBar()
@@ -781,6 +903,7 @@ class HistoryPane(QWidget):
         scrollbar = self._scroll.verticalScrollBar()
         self._follow_newest = scrollbar.maximum() - value <= self._BOTTOM_FOLLOW_THRESHOLD
         self._update_load_older_visibility()
+        self._update_floating_newest_button()
 
     def _on_slider_pressed(self) -> None:
         self._user_scrolling = True
@@ -803,6 +926,7 @@ class HistoryPane(QWidget):
                 has_entries,
             )
         self._update_load_older_visibility()
+        self._update_floating_newest_button()
 
     def _update_load_older_visibility(self) -> None:
         scrollbar = self._scroll.verticalScrollBar()
@@ -869,6 +993,7 @@ class HistoryPane(QWidget):
         self._scroll.hide()
         self.load_older_button.hide()
         self._content.updateGeometry()
+        self._update_floating_newest_button()
 
     def set_error(self, text: str) -> None:
         self.set_empty_state(text)

@@ -36,6 +36,8 @@ class ThreadSelectionController:
         self._request_snapshot = request_snapshot
 
     def select_thread(self, thread_id: str | None) -> None:
+        if thread_id == self._session.selected_thread_id:
+            return
         generation = self._session.select_thread(thread_id)
         self._reset_history_requests()
         self._reset_history_stream(thread_id)

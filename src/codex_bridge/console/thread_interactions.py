@@ -29,7 +29,7 @@ class ThreadInteractionController:
                 thread_id
             ),
             reset_history_timeline=window._history_timeline.reset,
-            abort_selection_requests=lambda: window._client.abort_json_group("selection:"),
+            abort_selection_requests=window._selection_read_binding.abort_selection_requests,
             stop_selected_stream=window._client.stop_stream,
             stop_status_timer=window.selected_status_timer.stop,
             show_empty_state=self._show_empty_selection,
@@ -145,29 +145,29 @@ class ThreadInteractionController:
         self._pending_thread_copies.pop(key, None)
 
     def _thread_path(self, suffix: str = "") -> str:
-        window = self._window
-        assert window._selected_thread_id is not None
-        return f"/ui-api/threads/{quote(window._selected_thread_id, safe='')}{suffix}"
+        return self._window._selection_read_binding.thread_path(suffix)
 
     def _request_snapshot(self, generation: int) -> None:
-        window = self._window
-        if generation != window._selection_generation or window._selected_thread_id is None:
-            return
-        prefix = f"selection:{generation}:"
-        window._client.get_json(self._thread_path(), key=prefix + "detail")
-        window._request_history_snapshot(generation)
-        window._client.get_json(
-            self._thread_path("/status"),
-            key=prefix + "status",
-            query={"activity_limit": 50},
+        self._window._selection_read_binding.request_snapshot(
+            generation,
+            self._window._request_history_snapshot,
         )
 
     def _request_selected_status(self) -> None:
+        self._window._selection_read_binding.request_selected_status()
+
+    def on_bridge_generation_changed(self, _previous: int, _current: int) -> None:
         window = self._window
-        if window._selected_thread_id is None:
+        if window._closing:
             return
-        key = f"selection:{window._selection_generation}:status"
-        window._client.get_json(self._thread_path("/status"), key=key, query={"activity_limit": 50})
+        window._history_requests.reset()
+        window._history_stream.reset_selection(window._selected_thread_id)
+        window._client.stop_stream()
+        if window._selected_thread_id is not None:
+            window._selection_read_binding.request_refresh(
+                window._selection_generation,
+                window._request_selected_history,
+            )
 
     def select_thread(self, thread_id: str | None) -> None:
         self._selection_controller.select_thread(thread_id)

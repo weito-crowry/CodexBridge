@@ -50,6 +50,12 @@ class ApiResultDispatcher:
         if current_key is None:
             return
         key = current_key
+        if key.startswith("selection:"):
+            selection_binding = getattr(window, "_selection_read_binding", None)
+            if selection_binding is not None:
+                if not selection_binding.is_current_response(key):
+                    return
+                selection_binding.finish_response(key)
         if key in window._pending_thread_copies:
             window._apply_thread_copy_page(key, payload)
             return
@@ -207,6 +213,12 @@ class ApiResultDispatcher:
         if current_key is None:
             return
         key = current_key
+        if key.startswith("selection:"):
+            selection_binding = getattr(window, "_selection_read_binding", None)
+            if selection_binding is not None:
+                if not selection_binding.is_current_response(key):
+                    return
+                selection_binding.finish_response(key)
         if key in window._pending_thread_copies:
             window._thread_interactions.discard_copy(key)
             return

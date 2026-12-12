@@ -5,6 +5,7 @@ import pytest
 from codex_bridge.console import thread_interactions
 from codex_bridge.console.common.thread_session import ThreadSession
 from codex_bridge.console.main_window import MainWindow
+from codex_bridge.console.selection_read_binding import SelectionReadBinding
 from codex_bridge.console.thread_interactions import ThreadInteractionController
 
 
@@ -102,6 +103,12 @@ class FakeWindow:
         self._codex_uri_opener = lambda _uri: True
         self._pending_expected_only_for_type_checking = None
         self._thread_session = ThreadSession()
+        self._selection_read_binding = SelectionReadBinding(
+            self._client,
+            self._thread_session,
+            bridge_generation=lambda: 0,
+            is_closing=lambda: False,
+        )
         self._history_requests = FakeHistoryRequests()
         self._history_stream = FakeHistoryStream()
         self._history_timeline = FakeHistoryTimeline()

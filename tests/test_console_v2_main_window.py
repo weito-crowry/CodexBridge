@@ -10,12 +10,14 @@ from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QSettings, Qt, QT
 from PySide6.QtWidgets import QApplication, QTreeWidgetItem
 
 from codex_bridge.console.common.runtime import RuntimeController
+from codex_bridge.console.widgets import HistoryPane, TimelineEntry
 from tests.console_main_window_test_support import (
     FakeClient,
     FakeCodexProbe,
     FakeLauncher,
     StableTunnel,
 )
+from tests.test_console_widgets import _process_layout
 
 
 class FakeSettings:
@@ -458,6 +460,10 @@ def test_v2_thread_list_selection_filter_status_and_mode_switch_are_session_scop
         "health:0",
         "bridge-status:0",
         "threads",
+        "selection:1:detail",
+        "selection:1:turns",
+        "selection:1:items",
+        "selection:1:status",
     ]
 
     window.workflow_button.click()
@@ -505,12 +511,346 @@ def test_v2_thread_list_selection_filter_status_and_mode_switch_are_session_scop
         "health:0",
         "bridge-status:0",
         "threads",
+        "selection:1:detail",
+        "selection:1:turns",
+        "selection:1:items",
+        "selection:1:status",
     ]
 
     window.thread_pane.filter_edit.clear()
     window.thread_pane.list_widget.setCurrentItem(_thread_item(window, "thread-b"))
     assert window.thread_session.selected_thread_id == "thread-b"
     assert window.thread_session.selection_generation == selection_generation + 1
+
+
+def test_v2_selected_history_uses_shared_endpoints_modes_and_live_merge(v2_shell_factory) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    client.result(
+        "threads",
+        {"threads": [{"id": "thread-a", "name": "Alpha", "cwd": "C:/work/alpha"}]},
+    )
+    window.thread_pane.list_widget.setCurrentItem(_thread_item(window, "thread-a"))
+
+    selected_requests = client.requests[3:]
+    assert selected_requests == [
+        ("selection:1:detail", "/ui-api/threads/thread-a", None),
+        (
+            "selection:1:turns",
+            "/ui-api/threads/thread-a/turns",
+            {"limit": 20, "sort_direction": "desc"},
+        ),
+        (
+            "selection:1:items",
+            "/ui-api/threads/thread-a/items",
+            {"limit": 100, "sort_direction": "desc"},
+        ),
+        (
+            "selection:1:status",
+            "/ui-api/threads/thread-a/status",
+            {"activity_limit": 50},
+        ),
+    ]
+    assert window._timers.selected_status_timer.isActive()
+    assert window.history_pane.activity_toggle_button.isHidden()
+    request_count = len(client.requests)
+    window._on_thread_selected("thread-a")
+    assert len(client.requests) == request_count
+    assert window.thread_session.selection_generation == 1
+
+    client.result("selection:1:detail", {"id": "thread-a", "name": "Fetched", "cwd": "C:/repo"})
+    client.result("selection:1:turns", {"turns": [{"id": "turn-1", "status": "completed"}]})
+    client.result(
+        "selection:1:items",
+        {
+            "items": [
+                {
+                    "turn_id": "turn-1",
+                    "item": {"id": "answer", "type": "agentMessage", "text": "hello"},
+                }
+            ],
+            "next_cursor": "older-1",
+            "turn_model_metadata": {
+                "turn-1": {
+                    "model_candidates": [{"model": "gpt-test", "reasoning_effort": "high"}],
+                    "model_resolution_status": "resolved",
+                }
+            },
+        },
+    )
+    client.result(
+        "selection:1:status",
+        {"thread_id": "thread-a", "state": "completed", "recent_activities": []},
+    )
+
+    assert window.thread_title_label.text() == "Fetched"
+    assert window._thread_context_label.text() == "C:/repo"
+    assert [entry.item_id for entry in window._history_timeline.entries] == ["answer"]
+    assert window._history_timeline.next_cursor == "older-1"
+    assert client.streams == [("thread-a", 1)]
+    assert not client.json_posts
+
+    window._request_older_history()
+    assert client.requests[-1] == (
+        "selection:1:older:older-1",
+        "/ui-api/threads/thread-a/items",
+        {"limit": 100, "sort_direction": "desc", "cursor": "older-1"},
+    )
+    client.result(
+        "selection:1:older:older-1",
+        {
+            "items": [
+                {
+                    "turn_id": "turn-0",
+                    "item": {"id": "older", "type": "userMessage", "text": "question"},
+                },
+                {
+                    "turn_id": "turn-1",
+                    "item": {"id": "answer", "type": "agentMessage", "text": "duplicate"},
+                },
+            ],
+            "next_cursor": "older-2",
+        },
+    )
+    assert [entry.item_id for entry in window._history_timeline.entries] == ["older", "answer"]
+    assert window._history_timeline.next_cursor == "older-2"
+
+    window.history_pane.set_mode("Messages")
+    window.workflow_button.click()
+    window.thread_button.click()
+    assert window.history_pane.mode == "Messages"
+    assert window.thread_session.selection_generation == 1
+    assert [entry.item_id for entry in window._history_timeline.entries] == ["older", "answer"]
+    window._refresh_runtime_and_threads()
+    assert any(key == "selection:1:history:items" for key, _, _ in client.requests)
+    client.result(
+        "selection:1:history:items",
+        {
+            "items": [
+                {
+                    "turn_id": "turn-1",
+                    "item": {"id": "answer", "type": "agentMessage", "text": "updated"},
+                },
+                {
+                    "turn_id": "turn-2",
+                    "item": {"id": "latest", "type": "agentMessage", "text": "new"},
+                },
+            ],
+            "next_cursor": "wrong-cursor",
+        },
+    )
+    assert [(entry.item_id, entry.body) for entry in window._history_timeline.entries] == [
+        ("older", "question"),
+        ("answer", "updated"),
+        ("latest", "new"),
+    ]
+    assert window._history_timeline.next_cursor == "older-2"
+    assert not client.json_posts
+
+
+def test_v2_bridge_change_resets_selected_stream_and_rejects_old_snapshot(v2_shell_factory) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result(
+        "selection:1:status",
+        {"thread_id": "thread-a", "state": "completed", "recent_activities": []},
+    )
+    assert client.streams == [("thread-a", 1)]
+    runtime._bridge_generation += 1
+    client.result(
+        "selection:1:items",
+        {
+            "items": [
+                {
+                    "turn_id": "stale",
+                    "item": {"id": "old", "type": "agentMessage", "text": "old"},
+                }
+            ]
+        },
+    )
+
+    assert window.thread_session.selected_thread_id == "thread-a"
+    assert window._history_timeline.entries == []
+    assert window._history_stream._stream_generation != 1
+    assert any(key == "selection:1:detail" for key, _, _ in client.requests[7:])
+    client.activity(
+        1,
+        {
+            "activity_id": "old-activity",
+            "thread_id": "thread-a",
+            "turn_id": "turn-1",
+            "type": "turn_completed",
+            "status": "completed",
+            "summary": "old",
+            "details": {},
+        },
+    )
+    assert window._activity_state.rows == ()
+
+
+def test_v2_history_errors_retain_selection_and_visible_last_good_data(v2_shell_factory) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result(
+        "selection:1:items",
+        {
+            "items": [
+                {
+                    "turn_id": "turn-1",
+                    "item": {"id": "answer", "type": "agentMessage", "text": "kept"},
+                }
+            ]
+        },
+    )
+    client.failure("selection:1:detail", "404 thread not found")
+    window._request_selected_history()
+    client.failure("selection:1:history:items", "temporary history failure")
+
+    assert window.thread_session.selected_thread_id == "thread-a"
+    assert [entry.item_id for entry in window._history_timeline.entries] == ["answer"]
+    assert window.history_status_label.text()
+    assert not client.json_posts
+
+
+def test_v2_exit_stops_selected_refresh_stream_and_requests(v2_shell_factory) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result(
+        "selection:1:status",
+        {"thread_id": "thread-a", "state": "completed", "recent_activities": []},
+    )
+    window._history_stream.schedule_reconnect(window._history_stream._stream_generation)
+    assert runtime.timers.selected_status_timer.isActive()
+    assert runtime.timers.selected_stream_retry_timer.isActive()
+
+    runtime.request_sigint()
+    runtime._on_signal_tick()
+
+    assert runtime._exit_finished
+    assert not runtime.timers.selected_status_timer.isActive()
+    assert not runtime.timers.history_refresh_timer.isActive()
+    assert not runtime.timers.selected_stream_retry_timer.isActive()
+    assert client.stopped_streams >= 1
+    assert client.aborted_groups.count("selection:") >= 2
+    assert client.aborted_all
+
+
+def test_v2_selected_activity_updates_shared_status_and_notification_dedupe(
+    v2_shell_factory,
+) -> None:
+    window, client, _runtime, _probe, settings = v2_shell_factory()
+    window.show()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result(
+        "selection:1:status",
+        {"thread_id": "thread-a", "state": "completed", "recent_activities": []},
+    )
+    settings.values["notifications/approval_enabled"] = True
+    shown: list[tuple[str, str]] = []
+    window._notification_controller._show_message = lambda title, body: shown.append((title, body))
+    activity = {
+        "activity_id": "approval-one",
+        "thread_id": "thread-a",
+        "turn_id": "turn-1",
+        "type": "approval_requested",
+        "status": "requested",
+        "summary": "Approval needed",
+        "details": {"request_id": "approval-1"},
+    }
+
+    client.global_activity(1, activity)
+    client.activity(1, activity)
+    client.activity(1, activity)
+
+    assert len(shown) == 1
+    assert len(window._activity_state.rows) == 1
+    assert window.thread_session.thread_turn_statuses["thread-a"] == "needs_approval"
+    assert not client.json_posts
+
+
+def test_v2_floating_newest_button_overlays_viewport_and_cancels_pending_restore() -> None:
+    application = _application()
+    pane = HistoryPane(floating_newest_button=True, center_content_max_width=960)
+    pane.resize(520, 360)
+    pane.show()
+    entries = tuple(
+        TimelineEntry(
+            "turn-1",
+            f"message-{index}",
+            "Agent",
+            "Agent",
+            "\n".join(f"line {index}-{line}" for line in range(7)),
+            None,
+            (),
+        )
+        for index in range(24)
+    )
+    pane.set_timeline(entries)
+    _process_layout(application)
+
+    button = pane._floating_newest_button
+    assert button is not None
+    scrollbar = pane._scroll.verticalScrollBar()
+    assert scrollbar.maximum() > 0
+    assert not button.isVisible()
+    assert button.parentWidget() is pane._scroll.viewport()
+    assert button.accessibleName() == "Scroll to latest"
+    assert pane._content_layout.indexOf(button) == -1
+    assert pane._content.maximumWidth() == 960
+
+    scrollbar.setValue(0)
+    _process_layout(application)
+    assert button.isVisible()
+    viewport = pane._scroll.viewport()
+    assert button.geometry().center().x() == viewport.rect().center().x()
+
+    anchor_before = pane._visible_scroll_anchor()
+    assert anchor_before is not None
+    older = TimelineEntry("turn-0", "older", "User", "User", "question", None, ())
+    pane.set_timeline((older, *entries), has_older=True, prepend=True)
+    _process_layout(application)
+    anchor_widget = pane._timeline_row_widgets[anchor_before[0]]
+    assert anchor_widget.geometry().top() - scrollbar.value() == anchor_before[1]
+    assert not pane._follow_newest
+    assert button.isVisible()
+
+    scrollbar.setValue(0)
+    _process_layout(application)
+    live_entry = TimelineEntry("turn-1", "live", "Agent", "Agent", "live update", None, ())
+    pane.set_timeline((older, *entries, live_entry), has_older=True)
+    _process_layout(application)
+    assert scrollbar.value() == 0
+    assert not pane._follow_newest
+    assert button.isVisible()
+
+    latest = TimelineEntry("turn-2", "latest", "Agent", "Agent", "new", None, ())
+    pane.set_timeline((older, *entries, live_entry, latest), has_older=True)
+    assert pane._scroll_restore_state is not None
+    button.click()
+    assert pane._follow_newest
+    assert pane._scroll_restore_state is None
+    assert not pane._scroll_restore_timer.isActive()
+    _process_layout(application)
+    assert scrollbar.value() == scrollbar.maximum()
+    assert not button.isVisible()
+
+    scrollbar.setValue(0)
+    _process_layout(application)
+    pane.hide()
+    assert not button.isVisible()
+    pane.show()
+    _process_layout(application)
+    assert button.isVisible()
+    pane.set_empty_state("Select a thread to view history.")
+    assert not button.isVisible()
+    pane.close()
 
 
 def test_v2_thread_list_error_state_survives_hidden_mode_and_success_clears_it(

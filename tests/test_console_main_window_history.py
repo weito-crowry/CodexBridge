@@ -1581,6 +1581,29 @@ def test_main_window_keeps_history_when_turn_model_metadata_is_unavailable() -> 
     window.close()
 
 
+def test_bridge_generation_change_discards_inflight_selected_history_response() -> None:
+    _application()
+    client = FakeClient()
+    window = MainWindow(_config(), api_client=client, tray_available=False)
+    window.select_thread("thread-a")
+    selection_generation = window._selection_generation
+
+    window._bridge_generation += 1
+    client.result(
+        f"selection:{selection_generation}:items",
+        {"items": [{"turn_id": "stale-turn", "item": _item("stale", "agentMessage", text="old")}]},
+    )
+
+    assert window._selected_thread_id == "thread-a"
+    assert window._selection_generation == selection_generation
+    assert window._timeline_entries == []
+    assert any(
+        key == f"selection:{selection_generation}:status"
+        for key, _path, _query in client.requests[4:]
+    )
+    window.close()
+
+
 def test_activity_is_deduplicated_and_bounded() -> None:
     _application()
     client = FakeClient()

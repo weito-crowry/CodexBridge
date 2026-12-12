@@ -23,6 +23,9 @@ class SelectionResultController:
         set_bottom_error: Callable[[str], None],
         set_history_error: Callable[[str], None],
         status_request_failed: Callable[[str], None],
+        apply_detail: Callable[[object], None] | None = None,
+        set_detail_error: Callable[[str], None] | None = None,
+        set_live_history_error: Callable[[str], None] | None = None,
     ) -> None:
         self._session = session
         self._timeline = timeline
@@ -35,6 +38,9 @@ class SelectionResultController:
         self._set_bottom_error = set_bottom_error
         self._set_history_error = set_history_error
         self._status_request_failed = status_request_failed
+        self._apply_detail = apply_detail or (lambda _payload: None)
+        self._set_detail_error = set_detail_error or (lambda _message: None)
+        self._set_live_history_error = set_live_history_error or (lambda _message: None)
 
     def apply_success(self, key: str, payload: object) -> None:
         selection = self._session.current_selection(key)
@@ -45,6 +51,7 @@ class SelectionResultController:
         if live_refresh:
             suffix = suffix.removeprefix("history:")
         if suffix == "detail":
+            self._apply_detail(payload)
             return
         if suffix == "turns":
             has_active_turn = self._timeline.apply_turns(payload, live_refresh=live_refresh)
@@ -86,6 +93,10 @@ class SelectionResultController:
         if suffix in {"items", "turns"} or suffix.startswith("older:"):
             if not live_refresh:
                 self._set_history_error(display_message)
+            else:
+                self._set_live_history_error(display_message)
+        elif suffix == "detail":
+            self._set_detail_error(display_message)
         if suffix == "status":
             self._status_request_failed(message)
         self._finish_request(key)

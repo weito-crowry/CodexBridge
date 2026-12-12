@@ -66,3 +66,16 @@ def test_clearing_selection_resets_old_stream_and_restores_empty_state() -> None
         ("status_timer_stopped",),
         ("empty_state_shown",),
     ]
+
+
+def test_selecting_the_current_thread_again_does_not_restart_its_history() -> None:
+    session = ThreadSession()
+    session.select_thread("thread-a")
+    events: list[object] = []
+    controller = _controller(session, events)
+
+    controller.select_thread("thread-a")
+
+    assert session.selection_generation == 1
+    assert session.selected_thread_id == "thread-a"
+    assert events == []
