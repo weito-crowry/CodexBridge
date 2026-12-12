@@ -44,6 +44,7 @@ class FakeClient:
         self.requests: list[tuple[str, str, dict[str, object] | None]] = []
         self.streams: list[tuple[str, int]] = []
         self.global_streams: list[int] = []
+        self.stopped_global_streams = 0
         self.aborted_groups: list[str] = []
         self.stopped_streams = 0
         self.aborted_all = False
@@ -88,7 +89,7 @@ class FakeClient:
         self.global_streams.append(generation)
 
     def stop_global_stream(self) -> None:
-        pass
+        self.stopped_global_streams += 1
 
     def abort_all(self) -> None:
         self.aborted_all = True

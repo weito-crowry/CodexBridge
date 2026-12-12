@@ -84,6 +84,10 @@ from .common.runtime import (
     RuntimeViewCallbacks,
 )
 from .common.runtime_binding import RuntimeBinding, bind_runtime_services
+from .common.thread_list_activity import (
+    ThreadListActivityCoordinator,
+    ThreadListProjection,
+)
 from .common.thread_session import ThreadSession
 from .common.ui_version import UIVersion, install_ui_version_menu
 from .composer_adapter import create_composer_view_adapter
@@ -127,7 +131,7 @@ from .runtime_ui import _RUNTIME_LABELS, RuntimeUiPresenter
 from .settings_actions import SettingsActionController, SettingsActionState
 from .thread_interactions import ThreadInteractionController
 from .thread_state_observations import (
-    classify_activity_thread_status,
+    classify_activity_thread_status as classify_activity_thread_status,
 )
 from .thread_state_observations import (
     observe_runtime_thread_status as _runtime_thread_status_observation,
@@ -494,7 +498,7 @@ class MainWindow(QMainWindow):
         )
         self._global_stream_generation = 1
         self._global_stream_retries = 0
-        self._global_stream_retry_initial_ms = 1_000
+        self._global_stream_retry_initial_ms = 1_500
         self._global_stream_retry_max_ms = 30_000
         self._set_initial_size()
         self._build_timers()
@@ -502,6 +506,23 @@ class MainWindow(QMainWindow):
             self._runtime_controller,
             sync_codex_update_controls=self._sync_codex_update_controls,
             clock=monotonic,
+        )
+        self._thread_list_activity = ThreadListActivityCoordinator(
+            self._client,
+            self._thread_session,
+            is_closing=lambda: self._closing,
+            stream_generation=lambda: self._global_stream_generation,
+            has_external_thread_monitor=lambda: self._external_thread_monitor is not None,
+            start_retry_timer=lambda delay_ms: self._global_stream_retry_timer.start(delay_ms),
+            stop_retry_timer=self._global_stream_retry_timer.stop,
+            render_thread_list=self._render_thread_list_projection,
+            render_external_running_threads=self._render_external_running_threads,
+            update_thread_activity=self._update_thread_activity,
+            notify_activity=self._notification_controller.handle_activity,
+            observe_thread_status=_runtime_thread_status_observation,
+            read_project_names=lambda: read_local_project_names(),
+            retry_count_changed=lambda count: setattr(self, "_global_stream_retries", count),
+            on_selection_missing=lambda _thread_id: self._thread_interactions.select_thread(None),
         )
         if enable_external_thread_monitor and self._external_thread_monitor is None:
             self._external_thread_monitor = ExternalThreadMonitor(
@@ -516,6 +537,7 @@ class MainWindow(QMainWindow):
             self,
             read_project_names=lambda: read_local_project_names(),
             observe_thread_status=lambda thread: _runtime_thread_status_observation(thread),
+            thread_list_activity=self._thread_list_activity,
         )
         self._project_folder_actions_controller = ProjectFolderActionsController(
             ProjectFolderActionsPorts(
@@ -1159,46 +1181,19 @@ class MainWindow(QMainWindow):
             QApplication.beep()
 
     def _start_global_stream(self) -> None:
-        start = getattr(self._client, "start_global_stream", None)
-        if callable(start) and not self._closing:
-            start(self._global_stream_generation)
+        self._thread_list_activity.start_global_stream()
 
     def _apply_global_activity(self, generation: int, payload: object) -> None:
-        if self._closing or generation != self._global_stream_generation:
-            return
-        if isinstance(payload, Mapping) and payload.get("type") == "external_threads":
-            self._apply_external_running_threads(payload.get("threads", {}))
-            return
-        self._update_thread_status_from_activity(payload)
-        self._notification_controller.handle_activity(payload)
+        self._thread_list_activity.apply_global_activity(generation, payload)
 
     def _update_thread_status_from_activity(self, payload: object) -> None:
-        observation = classify_activity_thread_status(payload)
-        if observation is None:
-            return
-        thread_id, status = observation
-        self._update_thread_activity(thread_id, status)
+        self._thread_list_activity.update_thread_status_from_activity(payload)
 
     def _apply_global_stream_state(self, generation: int, state: str) -> None:
-        if generation != self._global_stream_generation:
-            return
-        if state == "connected":
-            self._global_stream_retries = 0
-            self._global_stream_retry_timer.stop()
-        elif state == "disconnected" and not self._closing:
-            if self._external_thread_monitor is None:
-                self._apply_external_running_threads({})
-            delay_ms = min(
-                self._global_stream_retry_initial_ms * (2**self._global_stream_retries),
-                self._global_stream_retry_max_ms,
-            )
-            self._global_stream_retry_timer.start(delay_ms)
+        self._thread_list_activity.apply_global_stream_state(generation, state)
 
     def _retry_global_stream(self) -> None:
-        if self._closing:
-            return
-        self._global_stream_retries += 1
-        self._start_global_stream()
+        self._thread_list_activity.retry_global_stream()
 
     def _create_or_show_usage_history_window(self) -> None:
         if self._usage_history_window is None:
@@ -1697,7 +1692,7 @@ class MainWindow(QMainWindow):
         self._client.get_json("/ui-api/status", key=f"bridge-status:{self._bridge_generation}")
 
     def _request_threads(self) -> None:
-        self._client.get_json("/ui-api/threads", key="threads", query={"limit": 100})
+        self._thread_list_activity.request_threads()
 
     def _request_external_thread_scan(self) -> None:
         if self._closing or self._external_thread_monitor is None:
@@ -1705,27 +1700,37 @@ class MainWindow(QMainWindow):
         self._external_thread_monitor.request_scan()
 
     def _apply_external_running_threads(self, payload: object) -> None:
-        if self._closing or not isinstance(payload, Mapping):
-            return
-        threads: dict[str, dict[str, object]] = {}
-        for thread_id, thread in payload.items():
-            if not isinstance(thread_id, str) or not isinstance(thread, Mapping):
-                continue
-            if thread.get("id") != thread_id or not isinstance(thread.get("cwd"), str):
-                continue
-            threads[thread_id] = dict(thread)
-        if threads == self._external_running_threads:
-            return
-        self._external_running_threads = threads
-        self.thread_pane.set_external_running_threads(threads)
+        self._thread_list_activity.apply_external_running_threads(payload)
+
+    def _render_external_running_threads(self, threads: Mapping[str, Mapping[str, object]]) -> None:
+        normalized = {thread_id: dict(thread) for thread_id, thread in threads.items()}
+        self._external_running_threads = normalized
+        self.thread_pane.set_external_running_threads(normalized)
+
+    def _render_thread_list_projection(self, projection: ThreadListProjection) -> None:
+        threads = [dict(thread) for thread in projection.threads]
+        self.thread_pane.set_threads(
+            threads,
+            thread_statuses=projection.session.thread_turn_statuses,
+            project_names=projection.project_names,
+        )
+        if not threads and self.thread_pane.thread_count == 0:
+            self.thread_pane.set_empty_state(tr("No threads found."))
+        self._sync_empty_state()
 
     def _stop_external_thread_monitor(self) -> None:
+        thread_timer = getattr(self, "thread_timer", None)
+        if thread_timer is not None:
+            thread_timer.stop()
         timer = getattr(self, "external_thread_timer", None)
         if timer is not None:
             timer.stop()
         monitor = getattr(self, "_external_thread_monitor", None)
         if monitor is not None:
             monitor.stop()
+        coordinator = getattr(self, "_thread_list_activity", None)
+        if coordinator is not None:
+            coordinator.stop_global_stream()
 
     def _rename_thread(self, thread_id: str) -> None:
         self._thread_interactions._rename_thread(thread_id, get_text=QInputDialog.getText)

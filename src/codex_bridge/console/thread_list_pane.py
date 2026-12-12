@@ -82,8 +82,15 @@ class ThreadListPane(QWidget):
     _RUNNING_MARKER_ROLE = Qt.ItemDataRole.UserRole + 6
     _OTHER_GROUP_KEY = "\x00other"
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        allow_thread_modification: bool = True,
+        notify_on_current_item: bool = False,
+    ) -> None:
         super().__init__(parent)
+        self._allow_thread_modification = allow_thread_modification
         self._threads: list[dict[str, object]] = []
         self._server_threads: list[dict[str, object]] = []
         self._external_running_threads: dict[str, dict[str, object]] = {}
@@ -115,6 +122,8 @@ class ThreadListPane(QWidget):
         self.list_widget.itemActivated.connect(self._emit_selected)
         self.list_widget.itemClicked.connect(self._emit_selected)
         self.list_widget.currentItemChanged.connect(self._remember_selected_thread)
+        if notify_on_current_item:
+            self.list_widget.currentItemChanged.connect(self._emit_current_selected)
         self.list_widget.itemCollapsed.connect(self._group_collapsed)
         self.list_widget.itemExpanded.connect(self._group_expanded)
         self.list_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -122,6 +131,9 @@ class ThreadListPane(QWidget):
         header, self.name_untitled_button = build_thread_list_header(
             title, self.refresh_button, self.bulk_thread_naming_requested.emit
         )
+        if not allow_thread_modification:
+            self.name_untitled_button.setEnabled(False)
+            self.name_untitled_button.setToolTip(tr("Available in a later version."))
         layout = QVBoxLayout(self)
         layout.addLayout(header)
         layout.addWidget(self.filter_edit)
@@ -569,6 +581,17 @@ class ThreadListPane(QWidget):
             self._selected_thread_id = thread_id
             self.thread_selected.emit(thread_id)
 
+    def _emit_current_selected(
+        self, current: QTreeWidgetItem | None, previous: QTreeWidgetItem | None
+    ) -> None:
+        if self._rendering or current is None:
+            return
+        thread_id = current.data(0, Qt.ItemDataRole.UserRole)
+        previous_id = previous.data(0, Qt.ItemDataRole.UserRole) if previous is not None else None
+        if isinstance(thread_id, str) and thread_id != previous_id:
+            self._selected_thread_id = thread_id
+            self.thread_selected.emit(thread_id)
+
     def _thread_for_id(self, thread_id: str) -> dict[str, object] | None:
         for thread in self._threads:
             if thread.get("id") == thread_id:
@@ -653,6 +676,9 @@ class ThreadListPane(QWidget):
         rename_action.triggered.connect(
             lambda _checked=False, thread_id=thread_id: self.thread_rename_requested.emit(thread_id)
         )
+        if not self._allow_thread_modification:
+            rename_action.setEnabled(False)
+            rename_action.setToolTip(tr("Available in a later version."))
         open_codex_action = menu.addAction(tr("Open in Codex App"))
         open_codex_action.triggered.connect(
             lambda _checked=False, thread_id=thread_id: self.thread_open_requested.emit(thread_id)
@@ -671,6 +697,9 @@ class ThreadListPane(QWidget):
         copy_content_action.triggered.connect(
             lambda _checked=False, thread_id=thread_id: self.thread_copy_requested.emit(thread_id)
         )
+        if not self._allow_thread_modification:
+            copy_content_action.setEnabled(False)
+            copy_content_action.setToolTip(tr("Available in a later version."))
         menu.addSeparator()
         open_cwd_action = menu.addAction(tr("Open working folder"))
         thread = self._thread_for_id(thread_id)
@@ -696,7 +725,9 @@ class ThreadListPane(QWidget):
         openable = self._openable_cwd(cwd) is not None
 
         new_thread_action = menu.addAction(tr("Start a new thread…"))
-        new_thread_action.setEnabled(openable)
+        new_thread_action.setEnabled(openable and self._allow_thread_modification)
+        if not self._allow_thread_modification:
+            new_thread_action.setToolTip(tr("Available in a later version."))
         new_thread_action.triggered.connect(
             lambda _checked=False, cwd=cwd: self.new_thread_for_folder_requested.emit(cwd)
         )

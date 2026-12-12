@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 from .api_error_presentation import format_api_error
+from .common.thread_list_activity import ThreadListActivityCoordinator
 from .i18n import tr
 
 if TYPE_CHECKING:
@@ -26,10 +27,12 @@ class ApiResultDispatcher:
         *,
         read_project_names: Callable[[], dict[str, str]],
         observe_thread_status: Callable[[Mapping[str, object]], tuple[bool, str | None]],
+        thread_list_activity: ThreadListActivityCoordinator | None = None,
     ) -> None:
         self._window = window
         self._read_project_names = read_project_names
         self._observe_thread_status = observe_thread_status
+        self._thread_list_activity = thread_list_activity
 
     def apply_result(self, key: str, payload: object) -> None:
         window = self._window
@@ -159,6 +162,9 @@ class ApiResultDispatcher:
             window._apply_launch_status(payload)
             return
         if key == "threads":
+            if self._thread_list_activity is not None:
+                self._thread_list_activity.apply_thread_list(payload)
+                return
             if isinstance(payload, Mapping) and isinstance(payload.get("threads"), list):
                 external = payload.get("external_threads")
                 if isinstance(external, list):

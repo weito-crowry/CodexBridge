@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
-from PySide6.QtCore import QSettings, Qt
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtCore import QProcess, QSettings, Qt, QUrl
+from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMenu,
     QPushButton,
+    QSplitter,
     QStackedWidget,
     QSystemTrayIcon,
     QToolButton,
@@ -23,15 +25,30 @@ from PySide6.QtWidgets import (
 
 from ..api_client import ApiClient
 from ..appearance import install_appearance
+from ..codex_links import codex_thread_uri, open_codex_uri
 from ..common.runtime import RuntimeController, RuntimeExitCallbacks, RuntimeViewCallbacks
 from ..common.runtime_binding import bind_runtime_services
+from ..common.thread_list_activity import (
+    ThreadListActivityCoordinator,
+    ThreadListProjection,
+)
+from ..common.thread_session import ThreadSession
 from ..common.ui_version import UIVersion, install_ui_version_menu
 from ..config import ConsoleConfig
 from ..i18n import initialize_language, install_language_menu, tr
+from ..notification_controller import NotificationController
+from ..project_folder_actions import ProjectFolderActionsController, ProjectFolderActionsPorts
+from ..project_names import read_local_project_names
+from ..thread_list_pane import ThreadListPane
+from ..thread_state_observations import observe_runtime_thread_status
 from ..timer_bootstrap import RuntimeTimerCallbacks, build_runtime_timers
 from ..tray_controller import TrayController, TrayControllerPorts, TrayState
 
 _EXIT_TIMEOUT_SECONDS = 12.0
+_DEFAULT_NAVIGATION_WIDTH = 280
+_MIN_NAVIGATION_WIDTH = 180
+_MIN_WORKSPACE_WIDTH = 220
+_MAX_NAVIGATION_WIDTH = 560
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -40,7 +57,7 @@ def _ignore_runtime_callback(*_args: object) -> None:
 
 
 class MainWindow(QMainWindow):
-    """Minimal V2 shell over the shared Console runtime services."""
+    """V2 shell over the shared Console runtime and thread-list services."""
 
     _appearance_menu: QMenu
 
@@ -86,20 +103,29 @@ class MainWindow(QMainWindow):
         self._quit_application = quit_application or self._quit_qapplication
         self._tray_state = TrayState()
         self._last_connection_status = ""
+        self._thread_session = ThreadSession()
+        self._global_stream_generation = 1
+        self._global_stream_retries = 0
+        self._navigation_width = _DEFAULT_NAVIGATION_WIDTH
+        self._navigation_collapsed = False
         application = QApplication.instance()
         if isinstance(application, QApplication):
             self.setWindowIcon(application.windowIcon())
 
         self.setWindowTitle("CodexBridge Console")
+        self.setMinimumSize(360, 320)
         self._build_ui()
         install_appearance(self, settings, appearance_system_scheme_getter)
         self._install_settings_menu()
         self._restore_window_state()
+        self._restore_navigation_state()
 
         build_runtime_timers(
             self._runtime_controller,
             RuntimeTimerCallbacks(
                 request_health=self._request_health,
+                request_threads=self._request_threads,
+                global_stream_retry=self._retry_global_stream,
                 readiness_tick=self._runtime_controller._on_readiness_tick,
                 bridge_start_retry_timeout=self._on_bridge_start_retry_timeout,
                 stop_confirmation_tick=self._runtime_controller._on_stop_confirmation_tick,
@@ -109,16 +135,52 @@ class MainWindow(QMainWindow):
             exit_timeout_seconds=_EXIT_TIMEOUT_SECONDS,
             start_background_polling=False,
         )
+        timers = self._runtime_controller.timers
+        if timers is None:
+            raise RuntimeError("V2 RuntimeTimerCollection was not initialized")
+        self._timers = timers
         self._runtime_binding = bind_runtime_services(self._runtime_controller)
+        self._thread_list_activity = ThreadListActivityCoordinator(
+            self._client,
+            self._thread_session,
+            is_closing=lambda: self._runtime_controller._closing,
+            stream_generation=lambda: self._global_stream_generation,
+            has_external_thread_monitor=lambda: False,
+            start_retry_timer=lambda delay_ms: self._timers.global_stream_retry_timer.start(
+                delay_ms
+            ),
+            stop_retry_timer=self._timers.global_stream_retry_timer.stop,
+            render_thread_list=self._render_thread_list_projection,
+            render_external_running_threads=self._render_external_running_threads,
+            update_thread_activity=self._update_thread_activity,
+            notify_activity=lambda activity: self._notification_controller.handle_activity(
+                activity
+            ),
+            observe_thread_status=self._observe_thread_status,
+            read_project_names=lambda: read_local_project_names(),
+            can_render_thread_list=lambda: self._page_stack.currentIndex() == 0,
+            retry_count_changed=lambda count: setattr(self, "_global_stream_retries", count),
+        )
         self._connect_runtime()
         self._bind_runtime_view()
         self._bind_runtime_exit()
         self._build_tray(tray_factory)
+        self._notification_controller = NotificationController(
+            self._appearance_settings,
+            show_message=self._show_notification,
+            is_window_active=self.isActiveWindow,
+            activate_console=self._tray_controller.show_console,
+            play_sound=self._play_notification_sound,
+        )
+        self._connect_global_activity()
         self._runtime_controller._codex_probe_controller.attach(
             self._runtime_controller.codex_probe
         )
         self._runtime_controller.codex_probe.start()
         self._request_health()
+        self._timers.thread_timer.start()
+        self._thread_list_activity.request_threads()
+        self._thread_list_activity.start_global_stream()
 
     @property
     def page_stack(self) -> QStackedWidget:
@@ -136,59 +198,213 @@ class MainWindow(QMainWindow):
     def connection_status_label(self) -> QLabel:
         return self._connection_status_label
 
+    @property
+    def navigation_splitter(self) -> QSplitter:
+        return self._navigation_splitter
+
+    @property
+    def navigation_stack(self) -> QStackedWidget:
+        return self._navigation_stack
+
+    @property
+    def navigation_toggle_button(self) -> QToolButton:
+        return self._navigation_toggle_button
+
+    @property
+    def new_action_button(self) -> QPushButton:
+        return self._new_action_button
+
+    @property
+    def thread_pane(self) -> ThreadListPane:
+        return self._thread_pane
+
+    @property
+    def thread_title_label(self) -> QLabel:
+        return self._thread_title_label
+
+    @property
+    def thread_status_label(self) -> QLabel:
+        return self._thread_status_label
+
+    @property
+    def thread_session(self) -> ThreadSession:
+        return self._thread_session
+
+    @property
+    def thread_list_activity(self) -> ThreadListActivityCoordinator:
+        return self._thread_list_activity
+
     def _build_ui(self) -> None:
         root = QWidget(self)
         layout = QVBoxLayout(root)
-        header = QHBoxLayout()
-        brand = QLabel("CodexBridge", root)
-        brand.setObjectName("v2Brand")
-        header.addWidget(brand)
-        header.addStretch(1)
+        layout.setContentsMargins(12, 10, 12, 8)
+        layout.setSpacing(8)
+        header = QGridLayout()
+        self._header_layout = header
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setHorizontalSpacing(10)
+        header.setVerticalSpacing(6)
 
+        brand_group = QWidget(root)
+        brand_layout = QHBoxLayout(brand_group)
+        brand_layout.setContentsMargins(0, 0, 0, 0)
+        brand_layout.setSpacing(8)
+        self._navigation_toggle_button = QToolButton(brand_group)
+        self._navigation_toggle_button.setText("☰")
+        self._navigation_toggle_button.setCheckable(True)
+        self._navigation_toggle_button.setChecked(True)
+        self._navigation_toggle_button.setAccessibleName(tr("Toggle navigation"))
+        self._navigation_toggle_button.setToolTip(tr("Toggle navigation"))
+        self._navigation_toggle_button.clicked.connect(self._set_navigation_open)
+        brand_layout.addWidget(self._navigation_toggle_button)
+        brand = QLabel("CodexBridge", brand_group)
+        brand.setObjectName("v2Brand")
+        brand_layout.addWidget(brand)
+
+        mode_group = QWidget(root)
+        mode_layout = QHBoxLayout(mode_group)
+        mode_layout.setContentsMargins(0, 0, 0, 0)
+        mode_layout.setSpacing(4)
         self._page_group = QButtonGroup(self)
         self._page_group.setExclusive(True)
-        self._thread_button = QPushButton(tr("Thread"), root)
+        self._thread_button = QPushButton(tr("Thread"), mode_group)
         self._thread_button.setCheckable(True)
-        self._workflow_button = QPushButton(tr("Workflow"), root)
+        self._thread_button.setAccessibleName(tr("Thread"))
+        self._workflow_button = QPushButton(tr("Workflow"), mode_group)
         self._workflow_button.setCheckable(True)
+        self._workflow_button.setAccessibleName(tr("Workflow"))
         self._page_group.addButton(self._thread_button, 0)
         self._page_group.addButton(self._workflow_button, 1)
         self._thread_button.setChecked(True)
-        header.addWidget(self._thread_button)
-        header.addWidget(self._workflow_button)
-        header.addStretch(1)
+        mode_layout.addWidget(self._thread_button)
+        mode_layout.addWidget(self._workflow_button)
 
+        self._right_header = QWidget(root)
+        right_layout = QHBoxLayout(self._right_header)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(6)
+        self._new_action_button = QPushButton(self._right_header)
+        self._new_action_button.setEnabled(False)
+        self._new_action_button.setToolTip(tr("Available in a later version."))
         self._connection_status_label = QLabel(
-            tr("Connection: {p0}", p0=tr("Connection checking")), root
+            tr("Connection: {p0}", p0=tr("Connection checking")), self._right_header
         )
         self._connection_status_label.setObjectName("v2ConnectionStatus")
         self._connection_status_label.setAccessibleName(tr("Connection"))
-        header.addWidget(self._connection_status_label)
-        self._refresh_button = QPushButton(tr("Refresh"), root)
-        self._refresh_button.clicked.connect(self._request_health)
-        header.addWidget(self._refresh_button)
-        self._settings_button = QToolButton(root)
+        self._connection_status_label.setMinimumWidth(70)
+        self._connection_status_label.setToolTip(
+            tr("Connection: {p0}", p0=tr("Connection checking"))
+        )
+        self._refresh_button = QPushButton(tr("Refresh"), self._right_header)
+        self._refresh_button.clicked.connect(self._refresh_runtime_and_threads)
+        self._settings_button = QToolButton(self._right_header)
         self._settings_button.setText(tr("Settings"))
         self._settings_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        header.addWidget(self._settings_button)
+        right_layout.addWidget(self._new_action_button)
+        right_layout.addWidget(self._connection_status_label, 1)
+        right_layout.addWidget(self._refresh_button)
+        right_layout.addWidget(self._settings_button)
+
+        header.addWidget(brand_group, 0, 0)
+        header.addWidget(mode_group, 0, 1, Qt.AlignmentFlag.AlignHCenter)
+        header.addWidget(self._right_header, 0, 2, Qt.AlignmentFlag.AlignRight)
+        header.setColumnStretch(0, 0)
+        header.setColumnStretch(1, 1)
+        header.setColumnStretch(2, 0)
         layout.addLayout(header)
 
         self._page_stack = QStackedWidget(root)
-        self._thread_placeholder = self._placeholder_page(
-            "Thread view is under development.", self._page_stack
+        self._thread_page = QWidget(self._page_stack)
+        thread_layout = QVBoxLayout(self._thread_page)
+        thread_layout.setContentsMargins(8, 6, 8, 6)
+        thread_layout.setSpacing(10)
+        thread_heading = QHBoxLayout()
+        self._thread_title_label = QLabel(tr("No thread selected."), self._thread_page)
+        self._thread_title_label.setObjectName("v2ThreadTitle")
+        self._thread_title_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        self._workflow_placeholder = self._placeholder_page(
+        self._thread_status_label = QLabel(tr("Unknown"), self._thread_page)
+        self._thread_status_label.setObjectName("v2ThreadStatus")
+        thread_heading.addWidget(self._thread_title_label, 1)
+        thread_heading.addWidget(self._thread_status_label)
+        thread_layout.addLayout(thread_heading)
+        self._thread_conversation_placeholder = QLabel(
+            tr("Thread view is under development."), self._thread_page
+        )
+        self._thread_conversation_placeholder.setObjectName("v2Placeholder")
+        self._thread_conversation_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        thread_layout.addWidget(self._thread_conversation_placeholder, 1)
+        self._workflow_page = self._placeholder_page(
             "Workflow view is under development.", self._page_stack
         )
-        self._page_stack.addWidget(self._thread_placeholder)
-        self._page_stack.addWidget(self._workflow_placeholder)
-        layout.addWidget(self._page_stack, 1)
+        self._page_stack.addWidget(self._thread_page)
+        self._page_stack.addWidget(self._workflow_page)
+
+        self._navigation_stack = QStackedWidget(root)
+        thread_navigation = QWidget(self._navigation_stack)
+        thread_navigation_layout = QVBoxLayout(thread_navigation)
+        thread_navigation_layout.setContentsMargins(0, 0, 0, 0)
+        thread_navigation_layout.setSpacing(4)
+        self._thread_load_status_label = QLabel(thread_navigation)
+        self._thread_load_status_label.setWordWrap(True)
+        self._thread_load_status_label.hide()
+        thread_navigation_layout.addWidget(self._thread_load_status_label)
+        self._thread_pane = ThreadListPane(
+            thread_navigation,
+            allow_thread_modification=False,
+            notify_on_current_item=True,
+        )
+        self._thread_pane.thread_selected.connect(self._on_thread_selected)
+        self._thread_pane.thread_open_requested.connect(self._open_thread_in_codex)
+        self._thread_pane.refresh_requested.connect(self._request_threads)
+        thread_navigation_layout.addWidget(self._thread_pane, 1)
+        self._workflow_navigation = self._placeholder_page(
+            "Workflow view is under development.", self._navigation_stack
+        )
+        self._navigation_stack.addWidget(thread_navigation)
+        self._navigation_stack.addWidget(self._workflow_navigation)
+        self._navigation_splitter = QSplitter(Qt.Orientation.Horizontal, root)
+        self._navigation_splitter.setChildrenCollapsible(True)
+        self._navigation_splitter.setCollapsible(0, True)
+        self._navigation_splitter.setCollapsible(1, False)
+        self._navigation_splitter.setHandleWidth(5)
+        self._navigation_stack.setMinimumWidth(_MIN_NAVIGATION_WIDTH)
+        self._page_stack.setMinimumWidth(_MIN_WORKSPACE_WIDTH)
+        self._navigation_splitter.addWidget(self._navigation_stack)
+        self._navigation_splitter.addWidget(self._page_stack)
+        self._navigation_splitter.setStretchFactor(0, 0)
+        self._navigation_splitter.setStretchFactor(1, 1)
+        self._navigation_splitter.setSizes(
+            [_DEFAULT_NAVIGATION_WIDTH, max(0, self.width() - _DEFAULT_NAVIGATION_WIDTH)]
+        )
+        self._navigation_splitter.splitterMoved.connect(self._remember_navigation_width)
+        layout.addWidget(self._navigation_splitter, 1)
 
         self._bottom_status_label = QLabel("", root)
         self._bottom_status_label.setObjectName("v2RuntimeDetail")
+        self._bottom_status_label.setMargin(0)
+        self._bottom_status_label.setMinimumHeight(0)
         layout.addWidget(self._bottom_status_label)
+        self._project_folder_actions = ProjectFolderActionsController(
+            ProjectFolderActionsPorts(
+                validate_folder=self._thread_pane._openable_cwd,
+                new_thread_for_folder=lambda _folder: None,
+                open_folder=self._open_project_folder_location,
+                open_terminal=self._open_project_terminal_location,
+                report_status=self._bottom_status_label.setText,
+            )
+        )
+        self._thread_pane.folder_explorer_requested.connect(
+            self._project_folder_actions.open_project_folder
+        )
+        self._thread_pane.folder_terminal_requested.connect(
+            self._project_folder_actions.open_project_terminal
+        )
         self.setCentralWidget(root)
-        self._page_group.idClicked.connect(self._page_stack.setCurrentIndex)
+        self._page_group.idClicked.connect(self._select_page)
+        self._select_page(0)
+        self._layout_header_for_width(self.width())
 
     @staticmethod
     def _placeholder_page(message: str, parent: QWidget) -> QWidget:
@@ -201,6 +417,259 @@ class MainWindow(QMainWindow):
         layout.addWidget(label)
         layout.addStretch(1)
         return page
+
+    def _layout_header_for_width(self, width: int) -> None:
+        if width < 760:
+            self._header_layout.addWidget(
+                self._right_header,
+                1,
+                0,
+                1,
+                3,
+                Qt.AlignmentFlag.AlignRight,
+            )
+        else:
+            self._header_layout.addWidget(self._right_header, 0, 2, Qt.AlignmentFlag.AlignRight)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_header_layout"):
+            self._layout_header_for_width(self.width())
+        if hasattr(self, "_navigation_splitter") and not self._navigation_collapsed:
+            self._apply_navigation_width()
+
+    def _select_page(self, page_index: int) -> None:
+        index = 1 if page_index == 1 else 0
+        self._page_stack.setCurrentIndex(index)
+        self._navigation_stack.setCurrentIndex(index)
+        self._thread_button.setChecked(index == 0)
+        self._workflow_button.setChecked(index == 1)
+        mode = tr("New thread") if index == 0 else tr("New workflow")
+        self._new_action_button.setText(mode)
+        self._new_action_button.setAccessibleName(mode)
+        if index == 0:
+            coordinator = getattr(self, "_thread_list_activity", None)
+            if coordinator is not None:
+                coordinator.render_current_thread_list()
+
+    def _set_navigation_open(self, opened: bool, *, persist: bool = True) -> None:
+        collapsed = not opened
+        if collapsed == self._navigation_collapsed:
+            return
+        if collapsed:
+            sizes = self._navigation_splitter.sizes()
+            if sizes and sizes[0] >= _MIN_NAVIGATION_WIDTH:
+                self._navigation_width = min(sizes[0], _MAX_NAVIGATION_WIDTH)
+            self._navigation_collapsed = True
+            self._navigation_stack.hide()
+        else:
+            self._navigation_collapsed = False
+            self._navigation_stack.show()
+            self._apply_navigation_width()
+        self._navigation_toggle_button.setChecked(opened)
+        if persist:
+            self._save_window_state()
+
+    def _apply_navigation_width(self) -> None:
+        if self._navigation_collapsed:
+            return
+        available_width = self._navigation_splitter.width()
+        maximum_width = max(_MIN_NAVIGATION_WIDTH, available_width - _MIN_WORKSPACE_WIDTH)
+        width = min(max(self._navigation_width, _MIN_NAVIGATION_WIDTH), maximum_width)
+        width = min(width, _MAX_NAVIGATION_WIDTH)
+        self._navigation_splitter.setSizes(
+            [width, max(_MIN_WORKSPACE_WIDTH, available_width - width)]
+        )
+
+    def _remember_navigation_width(self, position: int, _index: int) -> None:
+        if not self._navigation_collapsed and position >= _MIN_NAVIGATION_WIDTH:
+            self._navigation_width = min(position, _MAX_NAVIGATION_WIDTH)
+
+    def _restore_navigation_state(self) -> None:
+        stored_width = self._appearance_settings.value(
+            "console/v2/navigation_width", _DEFAULT_NAVIGATION_WIDTH
+        )
+        width: int | None = None
+        if isinstance(stored_width, int) and not isinstance(stored_width, bool):
+            width = stored_width
+        elif isinstance(stored_width, str):
+            try:
+                width = int(stored_width.strip())
+            except ValueError:
+                width = None
+        if width is None or width < _MIN_NAVIGATION_WIDTH:
+            width = _DEFAULT_NAVIGATION_WIDTH
+        self._navigation_width = min(width, _MAX_NAVIGATION_WIDTH)
+
+        stored_collapsed = self._appearance_settings.value("console/v2/navigation_collapsed", False)
+        if isinstance(stored_collapsed, bool):
+            collapsed = stored_collapsed
+        elif isinstance(stored_collapsed, int):
+            collapsed = stored_collapsed != 0
+        elif isinstance(stored_collapsed, str):
+            normalized = stored_collapsed.strip().casefold()
+            if normalized in {"true", "1", "yes", "on"}:
+                collapsed = True
+            elif normalized in {"false", "0", "no", "off"}:
+                collapsed = False
+            else:
+                collapsed = False
+        else:
+            collapsed = False
+        self._navigation_collapsed = False
+        self._set_navigation_open(not collapsed, persist=False)
+        self._navigation_toggle_button.setChecked(not collapsed)
+
+    def _refresh_runtime_and_threads(self) -> None:
+        self._request_health()
+        self._request_threads()
+
+    def _request_threads(self) -> None:
+        self._thread_list_activity.request_threads()
+
+    def _apply_api_result(self, key: str, payload: object) -> None:
+        if self._runtime_binding.apply_result(key, payload):
+            return
+        if key == "threads" and not self._thread_list_activity.apply_thread_list(payload):
+            self._set_thread_list_error()
+
+    def _apply_api_error(self, key: str, message: str) -> None:
+        if self._runtime_binding.apply_error(key, message):
+            return
+        if key == "threads":
+            self._set_thread_list_error()
+
+    def _set_thread_list_error(self) -> None:
+        if self._page_stack.currentIndex() != 0:
+            return
+        self._thread_load_status_label.setText(tr("Thread list could not be refreshed."))
+        self._thread_load_status_label.show()
+
+    @staticmethod
+    def _observe_thread_status(thread: Mapping[str, object]) -> tuple[bool, str | None]:
+        return observe_runtime_thread_status(thread)
+
+    def _render_thread_list_projection(self, projection: ThreadListProjection) -> None:
+        threads = [dict(thread) for thread in projection.threads]
+        self._thread_pane.set_threads(
+            threads,
+            thread_statuses=projection.session.thread_turn_statuses,
+            project_names=projection.project_names,
+        )
+        if not threads and self._thread_pane.thread_count == 0:
+            self._thread_pane.set_empty_state(tr("No threads found."))
+        self._thread_load_status_label.hide()
+        self._present_selected_thread()
+
+    def _render_external_running_threads(self, threads: Mapping[str, Mapping[str, object]]) -> None:
+        self._thread_pane.set_external_running_threads(threads)
+
+    def _on_thread_selected(self, thread_id: str) -> None:
+        if self._thread_session.selected_thread_id != thread_id:
+            self._thread_session.select_thread(thread_id)
+        self._present_selected_thread()
+
+    def _update_thread_activity(self, thread_id: str, status: str) -> None:
+        self._thread_session.update_thread_activity(thread_id, status)
+        if self._page_stack.currentIndex() == 0:
+            self._thread_pane.set_thread_statuses(
+                self._thread_session.snapshot().thread_turn_statuses
+            )
+        self._present_selected_thread()
+
+    def _present_selected_thread(self) -> None:
+        thread_id = self._thread_session.selected_thread_id
+        if thread_id is None:
+            self._thread_title_label.setText(tr("No thread selected."))
+            self._thread_status_label.setText(tr("Unknown"))
+            return
+        name = self._thread_pane.thread_name(thread_id)
+        self._thread_title_label.setText(name or thread_id)
+        status = self._thread_session.snapshot().thread_turn_statuses.get(thread_id)
+        status_label = {
+            "in_progress": tr("Running"),
+            "needs_approval": tr("Waiting for approval"),
+            "needs_input": tr("Waiting for input"),
+            "needs_user_input": tr("Waiting for input"),
+            "waiting": tr("Waiting"),
+        }.get(status or "", tr("Unknown"))
+        self._thread_status_label.setText(status_label)
+
+    def _apply_global_activity(self, generation: int, payload: object) -> None:
+        self._thread_list_activity.apply_global_activity(generation, payload)
+
+    def _apply_global_stream_state(self, generation: int, state: str) -> None:
+        self._thread_list_activity.apply_global_stream_state(generation, state)
+
+    def _start_global_stream(self) -> None:
+        self._thread_list_activity.start_global_stream()
+
+    def _retry_global_stream(self) -> None:
+        self._thread_list_activity.retry_global_stream()
+
+    def _connect_global_activity(self) -> None:
+        activity_received = getattr(self._client, "global_activity_received", None)
+        if activity_received is not None:
+            activity_received.connect(self._apply_global_activity)
+        stream_state_changed = getattr(self._client, "global_stream_state_changed", None)
+        if stream_state_changed is not None:
+            stream_state_changed.connect(self._apply_global_stream_state)
+
+    def _show_notification(self, title: str, body: str) -> None:
+        self._tray_controller.show_notification(title, body)
+
+    def _handle_notification_message_clicked(self) -> None:
+        self._notification_controller.handle_message_clicked()
+
+    @staticmethod
+    def _play_notification_sound() -> None:
+        import sys
+
+        if sys.platform != "win32":
+            QApplication.beep()
+
+    def _open_thread_in_codex(self, thread_id: str) -> None:
+        try:
+            opened = open_codex_uri(codex_thread_uri(thread_id))
+        except Exception:
+            opened = False
+        if not opened:
+            self._bottom_status_label.setText(
+                tr(
+                    "Could not open thread in Codex App. Check that the codex:// URI handler "
+                    "is available."
+                )
+            )
+
+    @staticmethod
+    def _open_project_folder_location(folder: str) -> bool:
+        try:
+            return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(folder)))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _open_project_terminal_location(folder: str) -> bool:
+        import sys
+
+        if sys.platform == "win32":
+            commands: tuple[tuple[str, list[str]], ...] = (
+                ("wt.exe", ["-d", folder]),
+                ("cmd.exe", []),
+            )
+        elif sys.platform == "darwin":
+            commands = (("open", ["-a", "Terminal"]),)
+        else:
+            commands = (("x-terminal-emulator", []),)
+        for program, arguments in commands:
+            try:
+                result = QProcess.startDetached(program, arguments, folder)
+            except Exception:
+                continue
+            started = bool(result[0]) if isinstance(result, tuple) and result else bool(result)
+            if started:
+                return True
+        return False
 
     def _install_settings_menu(self) -> None:
         menu = QMenu(self)
@@ -233,14 +702,14 @@ class MainWindow(QMainWindow):
                 is_closing=lambda: self._runtime_controller._closing,
                 begin_exit=self._runtime_controller._begin_exit,
                 action_callbacks=(),
-                message_clicked=lambda: self._tray_controller.show_console(),
+                message_clicked=self._handle_notification_message_clicked,
             )
         )
         self._tray_controller.build()
 
     def _connect_runtime(self) -> None:
-        self._client.json_succeeded.connect(self._runtime_binding.apply_result)
-        self._client.json_failed.connect(self._runtime_binding.apply_error)
+        self._client.json_succeeded.connect(self._apply_api_result)
+        self._client.json_failed.connect(self._apply_api_error)
         self._client.control_succeeded.connect(self._runtime_binding.apply_control_success)
         self._client.control_failed.connect(self._runtime_binding.apply_control_failure)
         state_changed = getattr(self._runtime_controller.tunnel, "state_changed", None)
@@ -315,6 +784,7 @@ class MainWindow(QMainWindow):
         text = tr("Connection: {p0}", p0=state)
         if text != self._last_connection_status:
             self._connection_status_label.setText(text)
+            self._connection_status_label.setToolTip(text)
             self._last_connection_status = text
 
     def _apply_codex_resolution(self, _resolution: Any) -> None:
@@ -364,11 +834,23 @@ class MainWindow(QMainWindow):
         if self._restore_maximized:
             self._restore_maximized = False
             self.showMaximized()
+        self._layout_header_for_width(self.width())
+        self._apply_navigation_width()
 
     def _save_window_state(self) -> bool:
         try:
             self._appearance_settings.setValue("console/v2/geometry", self.saveGeometry())
             self._appearance_settings.setValue("console/v2/maximized", self.isMaximized())
+            if not self._navigation_collapsed:
+                sizes = self._navigation_splitter.sizes()
+                if sizes and sizes[0] >= _MIN_NAVIGATION_WIDTH:
+                    self._navigation_width = min(sizes[0], _MAX_NAVIGATION_WIDTH)
+            self._appearance_settings.setValue(
+                "console/v2/navigation_width", self._navigation_width
+            )
+            self._appearance_settings.setValue(
+                "console/v2/navigation_collapsed", self._navigation_collapsed
+            )
             self._appearance_settings.sync()
             status = self._appearance_settings.status()
         except Exception:
@@ -380,9 +862,9 @@ class MainWindow(QMainWindow):
         return True
 
     def _stop_external_monitor(self) -> None:
-        timers = self._runtime_controller.timers
-        if timers is not None:
-            timers.external_thread_timer.stop()
+        self._timers.thread_timer.stop()
+        self._timers.external_thread_timer.stop()
+        self._thread_list_activity.stop_global_stream()
 
     def _cleanup_view_resources(self) -> None:
         self._save_window_state()

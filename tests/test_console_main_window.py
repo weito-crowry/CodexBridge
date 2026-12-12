@@ -866,6 +866,24 @@ def test_main_window_keeps_active_style_and_updates_name_on_thread_refresh() -> 
     window.close()
 
 
+def test_thread_list_removal_clears_selected_session_and_stops_selection_polling() -> None:
+    _application()
+    client = FakeClient()
+    window = MainWindow(_config(), api_client=client, tray_available=False)
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window.select_thread("thread-a")
+    old_generation = window._selection_generation
+    assert window._selected_thread_id == "thread-a"
+
+    client.result("threads", {"threads": []})
+
+    assert window._selected_thread_id is None
+    assert window._selection_generation > old_generation
+    assert not window.selected_status_timer.isActive()
+    assert window.thread_pane.thread_count == 0
+    window.close()
+
+
 def test_main_window_reads_project_names_on_thread_refresh_only(monkeypatch, tmp_path) -> None:
     _application()
     client = FakeClient()

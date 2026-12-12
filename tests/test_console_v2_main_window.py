@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import importlib
 from dataclasses import fields
+from pathlib import Path
 from typing import Any
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QSettings, QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QSettings, Qt, QTimer
+from PySide6.QtWidgets import QApplication, QTreeWidgetItem
 
 from codex_bridge.console.common.runtime import RuntimeController
 from tests.console_main_window_test_support import (
@@ -94,6 +95,17 @@ def _window(
     return window, client, runtime, probe, settings
 
 
+def _thread_item(window: Any, thread_id: str) -> QTreeWidgetItem:
+    tree = window.thread_pane.list_widget
+    for group_index in range(tree.topLevelItemCount()):
+        group = tree.topLevelItem(group_index)
+        for child_index in range(group.childCount()):
+            item = group.child(child_index)
+            if item.data(0, Qt.ItemDataRole.UserRole) == thread_id:
+                return item
+    raise AssertionError(f"thread row not found: {thread_id}")
+
+
 @pytest.fixture
 def v2_shell_factory():
     application = _application()
@@ -142,8 +154,10 @@ def test_v2_shell_switches_placeholders_refreshes_only_runtime_and_shows_observe
     assert [(key, path) for key, path, _query in client.requests] == [
         ("health:0", "/healthz"),
         ("bridge-status:0", "/ui-api/status"),
+        ("threads", "/ui-api/threads"),
     ]
-    assert not runtime.timers.thread_timer.isActive()
+    assert runtime.timers.thread_timer.isActive()
+    assert runtime.timers.health_timer.isActive()
     assert not runtime.timers.external_thread_timer.isActive()
     assert not runtime.timers.selected_status_timer.isActive()
     assert "Connected" not in window.connection_status_label.text()
@@ -157,7 +171,7 @@ def test_v2_shell_switches_placeholders_refreshes_only_runtime_and_shows_observe
     assert not runtime.snapshot().control_available
     assert "Connected" in window.connection_status_label.text()
     assert "External Bridge" in window.connection_status_label.text()
-    assert client.global_streams == []
+    assert client.global_streams == [1]
     assert client.streams == []
     assert "console/v1/geometry" not in settings.values
 
@@ -176,6 +190,9 @@ def test_v2_sigint_uses_shared_runtime_exit_and_saves_window_state(
     assert runtime._closing
     assert runtime._exit_finished
     assert client.aborted_all
+    assert not runtime.timers.thread_timer.isActive()
+    assert not runtime.timers.global_stream_retry_timer.isActive()
+    assert client.stopped_global_streams == 1
     assert probe.aborts == 1
     assert runtime.launcher.closes == 1
     assert runtime.tunnel.closed == 1
@@ -244,7 +261,7 @@ def test_v2_explicit_exit_cleanup_saves_window_state(v2_shell_factory) -> None:
 
 
 def test_v2_close_to_tray_still_saves_without_exiting(v2_shell_factory) -> None:
-    window, _client, runtime, _probe, settings = v2_shell_factory()
+    window, client, runtime, _probe, settings = v2_shell_factory()
     window._tray_state.usable = True
     window._tray_state.notified = True
     window.resize(640, 420)
@@ -256,6 +273,8 @@ def test_v2_close_to_tray_still_saves_without_exiting(v2_shell_factory) -> None:
     assert not closed
     assert window.isHidden()
     assert not runtime._closing
+    assert runtime.timers.thread_timer.isActive()
+    assert client.stopped_global_streams == 0
     assert settings.values["console/v2/geometry"]
     assert settings.values["console/v2/maximized"] is False
 
@@ -295,3 +314,239 @@ def test_v2_window_state_reports_qsettings_error_as_unsaved(
     assert not saved
     assert "Failed to save V2 window state" in caplog.text
     assert "QSettings status" in caplog.text
+
+
+def test_v2_navigation_header_splitter_and_mode_specific_actions(v2_shell_factory) -> None:
+    window, _client, _runtime, _probe, _settings = v2_shell_factory()
+    window.resize(1_080, 700)
+    window.show()
+    _application().processEvents()
+
+    assert window.navigation_splitter.widget(0) is window.navigation_stack
+    assert window.navigation_splitter.widget(1) is window.page_stack
+    assert window.navigation_splitter.sizes()[0] >= 240
+    assert window.navigation_toggle_button.isCheckable()
+    assert not window.new_action_button.isEnabled()
+    assert "thread" in window.new_action_button.text().casefold()
+    assert window.thread_pane.name_untitled_button.isVisible()
+    assert not window.thread_pane.name_untitled_button.isEnabled()
+
+    window.workflow_button.click()
+    assert window.page_stack.currentIndex() == 1
+    assert window.navigation_stack.currentIndex() == 1
+    assert not window.new_action_button.isEnabled()
+    assert "workflow" in window.new_action_button.text().casefold()
+
+
+def test_v2_narrow_header_keeps_primary_controls_available_in_english_and_japanese(
+    v2_shell_factory,
+) -> None:
+    for language in ("en", "ja-JP"):
+        settings = FakeSettings()
+        settings.values["language"] = language
+        window, _client, _runtime, _probe, _settings = v2_shell_factory(
+            appearance_settings=settings
+        )
+        window.resize(360, 520)
+        window.show()
+        _application().processEvents()
+
+        controls = (
+            window.navigation_toggle_button,
+            window.thread_button,
+            window.workflow_button,
+            window.new_action_button,
+            window.connection_status_label,
+            window._refresh_button,
+            window._settings_button,
+        )
+        assert all(control.isVisible() and control.width() > 0 for control in controls)
+        assert not window.new_action_button.isEnabled()
+        expected_tooltip = (
+            "後続バージョンで利用できます。"
+            if language == "ja-JP"
+            else "Available in a later version."
+        )
+        assert window.new_action_button.toolTip() == expected_tooltip
+
+
+def test_v2_navigation_width_collapse_restore_invalid_settings_and_narrow_window(
+    v2_shell_factory,
+) -> None:
+    window, _client, _runtime, _probe, settings = v2_shell_factory()
+    settings.values["console/v2/navigation_width"] = 356
+    settings.values["console/v2/navigation_collapsed"] = False
+    window._restore_navigation_state()
+    window.resize(1_000, 650)
+    window.show()
+    _application().processEvents()
+    restored_width = window.navigation_splitter.sizes()[0]
+    assert abs(restored_width - 356) <= 24
+
+    window.navigation_toggle_button.click()
+    assert not window.navigation_stack.isVisible()
+    window._save_window_state()
+    assert settings.values["console/v2/navigation_collapsed"] is True
+    assert settings.values["console/v2/navigation_width"] >= 300
+    window.navigation_toggle_button.click()
+    _application().processEvents()
+    assert window.navigation_stack.isVisible()
+    assert window.navigation_splitter.sizes()[0] >= 300
+
+    settings.values["console/v2/navigation_width"] = "invalid"
+    settings.values["console/v2/navigation_collapsed"] = "not-a-bool"
+    window._restore_navigation_state()
+    window.resize(420, 520)
+    _application().processEvents()
+    assert window.navigation_stack.isVisible()
+    assert 180 <= window.navigation_splitter.sizes()[0] < 420
+
+
+def test_v2_thread_list_selection_filter_status_and_mode_switch_are_session_scoped(
+    v2_shell_factory,
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    client.result(
+        "threads",
+        {
+            "threads": [
+                {
+                    "id": "thread-a",
+                    "name": "Alpha",
+                    "cwd": "C:/work/alpha",
+                    "runtime_status": {"type": "active", "active_flags": []},
+                },
+                {"id": "thread-b", "name": "Beta", "cwd": "C:/work/beta"},
+            ],
+            "external_threads": [],
+        },
+    )
+    window.thread_pane.filter_edit.setText("Alpha")
+    window.thread_pane.list_widget.setCurrentItem(_thread_item(window, "thread-a"))
+
+    assert window.thread_session.selected_thread_id == "thread-a"
+    assert window.thread_title_label.text() == "Alpha"
+    assert window.thread_status_label.text() == "Running"
+
+    client.result(
+        "threads",
+        {
+            "threads": [
+                {
+                    "id": "thread-a",
+                    "name": "Alpha",
+                    "cwd": "C:/work/alpha",
+                    "runtime_status": {"type": "active", "active_flags": []},
+                },
+                {"id": "thread-b", "name": "Beta", "cwd": "C:/work/beta"},
+            ]
+        },
+    )
+    assert window.thread_session.selected_thread_id == "thread-a"
+    assert window.thread_title_label.text() == "Alpha"
+    assert window.thread_status_label.text() == "Running"
+    assert [key for key, _, _ in client.requests] == [
+        "health:0",
+        "bridge-status:0",
+        "threads",
+    ]
+
+    window.workflow_button.click()
+    assert window.navigation_stack.currentIndex() == 1
+    window.thread_button.click()
+    assert window.navigation_stack.currentIndex() == 0
+    assert window.thread_pane.filter_edit.text() == "Alpha"
+    assert window.thread_session.selected_thread_id == "thread-a"
+    assert window.thread_title_label.text() == "Alpha"
+
+    client.result("threads", {"threads": [{"id": "thread-b", "name": "Beta"}]})
+    assert window.thread_session.selected_thread_id is None
+    assert window.thread_title_label.text() == "No thread selected."
+    assert window.thread_status_label.text() == "Unknown"
+
+
+def test_v2_thread_context_actions_keep_local_actions_and_disable_later_operations(
+    v2_shell_factory,
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    client.result(
+        "threads",
+        {"threads": [{"id": "thread-a", "name": "Alpha", "cwd": str(Path.cwd())}]},
+    )
+    item_menu = window.thread_pane._context_menu_for_item(_thread_item(window, "thread-a"))
+    assert item_menu is not None
+    item_actions = {action.text(): action for action in item_menu.actions() if action.text()}
+    assert not item_actions["Rename…"].isEnabled()
+    assert item_actions["Copy thread ID"].isEnabled()
+    assert item_actions["Copy thread information"].isEnabled()
+    assert not item_actions["Copy thread content"].isEnabled()
+
+    folder_menu = window.thread_pane._project_context_menu(str(Path.cwd()))
+    folder_actions = {action.text(): action for action in folder_menu.actions() if action.text()}
+    assert not folder_actions["Start a new thread…"].isEnabled()
+    assert folder_actions["Open in Explorer"].isEnabled()
+    assert folder_actions["Copy folder path"].isEnabled()
+    assert folder_actions["Open in Terminal"].isEnabled()
+
+
+def test_v2_global_stream_external_candidates_notifications_retry_and_stale_events(
+    monkeypatch: pytest.MonkeyPatch, v2_shell_factory
+) -> None:
+    window, client, runtime, _probe, settings = v2_shell_factory()
+    window.show()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    shown: list[tuple[str, str]] = []
+    window._notification_controller._show_message = lambda title, body: shown.append((title, body))
+    settings.values["notifications/sound_enabled"] = True
+    sounds: list[None] = []
+    window._notification_controller._play_sound = lambda: sounds.append(None)
+    activity = {
+        "thread_id": "thread-a",
+        "turn_id": "turn-a",
+        "type": "turn_completed",
+        "status": "completed",
+        "summary": "Done",
+        "details": {},
+    }
+
+    client.global_activity(99, activity)
+    assert shown == []
+    client.global_activity(1, activity)
+    client.global_activity(1, activity)
+    assert len(shown) == 1
+    assert sounds == [None]
+    assert not runtime.timers.global_stream_retry_timer.isActive()
+
+    external = {
+        "type": "external_threads",
+        "threads": {"outside": {"id": "outside", "cwd": "C:/outside", "originator": "codex"}},
+    }
+    thread_list_renders: list[None] = []
+    original_set_threads = window.thread_pane.set_threads
+
+    def track_thread_list_render(*args: Any, **kwargs: Any) -> None:
+        thread_list_renders.append(None)
+        original_set_threads(*args, **kwargs)
+
+    monkeypatch.setattr(window.thread_pane, "set_threads", track_thread_list_render)
+    window.workflow_button.click()
+    renders_before = window.thread_pane.thread_count
+    client.global_activity(1, external)
+    assert window.thread_session.selected_thread_id is None
+    assert window.thread_list_activity.external_running_threads["outside"]["cwd"] == "C:/outside"
+    assert window.thread_pane.thread_count == renders_before
+    assert thread_list_renders == []
+
+    window._apply_global_stream_state(1, "disconnected")
+    assert runtime.timers.global_stream_retry_timer.interval() == 1_500
+    assert "outside" not in window.thread_list_activity.external_running_threads
+    assert window.thread_pane.thread_count == renders_before
+    window._retry_global_stream()
+    assert client.global_streams == [1, 1]
+    window._apply_global_stream_state(1, "connected")
+    assert not runtime.timers.global_stream_retry_timer.isActive()
+
+    window.thread_button.click()
+    assert window.thread_pane.thread_count == 1
+    assert thread_list_renders == [None]
