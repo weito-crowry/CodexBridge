@@ -40,7 +40,7 @@ class FakePane:
     def set_empty_state(self, value: str) -> None:
         self.empty_state = value
 
-    def set_error(self, value: str) -> None:
+    def set_error(self, value: str, *, show_effective_access: bool = True) -> None:
         self.error = value
 
 
@@ -108,7 +108,53 @@ class FakeWindow:
         self._bridge_start_retry_exhausted = False
         self._tunnel_state = "unavailable"
         self.can_start_bridge = False
+        self._runtime_controller = SimpleNamespace(snapshot=self._runtime_snapshot)
         self._runtime_ui = RuntimeUiPresenter(self)
+
+    def _runtime_snapshot(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            runtime_state=self._runtime_state,
+            bridge_generation=0,
+            health_observed=self._health_observed,
+            status_observed=self._status_observed,
+            health_ok=self._health_ok,
+            bridge_ready=self._bridge_ready,
+            app_server_ready=self._app_server_ready,
+            launch_in_progress=self._launch_in_progress,
+            managed_launch=self._runtime_state == "console_started",
+            bridge_transition=self._bridge_transition,
+            closing=self._closing,
+            tunnel_state=self._tunnel_state,
+            tunnel_transitioning=self._tunnel_is_transitioning(),
+            managed_start_active=self._managed_start_active,
+            bridge_start_retry_exhausted=self._bridge_start_retry_exhausted,
+            stop_confirmation_active=False,
+            control_token_available=self._control_token is not None,
+            start_available=self._can_start_bridge(),
+            control_available=(
+                self._control_token is not None
+                and self._runtime_state == "console_started"
+                and self._bridge_ready
+                and self._app_server_ready
+                and not self._bridge_transition
+                and not self._tunnel_is_transitioning()
+            ),
+            tunnel_actions=self._tunnel.action_state,
+            runtime_status_label=None,
+            bridge_status_text=None,
+            app_server_status_text=None,
+            codex_status_text=None,
+            codex_status_tooltip="",
+            tunnel_resolution_error=self._tunnel_resolution_error,
+            tunnel_resolution_status=self._tunnel_resolution_status,
+            tunnel_profile_status=self._tunnel_profile_status,
+            tunnel_profile_skip_reason=self._tunnel_profile_skip_reason,
+            tunnel_validation_status=self._tunnel.validation_status,
+            tunnel_validation_detail=self._tunnel.validation_detail,
+            tunnel_client_version=self._tunnel.client_version,
+            tunnel_resolution_source=self._tunnel.resolution_source,
+            tunnel_executable=self._tunnel.executable,
+        )
 
     def _update_tunnel_client_status(self) -> None:
         self._runtime_ui._update_tunnel_client_status()

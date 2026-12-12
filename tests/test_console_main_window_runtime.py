@@ -3,6 +3,8 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 
+import pytest
+
 from codex_bridge.console import bridge_lifecycle_actions as lifecycle_actions_module
 from codex_bridge.console import bridge_readiness as bridge_readiness_module
 from codex_bridge.console import bridge_runtime_observer as runtime_observer_module
@@ -15,6 +17,7 @@ from codex_bridge.console.bridge_process_recovery import (
 )
 from codex_bridge.console.codex_resolver import CodexResolution
 from codex_bridge.console.common import runtime as runtime_module
+from codex_bridge.console.common.runtime import RuntimeController
 from codex_bridge.console.config import ConsoleConfig
 from codex_bridge.console.i18n import tr
 from codex_bridge.console.main_window import MainWindow
@@ -1211,6 +1214,37 @@ def test_runtime_owner_is_the_single_source_for_services_state_and_timers() -> N
 
     window._control_token = "runtime-token-must-not-appear-in-session-repr"
     assert "runtime-token-must-not-appear-in-session-repr" not in repr(runtime.session)
+    window.close()
+
+
+def test_injected_runtime_api_client_is_reused_when_window_client_is_omitted(monkeypatch) -> None:
+    _application()
+    client = FakeClient()
+    runtime = RuntimeController(
+        _config(),
+        client,
+        codex_probe=FakeCodexProbe(),
+        runtime_launcher=FakeLauncher(),
+        tunnel_supervisor=StableTunnel(),
+    )
+    with pytest.raises(ValueError, match="must share one ApiClient"):
+        MainWindow(
+            _config(),
+            api_client=FakeClient(),
+            runtime_controller=runtime,
+            tray_available=False,
+        )
+    assert runtime.api_client is client
+
+    def unexpected_api_client(*_args, **_kwargs):
+        raise AssertionError("MainWindow must reuse the injected RuntimeController ApiClient")
+
+    monkeypatch.setattr(main_window_module, "ApiClient", unexpected_api_client)
+    window = MainWindow(_config(), runtime_controller=runtime, tray_available=False)
+
+    assert window._runtime_controller is runtime
+    assert runtime.api_client is client
+    assert window._client is client
     window.close()
 
 

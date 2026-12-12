@@ -1008,10 +1008,15 @@ def test_project_parent_actions_open_folder_terminal_and_only_create_an_unsent_d
     window = MainWindow(_config(), api_client=client, tray_available=False)
     client.result(
         "threads",
-        {"threads": [{"id": "thread-a", "name": "A", "cwd": str(cwd)}]},
+        {
+            "threads": [
+                {"id": "thread-a", "name": "A", "cwd": str(cwd)},
+                {"id": "thread-b", "name": "B", "cwd": str(cwd)},
+            ]
+        },
     )
-    window.select_thread("thread-a")
-    window.composer_widget.set_prompt_text("unsent existing draft")
+    window.thread_pane.thread_selected.emit("thread-a")
+    window.composer_widget.input.setPlainText("unsent existing draft")
     selected_draft_key = window._composer_controller._current_draft_key
     initial_requests = list(client.requests)
     parent = window.thread_pane.list_widget.topLevelItem(0)
@@ -1028,6 +1033,13 @@ def test_project_parent_actions_open_folder_terminal_and_only_create_an_unsent_d
     assert window._composer_controller._drafts[selected_draft_key] == "unsent existing draft"
     assert client.requests == initial_requests
     assert client.json_posts == []
+
+    window.thread_pane.thread_selected.emit("thread-b")
+    window.thread_pane.thread_selected.emit("thread-a")
+    assert window.composer_widget.prompt_text == "unsent existing draft"
+    assert window._composer_controller._drafts[selected_draft_key] == "unsent existing draft"
+    assert client.json_posts == []
+    selection_requests = list(client.requests)
 
     opened: list[str] = []
     monkeypatch.setattr(
@@ -1054,7 +1066,8 @@ def test_project_parent_actions_open_folder_terminal_and_only_create_an_unsent_d
         assert detached[0] == ("wt.exe", ["-d", str(cwd)], str(cwd))
     else:
         assert detached[0][2] == str(cwd)
-    assert client.requests == initial_requests
+    assert client.requests == selection_requests
+    assert client.json_posts == []
     window.close()
 
 

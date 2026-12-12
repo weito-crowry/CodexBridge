@@ -712,6 +712,7 @@
   "Select a thread or start a new thread": "スレッドを選択するか、新しいスレッドを開始してください",
   "Not selected": "未選択",
   "Enter no more than 32,000 characters": "入力は32,000文字以内にしてください",
+  "Composer changed while confirming Full Access": "Full Accessの確認中に入力内容が変更されました",
   "Confirm Full Access before sending": "Full Accessを確認してから送信してください",
   "Could not start the send request": "送信要求を開始できませんでした",
   "Stop result is unknown. Status refreshed": "Stop結果を確認できません。Statusを更新しました",

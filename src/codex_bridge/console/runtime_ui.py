@@ -175,7 +175,10 @@ class RuntimeUiPresenter:
                     p0=location,
                 )
             )
-            window.activity_pane.set_error(tr("Bridge unavailable"))
+            window.activity_pane.set_error(
+                tr("Bridge unavailable"),
+                show_effective_access=window._selected_thread_id is not None,
+            )
             return
         if getattr(window.thread_pane, "thread_count", 0) == 0:
             window.history_pane.set_empty_state(tr("No threads found."))

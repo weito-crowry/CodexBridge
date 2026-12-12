@@ -358,7 +358,12 @@ class MainWindow(QMainWindow):
             else QSettings("CodexBridge", "Console")
         )
         initialize_language(appearance_settings)
-        client = api_client if api_client is not None else ApiClient(config.base_url, self)
+        if api_client is not None:
+            client = api_client
+        elif runtime_controller is not None:
+            client = runtime_controller.api_client
+        else:
+            client = ApiClient(config.base_url, self)
         self._runtime_controller = runtime_controller or RuntimeController(
             config,
             client,

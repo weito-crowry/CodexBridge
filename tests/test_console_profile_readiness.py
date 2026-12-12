@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QThread, QTimer
 
-from codex_bridge.console import main_window as main_window_module
 from codex_bridge.console.bridge_runtime_observer import advance_bridge_generation
+from codex_bridge.console.common import runtime as runtime_module
 from codex_bridge.console.main_window import MainWindow
 from codex_bridge.console.tunnel_profile_job import TunnelProfileJob
 from codex_bridge.console.tunnel_resolver import TunnelCandidate
@@ -49,13 +49,13 @@ def test_slow_profile_doctor_keeps_gui_responsive_and_tunnel_waiting(tmp_path, m
 
     monkeypatch.setattr("codex_bridge.tunnel_profile.subprocess.run", doctor)
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("fake-tunnel.exe", "explicit"),),
     )
     tunnel = StableTunnel()
     tunnel.set_bridge_ready = readiness.append
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
     config, profile_path, _ = _managed_tunnel_config(tmp_path)
     client = FakeClient()
     window = MainWindow(
@@ -109,13 +109,13 @@ def test_stale_profile_job_cannot_replace_new_generation_profile(tmp_path, monke
 
     monkeypatch.setattr("codex_bridge.tunnel_profile.subprocess.run", doctor)
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("fake-tunnel.exe", "explicit"),),
     )
     tunnel = StableTunnel()
     tunnel.set_bridge_ready = readiness.append
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
     config, profile_path, profile_a = _managed_tunnel_config(tmp_path)
     profile_a["control_plane"]["tunnel_id"] = "generation-A"
     client = FakeClient()
@@ -139,7 +139,11 @@ def test_stale_profile_job_cannot_replace_new_generation_profile(tmp_path, monke
             profile_b,
             *window._managed_tunnel_profile[1:],
         )
-        _report_bridge_ready(client)
+        client.result(f"health:{window._bridge_generation}", {"status": "ok"})
+        client.result(
+            f"bridge-status:{window._bridge_generation}",
+            {"bridge": "ready", "app_server": "ready"},
+        )
         _wait_for(lambda: window._tunnel_profile_status == "passed")
 
         assert (
@@ -171,12 +175,12 @@ def test_profile_install_succeeds_again_after_generation_advance(tmp_path, monke
         lambda args, **_kwargs: subprocess.CompletedProcess(args, 0),
     )
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("fake-tunnel.exe", "explicit"),),
     )
     tunnel = StableTunnel()
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
     config, profile_path, profile_a = _managed_tunnel_config(tmp_path)
     profile_a["control_plane"]["tunnel_id"] = "generation-A"
     client = FakeClient()
@@ -204,7 +208,11 @@ def test_profile_install_succeeds_again_after_generation_advance(tmp_path, monke
             profile_b,
             *window._managed_tunnel_profile[1:],
         )
-        _report_bridge_ready(client)
+        client.result(f"health:{window._bridge_generation}", {"status": "ok"})
+        client.result(
+            f"bridge-status:{window._bridge_generation}",
+            {"bridge": "ready", "app_server": "ready"},
+        )
         _wait_for(lambda: window._tunnel_profile_status == "passed")
 
         assert (
@@ -231,14 +239,14 @@ def test_stale_profile_job_cannot_replace_profile_after_new_generation_fails(tmp
 
     monkeypatch.setattr("codex_bridge.tunnel_profile.subprocess.run", doctor)
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("fake-tunnel.exe", "explicit"),),
     )
     tunnel = StableTunnel()
     readiness = []
     tunnel.set_bridge_ready = readiness.append
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
     config, profile_path, profile_a = _managed_tunnel_config(tmp_path)
     profile_a["control_plane"]["tunnel_id"] = "generation-A"
     profile_path.parent.mkdir(parents=True)
@@ -264,7 +272,11 @@ def test_stale_profile_job_cannot_replace_profile_after_new_generation_fails(tmp
             profile_b,
             *window._managed_tunnel_profile[1:],
         )
-        _report_bridge_ready(client)
+        client.result(f"health:{window._bridge_generation}", {"status": "ok"})
+        client.result(
+            f"bridge-status:{window._bridge_generation}",
+            {"bridge": "ready", "app_server": "ready"},
+        )
         _wait_for(lambda: window._tunnel_profile_status == "failed")
         assert profile_path.read_text(encoding="utf-8") == "previous-valid-profile\n"
         assert not any(readiness)
@@ -296,11 +308,11 @@ def test_console_close_invalidates_inflight_profile_install(tmp_path, monkeypatc
 
     monkeypatch.setattr("codex_bridge.tunnel_profile.subprocess.run", doctor)
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("fake-tunnel.exe", "explicit"),),
     )
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", lambda **_kwargs: StableTunnel())
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", lambda **_kwargs: StableTunnel())
     config, profile_path, _settings = _managed_tunnel_config(tmp_path)
     profile_path.parent.mkdir(parents=True)
     profile_path.write_text("previous-valid-profile\n", encoding="utf-8")
@@ -348,15 +360,15 @@ def test_late_profile_result_does_not_start_tunnel_after_runtime_changes(
         release.wait(2)
         finished.set()
 
-    monkeypatch.setattr(main_window_module, "generate_tunnel_profile", generate)
+    monkeypatch.setattr(runtime_module, "generate_tunnel_profile", generate)
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("fake-tunnel.exe", "explicit"),),
     )
     tunnel = StableTunnel()
     tunnel.set_bridge_ready = readiness.append
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
     config, _, _ = _managed_tunnel_config(tmp_path)
     client = FakeClient()
     window = MainWindow(

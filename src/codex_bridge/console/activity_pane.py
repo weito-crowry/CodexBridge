@@ -383,10 +383,14 @@ class ActivityPane(QWidget):
         self.set_empty_state(text)
         self._state_section.show()
 
-    def set_error(self, text: str) -> None:
+    def set_error(self, text: str, *, show_effective_access: bool = True) -> None:
         self.process_monitor.set_app_server_os_pid(None)
         self.state_label.setText(text)
-        self._set_effective_access_unavailable(tr("Unavailable"))
+        if show_effective_access:
+            self._set_effective_access_unavailable(tr("Unavailable"))
+            self._effective_access_section.show()
+        else:
+            self._effective_access_section.hide()
         self.pending_label.clear()
         self._pending_header.hide()
         self.pending_label.hide()
@@ -443,6 +447,7 @@ class ActivityPane(QWidget):
         return value
 
     def _set_effective_access_unavailable(self, value: str) -> None:
+        self._effective_access_section.show()
         self.sandbox_mode_label.setText(tr("Sandbox: {p0}", p0=value))
         self.sandbox_mode_label.setPalette(QPalette())
         self.sandbox_mode_label.setFont(self._sandbox_mode_default_font)
