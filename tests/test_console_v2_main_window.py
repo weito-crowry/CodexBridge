@@ -108,6 +108,53 @@ def _thread_item(window: Any, thread_id: str) -> QTreeWidgetItem:
     raise AssertionError(f"thread row not found: {thread_id}")
 
 
+def _seed_v2_selected_history(window: Any, client: FakeClient) -> None:
+    window.show()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result(
+        "selection:1:detail",
+        {"id": "thread-a", "name": "Last good", "cwd": "C:/last-good"},
+    )
+    client.result("selection:1:turns", {"turns": [{"id": "turn-1", "status": "in_progress"}]})
+    client.result(
+        "selection:1:items",
+        {
+            "items": [
+                {
+                    "turn_id": "turn-1",
+                    "item": {"id": "item-1", "type": "agentMessage", "text": "last good"},
+                }
+            ],
+            "next_cursor": "cursor-1",
+            "turn_model_metadata": {
+                "turn-1": {
+                    "model_candidates": [{"model": "gpt-test", "reasoning_effort": "high"}],
+                    "model_resolution_status": "resolved",
+                }
+            },
+        },
+    )
+    client.result(
+        "selection:1:status",
+        {
+            "thread_id": "thread-a",
+            "state": "in_progress",
+            "recent_activities": [
+                {
+                    "activity_id": "snapshot-event",
+                    "thread_id": "thread-a",
+                    "turn_id": "turn-1",
+                    "type": "agent_message",
+                    "status": "completed",
+                    "summary": "snapshot event",
+                    "details": {},
+                }
+            ],
+        },
+    )
+
+
 @pytest.fixture
 def v2_shell_factory():
     application = _application()
@@ -716,6 +763,257 @@ def test_v2_history_errors_retain_selection_and_visible_last_good_data(v2_shell_
     assert not client.json_posts
 
 
+def test_v2_selected_read_errors_clear_only_on_matching_success(v2_shell_factory) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    _seed_v2_selected_history(window, client)
+
+    assert window._selection_read_binding.get_json(
+        "/ui-api/threads/thread-a", key="selection:1:detail"
+    )
+    client.failure("selection:1:detail", "detail read failed")
+    window._request_selected_status()
+    client.failure("selection:1:status", "status read failed")
+
+    window._request_selected_history()
+    client.result(
+        "selection:1:history:turns",
+        {"turns": [{"id": "turn-1", "status": "in_progress"}]},
+    )
+    client.result(
+        "selection:1:history:items",
+        {
+            "items": [
+                {
+                    "turn_id": "turn-1",
+                    "item": {"id": "item-1", "type": "agentMessage", "text": "refreshed"},
+                }
+            ],
+            "next_cursor": "cursor-1",
+        },
+    )
+
+    assert "detail read failed" in window.history_status_label.text()
+    assert "status read failed" in window.history_status_label.text()
+    assert window._history_timeline.entries[0].body == "refreshed"
+
+    assert window._selection_read_binding.get_json(
+        "/ui-api/threads/thread-a", key="selection:1:detail"
+    )
+    client.result("selection:1:detail", {"id": "thread-a", "name": "Recovered"})
+    assert "detail read failed" not in window.history_status_label.text()
+    assert "status read failed" in window.history_status_label.text()
+
+    window._request_selected_status()
+    client.result(
+        "selection:1:status",
+        {"thread_id": "thread-a", "state": "completed", "recent_activities": []},
+    )
+    assert not window.history_status_label.isVisible()
+
+
+def test_v2_invalid_history_pages_preserve_last_good_and_release_request_group(
+    v2_shell_factory,
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    _seed_v2_selected_history(window, client)
+    entries = tuple(window._history_timeline.entries)
+    cursor = window._history_timeline.next_cursor
+    model_metadata = dict(window._history_timeline.turn_model_metadata)
+    turn_statuses = dict(window._history_timeline.turn_statuses)
+
+    window._request_history_snapshot(1)
+    client.result("selection:1:turns", {"turns": "invalid"})
+    client.result(
+        "selection:1:items",
+        {
+            "next_cursor": "wrong-cursor",
+            "turn_model_metadata": {"turn-evil": {"model_candidates": []}},
+        },
+    )
+
+    assert not window._history_requests.in_flight
+    assert tuple(window._history_timeline.entries) == entries
+    assert window._history_timeline.next_cursor == cursor
+    assert window._history_timeline.turn_model_metadata == model_metadata
+    assert window._history_timeline.turn_statuses == turn_statuses
+    assert "turns" in window.history_status_label.text().lower()
+    assert "items" in window.history_status_label.text().lower()
+
+    window._request_history_snapshot(1)
+    assert window._history_requests.in_flight
+    client.result(
+        "selection:1:turns",
+        {"turns": [{"id": "turn-1", "status": "in_progress"}]},
+    )
+    client.result(
+        "selection:1:items",
+        {
+            "items": [
+                {
+                    "turn_id": "turn-1",
+                    "item": {"id": "item-1", "type": "agentMessage", "text": "last good"},
+                }
+            ],
+            "next_cursor": cursor,
+            "turn_model_metadata": model_metadata,
+        },
+    )
+    assert not window._history_requests.in_flight
+    assert not window.history_status_label.isVisible()
+
+    window._request_selected_history()
+    client.result(
+        "selection:1:history:turns",
+        {"turns": [{"id": "turn-1", "status": "in_progress"}]},
+    )
+    client.result(
+        "selection:1:history:items",
+        {
+            "items": [],
+            "next_cursor": 42,
+            "turn_model_metadata": [],
+        },
+    )
+    assert not window._history_requests.in_flight
+    assert tuple(window._history_timeline.entries) == entries
+    assert window._history_timeline.next_cursor == cursor
+    assert window._history_timeline.turn_model_metadata == model_metadata
+    assert "items" in window.history_status_label.text().lower()
+
+    window._request_selected_history()
+    client.result(
+        "selection:1:history:turns",
+        {"turns": [{"id": "turn-1", "status": "in_progress"}]},
+    )
+    client.result(
+        "selection:1:history:items",
+        {
+            "items": [
+                {
+                    "turn_id": "turn-1",
+                    "item": {"id": "item-1", "type": "agentMessage", "text": "last good"},
+                }
+            ],
+            "next_cursor": cursor,
+        },
+    )
+    assert not window.history_status_label.isVisible()
+
+    window._request_older_history()
+    older_key = f"selection:1:older:{cursor}"
+    assert window._history_requests.in_flight
+    client.result(older_key, {"items": None, "next_cursor": "wrong-cursor"})
+
+    assert not window._history_requests.in_flight
+    assert tuple(window._history_timeline.entries) == entries
+    assert window._history_timeline.next_cursor == cursor
+    assert window.history_status_label.isVisible()
+
+    window._request_older_history()
+    assert window._history_requests.in_flight
+    client.result(older_key, {"items": [], "next_cursor": "cursor-2"})
+    assert not window._history_requests.in_flight
+    assert window._history_timeline.next_cursor == "cursor-2"
+
+
+def test_v2_invalid_detail_and_status_responses_keep_last_good_selection_state(
+    v2_shell_factory,
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    _seed_v2_selected_history(window, client)
+    entries = tuple(window._history_timeline.entries)
+    activity_rows = window._activity_state.rows
+
+    assert window._selection_read_binding.get_json(
+        "/ui-api/threads/thread-a", key="selection:1:detail"
+    )
+    client.result("selection:1:detail", [])
+    assert window.thread_title_label.text() == "Last good"
+    assert window._thread_context_label.text() == "C:/last-good"
+    assert "detail" in window.history_status_label.text().lower()
+
+    assert window._selection_read_binding.get_json(
+        "/ui-api/threads/thread-a", key="selection:1:detail"
+    )
+    client.result("selection:1:detail", {"id": "thread-b", "name": "Wrong"})
+    assert window.thread_session.selected_thread_id == "thread-a"
+    assert window.thread_title_label.text() == "Last good"
+    assert window._thread_context_label.text() == "C:/last-good"
+    assert tuple(window._history_timeline.entries) == entries
+    assert "detail" in window.history_status_label.text().lower()
+
+    window._request_selected_status()
+    client.result("selection:1:status", [])
+    assert window.thread_session.thread_turn_statuses["thread-a"] == "in_progress"
+    assert window._activity_state.rows == activity_rows
+    assert "status" in window.history_status_label.text().lower()
+
+    window._request_selected_status()
+    client.result(
+        "selection:1:status",
+        {"thread_id": "thread-b", "state": "in_progress", "recent_activities": []},
+    )
+    assert window.thread_session.thread_turn_statuses["thread-a"] == "in_progress"
+    assert window._activity_state.rows == activity_rows
+    assert "status" in window.history_status_label.text().lower()
+
+    assert window._selection_read_binding.get_json(
+        "/ui-api/threads/thread-a", key="selection:1:detail"
+    )
+    client.result("selection:1:detail", {"id": "thread-a", "name": "Recovered"})
+    assert window.thread_title_label.text() == "Recovered"
+    assert "detail" not in window.history_status_label.text().lower()
+    assert "status" in window.history_status_label.text().lower()
+
+    window._request_selected_status()
+    client.result(
+        "selection:1:status",
+        {"thread_id": "thread-a", "state": "completed", "recent_activities": []},
+    )
+    assert not window.history_status_label.isVisible()
+
+
+def test_v2_valid_empty_items_is_a_successful_empty_history(v2_shell_factory) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result("selection:1:detail", {"id": "thread-a", "name": "Alpha"})
+    client.result("selection:1:turns", {"turns": []})
+    client.result("selection:1:items", {"items": [], "next_cursor": None})
+    client.result(
+        "selection:1:status",
+        {"thread_id": "thread-a", "state": "completed", "recent_activities": []},
+    )
+
+    assert window._history_timeline.entries == []
+    assert window._history_timeline.next_cursor is None
+    assert window.history_pane._empty_label.text() == "No conversation history."
+    assert not window.history_status_label.isVisible()
+
+
+def test_v2_history_feedback_survives_hidden_page_and_resets_on_selection_change(
+    v2_shell_factory,
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    _seed_v2_selected_history(window, client)
+    assert window._selection_read_binding.get_json(
+        "/ui-api/threads/thread-a", key="selection:1:detail"
+    )
+    client.failure("selection:1:detail", "detail unavailable")
+    assert "detail unavailable" in window.history_status_label.text()
+
+    window.workflow_button.click()
+    window.thread_button.click()
+    assert "detail unavailable" in window.history_status_label.text()
+
+    window._on_thread_selected("thread-b")
+    assert window.thread_session.selected_thread_id == "thread-b"
+    assert window.thread_session.selection_generation == 2
+    assert "detail unavailable" not in window.history_status_label.text()
+    assert "Loading history" in window.history_status_label.text()
+
+
 def test_v2_exit_stops_selected_refresh_stream_and_requests(v2_shell_factory) -> None:
     window, client, runtime, _probe, _settings = v2_shell_factory()
     window.show()
@@ -773,6 +1071,76 @@ def test_v2_selected_activity_updates_shared_status_and_notification_dedupe(
     assert len(window._activity_state.rows) == 1
     assert window.thread_session.thread_turn_statuses["thread-a"] == "needs_approval"
     assert not client.json_posts
+
+
+def test_v2_snapshot_duplicate_activity_still_hands_off_selected_notification(
+    v2_shell_factory,
+) -> None:
+    window, client, _runtime, _probe, settings = v2_shell_factory()
+    settings.values["notifications/approval_enabled"] = True
+    shown: list[tuple[str, str]] = []
+    window._notification_controller._show_message = lambda title, body: shown.append((title, body))
+    window.show()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    activity = {
+        "activity_id": "snapshot-approval",
+        "thread_id": "thread-a",
+        "turn_id": "turn-1",
+        "type": "approval_requested",
+        "status": "requested",
+        "summary": "Approval needed",
+        "details": {"request_id": "request-1"},
+    }
+    client.result(
+        "selection:1:status",
+        {
+            "thread_id": "thread-a",
+            "state": "completed",
+            "recent_activities": [activity],
+        },
+    )
+    assert shown == []
+    assert len(window._activity_state.rows) == 1
+
+    client.activity(1, activity)
+    client.activity(1, activity)
+
+    assert len(shown) == 1
+    assert len(window._activity_state.rows) == 1
+    assert window.thread_session.thread_turn_statuses["thread-a"] == "needs_approval"
+
+
+def test_v2_stale_selected_activity_does_not_handoff_notifications(v2_shell_factory) -> None:
+    window, client, runtime, _probe, settings = v2_shell_factory()
+    settings.values["notifications/approval_enabled"] = True
+    shown: list[tuple[str, str]] = []
+    window._notification_controller._show_message = lambda title, body: shown.append((title, body))
+    window.show()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result(
+        "selection:1:status",
+        {"thread_id": "thread-a", "state": "completed", "recent_activities": []},
+    )
+    activity = {
+        "activity_id": "stale-approval",
+        "thread_id": "thread-a",
+        "turn_id": "turn-1",
+        "type": "approval_requested",
+        "status": "requested",
+        "summary": "Approval needed",
+        "details": {"request_id": "request-1"},
+    }
+
+    client.activity(0, activity)
+    client.activity(1, {**activity, "activity_id": "other-thread", "thread_id": "thread-b"})
+    runtime._closing = True
+    client.activity(1, {**activity, "activity_id": "closing-event"})
+    runtime._closing = False
+
+    assert shown == []
+    assert window._activity_state.rows == ()
 
 
 def test_v2_floating_newest_button_overlays_viewport_and_cancels_pending_restore() -> None:

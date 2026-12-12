@@ -121,6 +121,8 @@ class MainWindow(QMainWindow):
         self._selected_detail_name = ""
         self._thread_context_cwd = ""
         self._history_timeline = HistoryTimelineState()
+        self._selected_read_errors: dict[str, str] = {}
+        self._history_items_loaded = False
         self._activity_state = ActivityState()
         self._selection_read_binding = SelectionReadBinding(
             self._client,
@@ -236,6 +238,8 @@ class MainWindow(QMainWindow):
             apply_detail=self._apply_selected_detail,
             set_detail_error=self._set_detail_error,
             set_live_history_error=self._set_live_history_error,
+            record_read_success=self._record_selected_read_success,
+            record_read_error=self._record_selected_read_error,
         )
         self._thread_selection_controller = ThreadSelectionController(
             self._thread_session,
@@ -666,6 +670,10 @@ class MainWindow(QMainWindow):
             if not self._selection_read_binding.is_current_response(key):
                 return
             self._selection_read_binding.finish_response(key)
+            payload_error = self._selected_payload_error(key, payload)
+            if payload_error is not None:
+                self._selection_result_controller.apply_error(key, payload_error)
+                return
             self._selection_result_controller.apply_success(key, payload)
 
     def _apply_api_error(self, key: str, message: str) -> None:
@@ -726,10 +734,19 @@ class MainWindow(QMainWindow):
     def _connect_selected_history_stream(self) -> None:
         activity_received = getattr(self._client, "activity_received", None)
         if activity_received is not None:
-            activity_received.connect(self._history_stream.apply_activity)
+            activity_received.connect(self._receive_selected_activity)
         stream_state_changed = getattr(self._client, "stream_state_changed", None)
         if stream_state_changed is not None:
             stream_state_changed.connect(self._history_stream.apply_stream_state)
+
+    def _receive_selected_activity(self, generation: int, payload: object) -> bool:
+        if not self._history_stream.apply_activity(generation, payload):
+            return False
+        if self._runtime_controller._closing or not isinstance(payload, Mapping):
+            return False
+        self._thread_list_activity.update_thread_status_from_activity(payload)
+        self._notification_controller.handle_activity(payload)
+        return True
 
     def _on_selection_bridge_generation_changed(self, _previous: int, _current: int) -> None:
         if self._runtime_controller._closing:
@@ -746,6 +763,8 @@ class MainWindow(QMainWindow):
 
     def _reset_history_timeline(self) -> None:
         self._history_timeline.reset()
+        self._selected_read_errors.clear()
+        self._history_items_loaded = False
         self._activity_state.reset()
         self._selected_detail_name_id = None
         self._selected_detail_name = ""
@@ -761,30 +780,111 @@ class MainWindow(QMainWindow):
 
     def _show_loading_selection(self) -> None:
         message = tr("Loading history…")
-        self._history_status_label.setText(message)
-        self._history_status_label.show()
+        self._history_items_loaded = False
+        self._render_selected_read_feedback()
         self._history_pane.set_empty_state(message)
 
     def _set_history_feedback(self, message: str) -> None:
         self._history_status_label.setText(message)
         self._history_status_label.setVisible(bool(message))
 
-    def _set_initial_history_error(self, message: str) -> None:
-        if self._history_timeline.entries:
-            self._set_live_history_error(message)
+    def _record_selected_read_error(self, read_kind: str, message: str) -> None:
+        if (
+            self._runtime_controller._closing
+            or self._thread_session.selected_thread_id is None
+            or read_kind not in {"detail", "turns", "items", "older", "status"}
+        ):
             return
-        self._history_pane.set_error(message)
-        self._set_history_feedback(message)
+        self._selected_read_errors[read_kind] = message
+        self._render_selected_read_feedback()
+
+    def _record_selected_read_success(self, read_kind: str) -> None:
+        if (
+            self._runtime_controller._closing
+            or self._thread_session.selected_thread_id is None
+            or read_kind not in {"detail", "turns", "items", "older", "status"}
+        ):
+            return
+        self._selected_read_errors.pop(read_kind, None)
+        if read_kind in {"items", "older"}:
+            self._history_items_loaded = True
+        self._render_selected_read_feedback()
+
+    def _render_selected_read_feedback(self) -> None:
+        if self._runtime_controller._closing:
+            return
+        if self._thread_session.selected_thread_id is None:
+            self._set_history_feedback("")
+            return
+        messages = list(dict.fromkeys(self._selected_read_errors.values()))
+        if messages:
+            self._set_history_feedback("\n".join(messages))
+        elif not self._history_items_loaded:
+            self._set_history_feedback(tr("Loading history…"))
+        else:
+            self._set_history_feedback("")
+
+    def _set_initial_history_error(self, message: str) -> None:
+        self._record_selected_read_error("items", message)
 
     def _set_live_history_error(self, message: str) -> None:
-        self._set_history_feedback(message)
+        self._record_selected_read_error("items", message)
 
     def _set_detail_error(self, message: str) -> None:
-        self._set_history_feedback(message)
+        self._record_selected_read_error("detail", message)
 
     def _set_history_bottom_error(self, message: str) -> None:
         self._bottom_status_label.setText(message)
-        self._set_live_history_error(message)
+        self._record_selected_read_error("status", message)
+
+    def _selected_payload_error(self, key: str, payload: object) -> str | None:
+        selection = self._thread_session.current_selection(key)
+        thread_id = self._thread_session.selected_thread_id
+        if selection is None or thread_id is None:
+            return None
+        _, suffix = selection
+        if suffix.startswith("history:"):
+            suffix = suffix.removeprefix("history:")
+
+        if suffix == "detail":
+            if not isinstance(payload, Mapping):
+                return "Invalid thread detail response: expected an object."
+            nested = payload.get("thread")
+            if "thread" in payload and not isinstance(nested, Mapping):
+                return "Invalid thread detail response: thread must be an object."
+            detail = nested if isinstance(nested, Mapping) else payload
+            for candidate in (payload, detail):
+                for id_field in ("id", "thread_id"):
+                    response_id = candidate.get(id_field)
+                    if isinstance(response_id, str) and response_id != thread_id:
+                        return "Thread detail response did not match the selected thread."
+            return None
+
+        if suffix == "status":
+            if not isinstance(payload, Mapping):
+                return "Invalid thread status response: expected an object."
+            for id_field in ("thread_id", "id"):
+                response_id = payload.get(id_field)
+                if isinstance(response_id, str) and response_id != thread_id:
+                    return "Thread status response did not match the selected thread."
+            return None
+
+        list_field = "turns" if suffix == "turns" else "items"
+        if suffix == "turns" or suffix == "items" or suffix.startswith("older:"):
+            if not isinstance(payload, Mapping) or not isinstance(payload.get(list_field), list):
+                return f"Invalid thread {list_field} response: expected a list."
+            if list_field == "items":
+                cursor = payload.get("next_cursor")
+                if cursor is not None and not isinstance(cursor, str):
+                    return "Invalid thread items response: next_cursor must be a string or null."
+                for metadata_field in ("turn_model_metadata", "turn_access_metadata"):
+                    metadata = payload.get(metadata_field)
+                    if metadata is not None and not isinstance(metadata, Mapping):
+                        return (
+                            "Invalid thread items response: "
+                            f"{metadata_field} must be an object or null."
+                        )
+        return None
 
     def _apply_selected_detail(self, payload: object) -> None:
         thread_id = self._thread_session.selected_thread_id
@@ -835,7 +935,6 @@ class MainWindow(QMainWindow):
         self._render_timeline(prepend=prepend)
         if not self._history_timeline.entries:
             self._history_pane.set_empty_message(tr("No conversation history."))
-        self._set_history_feedback("")
 
     def _render_timeline(self, *, prepend: bool = False) -> None:
         snapshot = self._history_timeline.render(

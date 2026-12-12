@@ -26,6 +26,8 @@ class SelectionResultController:
         apply_detail: Callable[[object], None] | None = None,
         set_detail_error: Callable[[str], None] | None = None,
         set_live_history_error: Callable[[str], None] | None = None,
+        record_read_success: Callable[[str], None] | None = None,
+        record_read_error: Callable[[str, str], None] | None = None,
     ) -> None:
         self._session = session
         self._timeline = timeline
@@ -41,6 +43,8 @@ class SelectionResultController:
         self._apply_detail = apply_detail or (lambda _payload: None)
         self._set_detail_error = set_detail_error or (lambda _message: None)
         self._set_live_history_error = set_live_history_error or (lambda _message: None)
+        self._record_read_success = record_read_success
+        self._record_read_error = record_read_error
 
     def apply_success(self, key: str, payload: object) -> None:
         selection = self._session.current_selection(key)
@@ -52,6 +56,8 @@ class SelectionResultController:
             suffix = suffix.removeprefix("history:")
         if suffix == "detail":
             self._apply_detail(payload)
+            if self._record_read_success is not None:
+                self._record_read_success(suffix)
             return
         if suffix == "turns":
             has_active_turn = self._timeline.apply_turns(payload, live_refresh=live_refresh)
@@ -67,17 +73,25 @@ class SelectionResultController:
                         thread_id, active_states[-1] if active_states else "completed"
                     )
                 self._render_timeline()
+            if self._record_read_success is not None:
+                self._record_read_success(suffix)
             self._finish_request(key)
             return
         if suffix == "items":
             self._apply_items(payload, False, live_refresh)
+            if self._record_read_success is not None:
+                self._record_read_success(suffix)
             self._finish_request(key)
             return
         if suffix == "status":
             self._apply_status(payload)
+            if self._record_read_success is not None:
+                self._record_read_success(suffix)
             return
         if suffix.startswith("older:"):
             self._apply_items(payload, True, False)
+            if self._record_read_success is not None:
+                self._record_read_success("older")
             self._finish_request(key)
 
     def apply_error(self, key: str, message: str) -> None:
@@ -90,13 +104,17 @@ class SelectionResultController:
             suffix = suffix.removeprefix("history:")
         display_message = self._format_error(message)
         self._set_bottom_error(display_message)
-        if suffix in {"items", "turns"} or suffix.startswith("older:"):
-            if not live_refresh:
-                self._set_history_error(display_message)
-            else:
-                self._set_live_history_error(display_message)
-        elif suffix == "detail":
-            self._set_detail_error(display_message)
+        if self._record_read_error is not None:
+            read_kind = "older" if suffix.startswith("older:") else suffix
+            self._record_read_error(read_kind, display_message)
+        else:
+            if suffix in {"items", "turns"} or suffix.startswith("older:"):
+                if not live_refresh:
+                    self._set_history_error(display_message)
+                else:
+                    self._set_live_history_error(display_message)
+            elif suffix == "detail":
+                self._set_detail_error(display_message)
         if suffix == "status":
             self._status_request_failed(message)
         self._finish_request(key)
