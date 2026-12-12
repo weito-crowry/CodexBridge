@@ -135,6 +135,8 @@ def install_ui_version_menu(
         previous_version = read_saved_ui_version(settings)
         if version == previous_version:
             update_actions()
+            if current_version != version and ask_restart():
+                request_restart(strip_ui_version_arguments(sys.argv[1:]))
             return
         if not save_ui_version(settings, version):
             update_actions()

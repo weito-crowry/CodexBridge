@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 
+import pytest
 from PySide6.QtWidgets import QApplication, QMenu
 
 from codex_bridge.console.common import ui_version
@@ -158,3 +159,92 @@ def test_explicit_version_restart_strips_equals_form_and_preserves_other_values(
     _actions(version_menu)["v2"].trigger()
 
     assert restarts == [["--allowed-root"]]
+
+
+@pytest.mark.parametrize(
+    ("current_version", "saved_version", "argv"),
+    (
+        ("v2", "v1", ["console.exe", "--ui-version", "v2", "--ui-port", "8123"]),
+        ("v1", "v2", ["console.exe", "--ui-version=v1", "--ui-port", "8123"]),
+    ),
+)
+def test_selected_saved_version_restarts_when_cli_override_runs_the_other_version(
+    current_version, saved_version, argv, monkeypatch
+) -> None:
+    _application()
+    install_menu = getattr(ui_version, "install_ui_version_menu", None)
+    assert callable(install_menu)
+    monkeypatch.setattr(sys, "argv", argv)
+    settings = FakeSettings(saved_version)
+    prompts: list[str] = []
+    restarts: list[list[str]] = []
+    root = QMenu()
+    version_menu = install_menu(
+        root,
+        settings,
+        current_version=current_version,
+        ask_restart=lambda: prompts.append("asked") or True,
+        request_restart=restarts.append,
+        show_save_error=lambda: None,
+    )
+    actions = _actions(version_menu)
+    assert actions[saved_version].isChecked()
+
+    actions[saved_version].trigger()
+
+    assert prompts == ["asked"]
+    assert restarts == [["--ui-port", "8123"]]
+    assert settings.sync_calls == 0
+
+
+def test_saved_version_can_be_reselected_after_cancelled_restart(monkeypatch) -> None:
+    _application()
+    install_menu = getattr(ui_version, "install_ui_version_menu", None)
+    assert callable(install_menu)
+    monkeypatch.setattr(sys, "argv", ["console.exe", "--ui-version", "v1"])
+    settings = FakeSettings("v1")
+    answers = iter((False, True))
+    prompts: list[str] = []
+    restarts: list[list[str]] = []
+    root = QMenu()
+    version_menu = install_menu(
+        root,
+        settings,
+        current_version="v1",
+        ask_restart=lambda: prompts.append("asked") or next(answers),
+        request_restart=restarts.append,
+        show_save_error=lambda: None,
+    )
+    actions = _actions(version_menu)
+
+    actions["v2"].trigger()
+    actions["v2"].trigger()
+
+    assert settings.value("console/ui_version") == "v2"
+    assert settings.sync_calls == 1
+    assert prompts == ["asked", "asked"]
+    assert restarts == [[]]
+
+
+def test_selecting_the_current_saved_version_is_a_noop() -> None:
+    _application()
+    install_menu = getattr(ui_version, "install_ui_version_menu", None)
+    assert callable(install_menu)
+    settings = FakeSettings("v1")
+    prompts: list[str] = []
+    restarts: list[list[str]] = []
+    root = QMenu()
+    version_menu = install_menu(
+        root,
+        settings,
+        current_version="v1",
+        ask_restart=lambda: prompts.append("asked") or True,
+        request_restart=restarts.append,
+        show_save_error=lambda: None,
+    )
+
+    _actions(version_menu)["v1"].trigger()
+
+    assert settings.sync_calls == 0
+    assert prompts == []
+    assert restarts == []

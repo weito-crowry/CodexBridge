@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -31,6 +32,7 @@ from ..timer_bootstrap import RuntimeTimerCallbacks, build_runtime_timers
 from ..tray_controller import TrayController, TrayControllerPorts, TrayState
 
 _EXIT_TIMEOUT_SECONDS = 12.0
+_LOGGER = logging.getLogger(__name__)
 
 
 def _ignore_runtime_callback(*_args: object) -> None:
@@ -363,10 +365,19 @@ class MainWindow(QMainWindow):
             self._restore_maximized = False
             self.showMaximized()
 
-    def _save_window_state(self) -> None:
-        self._appearance_settings.setValue("console/v2/geometry", self.saveGeometry())
-        self._appearance_settings.setValue("console/v2/maximized", self.isMaximized())
-        self._appearance_settings.sync()
+    def _save_window_state(self) -> bool:
+        try:
+            self._appearance_settings.setValue("console/v2/geometry", self.saveGeometry())
+            self._appearance_settings.setValue("console/v2/maximized", self.isMaximized())
+            self._appearance_settings.sync()
+            status = self._appearance_settings.status()
+        except Exception:
+            _LOGGER.exception("Failed to save V2 window state")
+            return False
+        if status != QSettings.Status.NoError:
+            _LOGGER.error("Failed to save V2 window state: QSettings status %s", status)
+            return False
+        return True
 
     def _stop_external_monitor(self) -> None:
         timers = self._runtime_controller.timers
@@ -374,6 +385,7 @@ class MainWindow(QMainWindow):
             timers.external_thread_timer.stop()
 
     def _cleanup_view_resources(self) -> None:
+        self._save_window_state()
         icon = self._tray_state.tray_icon
         if icon is not None:
             hide = getattr(icon, "hide", None)
