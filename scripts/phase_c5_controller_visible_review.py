@@ -16,8 +16,8 @@ from PySide6.QtCore import QLocale
 from PySide6.QtWidgets import QApplication, QWidget
 
 from codex_bridge.console.i18n import initialize_language, language
-from codex_bridge.console.workflow_controller import WorkflowManagementController
 from codex_bridge.console.workflow_graph_widget import _validate_snapshot
+from codex_bridge.console.workflow_management_v1_adapter import WorkflowManagementV1Adapter
 
 TITLE = "Phase C5 合成データ / 実行不可 / 外部通信なし"
 _SIZES = {"regular": (900, 760), "compact": (720, 600)}
@@ -329,13 +329,23 @@ class FakeWindow(QWidget):
         return self._control_token == "synthetic-only-token"
 
 
-class SyntheticWorkflowManagementController(WorkflowManagementController):
-    """Keep the real polling controller while permanently denying start requests."""
+class SyntheticWorkflowManagementController(WorkflowManagementV1Adapter):
+    """Use the V1 adapter with synthetic reads and permanently deny start requests."""
 
     def __init__(self, window: FakeWindow, client: FakeWorkflowClient) -> None:
         self.denied_start_signals = 0
-        super().__init__(cast(Any, window), client, ())
+        super().__init__(window, client, ())
         self.dialog.set_start_enabled(False)
+
+    def show(self) -> None:
+        if self._shutdown:
+            return
+        self.dialog.show()
+        self.dialog.raise_()
+        self.dialog.activateWindow()
+        # The synthetic client completes reads inline, so activation performs
+        # both readiness and display refreshes without the adapter's extra refresh.
+        self.activate()
 
     def _update_buttons(self) -> None:
         super()._update_buttons()
