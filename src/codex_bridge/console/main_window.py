@@ -5,7 +5,6 @@ import sys
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from secrets import token_urlsafe
 from time import monotonic, time
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -60,7 +59,7 @@ from .bridge_process_recovery import (
 from .bridge_readiness import BridgeReadinessCoordinator
 from .bridge_runtime_observer import BridgeRuntimeObserver
 from .bridge_stop_confirmation import BridgeStopConfirmationCoordinator
-from .bridge_transition import BridgeTransitionContext, BridgeTransitionCoordinator
+from .bridge_transition import BridgeTransitionCoordinator
 from .bulk_thread_naming import BulkThreadNamingController, BulkThreadNamingPorts
 from .codex_links import open_codex_uri
 from .codex_probe_controller import CodexProbeController
@@ -84,7 +83,9 @@ from .common.runtime import (
     RuntimeTimerAlias,
     RuntimeViewCallbacks,
 )
+from .common.runtime_binding import RuntimeBinding, bind_runtime_services
 from .common.thread_session import ThreadSession
+from .common.ui_version import UIVersion, install_ui_version_menu
 from .composer_adapter import create_composer_view_adapter
 from .config import ConsoleConfig
 from .configuration_error_presentation import format_configuration_error
@@ -350,6 +351,7 @@ class MainWindow(QMainWindow):
         enable_external_thread_monitor: bool = False,
         external_thread_monitor: Any | None = None,
         runtime_controller: RuntimeController | None = None,
+        ui_version: UIVersion = "v1",
     ) -> None:
         super().__init__(parent)
         appearance_settings = (
@@ -375,6 +377,7 @@ class MainWindow(QMainWindow):
         if api_client is not None and self._runtime_controller.api_client is not api_client:
             raise ValueError("MainWindow and RuntimeController must share one ApiClient")
         self._config = config
+        self._ui_version = ui_version
         self._settings_action_state = SettingsActionState(
             active_config=config,
             explicit_overrides=dict(config.explicit_overrides),
@@ -451,12 +454,6 @@ class MainWindow(QMainWindow):
                 record_usage_history=self._record_usage_history,
             )
         )
-        self._codex_probe_controller = CodexProbeController(
-            self._runtime_controller,
-            update_start_button=self._update_start_button,
-            sync_codex_update_controls=self._sync_codex_update_controls,
-        )
-        self._bridge_runtime_observer = BridgeRuntimeObserver(self._runtime_controller)
         self._control_token_dialog: ControlTokenDialog | None = None
 
         self.setWindowTitle("CodexBridge Console")
@@ -501,6 +498,11 @@ class MainWindow(QMainWindow):
         self._global_stream_retry_max_ms = 30_000
         self._set_initial_size()
         self._build_timers()
+        self._runtime_binding: RuntimeBinding = bind_runtime_services(
+            self._runtime_controller,
+            sync_codex_update_controls=self._sync_codex_update_controls,
+            clock=monotonic,
+        )
         if enable_external_thread_monitor and self._external_thread_monitor is None:
             self._external_thread_monitor = ExternalThreadMonitor(
                 allowed_roots=config.allowed_roots,
@@ -509,10 +511,6 @@ class MainWindow(QMainWindow):
         if self._external_thread_monitor is not None:
             self._external_thread_monitor.updated.connect(self._apply_external_running_threads)
             self._request_external_thread_scan()
-        self._bridge_lifecycle_controller = BridgeLifecycleController(
-            self._runtime_controller,
-            generate_control_token=lambda: token_urlsafe(32),
-        )
         self._thread_interactions = ThreadInteractionController(self)
         self._api_result_dispatcher = ApiResultDispatcher(
             self,
@@ -565,46 +563,6 @@ class MainWindow(QMainWindow):
                 render=self._render_codex_update_presentation,
                 confirm_install=self._confirm_codex_update_install,
             )
-        )
-        self._bridge_managed_retry_coordinator = BridgeManagedRetryCoordinator(
-            self.bridge_start_retry_timer,
-            get_is_closing=lambda: self._closing,
-            can_start_bridge=self._can_start_bridge,
-            start_bridge_managed=lambda: self._start_bridge(managed=True),
-            update_start_button=self._update_start_button,
-        )
-        self._bridge_stop_confirmation = BridgeStopConfirmationCoordinator(
-            self.stop_confirmation_timer,
-            on_confirmed=self._on_stop_confirmation_confirmed,
-            on_timed_out=self._on_stop_confirmation_timed_out,
-            request_health=self._request_health,
-            poll_managed_process=self._bridge_lifecycle_controller.poll_managed_stop,
-            clock=monotonic,
-        )
-        self._bridge_transition_coordinator = BridgeTransitionCoordinator(
-            get_context=lambda: BridgeTransitionContext(
-                self._closing, self._control_token, self._stop_confirmation_active
-            ),
-            stop_tunnel=lambda on_finished: self._tunnel.stop(on_finished=on_finished),
-            post_shutdown=lambda token: self._client.post_control_shutdown(
-                token, key="control:shutdown"
-            ),
-            on_transition_started=self._on_bridge_transition_started,
-            on_request_failure=lambda: self._apply_control_failure(
-                "control:shutdown", tr("Bridge control request failed")
-            ),
-        )
-        self._bridge_readiness = BridgeReadinessCoordinator(
-            self.readiness_timer,
-            self._client,
-            self._runtime_controller._set_bridge_status,
-            self._runtime_controller._set_app_server_status,
-            is_closing=lambda: self._closing,
-            is_launch_in_progress=lambda: self._launch_in_progress,
-            on_ready=self._finish_launch_if_ready,
-            on_timeout=self._on_launch_readiness_timeout,
-            is_launch_process_active=self._bridge_lifecycle_controller.launch_process_active,
-            on_process_exit=self._bridge_lifecycle_controller.on_launch_process_exited,
         )
         self._history_requests = HistoryRequestCoordinator(
             self._client,
@@ -1042,6 +1000,14 @@ class MainWindow(QMainWindow):
             self._apply_pending_configuration,
         )
         self._apply_pending_settings_action.setEnabled(pending_enabled)
+        install_ui_version_menu(
+            menu,
+            self._appearance_settings,
+            current_version=self._ui_version,
+            ask_restart=lambda: self._confirm_ui_version_restart(),
+            request_restart=self._request_ui_version_restart,
+            show_save_error=self._show_ui_version_save_error,
+        )
         menu.addAction(tr("Notification settings"), self._show_notification_settings)
         account_menu = menu.addMenu(tr("Codex account"))
         self._settings_actions["Sign in / Re-sign in"] = account_menu.addAction(
@@ -1158,9 +1124,29 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Yes
 
     def _request_settings_restart(self, _candidate: ConsoleConfig) -> None:
-        self._restart_after_settings_apply = True
         self.bottom_status_label.setText(tr("Applying settings and restarting Console…"))
-        self._begin_exit()
+        self._runtime_binding.request_restart(tuple(sys.argv[1:]))
+
+    def _confirm_ui_version_restart(self) -> bool:
+        answer = QMessageBox.question(
+            self,
+            tr("Screen version"),
+            tr("Restart Console in the selected screen version?"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _show_ui_version_save_error(self) -> None:
+        QMessageBox.warning(
+            self,
+            tr("Screen version"),
+            tr("Could not save the selected screen version."),
+        )
+
+    def _request_ui_version_restart(self, arguments: list[str]) -> None:
+        self.bottom_status_label.setText(tr("Restarting Console in the selected screen version…"))
+        self._runtime_binding.request_restart(tuple(arguments))
 
     def _show_notification(self, title: str, body: str) -> None:
         controller = getattr(self, "_tray_controller", None)
@@ -1609,19 +1595,19 @@ class MainWindow(QMainWindow):
         self._bridge_readiness.request()
 
     def _on_readiness_tick(self) -> None:
-        self._bridge_readiness.tick()
+        self._runtime_controller._on_readiness_tick()
 
     def _apply_launch_health(self, payload: object) -> None:
-        self._bridge_readiness.apply_health(payload)
+        self._runtime_controller._apply_launch_health(payload)
 
     def _apply_launch_status(self, payload: object) -> None:
-        self._bridge_readiness.apply_status(payload)
+        self._runtime_controller._apply_launch_status(payload)
 
     def _on_launch_readiness_timeout(self) -> None:
-        self._bridge_lifecycle_controller.on_launch_readiness_timeout()
+        self._runtime_controller._on_launch_readiness_timeout()
 
     def _finish_launch_if_ready(self) -> None:
-        self._bridge_lifecycle_controller.finish_launch_if_ready()
+        self._runtime_controller._finish_launch_if_ready()
 
     def _restore_restarted_tunnel(self) -> None:
         if self._bridge_transition_coordinator.consume_restart_tunnel_flag():
@@ -1649,10 +1635,7 @@ class MainWindow(QMainWindow):
         self._bridge_transition_coordinator.begin_transition(action, tunnel_running=tunnel_running)
 
     def _on_bridge_transition_started(self, action: str) -> None:
-        self._bridge_transition = True
-        self._account_auth_controller.refresh_controls()
-        self._sync_tunnel_controls()
-        self._set_runtime_state("restarting" if action == "restart" else "stopping")
+        self._runtime_controller._on_bridge_transition_started(action)
 
     def _on_tunnel_stopped_for_bridge(self) -> None:
         self._bridge_transition_coordinator.on_tunnel_stopped()

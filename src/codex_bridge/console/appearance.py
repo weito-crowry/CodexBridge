@@ -2,16 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import Any, Literal
 
 from PySide6.QtCore import QObject, QSettings, Qt
 from PySide6.QtGui import QAction, QActionGroup, QColor, QPalette
 from PySide6.QtWidgets import QApplication, QMenu
 
 from .i18n import tr
-
-if TYPE_CHECKING:
-    from .main_window import MainWindow
 
 AppearanceMode = Literal["System", "Light", "Dark"]
 AppearanceScheme = Literal["light", "dark"]
@@ -311,7 +308,7 @@ class AppearanceController(QObject):
 
     def __init__(
         self,
-        window: MainWindow,
+        window: Any,
         settings: QSettings,
         *,
         system_scheme_getter: Callable[[], object] | None = None,
@@ -409,13 +406,16 @@ class AppearanceController(QObject):
             application.setPalette(palette)
         window.setPalette(palette)
         window.setStyleSheet(stylesheet_for_theme(self.theme))
-        window._usage_presentation.render_usage_status()
-        if window._usage_history_window is not None:
-            window._usage_history_window.apply_appearance(self.theme)
+        usage_presentation = getattr(window, "_usage_presentation", None)
+        if usage_presentation is not None:
+            usage_presentation.render_usage_status()
+        usage_history_window = getattr(window, "_usage_history_window", None)
+        if usage_history_window is not None:
+            usage_history_window.apply_appearance(self.theme)
 
 
 def install_appearance(
-    window: MainWindow,
+    window: Any,
     settings: QSettings | None,
     system_scheme_getter: Callable[[], object] | None,
 ) -> None:

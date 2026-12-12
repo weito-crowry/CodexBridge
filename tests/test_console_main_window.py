@@ -310,7 +310,19 @@ def test_apply_pending_settings_requires_confirmation_before_console_exit(
     window = _settings_window(_config())
     window._pending_config = ConsoleConfig(port=8123, allowed_roots=_config().allowed_roots)
     exits: list[bool] = []
-    monkeypatch.setattr(window, "_begin_exit", lambda: exits.append(True))
+    monkeypatch.setattr(
+        main_window_module.sys,
+        "argv",
+        ["console.exe", "--allowed-root", "D:/repo", "--ui-version", "v1"],
+    )
+    detached: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(
+        main_window_module.QProcess,
+        "startDetached",
+        lambda program, arguments: detached.append((program, arguments)) or (True, 1234),
+    )
+    begin_exit = window._runtime_controller._begin_exit
+    monkeypatch.setattr(window._runtime_controller, "_begin_exit", lambda: exits.append(True))
     monkeypatch.setattr(
         main_window_module.QMessageBox,
         "question",
@@ -331,6 +343,13 @@ def test_apply_pending_settings_requires_confirmation_before_console_exit(
 
     assert exits == [True]
     assert window._restart_after_settings_apply
+    assert window._runtime_controller._restart_arguments == (
+        "--allowed-root",
+        "D:/repo",
+        "--ui-version",
+        "v1",
+    )
+    monkeypatch.setattr(window._runtime_controller, "_begin_exit", begin_exit)
     window.close()
 
 

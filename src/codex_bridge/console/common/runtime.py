@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
@@ -48,6 +48,7 @@ class RuntimeSession:
 
     _config: ConsoleConfig = field(repr=False)
     _restart_after_settings_apply: bool = False
+    _restart_arguments: tuple[str, ...] | None = field(default=None, repr=False)
     _tunnel_resolution_error: str | None = None
     _tunnel_resolution_status: str = "not_run"
     _tunnel_profile_status: str = "not_run"
@@ -283,6 +284,7 @@ class RuntimeController(QObject):
     _codex_probe_controller: CodexProbeController
 
     _restart_after_settings_apply = RuntimeSessionAlias[bool]("_restart_after_settings_apply")
+    _restart_arguments = RuntimeSessionAlias[tuple[str, ...] | None]("_restart_arguments")
     _tunnel_resolution_error = RuntimeSessionAlias[str | None]("_tunnel_resolution_error")
     _tunnel_resolution_status = RuntimeSessionAlias[str]("_tunnel_resolution_status")
     _tunnel_profile_status = RuntimeSessionAlias[str]("_tunnel_profile_status")
@@ -460,6 +462,10 @@ class RuntimeController(QObject):
     def request_sigint(self) -> None:
         self._sigint_requested = True
 
+    def request_restart(self, arguments: Sequence[str] | None = None) -> None:
+        self._restart_after_settings_apply = True
+        self._restart_arguments = None if arguments is None else tuple(arguments)
+
     def _request_sigint(self) -> None:
         self.request_sigint()
 
@@ -544,13 +550,19 @@ class RuntimeController(QObject):
             callbacks.cleanup_view_resources()
         if self._restart_after_settings_apply:
             try:
-                result = QProcess.startDetached(sys.argv[0], list(sys.argv[1:]))
+                arguments = (
+                    list(sys.argv[1:])
+                    if self._restart_arguments is None
+                    else list(self._restart_arguments)
+                )
+                result = QProcess.startDetached(sys.argv[0], arguments)
                 restarted = (
                     bool(result[0]) if isinstance(result, tuple) and result else bool(result)
                 )
             except Exception:
                 restarted = False
             self._restart_after_settings_apply = False
+            self._restart_arguments = None
             if not restarted and callbacks is not None:
                 callbacks.show_restart_failure()
         if callbacks is not None:
@@ -1005,6 +1017,16 @@ class RuntimeController(QObject):
     def _sync_tunnel_controls(self) -> None:
         self.publish_snapshot()
 
+    def _request_health(self) -> None:
+        if self._view_callbacks is not None:
+            self._view_callbacks.request_health()
+
+    def _on_bridge_transition_started(self, action: str) -> None:
+        self._bridge_transition = True
+        self._refresh_auth_controls()
+        self._sync_tunnel_controls()
+        self._set_runtime_state("restarting" if action == "restart" else "stopping")
+
     def _sync_overall_status(self) -> None:
         self.publish_snapshot()
 
@@ -1039,6 +1061,36 @@ class RuntimeController(QObject):
         lifecycle = getattr(self, "_bridge_lifecycle_controller", None)
         if lifecycle is not None:
             lifecycle.launch_bridge(codex_executable)
+
+    def _request_launch_readiness(self) -> None:
+        readiness = getattr(self, "_bridge_readiness", None)
+        if readiness is not None:
+            readiness.request()
+
+    def _on_readiness_tick(self) -> None:
+        readiness = getattr(self, "_bridge_readiness", None)
+        if readiness is not None:
+            readiness.tick()
+
+    def _apply_launch_health(self, payload: object) -> None:
+        readiness = getattr(self, "_bridge_readiness", None)
+        if readiness is not None:
+            readiness.apply_health(payload)
+
+    def _apply_launch_status(self, payload: object) -> None:
+        readiness = getattr(self, "_bridge_readiness", None)
+        if readiness is not None:
+            readiness.apply_status(payload)
+
+    def _on_launch_readiness_timeout(self) -> None:
+        lifecycle = getattr(self, "_bridge_lifecycle_controller", None)
+        if lifecycle is not None:
+            lifecycle.on_launch_readiness_timeout()
+
+    def _finish_launch_if_ready(self) -> None:
+        lifecycle = getattr(self, "_bridge_lifecycle_controller", None)
+        if lifecycle is not None:
+            lifecycle.finish_launch_if_ready()
 
     def _maybe_auto_start_bridge(self) -> None:
         coordinator = getattr(self, "_bridge_managed_retry_coordinator", None)

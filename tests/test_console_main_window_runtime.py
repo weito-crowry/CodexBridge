@@ -1248,6 +1248,12 @@ def test_injected_runtime_api_client_is_reused_when_window_client_is_omitted(mon
     window.close()
 
 
+def test_shared_runtime_service_binding_is_exported() -> None:
+    import codex_bridge.console.common as common
+
+    assert callable(getattr(common, "bind_runtime_services", None))
+
+
 def test_runtime_state_notifies_view_workflow_after_controls_and_status() -> None:
     window, _client, _launcher = _owned_window()
     runtime = window._runtime_controller

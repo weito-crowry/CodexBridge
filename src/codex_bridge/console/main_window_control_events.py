@@ -63,8 +63,11 @@ def connect_runtime(window: MainWindow) -> None:
 
 
 def apply_control_success(window: MainWindow, key: str) -> None:
+    runtime_binding = getattr(window, "_runtime_binding", None)
     runtime = getattr(window, "_runtime_controller", None)
-    if runtime is not None and runtime.apply_control_success(key):
+    if runtime_binding is not None and runtime_binding.apply_control_success(key):
+        return
+    if runtime_binding is None and runtime is not None and runtime.apply_control_success(key):
         return
     if key.startswith("control:approval:"):
         completion = window._approval_controller.complete_request(
@@ -90,8 +93,15 @@ def apply_control_success(window: MainWindow, key: str) -> None:
 
 
 def apply_control_failure(window: MainWindow, key: str, message: str) -> None:
+    runtime_binding = getattr(window, "_runtime_binding", None)
     runtime = getattr(window, "_runtime_controller", None)
-    if runtime is not None and runtime.apply_control_failure(key, message):
+    if runtime_binding is not None and runtime_binding.apply_control_failure(key, message):
+        return
+    if (
+        runtime_binding is None
+        and runtime is not None
+        and runtime.apply_control_failure(key, message)
+    ):
         return
     if key.startswith("control:approval:"):
         completion = window._approval_controller.complete_request(

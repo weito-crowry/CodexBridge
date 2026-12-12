@@ -8,6 +8,12 @@ from pathlib import Path
 from typing import Any, TextIO, cast
 
 from .console.common import ConsoleApplication
+from .console.common.application import ConsoleStartupError
+from .console.common.ui_version import (
+    UI_VERSION_SETTINGS_KEY,
+    UIVersion,
+    resolve_ui_version,
+)
 from .console.config import ConsoleConfig, ConsoleConfigurationError
 from .runtime_mode import INTERNAL_RUNTIME_FLAG, WORKFLOW_WORKER_FLAG
 
@@ -84,16 +90,40 @@ def _run_workflow_worker(arguments: list[str]) -> int:
     return int(worker_main(arguments))
 
 
-def _load_gui() -> tuple[type[Any], type[Any]]:
+def _load_main_window_factory(ui_version: UIVersion) -> Callable[..., Any]:
+    def create_main_window(*args: Any, **kwargs: Any) -> Any:
+        selected_window: type[Any]
+        if ui_version == "v2":
+            from .console.v2.main_window import MainWindow as V2MainWindow
+
+            selected_window = V2MainWindow
+        else:
+            from .console.main_window import MainWindow as V1MainWindow
+
+            selected_window = V1MainWindow
+        return selected_window(*args, **kwargs)
+
+    return create_main_window
+
+
+def _load_gui(ui_version: UIVersion = "v1") -> tuple[type[Any], Callable[..., Any]]:
     try:
         from PySide6.QtWidgets import QApplication
-
-        from .console.main_window import MainWindow
     except ModuleNotFoundError as exc:
         if exc.name == "PySide6" or (exc.name and exc.name.startswith("PySide6.")):
             raise ConsoleDependencyError(_MISSING_EXTRA_MESSAGE) from None
         raise
-    return QApplication, MainWindow
+    return QApplication, _load_main_window_factory(ui_version)
+
+
+def _load_ui_settings() -> Any:
+    try:
+        from PySide6.QtCore import QSettings
+    except ModuleNotFoundError as exc:
+        if exc.name == "PySide6" or (exc.name and exc.name.startswith("PySide6.")):
+            raise ConsoleDependencyError(_MISSING_EXTRA_MESSAGE) from None
+        raise
+    return QSettings("CodexBridge", "Console")
 
 
 def _load_api_client_factory() -> Callable[[str, Any], Any]:
@@ -102,10 +132,24 @@ def _load_api_client_factory() -> Callable[[str, Any], Any]:
     return ApiClient
 
 
+def _load_runtime_controller_factory() -> Callable[..., Any]:
+    from .console.common.runtime import RuntimeController
+
+    return RuntimeController
+
+
 def _load_application_icon() -> Any:
     from PySide6.QtGui import QIcon
 
     return QIcon(str(_ICON_PATH))
+
+
+def _show_v2_startup_error(message: str) -> None:
+    if sys.stderr is not None:
+        return
+    from PySide6.QtWidgets import QMessageBox
+
+    QMessageBox.critical(None, "CodexBridge Console", message)
 
 
 def _set_windows_app_user_model_id() -> None:
@@ -128,6 +172,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--codex-executable", default=None)
     parser.add_argument("--tunnel-executable", default=None)
     parser.add_argument("--tunnel-profile", default=None)
+    parser.add_argument("--ui-version", choices=("v1", "v2"), default=None)
     return parser
 
 
@@ -151,21 +196,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             explicit_tunnel_executable=args.tunnel_executable,
             explicit_tunnel_profile=args.tunnel_profile,
         )
-        QApplication, MainWindow = _load_gui()
+        settings = _load_ui_settings()
+        ui_version = resolve_ui_version(
+            args.ui_version,
+            settings.value(UI_VERSION_SETTINGS_KEY, "v1"),
+        )
+        QApplication, MainWindow = _load_gui(ui_version)
         api_client_factory = _load_api_client_factory()
+        runtime_controller_factory = _load_runtime_controller_factory()
     except (ConsoleConfigurationError, ConsoleDependencyError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
     _set_windows_app_user_model_id()
-    application = ConsoleApplication(
-        config,
-        application_factory=QApplication,
-        main_window_factory=MainWindow,
-        api_client_factory=api_client_factory,
-        icon_factory=_load_application_icon,
-    )
-    return application.run()
+    try:
+        application = ConsoleApplication(
+            config,
+            application_factory=QApplication,
+            main_window_factory=MainWindow,
+            api_client_factory=api_client_factory,
+            icon_factory=_load_application_icon,
+            runtime_controller_factory=runtime_controller_factory,
+            appearance_settings=settings,
+            ui_version=ui_version,
+            startup_error_presenter=_show_v2_startup_error,
+        )
+        return application.run()
+    except ConsoleStartupError as exc:
+        if sys.stderr is not None:
+            print(str(exc), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

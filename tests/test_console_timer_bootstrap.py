@@ -6,8 +6,13 @@ from PySide6.QtCore import QCoreApplication, QObject, QTimer
 from PySide6.QtWidgets import QApplication
 
 from codex_bridge.console import main_window as main_window_module
+from codex_bridge.console import timer_bootstrap as timer_bootstrap_module
 from codex_bridge.console.common import runtime as runtime_module
-from codex_bridge.console.timer_bootstrap import build_console_timers
+from codex_bridge.console.timer_bootstrap import (
+    RuntimeTimerCallbacks,
+    build_console_timers,
+    build_runtime_timers,
+)
 from tests.console_main_window_test_support import (
     FakeClient,
     FakeCodexProbe,
@@ -141,3 +146,47 @@ def test_runtime_exit_uses_current_timer_budget_and_stops_common_retry_timer(
     assert not window._global_stream_retry_timer.isActive()
     assert window._exit_finished
     window.close()
+
+
+def test_runtime_timer_builder_exposes_runtime_only_profile() -> None:
+    assert callable(getattr(timer_bootstrap_module, "build_runtime_timers", None))
+
+
+def test_runtime_only_timers_keep_health_and_sigint_active_without_background_polling() -> None:
+    application = _application()
+    runtime = runtime_module.RuntimeController(
+        _config(),
+        FakeClient(),
+        parent=application,
+        codex_probe=FakeCodexProbe(),
+        runtime_launcher=FakeLauncher(),
+        tunnel_supervisor=StableTunnel(),
+    )
+    callbacks: list[str] = []
+
+    timers = build_runtime_timers(
+        runtime,
+        RuntimeTimerCallbacks(
+            request_health=lambda: callbacks.append("health"),
+            request_threads=lambda: callbacks.append("threads"),
+            request_external_thread_scan=lambda: callbacks.append("external"),
+            signal_tick=lambda: callbacks.append("signal"),
+        ),
+        exit_timeout_seconds=12.0,
+        start_background_polling=False,
+    )
+
+    assert runtime.timers is timers
+    assert timers.health_timer.parent() is runtime
+    assert timers.signal_timer.parent() is runtime
+    assert timers.health_timer.isActive()
+    assert timers.signal_timer.isActive()
+    assert not timers.thread_timer.isActive()
+    assert not timers.external_thread_timer.isActive()
+    assert not timers.selected_status_timer.isActive()
+    assert not timers.usage_initial_timer.isActive()
+    assert not timers.usage_poll_timer.isActive()
+    assert not timers.diagnostics_timer.isActive()
+    assert callbacks == []
+    timers.health_timer.stop()
+    timers.signal_timer.stop()
