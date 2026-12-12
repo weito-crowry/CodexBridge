@@ -88,7 +88,6 @@ class RuntimeSession:
     _sigint_requested: bool = False
     _tunnel_state: str = "unavailable"
     _runtime_status_label: str | None = field(default=None, repr=False)
-    _bottom_status_message: str | None = field(default=None, repr=False)
     _bridge_status_text: str | None = field(default=None, repr=False)
     _app_server_status_text: str | None = field(default=None, repr=False)
     _codex_status_text: str | None = field(default=None, repr=False)
@@ -218,7 +217,6 @@ class RuntimeUiSnapshot:
     control_available: bool
     tunnel_actions: TunnelActionState
     runtime_status_label: str | None
-    bottom_status_message: str | None
     bridge_status_text: str | None
     app_server_status_text: str | None
     codex_status_text: str | None
@@ -654,8 +652,14 @@ class RuntimeController(QObject):
                 return request_name
         return key
 
+    @staticmethod
+    def _is_runtime_api_key(key: str) -> bool:
+        return key in {"health", "bridge-status"} or key.startswith(
+            ("health:", "bridge-status:", "launch:")
+        )
+
     def apply_api_result(self, request_key: str, payload: object) -> bool:
-        if request_key not in {"health", "bridge-status"} and not request_key.startswith("launch:"):
+        if not self._is_runtime_api_key(request_key):
             return False
         key = self.current_generation_key(request_key)
         if key is None:
@@ -744,6 +748,7 @@ class RuntimeController(QObject):
             reason=("bridge_unavailable" if not self._bridge_ready else "app_server_unavailable"),
         )
         ready = self._bridge_ready and self._app_server_ready
+        self._notify_auth_connection_changed(ready)
         if ready and not was_ready:
             self._begin_usage_sequence()
             self._schedule_codex_update_auto_check()
@@ -755,7 +760,7 @@ class RuntimeController(QObject):
         return True
 
     def apply_api_error(self, request_key: str, message: str) -> bool:
-        if request_key not in {"health", "bridge-status"} and not request_key.startswith("launch:"):
+        if not self._is_runtime_api_key(request_key):
             return False
         key = self.current_generation_key(request_key)
         if key is None:
@@ -886,7 +891,6 @@ class RuntimeController(QObject):
             ),
             tunnel_actions=actions,
             runtime_status_label=self.session._runtime_status_label,
-            bottom_status_message=self.session._bottom_status_message,
             bridge_status_text=self.session._bridge_status_text,
             app_server_status_text=self.session._app_server_status_text,
             codex_status_text=self.session._codex_status_text,
@@ -920,11 +924,9 @@ class RuntimeController(QObject):
             callbacks.notify_workflow_readiness()
 
     def _set_bottom_status(self, message: str) -> None:
-        self.session._bottom_status_message = message
         callbacks = self._view_callbacks
         if callbacks is not None:
             callbacks.set_bottom_status(message)
-        self.publish_snapshot()
 
     def _set_bridge_status(self, message: str) -> None:
         self.session._bridge_status_text = message

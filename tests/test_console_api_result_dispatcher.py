@@ -5,6 +5,7 @@ import os
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 
+from codex_bridge.console import api_result_dispatcher as api_result_dispatcher_module
 from codex_bridge.console import main_window as main_window_module
 from codex_bridge.console.main_window import MainWindow
 from tests.console_main_window_test_support import (
@@ -73,6 +74,122 @@ def test_main_window_json_methods_delegate_to_dispatcher(monkeypatch) -> None:
         ("result", "threads", {"threads": []}),
         ("error", "health", "offline"),
     ]
+    window.close()
+
+
+def test_generation_scoped_runtime_results_and_errors_do_not_fall_back(monkeypatch) -> None:
+    _application()
+    client = FakeClient()
+    window = _window(client)
+    runtime = window._runtime_controller
+    generation = runtime._bridge_generation
+    runtime_calls: list[tuple[str, str]] = []
+    fallback_keys: list[str] = []
+
+    apply_result = runtime.apply_api_result
+    apply_error = runtime.apply_api_error
+
+    def record_result(key: str, payload: object) -> bool:
+        runtime_calls.append(("result", key))
+        return apply_result(key, payload)
+
+    def record_error(key: str, message: str) -> bool:
+        runtime_calls.append(("error", key))
+        return apply_error(key, message)
+
+    legacy_current_key = api_result_dispatcher_module._current_generation_key
+
+    def record_legacy_fallback(window_arg, key: str) -> str | None:
+        fallback_keys.append(key)
+        return legacy_current_key(window_arg, key)
+
+    monkeypatch.setattr(runtime, "apply_api_result", record_result)
+    monkeypatch.setattr(runtime, "apply_api_error", record_error)
+    monkeypatch.setattr(
+        api_result_dispatcher_module, "_current_generation_key", record_legacy_fallback
+    )
+
+    window._request_health()
+    client.result(f"health:{generation}", {"status": "ok"})
+    client.result(f"bridge-status:{generation}", {"bridge": "ready", "app_server": "ready"})
+    assert runtime._health_ok
+    assert runtime._bridge_ready and runtime._app_server_ready
+
+    client.failure(f"health:{generation}", "offline")
+    client.failure(f"bridge-status:{generation}", "offline")
+    assert not runtime._health_ok
+    assert not runtime._bridge_ready and not runtime._app_server_ready
+
+    window.apply_json_result("health", {"status": "ok"})
+    assert runtime._health_ok
+    window.apply_json_result("bridge-status", {"bridge": "ready", "app_server": "ready"})
+    assert runtime._bridge_ready and runtime._app_server_ready
+
+    window._bridge_generation = generation + 1
+    ready_before_stale_result = (runtime._health_ok, runtime._bridge_ready)
+    client.result(f"bridge-status:{generation}", {"bridge": "failed", "app_server": "failed"})
+    window.apply_json_result("bridge-status", {"bridge": "failed", "app_server": "failed"})
+    client.result("health:not-a-generation", {"status": "not-ok"})
+    client.failure("bridge-status:0:extra", "malformed")
+    assert (runtime._health_ok, runtime._bridge_ready) == ready_before_stale_result
+
+    readiness_calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        runtime._bridge_readiness,
+        "apply_health",
+        lambda payload: readiness_calls.append(("health", payload)),
+    )
+    monkeypatch.setattr(
+        runtime._bridge_readiness,
+        "apply_status",
+        lambda payload: readiness_calls.append(("status", payload)),
+    )
+    window._launch_generation = 12
+    window._launch_in_progress = True
+    window.apply_json_result("launch:12:health", {"status": "ok"})
+    window.apply_json_result("launch:12:status", {"bridge": "ready"})
+    window.apply_json_result("launch:11:health", {"status": "stale"})
+    assert readiness_calls == [
+        ("health", {"status": "ok"}),
+        ("status", {"bridge": "ready"}),
+    ]
+
+    runtime._health_observed = False
+    runtime._health_ok = True
+    window.apply_json_result(f"health:{generation + 1}", {"status": "not-ok"})
+    assert not runtime._health_observed
+    assert runtime._health_ok
+
+    stop_confirmation = runtime._bridge_stop_confirmation
+    stop_confirmation.begin(timeout_seconds=10.0)
+    window.apply_json_result(f"health:{generation + 1}", {"status": "not-ok"})
+    assert runtime._health_observed
+    assert not runtime._health_ok
+    assert stop_confirmation.health_observed
+    stop_confirmation.cancel()
+    window._launch_in_progress = False
+
+    client.result("threads", {"threads": []})
+
+    assert runtime_calls == [
+        ("result", f"health:{generation}"),
+        ("result", f"bridge-status:{generation}"),
+        ("error", f"health:{generation}"),
+        ("error", f"bridge-status:{generation}"),
+        ("result", "health"),
+        ("result", "bridge-status"),
+        ("result", f"bridge-status:{generation}"),
+        ("result", "bridge-status"),
+        ("result", "health:not-a-generation"),
+        ("error", "bridge-status:0:extra"),
+        ("result", "launch:12:health"),
+        ("result", "launch:12:status"),
+        ("result", "launch:11:health"),
+        ("result", f"health:{generation + 1}"),
+        ("result", f"health:{generation + 1}"),
+        ("result", "threads"),
+    ]
+    assert fallback_keys == ["threads"]
     window.close()
 
 

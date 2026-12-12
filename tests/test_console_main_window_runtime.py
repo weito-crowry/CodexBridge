@@ -16,6 +16,7 @@ from codex_bridge.console.bridge_process_recovery import (
 from codex_bridge.console.codex_resolver import CodexResolution
 from codex_bridge.console.common import runtime as runtime_module
 from codex_bridge.console.config import ConsoleConfig
+from codex_bridge.console.i18n import tr
 from codex_bridge.console.main_window import MainWindow
 from codex_bridge.console.tunnel_resolver import TunnelCandidate, TunnelResolutionError
 from codex_bridge.tunnel_profile import TunnelProfileError, TunnelProfileResult
@@ -1237,6 +1238,129 @@ def test_runtime_state_notifies_view_workflow_after_controls_and_status() -> Non
         "controls and status",
         "workflow readiness",
     ]
+    window.close()
+
+
+def test_bridge_status_notifies_auth_in_legacy_order_for_success_failure_and_recovery(
+    monkeypatch,
+) -> None:
+    _application()
+    client = FakeClient()
+    window = MainWindow(
+        _config(),
+        api_client=client,
+        codex_probe=FakeCodexProbe(),
+        runtime_launcher=FakeLauncher(),
+        tunnel_supervisor=StableTunnel(),
+        tray_available=False,
+    )
+    runtime = window._runtime_controller
+    generation = runtime._bridge_generation
+    callbacks = runtime._view_callbacks
+    assert callbacks is not None
+    events: list[tuple[object, ...]] = []
+
+    runtime._view_callbacks = replace(
+        callbacks,
+        present_snapshot=lambda _snapshot: None,
+        auth_connection_changed=lambda ready: events.append(("auth", ready)),
+        begin_usage_sequence=lambda: events.append(("usage", "begin")),
+        invalidate_usage_sequence=lambda: events.append(("usage", "invalidate")),
+        schedule_codex_update_auto_check=lambda: events.append(("codex_update",)),
+        sync_empty_state=lambda: events.append(("empty_state",)),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "_apply_runtime_observation",
+        lambda: events.append(
+            ("runtime_observation", runtime._bridge_ready, runtime._app_server_ready)
+        ),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "_record_bridge_status_observation",
+        lambda available, *, reason: events.append(("status_observation", available, reason)),
+    )
+    monkeypatch.setattr(runtime, "_sync_overall_status", lambda: events.append(("overall",)))
+
+    window._request_health()
+    ready = {"bridge": "ready", "app_server": "ready"}
+    client.result(f"bridge-status:{generation}", ready)
+    assert events == [
+        ("runtime_observation", True, True),
+        ("status_observation", True, "app_server_unavailable"),
+        ("auth", True),
+        ("usage", "begin"),
+        ("codex_update",),
+        ("overall",),
+        ("empty_state",),
+    ]
+
+    events.clear()
+    client.result(f"bridge-status:{generation}", ["not a status mapping"])
+    assert events == [
+        ("runtime_observation", False, False),
+        ("status_observation", False, "bridge_unavailable"),
+        ("auth", False),
+        ("usage", "invalidate"),
+        ("overall",),
+        ("empty_state",),
+    ]
+
+    events.clear()
+    client.result(f"bridge-status:{generation}", ready)
+    assert events == [
+        ("runtime_observation", True, True),
+        ("status_observation", True, "app_server_unavailable"),
+        ("auth", True),
+        ("usage", "begin"),
+        ("codex_update",),
+        ("overall",),
+        ("empty_state",),
+    ]
+
+    events.clear()
+    client.failure(f"bridge-status:{generation}", "offline")
+    assert events == [
+        ("usage", "invalidate"),
+        ("auth", False),
+        ("runtime_observation", False, False),
+        ("status_observation", False, "status_request_failed"),
+        ("overall",),
+        ("empty_state",),
+    ]
+
+    events.clear()
+    runtime._bridge_stop_confirmation.begin(timeout_seconds=10.0)
+    client.result(f"bridge-status:{generation}", ready)
+    assert events == [("auth", True)]
+
+    events.clear()
+    client.result(f"bridge-status:{generation}", ["not a status mapping"])
+    assert events == []
+
+    client.failure(f"bridge-status:{generation}", "offline while stopping")
+    assert events == [("auth", False)]
+    runtime._bridge_stop_confirmation.cancel()
+    window.close()
+
+
+def test_runtime_snapshots_do_not_restore_prior_bottom_status_message() -> None:
+    window, _client, _launcher = _owned_window()
+    runtime = window._runtime_controller
+
+    runtime._set_bottom_status("Runtime status")
+    assert window.bottom_status_label.text() == "Runtime status"
+
+    window._history_stream.apply_status({"thread_id": "thread-a", "state": "completed"})
+    history_message = tr("Thread snapshot updated")
+    assert window.bottom_status_label.text() == history_message
+
+    runtime.publish_snapshot()
+    assert window.bottom_status_label.text() == history_message
+
+    runtime._set_bottom_status("New runtime status")
+    assert window.bottom_status_label.text() == "New runtime status"
     window.close()
 
 

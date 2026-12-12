@@ -36,8 +36,6 @@ class RuntimeUiPresenter:
         window = self._window
         if snapshot.runtime_status_label is not None:
             window.runtime_status_label.setText(snapshot.runtime_status_label)
-        if snapshot.bottom_status_message is not None:
-            window.bottom_status_label.setText(snapshot.bottom_status_message)
         if snapshot.bridge_status_text is not None:
             window.bridge_status_label.setText(snapshot.bridge_status_text)
         if snapshot.app_server_status_text is not None:
