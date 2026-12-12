@@ -6,9 +6,13 @@ from typing import Any
 import pytest
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMessageBox, QPushButton, QWidget
 
-from codex_bridge.console.account_auth_controller import AccountAuthController
+from codex_bridge.console.account_auth_controller import (
+    AccountAuthController,
+    AccountAuthPorts,
+    AccountAuthPresentation,
+)
 
 
 class Signal:
@@ -101,7 +105,70 @@ def _fake_controller(
             opened.append(url)
         return True
 
-    return AccountAuthController(window, browser_opener=open_fake)
+    def render_status(presentation: AccountAuthPresentation) -> None:
+        window.account_auth_status_label.setText(presentation.text)
+        window.account_auth_refresh_button.setEnabled(presentation.refresh_enabled)
+        window.account_auth_login_button.setEnabled(presentation.login_enabled)
+        window.account_auth_device_button.setEnabled(presentation.login_enabled)
+        window.account_auth_cancel_button.setEnabled(presentation.cancel_enabled)
+        if presentation.control_tooltip is not None:
+            for button in (
+                window.account_auth_refresh_button,
+                window.account_auth_login_button,
+                window.account_auth_device_button,
+                window.account_auth_cancel_button,
+            ):
+                button.setToolTip(presentation.control_tooltip)
+
+    ports = AccountAuthPorts(
+        client=window._client,
+        parent=window,
+        can_control=window._can_display_control_token,
+        control_token=lambda: window._control_token,
+        status_active=window.status_dialog.isVisible,
+        request_usage=lambda force: window._request_usage(force=force),
+        render_status=render_status,
+        create_message_dialog=lambda: QMessageBox(window),
+    )
+    return AccountAuthController(ports, browser_opener=open_fake)
+
+
+def test_account_auth_controller_uses_explicit_ports_for_readonly_status() -> None:
+    _application()
+    parent = QWidget()
+    client = FakeClient()
+    presentations: list[object] = []
+    ports = AccountAuthPorts(
+        client=client,
+        parent=parent,
+        can_control=lambda: False,
+        control_token=lambda: None,
+        status_active=lambda: False,
+        request_usage=lambda _force: None,
+        render_status=presentations.append,
+        create_message_dialog=lambda: QMessageBox(parent),
+    )
+    controller = AccountAuthController(ports)
+
+    controller.on_connection_changed(True)
+    path, key = client.gets[-1]
+    assert path == "/ui-api/account/auth"
+    client.json_succeeded.emit(
+        key,
+        {
+            "state": "signed_in",
+            "email": "PRIVATE-EMAIL",
+            "user_id": "PRIVATE-USER",
+        },
+    )
+
+    presentation = presentations[-1]
+    assert "Account recognized" in presentation.text
+    assert "PRIVATE" not in presentation.text
+    assert not presentation.refresh_enabled
+    assert not presentation.login_enabled
+    controller.close()
+    parent.deleteLater()
 
 
 def test_account_auth_controller_keeps_status_private_and_uses_control_route() -> None:

@@ -154,47 +154,22 @@ def test_native_menu_bar_actions_delegate_to_existing_handlers(
     window.close()
 
 
-def test_settings_compatibility_methods_delegate_to_controller(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_settings_menu_keeps_existing_action_assembly() -> None:
     _application()
     window = _settings_window(_config())
-    calls: list[tuple[str, object]] = []
-    controller = window._settings_controller
-    monkeypatch.setattr(
-        controller, "install_settings_menu", lambda: calls.append(("install", None))
-    )
-    monkeypatch.setattr(controller, "active_config_path", lambda: Path("settings.toml"))
-    monkeypatch.setattr(controller, "open_settings_file", lambda: calls.append(("file", None)))
-    monkeypatch.setattr(controller, "open_settings_folder", lambda: calls.append(("folder", None)))
-    monkeypatch.setattr(
-        controller,
-        "settings_change_names",
-        lambda candidate: calls.append(("changes", candidate)) or ("Port",),
-    )
-    monkeypatch.setattr(controller, "reload_configuration", lambda: calls.append(("reload", None)))
-    monkeypatch.setattr(
-        controller, "apply_pending_configuration", lambda: calls.append(("apply", None))
-    )
-
-    candidate = _config()
     window._install_settings_menu()
-    assert window._active_config_path() == Path("settings.toml")
-    window._open_settings_file()
-    window._open_settings_folder()
-    assert window._settings_change_names(candidate) == ("Port",)
-    window._reload_configuration()
-    window._apply_pending_configuration()
 
-    assert [name for name, _value in calls] == [
-        "install",
-        "file",
-        "folder",
-        "changes",
-        "reload",
-        "apply",
-    ]
-    assert calls[3][1] is candidate
+    assert set(window._settings_actions) == {
+        "Open settings file",
+        "Reload settings",
+        "Open settings folder",
+        "Sign in / Re-sign in",
+        "Sign in with device code",
+        "Control API token…",
+    }
+    assert window._apply_pending_settings_action.text() == (
+        "Restart Console to apply pending settings…"
+    )
     window.close()
 
 

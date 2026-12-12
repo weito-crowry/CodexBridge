@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Protocol
 from urllib.parse import quote
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -23,9 +23,6 @@ from PySide6.QtWidgets import (
 from ..thread_titles import derive_thread_title, normalize_explicit_title
 from .i18n import tr
 from .project_names import normalize_cwd
-
-if TYPE_CHECKING:
-    from .main_window import MainWindow
 
 _MAX_TITLE_LENGTH = 100
 _COLUMN_CHECK = 0
@@ -310,10 +307,22 @@ class BulkThreadNamingDialog(QDialog):
         super().reject()
 
 
+class BulkThreadNamingClientPort(Protocol):
+    def post_json(self, path: str, payload: Mapping[str, object], *, key: str) -> bool: ...
+
+
+@dataclass(frozen=True)
+class BulkThreadNamingPorts:
+    client: BulkThreadNamingClientPort
+    parent: QWidget | None
+    load_untitled_threads: Callable[[], Sequence[Mapping[str, object]]]
+    request_threads: Callable[[], None]
+
+
 class BulkThreadNamingController:
-    def __init__(self, window: MainWindow) -> None:
-        self._window = window
-        self._client: Any = window._client
+    def __init__(self, ports: BulkThreadNamingPorts) -> None:
+        self._ports = ports
+        self._client = ports.client
         self._dialog: BulkThreadNamingDialog | None = None
         self._sequence = 0
         self._requests: list[_RenameRequest] = []
@@ -326,7 +335,6 @@ class BulkThreadNamingController:
         self._renamed = 0
         self._skipped = 0
         self._failed = 0
-        window.thread_pane.bulk_thread_naming_requested.connect(self.open_preview)
 
     @property
     def dialog(self) -> BulkThreadNamingDialog | None:
@@ -338,11 +346,8 @@ class BulkThreadNamingController:
             self._dialog.activateWindow()
             return
         self._finished = False
-        proposals = build_untitled_thread_proposals(
-            self._window.thread_pane.loaded_untitled_threads()
-        )
-        parent = self._window if isinstance(self._window, QWidget) else None
-        dialog = BulkThreadNamingDialog(proposals, parent)
+        proposals = build_untitled_thread_proposals(self._ports.load_untitled_threads())
+        dialog = BulkThreadNamingDialog(proposals, self._ports.parent)
         self._dialog = dialog
         dialog.confirm_requested.connect(self._confirm)
         dialog.cancel_requested.connect(self._cancel)
@@ -475,6 +480,6 @@ class BulkThreadNamingController:
             for request in self._requests[self._next_request :]:
                 self._dialog_row_status(request, tr("Not processed"))
         if self._attempted:
-            self._window._request_threads()
+            self._ports.request_threads()
         if self._dialog is not None:
             self._dialog.set_completed()

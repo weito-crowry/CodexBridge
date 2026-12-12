@@ -7,16 +7,18 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from secrets import token_urlsafe
 from time import monotonic, time
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     from PySide6.QtCore import QTimer
 
-from PySide6.QtCore import QProcess, QSettings, QTimer
+from PySide6.QtCore import QProcess, QSettings, QTimer, QUrl
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
+    QFont,
     QIcon,
+    QPalette,
 )
 from PySide6.QtGui import (
     QDesktopServices as QDesktopServices,
@@ -39,7 +41,12 @@ from PySide6.QtWidgets import (
 from PySide6.QtWidgets import QMessageBox as QMessageBox
 
 from ..tunnel_profile import generate_tunnel_profile
-from .account_auth_controller import AccountAuthController
+from .account_auth_controller import (
+    AccountAuthClientPort,
+    AccountAuthController,
+    AccountAuthPorts,
+    AccountAuthPresentation,
+)
 from .api_client import ApiClient
 from .api_error_presentation import format_api_error
 from .api_result_dispatcher import ApiResultDispatcher
@@ -55,7 +62,7 @@ from .bridge_readiness import BridgeReadinessCoordinator
 from .bridge_runtime_observer import BridgeRuntimeObserver
 from .bridge_stop_confirmation import BridgeStopConfirmationCoordinator
 from .bridge_transition import BridgeTransitionContext, BridgeTransitionCoordinator
-from .bulk_thread_naming import BulkThreadNamingController
+from .bulk_thread_naming import BulkThreadNamingController, BulkThreadNamingPorts
 from .codex_links import open_codex_uri
 from .codex_probe_controller import CodexProbeController
 from .codex_resolver import (
@@ -64,16 +71,26 @@ from .codex_resolver import (
     CodexVersionProbe,
     enumerate_candidates,
 )
-from .codex_update_controller import CodexUpdateController
-from .codex_updates import CodexUpdateProbe
+from .codex_update_controller import (
+    CodexUpdateController,
+    CodexUpdatePorts,
+    CodexUpdatePresentation,
+)
+from .codex_updates import CodexUpdateInfo, CodexUpdateProbe
 from .common.activity_state import ActivityState
 from .common.approval_controller import ApprovalContext, ApprovalController
 from .common.thread_session import ThreadSession
 from .composer_adapter import create_composer_view_adapter
 from .config import ConsoleConfig
+from .configuration_error_presentation import format_configuration_error
 from .control_token_dialog import ControlTokenDialog
 from .diagnostics import DiagnosticsReader
-from .diagnostics_panel import DiagnosticsPanelController
+from .diagnostics_panel import (
+    DiagnosticsPanelController,
+    DiagnosticsPanelPorts,
+    DiagnosticsTimerPort,
+    QtDiagnosticsPanelView,
+)
 from .external_running_threads import ExternalThreadMonitor
 from .history_requests import (
     HistoryRequestContext,
@@ -85,7 +102,7 @@ from .history_stream import (
     HistoryStreamCoordinator,
 )
 from .history_timeline import HistoryTimelineState
-from .i18n import initialize_language, tr
+from .i18n import initialize_language, install_language_menu, tr
 from .main_window_control_events import (
     apply_control_failure,
     apply_control_success,
@@ -95,11 +112,14 @@ from .main_window_control_events import (
 )
 from .main_window_layout import build_main_window_ui
 from .notification_controller import NotificationController, NotificationSettingsDialog
-from .project_folder_actions import ProjectFolderActionsController
+from .project_folder_actions import (
+    ProjectFolderActionsController,
+    ProjectFolderActionsPorts,
+)
 from .project_names import read_local_project_names
 from .runtime_launcher import BridgeRuntimeLauncher
 from .runtime_ui import _RUNTIME_LABELS, RuntimeUiPresenter
-from .settings_actions import SettingsActionController
+from .settings_actions import SettingsActionController, SettingsActionState
 from .thread_interactions import ThreadInteractionController
 from .thread_state_observations import (
     classify_activity_thread_status,
@@ -108,7 +128,7 @@ from .thread_state_observations import (
     observe_runtime_thread_status as _runtime_thread_status_observation,
 )
 from .timer_bootstrap import build_console_timers
-from .tray_controller import TrayController
+from .tray_controller import TrayController, TrayControllerPorts, TrayState
 from .tunnel_resolver import TunnelResolutionError
 from .tunnel_resolver import enumerate_candidates as enumerate_tunnel_candidates
 from .tunnel_supervisor import TunnelSupervisor, tunnel_state_label
@@ -121,10 +141,15 @@ from .usage_history import (
     record_usage_sample,
 )
 from .usage_history_window import UsageHistoryWindow
-from .usage_presentation import UsagePresentationController
-from .usage_requests import UsageRequestCoordinator
+from .usage_presentation import (
+    UsageHistoryWindowPort,
+    UsagePresentation,
+    UsagePresentationController,
+    UsagePresentationPorts,
+)
+from .usage_requests import UsageRequestCoordinator, UsageRequestPorts, UsageTimerPort
 from .usage_shortcut_label import UsageShortcutLabel
-from .usage_snapshots import UsageSnapshotStore
+from .usage_snapshots import UsageSnapshotPorts, UsageSnapshotStore, UsageSnapshotTimerPort
 from .widgets import (
     ActivityPane,
     HistoryPane,
@@ -212,8 +237,10 @@ class MainWindow(QMainWindow):
     _appearance_settings: QSettings
     _workflow_management_controller: WorkflowManagementV1Adapter
     _settings_controller: SettingsActionController
+    _settings_action_state: SettingsActionState
     _account_auth_controller: AccountAuthController
     _bridge_lifecycle_controller: BridgeLifecycleController
+    _tray_state: TrayState
     _project_folder_actions_controller: ProjectFolderActionsController
     advanced_controls: QWidget
     thread_pane: ThreadListPane
@@ -255,7 +282,10 @@ class MainWindow(QMainWindow):
         )
         initialize_language(appearance_settings)
         self._config = config
-        self._pending_config: ConsoleConfig | None = None
+        self._settings_action_state = SettingsActionState(
+            active_config=config,
+            explicit_overrides=dict(config.explicit_overrides),
+        )
         self._restart_after_settings_apply = False
         self._usage_history_path = (
             default_usage_history_path() if usage_history_path is None else usage_history_path
@@ -294,11 +324,7 @@ class MainWindow(QMainWindow):
         )
         self._quit_application = quit_application or self._quit_qapplication
         self._codex_uri_opener = codex_uri_opener or open_codex_uri
-        self.tray_icon: Any | None = None
-        self.tray_menu: QMenu | None = None
-        self._tray_actions: dict[str, QAction] = {}
-        self._tray_usable = False
-        self._tray_notified = False
+        self._tray_state = TrayState()
         self._closing = False
         self._exit_finished = False
         self._thread_session = ThreadSession()
@@ -308,9 +334,46 @@ class MainWindow(QMainWindow):
         self._external_running_threads: dict[str, dict[str, object]] = {}
         self._external_thread_monitor = external_thread_monitor
         self._runtime_state = "unavailable"
-        self._usage_presentation = UsagePresentationController(self)
-        self._usage_snapshot_store = UsageSnapshotStore(self)
-        self._usage_requests = UsageRequestCoordinator(self)
+        self._usage_presentation = UsagePresentationController(
+            UsagePresentationPorts(
+                render=self._render_usage_presentation,
+                history_database_path=lambda: self._usage_history_path,
+                history_window=lambda: cast(
+                    UsageHistoryWindowPort | None, self._usage_history_window
+                ),
+            )
+        )
+        self._usage_snapshot_store = UsageSnapshotStore(
+            UsageSnapshotPorts(
+                snapshot_timer=lambda: cast(UsageSnapshotTimerPort, self.turn_usage_snapshot_timer),
+                is_closing=lambda: self._closing,
+                usage_ready=lambda: self._usage_ready,
+                request_in_flight=lambda: self._usage_request_in_flight,
+                initial_request_pending=lambda: self.usage_initial_timer.isActive(),
+                retry_pending=lambda: self.usage_retry_timer.isActive(),
+                start_usage_request=self._start_usage_request,
+                selected_thread_id=lambda: self._selected_thread_id,
+                has_timeline_entry_for_turns=lambda turn_ids: any(
+                    entry.turn_id in turn_ids for entry in self._timeline_entries
+                ),
+                render_timeline=self._render_timeline,
+            )
+        )
+        self._usage_requests = UsageRequestCoordinator(
+            UsageRequestPorts(
+                client=self._client,
+                is_closing=lambda: self._closing,
+                usage_ready=lambda: self._usage_ready,
+                initial_timer=lambda: cast(UsageTimerPort, self.usage_initial_timer),
+                retry_timer=lambda: cast(UsageTimerPort, self.usage_retry_timer),
+                poll_timer=lambda: cast(UsageTimerPort, self.usage_poll_timer),
+                snapshot_timer=lambda: cast(UsageTimerPort, self.turn_usage_snapshot_timer),
+                snapshot=self._usage_snapshot_store,
+                apply_usage=self._apply_usage,
+                apply_failure=self._apply_usage_failure,
+                record_usage_history=self._record_usage_history,
+            )
+        )
         self._codex_resolution: CodexResolution | None = None
         self._codex_probe_controller = CodexProbeController(self)
         self._bridge_seen_ready = False
@@ -344,8 +407,30 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self.thread_pane.set_thread_statuses(self._thread_session.snapshot().thread_turn_statuses)
         install_appearance(self, appearance_settings, appearance_system_scheme_getter)
-        self._account_auth_controller = AccountAuthController(self)
-        self._settings_controller = SettingsActionController(self)
+        self._account_auth_controller = AccountAuthController(
+            AccountAuthPorts(
+                client=cast(AccountAuthClientPort, self._client),
+                parent=self,
+                can_control=self._can_display_control_token,
+                control_token=lambda: self._control_token,
+                status_active=self.status_dialog.isVisible,
+                request_usage=lambda force: self._request_usage(force=force),
+                render_status=self._render_account_auth_presentation,
+                create_message_dialog=lambda: QMessageBox(self),
+            )
+        )
+        self.status_dialog.finished.connect(
+            lambda _result: self._account_auth_controller.on_status_closed()
+        )
+        self.account_auth_refresh_button.clicked.connect(self._account_auth_controller.refresh)
+        self.account_auth_login_button.clicked.connect(
+            self._account_auth_controller.start_chatgpt_login
+        )
+        self.account_auth_device_button.clicked.connect(
+            self._account_auth_controller.start_device_code_login
+        )
+        self.account_auth_cancel_button.clicked.connect(self._account_auth_controller.cancel_login)
+        self._settings_controller = SettingsActionController(self._settings_action_state)
         self._install_settings_menu()
         self._notification_controller = NotificationController(
             self._appearance_settings,
@@ -382,16 +467,53 @@ class MainWindow(QMainWindow):
             read_project_names=lambda: read_local_project_names(),
             observe_thread_status=lambda thread: _runtime_thread_status_observation(thread),
         )
-        self._project_folder_actions_controller = ProjectFolderActionsController(self)
-        self._bulk_thread_naming = BulkThreadNamingController(self)
-        self._diagnostics_panel = DiagnosticsPanelController(self)
+        self._project_folder_actions_controller = ProjectFolderActionsController(
+            ProjectFolderActionsPorts(
+                validate_folder=self.thread_pane._openable_cwd,
+                new_thread_for_folder=self._create_new_thread_draft_for_folder,
+                open_folder=self._open_project_folder_location,
+                open_terminal=self._open_project_terminal_location,
+                report_status=self.bottom_status_label.setText,
+            )
+        )
+        self._bulk_thread_naming = BulkThreadNamingController(
+            BulkThreadNamingPorts(
+                client=self._client,
+                parent=self,
+                load_untitled_threads=self.thread_pane.loaded_untitled_threads,
+                request_threads=self._request_threads,
+            )
+        )
+        self.thread_pane.bulk_thread_naming_requested.connect(self._bulk_thread_naming.open_preview)
+        self._diagnostics_panel = DiagnosticsPanelController(
+            DiagnosticsPanelPorts(
+                reader=self._diagnostics_reader,
+                timer=lambda: cast(DiagnosticsTimerPort, self.diagnostics_timer),
+                view=QtDiagnosticsPanelView(
+                    self.diagnostics_pane,
+                    self.diagnostics_toggle_button,
+                    self.diagnostics_text,
+                    warning_foreground=lambda: self.palette().color(self.foregroundRole()),
+                ),
+            )
+        )
         self._connect_client()
         self._workflow_management_controller = WorkflowManagementV1Adapter(
             self,
             self._client,
             config.allowed_roots,
         )
-        self._codex_update_controller = CodexUpdateController(self)
+        self._codex_update_controller = CodexUpdateController(
+            CodexUpdatePorts(
+                probe=self._codex_update_probe,
+                is_closing=lambda: self._closing,
+                is_ready=lambda: self._usage_ready,
+                resolution=lambda: self._codex_resolution,
+                auto_timer=lambda: self.codex_update_auto_timer,
+                render=self._render_codex_update_presentation,
+                confirm_install=self._confirm_codex_update_install,
+            )
+        )
         self._bridge_managed_retry_coordinator = BridgeManagedRetryCoordinator(
             self.bridge_start_retry_timer,
             get_is_closing=lambda: self._closing,
@@ -475,7 +597,26 @@ class MainWindow(QMainWindow):
         )
         self._composer_controller = self._composer_adapter.controller
         self._connect_runtime()
-        self._tray_controller = TrayController(self)
+        self._tray_controller = TrayController(
+            TrayControllerPorts(
+                parent=self,
+                state=self._tray_state,
+                tray_available=self._tray_available,
+                window_icon=self._window_icon,
+                tray_factory=self._tray_factory,
+                is_closing=lambda: self._closing,
+                begin_exit=self._begin_exit,
+                action_callbacks=(
+                    ("Start Bridge", self._start_bridge),
+                    ("Stop Bridge", self._stop_bridge),
+                    ("Restart Bridge", self._restart_bridge),
+                    ("Start Tunnel", self._start_tunnel),
+                    ("Stop Tunnel", self._stop_tunnel),
+                    ("Restart Tunnel", self._restart_tunnel),
+                ),
+                message_clicked=self._on_tray_message_clicked,
+            )
+        )
         self._build_tray()
         self._runtime_ui = RuntimeUiPresenter(self)
         self._update_tunnel_client_status()
@@ -488,6 +629,54 @@ class MainWindow(QMainWindow):
     @property
     def runtime_state(self) -> str:
         return self._runtime_state
+
+    @property
+    def _pending_config(self) -> ConsoleConfig | None:
+        return self._settings_action_state.pending_config
+
+    @_pending_config.setter
+    def _pending_config(self, value: ConsoleConfig | None) -> None:
+        self._settings_action_state.pending_config = value
+
+    @property
+    def tray_icon(self) -> Any | None:
+        return self._tray_state.tray_icon
+
+    @tray_icon.setter
+    def tray_icon(self, value: Any | None) -> None:
+        self._tray_state.tray_icon = value
+
+    @property
+    def tray_menu(self) -> QMenu | None:
+        return self._tray_state.tray_menu
+
+    @tray_menu.setter
+    def tray_menu(self, value: QMenu | None) -> None:
+        self._tray_state.tray_menu = value
+
+    @property
+    def _tray_actions(self) -> dict[str, QAction]:
+        return self._tray_state.actions
+
+    @_tray_actions.setter
+    def _tray_actions(self, value: dict[str, QAction]) -> None:
+        self._tray_state.actions = value
+
+    @property
+    def _tray_usable(self) -> bool:
+        return self._tray_state.usable
+
+    @_tray_usable.setter
+    def _tray_usable(self, value: bool) -> None:
+        self._tray_state.usable = value
+
+    @property
+    def _tray_notified(self) -> bool:
+        return self._tray_state.notified
+
+    @_tray_notified.setter
+    def _tray_notified(self, value: bool) -> None:
+        self._tray_state.notified = value
 
     @property
     def _selection_generation(self) -> int:
@@ -727,6 +916,26 @@ class MainWindow(QMainWindow):
         self.status_dialog.activateWindow()
         self._account_auth_controller.on_status_opened()
 
+    def _render_account_auth_presentation(self, presentation: AccountAuthPresentation) -> None:
+        self.account_auth_status_label.setText(presentation.text)
+        self.account_auth_refresh_button.setEnabled(presentation.refresh_enabled)
+        self.account_auth_login_button.setEnabled(presentation.login_enabled)
+        self.account_auth_device_button.setEnabled(presentation.login_enabled)
+        self.account_auth_cancel_button.setEnabled(presentation.cancel_enabled)
+        if presentation.control_tooltip is not None:
+            for button in (
+                self.account_auth_refresh_button,
+                self.account_auth_login_button,
+                self.account_auth_device_button,
+                self.account_auth_cancel_button,
+            ):
+                button.setToolTip(presentation.control_tooltip)
+        settings_actions = getattr(self, "_settings_actions", {})
+        for action_name in ("Sign in / Re-sign in", "Sign in with device code"):
+            action = settings_actions.get(action_name)
+            if action is not None:
+                action.setEnabled(presentation.login_enabled)
+
     def _show_workflow_management_dialog(self) -> None:
         self._workflow_management_controller.show()
 
@@ -787,32 +996,153 @@ class MainWindow(QMainWindow):
             self._control_token_dialog = None
 
     def _install_settings_menu(self) -> None:
-        self._settings_controller.install_settings_menu()
+        menu = self.settings_menu
+        pending_action = getattr(self, "_apply_pending_settings_action", None)
+        pending_enabled = pending_action.isEnabled() if pending_action is not None else False
+        menu.clear()
+        self._settings_actions = {
+            "Open settings file": menu.addAction(
+                tr("Open settings file"), self._open_settings_file
+            ),
+            "Reload settings": menu.addAction(tr("Reload settings"), self._reload_configuration),
+            "Open settings folder": menu.addAction(
+                tr("Open settings folder"), self._open_settings_folder
+            ),
+        }
+        install_language_menu(menu, self._appearance_settings)
+        menu.addSeparator()
+        appearance_menu_item = menu.addMenu(tr("Appearance"))
+        appearance_menu_item.addActions(self._appearance_menu.actions())
+        menu.addSeparator()
+        self._apply_pending_settings_action = menu.addAction(
+            tr("Restart Console to apply pending settings…"),
+            self._apply_pending_configuration,
+        )
+        self._apply_pending_settings_action.setEnabled(pending_enabled)
+        menu.addAction(tr("Notification settings"), self._show_notification_settings)
+        account_menu = menu.addMenu(tr("Codex account"))
+        self._settings_actions["Sign in / Re-sign in"] = account_menu.addAction(
+            tr("Sign in / Re-sign in"), self._account_auth_controller.start_chatgpt_login
+        )
+        self._settings_actions["Sign in with device code"] = account_menu.addAction(
+            tr("Sign in with device code"),
+            self._account_auth_controller.start_device_code_login,
+        )
+        developer_menu = menu.addMenu(tr("Developer"))
+        self._settings_actions["Control API token…"] = developer_menu.addAction(
+            tr("Control API token…"), self._show_control_token_dialog
+        )
+        developer_menu.aboutToShow.connect(self._update_control_token_action)
+        self._update_control_token_action()
 
     def _active_config_path(self) -> Path | None:
         return self._settings_controller.active_config_path()
 
     def _open_settings_file(self) -> None:
-        self._settings_controller.open_settings_file()
+        path = self._active_config_path()
+        if path is None:
+            QMessageBox.warning(
+                self, tr("Settings"), tr("The active configuration file is unavailable.")
+            )
+            return
+        try:
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(os.fspath(path)))
+        except Exception:
+            opened = False
+        if not opened:
+            QMessageBox.warning(
+                self, tr("Settings"), tr("Could not open the active configuration file.")
+            )
 
     def _open_settings_folder(self) -> None:
-        self._settings_controller.open_settings_folder()
+        path = self._active_config_path()
+        if path is None:
+            QMessageBox.warning(
+                self, tr("Settings"), tr("The active configuration folder is unavailable.")
+            )
+            return
+        try:
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(os.fspath(path.parent)))
+        except Exception:
+            opened = False
+        if not opened:
+            QMessageBox.warning(
+                self, tr("Settings"), tr("Could not open the active configuration folder.")
+            )
 
     def _settings_change_names(self, candidate: ConsoleConfig) -> tuple[str, ...]:
         return self._settings_controller.settings_change_names(candidate)
 
     def _reload_configuration(self) -> None:
-        self._settings_controller.reload_configuration()
+        result = self._settings_controller.reload_configuration()
+        if result.error is not None:
+            QMessageBox.warning(self, tr("Settings"), format_configuration_error(result.error))
+            self.bottom_status_label.setText(
+                tr("Settings reload failed; current settings remain active")
+            )
+            return
+        candidate = result.candidate
+        if candidate is None:
+            return
+        changed = result.changed_names
+        self._apply_pending_settings_action.setEnabled(bool(changed))
+        if changed:
+            changed_text = ", ".join(changed)
+            self.config_status_label.setText(
+                tr("Config: {p0} · {p1} pending restart", p0=candidate.config_mode, p1=len(changed))
+            )
+            self.config_status_label.setToolTip(
+                tr("Validated pending changes: {p0}. Restart Console to apply.", p0=changed_text)
+            )
+            message = tr(
+                "Settings reloaded and validated. Pending changes: {p0}. Restart Console "
+                "to apply them. Bridge and Tunnel were not restarted.",
+                p0=changed_text,
+            )
+            self.bottom_status_label.setText(
+                tr("Settings reloaded; restart required to apply changes")
+            )
+        else:
+            self.config_status_label.setText(
+                tr("Config: {p0} · roots {p1}", p0=candidate.config_mode, p1=candidate.roots_count)
+            )
+            self.config_status_label.setToolTip(
+                format_configuration_error(candidate.roots_error or "")
+                or tr("Allowed roots are ready; settings are current")
+            )
+            message = tr("Settings reloaded and validated. No restart is required.")
+            self.bottom_status_label.setText(tr("Settings reloaded"))
+        QMessageBox.information(self, tr("Settings reloaded"), message)
 
     def _apply_pending_configuration(self) -> None:
-        self._settings_controller.apply_pending_configuration()
+        self._settings_controller.apply_pending_configuration(
+            confirm=self._confirm_pending_configuration,
+            request_restart=self._request_settings_restart,
+        )
+
+    def _confirm_pending_configuration(self, _candidate: ConsoleConfig) -> bool:
+        answer = QMessageBox.question(
+            self,
+            tr("Restart Console to apply settings"),
+            tr(
+                "This closes Console and stops its managed Bridge and Tunnel so the "
+                "validated settings can load. Active Codex work may be interrupted. "
+                "Continue?"
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _request_settings_restart(self, _candidate: ConsoleConfig) -> None:
+        self._restart_after_settings_apply = True
+        self.bottom_status_label.setText(tr("Applying settings and restarting Console…"))
+        self._begin_exit()
 
     def _show_notification(self, title: str, body: str) -> None:
-        if self.tray_icon is None:
-            return
-        show_message = getattr(self.tray_icon, "showMessage", None)
-        if callable(show_message):
-            show_message(title, body, QSystemTrayIcon.MessageIcon.Information, 5000)
+        controller = getattr(self, "_tray_controller", None)
+        if controller is not None:
+            controller.show_notification(title, body)
 
     @staticmethod
     def _play_notification_sound() -> None:
@@ -882,6 +1212,9 @@ class MainWindow(QMainWindow):
 
     def _build_tray(self) -> None:
         self._tray_controller.build()
+
+    def _on_tray_message_clicked(self) -> None:
+        self._notification_controller.handle_message_clicked()
 
     def _show_console(self) -> None:
         self._tray_controller.show_console()
@@ -987,6 +1320,27 @@ class MainWindow(QMainWindow):
 
     def _apply_codex_probe_error(self, _message: str) -> None:
         self._codex_probe_controller.apply_failure()
+
+    def _render_codex_update_presentation(self, presentation: CodexUpdatePresentation) -> None:
+        self.codex_latest_label.setText(presentation.latest_version)
+        self.codex_update_status_label.setText(presentation.status_text)
+        self.codex_update_message_label.setText(presentation.message)
+        self.codex_update_banner_label.setText(presentation.banner_text)
+        self.codex_update_banner_label.setVisible(presentation.banner_visible)
+        self.codex_update_check_button.setEnabled(presentation.check_enabled)
+        self.codex_update_button.setEnabled(presentation.update_enabled)
+
+    def _confirm_codex_update_install(
+        self, _info: CodexUpdateInfo, _resolution: CodexResolution
+    ) -> bool:
+        answer = QMessageBox.question(
+            self,
+            tr("Update Codex"),
+            tr("Install the available Codex update now?"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     def _sync_codex_update_controls(self) -> None:
         self._codex_update_controller.sync_codex_update_controls()
@@ -1137,6 +1491,40 @@ class MainWindow(QMainWindow):
 
     def _apply_usage_failure(self, message: str) -> None:
         self._usage_presentation.apply_usage_failure(message)
+
+    def _render_usage_presentation(self, presentation: UsagePresentation) -> None:
+        status_label = self.usage_status_label
+        status_label.setText(presentation.status_text)
+        status_label.setToolTip(presentation.tooltip)
+        self.usage_detail_label.setText(presentation.detail)
+        font = status_label.font()
+        font.setBold(presentation.level != "normal")
+        font.setWeight(
+            {
+                "normal": QFont.Weight.Normal,
+                "warning": QFont.Weight.DemiBold,
+                "error": QFont.Weight.Bold,
+            }[presentation.level]
+        )
+        status_label.setFont(font)
+        palette = status_label.palette()
+        appearance_controller = getattr(self, "_appearance_controller", None)
+        theme = getattr(appearance_controller, "theme", None)
+        if theme is None:
+            role = {
+                "normal": QPalette.ColorRole.Text,
+                "warning": QPalette.ColorRole.Link,
+                "error": QPalette.ColorRole.BrightText,
+            }[presentation.level]
+            status_color = palette.color(role)
+        else:
+            status_color = {
+                "normal": theme.tokens.text,
+                "warning": theme.tokens.warning,
+                "error": theme.tokens.error,
+            }[presentation.level]
+        palette.setColor(QPalette.ColorRole.WindowText, status_color)
+        status_label.setPalette(palette)
 
     def _render_usage_status(self) -> None:
         self._usage_presentation.render_usage_status()
@@ -1348,11 +1736,42 @@ class MainWindow(QMainWindow):
     def _new_thread_for_folder(self, cwd: str) -> None:
         self._project_folder_actions_controller.new_thread_for_folder(cwd)
 
+    def _create_new_thread_draft_for_folder(self, folder: str) -> None:
+        self._composer_controller.open_new_thread_draft(folder)
+
     def _open_project_folder(self, cwd: str) -> None:
         self._project_folder_actions_controller.open_project_folder(cwd)
 
     def _open_project_terminal(self, cwd: str) -> None:
         self._project_folder_actions_controller.open_project_terminal(cwd)
+
+    @staticmethod
+    def _open_project_folder_location(folder: str) -> bool:
+        try:
+            return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(folder)))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _open_project_terminal_location(folder: str) -> bool:
+        if sys.platform == "win32":
+            commands: tuple[tuple[str, list[str]], ...] = (
+                ("wt.exe", ["-d", folder]),
+                ("cmd.exe", []),
+            )
+        elif sys.platform == "darwin":
+            commands = (("open", ["-a", "Terminal"]),)
+        else:
+            commands = (("x-terminal-emulator", []),)
+        for program, arguments in commands:
+            try:
+                result = QProcess.startDetached(program, arguments, folder)
+            except Exception:
+                continue
+            started = bool(result[0]) if isinstance(result, tuple) and result else bool(result)
+            if started:
+                return True
+        return False
 
     def _request_thread_copy_page(
         self, key: str, thread_id: str, cursor: str | None = None

@@ -3,7 +3,11 @@ from __future__ import annotations
 import pytest
 from PySide6.QtGui import QColor, QPalette, QTextCursor, QTextDocument
 
-from codex_bridge.console.diagnostics_panel import DiagnosticsPanelController
+from codex_bridge.console.diagnostics_panel import (
+    DiagnosticsPanelController,
+    DiagnosticsPanelPorts,
+    QtDiagnosticsPanelView,
+)
 
 
 class FakeScrollBar:
@@ -114,7 +118,18 @@ class FakeWindow:
         self.diagnostics_text = FakeText(self.events)
         self._diagnostics_reader = FakeReader(self.events)
         self.diagnostics_timer = FakeTimer(self.events)
-        self.controller = DiagnosticsPanelController(self)  # type: ignore[arg-type]
+        view = QtDiagnosticsPanelView(
+            self.diagnostics_pane,
+            self.diagnostics_toggle_button,
+            self.diagnostics_text,
+            warning_foreground=lambda: self.palette().color(self.foregroundRole()),
+        )
+        ports = DiagnosticsPanelPorts(
+            reader=self._diagnostics_reader,
+            timer=lambda: self.diagnostics_timer,
+            view=view,
+        )
+        self.controller = DiagnosticsPanelController(ports)
 
     def palette(self) -> QPalette:
         return self._palette

@@ -4,7 +4,11 @@ import pytest
 from PySide6.QtWidgets import QMessageBox
 
 from codex_bridge.console.codex_resolver import CodexResolution
-from codex_bridge.console.codex_update_controller import CodexUpdateController
+from codex_bridge.console.codex_update_controller import (
+    CodexUpdateController,
+    CodexUpdatePorts,
+    CodexUpdatePresentation,
+)
 from codex_bridge.console.codex_updates import CodexUpdateInfo
 
 
@@ -76,11 +80,44 @@ class FakeWindow:
         self.codex_update_status_label = FakeControl()
         self.codex_update_message_label = FakeControl()
         self.codex_update_banner_label = FakeControl()
+        self.confirmation_hook = None
+
+    def render_update(self, presentation: CodexUpdatePresentation) -> None:
+        self.codex_latest_label.setText(presentation.latest_version)
+        self.codex_update_status_label.setText(presentation.status_text)
+        self.codex_update_message_label.setText(presentation.message)
+        self.codex_update_banner_label.setText(presentation.banner_text)
+        self.codex_update_banner_label.setVisible(presentation.banner_visible)
+        self.codex_update_check_button.setEnabled(presentation.check_enabled)
+        self.codex_update_button.setEnabled(presentation.update_enabled)
+
+    def confirm_install(self, info: CodexUpdateInfo, resolution: CodexResolution) -> bool:
+        if self.confirmation_hook is not None:
+            return self.confirmation_hook(info, resolution)
+        return (
+            QMessageBox.question(
+                self,
+                "Update Codex",
+                "Install the available Codex update now?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            == QMessageBox.StandardButton.Yes
+        )
 
 
 def _new_controller(window: FakeWindow | None = None) -> tuple[CodexUpdateController, FakeWindow]:
     target = window or FakeWindow()
-    return CodexUpdateController(target), target
+    ports = CodexUpdatePorts(
+        probe=target._codex_update_probe,
+        is_closing=lambda: target._closing,
+        is_ready=lambda: target._usage_ready,
+        resolution=lambda: target._codex_resolution,
+        auto_timer=lambda: target.codex_update_auto_timer,
+        render=target.render_update,
+        confirm_install=target.confirm_install,
+    )
+    return CodexUpdateController(ports), target
 
 
 @pytest.mark.parametrize(
@@ -285,3 +322,29 @@ def test_closing_ignores_probe_busy_and_result_signals() -> None:
         window.codex_update_banner_label.text(),
         window.codex_update_button.enabled,
     ) == old_values
+
+
+@pytest.mark.parametrize("change", ["closing", "resolution", "info", "busy"])
+def test_install_revalidates_target_and_update_state_after_confirmation(change: str) -> None:
+    controller, window = _new_controller()
+    controller.apply_codex_update_check(
+        CodexUpdateInfo("1.2.3", "1.3.0", "ok", "codex update", None, "1.2.3")
+    )
+
+    def change_during_confirmation(_info: CodexUpdateInfo, _resolution: CodexResolution) -> bool:
+        if change == "closing":
+            window._closing = True
+        elif change == "resolution":
+            window._codex_resolution = CodexResolution("C:/Other/codex.exe", "1.2.3", "path")
+        elif change == "info":
+            controller.apply_codex_update_check(
+                CodexUpdateInfo("1.2.3", "1.4.0", "ok", "codex update", None, "1.2.3")
+            )
+        else:
+            controller.apply_codex_update_busy(True)
+        return True
+
+    window.confirmation_hook = change_during_confirmation
+    controller.update_codex()
+
+    assert window._codex_update_probe.update_calls == []

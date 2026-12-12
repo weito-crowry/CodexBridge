@@ -5,7 +5,7 @@ from collections import OrderedDict
 import pytest
 
 from codex_bridge.console.usage import CodexUsage, UsageWindow
-from codex_bridge.console.usage_snapshots import UsageSnapshotStore
+from codex_bridge.console.usage_snapshots import UsageSnapshotPorts, UsageSnapshotStore
 from codex_bridge.console.widgets import TimelineEntry
 
 
@@ -48,7 +48,21 @@ class FakeWindow:
 
 def make_store() -> tuple[FakeWindow, UsageSnapshotStore]:
     window = FakeWindow()
-    return window, UsageSnapshotStore(window)  # type: ignore[arg-type]
+    ports = UsageSnapshotPorts(
+        snapshot_timer=lambda: window.turn_usage_snapshot_timer,
+        is_closing=lambda: window._closing,
+        usage_ready=lambda: window._usage_ready,
+        request_in_flight=lambda: window._usage_request_in_flight,
+        initial_request_pending=window.usage_initial_timer.isActive,
+        retry_pending=window.usage_retry_timer.isActive,
+        start_usage_request=window._start_usage_request,
+        selected_thread_id=lambda: window._selected_thread_id,
+        has_timeline_entry_for_turns=lambda turn_ids: any(
+            entry.turn_id in turn_ids for entry in window._timeline_entries
+        ),
+        render_timeline=window._render_timeline,
+    )
+    return window, UsageSnapshotStore(ports)
 
 
 def test_schedule_suppresses_duplicates_and_evicts_oldest_pending_request() -> None:

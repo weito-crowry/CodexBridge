@@ -1,152 +1,212 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Protocol
 
-from PySide6.QtWidgets import QMessageBox
-
+from .codex_resolver import CodexResolution
 from .codex_updates import CodexUpdateInfo, parse_codex_update_info
 from .i18n import tr
 
-if TYPE_CHECKING:
-    from .main_window import MainWindow
+
+class CodexUpdateProbePort(Protocol):
+    def check_for_updates(self, resolution: CodexResolution) -> bool: ...
+
+    def update(self, resolution: CodexResolution) -> bool: ...
+
+
+class CodexUpdateTimerPort(Protocol):
+    def isActive(self) -> bool: ...
+
+    def start(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class CodexUpdatePresentation:
+    latest_version: str
+    status_text: str
+    message: str
+    banner_text: str
+    banner_visible: bool
+    check_enabled: bool
+    update_enabled: bool
+
+
+@dataclass(frozen=True)
+class CodexUpdatePorts:
+    probe: CodexUpdateProbePort
+    is_closing: Callable[[], bool]
+    is_ready: Callable[[], bool]
+    resolution: Callable[[], CodexResolution | None]
+    auto_timer: Callable[[], CodexUpdateTimerPort]
+    render: Callable[[CodexUpdatePresentation], None]
+    confirm_install: Callable[[CodexUpdateInfo, CodexResolution], bool]
 
 
 class CodexUpdateController:
-    def __init__(self, window: MainWindow) -> None:
-        self._window = window
+    def __init__(self, ports: CodexUpdatePorts) -> None:
+        self._ports = ports
         self._codex_update_info: CodexUpdateInfo | None = None
         self._codex_update_busy = False
         self._codex_update_auto_check_started = False
+        self._decision_generation = 0
+        self._latest_version = tr("Not checked")
+        self._status_text = tr("Not checked")
+        self._message = ""
+        self._banner_text = ""
+        self._banner_visible = False
+        self.sync_codex_update_controls()
 
     @property
     def auto_check_started(self) -> bool:
         return self._codex_update_auto_check_started
 
-    def sync_codex_update_controls(self) -> None:
-        window = self._window
-        has_resolution = window._codex_resolution is not None
-        window.codex_update_check_button.setEnabled(has_resolution and not self._codex_update_busy)
-        can_update = (
-            self._codex_update_info is not None
-            and self._codex_update_info.can_update
+    def _can_check(self) -> bool:
+        return not self._ports.is_closing() and self._ports.resolution() is not None
+
+    def _can_install(self) -> bool:
+        info = self._codex_update_info
+        return (
+            not self._ports.is_closing()
+            and self._ports.resolution() is not None
             and not self._codex_update_busy
+            and info is not None
+            and info.can_update
         )
-        window.codex_update_button.setEnabled(can_update)
+
+    def sync_codex_update_controls(self) -> None:
+        self._ports.render(
+            CodexUpdatePresentation(
+                latest_version=self._latest_version,
+                status_text=self._status_text,
+                message=self._message,
+                banner_text=self._banner_text,
+                banner_visible=self._banner_visible,
+                check_enabled=self._can_check() and not self._codex_update_busy,
+                update_enabled=self._can_install(),
+            )
+        )
 
     def schedule_codex_update_auto_check(self) -> None:
-        window = self._window
+        timer = self._ports.auto_timer()
         if (
-            window._closing
+            self._ports.is_closing()
             or self._codex_update_auto_check_started
-            or not window._usage_ready
-            or window._codex_resolution is None
+            or not self._ports.is_ready()
+            or self._ports.resolution() is None
         ):
             return
-        if not window.codex_update_auto_timer.isActive():
-            window.codex_update_auto_timer.start()
+        if not timer.isActive():
+            timer.start()
 
     def on_codex_update_auto_timeout(self) -> None:
-        window = self._window
         if self._codex_update_auto_check_started:
             return
-        if not window._usage_ready or window._codex_resolution is None:
+        if not self._ports.is_ready() or self._ports.resolution() is None:
             return
         self._codex_update_auto_check_started = True
         self.check_codex_updates()
 
     def apply_codex_update_busy(self, busy: bool) -> None:
-        if self._window._closing:
+        if self._ports.is_closing():
             return
+        if busy != self._codex_update_busy:
+            self._decision_generation += 1
         self._codex_update_busy = busy
         self.sync_codex_update_controls()
 
     def check_codex_updates(self) -> None:
-        window = self._window
-        resolution = window._codex_resolution
-        if window._closing or resolution is None or self._codex_update_busy:
+        resolution = self._ports.resolution()
+        if not self._can_check() or resolution is None or self._codex_update_busy:
             return
         self._codex_update_busy = True
-        window.codex_update_status_label.setText(tr("Checking…"))
-        window.codex_update_message_label.setText("")
+        self._decision_generation += 1
+        self._status_text = tr("Checking…")
+        self._message = ""
         self.sync_codex_update_controls()
-        if not window._codex_update_probe.check_for_updates(resolution):
+        if not self._ports.probe.check_for_updates(resolution):
             self.apply_codex_update_check_error(tr("Codex update check failed"))
 
     def apply_codex_update_check(self, payload: object) -> None:
-        window = self._window
-        if window._closing or window._codex_resolution is None:
+        resolution = self._ports.resolution()
+        if self._ports.is_closing() or resolution is None:
             return
         info = (
             payload
             if isinstance(payload, CodexUpdateInfo)
-            else parse_codex_update_info(
-                payload, current_version=window._codex_resolution.version or ""
-            )
+            else parse_codex_update_info(payload, current_version=resolution.version or "")
         )
+        if info != self._codex_update_info:
+            self._decision_generation += 1
         self._codex_update_info = info
-        window.codex_latest_label.setText(info.latest_version or tr("Unavailable"))
-        window.codex_update_status_label.setText(tr(info.display_status))
-        window.codex_update_message_label.setText(
+        self._latest_version = info.latest_version or tr("Unavailable")
+        self._status_text = tr(info.display_status)
+        self._message = (
             tr("Last checked: {p0}", p0=info.last_checked_at) if info.last_checked_at else ""
         )
-        window.codex_update_banner_label.setText(
-            tr("↑ Codex update available") if info.update_available else ""
-        )
-        window.codex_update_banner_label.setVisible(info.update_available)
+        self._banner_text = tr("↑ Codex update available") if info.update_available else ""
+        self._banner_visible = info.update_available
         self.sync_codex_update_controls()
 
     def apply_codex_update_check_error(self, message: str) -> None:
-        window = self._window
-        if window._closing:
+        if self._ports.is_closing():
             return
+        self._decision_generation += 1
         self._codex_update_busy = False
         self._codex_update_info = None
-        window.codex_latest_label.setText(tr("Unavailable"))
-        window.codex_update_status_label.setText(tr("Unavailable"))
-        window.codex_update_message_label.setText(message)
-        window.codex_update_banner_label.clear()
-        window.codex_update_banner_label.setVisible(False)
+        self._latest_version = tr("Unavailable")
+        self._status_text = tr("Unavailable")
+        self._message = message
+        self._banner_text = ""
+        self._banner_visible = False
         self.sync_codex_update_controls()
 
     def update_codex(self) -> None:
-        window = self._window
-        resolution = window._codex_resolution
+        resolution = self._ports.resolution()
         info = self._codex_update_info
-        if window._closing or resolution is None or info is None or not info.can_update:
+        if not self._can_install() or resolution is None or info is None:
             return
-        answer = QMessageBox.question(
-            window,
-            tr("Update Codex"),
-            tr("Install the available Codex update now?"),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
+        decision_generation = self._decision_generation
+        if not self._ports.confirm_install(info, resolution):
             return
+
+        current_resolution = self._ports.resolution()
+        if (
+            self._ports.is_closing()
+            or current_resolution is None
+            or current_resolution != resolution
+            or self._codex_update_info != info
+            or self._codex_update_busy
+            or self._decision_generation != decision_generation
+        ):
+            self.sync_codex_update_controls()
+            return
+
         self._codex_update_busy = True
-        window.codex_update_status_label.setText(tr("Updating…"))
-        window.codex_update_message_label.setText("")
+        self._decision_generation += 1
+        self._status_text = tr("Updating…")
+        self._message = ""
         self.sync_codex_update_controls()
-        if not window._codex_update_probe.update(resolution):
+        if not self._ports.probe.update(resolution):
             self.apply_codex_update_failure(tr("Codex update failed"))
 
     def apply_codex_update_success(self) -> None:
-        window = self._window
-        if window._closing:
+        if self._ports.is_closing():
             return
+        self._decision_generation += 1
         self._codex_update_busy = False
         self._codex_update_info = None
-        window.codex_update_status_label.setText(tr("Update completed; restart required"))
-        window.codex_update_message_label.setText("")
-        window.codex_update_banner_label.clear()
-        window.codex_update_banner_label.setVisible(False)
+        self._status_text = tr("Update completed; restart required")
+        self._message = ""
+        self._banner_text = ""
+        self._banner_visible = False
         self.sync_codex_update_controls()
 
     def apply_codex_update_failure(self, message: str) -> None:
-        window = self._window
-        if window._closing:
+        if self._ports.is_closing():
             return
+        self._decision_generation += 1
         self._codex_update_busy = False
-        window.codex_update_status_label.setText(tr("Update failed"))
-        window.codex_update_message_label.setText(message)
+        self._status_text = tr("Update failed")
+        self._message = message
         self.sync_codex_update_controls()

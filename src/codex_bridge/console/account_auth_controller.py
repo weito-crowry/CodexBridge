@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import Protocol, cast
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -10,10 +10,6 @@ from PySide6.QtWidgets import QMessageBox
 
 from ..account_auth import project_account_auth_status, validate_auth_url
 from .i18n import tr
-
-if TYPE_CHECKING:
-    from .main_window import MainWindow
-
 
 _LOGIN_TIMEOUT_MS = 15 * 60 * 1000
 _STATUS_POLL_MS = 15_000
@@ -29,15 +25,53 @@ class _RequestOwner:
     login_revision: int | None
 
 
+class _SignalPort(Protocol):
+    def connect(self, slot: Callable[..., None]) -> object: ...
+
+
+class AccountAuthClientPort(Protocol):
+    json_succeeded: _SignalPort
+    json_failed: _SignalPort
+    composer_json_succeeded: _SignalPort
+    composer_json_failed: _SignalPort
+
+    def get_json(self, path: str, *, key: str) -> bool: ...
+
+    def post_control_json(
+        self, path: str, payload: dict[str, object], token: str, *, key: str
+    ) -> bool: ...
+
+
+@dataclass(frozen=True)
+class AccountAuthPresentation:
+    text: str
+    refresh_enabled: bool
+    login_enabled: bool
+    cancel_enabled: bool
+    control_tooltip: str | None
+
+
+@dataclass(frozen=True)
+class AccountAuthPorts:
+    client: AccountAuthClientPort
+    parent: QObject | None
+    can_control: Callable[[], bool]
+    control_token: Callable[[], str | None]
+    status_active: Callable[[], bool]
+    request_usage: Callable[[bool], None]
+    render_status: Callable[[AccountAuthPresentation], None]
+    create_message_dialog: Callable[[], QMessageBox]
+
+
 class AccountAuthController(QObject):
     def __init__(
         self,
-        window: MainWindow,
+        ports: AccountAuthPorts,
         *,
         browser_opener: Callable[[QUrl], bool] | None = None,
     ) -> None:
-        super().__init__(window)
-        self._window = window
+        super().__init__(ports.parent)
+        self._ports = ports
         self._browser_opener = browser_opener or QDesktopServices.openUrl
         self._generation = 0
         self._login_generation = 0
@@ -66,7 +100,7 @@ class AccountAuthController(QObject):
         self._login_timeout.setSingleShot(True)
         self._login_timeout.setInterval(_LOGIN_TIMEOUT_MS)
         self._login_timeout.timeout.connect(self._on_login_timeout)
-        client = window._client
+        client = ports.client
         client.json_succeeded.connect(self._on_json_success)
         client.json_failed.connect(self._on_json_failure)
         control_success = getattr(client, "composer_json_succeeded", None)
@@ -75,11 +109,6 @@ class AccountAuthController(QObject):
             control_success.connect(self._on_control_success)
         if control_failure is not None:
             control_failure.connect(self._on_control_failure)
-        window.status_dialog.finished.connect(lambda _result: self.on_status_closed())
-        window.account_auth_refresh_button.clicked.connect(self.refresh)
-        window.account_auth_login_button.clicked.connect(self.start_chatgpt_login)
-        window.account_auth_device_button.clicked.connect(self.start_device_code_login)
-        window.account_auth_cancel_button.clicked.connect(self.cancel_login)
         self._render_status(None)
 
     def on_connection_changed(self, connected: bool) -> None:
@@ -100,7 +129,7 @@ class AccountAuthController(QObject):
             self.refresh()
         else:
             self._request_status()
-        if self._window.status_dialog.isVisible():
+        if self._ports.status_active():
             self._poll_timer.start()
 
     def on_status_opened(self) -> None:
@@ -198,11 +227,10 @@ class AccountAuthController(QObject):
             self._request_status()
 
     def _can_control(self) -> bool:
-        predicate = getattr(self._window, "_can_display_control_token", None)
-        return bool(callable(predicate) and predicate())
+        return self._ports.can_control()
 
     def _send_control(self, kind: str, path: str, payload: Mapping[str, object]) -> bool:
-        token = self._window._control_token
+        token = self._ports.control_token()
         if not isinstance(token, str) or not token:
             return False
         self._request_sequence += 1
@@ -214,7 +242,7 @@ class AccountAuthController(QObject):
             server_revision=max(self._last_server_revision, 0),
             login_revision=self._login_revision if kind == "cancel" else None,
         )
-        accepted = self._window._client.post_control_json(path, dict(payload), token, key=key)
+        accepted = self._ports.client.post_control_json(path, dict(payload), token, key=key)
         if not accepted:
             self._requests.pop(key, None)
         return accepted
@@ -231,7 +259,7 @@ class AccountAuthController(QObject):
             server_revision=max(self._last_server_revision, 0),
             login_revision=self._login_revision,
         )
-        if self._window._client.get_json("/ui-api/account/auth", key=key):
+        if self._ports.client.get_json("/ui-api/account/auth", key=key):
             self._status_in_flight_key = key
         else:
             self._requests.pop(key, None)
@@ -240,7 +268,7 @@ class AccountAuthController(QObject):
         if not self._connected:
             self._poll_timer.stop()
             return
-        if self._login_pending or self._window.status_dialog.isVisible():
+        if self._login_pending or self._ports.status_active():
             self._request_status()
             return
         self._poll_timer.stop()
@@ -435,7 +463,7 @@ class AccountAuthController(QObject):
     def _finish_login(self, result: str) -> None:
         self._forget_login()
         if result == "succeeded":
-            self._window._request_usage(force=True)
+            self._ports.request_usage(True)
             self._show_local_message(tr("Codex account sign-in was confirmed."))
         elif result == "cancelled":
             self._show_local_message(tr("Codex sign-in was canceled."))
@@ -556,7 +584,6 @@ class AccountAuthController(QObject):
             self.cancel_login()
 
     def _render_status(self, payload: Mapping[str, object] | None) -> None:
-        window = self._window
         self._last_status = payload
         if not self._connected:
             text = tr("Codex account: Bridge or App Server unavailable")
@@ -626,37 +653,31 @@ class AccountAuthController(QObject):
         issue_text = issue_texts.get(issue) if isinstance(issue, str) else None
         if issue_text is not None:
             text += "\n" + tr(issue_text)
-        window.account_auth_status_label.setText(text)
         can_control = self._can_control()
         action_available = self._connected and can_control
-        window.account_auth_refresh_button.setEnabled(action_available)
         can_start_login = action_available and not self._login_pending
-        window.account_auth_login_button.setEnabled(can_start_login)
-        window.account_auth_device_button.setEnabled(can_start_login)
-        window.account_auth_cancel_button.setEnabled(
+        can_cancel = (
             action_available
             and self._login_pending
             and self._login_revision is not None
             and not self._cancel_in_flight
             and (self._login_id is not None or self._login_revision is not None)
         )
+        control_tooltip = None
         if not can_control and self._connected:
-            reason = tr(
+            control_tooltip = tr(
                 "Sign-in controls require this Console to launch the Bridge with its "
                 "local control token."
             )
-            for button in (
-                window.account_auth_refresh_button,
-                window.account_auth_login_button,
-                window.account_auth_device_button,
-                window.account_auth_cancel_button,
-            ):
-                button.setToolTip(reason)
-        settings_actions = getattr(window, "_settings_actions", {})
-        for action_name in ("Sign in / Re-sign in", "Sign in with device code"):
-            action = settings_actions.get(action_name)
-            if action is not None:
-                action.setEnabled(can_start_login)
+        self._ports.render_status(
+            AccountAuthPresentation(
+                text=text,
+                refresh_enabled=action_available,
+                login_enabled=can_start_login,
+                cancel_enabled=can_cancel,
+                control_tooltip=control_tooltip,
+            )
+        )
 
     def _on_login_timeout(self) -> None:
         if not self._login_pending:
@@ -702,7 +723,7 @@ class AccountAuthController(QObject):
     def _show_local_message(
         self, text: str, *, title: str | None = None, sensitive: bool = False
     ) -> None:
-        dialog = QMessageBox(self._window)
+        dialog = self._ports.create_message_dialog()
         dialog.setWindowTitle(title or tr("Codex account"))
         dialog.setTextFormat(Qt.TextFormat.PlainText)
         dialog.setText(text)

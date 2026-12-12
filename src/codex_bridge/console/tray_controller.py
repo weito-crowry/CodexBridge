@@ -1,105 +1,149 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Protocol, cast
 
 from PySide6.QtGui import QAction, QCloseEvent
-from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QWidget
 
 from .i18n import tr
 
-if TYPE_CHECKING:
-    from .main_window import MainWindow
+
+class _TraySignalPort(Protocol):
+    def connect(self, slot: Callable[..., None]) -> object: ...
+
+
+class _TrayIconPort(Protocol):
+    activated: _TraySignalPort
+
+    def setIcon(self, icon: object) -> None: ...
+
+    def setToolTip(self, tooltip: str) -> None: ...
+
+    def setContextMenu(self, menu: QMenu) -> None: ...
+
+    def show(self) -> None: ...
+
+
+@dataclass
+class TrayState:
+    tray_icon: _TrayIconPort | None = None
+    tray_menu: QMenu | None = None
+    actions: dict[str, QAction] = field(default_factory=dict)
+    usable: bool = False
+    notified: bool = False
+
+
+@dataclass(frozen=True)
+class TrayControllerPorts:
+    parent: QWidget
+    state: TrayState
+    tray_available: bool
+    window_icon: object
+    tray_factory: Callable[[QWidget], object]
+    is_closing: Callable[[], bool]
+    begin_exit: Callable[[], None]
+    action_callbacks: tuple[tuple[str, Callable[..., None]], ...]
+    message_clicked: Callable[[], None]
 
 
 class TrayController:
-    def __init__(self, window: MainWindow) -> None:
-        self._window = window
+    """Own tray menu and window visibility decisions through explicit view ports."""
+
+    def __init__(self, ports: TrayControllerPorts) -> None:
+        self._ports = ports
+        self._state = ports.state
 
     def build(self) -> None:
-        window = self._window
-        if not window._tray_available or window._window_icon.isNull():
+        if not self._ports.tray_available:
+            return
+        is_null = getattr(self._ports.window_icon, "isNull", None)
+        if callable(is_null) and is_null():
             return
         try:
-            window.tray_icon = window._tray_factory(window)
-            set_icon = getattr(window.tray_icon, "setIcon", None)
+            tray_icon = cast(_TrayIconPort, self._ports.tray_factory(self._ports.parent))
+            set_icon = getattr(tray_icon, "setIcon", None)
             if not callable(set_icon):
-                window.tray_icon = None
+                self._state.tray_icon = None
                 return
-            set_icon(window._window_icon)
-            window.tray_icon.setToolTip("CodexBridge Console")
+            self._state.tray_icon = tray_icon
+            set_icon(self._ports.window_icon)
+            tray_icon.setToolTip("CodexBridge Console")
         except Exception:
-            window.tray_icon = None
+            self._state.tray_icon = None
             return
-        menu = QMenu(window)
-        window.tray_menu = menu
-        for text, callback in (
-            ("Show Console", window._show_console),
-            ("Hide Console", window._hide_console),
-        ):
-            action = QAction(tr(text), window)
+
+        menu = QMenu(self._ports.parent)
+        self._state.tray_menu = menu
+        action_callbacks: tuple[tuple[str, Callable[..., None]], ...] = (
+            ("Show Console", self.show_console),
+            ("Hide Console", self.hide_console),
+            *self._ports.action_callbacks,
+        )
+        for index, (label, callback) in enumerate(action_callbacks):
+            if index == 2 or index == 5:
+                menu.addSeparator()
+            action = QAction(tr(label), self._ports.parent)
             action.triggered.connect(callback)
             menu.addAction(action)
-            window._tray_actions[text] = action
+            self._state.actions[label] = action
         menu.addSeparator()
-        for text, callback in (
-            ("Start Bridge", window._start_bridge),
-            ("Stop Bridge", window._stop_bridge),
-            ("Restart Bridge", window._restart_bridge),
-        ):
-            action = QAction(tr(text), window)
-            action.triggered.connect(callback)
-            menu.addAction(action)
-            window._tray_actions[text] = action
-        menu.addSeparator()
-        for text, callback in (
-            ("Start Tunnel", window._start_tunnel),
-            ("Stop Tunnel", window._stop_tunnel),
-            ("Restart Tunnel", window._restart_tunnel),
-        ):
-            action = QAction(tr(text), window)
-            action.triggered.connect(callback)
-            menu.addAction(action)
-            window._tray_actions[text] = action
-        menu.addSeparator()
-        exit_action = QAction(tr("Exit"), window)
-        exit_action.triggered.connect(window._begin_exit)
+        exit_action = QAction(tr("Exit"), self._ports.parent)
+        exit_action.triggered.connect(self._ports.begin_exit)
         menu.addAction(exit_action)
-        window._tray_actions["Exit"] = exit_action
+        self._state.actions["Exit"] = exit_action
         try:
-            window.tray_icon.setContextMenu(menu)
-            window.tray_icon.activated.connect(window._on_tray_activated)
-            message_clicked = getattr(window.tray_icon, "messageClicked", None)
+            tray_icon = self._state.tray_icon
+            if tray_icon is None:
+                return
+            tray_icon.setContextMenu(menu)
+            tray_icon.activated.connect(self.on_activated)
+            message_clicked = getattr(tray_icon, "messageClicked", None)
             if message_clicked is not None:
-                message_clicked.connect(window._notification_controller.handle_message_clicked)
-            window.tray_icon.show()
+                cast_signal = message_clicked
+                cast_signal.connect(self._ports.message_clicked)
+            tray_icon.show()
         except Exception:
-            window.tray_icon = None
-            window.tray_menu = None
-            window._tray_actions.clear()
+            self._clear_tray()
             return
-        window._tray_usable = True
+        self._state.usable = True
+
+    def _clear_tray(self) -> None:
+        self._state.tray_icon = None
+        self._state.tray_menu = None
+        self._state.actions.clear()
+        self._state.usable = False
 
     def show_console(self) -> None:
-        self._window.show()
-        self._window.raise_()
-        self._window.activateWindow()
+        parent = self._ports.parent
+        parent.show()
+        parent.raise_()
+        parent.activateWindow()
 
     def hide_console(self) -> None:
-        self._window.hide()
+        self._ports.parent.hide()
 
     def on_activated(self, reason: object) -> None:
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
-            self._window._show_console()
+            self.show_console()
+
+    def show_notification(self, title: str, body: str) -> None:
+        tray_icon = self._state.tray_icon
+        if tray_icon is None:
+            return
+        show_message = getattr(tray_icon, "showMessage", None)
+        if callable(show_message):
+            show_message(title, body, QSystemTrayIcon.MessageIcon.Information, 5000)
 
     def handle_close_event(self, event: QCloseEvent) -> None:
-        window = self._window
-        if window._closing:
+        if self._ports.is_closing():
             event.accept()
             return
-        if window._tray_usable:
-            window.hide()
-            if not window._tray_notified and window.tray_icon is not None:
-                show_message = getattr(window.tray_icon, "showMessage", None)
+        if self._state.usable:
+            self._ports.parent.hide()
+            if not self._state.notified and self._state.tray_icon is not None:
+                show_message = getattr(self._state.tray_icon, "showMessage", None)
                 if callable(show_message):
                     try:
                         show_message(
@@ -108,9 +152,9 @@ class TrayController:
                         )
                     except Exception:
                         pass
-                window._tray_notified = True
+                self._state.notified = True
             event.ignore()
             return
-        window._begin_exit()
-        window.hide()
+        self._ports.begin_exit()
+        self._ports.parent.hide()
         event.ignore()

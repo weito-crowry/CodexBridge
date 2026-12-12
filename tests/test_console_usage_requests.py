@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from codex_bridge.console.usage import CodexUsage
-from codex_bridge.console.usage_requests import UsageRequestCoordinator
+from codex_bridge.console.usage_requests import UsageRequestCoordinator, UsageRequestPorts
 
 USAGE_PAYLOAD = {"rateLimits": {"primary": {"windowDurationMins": 300, "usedPercent": 28}}}
 
@@ -81,7 +81,34 @@ class FakeWindow:
 
 def make_coordinator(*, ready: bool = True) -> tuple[FakeWindow, UsageRequestCoordinator]:
     window = FakeWindow(ready=ready)
-    return window, UsageRequestCoordinator(window)  # type: ignore[arg-type]
+    snapshot = FakeSnapshotPort(window)
+    ports = UsageRequestPorts(
+        client=window._client,
+        is_closing=lambda: window._closing,
+        usage_ready=lambda: window._usage_ready,
+        initial_timer=lambda: window.usage_initial_timer,
+        retry_timer=lambda: window.usage_retry_timer,
+        poll_timer=lambda: window.usage_poll_timer,
+        snapshot_timer=lambda: window.turn_usage_snapshot_timer,
+        snapshot=snapshot,
+        apply_usage=window._apply_usage,
+        apply_failure=window._apply_usage_failure,
+        record_usage_history=window._record_usage_history,
+    )
+    return window, UsageRequestCoordinator(ports)
+
+
+class FakeSnapshotPort:
+    def __init__(self, window: FakeWindow) -> None:
+        self._window = window
+        self.pending_turns = window._pending_usage_snapshot_turns
+        self.request_turns = window._usage_snapshot_request_turns
+
+    def start_timer(self) -> None:
+        self._window.turn_usage_snapshot_timer.start(1_000)
+
+    def finish(self, candidates: set[tuple[str, str]], usage: CodexUsage) -> None:
+        self._window._finish_turn_usage_snapshot(candidates, usage)
 
 
 def test_begin_sequence_resets_attempts_and_schedules_pending_snapshots() -> None:
@@ -220,7 +247,8 @@ def test_global_success_records_usage_even_without_in_flight_request(mode: str |
 def test_snapshot_success_finishes_candidates_without_global_usage_or_history() -> None:
     window, coordinator = make_coordinator()
     candidates = {("thread-a", "turn-a")}
-    window._usage_snapshot_request_turns = set(candidates)
+    window._usage_snapshot_request_turns.clear()
+    window._usage_snapshot_request_turns.update(candidates)
     coordinator.request_in_flight = True
     coordinator.request_mode = "turn_snapshot"
 
@@ -269,8 +297,10 @@ def test_snapshot_failure_discards_failed_turns_and_reschedules_remaining() -> N
     window, coordinator = make_coordinator()
     failed = ("thread-a", "turn-a")
     remaining = ("thread-a", "turn-b")
-    window._usage_snapshot_request_turns = {failed}
-    window._pending_usage_snapshot_turns = {failed, remaining}
+    window._usage_snapshot_request_turns.clear()
+    window._usage_snapshot_request_turns.add(failed)
+    window._pending_usage_snapshot_turns.clear()
+    window._pending_usage_snapshot_turns.update((failed, remaining))
     coordinator.request_in_flight = True
     coordinator.request_mode = "turn_snapshot"
 

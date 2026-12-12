@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+from codex_bridge.console.project_folder_actions import (
+    ProjectFolderActionsController,
+    ProjectFolderActionsPorts,
+)
+
+
+def test_project_folder_actions_use_independent_validation_and_operation_ports() -> None:
+    statuses: list[str] = []
+    drafts: list[str] = []
+    opened: list[str] = []
+    terminals: list[str] = []
+    ports = ProjectFolderActionsPorts(
+        validate_folder=lambda _cwd: "C:/projects/example",
+        new_thread_for_folder=drafts.append,
+        open_folder=lambda folder: opened.append(folder) or False,
+        open_terminal=lambda folder: terminals.append(folder) or False,
+        report_status=statuses.append,
+    )
+    controller = ProjectFolderActionsController(ports)
+
+    assert controller.validated_project_folder("requested") == "C:/projects/example"
+    controller.new_thread_for_folder("requested")
+    controller.open_project_folder("requested")
+    controller.open_project_terminal("requested")
+
+    assert drafts == ["C:/projects/example"]
+    assert opened == ["C:/projects/example"]
+    assert terminals == ["C:/projects/example"]
+    assert statuses == [
+        "Could not open project folder in Explorer",
+        "Could not open a terminal in the project folder",
+    ]
+
+
+def test_unavailable_project_folder_reports_once_and_starts_no_operation() -> None:
+    statuses: list[str] = []
+    calls: list[str] = []
+    ports = ProjectFolderActionsPorts(
+        validate_folder=lambda _cwd: None,
+        new_thread_for_folder=lambda _folder: calls.append("draft"),
+        open_folder=lambda _folder: calls.append("explorer") or True,
+        open_terminal=lambda _folder: calls.append("terminal") or True,
+        report_status=statuses.append,
+    )
+    controller = ProjectFolderActionsController(ports)
+
+    controller.new_thread_for_folder("removed")
+    controller.open_project_folder("removed")
+    controller.open_project_terminal("removed")
+
+    assert calls == []
+    assert statuses == ["Project folder is no longer available"] * 3
