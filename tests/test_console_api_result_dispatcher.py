@@ -82,7 +82,7 @@ def test_dispatcher_labels_bridge_status_loss_reasons(monkeypatch) -> None:
     window = _window(client)
     observations: list[tuple[bool, str]] = []
     monkeypatch.setattr(
-        window,
+        window._runtime_controller,
         "_record_bridge_status_observation",
         lambda available, *, reason: observations.append((available, reason)),
     )

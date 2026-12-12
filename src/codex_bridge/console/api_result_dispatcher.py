@@ -33,6 +33,9 @@ class ApiResultDispatcher:
 
     def apply_result(self, key: str, payload: object) -> None:
         window = self._window
+        runtime = getattr(window, "_runtime_controller", None)
+        if runtime is not None and runtime.apply_api_result(key, payload):
+            return
         current_key = _current_generation_key(window, key)
         if current_key is None:
             return
@@ -177,6 +180,9 @@ class ApiResultDispatcher:
 
     def apply_error(self, key: str, message: str) -> None:
         window = self._window
+        runtime = getattr(window, "_runtime_controller", None)
+        if runtime is not None and runtime.apply_api_error(key, message):
+            return
         current_key = _current_generation_key(window, key)
         if current_key is None:
             return

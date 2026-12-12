@@ -6,6 +6,14 @@ from typing import Any
 from PySide6.QtCore import QCoreApplication, QTimer
 from PySide6.QtWidgets import QApplication
 
+from codex_bridge.console import bridge_lifecycle_actions as lifecycle_actions_module
+from codex_bridge.console.bridge_process_recovery import (
+    BridgeEndpoint,
+    BridgeRuntimeConfig,
+    EndpointListenerObservation,
+    ListenerState,
+    ManagedBridgeIdentity,
+)
 from codex_bridge.console.config import ConsoleConfig
 from codex_bridge.console.main_window import MainWindow
 from codex_bridge.console.tunnel_supervisor import TunnelActionState
@@ -389,6 +397,7 @@ def test_tray_bridge_actions_share_owned_state_and_stop_tunnel_before_control_po
     window._runtime_state = "console_started"
     window._bridge_ready = True
     window._app_server_ready = True
+    window._detached_launch_started = True
     window._control_token = "A" * 32
     window._update_bridge_controls()
 
@@ -469,7 +478,7 @@ def test_tray_exit_cleans_up_and_quits_after_tunnel_close() -> None:
     window.close()
 
 
-def test_exit_stops_tunnel_before_console_owned_bridge() -> None:
+def test_exit_stops_tunnel_before_console_owned_bridge(monkeypatch) -> None:
     tray = FakeTray()
     quit_calls: list[str] = []
     window, client, _probe, _launcher, supervisor, _tray = _window(
@@ -484,6 +493,32 @@ def test_exit_stops_tunnel_before_console_owned_bridge() -> None:
     window._app_server_ready = True
     window._detached_launch_started = True
     window._control_token = "A" * 32
+    runtime_config = BridgeRuntimeConfig(
+        endpoints=(
+            BridgeEndpoint("mcp", "127.0.0.1", 18000),
+            BridgeEndpoint("ui", "127.0.0.1", 18001),
+        ),
+        shutdown_grace_seconds=1.0,
+    )
+    identity = ManagedBridgeIdentity(
+        pid=4321,
+        creation_time_100ns=123456,
+        image_path="C:/test/codex-bridge.exe",
+        generation=window._launch_generation,
+        runtime_config=runtime_config,
+    )
+    window._detached_pid = identity.pid
+    window._detached_process_creation_time_100ns = identity.creation_time_100ns
+    window._managed_bridge_runtime_config = runtime_config
+    window._managed_bridge_identity = identity
+    monkeypatch.setattr(lifecycle_actions_module, "get_process_identity", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        lifecycle_actions_module,
+        "observe_endpoint_listeners",
+        lambda endpoints, *, managed_pid, managed_pids=None: tuple(
+            EndpointListenerObservation(endpoint, ListenerState.FREE) for endpoint in endpoints
+        ),
+    )
 
     window._begin_exit()
 
@@ -491,8 +526,11 @@ def test_exit_stops_tunnel_before_console_owned_bridge() -> None:
     assert client.control_requests == [("A" * 32, "control:shutdown")]
     assert quit_calls == []
     window._apply_control_success("control:shutdown")
-    client.failure("health", "Bridge unavailable")
-    client.failure("bridge-status", "Bridge unavailable")
+    generation = window._bridge_generation
+    client.failure(f"health:{generation}", "Bridge unavailable")
+    client.failure(f"bridge-status:{generation}", "Bridge unavailable")
+    assert quit_calls == []
+    window._on_stop_confirmation_tick()
     assert quit_calls == ["quit"]
 
 

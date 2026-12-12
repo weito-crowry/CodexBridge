@@ -1343,17 +1343,32 @@ def test_health_poll_also_refreshes_bridge_status_and_recovers_without_refresh()
     _application()
     client = FakeClient()
     window = MainWindow(_config(), api_client=client, tray_available=False)
+    generation = window._bridge_generation
 
-    client.failure("bridge-status", "Bridge unavailable")
+    client.failure(f"bridge-status:{generation}", "Bridge unavailable")
     assert window.bridge_status_label.text() == "Bridge: disconnected"
     assert window.app_server_status_label.text() == "App Server: failed"
 
     client.requests.clear()
     window._request_health()
 
-    assert [key for key, _, _ in client.requests] == ["health", "bridge-status"]
-    client.result("bridge-status", {"bridge": "ready", "app_server": "ready"})
+    assert [key for key, _, _ in client.requests] == [
+        f"health:{generation}",
+        f"bridge-status:{generation}",
+    ]
+    client.result(
+        f"bridge-status:{generation}",
+        {"bridge": "ready", "app_server": "ready"},
+    )
 
+    assert window.bridge_status_label.text() == "Bridge: connected"
+    assert window.app_server_status_label.text() == "App Server: ready"
+
+    window._bridge_generation = generation + 1
+    client.result(
+        f"bridge-status:{generation}",
+        {"bridge": "failed", "app_server": "failed"},
+    )
     assert window.bridge_status_label.text() == "Bridge: connected"
     assert window.app_server_status_label.text() == "App Server: ready"
     window.close()

@@ -29,6 +29,7 @@ class ConsoleApplication:
             api_client=self.api_client,
             enable_external_thread_monitor=False,
         )
+        self.runtime_controller = getattr(self.main_window, "_runtime_controller", None)
         self.main_window.show()
 
     def run(self) -> int:

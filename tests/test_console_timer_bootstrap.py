@@ -1,13 +1,20 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Any, cast
 
 from PySide6.QtCore import QCoreApplication, QObject, QTimer
 from PySide6.QtWidgets import QApplication
 
 from codex_bridge.console import main_window as main_window_module
+from codex_bridge.console.common import runtime as runtime_module
 from codex_bridge.console.timer_bootstrap import build_console_timers
+from tests.console_main_window_test_support import (
+    FakeClient,
+    FakeCodexProbe,
+    FakeLauncher,
+    StableTunnel,
+    _config,
+)
 
 _APP: QApplication | None = None
 
@@ -53,6 +60,8 @@ class FakeMainWindow(QObject):
             "_on_diagnostics_timeout",
             "_on_exit_timeout",
             "_on_signal_tick",
+            "_retry_global_stream",
+            "_on_history_stream_retry",
         )
         for callback_name in callback_names:
 
@@ -84,6 +93,7 @@ TIMER_SPECS = (
     ("diagnostics_timer", 1_000, False, False, "_on_diagnostics_timeout"),
     ("exit_timer", 12_000, True, False, "_on_exit_timeout"),
     ("signal_timer", 50, False, True, "_on_signal_tick"),
+    ("_history_stream_retry_timer", 1_500, True, False, "_on_history_stream_retry"),
 )
 
 
@@ -110,39 +120,24 @@ def test_console_timers_preserve_parent_intervals_flags_callbacks_and_activity()
         getattr(window, timer_name).stop()
 
 
-def test_main_window_wrapper_passes_current_exit_timeout_to_timer_and_deadline(
+def test_runtime_exit_uses_current_timer_budget_and_stops_common_retry_timer(
     monkeypatch: Any,
 ) -> None:
     _application()
-    window = FakeMainWindow()
-    window._closing = False
-    window._history_requests = type("HistoryRequests", (), {"reset": lambda self: None})()
-    window._codex_probe = type("CodexProbe", (), {"abort": lambda self: None})()
-    window._tunnel = type("Tunnel", (), {"close": lambda self, *, on_finished: None})()
-    exit_calls: list[str] = []
-    window._notify_workflow_readiness = lambda: exit_calls.append("readiness")
-    window._workflow_management_controller = SimpleNamespace(
-        shutdown=lambda: exit_calls.append("workflow_shutdown")
-    )
-    window._account_auth_controller = SimpleNamespace(close=lambda: None)
-    window._bridge_runtime_observer = SimpleNamespace(
-        close=lambda: exit_calls.append("observer_close")
-    )
-    window._codex_update_probe = SimpleNamespace(abort=lambda: None)
-    window._invalidate_usage_sequence = lambda: None
-    window._on_exit_tunnel_stopped = lambda: None
-    window._global_stream_retry_timer.start(30_000)
     monkeypatch.setattr(main_window_module, "_EXIT_TIMEOUT_SECONDS", 8.25)
-    monkeypatch.setattr(main_window_module, "monotonic", lambda: 100.0)
-
-    main_window_module.MainWindow._build_timers(cast(Any, window))
-
+    monkeypatch.setattr(runtime_module, "monotonic", lambda: 100.0)
+    window = main_window_module.MainWindow(
+        _config(),
+        api_client=FakeClient(),
+        codex_probe=FakeCodexProbe(),
+        runtime_launcher=FakeLauncher(),
+        tunnel_supervisor=StableTunnel(),
+        tray_available=False,
+    )
     assert window.exit_timer.interval() == 8_250
-    main_window_module.MainWindow._begin_exit(cast(Any, window))
+    window._global_stream_retry_timer.start(30_000)
+    window._begin_exit()
     assert window._exit_deadline == 108.25
     assert not window._global_stream_retry_timer.isActive()
-    assert window._composer_controller.control_availability == [False]
-    assert exit_calls == ["readiness", "workflow_shutdown", "observer_close"]
-
-    for timer_name, _interval, _single_shot, _active, _callback_name in TIMER_SPECS:
-        getattr(window, timer_name).stop()
+    assert window._exit_finished
+    window.close()

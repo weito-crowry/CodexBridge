@@ -12,7 +12,7 @@ def test_retry_now_reprobes_after_initial_codex_failure(monkeypatch) -> None:
     window = MainWindow(
         _config(), api_client=FakeClient(), codex_probe=original, tray_available=False
     )
-    monkeypatch.setattr(window, "_new_codex_probe", lambda: retry)
+    monkeypatch.setattr(window._runtime_controller, "_new_codex_probe", lambda: retry)
     original.failure()
     assert window.codex_status_label.text() == "Codex: not found"
 

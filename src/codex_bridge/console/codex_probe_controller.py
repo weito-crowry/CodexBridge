@@ -1,19 +1,28 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from .codex_resolver import CodexProbeDiagnostic
 from .i18n import tr
 
 if TYPE_CHECKING:
-    from .main_window import MainWindow
+    from .common.runtime import RuntimeController
 
 
 class CodexProbeController:
     """Own probe generations and the retry-only revalidation route."""
 
-    def __init__(self, window: MainWindow) -> None:
-        self._window = window
+    def __init__(
+        self,
+        runtime: RuntimeController,
+        *,
+        update_start_button: Callable[[], None],
+        sync_codex_update_controls: Callable[[], None],
+    ) -> None:
+        self._runtime = runtime
+        self._update_start_button = update_start_button
+        self._sync_codex_update_controls = sync_codex_update_controls
         self._generation = 0
         self._active: Any | None = None
         self._initial_failed = False
@@ -32,32 +41,31 @@ class CodexProbeController:
             )
 
     def retry_now(self, retry_existing: Any) -> None:
-        window = self._window
-        if window._closing:
+        runtime = self._runtime
+        if runtime._closing:
             return
-        bridge_ready = window._health_ok and window._bridge_ready and window._app_server_ready
-        if window._codex_resolution is not None or bridge_ready:
+        bridge_ready = runtime._health_ok and runtime._bridge_ready and runtime._app_server_ready
+        if runtime._codex_resolution is not None or bridge_ready:
             retry_existing()
             return
         if self._probing or not self._initial_failed:
             return
-        probe = window._new_codex_probe()
-        window._codex_probe = probe
+        probe = runtime._new_codex_probe()
+        runtime.codex_probe = probe
         self._initial_failed = False
-        window.codex_status_label.setText(tr("Codex: checking"))
-        window.codex_status_label.setToolTip("")
+        runtime._set_codex_status(tr("Codex: checking"))
         self.attach(probe)
         probe.start()
 
     def _is_current(self, probe: Any, generation: int) -> bool:
         return (
-            not self._window._closing and probe is self._active and generation == self._generation
+            not self._runtime._closing and probe is self._active and generation == self._generation
         )
 
     def _resolved(self, probe: Any, generation: int, value: object) -> None:
         if self._is_current(probe, generation):
             self._probing = False
-            self._window._apply_codex_resolution(value)  # type: ignore[arg-type]
+            self._runtime._apply_codex_resolution(value)  # type: ignore[arg-type]
 
     def _failed(self, probe: Any, generation: int, message: str) -> None:
         if self._is_current(probe, generation):
@@ -83,17 +91,19 @@ class CodexProbeController:
             if diagnostic.exit_code is not None:
                 parts.append(tr("Exit code: {p0}", p0=diagnostic.exit_code))
             parts.append(tr("Timeout: {p0}s", p0=diagnostic.timeout_seconds))
-            self._window.codex_status_label.setToolTip("\n".join(parts))
+            self._runtime._set_codex_status(
+                self._runtime.session._codex_status_text or "", "\n".join(parts)
+            )
 
     def apply_failure(self) -> None:
-        window = self._window
-        if window._closing:
+        runtime = self._runtime
+        if runtime._closing:
             return
-        window._codex_resolution = None
+        runtime._codex_resolution = None
         diagnostic = getattr(self._active, "diagnostic", None)
         missing = diagnostic is None or diagnostic.reason == "no_candidate"
-        window.codex_status_label.setText(
-            tr("Codex: not found") if missing else tr("Codex: version verification failed")
+        runtime._set_codex_status(
+            tr("Codex: not found") if missing else tr("Codex: version verification failed"),
         )
-        window._update_start_button()
-        window._sync_codex_update_controls()
+        self._update_start_button()
+        self._sync_codex_update_controls()

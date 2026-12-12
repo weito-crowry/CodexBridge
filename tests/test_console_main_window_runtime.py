@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 
 from codex_bridge.console import bridge_lifecycle_actions as lifecycle_actions_module
 from codex_bridge.console import bridge_readiness as bridge_readiness_module
@@ -13,6 +14,7 @@ from codex_bridge.console.bridge_process_recovery import (
     ListenerState,
 )
 from codex_bridge.console.codex_resolver import CodexResolution
+from codex_bridge.console.common import runtime as runtime_module
 from codex_bridge.console.config import ConsoleConfig
 from codex_bridge.console.main_window import MainWindow
 from codex_bridge.console.tunnel_resolver import TunnelCandidate, TunnelResolutionError
@@ -133,7 +135,7 @@ def test_retry_now_while_reprobe_runs_keeps_exactly_one_managed_launch(monkeypat
         runtime_launcher=launcher,
         tray_available=False,
     )
-    monkeypatch.setattr(window, "_new_codex_probe", lambda: retry)
+    monkeypatch.setattr(window._runtime_controller, "_new_codex_probe", lambda: retry)
     initial.failure()
     client.failure("health", "Bridge unavailable")
     client.failure("bridge-status", "Bridge unavailable")
@@ -182,8 +184,8 @@ def test_generated_tunnel_profile_is_passed_to_supervisor(tmp_path, monkeypatch)
     supervisor_readiness = []
     events = []
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("C:/tools/tunnel-client.exe", "explicit"),),
     )
 
@@ -201,8 +203,8 @@ def test_generated_tunnel_profile_is_passed_to_supervisor(tmp_path, monkeypatch)
         )
         return tunnel
 
-    monkeypatch.setattr(main_window_module, "generate_tunnel_profile", generate)
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", create_supervisor)
+    monkeypatch.setattr(runtime_module, "generate_tunnel_profile", generate)
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", create_supervisor)
     window = MainWindow(
         config,
         api_client=client,
@@ -257,7 +259,7 @@ def test_missing_tunnel_executable_is_reported_in_status_dialog(monkeypatch) -> 
     def reject_executable(**_kwargs):
         raise TunnelResolutionError("Configured Tunnel executable was not found")
 
-    monkeypatch.setattr(main_window_module, "enumerate_tunnel_candidates", reject_executable)
+    monkeypatch.setattr(runtime_module, "enumerate_tunnel", reject_executable)
     window = MainWindow(
         _config(),
         api_client=FakeClient(),
@@ -286,8 +288,8 @@ def test_failed_tunnel_profile_generation_disables_tunnel_without_fallback(
     supervisor_options = []
     supervisor_readiness = []
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("C:/tools/tunnel-client.exe", "explicit"),),
     )
 
@@ -304,8 +306,8 @@ def test_failed_tunnel_profile_generation_disables_tunnel_without_fallback(
         tunnel.set_bridge_ready = lambda ready: supervisor_readiness.append(ready)
         return tunnel
 
-    monkeypatch.setattr(main_window_module, "generate_tunnel_profile", reject_profile)
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", create_supervisor)
+    monkeypatch.setattr(runtime_module, "generate_tunnel_profile", reject_profile)
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", create_supervisor)
     window = MainWindow(
         config,
         api_client=client,
@@ -359,8 +361,8 @@ def test_retry_now_retries_failed_managed_tunnel_profile_generation_once(
     tunnel.set_bridge_ready = lambda ready: supervisor_readiness.append(ready)
     tunnel.retry_now = lambda: supervisor_retry_calls.append(True)
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("C:/tools/tunnel-client.exe", "explicit"),),
     )
 
@@ -372,8 +374,8 @@ def test_retry_now_retries_failed_managed_tunnel_profile_generation_once(
             )
         return TunnelProfileResult(profile_path, "tunnel-profile")
 
-    monkeypatch.setattr(main_window_module, "generate_tunnel_profile", generate)
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
+    monkeypatch.setattr(runtime_module, "generate_tunnel_profile", generate)
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
     window = MainWindow(
         config,
         api_client=client,
@@ -425,8 +427,8 @@ def test_retry_now_keeps_managed_tunnel_stopped_when_profile_retry_fails(
     tunnel.set_bridge_ready = lambda ready: supervisor_readiness.append(ready)
     tunnel.retry_now = lambda: supervisor_retry_calls.append(True)
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("C:/tools/tunnel-client.exe", "explicit"),),
     )
 
@@ -434,8 +436,8 @@ def test_retry_now_keeps_managed_tunnel_stopped_when_profile_retry_fails(
         generator_calls.append(True)
         raise TunnelProfileError("doctor failed with api_key=private-secret")
 
-    monkeypatch.setattr(main_window_module, "generate_tunnel_profile", reject_profile)
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
+    monkeypatch.setattr(runtime_module, "generate_tunnel_profile", reject_profile)
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
     window = MainWindow(
         config,
         api_client=client,
@@ -472,8 +474,8 @@ def test_retry_now_does_not_retry_failed_managed_profile_when_bridge_unready_or_
     client = FakeClient()
     generator_calls = []
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("C:/tools/tunnel-client.exe", "explicit"),),
     )
 
@@ -481,8 +483,8 @@ def test_retry_now_does_not_retry_failed_managed_profile_when_bridge_unready_or_
         generator_calls.append(True)
         raise TunnelProfileError("doctor failed")
 
-    monkeypatch.setattr(main_window_module, "generate_tunnel_profile", reject_profile)
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", lambda **_kwargs: StableTunnel())
+    monkeypatch.setattr(runtime_module, "generate_tunnel_profile", reject_profile)
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", lambda **_kwargs: StableTunnel())
     window = MainWindow(
         config,
         api_client=client,
@@ -516,8 +518,8 @@ def test_retry_now_uses_supervisor_for_valid_managed_profile(tmp_path, monkeypat
     generator_calls = []
     tunnel = LifecycleTunnel()
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("C:/tools/tunnel-client.exe", "explicit"),),
     )
 
@@ -525,8 +527,8 @@ def test_retry_now_uses_supervisor_for_valid_managed_profile(tmp_path, monkeypat
         generator_calls.append(True)
         return TunnelProfileResult(profile_path, "tunnel-profile")
 
-    monkeypatch.setattr(main_window_module, "generate_tunnel_profile", generate)
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
+    monkeypatch.setattr(runtime_module, "generate_tunnel_profile", generate)
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
     window = MainWindow(
         config,
         api_client=client,
@@ -560,8 +562,8 @@ def test_managed_tunnel_profile_is_rechecked_after_bridge_restart(tmp_path, monk
     tunnel = ManagedTunnel()
     tunnel.set_bridge_ready = lambda ready: supervisor_readiness.append(ready)
     monkeypatch.setattr(
-        main_window_module,
-        "enumerate_tunnel_candidates",
+        runtime_module,
+        "enumerate_tunnel",
         lambda **_kwargs: (TunnelCandidate("C:/tools/tunnel-client.exe", "explicit"),),
     )
 
@@ -569,8 +571,8 @@ def test_managed_tunnel_profile_is_rechecked_after_bridge_restart(tmp_path, monk
         generator_calls.append((profile, kwargs))
         return TunnelProfileResult(profile_path, "tunnel-profile")
 
-    monkeypatch.setattr(main_window_module, "generate_tunnel_profile", generate)
-    monkeypatch.setattr(main_window_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
+    monkeypatch.setattr(runtime_module, "generate_tunnel_profile", generate)
+    monkeypatch.setattr(runtime_module, "TunnelSupervisor", lambda **_kwargs: tunnel)
     window = MainWindow(
         config,
         api_client=client,
@@ -1176,8 +1178,94 @@ def _owned_window(
     return window, client, launcher
 
 
+def _patch_monotonic(monkeypatch, clock) -> None:
+    monkeypatch.setattr(main_window_module, "monotonic", clock)
+    monkeypatch.setattr(runtime_module, "monotonic", clock)
+
+
 def _mark_managed_process_exited(monkeypatch) -> None:
     monkeypatch.setattr(lifecycle_actions_module, "get_process_identity", lambda *_a, **_k: None)
+
+
+def test_runtime_owner_is_the_single_source_for_services_state_and_timers() -> None:
+    window, client, launcher = _owned_window()
+    runtime = window._runtime_controller
+
+    assert runtime.api_client is client
+    assert runtime.launcher is launcher
+    assert runtime.codex_probe is window._codex_probe
+    assert runtime.tunnel is window._tunnel
+    assert runtime.timers is not None
+    assert runtime.timers.health_timer is window.health_timer
+    assert runtime.timers.global_stream_retry_timer is window._global_stream_retry_timer
+    assert runtime.timers.selected_stream_retry_timer is window._history_stream_retry_timer
+    assert window.health_timer.parent() is runtime
+    assert window._history_stream_retry_timer.parent() is runtime
+    assert runtime.session.runtime_state == window._runtime_state
+
+    window._runtime_state = "stopped"
+    assert runtime.session.runtime_state == "stopped"
+    runtime.session.runtime_state = "console_started"
+    assert window._runtime_state == "console_started"
+
+    window._control_token = "runtime-token-must-not-appear-in-session-repr"
+    assert "runtime-token-must-not-appear-in-session-repr" not in repr(runtime.session)
+    window.close()
+
+
+def test_runtime_state_notifies_view_workflow_after_controls_and_status() -> None:
+    window, _client, _launcher = _owned_window()
+    runtime = window._runtime_controller
+    callbacks = runtime._view_callbacks
+    assert callbacks is not None
+    calls: list[str] = []
+    runtime._view_callbacks = replace(
+        callbacks,
+        runtime_state_changed=lambda _state, _label: calls.append("runtime label"),
+        sync_composer_ownership=lambda: calls.append("composer"),
+        sync_approval_controls=lambda: calls.append("approval"),
+        present_snapshot=lambda _snapshot: calls.append("controls and status"),
+        notify_workflow_readiness=lambda: calls.append("workflow readiness"),
+    )
+
+    runtime._set_runtime_state("console_started")
+
+    assert calls == [
+        "runtime label",
+        "composer",
+        "approval",
+        "controls and status",
+        "workflow readiness",
+    ]
+    window.close()
+
+
+def test_exit_uses_dynamic_managed_stop_budget_and_extends_active_confirmation(
+    monkeypatch,
+) -> None:
+    now = [500.0]
+    _patch_monotonic(monkeypatch, lambda: now[0])
+    window, client, _launcher = _owned_window()
+    timeout = window._bridge_lifecycle_controller.stop_confirmation_timeout()
+
+    window._begin_exit()
+
+    assert window._exit_shutdown_pending
+    assert window._exit_deadline == now[0] + timeout + 1.0
+    assert client.control_requests == [(window._control_token, "control:shutdown")]
+    client.control_success("control:shutdown")
+    stop_deadline = window._bridge_stop_confirmation.deadline
+    assert stop_deadline == now[0] + timeout
+
+    now[0] = stop_deadline
+    window._on_exit_timeout()
+
+    assert not window._exit_finished
+    assert window._exit_deadline == stop_deadline + 1.0
+    window._bridge_stop_confirmation.cancel()
+    window._finish_exit()
+    assert window._exit_finished
+    window.close()
 
 
 def test_owned_ready_bridge_enables_stop_and_restart_with_process_local_token() -> None:
@@ -1614,7 +1702,7 @@ def test_terminal_stop_failure_does_not_repeat_restart_or_kill_and_accepts_natur
 ) -> None:
     now = [1_000.0]
     alive = [True]
-    monkeypatch.setattr(main_window_module, "monotonic", lambda: now[0])
+    _patch_monotonic(monkeypatch, lambda: now[0])
     window, client, launcher = _owned_window()
     termination_calls: list[int] = []
 
@@ -1675,7 +1763,7 @@ def test_terminal_stop_failure_does_not_repeat_restart_or_kill_and_accepts_natur
 
 def test_late_shutdown_failure_does_not_restart_stop_confirmation(monkeypatch) -> None:
     now = [2_000.0]
-    monkeypatch.setattr(main_window_module, "monotonic", lambda: now[0])
+    _patch_monotonic(monkeypatch, lambda: now[0])
     window, client, _launcher = _owned_window()
 
     window.restart_bridge_button.click()
@@ -1951,7 +2039,7 @@ def test_restart_relaunch_failure_does_not_start_managed_tunnel(monkeypatch) -> 
 
 def test_managed_recovery_waits_for_grace_then_terminates_exact_identity_once(monkeypatch) -> None:
     now = [100.0]
-    monkeypatch.setattr(main_window_module, "monotonic", lambda: now[0])
+    _patch_monotonic(monkeypatch, lambda: now[0])
     window, client, launcher = _owned_window()
     termination_calls: list[tuple[int, dict[str, object]]] = []
 
@@ -1999,7 +2087,7 @@ def test_managed_recovery_waits_for_grace_then_terminates_exact_identity_once(mo
 
 def test_healthy_http_observations_prevent_force_termination(monkeypatch) -> None:
     now = [500.0]
-    monkeypatch.setattr(main_window_module, "monotonic", lambda: now[0])
+    _patch_monotonic(monkeypatch, lambda: now[0])
     window, client, _launcher = _owned_window()
     termination_calls: list[int] = []
     monkeypatch.setattr(
@@ -2025,7 +2113,7 @@ def test_managed_venv_listener_child_is_terminated_only_with_verified_parent_ide
     monkeypatch,
 ) -> None:
     now = [900.0]
-    monkeypatch.setattr(main_window_module, "monotonic", lambda: now[0])
+    _patch_monotonic(monkeypatch, lambda: now[0])
     window, client, launcher = _owned_window()
     child_killed = False
     termination_calls: list[tuple[int, dict[str, object]]] = []
@@ -2107,7 +2195,7 @@ def test_managed_venv_listener_child_is_terminated_only_with_verified_parent_ide
 
 def test_foreign_listener_blocks_kill_and_relaunch(monkeypatch) -> None:
     now = [800.0]
-    monkeypatch.setattr(main_window_module, "monotonic", lambda: now[0])
+    _patch_monotonic(monkeypatch, lambda: now[0])
     window, client, launcher = _owned_window()
     monkeypatch.setattr(
         lifecycle_actions_module,

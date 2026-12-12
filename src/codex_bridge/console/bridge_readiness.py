@@ -30,13 +30,16 @@ class ReadinessLabel(Protocol):
     def setText(self, text: str) -> None: ...
 
 
+ReadinessStatusPort = Callable[[str], None] | ReadinessLabel
+
+
 class BridgeReadinessCoordinator:
     def __init__(
         self,
         timer: ReadinessTimer,
         client: BridgeReadinessClient,
-        bridge_status_label: ReadinessLabel,
-        app_server_status_label: ReadinessLabel,
+        bridge_status_label: ReadinessStatusPort,
+        app_server_status_label: ReadinessStatusPort,
         *,
         is_closing: Callable[[], bool],
         is_launch_in_progress: Callable[[], bool],
@@ -47,8 +50,8 @@ class BridgeReadinessCoordinator:
     ) -> None:
         self._timer = timer
         self._client = client
-        self._bridge_status_label = bridge_status_label
-        self._app_server_status_label = app_server_status_label
+        self._set_bridge_status = bridge_status_label
+        self._set_app_server_status = app_server_status_label
         self._is_closing = is_closing
         self._is_launch_in_progress = is_launch_in_progress
         self._is_launch_process_active = is_launch_process_active or (lambda: None)
@@ -122,12 +125,20 @@ class BridgeReadinessCoordinator:
         app_server = payload.get("app_server")
         self._bridge_ready = bridge in {"ready", "connected"}
         self._app_server_ready = app_server in {"ready", "connected"}
-        self._bridge_status_label.setText(
+        bridge_status = (
             tr("Bridge: connected") if self._bridge_ready else tr("Bridge: disconnected")
         )
-        self._app_server_status_label.setText(
+        app_server_status = (
             tr("App Server: ready") if self._app_server_ready else tr("App Server: failed")
         )
+        if callable(self._set_bridge_status):
+            self._set_bridge_status(bridge_status)
+        else:
+            self._set_bridge_status.setText(bridge_status)
+        if callable(self._set_app_server_status):
+            self._set_app_server_status(app_server_status)
+        else:
+            self._set_app_server_status.setText(app_server_status)
         self._notify_if_ready()
 
     def fail_health(self) -> None:

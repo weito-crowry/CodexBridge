@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Protocol
 
 from PySide6.QtCore import QTimer
 
@@ -34,6 +35,12 @@ class HistoryStreamContext:
     bridge_generation: int = 0
 
 
+class ReconnectTimerPort(Protocol):
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+
 class HistoryStreamCoordinator:
     def __init__(
         self,
@@ -52,6 +59,7 @@ class HistoryStreamCoordinator:
         schedule_turn_usage_snapshot: Callable[[str, str], None],
         sync_approval_controls: Callable[[], None],
         start_stream: Callable[[str, int], None],
+        reconnect_timer: ReconnectTimerPort | None = None,
     ) -> None:
         self._context_provider = context_provider
         self._apply_status_snapshot = apply_status_snapshot
@@ -67,6 +75,7 @@ class HistoryStreamCoordinator:
         self._schedule_turn_usage_snapshot = schedule_turn_usage_snapshot
         self._sync_approval_controls = sync_approval_controls
         self._start_stream = start_stream
+        self._reconnect_timer = reconnect_timer
         self._stream_sync_pending = False
         self._reconnect_scheduled = False
         self._stream_connected = False
@@ -77,6 +86,8 @@ class HistoryStreamCoordinator:
         self._active_bridge_generation: int | None = None
 
     def reset_selection(self, thread_id: str | None) -> None:
+        if self._reconnect_timer is not None:
+            self._reconnect_timer.stop()
         context = self._context_provider()
         self._stream_generation = max(self._stream_generation + 1, context.generation)
         self._active_selection_generation = context.generation
@@ -204,7 +215,15 @@ class HistoryStreamCoordinator:
         self._reconnect_scheduled = True
         self._reconnect_generation = generation
         self._set_stream_status(tr("Stream: reconnecting"))
-        QTimer.singleShot(_RECONNECT_MS, lambda: self.reconnect(generation))
+        if self._reconnect_timer is not None:
+            self._reconnect_timer.start()
+        else:
+            QTimer.singleShot(_RECONNECT_MS, lambda: self.reconnect(generation))
+
+    def on_reconnect_timeout(self) -> None:
+        generation = self._reconnect_generation
+        if generation is not None:
+            self.reconnect(generation)
 
     def reconnect(self, generation: int) -> None:
         if self._reconnect_generation != generation:
