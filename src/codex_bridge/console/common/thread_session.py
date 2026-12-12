@@ -63,11 +63,14 @@ class ThreadSession:
         self,
         threads: Iterable[Mapping[str, object]],
         observe_status: Callable[[Mapping[str, object]], tuple[bool, str | None]],
+        *,
+        preserve_thread_ids: Iterable[str] = (),
     ) -> ThreadSessionSnapshot:
         rows = tuple(threads)
         thread_ids = {
             thread_id for thread in rows if isinstance((thread_id := thread.get("id")), str)
         }
+        thread_ids.update(preserve_thread_ids)
         statuses = {
             thread_id: state
             for thread_id, state in self._thread_turn_statuses.items()

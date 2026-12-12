@@ -28,6 +28,7 @@ from tests.console_main_window_test_support import (
     _application,
     _complete_history_snapshot,
     _config,
+    _history_items,
     _item,
     _thread_item,
     _usage_window,
@@ -866,21 +867,60 @@ def test_main_window_keeps_active_style_and_updates_name_on_thread_refresh() -> 
     window.close()
 
 
-def test_thread_list_removal_clears_selected_session_and_stops_selection_polling() -> None:
+def test_thread_list_removal_preserves_selected_session_status_and_history() -> None:
     _application()
     client = FakeClient()
     window = MainWindow(_config(), api_client=client, tray_available=False)
-    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
-    window.select_thread("thread-a")
-    old_generation = window._selection_generation
+    client.result(
+        "threads",
+        {
+            "threads": [
+                {
+                    "id": "thread-a",
+                    "name": "Alpha",
+                    "runtime_status": {"type": "active", "active_flags": []},
+                }
+            ]
+        },
+    )
+    assert window._thread_turn_statuses["thread-a"] == "in_progress"
+    window.thread_pane.thread_selected.emit("thread-a")
+    generation = window._selection_generation
+    client.result(
+        f"selection:{generation}:turns",
+        {"turns": [{"id": "turn-a", "status": "in_progress"}]},
+    )
+    client.result(f"selection:{generation}:items", _history_items(2))
+    history_entries = list(window._timeline_entries)
+    requests = list(client.requests)
+    streams = list(client.streams)
+    stopped_streams = client.stopped_streams
+    aborted_groups = list(client.aborted_groups)
     assert window._selected_thread_id == "thread-a"
+    assert window.selected_status_timer.isActive()
+    assert history_entries
+    assert window._thread_turn_statuses["thread-a"] == "in_progress"
 
     client.result("threads", {"threads": []})
 
-    assert window._selected_thread_id is None
-    assert window._selection_generation > old_generation
-    assert not window.selected_status_timer.isActive()
+    assert window._selected_thread_id == "thread-a"
+    assert window._selection_generation == generation
+    assert window.selected_status_timer.isActive()
+    assert window._thread_turn_statuses["thread-a"] == "in_progress"
+    assert window._timeline_entries == history_entries
+    assert client.streams == streams
+    assert client.stopped_streams == stopped_streams
+    assert client.aborted_groups == aborted_groups
+    assert client.requests == requests
     assert window.thread_pane.thread_count == 0
+
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    current = window.thread_pane.list_widget.currentItem()
+    assert current is not None
+    assert current.data(0, Qt.ItemDataRole.UserRole) == "thread-a"
+    assert window._selected_thread_id == "thread-a"
+    assert window._selection_generation == generation
+    assert client.requests == requests
     window.close()
 
 

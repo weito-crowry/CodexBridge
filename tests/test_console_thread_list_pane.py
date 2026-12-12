@@ -775,6 +775,32 @@ def test_refresh_does_not_restore_a_thread_after_it_was_removed() -> None:
     assert current is None or current.data(0, Qt.ItemDataRole.UserRole) != "thread-a"
 
 
+def test_session_display_selection_can_be_restored_without_emitting_user_selection() -> None:
+    application = QApplication.instance() or QApplication([])
+    assert application is not None
+    pane = ThreadListPane(notify_on_current_item=True)
+    threads = [{"id": "thread-a", "name": "Alpha"}, {"id": "thread-b", "name": "Beta"}]
+    pane.set_threads(threads)
+    pane.list_widget.setCurrentItem(_thread_item(pane, "thread-a"))
+    selected: list[str] = []
+    pane.thread_selected.connect(selected.append)
+
+    pane.set_threads([threads[1]])
+    assert not pane.restore_selected_thread("thread-a")
+    assert pane.list_widget.currentItem() is None
+    assert selected == []
+
+    pane.filter_edit.setText("Alpha")
+    pane.set_threads(threads)
+    assert pane.restore_selected_thread("thread-a")
+
+    current = pane.list_widget.currentItem()
+    assert current is not None
+    assert current.data(0, Qt.ItemDataRole.UserRole) == "thread-a"
+    assert pane.filter_edit.text() == "Alpha"
+    assert selected == []
+
+
 def test_threads_are_grouped_by_normalized_cwd_in_first_seen_order(tmp_path) -> None:
     application = QApplication.instance() or QApplication([])
     assert application is not None

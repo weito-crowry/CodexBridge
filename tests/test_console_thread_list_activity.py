@@ -119,24 +119,45 @@ def test_invalid_thread_list_does_not_render_as_success() -> None:
     assert not harness.coordinator.apply_thread_list({"threads": "not-a-list"})
     assert harness.rendered == []
     assert harness.session.thread_turn_statuses == {}
+    assert harness.coordinator.load_state.last_request_failed
 
 
-def test_missing_selection_is_cleared_even_if_external_candidate_remains() -> None:
+def test_malformed_thread_row_preserves_last_successful_snapshot() -> None:
     harness = CoordinatorHarness()
-    harness.session.select_thread("gone")
-
-    harness.coordinator.apply_thread_list({"threads": [], "external_threads": []})
-
-    assert harness.session.selected_thread_id is None
-    assert harness.session.selection_generation == 2
-
-    harness.session.select_thread("external")
-    harness.coordinator.apply_external_running_threads(
-        {"external": {"id": "external", "cwd": "C:/work"}}
+    assert harness.coordinator.apply_thread_list(
+        {"threads": [{"id": "server-thread", "name": "Observed"}]}
     )
+
+    assert not harness.coordinator.apply_thread_list({"threads": [{"id": "partial"}, None]})
+
+    assert harness.coordinator.load_state.has_successful_snapshot
+    assert harness.coordinator.load_state.last_request_failed
+    assert len(harness.rendered) == 1
+    assert [row.get("id") for row in harness.rendered[0].threads] == ["server-thread"]
+
+
+def test_list_and_external_candidate_changes_do_not_clear_selection_or_observed_status() -> None:
+    harness = CoordinatorHarness()
+    harness.session.select_thread("external")
+    harness.session.update_thread_activity("external", "needs_approval")
+    harness.coordinator.apply_external_running_threads(
+        {"external": {"id": "external", "cwd": "C:/work", "name": "External"}}
+    )
+    generation = harness.session.selection_generation
+
     harness.coordinator.apply_thread_list({"threads": []})
-    assert harness.session.selected_thread_id is None
-    assert "external" in harness.coordinator.external_running_threads
+    assert harness.session.selected_thread_id == "external"
+    assert harness.session.selection_generation == generation
+    assert harness.session.thread_turn_statuses["external"] == "needs_approval"
+    assert harness.coordinator.has_display_thread("external")
+
+    harness.coordinator.apply_external_running_threads({})
+
+    assert harness.session.selected_thread_id == "external"
+    assert harness.session.selection_generation == generation
+    assert harness.session.thread_turn_statuses["external"] == "needs_approval"
+    assert not harness.coordinator.has_display_thread("external")
+    assert "external" not in harness.coordinator.external_running_threads
 
 
 def test_hidden_thread_list_defers_render_until_the_thread_page_is_shown() -> None:

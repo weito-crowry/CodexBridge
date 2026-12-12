@@ -19,6 +19,13 @@ class ThreadListProjection:
     project_names: Mapping[str, str]
 
 
+@dataclass(frozen=True, slots=True)
+class ThreadListLoadState:
+    has_successful_snapshot: bool
+    request_pending: bool
+    last_request_failed: bool
+
+
 def validate_external_running_threads(payload: object) -> dict[str, dict[str, object]]:
     if not isinstance(payload, Mapping):
         return {}
@@ -53,7 +60,6 @@ class ThreadListActivityCoordinator:
         read_project_names: Callable[[], Mapping[str, str]],
         can_render_thread_list: Callable[[], bool] = lambda: True,
         retry_count_changed: Callable[[int], None] = lambda _count: None,
-        on_selection_missing: Callable[[str], None] | None = None,
     ) -> None:
         self._api_client = api_client
         self._session = session
@@ -70,12 +76,14 @@ class ThreadListActivityCoordinator:
         self._read_project_names = read_project_names
         self._can_render_thread_list = can_render_thread_list
         self._retry_count_changed = retry_count_changed
-        self._on_selection_missing = on_selection_missing
         self._threads: tuple[dict[str, object], ...] = ()
         self._external_running_threads: dict[str, dict[str, object]] = {}
         self._external_view_dirty = False
         self._retry_count = 0
         self._global_stream_active = False
+        self._has_thread_snapshot = False
+        self._thread_request_pending = False
+        self._thread_list_failed = False
 
     @property
     def retry_count(self) -> int:
@@ -90,28 +98,52 @@ class ThreadListActivityCoordinator:
             }
         )
 
+    @property
+    def load_state(self) -> ThreadListLoadState:
+        return ThreadListLoadState(
+            has_successful_snapshot=self._has_thread_snapshot,
+            request_pending=self._thread_request_pending,
+            last_request_failed=self._thread_list_failed,
+        )
+
+    def has_display_thread(self, thread_id: str) -> bool:
+        return any(row.get("id") == thread_id for row in self._threads) or (
+            thread_id in self._external_running_threads
+        )
+
     def request_threads(self) -> bool:
         if self._is_closing():
             return False
         get_json = getattr(self._api_client, "get_json", None)
         if not callable(get_json):
             return False
-        return bool(
+        requested = bool(
             get_json(
                 "/ui-api/threads",
                 key="threads",
                 query={"limit": _THREAD_LIST_LIMIT},
             )
         )
+        if requested:
+            self._thread_request_pending = True
+        return requested
+
+    def mark_thread_list_failed(self) -> bool:
+        if self._is_closing():
+            return False
+        self._thread_request_pending = False
+        self._thread_list_failed = True
+        return True
 
     def apply_thread_list(self, payload: object) -> bool:
-        if self._is_closing() or not isinstance(payload, Mapping):
+        if self._is_closing():
             return False
-        rows = payload.get("threads")
-        if not isinstance(rows, list):
+        rows = payload.get("threads") if isinstance(payload, Mapping) else None
+        if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
+            self.mark_thread_list_failed()
             return False
-        self._threads = tuple(dict(row) for row in rows if isinstance(row, Mapping))
-        external_rows = payload.get("external_threads")
+        self._threads = tuple(dict(row) for row in rows)
+        external_rows = payload.get("external_threads") if isinstance(payload, Mapping) else None
         if isinstance(external_rows, list):
             indexed = {
                 row["id"]: row
@@ -120,15 +152,18 @@ class ThreadListActivityCoordinator:
             }
             self._replace_external_running_threads(validate_external_running_threads(indexed))
 
-        snapshot = self._session.merge_thread_list_statuses(
-            self._threads, self._observe_thread_status
+        preserved_thread_ids = set(self._external_running_threads)
+        selected_thread_id = self._session.selected_thread_id
+        if selected_thread_id is not None:
+            preserved_thread_ids.add(selected_thread_id)
+        self._session.merge_thread_list_statuses(
+            self._threads,
+            self._observe_thread_status,
+            preserve_thread_ids=preserved_thread_ids,
         )
-        selected_thread_id = snapshot.selected_thread_id
-        if selected_thread_id is not None and not self._contains_thread(selected_thread_id):
-            if self._on_selection_missing is None:
-                self._session.select_thread(None)
-            else:
-                self._on_selection_missing(selected_thread_id)
+        self._has_thread_snapshot = True
+        self._thread_request_pending = False
+        self._thread_list_failed = False
         self.render_current_thread_list()
         return True
 
@@ -228,6 +263,3 @@ class ThreadListActivityCoordinator:
         if callable(stop):
             stop()
         self._global_stream_active = False
-
-    def _contains_thread(self, thread_id: str) -> bool:
-        return any(row.get("id") == thread_id for row in self._threads)

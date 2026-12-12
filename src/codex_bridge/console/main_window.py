@@ -522,7 +522,6 @@ class MainWindow(QMainWindow):
             observe_thread_status=_runtime_thread_status_observation,
             read_project_names=lambda: read_local_project_names(),
             retry_count_changed=lambda count: setattr(self, "_global_stream_retries", count),
-            on_selection_missing=lambda _thread_id: self._thread_interactions.select_thread(None),
         )
         if enable_external_thread_monitor and self._external_thread_monitor is None:
             self._external_thread_monitor = ExternalThreadMonitor(
@@ -1706,6 +1705,7 @@ class MainWindow(QMainWindow):
         normalized = {thread_id: dict(thread) for thread_id, thread in threads.items()}
         self._external_running_threads = normalized
         self.thread_pane.set_external_running_threads(normalized)
+        self.thread_pane.restore_selected_thread(self._thread_session.selected_thread_id)
 
     def _render_thread_list_projection(self, projection: ThreadListProjection) -> None:
         threads = [dict(thread) for thread in projection.threads]
@@ -1714,6 +1714,7 @@ class MainWindow(QMainWindow):
             thread_statuses=projection.session.thread_turn_statuses,
             project_names=projection.project_names,
         )
+        self.thread_pane.restore_selected_thread(projection.session.selected_thread_id)
         if not threads and self.thread_pane.thread_count == 0:
             self.thread_pane.set_empty_state(tr("No threads found."))
         self._sync_empty_state()

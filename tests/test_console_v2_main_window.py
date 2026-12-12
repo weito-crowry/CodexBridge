@@ -161,6 +161,7 @@ def test_v2_shell_switches_placeholders_refreshes_only_runtime_and_shows_observe
     assert not runtime.timers.external_thread_timer.isActive()
     assert not runtime.timers.selected_status_timer.isActive()
     assert "Connected" not in window.connection_status_label.text()
+    assert window.thread_load_status_label.text() == "Loading thread list…"
 
     client.result("health:0", {"status": "ok"})
     client.result("bridge-status:0", {"bridge": "ready", "app_server": "ready"})
@@ -424,28 +425,35 @@ def test_v2_thread_list_selection_filter_status_and_mode_switch_are_session_scop
     )
     window.thread_pane.filter_edit.setText("Alpha")
     window.thread_pane.list_widget.setCurrentItem(_thread_item(window, "thread-a"))
+    selection_generation = window.thread_session.selection_generation
 
     assert window.thread_session.selected_thread_id == "thread-a"
     assert window.thread_title_label.text() == "Alpha"
     assert window.thread_status_label.text() == "Running"
+    assert not window.thread_presence_label.isVisible()
 
     client.result(
         "threads",
         {
             "threads": [
+                {"id": "thread-b", "name": "Beta", "cwd": "C:/work/beta"},
+            ],
+            "external_threads": [
                 {
                     "id": "thread-a",
                     "name": "Alpha",
                     "cwd": "C:/work/alpha",
-                    "runtime_status": {"type": "active", "active_flags": []},
-                },
-                {"id": "thread-b", "name": "Beta", "cwd": "C:/work/beta"},
-            ]
+                    "originator": "other-client",
+                }
+            ],
         },
     )
     assert window.thread_session.selected_thread_id == "thread-a"
     assert window.thread_title_label.text() == "Alpha"
     assert window.thread_status_label.text() == "Running"
+    assert window.thread_session.selection_generation == selection_generation
+    assert window.thread_list_activity.has_display_thread("thread-a")
+    assert not window.thread_presence_label.isVisible()
     assert [key for key, _, _ in client.requests] == [
         "health:0",
         "bridge-status:0",
@@ -460,10 +468,104 @@ def test_v2_thread_list_selection_filter_status_and_mode_switch_are_session_scop
     assert window.thread_session.selected_thread_id == "thread-a"
     assert window.thread_title_label.text() == "Alpha"
 
-    client.result("threads", {"threads": [{"id": "thread-b", "name": "Beta"}]})
-    assert window.thread_session.selected_thread_id is None
-    assert window.thread_title_label.text() == "No thread selected."
-    assert window.thread_status_label.text() == "Unknown"
+    client.global_activity(1, {"type": "external_threads", "threads": {}})
+    assert window.thread_session.selected_thread_id == "thread-a"
+    assert window.thread_session.selection_generation == selection_generation
+    assert window.thread_title_label.text() == "Alpha"
+    assert window.thread_status_label.text() == "Running"
+    assert window.thread_presence_label.isVisible()
+    assert window.thread_presence_label.text() == "Not in thread list"
+    assert window.thread_pane.list_widget.currentItem() is None
+
+    window.workflow_button.click()
+    window.thread_button.click()
+    assert window.thread_pane.filter_edit.text() == "Alpha"
+    assert window.thread_session.selected_thread_id == "thread-a"
+    assert window.thread_title_label.text() == "Alpha"
+    assert window.thread_presence_label.isVisible()
+
+    client.result(
+        "threads",
+        {
+            "threads": [
+                {"id": "thread-a", "name": "Alpha", "cwd": "C:/work/alpha"},
+                {"id": "thread-b", "name": "Beta", "cwd": "C:/work/beta"},
+            ],
+            "external_threads": [],
+        },
+    )
+    current = window.thread_pane.list_widget.currentItem()
+    assert current is not None
+    assert current.data(0, Qt.ItemDataRole.UserRole) == "thread-a"
+    assert window.thread_session.selected_thread_id == "thread-a"
+    assert window.thread_session.selection_generation == selection_generation
+    assert window.thread_title_label.text() == "Alpha"
+    assert not window.thread_presence_label.isVisible()
+    assert [key for key, _, _ in client.requests] == [
+        "health:0",
+        "bridge-status:0",
+        "threads",
+    ]
+
+    window.thread_pane.filter_edit.clear()
+    window.thread_pane.list_widget.setCurrentItem(_thread_item(window, "thread-b"))
+    assert window.thread_session.selected_thread_id == "thread-b"
+    assert window.thread_session.selection_generation == selection_generation + 1
+
+
+def test_v2_thread_list_error_state_survives_hidden_mode_and_success_clears_it(
+    v2_shell_factory,
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+
+    assert window.thread_load_status_label.text() == "Loading thread list…"
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    assert window.thread_list_activity.load_state.has_successful_snapshot
+    assert not window.thread_load_status_label.isVisible()
+
+    window.workflow_button.click()
+    client.failure("threads", "temporary network failure")
+    assert window.thread_list_activity.load_state.last_request_failed
+    assert window.thread_pane.thread_count == 1
+
+    window.thread_button.click()
+    assert window.thread_load_status_label.isVisible()
+    assert window.thread_load_status_label.text() == (
+        "Could not refresh thread list. Showing the last successful list."
+    )
+    assert window.thread_pane.thread_count == 1
+    assert window.thread_pane.thread_name("thread-a") == "Alpha"
+
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    assert not window.thread_list_activity.load_state.last_request_failed
+    assert not window.thread_load_status_label.isVisible()
+    assert window.thread_pane.thread_count == 1
+
+
+def test_v2_invalid_initial_thread_list_is_not_shown_as_empty_success(
+    v2_shell_factory,
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+
+    client.result("threads", {"threads": [None]})
+
+    assert not window.thread_list_activity.load_state.has_successful_snapshot
+    assert window.thread_list_activity.load_state.last_request_failed
+    assert window.thread_load_status_label.text() == "Could not load thread list."
+    assert window.thread_pane.thread_count == 0
+
+
+def test_v2_ignores_thread_list_failure_after_runtime_closing(v2_shell_factory) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    state_before = window.thread_list_activity.load_state
+    runtime.request_sigint()
+    runtime._on_signal_tick()
+
+    client.failure("threads", "late failure")
+
+    assert window.thread_list_activity.load_state == state_before
 
 
 def test_v2_thread_context_actions_keep_local_actions_and_disable_later_operations(

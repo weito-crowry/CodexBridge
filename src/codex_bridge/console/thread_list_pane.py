@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Collection, Mapping, Sequence
+from typing import cast
 
 from PySide6.QtCore import QDir, QPoint, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
@@ -173,6 +174,49 @@ class ThreadListPane(QWidget):
         ):
             self._selected_thread_id = None
         self._render()
+
+    def restore_selected_thread(self, thread_id: str | None) -> bool:
+        selected_id = (
+            thread_id
+            if isinstance(thread_id, str) and self._thread_for_id(thread_id) is not None
+            else None
+        )
+        self._selected_thread_id = selected_id
+        item = self._tree_item_for_thread(selected_id) if selected_id is not None else None
+        if item is self.list_widget.currentItem():
+            return selected_id is not None
+
+        scroll = self.list_widget.verticalScrollBar().value()
+        was_rendering = self._rendering
+        self._rendering = True
+        try:
+            self.list_widget.setCurrentItem(cast(QTreeWidgetItem, item))
+            self.list_widget.verticalScrollBar().setValue(scroll)
+        finally:
+            self._rendering = was_rendering
+        return selected_id is not None
+
+    def _tree_item_for_thread(self, thread_id: str) -> QTreeWidgetItem | None:
+        def visit(item: QTreeWidgetItem) -> QTreeWidgetItem | None:
+            for index in range(item.childCount()):
+                child = item.child(index)
+                if child is None:
+                    continue
+                if child.data(0, Qt.ItemDataRole.UserRole) == thread_id:
+                    return child
+                nested = visit(child)
+                if nested is not None:
+                    return nested
+            return None
+
+        for index in range(self.list_widget.topLevelItemCount()):
+            top_level_item = self.list_widget.topLevelItem(index)
+            if top_level_item is None:
+                continue
+            found = visit(top_level_item)
+            if found is not None:
+                return found
+        return None
 
     def _rebuild_threads(self) -> None:
         combined: list[dict[str, object]] = []

@@ -106,6 +106,8 @@ class MainWindow(QMainWindow):
         self._thread_session = ThreadSession()
         self._global_stream_generation = 1
         self._global_stream_retries = 0
+        self._last_selected_thread_name_id: str | None = None
+        self._last_selected_thread_name = ""
         self._navigation_width = _DEFAULT_NAVIGATION_WIDTH
         self._navigation_collapsed = False
         application = QApplication.instance()
@@ -179,7 +181,7 @@ class MainWindow(QMainWindow):
         self._runtime_controller.codex_probe.start()
         self._request_health()
         self._timers.thread_timer.start()
-        self._thread_list_activity.request_threads()
+        self._request_threads()
         self._thread_list_activity.start_global_stream()
 
     @property
@@ -225,6 +227,14 @@ class MainWindow(QMainWindow):
     @property
     def thread_status_label(self) -> QLabel:
         return self._thread_status_label
+
+    @property
+    def thread_presence_label(self) -> QLabel:
+        return self._thread_presence_label
+
+    @property
+    def thread_load_status_label(self) -> QLabel:
+        return self._thread_load_status_label
 
     @property
     def thread_session(self) -> ThreadSession:
@@ -326,7 +336,12 @@ class MainWindow(QMainWindow):
         )
         self._thread_status_label = QLabel(tr("Unknown"), self._thread_page)
         self._thread_status_label.setObjectName("v2ThreadStatus")
+        self._thread_presence_label = QLabel(self._thread_page)
+        self._thread_presence_label.setObjectName("v2ThreadPresence")
+        self._thread_presence_label.setAccessibleName(tr("Thread presence"))
+        self._thread_presence_label.hide()
         thread_heading.addWidget(self._thread_title_label, 1)
+        thread_heading.addWidget(self._thread_presence_label)
         thread_heading.addWidget(self._thread_status_label)
         thread_layout.addLayout(thread_heading)
         self._thread_conversation_placeholder = QLabel(
@@ -525,13 +540,14 @@ class MainWindow(QMainWindow):
         self._request_threads()
 
     def _request_threads(self) -> None:
-        self._thread_list_activity.request_threads()
+        if self._thread_list_activity.request_threads():
+            self._render_thread_list_load_status()
 
     def _apply_api_result(self, key: str, payload: object) -> None:
         if self._runtime_binding.apply_result(key, payload):
             return
         if key == "threads" and not self._thread_list_activity.apply_thread_list(payload):
-            self._set_thread_list_error()
+            self._render_thread_list_load_status()
 
     def _apply_api_error(self, key: str, message: str) -> None:
         if self._runtime_binding.apply_error(key, message):
@@ -540,29 +556,63 @@ class MainWindow(QMainWindow):
             self._set_thread_list_error()
 
     def _set_thread_list_error(self) -> None:
-        if self._page_stack.currentIndex() != 0:
+        if not self._thread_list_activity.mark_thread_list_failed():
             return
-        self._thread_load_status_label.setText(tr("Thread list could not be refreshed."))
-        self._thread_load_status_label.show()
+        self._render_thread_list_load_status()
+
+    def _render_thread_list_load_status(self) -> None:
+        if self._runtime_controller._closing:
+            return
+        state = self._thread_list_activity.load_state
+        if state.last_request_failed:
+            message = (
+                tr("Could not refresh thread list. Showing the last successful list.")
+                if state.has_successful_snapshot
+                else tr("Could not load thread list.")
+            )
+        elif state.request_pending:
+            message = (
+                tr("Refreshing thread list…")
+                if state.has_successful_snapshot
+                else tr("Loading thread list…")
+            )
+        elif not state.has_successful_snapshot:
+            message = tr("Thread list has not been loaded.")
+        else:
+            message = ""
+        self._thread_load_status_label.setText(message)
+        self._thread_load_status_label.setVisible(bool(message))
 
     @staticmethod
     def _observe_thread_status(thread: Mapping[str, object]) -> tuple[bool, str | None]:
         return observe_runtime_thread_status(thread)
 
     def _render_thread_list_projection(self, projection: ThreadListProjection) -> None:
+        self._remember_selected_thread_name(projection.session.selected_thread_id)
         threads = [dict(thread) for thread in projection.threads]
         self._thread_pane.set_threads(
             threads,
             thread_statuses=projection.session.thread_turn_statuses,
             project_names=projection.project_names,
         )
-        if not threads and self._thread_pane.thread_count == 0:
+        self._thread_pane.restore_selected_thread(projection.session.selected_thread_id)
+        if (
+            self._thread_list_activity.load_state.has_successful_snapshot
+            and not threads
+            and self._thread_pane.thread_count == 0
+        ):
             self._thread_pane.set_empty_state(tr("No threads found."))
-        self._thread_load_status_label.hide()
+        self._remember_selected_thread_name(projection.session.selected_thread_id)
+        self._render_thread_list_load_status()
         self._present_selected_thread()
 
     def _render_external_running_threads(self, threads: Mapping[str, Mapping[str, object]]) -> None:
+        selected_thread_id = self._thread_session.selected_thread_id
+        self._remember_selected_thread_name(selected_thread_id)
         self._thread_pane.set_external_running_threads(threads)
+        self._thread_pane.restore_selected_thread(selected_thread_id)
+        self._remember_selected_thread_name(selected_thread_id)
+        self._present_selected_thread()
 
     def _on_thread_selected(self, thread_id: str) -> None:
         if self._thread_session.selected_thread_id != thread_id:
@@ -582,9 +632,22 @@ class MainWindow(QMainWindow):
         if thread_id is None:
             self._thread_title_label.setText(tr("No thread selected."))
             self._thread_status_label.setText(tr("Unknown"))
+            self._thread_presence_label.clear()
+            self._thread_presence_label.hide()
             return
-        name = self._thread_pane.thread_name(thread_id)
+        self._remember_selected_thread_name(thread_id)
+        name = (
+            self._last_selected_thread_name
+            if self._last_selected_thread_name_id == thread_id
+            else ""
+        )
         self._thread_title_label.setText(name or thread_id)
+        if self._thread_list_activity.has_display_thread(thread_id):
+            self._thread_presence_label.clear()
+            self._thread_presence_label.hide()
+        else:
+            self._thread_presence_label.setText(tr("Not in thread list"))
+            self._thread_presence_label.show()
         status = self._thread_session.snapshot().thread_turn_statuses.get(thread_id)
         status_label = {
             "in_progress": tr("Running"),
@@ -594,6 +657,14 @@ class MainWindow(QMainWindow):
             "waiting": tr("Waiting"),
         }.get(status or "", tr("Unknown"))
         self._thread_status_label.setText(status_label)
+
+    def _remember_selected_thread_name(self, thread_id: str | None) -> None:
+        if thread_id is None:
+            return
+        name = self._thread_pane.thread_name(thread_id)
+        if name.strip():
+            self._last_selected_thread_name_id = thread_id
+            self._last_selected_thread_name = name
 
     def _apply_global_activity(self, generation: int, payload: object) -> None:
         self._thread_list_activity.apply_global_activity(generation, payload)
