@@ -15,6 +15,7 @@ APPROVAL_METHODS = frozenset(
 )
 APPROVAL_DECISIONS = frozenset({"accept", "acceptForSession", "decline", "cancel"})
 _MAX_STALE_APPROVAL_REQUESTS = 32
+_MAX_RESOLVED_APPROVAL_REQUESTS = 32
 
 
 @dataclass(frozen=True)
@@ -83,9 +84,10 @@ class ApprovalController:
 
     def __init__(self) -> None:
         self._state = ApprovalState()
-        self._selected_identity: tuple[object, ...] | None = None
+        self._selected_request_identity: tuple[object, ...] | None = None
         self._inflight: ApprovalRequestContext | None = None
         self._stale_inflight: OrderedDict[str, ApprovalRequestContext] = OrderedDict()
+        self._resolved_requests: OrderedDict[tuple[object, ...], str] = OrderedDict()
         self._feedback = ""
         self._resolved = False
         self._compat_busy = False
@@ -95,8 +97,8 @@ class ApprovalController:
     def state(self) -> ApprovalState:
         busy = (
             self._compat_busy
-            or self._matches_inflight(self._selected_identity)
-            or self._matches_stale(self._selected_identity)
+            or self._matches_inflight(self._selected_request_identity)
+            or self._matches_stale(self._selected_request_identity)
         )
         feedback = self._feedback
         has_global_busy = self._inflight is not None
@@ -146,6 +148,16 @@ class ApprovalController:
         ):
             return False
 
+        if bridge_generation != self._state.bridge_generation:
+            self._resolved_requests = OrderedDict(
+                (identity, message)
+                for identity, message in self._resolved_requests.items()
+                if identity[0] == bridge_generation
+            )
+            if self._inflight is not None and self._inflight.bridge_generation != bridge_generation:
+                self._remember_stale(self._inflight)
+                self._inflight = None
+
         state = snapshot.get("state")
         state_name = state if isinstance(state, str) else ""
         pending_value = snapshot.get("pending_request")
@@ -185,21 +197,33 @@ class ApprovalController:
         has_approval = (
             waiting_for_approval and method in APPROVAL_METHODS and request_id is not None
         )
-        identity: tuple[object, ...] | None = None
-        if has_approval:
-            identity = (
-                request_id,
-                method,
-                pending_thread,
-                turn_id,
-                selection_generation,
-                bridge_generation,
+        request_identity: tuple[object, ...] | None = None
+        if (
+            has_approval
+            and request_id is not None
+            and method is not None
+            and pending_thread is not None
+        ):
+            request_identity = self._request_identity(
+                request_id=request_id,
+                method=method,
+                thread_id=pending_thread,
+                turn_id=turn_id,
+                bridge_generation=bridge_generation,
             )
-        if identity != self._selected_identity:
+        cached_feedback = (
+            self._resolved_requests.get(request_identity) if request_identity is not None else None
+        )
+        if request_identity != self._selected_request_identity:
             self._feedback = ""
-            self._resolved = False
             self._compat_busy = False
-        self._selected_identity = identity
+            self._resolved = cached_feedback is not None
+            if cached_feedback is not None:
+                self._feedback = cached_feedback
+        elif cached_feedback is not None:
+            self._resolved = True
+            self._feedback = cached_feedback
+        self._selected_request_identity = request_identity
         self._state = ApprovalState(
             waiting_for_approval=waiting_for_approval,
             waiting_for_input=waiting_for_input,
@@ -220,7 +244,7 @@ class ApprovalController:
         if release_inflight and self._inflight is not None:
             self._remember_stale(self._inflight)
             self._inflight = None
-        self._selected_identity = None
+        self._selected_request_identity = None
         self._feedback = ""
         self._resolved = False
         self._compat_busy = False
@@ -245,7 +269,10 @@ class ApprovalController:
     def mark_resolved(self, message: str | None = None) -> None:
         self._resolved = True
         self._compat_busy = False
-        self._feedback = message or tr("Approval resolved. Refreshing status…")
+        resolved_message = message or tr("Approval resolved. Refreshing status…")
+        self._feedback = resolved_message
+        if self._selected_request_identity is not None:
+            self._remember_resolved(self._selected_request_identity, resolved_message)
 
     def begin_request(
         self,
@@ -261,7 +288,7 @@ class ApprovalController:
         current = self._state
         if (
             self._inflight is not None
-            or self._matches_stale(self._selected_identity)
+            or self._matches_stale(self._selected_request_identity)
             or closing
             or not control_available
             or not current.control_available
@@ -322,31 +349,33 @@ class ApprovalController:
         self._compat_busy = False
         conflict = "already resolved" in message.casefold()
         refresh_status = success or conflict
+        request_identity = self._request_identity(
+            request_id=context.request_id,
+            method=context.method,
+            thread_id=context.thread_id,
+            turn_id=context.turn_id,
+            bridge_generation=context.bridge_generation,
+        )
         target_is_current = (
             not closing
-            and self._selected_identity
-            == (
-                context.request_id,
-                context.method,
-                context.thread_id,
-                context.turn_id,
-                context.selection_generation,
-                context.bridge_generation,
-            )
+            and self._selected_request_identity == request_identity
             and selected_thread_id == context.thread_id
-            and selection_generation == context.selection_generation
+            and selection_generation == self._state.selection_generation
             and bridge_generation == context.bridge_generation
         )
-        if target_is_current and not self._resolved:
-            if success:
+        if success or conflict:
+            resolved_message = (
+                tr("Approval sent. Refreshing status…")
+                if success
+                else tr("Approval already resolved. Refreshing status…")
+            )
+            self._remember_resolved(request_identity, resolved_message)
+            if target_is_current and not self._resolved:
                 self._resolved = True
-                self._feedback = tr("Approval sent. Refreshing status…")
-            elif conflict:
-                self._resolved = True
-                self._feedback = tr("Approval already resolved. Refreshing status…")
-            else:
-                self._resolved = False
-                self._feedback = tr("Approval request failed")
+                self._feedback = resolved_message
+        elif target_is_current and not self._resolved:
+            self._resolved = False
+            self._feedback = tr("Approval request failed")
         return ApprovalCompletion(True, refresh_status)
 
     def observe_resolved_activity(self, activity: Mapping[str, object]) -> bool:
@@ -377,13 +406,12 @@ class ApprovalController:
             identity is not None
             and context is not None
             and identity
-            == (
-                context.request_id,
-                context.method,
-                context.thread_id,
-                context.turn_id,
-                context.selection_generation,
-                context.bridge_generation,
+            == self._request_identity(
+                request_id=context.request_id,
+                method=context.method,
+                thread_id=context.thread_id,
+                turn_id=context.turn_id,
+                bridge_generation=context.bridge_generation,
             )
         )
 
@@ -392,16 +420,32 @@ class ApprovalController:
             return False
         return any(
             identity
-            == (
-                context.request_id,
-                context.method,
-                context.thread_id,
-                context.turn_id,
-                context.selection_generation,
-                context.bridge_generation,
+            == self._request_identity(
+                request_id=context.request_id,
+                method=context.method,
+                thread_id=context.thread_id,
+                turn_id=context.turn_id,
+                bridge_generation=context.bridge_generation,
             )
             for context in self._stale_inflight.values()
         )
+
+    @staticmethod
+    def _request_identity(
+        *,
+        request_id: int | str,
+        method: str,
+        thread_id: str,
+        turn_id: str | None,
+        bridge_generation: int,
+    ) -> tuple[object, ...]:
+        return (bridge_generation, thread_id, method, request_id, turn_id)
+
+    def _remember_resolved(self, identity: tuple[object, ...], message: str) -> None:
+        self._resolved_requests[identity] = message
+        self._resolved_requests.move_to_end(identity)
+        while len(self._resolved_requests) > _MAX_RESOLVED_APPROVAL_REQUESTS:
+            self._resolved_requests.popitem(last=False)
 
     def _remember_stale(self, context: ApprovalRequestContext) -> None:
         self._stale_inflight[context.key] = context

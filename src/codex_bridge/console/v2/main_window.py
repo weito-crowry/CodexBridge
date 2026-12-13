@@ -1098,7 +1098,7 @@ class MainWindow(QMainWindow):
         if self._runtime_controller._closing:
             return
         self._composer_controller.sync_bridge_ownership()
-        self._clear_selected_activity()
+        self._clear_selected_activity(release_inflight=True)
         self._history_requests.reset()
         self._history_stream.reset_selection(self._thread_session.selected_thread_id)
         self._timers.selected_stream_retry_timer.stop()
@@ -1120,11 +1120,11 @@ class MainWindow(QMainWindow):
         self._thread_context_label.clear()
         self._thread_context_label.hide()
 
-    def _clear_selected_activity(self) -> None:
+    def _clear_selected_activity(self, *, release_inflight: bool = False) -> None:
         self._selected_status_usable = False
         self._latest_activity_snapshot = None
         self._activity_pane.set_empty_state(
-            tr("Select a thread to view history."), release_inflight=True
+            tr("Select a thread to view history."), release_inflight=release_inflight
         )
         self._sync_approval_controls()
 

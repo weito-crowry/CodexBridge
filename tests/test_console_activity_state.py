@@ -450,7 +450,7 @@ def test_unresolved_approval_failure_allows_retry() -> None:
     assert retry is not None
 
 
-def test_clearing_old_approval_releases_inflight_for_new_selection() -> None:
+def test_clearing_selected_activity_keeps_inflight_until_ack() -> None:
     controller = ApprovalController()
     old_snapshot = {
         "thread_id": "thread-old",
@@ -472,7 +472,7 @@ def test_clearing_old_approval_releases_inflight_for_new_selection() -> None:
     old_request = controller.begin_request("approval-old", "accept", **old_context)
     assert old_request is not None
 
-    controller.clear_pending(release_inflight=True)
+    controller.clear_pending()
     new_snapshot = {
         "thread_id": "thread-new",
         "state": "needs_approval",
@@ -490,10 +490,10 @@ def test_clearing_old_approval_releases_inflight_for_new_selection() -> None:
         "control_available": True,
     }
     assert controller.apply_snapshot(new_snapshot, **new_context)
-    new_request = controller.begin_request("approval-new", "decline", **new_context)
+    assert controller.state.global_busy
+    assert controller.begin_request("approval-new", "decline", **new_context) is None
+    assert controller.in_flight == old_request
 
-    assert new_request is not None
-    assert new_request.key != old_request.key
     completion = controller.complete_request(
         old_request.key,
         success=True,
@@ -503,6 +503,9 @@ def test_clearing_old_approval_releases_inflight_for_new_selection() -> None:
     )
     assert completion.matched
     assert completion.refresh_status
-    assert controller.in_flight == new_request
+    assert controller.in_flight is None
     assert controller.state.request_id == "approval-new"
     assert not controller.state.resolved
+    new_request = controller.begin_request("approval-new", "decline", **new_context)
+    assert new_request is not None
+    assert new_request.key != old_request.key

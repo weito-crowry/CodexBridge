@@ -2393,13 +2393,15 @@ def _v2_pending_status(
     state: str = "needs_approval",
     method: str = "item/permissions/requestApproval",
     request_id: int | str = "approval-1",
+    thread_id: str = "thread-a",
+    turn_id: str = "turn-live",
     include_activity: bool = True,
 ) -> dict[str, object]:
     pending: dict[str, object] = {
         "request_id": request_id,
         "method": method,
-        "thread_id": "thread-a",
-        "turn_id": "turn-live",
+        "thread_id": thread_id,
+        "turn_id": turn_id,
         "item_id": "item-pending",
         "summary": "Need repository access",
         "permission": {
@@ -2417,8 +2419,8 @@ def _v2_pending_status(
             [
                 {
                     "activity_id": "command-start",
-                    "thread_id": "thread-a",
-                    "turn_id": "turn-live",
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
                     "item_id": "item-command",
                     "type": "command_started",
                     "status": "in_progress",
@@ -2427,8 +2429,8 @@ def _v2_pending_status(
                 },
                 {
                     "activity_id": "command-output",
-                    "thread_id": "thread-a",
-                    "turn_id": "turn-live",
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
                     "item_id": "item-command",
                     "type": "command_output",
                     "status": "in_progress",
@@ -2437,8 +2439,8 @@ def _v2_pending_status(
                 },
                 {
                     "activity_id": "activity-message",
-                    "thread_id": "thread-a",
-                    "turn_id": "turn-live",
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
                     "type": "agent_message",
                     "status": "completed",
                     "summary": "Build is waiting for access.",
@@ -2447,7 +2449,7 @@ def _v2_pending_status(
             ]
         )
     return {
-        "thread_id": "thread-a",
+        "thread_id": thread_id,
         "state": state,
         "pending_request": pending,
         "thread_metadata": {
@@ -2636,6 +2638,129 @@ def test_v2_bridge_generation_clears_old_activity_and_inflight_approval(
     client.control_success(old_key)
     assert window._approval_controller.in_flight is not None
     assert window._approval_controller.in_flight.key == new_key
+
+
+@pytest.mark.parametrize(
+    ("outcome", "message"),
+    [("success", ""), ("failure", "Approval already resolved")],
+)
+def test_v2_same_pending_is_not_resent_after_selection_return_and_ack(
+    outcome: str, message: str, managed_v2_shell
+) -> None:
+    window, client, _runtime, _probe, _settings = managed_v2_shell()
+    window.show()
+    client.result(
+        "threads",
+        {"threads": [{"id": "thread-a", "name": "Alpha"}, {"id": "thread-b", "name": "Beta"}]},
+    )
+
+    window.thread_pane.thread_selected.emit("thread-a")
+    snapshot_a = _v2_pending_status(include_activity=False)
+    client.result("selection:1:status", snapshot_a)
+    window.pending_approval_widget.approval_buttons["accept"].click()
+    (first_token, first_id, _decision, old_key) = client.approval_requests[0]
+    assert first_token == "private-test-token"
+    assert first_id == "approval-1"
+
+    window.thread_pane.thread_selected.emit("thread-b")
+    snapshot_b = _v2_pending_status(
+        request_id="approval-b",
+        thread_id="thread-b",
+        turn_id="turn-b",
+        include_activity=False,
+    )
+    client.result("selection:2:status", snapshot_b)
+    assert window.pending_approval_widget.isVisible()
+    assert not window.pending_approval_widget.approval_buttons["accept"].isEnabled()
+
+    window.thread_pane.thread_selected.emit("thread-a")
+    client.result("selection:3:status", snapshot_a)
+    assert window._approval_controller.state.request_id == "approval-1"
+    assert not window.pending_approval_widget.approval_buttons["accept"].isEnabled()
+    window.pending_approval_widget.approval_buttons["accept"].click()
+    assert len(client.approval_requests) == 1
+
+    if outcome == "success":
+        client.control_success(old_key)
+    else:
+        client.control_failure(old_key, message)
+    assert window._approval_controller.state.resolved
+    assert not window._approval_controller.state.can_resolve
+    window.pending_approval_widget.approval_buttons["accept"].click()
+    assert len(client.approval_requests) == 1
+
+    latest_status_key = [key for key, path, _query in client.requests if path.endswith("/status")][
+        -1
+    ]
+    client.result(
+        latest_status_key,
+        _v2_pending_status(
+            request_id="approval-a-next",
+            thread_id="thread-a",
+            turn_id="turn-next",
+            include_activity=False,
+        ),
+    )
+    assert window._approval_controller.state.request_id == "approval-a-next"
+    assert window.pending_approval_widget.approval_buttons["accept"].isEnabled()
+    window.pending_approval_widget.approval_buttons["decline"].click()
+    assert len(client.approval_requests) == 2
+    assert client.approval_requests[-1][1] == "approval-a-next"
+
+
+def test_v2_old_selection_ack_does_not_resolve_current_thread_request(managed_v2_shell) -> None:
+    window, client, _runtime, _probe, _settings = managed_v2_shell()
+    window.show()
+    client.result(
+        "threads",
+        {"threads": [{"id": "thread-a", "name": "Alpha"}, {"id": "thread-b", "name": "Beta"}]},
+    )
+
+    window.thread_pane.thread_selected.emit("thread-a")
+    client.result("selection:1:status", _v2_pending_status(include_activity=False))
+    window.pending_approval_widget.approval_buttons["accept"].click()
+    old_key = client.approval_requests[0][3]
+
+    window.thread_pane.thread_selected.emit("thread-b")
+    client.result(
+        "selection:2:status",
+        _v2_pending_status(
+            request_id="approval-b",
+            thread_id="thread-b",
+            turn_id="turn-b",
+            include_activity=False,
+        ),
+    )
+    assert not window.pending_approval_widget.approval_buttons["accept"].isEnabled()
+
+    client.control_success(old_key)
+    assert window._approval_controller.state.request_id == "approval-b"
+    assert not window._approval_controller.state.resolved
+    assert window.pending_approval_widget.approval_buttons["accept"].isEnabled()
+
+    window.thread_pane.thread_selected.emit("thread-a")
+    client.result("selection:3:status", _v2_pending_status(include_activity=False))
+    assert window._approval_controller.state.request_id == "approval-1"
+    assert window._approval_controller.state.resolved
+    assert not window.pending_approval_widget.approval_buttons["accept"].isEnabled()
+    window.pending_approval_widget.approval_buttons["accept"].click()
+    assert len(client.approval_requests) == 1
+
+    window.thread_pane.thread_selected.emit("thread-b")
+    client.result(
+        "selection:4:status",
+        _v2_pending_status(
+            request_id="approval-b",
+            thread_id="thread-b",
+            turn_id="turn-b",
+            include_activity=False,
+        ),
+    )
+    assert window._approval_controller.state.request_id == "approval-b"
+    assert window.pending_approval_widget.approval_buttons["accept"].isEnabled()
+    window.pending_approval_widget.approval_buttons["decline"].click()
+    assert len(client.approval_requests) == 2
+    assert client.approval_requests[-1][1] == "approval-b"
 
 
 def test_v2_exit_disables_approval_and_cleans_up_open_execution_details(managed_v2_shell) -> None:
