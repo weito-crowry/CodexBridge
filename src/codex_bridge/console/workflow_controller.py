@@ -397,6 +397,7 @@ class WorkflowManagementController(QObject):
         self._manual_detail_refresh_id: str | None = None
         self._result_loaded_for: str | None = None
         self._workflows: tuple[WorkflowRunSummary, ...] = ()
+        self._list_loaded = False
         self._detail: WorkflowDetailSnapshot | None = None
         self._status_message = ""
         self._active_start_dialog: WorkflowStartSession | None = None
@@ -501,6 +502,7 @@ class WorkflowManagementController(QObject):
         self._selected_workflow_id = None
         self._detail = None
         self._workflows = ()
+        self._list_loaded = False
         self._pending_selected_workflow_id = None
         self._pending_detail_workflow_id = None
         self._manual_detail_refresh_id = None
@@ -596,6 +598,8 @@ class WorkflowManagementController(QObject):
         if self._auth_blocked_token is not None and snapshot[1] != self._auth_blocked_token:
             self._auth_blocked_token = None
         self._view.set_bridge_ready(ready)
+        if not ready:
+            self._set_list_status("stale" if self._list_loaded else "unavailable")
         self._definitions.notify_readiness_changed()
         self._set_message(tr("Bridge ready for workflows") if ready else tr("Bridge unavailable"))
         self._update_buttons()
@@ -654,9 +658,15 @@ class WorkflowManagementController(QObject):
             )
         ):
             return
+        self._set_list_status("loading")
         self._send_request(
             "list", None, lambda key, token: self._client.get_control_workflows(token, key=key)
         )
+
+    def _set_list_status(self, state: str, **details: object) -> None:
+        callback = getattr(self._view, "set_list_status", None)
+        if callable(callback):
+            callback(state, **details)
 
     def _select_workflow(self, workflow_id: str) -> None:
         if workflow_id == self._selected_workflow_id:
@@ -913,6 +923,8 @@ class WorkflowManagementController(QObject):
         if not accepted and self._inflight == request:
             self._inflight = None
             self._set_message(workflow_error_message("invalid_request"))
+            if kind == "list":
+                self._set_list_status("failed", message=workflow_error_message("invalid_request"))
             self._update_buttons()
 
     def _can_request(self) -> bool:
@@ -982,7 +994,9 @@ class WorkflowManagementController(QObject):
     def _apply_workflow_list(self, payload: object) -> None:
         rows_value = payload.get("workflows") if isinstance(payload, Mapping) else None
         if not isinstance(rows_value, list):
-            self._set_message(workflow_error_message("invalid_json"))
+            message = workflow_error_message("invalid_json")
+            self._set_list_status("failed", message=message)
+            self._set_message(message)
             return
         rows: list[WorkflowRunSummary] = []
         seen_ids: set[str] = set()
@@ -996,6 +1010,7 @@ class WorkflowManagementController(QObject):
             rows.append(WorkflowRunSummary.from_payload(row))
         frozen_rows = tuple(rows)
         self._workflows = frozen_rows
+        self._list_loaded = True
         pending_detail_id = self._pending_detail_workflow_id
         self._pending_detail_workflow_id = None
         manual_detail_id = self._manual_detail_refresh_id
@@ -1022,6 +1037,11 @@ class WorkflowManagementController(QObject):
         self._list_refresh_pending = False
         self._set_message(
             tr("Showing the newest 50 workflows") if truncated else tr("Workflow list updated")
+        )
+        self._set_list_status(
+            "loaded" if frozen_rows else "empty",
+            count=len(frozen_rows),
+            truncated=truncated,
         )
         if self._inflight is None:
             self._request_graph_tasks()
@@ -1181,7 +1201,10 @@ class WorkflowManagementController(QObject):
             self._fall_back_to_schema1(request.workflow_id)
             return
         message = workflow_error_message(code)
-        if request.kind in {"tasks", "task_events"}:
+        if request.kind == "list":
+            self._set_list_status("failed", message=message)
+            self._set_message(message)
+        elif request.kind in {"tasks", "task_events"}:
             if code == "forbidden" or status_code == 403:
                 self._reset_graph_state(clear_widget=True)
             self._graph.set_stale(self._graph_projection_version, message)

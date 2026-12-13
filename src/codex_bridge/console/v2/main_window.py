@@ -74,6 +74,7 @@ from ..widgets import HistoryPane
 from .pending_approval import ExecutionDetailsDialog, PendingApprovalWidget
 from .selected_read_presentation import SelectedReadPresentation
 from .shell import ConsoleV2Shell
+from .workflow_management import WorkflowV2Feature
 
 _EXIT_TIMEOUT_SECONDS = 12.0
 _LOGGER = logging.getLogger(__name__)
@@ -320,9 +321,7 @@ class MainWindow(QMainWindow):
         self._thread_page.new_thread_requested.connect(
             self._composer_controller.start_new_thread_from_selection
         )
-        self._shell.new_action_requested.connect(
-            self._composer_controller.start_new_thread_from_selection
-        )
+        self._shell.new_action_requested.connect(self._route_new_action)
         self._thread_interaction_operations = ThreadInteractionOperations(
             ThreadInteractionPorts(
                 client=self._client,
@@ -475,6 +474,14 @@ class MainWindow(QMainWindow):
             self._appearance_settings,
             self,
         )
+        self._workflow_feature = WorkflowV2Feature(
+            self,
+            self._shell,
+            self._client,
+            self._runtime_controller,
+            self._config.allowed_roots,
+        )
+        self._workflow_management_controller = self._workflow_feature.controller
         self.setCentralWidget(self._shell)
         self._header_layout = self._shell.header.layout_grid
         self._right_header = self._shell.header.right_header
@@ -556,6 +563,11 @@ class MainWindow(QMainWindow):
                 coordinator.render_current_thread_list()
         self._sync_approval_controls()
 
+    def _route_new_action(self) -> None:
+        self._workflow_feature.route_new_action(
+            self._composer_controller.start_new_thread_from_selection
+        )
+
     def _set_navigation_open(self, opened: bool, *, persist: bool = True) -> None:
         self._shell.set_navigation_open(opened, persist=persist)
 
@@ -569,6 +581,8 @@ class MainWindow(QMainWindow):
         self._shell.restore_navigation_state()
 
     def _refresh_runtime_and_threads(self) -> None:
+        if self._workflow_feature.refresh_current():
+            return
         self._request_health()
         self._request_threads()
         thread_id = self._thread_session.selected_thread_id
@@ -1274,7 +1288,7 @@ class MainWindow(QMainWindow):
             RuntimeViewCallbacks(
                 present_snapshot=self._present_runtime_snapshot,
                 runtime_state_changed=_ignore_runtime_callback,
-                notify_workflow_readiness=_ignore_runtime_callback,
+                notify_workflow_readiness=self._workflow_feature.notify_readiness_changed,
                 sync_composer_ownership=self._composer_controller.sync_bridge_ownership,
                 sync_approval_controls=self._sync_approval_controls,
                 begin_usage_sequence=_ignore_runtime_callback,
@@ -1299,8 +1313,8 @@ class MainWindow(QMainWindow):
         self._runtime_controller.bind_exit_callbacks(
             RuntimeExitCallbacks(
                 close_auth=_ignore_runtime_callback,
-                notify_workflow_readiness=_ignore_runtime_callback,
-                shutdown_workflows=_ignore_runtime_callback,
+                notify_workflow_readiness=self._workflow_feature.notify_readiness_changed,
+                shutdown_workflows=self._workflow_feature.shutdown,
                 stop_external_thread_monitor=self._stop_external_monitor,
                 abort_codex_update_probe=_ignore_runtime_callback,
                 invalidate_usage_sequence=_ignore_runtime_callback,
@@ -1394,11 +1408,16 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
+        self._workflow_feature.set_window_visible(True)
         if self._restore_maximized:
             self._restore_maximized = False
             self.showMaximized()
         self._layout_header_for_width(self.width())
         self._apply_navigation_width()
+
+    def hideEvent(self, event: Any) -> None:
+        self._workflow_feature.set_window_visible(False)
+        super().hideEvent(event)
 
     def _save_window_state(self) -> bool:
         try:

@@ -10,7 +10,7 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QSettings, Qt, QTimer
 from PySide6.QtGui import QInputMethodEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QTreeWidgetItem, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QTreeWidgetItem, QWidget
 
 from codex_bridge.console import thread_interactions
 from codex_bridge.console.common.runtime import RuntimeController
@@ -22,6 +22,7 @@ from tests.console_main_window_test_support import (
     FakeClient,
     FakeCodexProbe,
     FakeLauncher,
+    Signal,
     StableTunnel,
 )
 from tests.test_console_widgets import _process_layout
@@ -181,6 +182,82 @@ def _seed_v2_selected_history(window: Any, client: FakeClient) -> None:
     )
 
 
+def _instrument_v2_workflow_client(client: FakeClient):
+    calls: list[dict[str, object]] = []
+    aborted: list[str] = []
+    client.workflow_succeeded = Signal()
+    client.workflow_failed = Signal()
+
+    def record(kind: str, *, key: str, token: str, **values: object) -> bool:
+        calls.append({"kind": kind, "key": key, "token": token, **values})
+        return True
+
+    client.get_control_workflows = lambda token, *, key: record("list", key=key, token=token)
+    client.get_control_workflow_detail = lambda workflow_id, token, *, key: record(
+        "detail", key=key, token=token, workflow_id=workflow_id
+    )
+    client.get_control_workflow_result = lambda workflow_id, token, *, key: record(
+        "result", key=key, token=token, workflow_id=workflow_id
+    )
+    client.get_control_workflow_tasks = lambda workflow_id, token, *, key, projection_version: (
+        record(
+            "tasks",
+            key=key,
+            token=token,
+            workflow_id=workflow_id,
+            projection_version=projection_version,
+        )
+    )
+    client.get_control_workflow_task_events = (
+        lambda workflow_id, token, *, after_id, limit, key, projection_version: record(
+            "events",
+            key=key,
+            token=token,
+            workflow_id=workflow_id,
+            after_id=after_id,
+            limit=limit,
+            projection_version=projection_version,
+        )
+    )
+    client.get_control_workflow_definition_graph = lambda definition_id, revision, token, *, key: (
+        record(
+            "definition_graph",
+            key=key,
+            token=token,
+            definition_id=definition_id,
+            revision=revision,
+        )
+    )
+    client.post_control_workflow = lambda token, payload, *, key: record(
+        "start", key=key, token=token, payload=payload
+    )
+    client.abort_workflow_request = lambda key: aborted.append(key)
+    return calls, aborted
+
+
+def _make_v2_workflow_ready(runtime: RuntimeController, token: str = "v2-workflow-token") -> None:
+    runtime._detached_launch_started = True
+    runtime._runtime_state = "console_started"
+    runtime._control_token = token
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    runtime._bridge_transition = False
+    runtime._view_callbacks.notify_workflow_readiness()
+
+
+def _open_v2_workflow_runs(window: Any) -> Any:
+    window.workflow_button.click()
+    navigation = window._shell.workflow_navigation
+    navigation.run_history_button.click()
+    return navigation
+
+
+def _succeed_v2_workflow_call(
+    client: FakeClient, call: Mapping[str, object], payload: object
+) -> None:
+    client.workflow_succeeded.emit(call["key"], 200, payload)
+
+
 @pytest.fixture
 def v2_shell_factory():
     application = _application()
@@ -195,6 +272,13 @@ def v2_shell_factory():
 
     for window, _client, runtime, _probe, _settings in created:
         if not runtime._exit_finished:
+            # These windows use a fake runtime; do not ask a fake managed Bridge to stop.
+            runtime._detached_launch_started = False
+            runtime._control_token = None
+            runtime._bridge_ready = False
+            runtime._app_server_ready = False
+            runtime._runtime_state = "unavailable"
+            runtime._bridge_transition = False
             runtime._restart_after_settings_apply = False
             runtime.request_sigint()
             runtime._on_signal_tick()
@@ -459,10 +543,14 @@ def test_v2_navigation_header_splitter_and_mode_specific_actions(
 def test_v2_shell_exposes_replaceable_workflow_page_boundary(v2_shell_factory) -> None:
     window, _client, _runtime, _probe, _settings = v2_shell_factory()
     shell_module = importlib.import_module("codex_bridge.console.v2.shell")
+    workflow_widgets_module = importlib.import_module("codex_bridge.console.v2.workflow_widgets")
 
     assert isinstance(window._shell, shell_module.ConsoleV2Shell)
     assert isinstance(window._thread_page, shell_module.ThreadWorkspacePage)
-    assert isinstance(window._workflow_page, shell_module.WorkflowPlaceholderPage)
+    assert isinstance(window._shell.workflow_page, workflow_widgets_module.WorkflowWorkspacePage)
+    assert isinstance(
+        window._shell.workflow_navigation, workflow_widgets_module.WorkflowNavigationPage
+    )
 
     workflow_page = QWidget()
     window._shell.set_workflow_page(workflow_page)
@@ -2012,6 +2100,317 @@ def test_v2_runtime_ownership_loads_capabilities_and_exit_disables_composer(
     runtime._runtime_state = original_runtime_state
     runtime._control_token = original_token
     runtime._bridge_generation = original_generation
+
+
+def test_v2_workflow_run_list_connects_shared_controller_without_graph_or_start_requests(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, _aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+
+    assert calls == []
+    window.workflow_button.click()
+    assert calls == []
+    navigation = window._shell.workflow_navigation
+    assert navigation.definitions_button.isChecked()
+    assert "definition" in window.new_action_button.text().casefold()
+    assert not window.new_action_button.isEnabled()
+    assert isinstance(window._shell.workflow_page, QWidget)
+    assert not isinstance(window._shell.workflow_page, QDialog)
+
+    navigation.run_history_button.click()
+
+    controller = window._workflow_management_controller
+    assert len(calls) == 1
+    assert calls[0]["kind"] == "list"
+    assert calls[0]["key"].startswith("workflows:list:")
+    assert calls[0]["token"] == "v2-workflow-token"
+    assert controller.timer.interval() == 3_000
+    assert controller.timer.isActive()
+    assert "v2-workflow-token" not in repr(controller.snapshot)
+
+    workflow_id = "workflow-" + "x" * 90
+    _succeed_v2_workflow_call(
+        client,
+        calls[0],
+        {
+            "workflows": [
+                {
+                    "workflow_id": workflow_id,
+                    "status": "succeeded",
+                    "created_at": "2026-12-13T12:00:00Z",
+                    "updated_at": "2026-12-13T12:01:00Z",
+                }
+            ],
+            "limit": 50,
+            "truncated": False,
+        },
+    )
+    item = navigation.workflow_list.topLevelItem(0)
+    assert item.data(0, Qt.ItemDataRole.UserRole) == workflow_id
+    assert "…" in item.text(0)
+
+    navigation.workflow_list.setCurrentItem(item)
+    detail_call = next(call for call in calls if call["kind"] == "detail")
+    assert detail_call["workflow_id"] == workflow_id
+    _succeed_v2_workflow_call(
+        client,
+        detail_call,
+        {
+            "workflow_id": workflow_id,
+            "run_id": "run-2026-12-13-a",
+            "status": "succeeded",
+            "created_at": "2026-12-13T12:00:00Z",
+            "updated_at": "2026-12-13T12:01:00Z",
+            "worker_state": "completed",
+            "terminal": True,
+            "job_id": "job:2026-12-13-a",
+            "thread_id": "thread-2026-12-13-a",
+        },
+    )
+    result_call = next(call for call in calls if call["kind"] == "result")
+    assert result_call["workflow_id"] == workflow_id
+    _succeed_v2_workflow_call(
+        client,
+        result_call,
+        {
+            "result": {
+                "final_text": "Completed with token=private-result-secret",
+                "workspace_path": "C:/private/workspace",
+                "value": "visible result",
+            }
+        },
+    )
+
+    assert window._shell.workflow_page.workflow_id_label.text() == workflow_id
+    assert window._shell.workflow_page.status_value_label.text().lower().endswith("succeeded")
+    assert window._shell.workflow_page.run_id_label.text() == "run-2026-12-13-a"
+    displayed_result = window._shell.workflow_page.result_view.toPlainText()
+    assert "visible result" in displayed_result
+    assert "private-result-secret" not in displayed_result
+    assert "C:/private/workspace" not in displayed_result
+    assert {call["kind"] for call in calls} == {"list", "detail", "result"}
+    assert not client.control_json_posts
+
+
+def test_v2_workflow_filter_and_temporary_list_omission_preserve_selection_generation(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, _aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    navigation = _open_v2_workflow_runs(window)
+    list_call = calls[-1]
+    _succeed_v2_workflow_call(
+        client,
+        list_call,
+        {
+            "workflows": [
+                {"workflow_id": "run-a", "status": "running", "updated_at": "now"},
+                {"workflow_id": "run-b", "status": "queued", "updated_at": "then"},
+            ]
+        },
+    )
+    run_a_item = navigation.workflow_list.topLevelItem(0)
+    navigation.workflow_list.setCurrentItem(run_a_item)
+    detail_call = next(call for call in calls if call["kind"] == "detail")
+    _succeed_v2_workflow_call(
+        client,
+        detail_call,
+        {"workflow_id": "run-a", "run_id": "run-a-1", "status": "running"},
+    )
+    controller = window._workflow_management_controller
+    generation = controller.snapshot.selection_generation
+    request_count = len(calls)
+
+    navigation.search_edit.setText("run-b")
+    visible_rows = [
+        navigation.workflow_list.topLevelItem(index)
+        for index in range(navigation.workflow_list.topLevelItemCount())
+        if not navigation.workflow_list.topLevelItem(index).isHidden()
+    ]
+    assert len(visible_rows) == 1
+    assert visible_rows[0].data(0, Qt.ItemDataRole.UserRole) == "run-b"
+    assert controller.snapshot.selected_workflow_id == "run-a"
+    assert controller.snapshot.selection_generation == generation
+    assert len(calls) == request_count
+
+    window._refresh_button.click()
+    refresh_call = calls[-1]
+    assert refresh_call["kind"] == "list"
+    _succeed_v2_workflow_call(client, refresh_call, {"workflows": []})
+    assert controller.snapshot.selected_workflow_id == "run-a"
+    assert controller.snapshot.selection_generation == generation
+    assert window._shell.workflow_page.workflow_id_label.text() == "run-a"
+    assert navigation.workflow_list.topLevelItemCount() == 0
+    assert navigation.search_edit.text() == "run-b"
+
+
+def test_v2_workflow_readiness_epochs_auth_block_and_empty_failure_states(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    window.workflow_button.click()
+    navigation = window._shell.workflow_navigation
+    navigation.run_history_button.click()
+    controller = window._workflow_management_controller
+    assert calls == []
+    assert not controller.timer.isActive()
+
+    _make_v2_workflow_ready(runtime, "token-one")
+    old_call = calls[-1]
+    old_epoch = controller.snapshot.epoch
+    runtime._control_token = "token-two"
+    runtime._view_callbacks.notify_workflow_readiness()
+    new_call = calls[-1]
+    assert old_call["key"] in aborted
+    assert new_call["key"] != old_call["key"]
+    assert controller.snapshot.epoch > old_epoch
+
+    _succeed_v2_workflow_call(client, old_call, {"workflows": [{"workflow_id": "stale"}]})
+    assert navigation.workflow_list.topLevelItemCount() == 0
+    _succeed_v2_workflow_call(client, new_call, {"workflows": []})
+    assert navigation.workflow_list.topLevelItemCount() == 0
+    assert navigation.list_status_label.property("state") == "empty"
+
+    window._refresh_button.click()
+    forbidden_call = calls[-1]
+    client.workflow_failed.emit(forbidden_call["key"], 403, "forbidden")
+    assert controller.snapshot.authentication_blocked
+    assert not controller.timer.isActive()
+
+    window._refresh_button.click()
+    retry_call = calls[-1]
+    assert retry_call["kind"] == "list"
+    _succeed_v2_workflow_call(
+        client,
+        retry_call,
+        {"workflows": [{"workflow_id": "run-kept", "status": "running"}]},
+    )
+    assert navigation.list_status_label.property("state") == "loaded"
+
+    runtime._runtime_state = "external"
+    runtime._detached_launch_started = False
+    runtime._control_token = None
+    runtime._view_callbacks.notify_workflow_readiness()
+    assert not controller.timer.isActive()
+    assert navigation.list_status_label.property("state") == "stale"
+    request_count = len(calls)
+    window._refresh_button.click()
+    assert len(calls) == request_count
+
+    _make_v2_workflow_ready(runtime, "token-three")
+    invalid_call = calls[-1]
+    _succeed_v2_workflow_call(client, invalid_call, {"workflows": "invalid"})
+    assert navigation.list_status_label.property("state") == "failed"
+    assert navigation.workflow_list.topLevelItemCount() == 1
+    assert navigation.workflow_list.topLevelItem(0).data(0, Qt.ItemDataRole.UserRole) == "run-kept"
+
+
+def test_v2_workflow_deactivation_resume_exit_and_mode_actions_preserve_thread_draft(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    window.composer_controller.open_new_thread_draft(str(Path.cwd()))
+    draft_state = window.composer_controller.state
+    _make_v2_workflow_ready(runtime)
+    assert calls == []
+
+    window.workflow_button.click()
+    navigation = window._shell.workflow_navigation
+    assert calls == []
+    assert "definition" in window.new_action_button.text().casefold()
+    assert not window.new_action_button.isEnabled()
+    window.new_action_button.click()
+    assert window.composer_controller.state == draft_state
+    assert not client.control_json_posts
+
+    navigation.run_history_button.click()
+    first_call = calls[-1]
+    assert first_call["kind"] == "list"
+    assert "run" in window.new_action_button.text().casefold()
+    assert not window.new_action_button.isEnabled()
+    window.new_action_button.click()
+    navigation.run_history_button.click()
+    window.workflow_button.click()
+    assert len([call for call in calls if call["kind"] == "list"]) == 1
+    assert window._workflow_management_controller.snapshot.display_active
+
+    navigation.definitions_button.click()
+    assert first_call["key"] in aborted
+    assert not window._workflow_management_controller.timer.isActive()
+    assert window._timers.thread_timer.isActive()
+    navigation.run_history_button.click()
+    second_call = calls[-1]
+    assert second_call["kind"] == "list"
+
+    window.hide()
+    assert second_call["key"] in aborted
+    assert not window._workflow_management_controller.timer.isActive()
+    window.show()
+    third_call = calls[-1]
+    assert third_call["kind"] == "list"
+    assert len([call for call in calls if call["kind"] == "list"]) == 3
+
+    runtime._detached_launch_started = False
+    runtime._runtime_state = "external"
+    runtime._control_token = None
+    runtime._bridge_ready = False
+    runtime._app_server_ready = False
+    runtime._view_callbacks.notify_workflow_readiness()
+    runtime.request_sigint()
+    runtime._on_signal_tick()
+    assert not window._workflow_management_controller.timer.isActive()
+    assert not window._workflow_management_controller.snapshot.display_active
+    assert third_call["key"] in aborted
+    assert window.composer_controller.state == draft_state
+    assert not client.control_json_posts
+    assert not {call["kind"] for call in calls} - {"list"}
+
+
+@pytest.mark.parametrize("language", ["en", "ja-JP"])
+@pytest.mark.parametrize("theme", ["Light", "Dark"])
+def test_v2_workflow_navigation_remains_usable_when_narrow_and_supports_keyboard(
+    v2_shell_factory, language: str, theme: str
+) -> None:
+    settings = FakeSettings()
+    settings.values["language"] = language
+    settings.values["appearance/mode"] = theme
+    window, client, runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
+    calls, _aborted = _instrument_v2_workflow_client(client)
+    window.resize(360, 520)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    navigation = _open_v2_workflow_runs(window)
+    _succeed_v2_workflow_call(
+        client,
+        calls[-1],
+        {"workflows": [{"workflow_id": "long-" + "x" * 84, "status": "running"}]},
+    )
+    _application().processEvents()
+
+    assert navigation.definitions_button.isVisible()
+    assert navigation.run_history_button.isVisible()
+    assert navigation.definitions_button.text() == ("Definitions" if language == "en" else "定義")
+    assert navigation.run_history_button.text() == (
+        "Run history" if language == "en" else "実行履歴"
+    )
+    assert navigation.search_edit.isVisible() and navigation.search_edit.width() > 0
+    assert navigation.workflow_list.isVisible() and navigation.workflow_list.width() > 0
+    assert window._appearance_controller.theme.scheme == theme.casefold()
+    assert navigation.workflow_list.topLevelItem(0).data(0, Qt.ItemDataRole.UserRole) == (
+        "long-" + "x" * 84
+    )
+    navigation.workflow_list.setFocus(Qt.FocusReason.OtherFocusReason)
+    QTest.keyClick(navigation.workflow_list, Qt.Key.Key_Down)
+    assert any(call["kind"] == "detail" for call in calls)
 
 
 def test_v2_composer_only_accepts_tracked_selected_status(v2_shell_factory) -> None:

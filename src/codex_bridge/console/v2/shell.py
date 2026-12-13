@@ -47,6 +47,8 @@ class V2Header(QWidget):
         self.layout_grid.setContentsMargins(0, 0, 0, 0)
         self.layout_grid.setHorizontalSpacing(10)
         self.layout_grid.setVerticalSpacing(6)
+        self._page_index = 0
+        self._workflow_subpage = "definitions"
 
         brand_group = QWidget(self)
         brand_layout = QHBoxLayout(brand_group)
@@ -119,12 +121,30 @@ class V2Header(QWidget):
 
     def set_page(self, index: int) -> None:
         thread_selected = index == 0
+        self._page_index = 0 if thread_selected else 1
         self.thread_button.setChecked(thread_selected)
         self.workflow_button.setChecked(not thread_selected)
-        mode = tr("New thread") if thread_selected else tr("New workflow")
+        self._sync_mode_actions()
+
+    def set_workflow_subpage(self, subpage: str) -> None:
+        self._workflow_subpage = "runs" if subpage == "runs" else "definitions"
+        self._sync_mode_actions()
+
+    def _sync_mode_actions(self) -> None:
+        if self._page_index == 0:
+            mode = tr("New thread")
+            self.new_action_button.setEnabled(True)
+            self.refresh_button.setEnabled(True)
+        elif self._workflow_subpage == "runs":
+            mode = tr("New workflow run")
+            self.new_action_button.setEnabled(False)
+            self.refresh_button.setEnabled(True)
+        else:
+            mode = tr("New workflow definition")
+            self.new_action_button.setEnabled(False)
+            self.refresh_button.setEnabled(False)
         self.new_action_button.setText(mode)
         self.new_action_button.setAccessibleName(mode)
-        self.new_action_button.setEnabled(thread_selected)
 
     def layout_for_width(self, width: int) -> None:
         if width < 760:
@@ -308,6 +328,7 @@ class ConsoleV2Shell(QWidget):
         self._navigation_width = DEFAULT_NAVIGATION_WIDTH
         self._navigation_collapsed = False
         self._current_page_index = 0
+        self._workflow_subpage = "definitions"
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 8)
@@ -380,6 +401,8 @@ class ConsoleV2Shell(QWidget):
         self.navigation_stack.setCurrentIndex(index)
         self.header.set_page(index)
         if index == 1:
+            self.header.set_workflow_subpage(self._workflow_subpage)
+        if index == 1:
             self.thread_workspace.execution_details_dialog.hide()
 
     def select_page(self, page_index: int) -> None:
@@ -398,6 +421,10 @@ class ConsoleV2Shell(QWidget):
         if self._current_page_index == 1:
             self.page_stack.setCurrentIndex(1)
             self.navigation_stack.setCurrentIndex(1)
+
+    def set_workflow_subpage(self, subpage: str) -> None:
+        self._workflow_subpage = "runs" if subpage == "runs" else "definitions"
+        self.header.set_workflow_subpage(self._workflow_subpage)
 
     def _replace_page(self, stack: QStackedWidget, index: int, page: QWidget) -> QWidget:
         old_page = stack.widget(index)

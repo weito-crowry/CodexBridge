@@ -1,0 +1,328 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+
+from PySide6.QtCore import QObject
+from PySide6.QtWidgets import QWidget
+
+from ..common.runtime import RuntimeController
+from ..i18n import tr
+from ..workflow_controller import (
+    WorkflowDefinitionPort,
+    WorkflowDetailSnapshot,
+    WorkflowGraphEvents,
+    WorkflowGraphPort,
+    WorkflowGraphSnapshot,
+    WorkflowListUpdate,
+    WorkflowManagementClient,
+    WorkflowManagementController,
+    WorkflowManagementViewPort,
+    WorkflowStartSession,
+    WorkflowStartSessionFactory,
+)
+from ..workflow_execution_projection import ExecutionIdentity
+from .shell import ConsoleV2Shell
+from .workflow_widgets import (
+    RUN_HISTORY_SUBPAGE,
+    WorkflowNavigationPage,
+    WorkflowWorkspacePage,
+)
+
+
+class _WorkflowV2ViewPort(WorkflowManagementViewPort):
+    def __init__(
+        self,
+        navigation: WorkflowNavigationPage,
+        workspace: WorkflowWorkspacePage,
+    ) -> None:
+        self._navigation = navigation
+        self._workspace = workspace
+        self.applying_workflows = False
+
+    def set_bridge_ready(self, ready: bool) -> None:
+        self._navigation.set_bridge_ready(ready)
+        if not ready:
+            self._workspace.set_message(tr("Workflow connection is unavailable."))
+
+    def set_message(self, message: str) -> None:
+        self._workspace.set_message(message)
+
+    def set_workflows(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        *,
+        selected_workflow_id: str | None,
+    ) -> WorkflowListUpdate:
+        self.applying_workflows = True
+        try:
+            return self._navigation.set_workflows(
+                rows,
+                selected_workflow_id=selected_workflow_id,
+            )
+        finally:
+            self.applying_workflows = False
+
+    def clear_detail(self) -> None:
+        self._workspace.clear_detail()
+
+    def clear_result(self) -> None:
+        self._workspace.clear_result()
+
+    def set_detail(self, detail: WorkflowDetailSnapshot) -> None:
+        self._workspace.set_detail(detail)
+
+    def set_error_classification(self, code: str) -> None:
+        self._workspace.set_error_classification(code)
+
+    def set_result(self, payload: object) -> None:
+        self._workspace.set_result(payload)
+
+    def set_start_enabled(self, _enabled: bool) -> None:
+        return
+
+    def set_definitions_enabled(self, _enabled: bool) -> None:
+        return
+
+    def set_saved_definitions_open(self, _opened: bool) -> None:
+        return
+
+    def set_list_status(self, state: str, **details: object) -> None:
+        message = details.get("message")
+        count = details.get("count")
+        self._navigation.set_list_status(
+            state,
+            message=message if isinstance(message, str) else None,
+            count=count if isinstance(count, int) else None,
+            truncated=details.get("truncated") is True,
+        )
+
+
+class _InactiveWorkflowGraphPort(WorkflowGraphPort):
+    """A's graph boundary: inactive means the controller issues no graph requests."""
+
+    @property
+    def active(self) -> bool:
+        return False
+
+    @property
+    def selected_scope_identity(self) -> ExecutionIdentity | None:
+        return None
+
+    @property
+    def selected_scope_is_child(self) -> bool:
+        return False
+
+    def event_cursor(self, _projection_version: int) -> int:
+        return 0
+
+    def has_child_graph(self, _definition_id: str, _revision: int) -> bool:
+        return False
+
+    def is_child_graph_unavailable(self, _definition_id: str, _revision: int) -> bool:
+        return False
+
+    def clear_child_graph_unavailable_cache(self) -> None:
+        return
+
+    def clear_child_graph_cache(self) -> None:
+        return
+
+    def set_snapshot(
+        self, _workflow_id: str, _payload: object, _projection_version: int
+    ) -> WorkflowGraphSnapshot | None:
+        return None
+
+    def set_events(
+        self, _projection_version: int, _after_id: int, _payload: object
+    ) -> WorkflowGraphEvents | None:
+        return None
+
+    def set_child_graph(self, _definition_id: str, _revision: int, _payload: object) -> bool:
+        return False
+
+    def set_child_graph_unavailable(self, _definition_id: str, _revision: int) -> None:
+        return
+
+    def set_stale(self, _projection_version: int, _message: str) -> None:
+        return
+
+    def set_error(self, _projection_version: int, _message: str) -> None:
+        return
+
+    def clear_projection(self, _projection_version: int) -> None:
+        return
+
+    def clear(self) -> None:
+        return
+
+    def show_schema(self, _version: int) -> None:
+        return
+
+
+class _UnavailableDefinitionsPort(WorkflowDefinitionPort):
+    """Definitions are intentionally disconnected until the later B slice."""
+
+    @property
+    def is_open(self) -> bool:
+        return False
+
+    def open(self) -> None:
+        raise RuntimeError("Workflow definitions are unavailable in UI5-A")
+
+    def close(self, *, force: bool = False) -> None:
+        del force
+
+    def notify_readiness_changed(self) -> None:
+        return
+
+    def shutdown(self) -> None:
+        return
+
+
+class _UnavailableStartSessions(WorkflowStartSessionFactory):
+    """Run start stays unavailable until the later C slice."""
+
+    def open(
+        self,
+        _allowed_roots: Sequence[str],
+        _on_submit: Callable[[str, object], None],
+        _on_closed: Callable[[WorkflowStartSession], None],
+    ) -> WorkflowStartSession:
+        raise RuntimeError("Workflow run start is unavailable in UI5-A")
+
+
+class WorkflowManagementV2Adapter(WorkflowManagementController):
+    """Connect the V2 Widgets to the shared Workflow management controller."""
+
+    def __init__(
+        self,
+        client: WorkflowManagementClient,
+        allowed_roots: Sequence[str],
+        runtime: RuntimeController,
+        navigation: WorkflowNavigationPage,
+        workspace: WorkflowWorkspacePage,
+        parent: QObject | None = None,
+    ) -> None:
+        self._runtime = runtime
+        self._navigation = navigation
+        self._view_port = _WorkflowV2ViewPort(navigation, workspace)
+        super().__init__(
+            client=client,
+            allowed_roots=allowed_roots,
+            readiness_provider=self._readiness_snapshot,
+            view=self._view_port,
+            graph=_InactiveWorkflowGraphPort(),
+            start_sessions=_UnavailableStartSessions(),
+            definitions=_UnavailableDefinitionsPort(),
+            parent=parent,
+        )
+        self._navigation.workflow_selected.connect(self._on_workflow_selected)
+        self._navigation.selection_cleared.connect(self._on_selection_cleared)
+
+    def _readiness_snapshot(self) -> tuple[bool, str | None]:
+        runtime = self._runtime
+        token = runtime._control_token
+        ready = (
+            not runtime._closing
+            and runtime._runtime_state == "console_started"
+            and runtime._bridge_ready
+            and runtime._app_server_ready
+            and not runtime._bridge_transition
+            and runtime._detached_launch_started
+            and isinstance(token, str)
+            and bool(token.strip())
+        )
+        return bool(ready), token if ready and isinstance(token, str) else None
+
+    def _on_workflow_selected(self, workflow_id: str) -> None:
+        if not self._view_port.applying_workflows:
+            self._select_workflow(workflow_id)
+
+    def _on_selection_cleared(self) -> None:
+        if not self._view_port.applying_workflows:
+            self._clear_workflow_selection()
+
+    def activate(self) -> None:
+        if not self.snapshot.display_active:
+            super().activate()
+
+    def deactivate(self) -> None:
+        if not self.snapshot.display_active:
+            return
+        super().deactivate()
+        self._view_port.set_list_status("stale")
+
+
+class WorkflowV2Feature(QObject):
+    """Compose the V2 Workflow pages, controller, and visible-mode lifecycle."""
+
+    def __init__(
+        self,
+        owner: QWidget,
+        shell: ConsoleV2Shell,
+        client: WorkflowManagementClient,
+        runtime: RuntimeController,
+        allowed_roots: Sequence[str],
+    ) -> None:
+        super().__init__(owner)
+        self._shell = shell
+        self._window_visible = False
+        self.navigation = WorkflowNavigationPage()
+        self.workspace = WorkflowWorkspacePage()
+        self._shell.set_workflow_page(self.workspace, self.navigation)
+        self.controller = WorkflowManagementV2Adapter(
+            client,
+            allowed_roots,
+            runtime,
+            self.navigation,
+            self.workspace,
+            self,
+        )
+        self.navigation.subpage_selected.connect(self._on_subpage_selected)
+        self._shell.mode_changed.connect(self._sync_activation)
+        self._sync_workflow_subpage(self.navigation.subpage)
+
+    @property
+    def is_run_history_active(self) -> bool:
+        return (
+            self._window_visible
+            and self._shell.current_page_index == 1
+            and self.navigation.subpage == RUN_HISTORY_SUBPAGE
+        )
+
+    def notify_readiness_changed(self) -> None:
+        self.controller.notify_readiness_changed()
+
+    def shutdown(self) -> None:
+        self.controller.shutdown()
+
+    def set_window_visible(self, visible: bool) -> None:
+        if self._window_visible == visible:
+            return
+        self._window_visible = visible
+        self._sync_activation()
+
+    def refresh_current(self) -> bool:
+        if self._shell.current_page_index != 1:
+            return False
+        if self.navigation.subpage == RUN_HISTORY_SUBPAGE and self._window_visible:
+            self.controller.refresh()
+        return True
+
+    def route_new_action(self, thread_action: Callable[[], None]) -> None:
+        if self._shell.current_page_index == 0:
+            thread_action()
+
+    def _on_subpage_selected(self, subpage: str) -> None:
+        self._sync_workflow_subpage(subpage)
+        self._sync_activation()
+
+    def _sync_workflow_subpage(self, subpage: str) -> None:
+        self.workspace.set_subpage(subpage)
+        self._shell.set_workflow_subpage(subpage)
+
+    def _sync_activation(self, _page_index: int | None = None) -> None:
+        if self.is_run_history_active:
+            self.controller.activate()
+        else:
+            self.controller.deactivate()
