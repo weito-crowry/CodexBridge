@@ -1285,5 +1285,13 @@
   "Apply or discard the property fragment before validating or saving": "property fragmentを適用または破棄してから検証・保存してください",
   "Entry": "開始",
   "Exit": "終了",
-  "Enter Workflow YAML to build the graph": "Graphを作るにはWorkflow YAMLを入力してください"
+  "Enter Workflow YAML to build the graph": "Graphを作るにはWorkflow YAMLを入力してください",
+  "Invalid thread detail response: expected an object.": "スレッド詳細の応答が不正です。オブジェクトを指定してください。",
+  "Invalid thread detail response: thread must be an object.": "スレッド詳細のthreadはオブジェクトである必要があります。",
+  "Thread detail response did not match the selected thread.": "スレッド詳細の応答が選択中のスレッドと一致しません。",
+  "Invalid thread status response: expected an object.": "スレッド状態の応答が不正です。オブジェクトを指定してください。",
+  "Thread status response did not match the selected thread.": "スレッド状態の応答が選択中のスレッドと一致しません。",
+  "Invalid thread {p0} response: expected a list.": "スレッド{p0}の応答が不正です。リストを指定してください。",
+  "Invalid thread items response: next_cursor must be a string or null.": "スレッドitems応答が不正です。next_cursorは文字列またはnullを指定してください。",
+  "Invalid thread items response: {p0} must be an object or null.": "スレッドitems応答が不正です。{p0}はオブジェクトまたはnullを指定してください。"
 }

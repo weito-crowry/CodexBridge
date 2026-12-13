@@ -1,9 +1,45 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import codex_bridge.console.project_folder_actions as project_folder_actions
 from codex_bridge.console.project_folder_actions import (
     ProjectFolderActionsController,
     ProjectFolderActionsPorts,
 )
+
+
+def test_open_project_folder_location_uses_the_native_local_url(
+    monkeypatch,
+) -> None:
+    opened = []
+    monkeypatch.setattr(
+        project_folder_actions,
+        "QDesktopServices",
+        SimpleNamespace(openUrl=lambda url: opened.append(url.toLocalFile()) or True),
+    )
+
+    assert project_folder_actions.open_project_folder_location("C:/projects/example")
+    assert opened == ["C:/projects/example"]
+
+
+def test_open_project_terminal_location_uses_windows_terminal_then_cmd(monkeypatch) -> None:
+    calls = []
+
+    def start_detached(program, arguments, folder):
+        calls.append((program, arguments, folder))
+        return (len(calls) == 2, "")
+
+    monkeypatch.setattr(project_folder_actions.sys, "platform", "win32")
+    monkeypatch.setattr(
+        project_folder_actions, "QProcess", SimpleNamespace(startDetached=start_detached)
+    )
+
+    assert project_folder_actions.open_project_terminal_location("C:/projects/example")
+    assert calls == [
+        ("wt.exe", ["-d", "C:/projects/example"], "C:/projects/example"),
+        ("cmd.exe", [], "C:/projects/example"),
+    ]
 
 
 def test_project_folder_actions_use_independent_validation_and_operation_ports() -> None:

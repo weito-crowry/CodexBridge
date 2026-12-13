@@ -38,6 +38,16 @@ def test_generic_refresh_does_not_reload_usage() -> None:
     window.close()
 
 
+def test_main_window_uses_a_dedicated_usage_presentation_binding() -> None:
+    from codex_bridge.console.usage_view_binding import UsagePresentationViewBinding
+
+    _application()
+    window = MainWindow(_config(), tray_available=False)
+
+    assert isinstance(window._usage_view_binding, UsagePresentationViewBinding)
+    window.close()
+
+
 def test_default_usage_history_path_is_isolated_for_fake_usage(
     monkeypatch: pytest.MonkeyPatch,
     isolated_usage_history_path: Path,

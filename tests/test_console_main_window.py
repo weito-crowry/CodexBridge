@@ -174,6 +174,17 @@ def test_settings_menu_keeps_existing_action_assembly() -> None:
     window.close()
 
 
+def test_main_window_composes_a_dedicated_settings_view_binding() -> None:
+    from codex_bridge.console.settings_view_binding import SettingsViewBinding
+
+    _application()
+    window = _settings_window(_config())
+
+    assert isinstance(window._settings_view_binding, SettingsViewBinding)
+    assert window._settings_view_binding.menu is window.settings_menu
+    window.close()
+
+
 def test_settings_open_file_and_folder_use_active_config_location(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

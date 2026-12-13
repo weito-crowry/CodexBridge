@@ -1,9 +1,41 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from PySide6.QtCore import QProcess, QUrl
+from PySide6.QtGui import QDesktopServices
+
 from .i18n import tr
+
+
+def open_project_folder_location(folder: str) -> bool:
+    try:
+        return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(folder)))
+    except Exception:
+        return False
+
+
+def open_project_terminal_location(folder: str) -> bool:
+    if sys.platform == "win32":
+        commands: tuple[tuple[str, list[str]], ...] = (
+            ("wt.exe", ["-d", folder]),
+            ("cmd.exe", []),
+        )
+    elif sys.platform == "darwin":
+        commands = (("open", ["-a", "Terminal"]),)
+    else:
+        commands = (("x-terminal-emulator", []),)
+    for program, arguments in commands:
+        try:
+            result = QProcess.startDetached(program, arguments, folder)
+        except Exception:
+            continue
+        started = bool(result[0]) if isinstance(result, tuple) and result else bool(result)
+        if started:
+            return True
+    return False
 
 
 @dataclass(frozen=True)

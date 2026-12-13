@@ -10,7 +10,7 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QSettings, Qt, QTimer
 from PySide6.QtGui import QInputMethodEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QTreeWidgetItem
+from PySide6.QtWidgets import QApplication, QTreeWidgetItem, QWidget
 
 from codex_bridge.console import thread_interactions
 from codex_bridge.console.common.runtime import RuntimeController
@@ -419,9 +419,12 @@ def test_v2_window_state_reports_qsettings_error_as_unsaved(
     assert "QSettings status" in caplog.text
 
 
-def test_v2_navigation_header_splitter_and_mode_specific_actions(v2_shell_factory) -> None:
+@pytest.mark.parametrize("size", [(1_280, 800), (900, 600)])
+def test_v2_navigation_header_splitter_and_mode_specific_actions(
+    v2_shell_factory, size: tuple[int, int]
+) -> None:
     window, _client, _runtime, _probe, _settings = v2_shell_factory()
-    window.resize(1_080, 700)
+    window.resize(*size)
     window.show()
     _application().processEvents()
 
@@ -433,20 +436,52 @@ def test_v2_navigation_header_splitter_and_mode_specific_actions(v2_shell_factor
     assert "thread" in window.new_action_button.text().casefold()
     assert window.thread_pane.name_untitled_button.isVisible()
     assert window.thread_pane.name_untitled_button.isEnabled()
+    assert window.minimumWidth() == 360
+    assert window.minimumHeight() == 320
+    assert abs(window.composer_widget.width() - window.history_pane.width()) <= 16
+    composer_center_x = window.composer_widget.mapTo(
+        window, window.composer_widget.rect().center()
+    ).x()
+    history_center_x = window.history_pane.mapTo(window, window.history_pane.rect().center()).x()
+    assert abs(composer_center_x - history_center_x) <= 12
+    window.new_action_button.setFocus(Qt.FocusReason.OtherFocusReason)
+    assert window.new_action_button.hasFocus()
 
     window.workflow_button.click()
     assert window.page_stack.currentIndex() == 1
     assert window.navigation_stack.currentIndex() == 1
     assert not window.new_action_button.isEnabled()
     assert "workflow" in window.new_action_button.text().casefold()
+    window.thread_button.setFocus(Qt.FocusReason.OtherFocusReason)
+    assert window.thread_button.hasFocus()
 
 
+def test_v2_shell_exposes_replaceable_workflow_page_boundary(v2_shell_factory) -> None:
+    window, _client, _runtime, _probe, _settings = v2_shell_factory()
+    shell_module = importlib.import_module("codex_bridge.console.v2.shell")
+
+    assert isinstance(window._shell, shell_module.ConsoleV2Shell)
+    assert isinstance(window._thread_page, shell_module.ThreadWorkspacePage)
+    assert isinstance(window._workflow_page, shell_module.WorkflowPlaceholderPage)
+
+    workflow_page = QWidget()
+    window._shell.set_workflow_page(workflow_page)
+    window.workflow_button.click()
+
+    assert window.page_stack.currentWidget() is workflow_page
+    assert window.navigation_stack.currentIndex() == 1
+    window.thread_button.click()
+    assert window.page_stack.currentWidget() is window._thread_page
+
+
+@pytest.mark.parametrize("theme", ["Light", "Dark"])
 def test_v2_narrow_header_keeps_primary_controls_available_in_english_and_japanese(
-    v2_shell_factory,
+    v2_shell_factory, theme: str
 ) -> None:
     for language in ("en", "ja-JP"):
         settings = FakeSettings()
         settings.values["language"] = language
+        settings.values["appearance/mode"] = theme
         window, _client, _runtime, _probe, _settings = v2_shell_factory(
             appearance_settings=settings
         )
@@ -465,6 +500,9 @@ def test_v2_narrow_header_keeps_primary_controls_available_in_english_and_japane
         )
         assert all(control.isVisible() and control.width() > 0 for control in controls)
         assert window.new_action_button.isEnabled()
+        assert window.thread_button.text() == ("Thread" if language == "en" else "スレッド")
+        assert window.workflow_button.text() == ("Workflow" if language == "en" else "ワークフロー")
+        assert window._appearance_controller.theme.scheme == theme.casefold()
         window.workflow_button.click()
         assert not window.new_action_button.isEnabled()
 
@@ -1022,6 +1060,49 @@ def test_v2_invalid_detail_and_status_responses_keep_last_good_selection_state(
     assert not window.history_status_label.isVisible()
 
 
+@pytest.mark.parametrize(
+    ("language", "key", "payload", "expected"),
+    [
+        (
+            "en",
+            "selection:1:detail",
+            [],
+            "Invalid thread detail response: expected an object.",
+        ),
+        (
+            "ja-JP",
+            "selection:1:detail",
+            [],
+            "スレッド詳細の応答が不正です。オブジェクトを指定してください。",
+        ),
+        (
+            "en",
+            "selection:1:items",
+            {"items": [], "next_cursor": 42},
+            "Invalid thread items response: next_cursor must be a string or null.",
+        ),
+        (
+            "ja-JP",
+            "selection:1:items",
+            {"items": [], "next_cursor": 42},
+            "スレッドitems応答が不正です。next_cursorは文字列またはnullを指定してください。",
+        ),
+    ],
+)
+def test_v2_invalid_selected_responses_use_console_language(
+    v2_shell_factory, language: str, key: str, payload: object, expected: str
+) -> None:
+    settings = FakeSettings()
+    settings.values["language"] = language
+    window, client, _runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
+    window.show()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result(key, payload)
+
+    assert window.history_status_label.text() == expected
+
+
 def test_v2_valid_empty_items_is_a_successful_empty_history(v2_shell_factory) -> None:
     window, client, _runtime, _probe, _settings = v2_shell_factory()
     window.show()
@@ -1037,6 +1118,28 @@ def test_v2_valid_empty_items_is_a_successful_empty_history(v2_shell_factory) ->
 
     assert window._history_timeline.entries == []
     assert window._history_timeline.next_cursor is None
+    assert window.history_pane._empty_label.text() == "No conversation history."
+    assert not window.history_status_label.isVisible()
+
+
+def test_v2_initial_history_failure_replaces_loading_empty_state(v2_shell_factory) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+
+    assert window.history_pane._empty_label.text() == "Loading history…"
+    client.result("selection:1:turns", {"turns": []})
+    client.failure("selection:1:items", "items unavailable")
+
+    assert window.history_pane._empty_label.text() != "Loading history…"
+    assert "items unavailable" in window.history_pane._empty_label.text()
+    assert "items unavailable" in window.history_status_label.text()
+
+    window._request_selected_history()
+    client.result("selection:1:history:turns", {"turns": []})
+    client.result("selection:1:history:items", {"items": [], "next_cursor": None})
+
     assert window.history_pane._empty_label.text() == "No conversation history."
     assert not window.history_status_label.isVisible()
 
