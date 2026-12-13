@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,8 @@ class FakeClient:
         self.global_stream_state_changed = Signal()
         self.control_succeeded = Signal()
         self.control_failed = Signal()
+        self.workflow_succeeded = Signal()
+        self.workflow_failed = Signal()
         self.requests: list[tuple[str, str, dict[str, object] | None]] = []
         self.streams: list[tuple[str, int]] = []
         self.global_streams: list[int] = []
@@ -54,6 +57,51 @@ class FakeClient:
         self.json_posts: list[tuple[str, str, dict[str, object]]] = []
         self.control_json_posts: list[tuple[str, dict[str, object], str, str]] = []
         self._pending_control_json: set[str] = set()
+        self.workflow_definition_calls: list[tuple[str, str, str, object]] = []
+        self.aborted_workflow_requests: list[str] = []
+
+    def get_control_workflow_definitions(
+        self, token: str, *, key: str, cursor: str | None = None, limit: int = 50
+    ) -> bool:
+        self.workflow_definition_calls.append(
+            ("list", key, token, {"cursor": cursor, "limit": limit})
+        )
+        return True
+
+    def get_control_workflow_definition(
+        self, definition_id: str, token: str, *, key: str, revision: int | None = None
+    ) -> bool:
+        self.workflow_definition_calls.append(("detail", key, token, (definition_id, revision)))
+        return True
+
+    def validate_control_workflow_definition(
+        self, token: str, payload: Mapping[str, object], *, key: str
+    ) -> bool:
+        self.workflow_definition_calls.append(("validate", key, token, dict(payload)))
+        return True
+
+    def create_control_workflow_definition(
+        self, token: str, payload: Mapping[str, object], *, key: str
+    ) -> bool:
+        self.workflow_definition_calls.append(("create", key, token, dict(payload)))
+        return True
+
+    def update_control_workflow_definition(
+        self,
+        definition_id: str,
+        token: str,
+        payload: Mapping[str, object],
+        *,
+        etag: str,
+        key: str,
+    ) -> bool:
+        self.workflow_definition_calls.append(
+            ("update", key, token, (definition_id, dict(payload), etag))
+        )
+        return True
+
+    def abort_workflow_request(self, key: str) -> None:
+        self.aborted_workflow_requests.append(key)
 
     def get_json(self, path: str, *, key: str, query: dict[str, object] | None = None) -> bool:
         self.requests.append((key, path, query))

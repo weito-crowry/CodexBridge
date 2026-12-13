@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from ..i18n import tr
 from ..workflow_controller import WorkflowDetailSnapshot, WorkflowListUpdate
+from ..workflow_definitions_dialog import WorkflowDefinitionListWidget
 from ..workflow_messages import workflow_error_message
 from ..workflows_dialog import (
     _codex_job_list_item,
@@ -75,6 +76,22 @@ class WorkflowNavigationPage(QWidget):
         self.subpage_stack.addWidget(self.definitions_navigation)
         self.subpage_stack.addWidget(self.run_history_navigation)
         layout.addWidget(self.subpage_stack, 1)
+
+        definitions_layout = QVBoxLayout(self.definitions_navigation)
+        definitions_layout.setContentsMargins(0, 0, 0, 0)
+        definitions_layout.setSpacing(6)
+        self.definition_list_widget = WorkflowDefinitionListWidget(
+            self.definitions_navigation,
+            filter_enabled=True,
+            show_list_status=True,
+        )
+        self.definitions_list = self.definition_list_widget.definition_list
+        self.definition_search_edit = self.definition_list_widget.search_edit
+        self.definitions_list_status_label = self.definition_list_widget.list_status_label
+        self.definitions_refresh_button = self.definition_list_widget.update_button
+        self.definitions_load_more_button = self.definition_list_widget.load_more_button
+        self.new_definition_button = self.definition_list_widget.new_button
+        definitions_layout.addWidget(self.definition_list_widget, 1)
 
         run_layout = QVBoxLayout(self.run_history_navigation)
         run_layout.setContentsMargins(0, 0, 0, 0)
@@ -316,6 +333,7 @@ class WorkflowWorkspacePage(QWidget):
 
         self.definitions_page = QWidget(self.subpage_stack)
         definitions_layout = QVBoxLayout(self.definitions_page)
+        self._definitions_layout = definitions_layout
         self.definitions_placeholder_label = QLabel(
             tr("Workflow definitions are under development."), self.definitions_page
         )
@@ -369,6 +387,21 @@ class WorkflowWorkspacePage(QWidget):
         self.subpage_stack.addWidget(self.run_page)
         self.set_subpage(DEFINITIONS_SUBPAGE)
         self.clear_detail()
+
+    def set_definitions_editor(self, editor: QWidget) -> None:
+        if getattr(self, "_definitions_editor", None) is editor:
+            return
+        self._definitions_editor = editor
+        while self._definitions_layout.count():
+            item = self._definitions_layout.takeAt(0)
+            if item is None:
+                break
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        editor.setParent(self.definitions_page)
+        self._definitions_layout.addWidget(editor, 1)
 
     def set_subpage(self, subpage: str) -> None:
         self._subpage = (

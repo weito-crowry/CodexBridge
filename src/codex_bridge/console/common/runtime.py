@@ -270,6 +270,7 @@ class RuntimeExitCallbacks:
     cleanup_view_resources: Callable[[], None]
     show_restart_failure: Callable[[], None]
     quit_application: Callable[[], None]
+    prepare_exit: Callable[[], bool] | None = None
 
 
 class RuntimeController(QObject):
@@ -479,6 +480,8 @@ class RuntimeController(QObject):
             return
         callbacks = self._exit_callbacks
         if callbacks is None:
+            return
+        if callbacks.prepare_exit is not None and not callbacks.prepare_exit():
             return
         callbacks.close_auth()
         self._closing = True

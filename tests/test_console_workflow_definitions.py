@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QGraphicsPathItem
+from PySide6.QtWidgets import QApplication, QDialog, QGraphicsPathItem, QWidget
 
 from codex_bridge.console.i18n import tr
 from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
@@ -41,6 +41,10 @@ def _revision_payload(
 def test_saved_definitions_dialog_lists_and_deduplicates_pages() -> None:
     _app()
     dialog = WorkflowDefinitionsDialog()
+    assert isinstance(dialog, QDialog)
+    assert isinstance(dialog.editor, QWidget)
+    assert not isinstance(dialog.editor, QDialog)
+    assert dialog.editor.draft_tabs.currentIndex() == 0
     rows = [
         {
             "definition_id": "definition-one",

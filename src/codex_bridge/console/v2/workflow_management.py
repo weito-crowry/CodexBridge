@@ -8,7 +8,6 @@ from PySide6.QtWidgets import QWidget
 from ..common.runtime import RuntimeController
 from ..i18n import tr
 from ..workflow_controller import (
-    WorkflowDefinitionPort,
     WorkflowDetailSnapshot,
     WorkflowGraphEvents,
     WorkflowGraphPort,
@@ -20,9 +19,13 @@ from ..workflow_controller import (
     WorkflowStartSession,
     WorkflowStartSessionFactory,
 )
+from ..workflow_definition_session import DefinitionEditingSession
+from ..workflow_definitions_dialog import WorkflowDefinitionEditorWidget
+from ..workflow_definitions_v1_adapter import WorkflowDefinitionsV2Adapter
 from ..workflow_execution_projection import ExecutionIdentity
 from .shell import ConsoleV2Shell
 from .workflow_widgets import (
+    DEFINITIONS_SUBPAGE,
     RUN_HISTORY_SUBPAGE,
     WorkflowNavigationPage,
     WorkflowWorkspacePage,
@@ -174,26 +177,6 @@ class _InactiveWorkflowGraphPort(WorkflowGraphPort):
         return
 
 
-class _UnavailableDefinitionsPort(WorkflowDefinitionPort):
-    """Definitions are intentionally disconnected until the later B slice."""
-
-    @property
-    def is_open(self) -> bool:
-        return False
-
-    def open(self) -> None:
-        raise RuntimeError("Workflow definitions are unavailable in UI5-A")
-
-    def close(self, *, force: bool = False) -> None:
-        del force
-
-    def notify_readiness_changed(self) -> None:
-        return
-
-    def shutdown(self) -> None:
-        return
-
-
 class _UnavailableStartSessions(WorkflowStartSessionFactory):
     """Run start stays unavailable until the later C slice."""
 
@@ -203,7 +186,7 @@ class _UnavailableStartSessions(WorkflowStartSessionFactory):
         _on_submit: Callable[[str, object], None],
         _on_closed: Callable[[WorkflowStartSession], None],
     ) -> WorkflowStartSession:
-        raise RuntimeError("Workflow run start is unavailable in UI5-A")
+        raise RuntimeError("Workflow run start is unavailable in UI5-C")
 
 
 class WorkflowManagementV2Adapter(WorkflowManagementController):
@@ -216,6 +199,7 @@ class WorkflowManagementV2Adapter(WorkflowManagementController):
         runtime: RuntimeController,
         navigation: WorkflowNavigationPage,
         workspace: WorkflowWorkspacePage,
+        definitions: WorkflowDefinitionsV2Adapter,
         parent: QObject | None = None,
     ) -> None:
         self._runtime = runtime
@@ -228,7 +212,7 @@ class WorkflowManagementV2Adapter(WorkflowManagementController):
             view=self._view_port,
             graph=_InactiveWorkflowGraphPort(),
             start_sessions=_UnavailableStartSessions(),
-            definitions=_UnavailableDefinitionsPort(),
+            definitions=definitions,
             parent=parent,
         )
         self._navigation.workflow_selected.connect(self._on_workflow_selected)
@@ -284,13 +268,31 @@ class WorkflowV2Feature(QObject):
         self._window_visible = False
         self.navigation = WorkflowNavigationPage()
         self.workspace = WorkflowWorkspacePage()
+        self.definition_session = DefinitionEditingSession()
+        self.definition_editor = WorkflowDefinitionEditorWidget(
+            self.workspace.definitions_page,
+            session=self.definition_session,
+            definition_list_widget=self.navigation.definition_list_widget,
+            default_tab="graph",
+            saved_run_start_enabled=False,
+        )
+        self.workspace.set_definitions_editor(self.definition_editor)
         self._shell.set_workflow_page(self.workspace, self.navigation)
+        self.definition_adapter = WorkflowDefinitionsV2Adapter(
+            owner,
+            client,
+            allowed_roots,
+            self._readiness_snapshot,
+            self.definition_editor,
+            self.navigation.definition_list_widget,
+        )
         self.controller = WorkflowManagementV2Adapter(
             client,
             allowed_roots,
             runtime,
             self.navigation,
             self.workspace,
+            self.definition_adapter,
             self,
         )
         self.navigation.subpage_selected.connect(self._on_subpage_selected)
@@ -304,6 +306,17 @@ class WorkflowV2Feature(QObject):
             and self._shell.current_page_index == 1
             and self.navigation.subpage == RUN_HISTORY_SUBPAGE
         )
+
+    @property
+    def is_definitions_active(self) -> bool:
+        return (
+            self._window_visible
+            and self._shell.current_page_index == 1
+            and self.navigation.subpage == DEFINITIONS_SUBPAGE
+        )
+
+    def _readiness_snapshot(self) -> tuple[bool, str | None]:
+        return self.controller._readiness_snapshot()
 
     def notify_readiness_changed(self) -> None:
         self.controller.notify_readiness_changed()
@@ -322,11 +335,15 @@ class WorkflowV2Feature(QObject):
             return False
         if self.navigation.subpage == RUN_HISTORY_SUBPAGE and self._window_visible:
             self.controller.refresh()
+        elif self.is_definitions_active:
+            self.definition_adapter.refresh()
         return True
 
     def route_new_action(self, thread_action: Callable[[], None]) -> None:
         if self._shell.current_page_index == 0:
             thread_action()
+        elif self.navigation.subpage == DEFINITIONS_SUBPAGE and self.is_definitions_active:
+            self.definition_adapter.new_definition()
 
     def _on_subpage_selected(self, subpage: str) -> None:
         self._sync_workflow_subpage(subpage)
@@ -338,6 +355,11 @@ class WorkflowV2Feature(QObject):
 
     def _sync_activation(self, _page_index: int | None = None) -> None:
         if self.is_run_history_active:
+            self.definition_adapter.deactivate_view()
             self.controller.activate()
+        elif self.is_definitions_active:
+            self.controller.deactivate()
+            self.definition_adapter.open()
         else:
+            self.definition_adapter.deactivate_view()
             self.controller.deactivate()

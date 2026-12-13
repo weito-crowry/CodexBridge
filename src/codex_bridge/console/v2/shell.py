@@ -141,8 +141,8 @@ class V2Header(QWidget):
             self.refresh_button.setEnabled(True)
         else:
             mode = tr("New workflow definition")
-            self.new_action_button.setEnabled(False)
-            self.refresh_button.setEnabled(False)
+            self.new_action_button.setEnabled(True)
+            self.refresh_button.setEnabled(True)
         self.new_action_button.setText(mode)
         self.new_action_button.setAccessibleName(mode)
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QFontDatabase, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -49,13 +50,224 @@ from .workflow_definition_session import (
 _SAFE_SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 
 
-class WorkflowDefinitionsDialog(QDialog):
-    """Editor for immutable saved workflow definition revisions."""
+class WorkflowDefinitionListWidget(QWidget):
+    """The fetched definition list, reusable in V1 and V2 navigation."""
 
     refresh_requested = Signal()
     load_more_requested = Signal()
     new_definition_requested = Signal()
     definition_selected = Signal(str)
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        filter_enabled: bool = False,
+        show_list_status: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("workflowDefinitionList")
+        self._rows: dict[str, dict[str, object]] = {}
+        self._has_more = False
+        self._mutation_locked = False
+        self._selected_definition_id: str | None = None
+        self._suppress_changes = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        self.list_group = QGroupBox(tr("Saved definitions"), self)
+        group_layout = QVBoxLayout(self.list_group)
+        self.search_edit = QLineEdit(self.list_group)
+        self.search_edit.setObjectName("workflowDefinitionFilter")
+        self.search_edit.setPlaceholderText(tr("Filter loaded definitions"))
+        self.search_edit.setAccessibleName(tr("Filter loaded definitions"))
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setVisible(filter_enabled)
+        group_layout.addWidget(self.search_edit)
+        self.list_status_label = QLabel(
+            tr("Saved definitions have not been loaded."), self.list_group
+        )
+        self.list_status_label.setWordWrap(True)
+        self.list_status_label.setVisible(show_list_status)
+        group_layout.addWidget(self.list_status_label)
+        self.definition_list = QListWidget(self.list_group)
+        self.definition_list.setObjectName("workflowDefinitionListItems")
+        self.definition_list.setWordWrap(True)
+        self.definition_list.setAccessibleName(tr("Saved definitions"))
+        self.definition_list.currentItemChanged.connect(self._selection_changed)
+        self.search_edit.textChanged.connect(self._apply_filter)
+        group_layout.addWidget(self.definition_list, 1)
+        buttons = QHBoxLayout()
+        self.update_button = QPushButton(tr("Update"), self.list_group)
+        self.update_button.clicked.connect(self.refresh_requested.emit)
+        self.load_more_button = QPushButton(tr("Load more"), self.list_group)
+        self.load_more_button.clicked.connect(self.load_more_requested.emit)
+        buttons.addWidget(self.update_button)
+        buttons.addWidget(self.load_more_button)
+        group_layout.addLayout(buttons)
+        self.new_button = QPushButton(tr("New definition"), self.list_group)
+        self.new_button.clicked.connect(self.new_definition_requested.emit)
+        group_layout.addWidget(self.new_button)
+        layout.addWidget(self.list_group, 1)
+
+    @property
+    def has_more(self) -> bool:
+        return self._has_more
+
+    @property
+    def selected_definition_id(self) -> str | None:
+        return self._selected_definition_id
+
+    def set_status(self, message: str) -> None:
+        self.list_status_label.setText(message)
+
+    def set_mutation_locked(self, locked: bool) -> None:
+        self._mutation_locked = locked
+        self.definition_list.setEnabled(not locked)
+        self.update_button.setEnabled(not locked)
+        self.new_button.setEnabled(not locked)
+        self.load_more_button.setEnabled(self._has_more and not locked)
+
+    def set_definition_rows(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        next_cursor: str | None,
+        *,
+        append: bool,
+    ) -> None:
+        selected_id = self._selected_definition_id
+        self._suppress_changes = True
+        blocker = QSignalBlocker(self.definition_list)
+        if not append:
+            self._rows.clear()
+            self.definition_list.clear()
+        for row in rows:
+            definition_id = row.get("definition_id")
+            if not isinstance(definition_id, str):
+                continue
+            saved = dict(row)
+            self._rows[definition_id] = saved
+            name = row.get("document_name")
+            latest = row.get("latest_revision")
+            updated = row.get("updated_at")
+            verification = row.get("verification_status", "verified")
+            item_text = tr(
+                "{p0} · revision {p1} · updated {p2}\n{p3} · {p4}",
+                p0=name if isinstance(name, str) else tr("Unnamed definition"),
+                p1=latest if type(latest) is int else "?",
+                p2=updated if isinstance(updated, str) else tr("Not available"),
+                p3=definition_id,
+                p4=(
+                    tr("Summary not freshly verified")
+                    if verification == "unverified"
+                    else tr("Latest revision verified")
+                    if verification == "revision_verified"
+                    else tr("Verified")
+                ),
+            )
+            item = self._item_for_definition(definition_id)
+            if item is None:
+                item = QListWidgetItem(self.definition_list)
+                item.setData(Qt.ItemDataRole.UserRole, definition_id)
+            item.setText(item_text)
+            item.setToolTip(
+                "\n".join(
+                    part
+                    for part in (
+                        name if isinstance(name, str) else None,
+                        definition_id,
+                        f"{tr('Latest revision')}: {latest}" if type(latest) is int else None,
+                        f"{tr('Updated')}: {updated}" if isinstance(updated, str) else None,
+                        f"{tr('Verification')}: {verification}",
+                    )
+                    if part
+                )
+            )
+        self._selected_definition_id = selected_id
+        self._has_more = bool(next_cursor)
+        self._apply_filter()
+        if selected_id is not None:
+            self._select_list_item(selected_id)
+        self.load_more_button.setEnabled(self._has_more and not self._mutation_locked)
+        self.list_status_label.setText(tr("{p0} saved definitions loaded", p0=len(self._rows)))
+        del blocker
+        self._suppress_changes = False
+
+    def select_list_definition(self, definition_id: str | None) -> None:
+        self._selected_definition_id = definition_id
+        self._suppress_changes = True
+        blocker = QSignalBlocker(self.definition_list)
+        self._select_list_item(definition_id)
+        del blocker
+        self._suppress_changes = False
+
+    def _select_list_item(self, definition_id: str | None) -> None:
+        for index in range(self.definition_list.count()):
+            item = self.definition_list.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == definition_id and not item.isHidden():
+                self.definition_list.setCurrentItem(item)
+                return
+        self.definition_list.setCurrentRow(-1)
+
+    def _item_for_definition(self, definition_id: str) -> QListWidgetItem | None:
+        for index in range(self.definition_list.count()):
+            item = self.definition_list.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == definition_id:
+                return item
+        return None
+
+    def row_for(self, definition_id: str) -> Mapping[str, object] | None:
+        return self._rows.get(definition_id)
+
+    def _matches_filter(self, row: Mapping[str, object]) -> bool:
+        query = self.search_edit.text().strip().casefold()
+        if not query:
+            return True
+        searchable = " ".join(
+            str(row.get(key, ""))
+            for key in (
+                "definition_id",
+                "document_name",
+                "latest_revision",
+                "updated_at",
+                "verification_status",
+            )
+        )
+        return query in searchable.casefold()
+
+    def _apply_filter(self, _text: str = "") -> None:
+        scroll = self.definition_list.verticalScrollBar().value()
+        blocker = QSignalBlocker(self.definition_list)
+        selected_item: QListWidgetItem | None = None
+        for index in range(self.definition_list.count()):
+            item = self.definition_list.item(index)
+            definition_id = item.data(Qt.ItemDataRole.UserRole)
+            row = self._rows.get(definition_id) if isinstance(definition_id, str) else None
+            item.setHidden(row is None or not self._matches_filter(row))
+            if definition_id == self._selected_definition_id and not item.isHidden():
+                selected_item = item
+        if selected_item is None:
+            self.definition_list.setCurrentRow(-1)
+        else:
+            self.definition_list.setCurrentItem(selected_item)
+        self.definition_list.verticalScrollBar().setValue(scroll)
+        del blocker
+
+    def _selection_changed(
+        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
+    ) -> None:
+        if self._suppress_changes or current is None:
+            return
+        definition_id = current.data(Qt.ItemDataRole.UserRole)
+        if isinstance(definition_id, str) and definition_id != self._selected_definition_id:
+            self._selected_definition_id = definition_id
+            self.definition_selected.emit(definition_id)
+
+
+class WorkflowDefinitionEditorWidget(QWidget):
+    """Shared editor for immutable saved Workflow definition revisions."""
+
     revision_requested = Signal(str, int)
     latest_requested = Signal()
     reload_requested = Signal()
@@ -70,46 +282,24 @@ class WorkflowDefinitionsDialog(QDialog):
         self,
         parent: QWidget | None = None,
         *,
-        session: DefinitionEditingSession | None = None,
+        session: DefinitionEditingSession,
+        definition_list_widget: WorkflowDefinitionListWidget,
+        default_tab: str = "yaml",
+        saved_run_start_enabled: bool = True,
     ) -> None:
         super().__init__(parent)
-        self._session = session or DefinitionEditingSession()
-        self.setWindowTitle(tr("Saved workflow definitions"))
-        self.setModal(False)
-        self.resize(1120, 760)
+        self._session = session
+        self._definition_list_widget = definition_list_widget
+        self._saved_run_start_enabled = saved_run_start_enabled
         self._suppress_changes = False
-        self._rows: dict[str, dict[str, object]] = {}
-        self._has_more = False
-        self._force_close = False
+        self.setObjectName("workflowDefinitionEditor")
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
         self.status_label = QLabel("", self)
         self.status_label.setWordWrap(True)
         root.addWidget(self.status_label)
-
-        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        left = QWidget(self.splitter)
-        left_layout = QVBoxLayout(left)
-        list_group = QGroupBox(tr("Saved definitions"), left)
-        list_layout = QVBoxLayout(list_group)
-        self.definition_list = QListWidget(list_group)
-        self.definition_list.currentItemChanged.connect(self._selection_changed)
-        list_layout.addWidget(self.definition_list, 1)
-        list_buttons = QHBoxLayout()
-        self.update_button = QPushButton(tr("Update"), list_group)
-        self.update_button.clicked.connect(self.refresh_requested.emit)
-        self.load_more_button = QPushButton(tr("Load more"), list_group)
-        self.load_more_button.clicked.connect(self.load_more_requested.emit)
-        self.new_button = QPushButton(tr("New definition"), list_group)
-        self.new_button.clicked.connect(self.new_definition_requested.emit)
-        list_buttons.addWidget(self.update_button)
-        list_buttons.addWidget(self.load_more_button)
-        list_layout.addLayout(list_buttons)
-        list_layout.addWidget(self.new_button)
-        left_layout.addWidget(list_group)
-        self.splitter.addWidget(left)
-
-        right = QWidget(self.splitter)
+        right = QWidget(self)
         right_layout = QVBoxLayout(right)
         identity_group = QGroupBox(tr("Definition revision"), right)
         identity_form = QFormLayout(identity_group)
@@ -183,6 +373,8 @@ class WorkflowDefinitionsDialog(QDialog):
         self.draft_tabs.addTab(edit_group, tr("YAML and contract"))
         self.graph_widget = WorkflowDefinitionGraphWidget(self.draft_tabs)
         self.draft_tabs.addTab(self.graph_widget, tr("Graph editor"))
+        if default_tab == "graph":
+            self.draft_tabs.setCurrentWidget(self.graph_widget)
         self.draft_tabs.currentChanged.connect(self._draft_tab_changed)
         self.graph_widget.refresh_requested.connect(self._refresh_graph_if_visible)
         self.graph_widget.apply_requested.connect(self._apply_graph_property)
@@ -232,18 +424,32 @@ class WorkflowDefinitionsDialog(QDialog):
         ):
             actions.addWidget(button)
         right_layout.addLayout(actions)
-        self.splitter.addWidget(right)
-        self.splitter.setStretchFactor(0, 1)
-        self.splitter.setStretchFactor(1, 3)
-        root.addWidget(self.splitter, 1)
-
-        footer = QHBoxLayout()
-        self.close_button = QPushButton(tr("Close"), self)
-        self.close_button.clicked.connect(self.close)
-        footer.addStretch(1)
-        footer.addWidget(self.close_button)
-        root.addLayout(footer)
+        root.addWidget(right, 1)
         self._clear_editor()
+
+    @property
+    def session(self) -> DefinitionEditingSession:
+        return self._session
+
+    @property
+    def definition_list(self) -> QListWidget:
+        return self._definition_list_widget.definition_list
+
+    @property
+    def update_button(self) -> QPushButton:
+        return self._definition_list_widget.update_button
+
+    @property
+    def load_more_button(self) -> QPushButton:
+        return self._definition_list_widget.load_more_button
+
+    @property
+    def new_button(self) -> QPushButton:
+        return self._definition_list_widget.new_button
+
+    @property
+    def _has_more(self) -> bool:
+        return self._definition_list_widget.has_more
 
     @property
     def _current_definition_id(self) -> str | None:
@@ -348,69 +554,19 @@ class WorkflowDefinitionsDialog(QDialog):
         *,
         append: bool,
     ) -> None:
-        prior_id = self._current_definition_id
-        self._suppress_changes = True
-        if not append:
-            self._rows.clear()
-            self.definition_list.clear()
-        for row in rows:
-            definition_id = row.get("definition_id")
-            if not isinstance(definition_id, str):
-                continue
-            saved = dict(row)
-            self._rows[definition_id] = saved
-            name = row.get("document_name")
-            latest = row.get("latest_revision")
-            updated = row.get("updated_at")
-            verification_status = row.get("verification_status")
-            identity_text = definition_id
-            if verification_status == "unverified":
-                identity_text += f"\n{tr('Summary not freshly verified')}"
-            elif verification_status == "revision_verified":
-                identity_text += f"\n{tr('Latest revision verified')}"
-            item_text = tr(
-                "{p0} · revision {p1} · updated {p2}\n{p3}",
-                p0=name if isinstance(name, str) else tr("Unnamed definition"),
-                p1=latest if type(latest) is int else "?",
-                p2=updated if isinstance(updated, str) else tr("Not available"),
-                p3=identity_text,
-            )
-            existing_item = self._item_for_definition(definition_id)
-            if existing_item is not None:
-                existing_item.setText(item_text)
-                continue
-            item = QListWidgetItem(item_text)
-            item.setData(Qt.ItemDataRole.UserRole, definition_id)
-            self.definition_list.addItem(item)
-        if not append and prior_id is not None:
-            self._select_list_item(prior_id)
-        self._has_more = bool(next_cursor)
-        self.load_more_button.setEnabled(self._has_more and not self.mutation_locked)
-        self._suppress_changes = False
+        self._definition_list_widget.set_definition_rows(rows, next_cursor, append=append)
 
     def select_list_definition(self, definition_id: str | None) -> None:
-        self._suppress_changes = True
-        self._select_list_item(definition_id)
-        self._suppress_changes = False
+        self._definition_list_widget.select_list_definition(definition_id)
 
     def _select_list_item(self, definition_id: str | None) -> None:
-        for index in range(self.definition_list.count()):
-            item = self.definition_list.item(index)
-            if item.data(Qt.ItemDataRole.UserRole) == definition_id:
-                self.definition_list.setCurrentItem(item)
-                return
-        if definition_id is None:
-            self.definition_list.setCurrentRow(-1)
+        self._definition_list_widget._select_list_item(definition_id)
 
     def _item_for_definition(self, definition_id: str) -> QListWidgetItem | None:
-        for index in range(self.definition_list.count()):
-            item = self.definition_list.item(index)
-            if item.data(Qt.ItemDataRole.UserRole) == definition_id:
-                return item
-        return None
+        return self._definition_list_widget._item_for_definition(definition_id)
 
     def row_for(self, definition_id: str) -> Mapping[str, object] | None:
-        return self._rows.get(definition_id)
+        return self._definition_list_widget.row_for(definition_id)
 
     def begin_new_draft(self) -> None:
         self._session.begin_new_draft()
@@ -423,7 +579,7 @@ class WorkflowDefinitionsDialog(QDialog):
         self.latest_revision_label.setText(tr("Not saved"))
         self.revision_spin.setEnabled(False)
         self._set_metadata(None)
-        self.definition_list.setCurrentRow(-1)
+        self._definition_list_widget.select_list_definition(None)
         self._suppress_changes = False
         self.validation_label.setText(tr("Not validated"))
         self.set_status(tr("New definition draft"))
@@ -646,15 +802,6 @@ class WorkflowDefinitionsDialog(QDialog):
 
     def set_request_status(self, text: str) -> None:
         self.set_status(text)
-
-    def _selection_changed(
-        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
-    ) -> None:
-        if self._suppress_changes or current is None:
-            return
-        definition_id = current.data(Qt.ItemDataRole.UserRole)
-        if isinstance(definition_id, str):
-            self.definition_selected.emit(definition_id)
 
     def _revision_changed(self, revision: int) -> None:
         if (
@@ -1037,9 +1184,7 @@ class WorkflowDefinitionsDialog(QDialog):
             self._draft_kind == "loaded" and editable and not graph_fragment_pending
         )
         self.reload_button.setEnabled(self._draft_kind != "none" and not self.mutation_locked)
-        self.new_button.setEnabled(not self.mutation_locked)
-        self.update_button.setEnabled(not self.mutation_locked)
-        self.definition_list.setEnabled(not self.mutation_locked)
+        self._definition_list_widget.set_mutation_locked(self.mutation_locked)
         self.latest_button.setEnabled(
             self._draft_kind == "loaded"
             and (self._selected_revision != self._latest_revision or self._latest_available)
@@ -1052,18 +1197,16 @@ class WorkflowDefinitionsDialog(QDialog):
             and not self.mutation_locked
             and not self._definition_busy
         )
-        self.load_more_button.setEnabled(self._has_more and not self.mutation_locked)
-        self.run_saved_revision_button.setEnabled(self.saved_run_revision() is not None)
+        self.run_saved_revision_button.setEnabled(
+            self._saved_run_start_enabled and self.saved_run_revision() is not None
+        )
         self.graph_widget.set_read_only(not editable)
         if self._graph_is_visible():
             model = self.graph_widget.model
             if model is None or model.source_yaml != self.yaml_editor.toPlainText():
                 self._graph_refresh_timer.start()
 
-    def closeEvent(self, event: QCloseEvent) -> None:
-        if self._force_close:
-            super().closeEvent(event)
-            return
+    def confirm_close(self, *, action: str = "closing this dialog") -> bool:
         if self.mutation_in_flight:
             answer = QMessageBox.question(
                 self,
@@ -1073,26 +1216,158 @@ class WorkflowDefinitionsDialog(QDialog):
                 QMessageBox.StandardButton.No,
             )
             if answer != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
+                return False
             self.close_requested.emit()
-        elif self.is_dirty and not self.confirm_discard(tr("closing this dialog")):
-            event.ignore()
-            return
+        elif self.is_dirty and not self.confirm_discard(tr(action)):
+            return False
         elif self.is_dirty:
             self.close_requested.emit()
-        super().closeEvent(event)
+        return True
 
     @property
     def mutation_in_flight(self) -> bool:
         return self._mutation_in_flight
 
+    def prepare_open(self) -> None:
+        self._graph_refresh_timer.stop()
+
+    def stop_graph_refresh(self) -> None:
+        self._graph_refresh_timer.stop()
+
+    def refresh_graph_if_visible(self) -> None:
+        self._refresh_graph_if_visible()
+
+
+class WorkflowDefinitionsDialog(QDialog):
+    """V1 window wrapper retaining the existing dialog close contract."""
+
+    refresh_requested = Signal()
+    load_more_requested = Signal()
+    new_definition_requested = Signal()
+    definition_selected = Signal(str)
+    revision_requested = Signal(str, int)
+    latest_requested = Signal()
+    reload_requested = Signal()
+    validate_requested = Signal()
+    save_requested = Signal()
+    retry_requested = Signal()
+    discard_pending_requested = Signal()
+    close_requested = Signal()
+    run_saved_revision_requested = Signal()
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        session: DefinitionEditingSession | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._session = session or DefinitionEditingSession()
+        self._force_close = False
+        self.setWindowTitle(tr("Saved workflow definitions"))
+        self.setModal(False)
+        self.resize(1120, 760)
+
+        root = QVBoxLayout(self)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.definition_list_widget = WorkflowDefinitionListWidget(
+            self.splitter, filter_enabled=False
+        )
+        self.editor = WorkflowDefinitionEditorWidget(
+            self.splitter,
+            session=self._session,
+            definition_list_widget=self.definition_list_widget,
+            default_tab="yaml",
+        )
+        self.splitter.addWidget(self.definition_list_widget)
+        self.splitter.addWidget(self.editor)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 3)
+        root.addWidget(self.splitter, 1)
+
+        footer = QHBoxLayout()
+        self.close_button = QPushButton(tr("Close"), self)
+        self.close_button.clicked.connect(self.close)
+        footer.addStretch(1)
+        footer.addWidget(self.close_button)
+        root.addLayout(footer)
+        self._connect_child_signals()
+
+    def _connect_child_signals(self) -> None:
+        for source, target in (
+            (self.definition_list_widget.refresh_requested, self.refresh_requested),
+            (self.definition_list_widget.load_more_requested, self.load_more_requested),
+            (self.definition_list_widget.new_definition_requested, self.new_definition_requested),
+            (self.definition_list_widget.definition_selected, self.definition_selected),
+            (self.editor.revision_requested, self.revision_requested),
+            (self.editor.latest_requested, self.latest_requested),
+            (self.editor.reload_requested, self.reload_requested),
+            (self.editor.validate_requested, self.validate_requested),
+            (self.editor.save_requested, self.save_requested),
+            (self.editor.retry_requested, self.retry_requested),
+            (self.editor.discard_pending_requested, self.discard_pending_requested),
+            (self.editor.close_requested, self.close_requested),
+            (self.editor.run_saved_revision_requested, self.run_saved_revision_requested),
+        ):
+            source.connect(target.emit)
+
+    @property
+    def mutation_in_flight(self) -> bool:
+        return self.editor.mutation_in_flight
+
+    def set_definition_rows(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        next_cursor: str | None,
+        *,
+        append: bool,
+    ) -> None:
+        self.definition_list_widget.set_definition_rows(rows, next_cursor, append=append)
+
+    def select_list_definition(self, definition_id: str | None) -> None:
+        self.definition_list_widget.select_list_definition(definition_id)
+
+    def row_for(self, definition_id: str) -> Mapping[str, object] | None:
+        return self.definition_list_widget.row_for(definition_id)
+
+    def _item_for_definition(self, definition_id: str) -> QListWidgetItem | None:
+        return self.definition_list_widget._item_for_definition(definition_id)
+
+    def set_status(self, message: str) -> None:
+        self.editor.set_status(message)
+
+    def prepare_open(self) -> None:
+        self._force_close = False
+        self.editor.prepare_open()
+
+    def confirm_discard(self, action: str) -> bool:
+        return self.editor.confirm_discard(action)
+
     def force_close(self) -> None:
         self._force_close = True
         self.close()
 
-    def prepare_open(self) -> None:
-        self._force_close = False
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._force_close and not self.editor.confirm_close():
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def __getattr__(self, name: str) -> object:
+        attributes = object.__getattribute__(self, "__dict__")
+        editor = attributes.get("editor")
+        if editor is not None:
+            try:
+                return getattr(editor, name)
+            except AttributeError:
+                pass
+        definition_list_widget = attributes.get("definition_list_widget")
+        if definition_list_widget is not None:
+            try:
+                return getattr(definition_list_widget, name)
+            except AttributeError:
+                pass
+        raise AttributeError(name)
 
 
 def _qt_cursor_position(text: str, python_index: int) -> int:

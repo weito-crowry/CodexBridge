@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Mapping
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +10,7 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QSettings, Qt, QTimer
 from PySide6.QtGui import QInputMethodEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QTreeWidgetItem, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QTreeWidgetItem, QWidget
 
 from codex_bridge.console import thread_interactions
 from codex_bridge.console.common.runtime import RuntimeController
@@ -22,7 +22,6 @@ from tests.console_main_window_test_support import (
     FakeClient,
     FakeCodexProbe,
     FakeLauncher,
-    Signal,
     StableTunnel,
 )
 from tests.test_console_widgets import _process_layout
@@ -185,8 +184,6 @@ def _seed_v2_selected_history(window: Any, client: FakeClient) -> None:
 def _instrument_v2_workflow_client(client: FakeClient):
     calls: list[dict[str, object]] = []
     aborted: list[str] = []
-    client.workflow_succeeded = Signal()
-    client.workflow_failed = Signal()
 
     def record(kind: str, *, key: str, token: str, **values: object) -> bool:
         calls.append({"kind": kind, "key": key, "token": token, **values})
@@ -245,6 +242,40 @@ def _make_v2_workflow_ready(runtime: RuntimeController, token: str = "v2-workflo
     runtime._view_callbacks.notify_workflow_readiness()
 
 
+def _v2_definition_summary(
+    definition_id: str, name: str, *, revision: int = 1
+) -> dict[str, object]:
+    return {
+        "definition_id": definition_id,
+        "latest_revision": revision,
+        "document_name": name,
+        "source_sha256": "a" * 64,
+        "canonical_sha256": "b" * 64,
+        "updated_at": "2026-12-13T12:00:00+00:00",
+        "etag": '"workflow-definition-v2-' + "c" * 64 + '"',
+    }
+
+
+def _v2_definition_detail(
+    definition_id: str,
+    *,
+    revision: int = 1,
+    source: str = "document:\n  name: Definition\n",
+    etag: str = '"workflow-definition-v2-' + "d" * 64 + '"',
+) -> dict[str, object]:
+    return {
+        "definition_id": definition_id,
+        "revision": revision,
+        "etag": etag,
+        "source_yaml": source,
+        "max_live_codex_jobs": 1,
+        "document_name": "Definition",
+        "created_at": "2026-12-13T12:00:00+00:00",
+        "source_sha256": "a" * 64,
+        "canonical_sha256": "b" * 64,
+    }
+
+
 def _open_v2_workflow_runs(window: Any) -> Any:
     window.workflow_button.click()
     navigation = window._shell.workflow_navigation
@@ -273,6 +304,8 @@ def v2_shell_factory():
     for window, _client, runtime, _probe, _settings in created:
         if not runtime._exit_finished:
             # These windows use a fake runtime; do not ask a fake managed Bridge to stop.
+            if runtime._exit_callbacks is not None:
+                runtime._exit_callbacks = replace(runtime._exit_callbacks, prepare_exit=None)
             runtime._detached_launch_started = False
             runtime._control_token = None
             runtime._bridge_ready = False
@@ -479,7 +512,8 @@ def test_v2_window_state_save_exception_does_not_block_runtime_quit(
         quit_application=lambda: quit_calls.append("quit"),
     )
 
-    runtime._begin_exit()
+    window.request_sigint()
+    runtime._on_signal_tick()
 
     assert runtime._exit_finished
     assert quit_calls == ["quit"]
@@ -534,7 +568,7 @@ def test_v2_navigation_header_splitter_and_mode_specific_actions(
     window.workflow_button.click()
     assert window.page_stack.currentIndex() == 1
     assert window.navigation_stack.currentIndex() == 1
-    assert not window.new_action_button.isEnabled()
+    assert window.new_action_button.isEnabled()
     assert "workflow" in window.new_action_button.text().casefold()
     window.thread_button.setFocus(Qt.FocusReason.OtherFocusReason)
     assert window.thread_button.hasFocus()
@@ -592,7 +626,7 @@ def test_v2_narrow_header_keeps_primary_controls_available_in_english_and_japane
         assert window.workflow_button.text() == ("Workflow" if language == "en" else "ワークフロー")
         assert window._appearance_controller.theme.scheme == theme.casefold()
         window.workflow_button.click()
-        assert not window.new_action_button.isEnabled()
+        assert window.new_action_button.isEnabled()
 
 
 def test_v2_navigation_width_collapse_restore_invalid_settings_and_narrow_window(
@@ -1598,7 +1632,7 @@ def test_v2_thread_context_actions_enable_existing_thread_operations(
     window.thread_pane.thread_open_requested.emit("thread-a")
     assert opened == ["codex://threads/thread-a"]
     window.workflow_button.click()
-    assert not window._new_action_button.isEnabled()
+    assert window._new_action_button.isEnabled()
 
 
 def test_v2_folder_action_opens_local_composer_draft_without_post(v2_shell_factory) -> None:
@@ -2116,7 +2150,7 @@ def test_v2_workflow_run_list_connects_shared_controller_without_graph_or_start_
     navigation = window._shell.workflow_navigation
     assert navigation.definitions_button.isChecked()
     assert "definition" in window.new_action_button.text().casefold()
-    assert not window.new_action_button.isEnabled()
+    assert window.new_action_button.isEnabled()
     assert isinstance(window._shell.workflow_page, QWidget)
     assert not isinstance(window._shell.workflow_page, QDialog)
 
@@ -2193,6 +2227,416 @@ def test_v2_workflow_run_list_connects_shared_controller_without_graph_or_start_
     assert "C:/private/workspace" not in displayed_result
     assert {call["kind"] for call in calls} == {"list", "detail", "result"}
     assert not client.control_json_posts
+
+
+def test_v2_definitions_load_in_navigation_and_new_action_creates_only_a_local_draft(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    definition_calls: list[dict[str, object]] = []
+    client.get_control_workflow_definitions = lambda token, *, key, cursor, limit: (
+        definition_calls.append(
+            {"kind": "list", "token": token, "key": key, "cursor": cursor, "limit": limit}
+        )
+        or True
+    )
+    client.abort_workflow_request = lambda _key: True
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    assert definition_calls == []
+
+    window.workflow_button.click()
+    navigation = window._shell.workflow_navigation
+    assert len(definition_calls) == 1
+    assert definition_calls[0]["kind"] == "list"
+    assert definition_calls[0]["token"] == "v2-workflow-token"
+    assert window.new_action_button.isEnabled()
+    assert not isinstance(window._shell.workflow_page, QDialog)
+
+    editor = window._workflow_feature.definition_adapter.editor
+    assert editor.draft_tabs.currentWidget() is editor.graph_widget
+    assert navigation.definitions_list.isVisible()
+    assert editor._definition_list_widget is navigation.definition_list_widget
+    assert navigation.definition_list_widget.parent() is navigation.definitions_navigation
+    window.new_action_button.click()
+    assert editor.current_definition_id is None
+    assert editor.is_new_draft
+    assert not client.control_json_posts
+
+
+def test_v2_definition_filter_and_load_more_keep_selection_local(v2_shell_factory) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+
+    first_list = client.workflow_definition_calls[-1]
+    assert first_list[0] == "list"
+    assert first_list[3] == {"cursor": None, "limit": 50}
+    first_id = "00000000-0000-4000-8000-000000000101"
+    second_id = "00000000-0000-4000-8000-000000000102"
+    client.workflow_succeeded.emit(
+        first_list[1],
+        200,
+        {
+            "definitions": [
+                _v2_definition_summary(first_id, "Alpha definition", revision=3),
+                _v2_definition_summary(second_id, "Beta definition"),
+            ],
+            "next_cursor": "v1:next",
+        },
+    )
+    first_detail = client.workflow_definition_calls[-1]
+    assert first_detail[0] == "detail"
+    assert first_detail[3] == (first_id, None)
+    client.workflow_succeeded.emit(
+        first_detail[1], 200, _v2_definition_detail(first_id, revision=3)
+    )
+
+    navigation = window._shell.workflow_navigation
+    request_count = len(client.workflow_definition_calls)
+    navigation.definition_search_edit.setText("Beta")
+    visible_rows = [
+        navigation.definitions_list.item(index)
+        for index in range(navigation.definitions_list.count())
+        if not navigation.definitions_list.item(index).isHidden()
+    ]
+    assert len(visible_rows) == 1
+    assert second_id in visible_rows[0].text()
+    assert window._workflow_feature.definition_session.current_definition_id == first_id
+    assert len(client.workflow_definition_calls) == request_count
+
+    editor = window._workflow_feature.definition_editor
+    editor.revision_spin.setValue(2)
+    historical_detail = client.workflow_definition_calls[-1]
+    assert historical_detail[0] == "detail"
+    assert historical_detail[3] == (first_id, 2)
+    client.workflow_succeeded.emit(
+        historical_detail[1],
+        200,
+        _v2_definition_detail(first_id, revision=2),
+    )
+    assert editor.selected_revision == 2
+    assert editor.yaml_editor.isReadOnly()
+    editor.latest_button.click()
+    latest_detail = client.workflow_definition_calls[-1]
+    assert latest_detail[0] == "detail"
+    assert latest_detail[3] == (first_id, None)
+    client.workflow_succeeded.emit(
+        latest_detail[1],
+        200,
+        _v2_definition_detail(first_id, revision=3),
+    )
+    assert editor.selected_revision == editor.latest_revision == 3
+    assert not editor.yaml_editor.isReadOnly()
+    assert not editor.run_saved_revision_button.isEnabled()
+
+    navigation.definition_search_edit.clear()
+    navigation.definitions_load_more_button.click()
+    second_list = client.workflow_definition_calls[-1]
+    assert second_list[0] == "list"
+    assert second_list[3] == {"cursor": "v1:next", "limit": 50}
+    client.workflow_succeeded.emit(
+        second_list[1],
+        200,
+        {
+            "definitions": [_v2_definition_summary(second_id, "Beta definition")],
+            "next_cursor": None,
+        },
+    )
+    assert navigation.definitions_list.count() == 2
+    assert window._workflow_feature.definition_session.current_definition_id == first_id
+
+    navigation.definitions_refresh_button.click()
+    refresh = client.workflow_definition_calls[-1]
+    assert refresh[0] == "list"
+    assert refresh[3] == {"cursor": None, "limit": 50}
+    window._refresh_button.click()
+    header_refresh = client.workflow_definition_calls[-1]
+    assert header_refresh[0] == "list"
+    assert header_refresh[3] == {"cursor": None, "limit": 50}
+
+
+def test_v2_hidden_definition_save_ack_resumes_fixed_revision_sync(v2_shell_factory) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    list_call = client.workflow_definition_calls[-1]
+    assert list_call[0] == "list"
+    client.workflow_succeeded.emit(list_call[1], 200, {"definitions": [], "next_cursor": None})
+
+    window.new_action_button.click()
+    editor = window._workflow_feature.definition_editor
+    source = "document:\n  name: Hidden save\n"
+    editor.yaml_editor.setPlainText(source)
+    editor.validate_button.click()
+    validation = client.workflow_definition_calls[-1]
+    assert validation[0] == "validate"
+    client.workflow_succeeded.emit(
+        validation[1],
+        200,
+        {
+            "valid": True,
+            "source_sha256": "a" * 64,
+            "canonical_sha256": "b" * 64,
+            "max_live_codex_jobs": 1,
+        },
+    )
+    editor.create_button.click()
+    first_mutation = client.workflow_definition_calls[-1]
+    assert first_mutation[0] == "create"
+    assert isinstance(first_mutation[3], dict)
+    assert first_mutation[3]["source_yaml"] == source
+    client.workflow_failed.emit(first_mutation[1], 503, "network_error")
+    assert editor.retry_button.isVisible()
+    assert len([call for call in client.workflow_definition_calls if call[0] == "create"]) == 1
+    editor.retry_button.click()
+    mutation = client.workflow_definition_calls[-1]
+    assert mutation[0] == "create"
+    assert mutation[3] == first_mutation[3]
+
+    adapter = window._workflow_feature.definition_adapter
+    window.thread_button.click()
+    assert not adapter.is_open
+    assert adapter.session_alive
+    client.workflow_succeeded.emit(
+        mutation[1],
+        201,
+        {
+            "definition_id": "00000000-0000-4000-8000-000000000103",
+            "revision": 1,
+            "etag": '"workflow-definition-v2-' + "e" * 64 + '"',
+        },
+    )
+    assert client.workflow_definition_calls[-1][0] == "create"
+    assert adapter.controller._pending_revision_sync is not None
+
+    window.workflow_button.click()
+    sync_call = client.workflow_definition_calls[-1]
+    assert sync_call[0] == "detail"
+    assert sync_call[3] == ("00000000-0000-4000-8000-000000000103", 1)
+    assert len([call for call in client.workflow_definition_calls if call[0] == "create"]) == 2
+    client.workflow_succeeded.emit(
+        sync_call[1],
+        200,
+        _v2_definition_detail(
+            "00000000-0000-4000-8000-000000000103",
+            revision=1,
+            source=source,
+            etag='"workflow-definition-v2-' + "e" * 64 + '"',
+        ),
+    )
+    assert adapter.controller._pending_revision_sync is None
+    assert editor.current_definition_id == "00000000-0000-4000-8000-000000000103"
+
+
+def test_v2_definition_update_conflict_preserves_draft_and_etag(v2_shell_factory) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    list_call = client.workflow_definition_calls[-1]
+    definition_id = "00000000-0000-4000-8000-000000000104"
+    client.workflow_succeeded.emit(
+        list_call[1],
+        200,
+        {
+            "definitions": [_v2_definition_summary(definition_id, "CAS definition", revision=2)],
+            "next_cursor": None,
+        },
+    )
+    detail_call = client.workflow_definition_calls[-1]
+    assert detail_call[0] == "detail"
+    client.workflow_succeeded.emit(
+        detail_call[1], 200, _v2_definition_detail(definition_id, revision=2)
+    )
+    editor = window._workflow_feature.definition_editor
+    saved_etag = editor.session.etag
+    edited = "document:\n  name: Draft kept after conflict\n"
+    editor.yaml_editor.setPlainText(edited)
+    editor.save_revision_button.click()
+    update = client.workflow_definition_calls[-1]
+    assert update[0] == "update"
+    assert isinstance(update[3], tuple)
+    assert update[3][0] == definition_id
+    assert update[3][1]["source_yaml"] == edited
+    assert update[3][2] == saved_etag
+
+    client.workflow_failed.emit(update[1], 412, "precondition_failed")
+
+    assert editor.yaml_editor.toPlainText() == edited
+    assert editor.is_dirty
+    assert editor.session.etag == saved_etag
+    assert len([call for call in client.workflow_definition_calls if call[0] == "update"]) == 1
+
+
+def test_v2_unknown_definition_save_can_be_explicitly_discarded(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    list_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(list_call[1], 200, {"definitions": [], "next_cursor": None})
+    window.new_action_button.click()
+    editor = window._workflow_feature.definition_editor
+    editor.yaml_editor.setPlainText("document:\n  name: Pending discard\n")
+    editor.create_button.click()
+    mutation = client.workflow_definition_calls[-1]
+    client.workflow_failed.emit(mutation[1], 503, "network_error")
+    assert editor.discard_pending_button.isVisible()
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.Yes,
+    )
+
+    editor.discard_pending_button.click()
+
+    assert editor.session.mutation_state == "idle"
+    assert editor.is_dirty
+    assert len([call for call in client.workflow_definition_calls if call[0] == "create"]) == 1
+
+
+def test_v2_exit_requires_explicit_discard_of_unknown_save(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    list_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(list_call[1], 200, {"definitions": [], "next_cursor": None})
+    window.new_action_button.click()
+    editor = window._workflow_feature.definition_editor
+    editor.yaml_editor.setPlainText("document:\n  name: Unknown on exit\n")
+    editor.create_button.click()
+    mutation = client.workflow_definition_calls[-1]
+    client.workflow_failed.emit(mutation[1], 503, "network_error")
+    prompts: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args: prompts.append(args) or QMessageBox.StandardButton.Yes,
+    )
+    runtime._detached_launch_started = False
+    runtime._control_token = None
+    runtime._bridge_ready = False
+    runtime._app_server_ready = False
+    runtime._runtime_state = "unavailable"
+    runtime._bridge_transition = False
+
+    runtime._begin_exit()
+
+    assert len(prompts) == 2
+    assert prompts[0][1] == "Discard unresolved save"
+    assert prompts[1][1] == "Discard unsaved definition"
+    assert runtime._exit_finished
+    assert len([call for call in client.workflow_definition_calls if call[0] == "create"]) == 1
+    assert not editor.is_dirty
+
+
+@pytest.mark.parametrize("language", ["en", "ja-JP"])
+@pytest.mark.parametrize("theme", ["Light", "Dark"])
+def test_v2_definitions_navigation_and_graph_fit_narrow_layouts(
+    v2_shell_factory, language: str, theme: str
+) -> None:
+    settings = FakeSettings()
+    settings.values["language"] = language
+    settings.values["appearance/mode"] = theme
+    window, client, runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
+    window.resize(540, 500)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    _application().processEvents()
+
+    navigation = window._shell.workflow_navigation
+    editor = window._workflow_feature.definition_editor
+    assert navigation.definition_search_edit.isVisible()
+    assert navigation.definition_search_edit.width() > 0
+    assert navigation.definitions_list.isVisible()
+    assert navigation.definitions_list.width() > 0
+    assert editor.draft_tabs.currentWidget() is editor.graph_widget
+    assert editor.graph_widget.isVisible()
+    assert editor.graph_widget.width() > 0
+    assert window._appearance_controller.theme.scheme == theme.casefold()
+
+    list_call = client.workflow_definition_calls[-1]
+    long_name = "Workflow definition " + "with a long display name " * 5
+    client.workflow_succeeded.emit(
+        list_call[1],
+        200,
+        {
+            "definitions": [
+                _v2_definition_summary("00000000-0000-4000-8000-000000000105", long_name)
+            ],
+            "next_cursor": None,
+        },
+    )
+    item = navigation.definitions_list.item(0)
+    assert item is not None
+    assert long_name in item.toolTip()
+    if language == "ja-JP":
+        assert navigation.definition_search_edit.placeholderText() == "読み込み済みの定義を絞り込む"
+
+
+def test_v2_exit_confirms_definition_draft_but_tray_hide_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    window, _client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    definitions = window._workflow_feature.definition_adapter
+    editor = definitions.editor
+    window.new_action_button.click()
+    editor.yaml_editor.setPlainText("document:\n  name: Keep until confirmed\n")
+    prompts: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args: prompts.append(args) or QMessageBox.StandardButton.No,
+    )
+
+    window.request_sigint()
+    runtime._on_signal_tick()
+
+    assert len(prompts) == 1
+    assert not runtime._closing
+    assert definitions.session_alive
+    assert editor.is_dirty
+
+    window._tray_state.usable = True
+    window._tray_state.notified = True
+    assert not window.close()
+    assert window.isHidden()
+    assert len(prompts) == 1
+    assert definitions.session_alive
+    assert editor.is_dirty
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args: prompts.append(args) or QMessageBox.StandardButton.Yes,
+    )
+    runtime._detached_launch_started = False
+    runtime._control_token = None
+    runtime._bridge_ready = False
+    runtime._app_server_ready = False
+    runtime._runtime_state = "unavailable"
+    runtime._bridge_transition = False
+    runtime._begin_exit()
+    assert len(prompts) == 2
+    assert runtime._exit_finished
+    assert not editor.is_dirty
+    runtime._begin_exit()
+    assert len(prompts) == 2
 
 
 def test_v2_workflow_filter_and_temporary_list_omission_preserve_selection_generation(
@@ -2625,9 +3069,10 @@ def test_v2_workflow_deactivation_resume_exit_and_mode_actions_preserve_thread_d
     navigation = window._shell.workflow_navigation
     assert calls == []
     assert "definition" in window.new_action_button.text().casefold()
-    assert not window.new_action_button.isEnabled()
+    assert window.new_action_button.isEnabled()
     window.new_action_button.click()
     assert window.composer_controller.state == draft_state
+    assert window._workflow_feature.definition_editor.is_new_draft
     assert not client.control_json_posts
 
     navigation.run_history_button.click()

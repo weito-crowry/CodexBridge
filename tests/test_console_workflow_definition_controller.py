@@ -409,6 +409,9 @@ def test_definitions_controller_token_change_does_not_retry_mutation_and_close_a
     controller.dialog.force_close()
     assert controller.is_open is False
     assert mutation[1] in client.aborted
+    controller.open()
+    assert controller.dialog._force_close is False
+    controller.dialog.force_close()
 
 
 def _open_saved_run_dialog(
