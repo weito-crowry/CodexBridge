@@ -395,6 +395,7 @@ class WorkflowManagementController(QObject):
         self._pending_selected_workflow_id: str | None = None
         self._pending_detail_workflow_id: str | None = None
         self._manual_detail_refresh_id: str | None = None
+        self._manual_result_refresh_id: str | None = None
         self._result_loaded_for: str | None = None
         self._workflows: tuple[WorkflowRunSummary, ...] = ()
         self._list_loaded = False
@@ -488,6 +489,16 @@ class WorkflowManagementController(QObject):
             elif request.kind in {"detail", "result"}:
                 self._pending_detail_workflow_id = request.workflow_id
             self._cancel_inflight()
+        if (
+            request is not None
+            and request.kind == "result"
+            and self._view_flag("refresh_result_on_manual_refresh")
+            and self._result_loaded_for == self._selected_workflow_id
+        ):
+            self._manual_result_refresh_id = self._selected_workflow_id
+        if self._view_flag("refresh_detail_on_resume") and self._selected_workflow_id is not None:
+            self._pending_detail_workflow_id = self._selected_workflow_id
+        self._mark_read_feedback_stale(request)
         self._update_buttons()
 
     def close(self) -> None:
@@ -506,6 +517,7 @@ class WorkflowManagementController(QObject):
         self._pending_selected_workflow_id = None
         self._pending_detail_workflow_id = None
         self._manual_detail_refresh_id = None
+        self._manual_result_refresh_id = None
         self._result_loaded_for = None
         self._list_refresh_pending = False
         self._reset_graph_state(clear_widget=True)
@@ -526,6 +538,7 @@ class WorkflowManagementController(QObject):
         self._cancel_inflight()
         self._pending_detail_workflow_id = None
         self._manual_detail_refresh_id = None
+        self._manual_result_refresh_id = None
         active = self._active_start_dialog
         if active is not None:
             active.force_close()
@@ -577,6 +590,47 @@ class WorkflowManagementController(QObject):
         self._status_message = message
         self._view.set_message(message)
 
+    def _view_flag(self, name: str) -> bool:
+        return getattr(self._view, name, False) is True
+
+    def _set_read_feedback(
+        self,
+        kind: str,
+        state: str,
+        *,
+        message: str | None = None,
+    ) -> bool:
+        callback = getattr(self._view, "set_read_status", None)
+        if not callable(callback):
+            return False
+        callback(kind, state, message=message)
+        return True
+
+    def _set_read_failure(self, kind: str, message: str) -> None:
+        if not self._set_read_feedback(kind, "failed", message=message):
+            self._set_message(message)
+
+    def _mark_read_feedback_stale(self, cancelled_request: _WorkflowRequest | None = None) -> None:
+        workflow_id = self._selected_workflow_id
+        if workflow_id is None:
+            return
+        if self._detail is not None:
+            self._set_read_feedback("detail", "stale")
+        elif (
+            cancelled_request is not None
+            and cancelled_request.kind == "detail"
+            and cancelled_request.workflow_id == workflow_id
+        ):
+            self._set_read_feedback("detail", "not_loaded")
+        if self._result_loaded_for == workflow_id:
+            self._set_read_feedback("result", "stale")
+        elif (
+            cancelled_request is not None
+            and cancelled_request.kind == "result"
+            and cancelled_request.workflow_id == workflow_id
+        ):
+            self._set_read_feedback("result", "not_loaded")
+
     def notify_readiness_changed(self) -> None:
         if self._shutdown:
             return
@@ -587,6 +641,7 @@ class WorkflowManagementController(QObject):
             self._sync_timer()
             return
         old_token = self._availability[1]
+        cancelled_request = self._inflight
         self._availability = snapshot
         self._epoch += 1
         ready = snapshot[0]
@@ -594,6 +649,16 @@ class WorkflowManagementController(QObject):
             notify_start_outcome=True,
             retry_allowed=ready,
         )
+        if (
+            cancelled_request is not None
+            and cancelled_request.kind == "result"
+            and self._view_flag("refresh_result_on_manual_refresh")
+            and self._result_loaded_for == self._selected_workflow_id
+        ):
+            self._manual_result_refresh_id = self._selected_workflow_id
+        if self._view_flag("refresh_detail_on_resume") and self._selected_workflow_id is not None:
+            self._pending_detail_workflow_id = self._selected_workflow_id
+        self._mark_read_feedback_stale(cancelled_request)
         self._reset_graph_state(clear_widget=True)
         if self._auth_blocked_token is not None and snapshot[1] != self._auth_blocked_token:
             self._auth_blocked_token = None
@@ -630,6 +695,11 @@ class WorkflowManagementController(QObject):
         self._graph_terminal_complete = False
         self._graph_terminal_run_id = None
         self._manual_detail_refresh_id = self._selected_workflow_id
+        self._manual_result_refresh_id = (
+            self._selected_workflow_id
+            if self._view_flag("refresh_result_on_manual_refresh")
+            else None
+        )
         # This is an explicit user request. Authentication failures suppress polling,
         # while a manual refresh remains available after reviewing the message.
         if reset_authentication_block:
@@ -678,6 +748,7 @@ class WorkflowManagementController(QObject):
         self._view.clear_result()
         self._reset_graph_state(clear_widget=True)
         self._result_loaded_for = None
+        self._manual_result_refresh_id = None
         if self._manual_detail_refresh_id != workflow_id:
             self._manual_detail_refresh_id = None
         if self._inflight is not None and self._inflight.kind in {
@@ -710,6 +781,7 @@ class WorkflowManagementController(QObject):
         self._pending_selected_workflow_id = None
         self._pending_detail_workflow_id = None
         self._manual_detail_refresh_id = None
+        self._manual_result_refresh_id = None
         self._result_loaded_for = None
         if self._inflight is not None and self._inflight.kind in {
             "detail",
@@ -724,6 +796,7 @@ class WorkflowManagementController(QObject):
     def _request_detail(self, workflow_id: str) -> None:
         if not self._can_request() or self._inflight is not None:
             return
+        self._set_read_feedback("detail", "loading")
         self._send_request(
             "detail",
             workflow_id,
@@ -750,6 +823,7 @@ class WorkflowManagementController(QObject):
             self._cancel_inflight()
         if not self._can_request() or self._inflight is not None:
             return
+        self._set_read_feedback("result", "loading")
         self._send_request(
             "result",
             workflow_id,
@@ -922,9 +996,17 @@ class WorkflowManagementController(QObject):
         accepted = send(key, token)
         if not accepted and self._inflight == request:
             self._inflight = None
-            self._set_message(workflow_error_message("invalid_request"))
+            message = workflow_error_message("invalid_request")
+            if kind == "detail" and workflow_id is not None:
+                if self._view_flag("retry_failed_detail_on_list_poll"):
+                    self._pending_detail_workflow_id = workflow_id
+                self._set_read_failure("detail", message)
+            elif kind == "result":
+                self._set_read_failure("result", message)
+            else:
+                self._set_message(message)
             if kind == "list":
-                self._set_list_status("failed", message=workflow_error_message("invalid_request"))
+                self._set_list_status("failed", message=message)
             self._update_buttons()
 
     def _can_request(self) -> bool:
@@ -1048,12 +1130,22 @@ class WorkflowManagementController(QObject):
 
     def _apply_workflow_detail(self, request: _WorkflowRequest, payload: object) -> None:
         if not isinstance(payload, Mapping) or payload.get("workflow_id") != request.workflow_id:
-            self._set_message(workflow_error_message("invalid_json"))
+            message = workflow_error_message("invalid_json")
+            if request.workflow_id is not None and self._view_flag(
+                "retry_failed_detail_on_list_poll"
+            ):
+                self._pending_detail_workflow_id = request.workflow_id
+            self._set_read_failure("detail", message)
             return
         try:
             detail = WorkflowDetailSnapshot.from_payload(payload)
         except ValueError:
-            self._set_message(workflow_error_message("invalid_json"))
+            message = workflow_error_message("invalid_json")
+            if request.workflow_id is not None and self._view_flag(
+                "retry_failed_detail_on_list_poll"
+            ):
+                self._pending_detail_workflow_id = request.workflow_id
+            self._set_read_failure("detail", message)
             return
         run_id = payload.get("run_id")
         if (
@@ -1064,8 +1156,13 @@ class WorkflowManagementController(QObject):
             self._reset_graph_state(clear_widget=True)
         self._detail = detail
         self._view.set_detail(detail)
+        self._set_read_feedback("detail", "success")
         status = detail.status
-        if status == "succeeded" and request.workflow_id != self._result_loaded_for:
+        force_result_refresh = self._manual_result_refresh_id == request.workflow_id
+        self._manual_result_refresh_id = None
+        if status == "succeeded" and (
+            request.workflow_id != self._result_loaded_for or force_result_refresh
+        ):
             self._request_result(request.workflow_id or "")
         if self._inflight is None and request.workflow_id is not None:
             self._request_graph_tasks()
@@ -1077,16 +1174,19 @@ class WorkflowManagementController(QObject):
         payload: object,
     ) -> None:
         if status_code == 202:
-            self._set_message(workflow_error_message("workflow_in_progress"))
+            message = workflow_error_message("workflow_in_progress")
+            if not self._set_read_feedback("result", "loading", message=message):
+                self._set_message(message)
             if request.workflow_id is not None:
                 self._request_graph_tasks()
             return
         if not isinstance(payload, Mapping):
-            self._set_message(workflow_error_message("invalid_json"))
+            self._set_read_failure("result", workflow_error_message("invalid_json"))
             return
         self._view.set_result(payload)
         self._result_loaded_for = request.workflow_id
-        self._set_message(tr("Workflow result updated"))
+        if not self._set_read_feedback("result", "success"):
+            self._set_message(tr("Workflow result updated"))
         if request.workflow_id is not None:
             self._request_graph_tasks()
 
@@ -1217,11 +1317,15 @@ class WorkflowManagementController(QObject):
             if request.workflow_id is not None and self._inflight is None:
                 self._request_graph_events(request.workflow_id)
         elif request.kind == "detail" and isinstance(request.workflow_id, str):
-            self._view.set_error_classification(code)
-            self._set_message(message)
+            if self._view_flag("retry_failed_detail_on_list_poll"):
+                self._pending_detail_workflow_id = request.workflow_id
+            if not self._set_read_feedback("detail", "failed", message=message):
+                self._view.set_error_classification(code)
+                self._set_message(message)
         elif request.kind == "result":
-            self._set_message(message)
-            self._view.set_error_classification(code)
+            if not self._set_read_feedback("result", "failed", message=message):
+                self._set_message(message)
+                self._view.set_error_classification(code)
         elif request.kind == "start" and self._active_start_dialog is not None:
             outcome_unknown = (
                 code

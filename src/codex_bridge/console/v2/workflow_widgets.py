@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 
 from PySide6.QtCore import QModelIndex, QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -60,6 +61,10 @@ class WorkflowNavigationPage(QWidget):
         self.run_history_button = QPushButton(tr("Run history"), self)
         self.definitions_button.setCheckable(True)
         self.run_history_button.setCheckable(True)
+        self.subpage_button_group = QButtonGroup(self)
+        self.subpage_button_group.setExclusive(True)
+        self.subpage_button_group.addButton(self.definitions_button)
+        self.subpage_button_group.addButton(self.run_history_button)
         mode_layout.addWidget(self.definitions_button, 1)
         mode_layout.addWidget(self.run_history_button, 1)
         layout.addLayout(mode_layout)
@@ -295,6 +300,9 @@ class WorkflowWorkspacePage(QWidget):
         super().__init__(parent)
         self.setObjectName("v2WorkflowWorkspace")
         self._subpage = DEFINITIONS_SUBPAGE
+        self._detail_snapshot_loaded = False
+        self._result_snapshot_loaded = False
+        self._read_errors: dict[str, str | None] = {"detail": None, "result": None}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(8)
@@ -335,6 +343,10 @@ class WorkflowWorkspacePage(QWidget):
         form.addRow(tr("Status"), self.status_value_label)
         form.addRow(tr("Run ID"), self.run_id_label)
         run_layout.addLayout(form)
+        self.detail_status_label = QLabel(tr("Details not loaded."), self.run_page)
+        self.detail_status_label.setObjectName("v2WorkflowDetailStatus")
+        self.detail_status_label.setWordWrap(True)
+        run_layout.addWidget(self.detail_status_label)
         self.detail_text = QPlainTextEdit(self.run_page)
         self.detail_text.setObjectName("v2WorkflowDetailFields")
         self.detail_text.setReadOnly(True)
@@ -344,6 +356,10 @@ class WorkflowWorkspacePage(QWidget):
         run_layout.addWidget(self.detail_text, 2)
         self.result_heading = QLabel(tr("Result"), self.run_page)
         run_layout.addWidget(self.result_heading)
+        self.result_status_label = QLabel(tr("Result not loaded."), self.run_page)
+        self.result_status_label.setObjectName("v2WorkflowResultStatus")
+        self.result_status_label.setWordWrap(True)
+        run_layout.addWidget(self.result_status_label)
         self.result_view = QPlainTextEdit(self.run_page)
         self.result_view.setObjectName("v2WorkflowResult")
         self.result_view.setReadOnly(True)
@@ -368,7 +384,9 @@ class WorkflowWorkspacePage(QWidget):
         self.set_message(workflow_error_message(code))
 
     def clear_detail(self) -> None:
-        self.set_message("")
+        self._detail_snapshot_loaded = False
+        self._read_errors["detail"] = None
+        self._render_read_status("detail", "not_loaded")
         self.workflow_id_label.clear()
         self.status_value_label.setText(tr("Unknown"))
         self.run_id_label.clear()
@@ -376,7 +394,7 @@ class WorkflowWorkspacePage(QWidget):
         self.detail_text.setPlaceholderText(tr("Select a run to see its details."))
 
     def set_detail(self, detail: WorkflowDetailSnapshot) -> None:
-        self.set_message("")
+        self._detail_snapshot_loaded = True
         self.workflow_id_label.setText(_display_identifier(detail.workflow_id))
         self.workflow_id_label.setToolTip(self.workflow_id_label.text())
         self.status_value_label.setText(workflow_status_label(detail.status))
@@ -385,15 +403,75 @@ class WorkflowWorkspacePage(QWidget):
         self.detail_text.setPlainText("\n".join(_detail_lines(detail)))
 
     def clear_result(self) -> None:
+        self._result_snapshot_loaded = False
+        self._read_errors["result"] = None
+        self._render_read_status("result", "not_loaded")
         self.result_view.clear()
 
     def set_result(self, payload: object) -> None:
+        self._result_snapshot_loaded = True
         safe_payload = _redact_result(payload)
         final_text = _extract_final_text(payload)
         document = {"result": safe_payload}
         if final_text is not None:
             document["final_text"] = str(_redact_result(final_text))
         self.result_view.setPlainText(json.dumps(document, ensure_ascii=False, indent=2))
+
+    def set_read_status(self, kind: str, state: str, *, message: str | None = None) -> None:
+        if kind not in self._read_errors:
+            return
+        if state == "failed":
+            self._read_errors[kind] = message or tr("Request failed.")
+        elif state == "success":
+            self._read_errors[kind] = None
+        self._render_read_status(kind, state, message=message)
+
+    def _render_read_status(self, kind: str, state: str, *, message: str | None = None) -> None:
+        has_snapshot = (
+            self._detail_snapshot_loaded if kind == "detail" else self._result_snapshot_loaded
+        )
+        label = self.detail_status_label if kind == "detail" else self.result_status_label
+        if state == "loading":
+            base = (
+                tr("Refreshing details; showing previous values.")
+                if kind == "detail" and has_snapshot
+                else tr("Loading details…")
+                if kind == "detail"
+                else tr("Refreshing result; showing previous value.")
+                if has_snapshot
+                else tr("Loading result…")
+            )
+        elif state == "success":
+            base = tr("Details loaded.") if kind == "detail" else tr("Result loaded.")
+        elif state == "failed":
+            base = (
+                tr("Could not refresh details; showing previous values.")
+                if kind == "detail" and has_snapshot
+                else tr("Could not load details.")
+                if kind == "detail"
+                else tr("Could not refresh result; showing previous value.")
+                if has_snapshot
+                else tr("Could not load result.")
+            )
+        elif state == "stale" and has_snapshot:
+            base = (
+                tr("Showing previous details; may be stale.")
+                if kind == "detail"
+                else tr("Showing previous result; may be stale.")
+            )
+        elif state == "not_loaded":
+            base = tr("Details not loaded.") if kind == "detail" else tr("Result not loaded.")
+        else:
+            base = tr("Details not loaded.") if kind == "detail" else tr("Result not loaded.")
+            state = "not_loaded"
+        details = [base]
+        error = self._read_errors[kind]
+        if error and state != "failed":
+            details.append(tr("Previous read error: {p0}", p0=error))
+        if message:
+            details.append(message)
+        label.setProperty("state", state)
+        label.setText("\n".join(details))
 
 
 def _short_id(value: str) -> str:

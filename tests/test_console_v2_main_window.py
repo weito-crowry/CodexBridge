@@ -2249,6 +2249,304 @@ def test_v2_workflow_filter_and_temporary_list_omission_preserve_selection_gener
     assert navigation.search_edit.text() == "run-b"
 
 
+def test_v2_workflow_subpage_buttons_stay_selected_on_real_reclick(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, _aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    navigation = _open_v2_workflow_runs(window)
+
+    assert navigation.run_history_button.isChecked()
+    first_list_count = len([call for call in calls if call["kind"] == "list"])
+    QTest.mouseClick(navigation.run_history_button, Qt.MouseButton.LeftButton)
+    assert navigation.run_history_button.isChecked()
+    assert not navigation.definitions_button.isChecked()
+    assert len([call for call in calls if call["kind"] == "list"]) == first_list_count
+    navigation.run_history_button.setFocus()
+    QTest.keyClick(navigation.run_history_button, Qt.Key.Key_Space)
+    assert navigation.run_history_button.isChecked()
+    assert not navigation.definitions_button.isChecked()
+    assert len([call for call in calls if call["kind"] == "list"]) == first_list_count
+
+    QTest.mouseClick(navigation.definitions_button, Qt.MouseButton.LeftButton)
+    assert navigation.definitions_button.isChecked()
+    assert not navigation.run_history_button.isChecked()
+    controller = window._workflow_management_controller
+    assert not controller.snapshot.display_active
+    request_count = len(calls)
+    QTest.mouseClick(navigation.definitions_button, Qt.MouseButton.LeftButton)
+    assert navigation.definitions_button.isChecked()
+    assert len(calls) == request_count
+    assert not controller.snapshot.display_active
+
+
+def test_v2_workflow_detail_feedback_retries_same_row_and_preserves_last_good(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, _aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    navigation = _open_v2_workflow_runs(window)
+    rows = {"workflows": [{"workflow_id": "run-a", "status": "running"}]}
+    _succeed_v2_workflow_call(client, calls[-1], rows)
+    navigation.workflow_list.setCurrentItem(navigation.workflow_list.topLevelItem(0))
+    controller = window._workflow_management_controller
+    first_detail = calls[-1]
+    assert first_detail["kind"] == "detail"
+    assert navigation.workflow_list.currentItem() is not None
+    client.workflow_failed.emit(first_detail["key"], 503, "network_error")
+    detail_status = window._shell.workflow_page.detail_status_label
+    assert detail_status.property("state") == "failed"
+    failed_detail_text = detail_status.text()
+
+    controller._refresh_if_ready()
+    list_call = calls[-1]
+    assert list_call["kind"] == "list"
+    _succeed_v2_workflow_call(client, list_call, rows)
+    retry_detail = calls[-1]
+    assert retry_detail["kind"] == "detail"
+    assert retry_detail["workflow_id"] == "run-a"
+    assert detail_status.property("state") == "loading"
+    assert "workflow connection failed" in detail_status.text().casefold()
+    assert detail_status.text() != failed_detail_text
+    _succeed_v2_workflow_call(
+        client,
+        retry_detail,
+        {"workflow_id": "run-a", "run_id": "run-a-1", "status": "running"},
+    )
+    assert detail_status.property("state") == "success"
+    assert "workflow connection failed" not in detail_status.text().casefold()
+    assert window._shell.workflow_page.run_id_label.text() == "run-a-1"
+
+    controller.refresh()
+    list_call = calls[-1]
+    _succeed_v2_workflow_call(client, list_call, rows)
+    invalid_detail = calls[-1]
+    assert invalid_detail["kind"] == "detail"
+    _succeed_v2_workflow_call(
+        client,
+        invalid_detail,
+        {"workflow_id": "wrong-run", "run_id": "run-invalid", "status": "succeeded"},
+    )
+    assert detail_status.property("state") == "failed"
+    assert window._shell.workflow_page.run_id_label.text() == "run-a-1"
+    invalid_detail_text = detail_status.text()
+
+    controller._refresh_if_ready()
+    list_call = calls[-1]
+    assert list_call["kind"] == "list"
+    _succeed_v2_workflow_call(client, list_call, rows)
+    retry_detail = calls[-1]
+    assert retry_detail["kind"] == "detail"
+    assert detail_status.property("state") == "loading"
+    assert "workflow response was invalid" in detail_status.text().casefold()
+    assert detail_status.text() != invalid_detail_text
+    assert window._shell.workflow_page.run_id_label.text() == "run-a-1"
+    _succeed_v2_workflow_call(
+        client,
+        retry_detail,
+        {"workflow_id": "run-a", "run_id": "run-a-2", "status": "running"},
+    )
+    assert detail_status.property("state") == "success"
+    assert "workflow response was invalid" not in detail_status.text().casefold()
+    assert window._shell.workflow_page.run_id_label.text() == "run-a-2"
+
+    original_detail_get = client.get_control_workflow_detail
+    rejected_requests: list[str] = []
+
+    def reject_detail(workflow_id: str, token: str, *, key: str) -> bool:
+        del token
+        rejected_requests.append(f"{workflow_id}:{key}")
+        return False
+
+    client.get_control_workflow_detail = reject_detail
+    controller.refresh()
+    list_call = calls[-1]
+    _succeed_v2_workflow_call(client, list_call, rows)
+    assert rejected_requests
+    assert detail_status.property("state") == "failed"
+    assert controller.snapshot.pending_detail_workflow_id == "run-a"
+
+    client.get_control_workflow_detail = original_detail_get
+    controller._refresh_if_ready()
+    list_call = calls[-1]
+    assert list_call["kind"] == "list"
+    _succeed_v2_workflow_call(client, list_call, rows)
+    retry_detail = calls[-1]
+    assert retry_detail["kind"] == "detail"
+    _succeed_v2_workflow_call(
+        client,
+        retry_detail,
+        {"workflow_id": "run-a", "run_id": "run-a-3", "status": "running"},
+    )
+    assert detail_status.property("state") == "success"
+    assert window._shell.workflow_page.run_id_label.text() == "run-a-3"
+
+
+def test_v2_workflow_result_feedback_is_independent_and_hidden_reads_stay_stale(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    navigation = _open_v2_workflow_runs(window)
+    rows = {"workflows": [{"workflow_id": "run-a", "status": "succeeded"}]}
+    _succeed_v2_workflow_call(client, calls[-1], rows)
+    navigation.workflow_list.setCurrentItem(navigation.workflow_list.topLevelItem(0))
+    detail_call = calls[-1]
+    _succeed_v2_workflow_call(
+        client,
+        detail_call,
+        {"workflow_id": "run-a", "run_id": "run-a-1", "status": "succeeded"},
+    )
+    result_call = calls[-1]
+    assert result_call["kind"] == "result"
+    result_status = window._shell.workflow_page.result_status_label
+    client.workflow_failed.emit(result_call["key"], 503, "network_error")
+    assert result_status.property("state") == "failed"
+    failed_result_text = result_status.text()
+
+    controller = window._workflow_management_controller
+    controller._refresh_if_ready()
+    list_call = calls[-1]
+    assert list_call["kind"] == "list"
+    _succeed_v2_workflow_call(client, list_call, rows)
+    assert result_status.property("state") == "failed"
+    assert result_status.text() == failed_result_text
+
+    controller.refresh()
+    list_call = calls[-1]
+    _succeed_v2_workflow_call(client, list_call, rows)
+    detail_call = calls[-1]
+    assert detail_call["kind"] == "detail"
+    _succeed_v2_workflow_call(
+        client,
+        detail_call,
+        {"workflow_id": "run-a", "run_id": "run-a-1", "status": "succeeded"},
+    )
+    result_call = calls[-1]
+    assert result_call["kind"] == "result"
+    assert result_status.property("state") == "loading"
+    assert "workflow connection failed" in result_status.text().casefold()
+    _succeed_v2_workflow_call(
+        client,
+        result_call,
+        {"result": {"final_text": "last good result", "token": "secret-value"}},
+    )
+    assert result_status.property("state") == "success"
+    assert "workflow connection failed" not in result_status.text().casefold()
+    result_text = window._shell.workflow_page.result_view.toPlainText()
+    assert "last good result" in result_text
+    assert "secret-value" not in result_text
+
+    controller.refresh()
+    list_call = calls[-1]
+    _succeed_v2_workflow_call(client, list_call, rows)
+    refresh_detail = calls[-1]
+    assert refresh_detail["kind"] == "detail"
+    _succeed_v2_workflow_call(
+        client,
+        refresh_detail,
+        {"workflow_id": "run-a", "run_id": "run-a-1", "status": "succeeded"},
+    )
+    late_result = calls[-1]
+    assert late_result["kind"] == "result"
+    window.hide()
+    assert late_result["key"] in aborted
+    assert window._shell.workflow_page.detail_status_label.property("state") == "stale"
+    assert result_status.property("state") == "stale"
+    _succeed_v2_workflow_call(
+        client,
+        late_result,
+        {"result": {"final_text": "late result must be ignored"}},
+    )
+    assert window._shell.workflow_page.run_id_label.text() == "run-a-1"
+    assert result_status.property("state") == "stale"
+    assert window._shell.workflow_page.result_view.toPlainText() == result_text
+
+    window.show()
+    resumed_list = calls[-1]
+    assert resumed_list["kind"] == "list"
+    _succeed_v2_workflow_call(client, resumed_list, rows)
+    late_detail = calls[-1]
+    assert late_detail["kind"] == "detail"
+    window.hide()
+    assert late_detail["key"] in aborted
+    _succeed_v2_workflow_call(
+        client,
+        late_detail,
+        {"workflow_id": "run-a", "run_id": "run-a-late", "status": "failed"},
+    )
+    assert window._shell.workflow_page.run_id_label.text() == "run-a-1"
+    assert window._shell.workflow_page.result_view.toPlainText() == result_text
+
+
+def test_v2_workflow_old_selection_and_readiness_responses_do_not_change_feedback(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    navigation = _open_v2_workflow_runs(window)
+    _succeed_v2_workflow_call(
+        client,
+        calls[-1],
+        {
+            "workflows": [
+                {"workflow_id": "run-a", "status": "running"},
+                {"workflow_id": "run-b", "status": "running"},
+            ]
+        },
+    )
+    navigation.workflow_list.setCurrentItem(navigation.workflow_list.topLevelItem(0))
+    old_selection_call = calls[-1]
+    navigation.workflow_list.setCurrentItem(navigation.workflow_list.topLevelItem(1))
+    current_detail = calls[-1]
+    assert old_selection_call["workflow_id"] == "run-a"
+    assert current_detail["workflow_id"] == "run-b"
+    assert old_selection_call["key"] in aborted
+    client.workflow_failed.emit(old_selection_call["key"], 503, "network_error")
+    assert window._workflow_management_controller.snapshot.selected_workflow_id == "run-b"
+    assert window._shell.workflow_page.detail_status_label.property("state") == "loading"
+    _succeed_v2_workflow_call(
+        client,
+        current_detail,
+        {"workflow_id": "run-b", "run_id": "run-b-1", "status": "running"},
+    )
+    assert window._shell.workflow_page.workflow_id_label.text() == "run-b"
+
+    controller = window._workflow_management_controller
+    controller.refresh()
+    list_call = calls[-1]
+    _succeed_v2_workflow_call(
+        client,
+        list_call,
+        {
+            "workflows": [
+                {"workflow_id": "run-a", "status": "running"},
+                {"workflow_id": "run-b", "status": "running"},
+            ]
+        },
+    )
+    old_epoch_detail = calls[-1]
+    old_epoch = controller.snapshot.epoch
+    _make_v2_workflow_ready(runtime, "token-new")
+    assert old_epoch_detail["key"] in aborted
+    assert controller.snapshot.epoch > old_epoch
+    client.workflow_failed.emit(old_epoch_detail["key"], 503, "network_error")
+    assert controller.snapshot.selected_workflow_id == "run-b"
+    assert controller.snapshot.detail is not None
+    assert controller.snapshot.detail.run_id == "run-b-1"
+    assert controller.snapshot.availability_ready
+    assert controller.snapshot.in_flight_kind == "list"
+    assert window._shell.workflow_page.detail_status_label.property("state") == "stale"
+
+
 def test_v2_workflow_readiness_epochs_auth_block_and_empty_failure_states(
     v2_shell_factory,
 ) -> None:

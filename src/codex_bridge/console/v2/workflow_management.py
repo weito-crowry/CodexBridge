@@ -77,6 +77,21 @@ class _WorkflowV2ViewPort(WorkflowManagementViewPort):
     def set_result(self, payload: object) -> None:
         self._workspace.set_result(payload)
 
+    def set_read_status(self, kind: str, state: str, *, message: str | None = None) -> None:
+        self._workspace.set_read_status(kind, state, message=message)
+
+    @property
+    def refresh_detail_on_resume(self) -> bool:
+        return True
+
+    @property
+    def retry_failed_detail_on_list_poll(self) -> bool:
+        return True
+
+    @property
+    def refresh_result_on_manual_refresh(self) -> bool:
+        return True
+
     def set_start_enabled(self, _enabled: bool) -> None:
         return
 
