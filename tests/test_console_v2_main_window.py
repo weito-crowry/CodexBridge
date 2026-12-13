@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+from collections.abc import Mapping
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
@@ -1122,6 +1123,7 @@ def test_v2_selected_activity_updates_shared_status_and_notification_dedupe(
 
 
 def test_v2_snapshot_duplicate_activity_still_hands_off_selected_notification(
+    monkeypatch: pytest.MonkeyPatch,
     v2_shell_factory,
 ) -> None:
     window, client, _runtime, _probe, settings = v2_shell_factory()
@@ -1150,13 +1152,29 @@ def test_v2_snapshot_duplicate_activity_still_hands_off_selected_notification(
     )
     assert shown == []
     assert len(window._activity_state.rows) == 1
+    notification_calls: list[Mapping[str, object]] = []
+    original_handle_activity = window._notification_controller.handle_activity
+
+    def record_notification_handoff(activity: Mapping[str, object]) -> None:
+        notification_calls.append(activity)
+        original_handle_activity(activity)
+
+    monkeypatch.setattr(
+        window._notification_controller, "handle_activity", record_notification_handoff
+    )
 
     client.activity(1, activity)
     client.activity(1, activity)
 
-    assert len(shown) == 1
+    assert shown == []
     assert len(window._activity_state.rows) == 1
     assert window.thread_session.thread_turn_statuses["thread-a"] == "needs_approval"
+    assert notification_calls == []
+
+    new_activity = {**activity, "activity_id": "live-approval", "summary": "Live approval"}
+    client.activity(1, new_activity)
+    client.activity(1, new_activity)
+    assert len(notification_calls) == 1
 
 
 def test_v2_stale_selected_activity_does_not_handoff_notifications(v2_shell_factory) -> None:
@@ -1447,6 +1465,26 @@ def test_v2_copy_content_uses_shared_paging_and_result_route(v2_shell_factory, m
     assert copied == ["User:\nOld\n\nAgent:\nNew"]
 
 
+def test_v2_copy_paging_does_not_continue_during_runtime_closing(v2_shell_factory) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.thread_pane.thread_copy_requested.emit("thread-a")
+    key = next(iter(window._thread_interaction_operations._pending_thread_copies))
+    requests_before = len(client.requests)
+
+    runtime._closing = True
+    try:
+        runtime._exit_callbacks.disable_composer_controls()
+        window._apply_api_result(
+            key,
+            {"items": [], "next_cursor": "older"},
+        )
+
+        assert window._thread_interaction_operations._pending_thread_copies == {}
+        assert len(client.requests) == requests_before
+    finally:
+        runtime._closing = False
+
+
 def test_v2_thread_operation_errors_use_shared_failure_status(
     v2_shell_factory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1498,6 +1536,81 @@ def test_v2_bulk_naming_preview_posts_and_routes_completion(v2_shell_factory) ->
 
     assert "Renamed 1" in dialog.progress_label.text()
     assert any(request_key == "threads" for request_key, _, _ in client.requests)
+
+
+def test_v2_bulk_rename_refresh_updates_selected_header_and_composer_target(
+    v2_shell_factory,
+) -> None:
+    application = _application()
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    client.result(
+        "threads",
+        {
+            "threads": [
+                {"id": "thread-a", "name": "", "preview": "# Bulk title", "cwd": str(Path.cwd())}
+            ]
+        },
+    )
+    window._on_thread_selected("thread-a")
+    client.result("selection:1:detail", {"id": "thread-a", "name": "Old detail name"})
+    assert window.thread_title_label.text() == "Old detail name"
+
+    window._bulk_thread_naming.open_preview()
+    dialog = window._bulk_thread_naming.dialog
+    assert dialog is not None
+    dialog.confirm_button.click()
+    application.processEvents()
+    key = client.json_posts[-1][0]
+    client.result(key, {"thread_id": "thread-a", "status": "renamed"})
+    application.processEvents()
+    client.result(
+        "threads",
+        {"threads": [{"id": "thread-a", "name": "Bulk title", "cwd": str(Path.cwd())}]},
+    )
+
+    assert window.thread_title_label.text() == "Bulk title"
+    assert window.thread_pane.thread_name("thread-a") == "Bulk title"
+    assert "Bulk title" in window.composer_controller.state.target
+
+
+@pytest.mark.parametrize("active_request", [False, True])
+def test_v2_bulk_naming_does_not_post_after_runtime_closing(
+    active_request: bool, v2_shell_factory
+) -> None:
+    application = _application()
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    client.result(
+        "threads",
+        {
+            "threads": [
+                {"id": "thread-a", "name": "", "preview": "# First title"},
+                {"id": "thread-b", "name": "", "preview": "# Second title"},
+            ]
+        },
+    )
+    window._bulk_thread_naming.open_preview()
+    dialog = window._bulk_thread_naming.dialog
+    assert dialog is not None
+    dialog.confirm_button.click()
+    if active_request:
+        application.processEvents()
+        assert len(client.json_posts) == 1
+        key = client.json_posts[0][0]
+
+    runtime._closing = True
+    try:
+        runtime._exit_callbacks.disable_composer_controls()
+        if active_request:
+            window._apply_api_result(
+                key,
+                {"thread_id": "thread-a", "status": "renamed"},
+            )
+        application.processEvents()
+
+        assert len(client.json_posts) == int(active_request)
+        assert window._bulk_thread_naming.dialog is None
+    finally:
+        runtime._closing = False
     dialog.confirm_button.click()
 
 
@@ -1786,6 +1899,56 @@ def test_v2_composer_only_accepts_tracked_selected_status(v2_shell_factory) -> N
     assert window.composer_controller.state.stop_visible
 
 
+@pytest.mark.parametrize("failure_kind", ["invalid_payload", "http_error"])
+def test_v2_selected_status_failures_clear_composer_stop_state_once(
+    failure_kind: str, managed_v2_shell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window, client, _runtime, _probe, _settings = managed_v2_shell()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    valid_status = {
+        "thread_id": "thread-a",
+        "state": "in_progress",
+        "turn_id": "turn-a",
+        "pending_request": None,
+        "recent_activities": [],
+    }
+    client.result("selection:1:status", valid_status)
+    assert window.composer_controller.state.stop_enabled
+
+    handoffs: list[tuple[int, str]] = []
+    finish_calls: list[str] = []
+    composer = window.composer_controller
+    apply_error = composer.apply_selected_status_error
+    finish_response = window._selection_read_binding.finish_response
+
+    def record_handoff(generation: int, thread_id: str) -> bool:
+        handoffs.append((generation, thread_id))
+        return apply_error(generation, thread_id)
+
+    def record_finish(key: str) -> None:
+        finish_calls.append(key)
+        finish_response(key)
+
+    monkeypatch.setattr(composer, "apply_selected_status_error", record_handoff)
+    monkeypatch.setattr(window._selection_read_binding, "finish_response", record_finish)
+    window._request_selected_status()
+    if failure_kind == "invalid_payload":
+        client.result(
+            "selection:1:status",
+            {"thread_id": "thread-b", "state": "completed", "turn_id": "turn-b"},
+        )
+    else:
+        client.failure("selection:1:status", "status unavailable")
+
+    assert handoffs == [(1, "thread-a")]
+    assert finish_calls == ["selection:1:status"]
+    assert window.thread_session.thread_turn_statuses["thread-a"] == "in_progress"
+    assert "status" in window._selected_read_errors
+    assert not composer.state.stop_visible
+    assert not composer.state.stop_enabled
+
+
 def test_v2_composer_selection_is_committed_before_synchronous_status_response(
     monkeypatch: pytest.MonkeyPatch, v2_shell_factory
 ) -> None:
@@ -1968,6 +2131,162 @@ def test_v2_new_draft_hides_history_without_losing_selection_or_history(
     assert window.composer_controller.state.is_new_draft
     assert window.composer_controller.state.prompt == "draft kept across list updates"
     assert window.composer_controller.state.access == "danger-full-access"
+
+
+@pytest.mark.parametrize(
+    ("observation", "activity_type", "activity_status", "expected_state", "stop_visible"),
+    [
+        ("activity", "turn_started", "in_progress", "in_progress", True),
+        ("activity", "user_input_requested", "requested", "needs_input", False),
+        ("status", "", "", "in_progress", True),
+    ],
+)
+def test_v2_returning_from_new_draft_restores_current_thread_observations(
+    observation: str,
+    activity_type: str,
+    activity_status: str,
+    expected_state: str,
+    stop_visible: bool,
+    managed_v2_shell,
+) -> None:
+    window, client, _runtime, _probe, _settings = managed_v2_shell()
+    window.show()
+    client.result(
+        "threads",
+        {"threads": [{"id": "thread-a", "name": "Alpha", "cwd": str(Path.cwd())}]},
+    )
+    window._on_thread_selected("thread-a")
+    client.result(
+        "selection:1:status",
+        {
+            "thread_id": "thread-a",
+            "state": "not_loaded",
+            "recent_activities": [],
+        },
+    )
+    client.result(
+        "selection:1:history:items",
+        {
+            "items": [
+                {
+                    "turn_id": "turn-history",
+                    "item": {
+                        "id": "item-history",
+                        "type": "agentMessage",
+                        "text": "history preserved",
+                    },
+                }
+            ],
+            "turn_model_metadata": {
+                "turn-history": {
+                    "model_candidates": [{"model": "history-model", "reasoning_effort": "high"}],
+                    "model_resolution_status": "resolved",
+                }
+            },
+            "turn_access_metadata": {
+                "turn-history": {
+                    "access_candidates": ["workspace-write"],
+                    "access_resolution_status": "resolved",
+                }
+            },
+        },
+    )
+    composer = window.composer_controller
+    window.composer_widget.input.setPlainText("thread-specific prompt")
+    history_entries = tuple(window._history_timeline.entries)
+    selection_generation = window.thread_session.selection_generation
+    stream_generation = window._history_stream._stream_generation
+    status_requests_before = sum(key == "selection:1:status" for key, _, _ in client.requests)
+
+    window._new_action_button.click()
+    window.composer_widget.input.setPlainText("new draft prompt")
+    if observation == "status":
+        window._request_selected_status()
+        client.result(
+            "selection:1:status",
+            {
+                "thread_id": "thread-a",
+                "state": "in_progress",
+                "turn_id": "turn-live",
+                "pending_request": None,
+                "thread_metadata": {
+                    "model": "current-model",
+                    "reasoning_effort": "medium",
+                    "sandbox_mode": "workspace-write",
+                },
+                "recent_activities": [],
+            },
+        )
+    else:
+        client.activity(
+            stream_generation,
+            {
+                "activity_id": f"draft-{activity_type}",
+                "thread_id": "thread-a",
+                "turn_id": "turn-live",
+                "type": activity_type,
+                "status": activity_status,
+                "summary": "observed while drafting",
+                "details": {},
+            },
+        )
+    assert composer.state.is_new_draft
+
+    window._on_thread_selected("thread-a")
+
+    state = composer.state
+    assert not state.is_new_draft
+    assert state.prompt == "thread-specific prompt"
+    assert state.send_enabled is False
+    assert state.stop_visible is stop_visible
+    assert state.stop_enabled is stop_visible
+    assert state.readonly_metadata.model == (
+        "current-model" if observation == "status" else "history-model"
+    )
+    assert state.readonly_metadata.effort == ("medium" if observation == "status" else "high")
+    assert state.readonly_metadata.access == "workspace-write"
+    assert window.thread_session.thread_turn_statuses["thread-a"] == expected_state
+    assert window.thread_session.selection_generation == selection_generation
+    assert window._history_stream._stream_generation == stream_generation
+    assert tuple(window._history_timeline.entries) == history_entries
+    expected_status_requests = status_requests_before + (2 if observation == "status" else 1)
+    assert sum(key == "selection:1:status" for key, _, _ in client.requests) == (
+        expected_status_requests
+    )
+
+
+def test_v2_returning_from_new_draft_drops_old_bridge_stop_target(v2_shell_factory) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result(
+        "selection:1:status",
+        {
+            "thread_id": "thread-a",
+            "state": "in_progress",
+            "turn_id": "turn-old-owner",
+            "pending_request": None,
+            "recent_activities": [],
+        },
+    )
+    assert window.composer_controller.state.stop_visible
+    window._new_action_button.click()
+    window.composer_widget.input.setPlainText("draft remains available")
+
+    runtime._bridge_generation += 1
+    runtime._view_callbacks.sync_composer_ownership()
+    status_requests_before = sum(key == "selection:1:status" for key, _, _ in client.requests)
+    window._on_thread_selected("thread-a")
+
+    state = window.composer_controller.state
+    assert not state.is_new_draft
+    assert state.prompt == ""
+    assert not state.stop_visible
+    assert not state.stop_enabled
+    assert window._composer_controller._stop_target is None
+    assert sum(key == "selection:1:status" for key, _, _ in client.requests) == (
+        status_requests_before + 1
+    )
 
 
 def test_v2_global_stream_external_candidates_notifications_retry_and_stale_events(

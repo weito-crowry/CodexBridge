@@ -151,6 +151,9 @@ class ThreadInteractionOperations:
         if self._pending_thread_copies.pop(key, None) is not None:
             self._ports.report_status(tr("Could not copy thread content"))
 
+    def cancel_pending_copies(self) -> None:
+        self._pending_thread_copies.clear()
+
 
 class ThreadInteractionController:
     def __init__(self, window: MainWindow) -> None:

@@ -288,6 +288,50 @@ class ComposerController(QObject):
             self._thread_states.pop(thread_id, None)
         self._publish_state()
 
+    def restore_thread_from_new_draft(self, thread_id: str) -> bool:
+        """Return to the still-selected thread without discarding its current observations."""
+        selection = self._selection_context()
+        if not self._is_new_draft or selection.thread_id != thread_id:
+            return False
+
+        metadata = self._active_thread_metadata
+        if (
+            metadata is None
+            or metadata.thread_id != thread_id
+            or metadata.selection_generation != selection.generation
+        ):
+            metadata = None
+        observed_state = self._thread_states.get(thread_id)
+
+        self._pending_create_selection = None
+        self._pending_create_notice_shown = False
+        self._current_thread_id = thread_id
+        self._metadata_selection = (thread_id, selection.generation)
+        self._active_thread_metadata = metadata
+        self._history_model_summary = None
+        self._history_access_summary = None
+        self._current_cwd = None
+        self._is_new_draft = False
+        self._current_draft_key = f"thread:{thread_id}"
+        self._drafts.setdefault(self._current_draft_key, "")
+        self._draft_attachments.setdefault(self._current_draft_key, ())
+        self._current_state = observed_state
+        self._stop_target = None
+        self._stop_target_selection = None
+        self._stop_waiting_for_status = None
+        if (
+            observed_state is not None
+            and observed_state[0] == "in_progress"
+            and isinstance(observed_state[1], str)
+            and observed_state[1]
+            and not observed_state[2]
+        ):
+            self._stop_target = (thread_id, observed_state[1])
+            self._stop_target_selection = selection
+        self._set_thread_state_message(observed_state)
+        self._publish_state()
+        return True
+
     def apply_history_model_metadata(
         self,
         thread_id: str,
@@ -535,6 +579,21 @@ class ComposerController(QObject):
     def _set_status(self, text: str, *, error: bool = False) -> None:
         self._status_messages[self._current_draft_key] = (text, error)
         self._publish_state()
+
+    def _set_thread_state_message(self, state: tuple[str | None, str | None, bool] | None) -> None:
+        if state is None:
+            message = ""
+        else:
+            state_name, _turn_id, pending = state
+            if pending or state_name in {"needs_approval", "needs_input", "needs_user_input"}:
+                message = tr("Approval or input required. Check the Activity pane")
+            elif state_name == "in_progress":
+                message = tr("Turn is running")
+            elif state_name in _TERMINAL_STATES:
+                message = tr("Turn has ended")
+            else:
+                message = ""
+        self._status_messages[self._current_draft_key] = (message, False)
 
     def _has_control_access(self) -> bool:
         context = self._control_context()
@@ -1044,24 +1103,35 @@ class ComposerController(QObject):
     ) -> bool:
         if not self._is_current_selected_status(generation, thread_id):
             return False
-        self._apply_status(thread_id, payload, current_selection=True)
+        self._apply_status(
+            thread_id,
+            payload,
+            current_selection=not self._is_new_draft,
+        )
         return True
 
     def apply_selected_status_error(self, generation: int, thread_id: str) -> bool:
         if not self._is_current_selected_status(generation, thread_id):
             return False
         self._thread_states.pop(thread_id, None)
-        self._current_state = None
-        self._stop_target = None
-        self._stop_target_selection = None
-        self._publish_state()
+        metadata = self._active_thread_metadata
+        if (
+            metadata is not None
+            and metadata.thread_id == thread_id
+            and metadata.selection_generation == generation
+        ):
+            self._active_thread_metadata = None
+        if not self._is_new_draft and self._current_thread_id == thread_id:
+            self._current_state = None
+            self._stop_target = None
+            self._stop_target_selection = None
+            self._publish_state()
         return True
 
     def _is_current_selected_status(self, generation: int, thread_id: str) -> bool:
-        return (
-            not self._is_new_draft
-            and self._current_thread_id == thread_id
-            and self._selection_context() == SelectionContext(thread_id, generation)
+        return self._selection_context() == SelectionContext(thread_id, generation) and (
+            (not self._is_new_draft and self._current_thread_id == thread_id)
+            or (self._is_new_draft and self._selection_context().thread_id == thread_id)
         )
 
     @staticmethod
@@ -1099,11 +1169,14 @@ class ComposerController(QObject):
             metadata.get("sandbox_mode") if isinstance(metadata.get("sandbox_mode"), str) else None
         )
         state = payload.get("state") if isinstance(payload.get("state"), str) else None
-        generation = self._selection_context().generation
-        if (
-            current_selection
-            and isinstance(generation, int)
-            and self._is_current_metadata_selection(thread_id, generation)
+        selection = self._selection_context()
+        generation = selection.generation
+        current_metadata_selection = (
+            selection.thread_id == thread_id and self._metadata_selection == (thread_id, generation)
+        )
+        if current_metadata_selection and (
+            (current_selection and self._is_current_metadata_selection(thread_id, generation))
+            or self._is_new_draft
         ):
             self._active_thread_metadata = ThreadMetadataSnapshot(
                 thread_id,
@@ -1152,17 +1225,21 @@ class ComposerController(QObject):
     def _on_activity(self, generation: int, payload: object) -> None:
         if (
             not isinstance(payload, Mapping)
-            or payload.get("thread_id") != self._current_thread_id
-            or self._is_new_draft
-            or not isinstance(self._current_thread_id, str)
+            or not isinstance((thread_id := payload.get("thread_id")), str)
+            or thread_id != self._selection_context().thread_id
         ):
+            return
+        draft_observation = self._is_new_draft
+        if not draft_observation and self._current_thread_id != thread_id:
             return
         if self._activity_is_current is not None:
             if not self._activity_is_current(generation, payload):
                 return
         elif generation != self._selection_context().generation:
             return
-        thread_id = self._current_thread_id
+        if draft_observation:
+            self._remember_activity_during_new_draft(thread_id, payload)
+            return
         activity_type = payload.get("type")
         status = payload.get("status")
         turn_id = payload.get("turn_id")
@@ -1170,6 +1247,7 @@ class ComposerController(QObject):
             return
         if activity_type == "turn_started" and isinstance(turn_id, str) and turn_id:
             self._current_state = ("in_progress", turn_id, False)
+            self._thread_states[thread_id] = self._current_state
             waiting = self._stop_waiting_for_status
             if waiting == (thread_id, turn_id):
                 self._stop_target = None
@@ -1202,6 +1280,7 @@ class ComposerController(QObject):
                 self._publish_state()
                 return
             self._current_state = (str(status), turn_id, False)
+            self._thread_states[thread_id] = self._current_state
             self._stop_target = None
             self._stop_target_selection = None
             self._stop_waiting_for_status = None
@@ -1218,9 +1297,50 @@ class ComposerController(QObject):
                 turn_id if isinstance(turn_id, str) else None,
                 True,
             )
+            self._thread_states[thread_id] = self._current_state
             self._stop_target = None
             self._stop_target_selection = None
             self._set_status(tr("Approval or input required. Check the Activity pane"))
+        self._publish_state()
+
+    def _remember_activity_during_new_draft(
+        self, thread_id: str, payload: Mapping[str, object]
+    ) -> None:
+        activity_type = payload.get("type")
+        status = payload.get("status")
+        turn_id = payload.get("turn_id")
+        current_state = self._thread_states.get(thread_id)
+        if activity_type == "turn_started" and isinstance(turn_id, str) and turn_id:
+            self._thread_states[thread_id] = ("in_progress", turn_id, False)
+            self._awaiting_turns.pop(thread_id, None)
+        elif (
+            activity_type in {"turn_completed", "turn_failed", "turn_interrupted"}
+            and isinstance(status, str)
+            and status in _TERMINAL_STATES
+            and isinstance(turn_id, str)
+        ):
+            if (
+                current_state is not None
+                and current_state[0] not in _TERMINAL_STATES
+                and isinstance(current_state[1], str)
+                and current_state[1] != turn_id
+            ):
+                return
+            self._thread_states[thread_id] = (status, turn_id, False)
+            if self._awaiting_turns.get(thread_id) == turn_id:
+                self._awaiting_turns.pop(thread_id, None)
+        elif (
+            activity_type in {"approval_requested", "user_input_requested"}
+            and status == "requested"
+        ):
+            state = "needs_approval" if activity_type == "approval_requested" else "needs_input"
+            self._thread_states[thread_id] = (
+                state,
+                turn_id if isinstance(turn_id, str) else None,
+                True,
+            )
+        else:
+            return
         self._publish_state()
 
     def _refresh_threads(self) -> None:

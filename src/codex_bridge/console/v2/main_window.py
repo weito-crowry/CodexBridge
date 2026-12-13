@@ -135,6 +135,7 @@ class MainWindow(QMainWindow):
         self._selected_detail_name_id: str | None = None
         self._selected_detail_name = ""
         self._renamed_thread_names: dict[str, str] = {}
+        self._selected_activity_acceptance: tuple[Mapping[str, object], bool] | None = None
         self._thread_context_cwd = ""
         self._history_timeline = HistoryTimelineState()
         self._selected_read_errors: dict[str, str] = {}
@@ -772,6 +773,9 @@ class MainWindow(QMainWindow):
     def _apply_api_result(self, key: str, payload: object) -> None:
         if self._runtime_binding.apply_result(key, payload):
             return
+        if self._runtime_controller._closing:
+            self._cancel_non_runtime_operations()
+            return
         if key in self._thread_interaction_operations._pending_thread_copies:
             self._thread_interaction_operations.apply_thread_copy_page(key, payload)
             return
@@ -792,6 +796,7 @@ class MainWindow(QMainWindow):
             payload_error = self._selected_payload_error(key, payload)
             if payload_error is not None:
                 self._selection_result_controller.apply_error(key, payload_error)
+                self._handoff_selected_status_error(selection)
                 return
             self._selection_result_controller.apply_success(key, payload)
             if (
@@ -805,6 +810,9 @@ class MainWindow(QMainWindow):
 
     def _apply_api_error(self, key: str, message: str) -> None:
         if self._runtime_binding.apply_error(key, message):
+            return
+        if self._runtime_controller._closing:
+            self._cancel_non_runtime_operations()
             return
         if key in self._thread_interaction_operations._pending_thread_copies:
             self._thread_interaction_operations.discard_copy(key)
@@ -823,14 +831,25 @@ class MainWindow(QMainWindow):
             selection = self._thread_session.current_selection(key)
             self._selection_read_binding.finish_response(key)
             self._selection_result_controller.apply_error(key, message)
-            if (
-                selection is not None
-                and selection[1] == "status"
-                and isinstance(self._thread_session.selected_thread_id, str)
-            ):
-                self._composer_controller.apply_selected_status_error(
-                    selection[0], self._thread_session.selected_thread_id
-                )
+            self._handoff_selected_status_error(selection)
+
+    def _handoff_selected_status_error(self, selection: tuple[int, str] | None) -> None:
+        thread_id = self._thread_session.selected_thread_id
+        if selection is not None and selection[1] == "status" and isinstance(thread_id, str):
+            self._composer_controller.apply_selected_status_error(selection[0], thread_id)
+
+    def _apply_history_metadata_to_composer(self, thread_id: str) -> None:
+        self._composer_controller.apply_history_model_metadata(
+            thread_id,
+            self._thread_session.selection_generation,
+            tuple(
+                entry.turn_id
+                for entry in self._history_timeline.entries
+                if isinstance(entry.turn_id, str)
+            ),
+            self._history_timeline.turn_model_metadata,
+            turn_access_metadata=self._history_timeline.turn_access_metadata,
+        )
 
     def _history_request_context(self) -> HistoryRequestContext:
         return HistoryRequestContext(
@@ -937,12 +956,16 @@ class MainWindow(QMainWindow):
             stream_state_changed.connect(self._history_stream.apply_stream_state)
 
     def _receive_selected_activity(self, generation: int, payload: object) -> bool:
+        self._selected_activity_acceptance = None
         if not self._history_stream.apply_activity(generation, payload):
             return False
         if self._runtime_controller._closing or not isinstance(payload, Mapping):
             return False
+        acceptance = self._selected_activity_acceptance
+        self._selected_activity_acceptance = None
         self._thread_list_activity.update_thread_status_from_activity(payload)
-        self._notification_controller.handle_activity(payload)
+        if acceptance is not None and acceptance[0] is payload and acceptance[1]:
+            self._notification_controller.handle_activity(payload)
         return True
 
     def _on_selection_bridge_generation_changed(self, _previous: int, _current: int) -> None:
@@ -1111,9 +1134,7 @@ class MainWindow(QMainWindow):
 
     def _accept_selected_activity(self, activity: Mapping[str, object]) -> object:
         acceptance = self._activity_state.accept_activity(activity)
-        if acceptance.accepted:
-            self._thread_list_activity.update_thread_status_from_activity(activity)
-            self._notification_controller.handle_activity(activity)
+        self._selected_activity_acceptance = (activity, acceptance.accepted)
         return acceptance
 
     def _apply_activity_snapshot(self, snapshot: Mapping[str, object]) -> None:
@@ -1136,17 +1157,7 @@ class MainWindow(QMainWindow):
             self._history_pane.set_empty_message(tr("No conversation history."))
         thread_id = self._thread_session.selected_thread_id
         if thread_id is not None:
-            self._composer_controller.apply_history_model_metadata(
-                thread_id,
-                self._thread_session.selection_generation,
-                tuple(
-                    entry.turn_id
-                    for entry in self._history_timeline.entries
-                    if isinstance(entry.turn_id, str)
-                ),
-                self._history_timeline.turn_model_metadata,
-                turn_access_metadata=self._history_timeline.turn_access_metadata,
-            )
+            self._apply_history_metadata_to_composer(thread_id)
 
     def _render_timeline(self, *, prepend: bool = False) -> None:
         snapshot = self._history_timeline.render(
@@ -1198,7 +1209,13 @@ class MainWindow(QMainWindow):
         return observe_runtime_thread_status(thread)
 
     def _render_thread_list_projection(self, projection: ThreadListProjection) -> None:
-        self._remember_selected_thread_name(projection.session.selected_thread_id)
+        selected_thread_id = projection.session.selected_thread_id
+        self._remember_selected_thread_name(selected_thread_id)
+        previous_selected_name = (
+            self._thread_pane.thread_name(selected_thread_id)
+            if isinstance(selected_thread_id, str)
+            else None
+        )
         threads = [dict(thread) for thread in projection.threads]
         for thread in threads:
             thread_id = thread.get("id")
@@ -1211,12 +1228,32 @@ class MainWindow(QMainWindow):
                 self._renamed_thread_names.pop(thread_id, None)
             else:
                 thread["name"] = renamed
+        selected_list_name = next(
+            (
+                name.strip()
+                for thread in threads
+                if thread.get("id") == selected_thread_id
+                and isinstance((name := thread.get("name")), str)
+                and name.strip()
+            ),
+            None,
+        )
         self._thread_pane.set_threads(
             threads,
             thread_statuses=projection.session.thread_turn_statuses,
             project_names=projection.project_names,
         )
         self._thread_pane.restore_selected_thread(projection.session.selected_thread_id)
+        if (
+            isinstance(selected_thread_id, str)
+            and selected_list_name is not None
+            and selected_list_name != previous_selected_name
+        ):
+            self._selected_detail_name_id = selected_thread_id
+            self._selected_detail_name = selected_list_name
+            self._last_selected_thread_name_id = selected_thread_id
+            self._last_selected_thread_name = selected_list_name
+            self._composer_controller.thread_updated(selected_thread_id)
         if (
             self._thread_list_activity.load_state.has_successful_snapshot
             and not threads
@@ -1238,7 +1275,9 @@ class MainWindow(QMainWindow):
     def _on_thread_selected(self, thread_id: str) -> None:
         changed = self._thread_selection_controller.select_thread(thread_id)
         if not changed and self._composer_controller.state.is_new_draft:
-            self._composer_controller.select_thread(thread_id)
+            if self._composer_controller.restore_thread_from_new_draft(thread_id):
+                self._apply_history_metadata_to_composer(thread_id)
+                self._request_selected_status()
         self._present_selected_thread()
 
     def _update_thread_activity(self, thread_id: str, status: str) -> None:
@@ -1450,15 +1489,21 @@ class MainWindow(QMainWindow):
                 stop_external_thread_monitor=self._stop_external_monitor,
                 abort_codex_update_probe=_ignore_runtime_callback,
                 invalidate_usage_sequence=_ignore_runtime_callback,
-                disable_composer_controls=lambda: self._composer_controller.set_control_available(
-                    False
-                ),
+                disable_composer_controls=self._disable_composer_controls,
                 reset_history_requests=self._reset_selected_requests_for_exit,
                 cleanup_view_resources=self._cleanup_view_resources,
                 show_restart_failure=self._show_restart_failure,
                 quit_application=self._quit_application,
             )
         )
+
+    def _disable_composer_controls(self) -> None:
+        self._composer_controller.set_control_available(False)
+        self._cancel_non_runtime_operations()
+
+    def _cancel_non_runtime_operations(self) -> None:
+        self._thread_interaction_operations.cancel_pending_copies()
+        self._bulk_thread_naming.shutdown()
 
     def _request_health(self) -> None:
         runtime = self._runtime_controller

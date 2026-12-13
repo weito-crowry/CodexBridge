@@ -340,6 +340,16 @@ class BulkThreadNamingController:
     def dialog(self) -> BulkThreadNamingDialog | None:
         return self._dialog
 
+    def shutdown(self) -> None:
+        self._finished = True
+        self._cancel_requested = True
+        self._active_key = None
+        self._requests.clear()
+        self._next_request = 0
+        dialog, self._dialog = self._dialog, None
+        if dialog is not None:
+            dialog.done(QDialog.DialogCode.Rejected)
+
     def open_preview(self) -> None:
         if self._dialog is not None and self._dialog.isVisible():
             self._dialog.raise_()
