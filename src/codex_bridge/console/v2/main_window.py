@@ -135,7 +135,6 @@ class MainWindow(QMainWindow):
         self._selected_detail_name_id: str | None = None
         self._selected_detail_name = ""
         self._renamed_thread_names: dict[str, str] = {}
-        self._selected_activity_acceptance: tuple[Mapping[str, object], bool] | None = None
         self._thread_context_cwd = ""
         self._history_timeline = HistoryTimelineState()
         self._selected_read_errors: dict[str, str] = {}
@@ -956,16 +955,12 @@ class MainWindow(QMainWindow):
             stream_state_changed.connect(self._history_stream.apply_stream_state)
 
     def _receive_selected_activity(self, generation: int, payload: object) -> bool:
-        self._selected_activity_acceptance = None
         if not self._history_stream.apply_activity(generation, payload):
             return False
         if self._runtime_controller._closing or not isinstance(payload, Mapping):
             return False
-        acceptance = self._selected_activity_acceptance
-        self._selected_activity_acceptance = None
         self._thread_list_activity.update_thread_status_from_activity(payload)
-        if acceptance is not None and acceptance[0] is payload and acceptance[1]:
-            self._notification_controller.handle_activity(payload)
+        self._notification_controller.handle_activity(payload)
         return True
 
     def _on_selection_bridge_generation_changed(self, _previous: int, _current: int) -> None:
@@ -1133,9 +1128,7 @@ class MainWindow(QMainWindow):
         self._present_selected_thread()
 
     def _accept_selected_activity(self, activity: Mapping[str, object]) -> object:
-        acceptance = self._activity_state.accept_activity(activity)
-        self._selected_activity_acceptance = (activity, acceptance.accepted)
-        return acceptance
+        return self._activity_state.accept_activity(activity)
 
     def _apply_activity_snapshot(self, snapshot: Mapping[str, object]) -> None:
         self._activity_state.apply_snapshot(snapshot)

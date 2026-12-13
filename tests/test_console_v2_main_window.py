@@ -1089,6 +1089,7 @@ def test_v2_exit_stops_selected_refresh_stream_and_requests(v2_shell_factory) ->
 
 
 def test_v2_selected_activity_updates_shared_status_and_notification_dedupe(
+    monkeypatch: pytest.MonkeyPatch,
     v2_shell_factory,
 ) -> None:
     window, client, _runtime, _probe, settings = v2_shell_factory()
@@ -1102,6 +1103,16 @@ def test_v2_selected_activity_updates_shared_status_and_notification_dedupe(
     settings.values["notifications/approval_enabled"] = True
     shown: list[tuple[str, str]] = []
     window._notification_controller._show_message = lambda title, body: shown.append((title, body))
+    notification_calls: list[Mapping[str, object]] = []
+    original_handle_activity = window._notification_controller.handle_activity
+
+    def record_notification_handoff(activity: Mapping[str, object]) -> None:
+        notification_calls.append(activity)
+        original_handle_activity(activity)
+
+    monkeypatch.setattr(
+        window._notification_controller, "handle_activity", record_notification_handoff
+    )
     activity = {
         "activity_id": "approval-one",
         "thread_id": "thread-a",
@@ -1117,6 +1128,7 @@ def test_v2_selected_activity_updates_shared_status_and_notification_dedupe(
     client.activity(1, activity)
 
     assert len(shown) == 1
+    assert len(notification_calls) == 3
     assert len(window._activity_state.rows) == 1
     assert window.thread_session.thread_turn_statuses["thread-a"] == "needs_approval"
     assert not client.json_posts
@@ -1142,16 +1154,6 @@ def test_v2_snapshot_duplicate_activity_still_hands_off_selected_notification(
         "summary": "Approval needed",
         "details": {"request_id": "request-1"},
     }
-    client.result(
-        "selection:1:status",
-        {
-            "thread_id": "thread-a",
-            "state": "completed",
-            "recent_activities": [activity],
-        },
-    )
-    assert shown == []
-    assert len(window._activity_state.rows) == 1
     notification_calls: list[Mapping[str, object]] = []
     original_handle_activity = window._notification_controller.handle_activity
 
@@ -1162,26 +1164,60 @@ def test_v2_snapshot_duplicate_activity_still_hands_off_selected_notification(
     monkeypatch.setattr(
         window._notification_controller, "handle_activity", record_notification_handoff
     )
-
-    client.activity(1, activity)
-    client.activity(1, activity)
-
+    client.result(
+        "selection:1:status",
+        {
+            "thread_id": "thread-a",
+            "state": "completed",
+            "recent_activities": [activity],
+        },
+    )
     assert shown == []
     assert len(window._activity_state.rows) == 1
-    assert window.thread_session.thread_turn_statuses["thread-a"] == "needs_approval"
     assert notification_calls == []
+
+    client.activity(1, activity)
+    client.activity(1, activity)
+
+    assert len(shown) == 1
+    assert len(window._activity_state.rows) == 1
+    assert window.thread_session.thread_turn_statuses["thread-a"] == "needs_approval"
+    assert len(notification_calls) == 2
+    assert [activity.get("activity_id") for activity in notification_calls] == [
+        "snapshot-approval",
+        "snapshot-approval",
+    ]
 
     new_activity = {**activity, "activity_id": "live-approval", "summary": "Live approval"}
     client.activity(1, new_activity)
     client.activity(1, new_activity)
-    assert len(notification_calls) == 1
+    assert len(notification_calls) == 4
+    assert [activity.get("activity_id") for activity in notification_calls] == [
+        "snapshot-approval",
+        "snapshot-approval",
+        "live-approval",
+        "live-approval",
+    ]
+    assert len(shown) == 1
 
 
-def test_v2_stale_selected_activity_does_not_handoff_notifications(v2_shell_factory) -> None:
+def test_v2_stale_selected_activity_does_not_handoff_notifications(
+    monkeypatch: pytest.MonkeyPatch, v2_shell_factory
+) -> None:
     window, client, runtime, _probe, settings = v2_shell_factory()
     settings.values["notifications/approval_enabled"] = True
     shown: list[tuple[str, str]] = []
     window._notification_controller._show_message = lambda title, body: shown.append((title, body))
+    notification_calls: list[Mapping[str, object]] = []
+    original_handle_activity = window._notification_controller.handle_activity
+
+    def record_notification_handoff(activity: Mapping[str, object]) -> None:
+        notification_calls.append(activity)
+        original_handle_activity(activity)
+
+    monkeypatch.setattr(
+        window._notification_controller, "handle_activity", record_notification_handoff
+    )
     window.show()
     client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
     window._on_thread_selected("thread-a")
@@ -1206,6 +1242,7 @@ def test_v2_stale_selected_activity_does_not_handoff_notifications(v2_shell_fact
     runtime._closing = False
 
     assert shown == []
+    assert notification_calls == []
     assert window._activity_state.rows == ()
 
 
