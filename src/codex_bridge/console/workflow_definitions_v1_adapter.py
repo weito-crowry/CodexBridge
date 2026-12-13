@@ -467,18 +467,63 @@ class WorkflowDefinitionsV2Adapter(QObject):
         if not self._controller.is_open:
             return True
         controller = self._controller
-        if controller._pending_mutation is not None:
+        pending_mutation = controller._pending_mutation
+        approved_mutation_id = (
+            pending_mutation.mutation_id if pending_mutation is not None else None
+        )
+        if pending_mutation is not None:
             if not self._confirm_pending_mutation_discard():
                 return False
-            if controller._inflight is not None and controller._inflight.kind in {
-                "create",
-                "update",
-            }:
+
+        draft_generation = self._session.draft_generation
+        discard_draft = self._session.is_dirty
+        if discard_draft:
+            answer = QMessageBox.question(
+                self._editor,
+                tr("Discard unsaved definition"),
+                tr(
+                    "Discard the unsaved definition draft before {p0}?",
+                    p0=tr("closing the Console"),
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+            if self._session.draft_generation != draft_generation:
+                return False
+
+        current_pending = controller._pending_mutation
+        inflight = controller._inflight
+        inflight_mutation = (
+            inflight if inflight is not None and inflight.kind in {"create", "update"} else None
+        )
+        if approved_mutation_id is None:
+            if current_pending is not None or inflight_mutation is not None:
+                return False
+        elif (
+            current_pending is not None and current_pending.mutation_id != approved_mutation_id
+        ) or (
+            inflight_mutation is not None and inflight_mutation.mutation_id != approved_mutation_id
+        ):
+            return False
+
+        if approved_mutation_id is not None:
+            if inflight_mutation is not None:
                 controller._cancel_inflight()
-            controller._pending_mutation = None
-            self._session.set_mutation_state("idle")
-            self._view.clear_mutation_state()
-        return self._editor.confirm_close(action="closing the Console")
+            current_pending = controller._pending_mutation
+            if current_pending is not None and current_pending.mutation_id == approved_mutation_id:
+                controller._pending_mutation = None
+                self._session.set_mutation_state("idle")
+                self._view.clear_mutation_state()
+
+        if (
+            discard_draft
+            and self._session.is_dirty
+            and self._session.draft_generation == draft_generation
+        ):
+            controller.on_close_confirmed()
+        return True
 
     def _connect_actions(self) -> None:
         controller = self._controller

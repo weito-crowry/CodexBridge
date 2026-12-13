@@ -482,6 +482,8 @@ class RuntimeController(QObject):
         if callbacks is None:
             return
         if callbacks.prepare_exit is not None and not callbacks.prepare_exit():
+            self._restart_after_settings_apply = False
+            self._restart_arguments = None
             return
         callbacks.close_auth()
         self._closing = True

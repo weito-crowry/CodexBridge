@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QGraphicsPathItem, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QGraphicsPathItem, QMessageBox, QWidget
 
 from codex_bridge.console.i18n import tr
 from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
@@ -69,6 +69,48 @@ def test_saved_definitions_dialog_lists_and_deduplicates_pages() -> None:
     assert dialog.load_more_button.isEnabled() is False
     assert dialog.definition_list.item(0).data(Qt.ItemDataRole.UserRole) == "definition-one"
     dialog.force_close()
+
+
+def test_saved_definitions_dialog_close_confirmation_and_force_close_contract(
+    monkeypatch,
+) -> None:
+    _app()
+    dialog = WorkflowDefinitionsDialog()
+    dialog.begin_new_draft()
+    dialog.yaml_editor.setPlainText("document:\n  name: Keep draft\n")
+    prompts: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args: prompts.append(args) or QMessageBox.StandardButton.No,
+    )
+    dialog.show()
+
+    assert not dialog.close()
+    assert dialog.isVisible()
+    assert dialog.editor.is_dirty
+    assert len(prompts) == 1
+    assert prompts[0][1] == "Discard unsaved definition"
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.Yes,
+    )
+    assert dialog.close()
+    assert not dialog.isVisible()
+
+    forced = WorkflowDefinitionsDialog()
+    forced.begin_new_draft()
+    forced.yaml_editor.setPlainText("document:\n  name: Force close\n")
+
+    def reject_confirmation(*_args: object) -> None:
+        raise AssertionError("force_close asked for confirmation")
+
+    monkeypatch.setattr(QMessageBox, "question", reject_confirmation)
+    forced.show()
+    forced.force_close()
+    assert not forced.isVisible()
 
 
 def test_saved_definition_new_draft_keeps_yaml_and_optional_contract_semantics() -> None:

@@ -242,6 +242,15 @@ def _make_v2_workflow_ready(runtime: RuntimeController, token: str = "v2-workflo
     runtime._view_callbacks.notify_workflow_readiness()
 
 
+def _make_v2_exit_immediate(runtime: RuntimeController) -> None:
+    runtime._detached_launch_started = False
+    runtime._control_token = None
+    runtime._bridge_ready = False
+    runtime._app_server_ready = False
+    runtime._runtime_state = "unavailable"
+    runtime._bridge_transition = False
+
+
 def _v2_definition_summary(
     definition_id: str, name: str, *, revision: int = 1
 ) -> dict[str, object]:
@@ -2540,6 +2549,409 @@ def test_v2_exit_requires_explicit_discard_of_unknown_save(
     assert not editor.is_dirty
 
 
+def test_v2_exit_cancel_after_unknown_update_keeps_same_retryable_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    aborted: list[str] = []
+    client.abort_workflow_request = lambda key: aborted.append(key) or True
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    definition_id = "00000000-0000-4000-8000-000000000106"
+    list_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(
+        list_call[1],
+        200,
+        {
+            "definitions": [_v2_definition_summary(definition_id, "Exit cancellation", revision=1)],
+            "next_cursor": None,
+        },
+    )
+    saved_etag = '"workflow-definition-v2-' + "e" * 64 + '"'
+    source = """document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}
+evaluate: {language: jq, mode: strict}
+do:
+  - update: {set: {value: before}}
+"""
+    detail_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(
+        detail_call[1],
+        200,
+        _v2_definition_detail(definition_id, source=source, etag=saved_etag),
+    )
+    editor = window._workflow_feature.definition_adapter.editor
+    edited = source.replace("value: before", "value: after")
+    editor.yaml_editor.setPlainText(edited)
+    editor.validate_button.click()
+    validation_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(
+        validation_call[1],
+        200,
+        {
+            "valid": True,
+            "source_sha256": "a" * 64,
+            "canonical_sha256": "b" * 64,
+            "max_live_codex_jobs": 1,
+        },
+    )
+    editor.save_revision_button.click()
+    update_call = client.workflow_definition_calls[-1]
+    assert update_call[0] == "update"
+    original_request = window._workflow_feature.definition_adapter.controller._pending_mutation
+    assert original_request is not None
+    assert original_request.etag == saved_etag
+    assert original_request.payload is not None
+    assert original_request.payload["source_yaml"] == edited
+    client.workflow_failed.emit(update_call[1], 503, "network_error")
+    assert (
+        window._workflow_feature.definition_adapter.controller._pending_mutation is original_request
+    )
+
+    prompts: list[tuple[object, ...]] = []
+
+    def answer(*args: object) -> QMessageBox.StandardButton:
+        prompts.append(args)
+        return (
+            QMessageBox.StandardButton.Yes if len(prompts) == 1 else QMessageBox.StandardButton.No
+        )
+
+    monkeypatch.setattr(QMessageBox, "question", answer)
+    session = editor.session
+    before = session.snapshot()
+    graph_refresh_active = editor._graph_refresh_timer.isActive()
+    update_count = len([call for call in client.workflow_definition_calls if call[0] == "update"])
+
+    runtime._begin_exit()
+
+    controller = window._workflow_feature.definition_adapter.controller
+    assert len(prompts) == 2
+    assert not runtime._closing
+    assert not runtime._exit_finished
+    assert aborted == []
+    assert controller._inflight is None
+    assert controller._pending_mutation is original_request
+    assert session.snapshot() == before
+    assert session.validation_status == "validated"
+    assert session.validation_fingerprint == before.validation_fingerprint
+    assert editor.yaml_editor.toPlainText() == edited
+    assert editor._graph_refresh_timer.isActive() == graph_refresh_active
+    assert (
+        len([call for call in client.workflow_definition_calls if call[0] == "update"])
+        == update_count
+    )
+
+    editor.retry_button.click()
+
+    retried = controller._inflight
+    assert retried is not None
+    assert retried.mutation_id == original_request.mutation_id
+    assert retried.etag == original_request.etag
+    assert retried.payload == original_request.payload
+    retry_call = client.workflow_definition_calls[-1]
+    assert retry_call[0] == "update"
+    assert retry_call[3] == update_call[3]
+    assert aborted == []
+
+
+def test_v2_exit_cancel_does_not_abort_inflight_definition_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    aborted: list[str] = []
+    client.abort_workflow_request = lambda key: aborted.append(key) or True
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    list_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(list_call[1], 200, {"definitions": [], "next_cursor": None})
+    window.new_action_button.click()
+    editor = window._workflow_feature.definition_adapter.editor
+    editor.yaml_editor.setPlainText("document:\n  name: In flight on exit\n")
+    editor.create_button.click()
+    controller = window._workflow_feature.definition_adapter.controller
+    original_request = controller._inflight
+    assert original_request is not None
+    assert original_request.kind == "create"
+
+    prompts: list[tuple[object, ...]] = []
+
+    def answer(*args: object) -> QMessageBox.StandardButton:
+        prompts.append(args)
+        return (
+            QMessageBox.StandardButton.Yes if len(prompts) == 1 else QMessageBox.StandardButton.No
+        )
+
+    monkeypatch.setattr(QMessageBox, "question", answer)
+
+    runtime._begin_exit()
+
+    assert len(prompts) == 2
+    assert not runtime._closing
+    assert controller._inflight is original_request
+    assert controller._pending_mutation is original_request
+    assert editor.session.mutation_state == "in_flight"
+    assert editor.is_dirty
+    assert aborted == []
+    assert len([call for call in client.workflow_definition_calls if call[0] == "create"]) == 1
+
+
+def test_v2_exit_keeps_late_definition_failure_during_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    aborted: list[str] = []
+    client.abort_workflow_request = lambda key: aborted.append(key) or True
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    list_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(list_call[1], 200, {"definitions": [], "next_cursor": None})
+    window.new_action_button.click()
+    editor = window._workflow_feature.definition_adapter.editor
+    editor.yaml_editor.setPlainText("document:\n  name: Late failure on exit\n")
+    editor.create_button.click()
+    controller = window._workflow_feature.definition_adapter.controller
+    original_request = controller._inflight
+    assert original_request is not None
+
+    prompts: list[tuple[object, ...]] = []
+    failure_state: list[object] = []
+
+    def answer(*args: object) -> QMessageBox.StandardButton:
+        prompts.append(args)
+        if len(prompts) == 1:
+            client.workflow_failed.emit(original_request.key, 503, "network_error")
+            failure_state.append(editor.session.snapshot())
+            return QMessageBox.StandardButton.Yes
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "question", answer)
+
+    runtime._begin_exit()
+
+    assert len(prompts) == 2
+    assert not runtime._closing
+    assert controller._inflight is None
+    assert controller._pending_mutation is original_request
+    assert editor.session.mutation_state == "unknown"
+    assert editor.session.snapshot() == failure_state[0]
+    assert editor.is_dirty
+    assert aborted == []
+
+
+def test_v2_exit_preserves_late_definition_ack_during_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    aborted: list[str] = []
+    client.abort_workflow_request = lambda key: aborted.append(key) or True
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    list_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(list_call[1], 200, {"definitions": [], "next_cursor": None})
+    window.new_action_button.click()
+    editor = window._workflow_feature.definition_adapter.editor
+    source = "document:\n  name: Late ACK on exit\n"
+    editor.yaml_editor.setPlainText(source)
+    editor.create_button.click()
+    controller = window._workflow_feature.definition_adapter.controller
+    original_request = controller._inflight
+    assert original_request is not None
+    definition_id = "00000000-0000-4000-8000-000000000107"
+    saved_etag = '"workflow-definition-v2-' + "f" * 64 + '"'
+
+    prompts: list[tuple[object, ...]] = []
+
+    def answer(*args: object) -> QMessageBox.StandardButton:
+        prompts.append(args)
+        client.workflow_succeeded.emit(
+            original_request.key,
+            201,
+            {"definition_id": definition_id, "revision": 1, "etag": saved_etag},
+        )
+        _make_v2_exit_immediate(runtime)
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", answer)
+
+    runtime._begin_exit()
+
+    assert len(prompts) == 1
+    assert runtime._exit_finished
+    assert controller._pending_mutation is None
+    assert editor.session.current_definition_id == definition_id
+    assert editor.session.selected_revision == 1
+    assert editor.session.etag == saved_etag
+    assert controller._pending_revision_sync is not None
+    assert controller._pending_revision_sync.definition_id == definition_id
+    assert original_request.key not in aborted
+
+
+def test_v2_exit_cancel_preserves_unapplied_graph_fragment_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    definition_id = "00000000-0000-4000-8000-000000000108"
+    list_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(
+        list_call[1],
+        200,
+        {
+            "definitions": [_v2_definition_summary(definition_id, "Fragment cancellation")],
+            "next_cursor": None,
+        },
+    )
+    source = """document: {dsl: 1.0.3, namespace: codexbridge, name: "graph 🌟", version: 1.0.0}
+evaluate: {language: jq, mode: strict}
+do:
+  - outer:
+      do:
+        - inner: {set: {value: before, unknown: keep}}
+"""
+    detail_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(
+        detail_call[1],
+        200,
+        _v2_definition_detail(definition_id, source=source),
+    )
+    editor = window._workflow_feature.definition_adapter.editor
+    editor.validate_button.click()
+    validation_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(
+        validation_call[1],
+        200,
+        {
+            "valid": True,
+            "source_sha256": "a" * 64,
+            "canonical_sha256": "b" * 64,
+            "max_live_codex_jobs": 1,
+        },
+    )
+    _application().processEvents()
+    QTest.qWait(180)
+    graph = editor.graph_widget
+    editor.draft_tabs.setCurrentWidget(graph)
+    _application().processEvents()
+    graph.select_node("/do/0/outer")
+    graph.open_child_scope_button.click()
+    graph.select_node("/do/0/outer/do/0/inner")
+    property_item = next(
+        graph.property_list.item(index)
+        for index in range(graph.property_list.count())
+        if graph.property_list.item(index).data(Qt.ItemDataRole.UserRole) == ("set", "value")
+    )
+    graph.property_list.setCurrentItem(property_item)
+    graph.property_editor.setPlainText("after")
+    assert graph.has_unapplied_property_fragment
+    assert editor.is_dirty
+    before = editor.session.snapshot()
+    original_fragment = graph.property_editor.toPlainText()
+    original_validation = editor.session.validation_fingerprint
+    graph_refresh_active = editor._graph_refresh_timer.isActive()
+    call_count = len(client.workflow_definition_calls)
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.No,
+    )
+
+    runtime._begin_exit()
+
+    assert not runtime._closing
+    assert editor.session.snapshot() == before
+    assert graph.has_unapplied_property_fragment
+    assert graph.property_editor.toPlainText() == original_fragment
+    assert editor.session.validation_status == before.validation_status
+    assert editor.session.validation_fingerprint == original_validation
+    assert editor._graph_refresh_timer.isActive() == graph_refresh_active
+    assert len(client.workflow_definition_calls) == call_count
+
+
+def test_v2_cancelled_restart_intent_does_not_restart_on_later_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    list_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(list_call[1], 200, {"definitions": [], "next_cursor": None})
+    window.new_action_button.click()
+    editor = window._workflow_feature.definition_adapter.editor
+    editor.yaml_editor.setPlainText("document:\n  name: Cancel restart\n")
+    detached: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(
+        QProcess,
+        "startDetached",
+        lambda program, args: detached.append((program, args)) or (True, 0),
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.No,
+    )
+
+    window._runtime_binding.request_restart(("--stale-restart-arg",))
+
+    assert not runtime._closing
+    assert not runtime._restart_after_settings_apply
+    assert runtime._restart_arguments is None
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.Yes,
+    )
+    _make_v2_exit_immediate(runtime)
+    runtime._begin_exit()
+
+    assert runtime._exit_finished
+    assert detached == []
+
+
+def test_v2_restart_after_cancel_uses_latest_explicit_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    list_call = client.workflow_definition_calls[-1]
+    client.workflow_succeeded.emit(list_call[1], 200, {"definitions": [], "next_cursor": None})
+    window.new_action_button.click()
+    editor = window._workflow_feature.definition_adapter.editor
+    editor.yaml_editor.setPlainText("document:\n  name: Retry restart\n")
+    detached: list[tuple[str, list[str]]] = []
+    answers = [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+    monkeypatch.setattr(
+        QProcess,
+        "startDetached",
+        lambda program, args: detached.append((program, args)) or (True, 0),
+    )
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: answers.pop(0))
+
+    window._runtime_binding.request_restart(("--old-restart-arg",))
+    assert not runtime._restart_after_settings_apply
+    assert runtime._restart_arguments is None
+    _make_v2_exit_immediate(runtime)
+    window._runtime_binding.request_restart(("--latest-restart-arg",))
+
+    assert runtime._exit_finished
+    assert len(detached) == 1
+    assert detached[0][1] == ["--latest-restart-arg"]
+
+
 @pytest.mark.parametrize("language", ["en", "ja-JP"])
 @pytest.mark.parametrize("theme", ["Light", "Dark"])
 def test_v2_definitions_navigation_and_graph_fit_narrow_layouts(
@@ -2603,6 +3015,16 @@ def test_v2_exit_confirms_definition_draft_but_tray_hide_does_not(
         "question",
         lambda *args: prompts.append(args) or QMessageBox.StandardButton.No,
     )
+
+    window.thread_button.click()
+    assert not definitions.is_open
+    assert definitions.session_alive
+    assert editor.is_dirty
+    assert prompts == []
+    window.workflow_button.click()
+    assert definitions.is_open
+    assert editor.is_dirty
+    assert prompts == []
 
     window.request_sigint()
     runtime._on_signal_tick()
