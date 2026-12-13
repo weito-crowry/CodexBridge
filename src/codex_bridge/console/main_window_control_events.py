@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
-from ..models import ApprovalDecision
 from .i18n import tr
 
 if TYPE_CHECKING:
@@ -69,19 +68,7 @@ def apply_control_success(window: MainWindow, key: str) -> None:
         return
     if runtime_binding is None and runtime is not None and runtime.apply_control_success(key):
         return
-    if key.startswith("control:approval:"):
-        completion = window._approval_controller.complete_request(
-            key,
-            success=True,
-            selected_thread_id=window._selected_thread_id,
-            selection_generation=window._selection_generation,
-            bridge_generation=window._bridge_generation,
-            closing=window._closing,
-        )
-        if not completion.matched:
-            return
-        window.activity_pane.refresh_approval_state()
-        window._request_selected_status()
+    if window._approval_binding.apply_control_success(key):
         return
     if key != "control:shutdown" or not (
         window._bridge_transition_coordinator.acknowledge_shutdown_success()
@@ -103,21 +90,7 @@ def apply_control_failure(window: MainWindow, key: str, message: str) -> None:
         and runtime.apply_control_failure(key, message)
     ):
         return
-    if key.startswith("control:approval:"):
-        completion = window._approval_controller.complete_request(
-            key,
-            success=False,
-            selected_thread_id=window._selected_thread_id,
-            selection_generation=window._selection_generation,
-            bridge_generation=window._bridge_generation,
-            message=message,
-            closing=window._closing,
-        )
-        if not completion.matched:
-            return
-        window.activity_pane.refresh_approval_state()
-        if completion.refresh_status:
-            window._request_selected_status()
+    if window._approval_binding.apply_control_failure(key, message):
         return
     if key != "control:shutdown":
         return
@@ -142,28 +115,4 @@ def apply_control_failure(window: MainWindow, key: str, message: str) -> None:
 
 
 def resolve_approval(window: MainWindow, request_id: object, decision: str) -> None:
-    context = window._approval_context()
-    token = window._control_token
-    request = window._approval_controller.begin_request(
-        request_id,
-        decision,
-        selected_thread_id=context.selected_thread_id,
-        selection_generation=context.selection_generation,
-        bridge_generation=context.bridge_generation,
-        control_available=context.control_available and token is not None,
-        closing=context.closing,
-    )
-    if request is None:
-        return
-    window.activity_pane.refresh_approval_state()
-    if token is None or window._control_token != token or window._approval_context() != context:
-        window._apply_control_failure(request.key, tr("Bridge control request failed"))
-        return
-    accepted = window._client.post_control_approval(
-        token,
-        request_id=request.request_id,
-        decision=cast(ApprovalDecision, request.decision),
-        key=request.key,
-    )
-    if not accepted:
-        window._apply_control_failure(request.key, tr("Bridge control request failed"))
+    window._approval_binding.resolve(request_id, decision)

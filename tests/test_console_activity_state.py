@@ -448,3 +448,61 @@ def test_unresolved_approval_failure_allows_retry() -> None:
     assert not controller.state.resolved
     retry = controller.begin_request(28, "accept", **context)
     assert retry is not None
+
+
+def test_clearing_old_approval_releases_inflight_for_new_selection() -> None:
+    controller = ApprovalController()
+    old_snapshot = {
+        "thread_id": "thread-old",
+        "state": "needs_approval",
+        "pending_request": {
+            "request_id": "approval-old",
+            "method": "item/commandExecution/requestApproval",
+            "thread_id": "thread-old",
+            "turn_id": "turn-old",
+        },
+    }
+    old_context = {
+        "selected_thread_id": "thread-old",
+        "selection_generation": 1,
+        "bridge_generation": 1,
+        "control_available": True,
+    }
+    assert controller.apply_snapshot(old_snapshot, **old_context)
+    old_request = controller.begin_request("approval-old", "accept", **old_context)
+    assert old_request is not None
+
+    controller.clear_pending(release_inflight=True)
+    new_snapshot = {
+        "thread_id": "thread-new",
+        "state": "needs_approval",
+        "pending_request": {
+            "request_id": "approval-new",
+            "method": "item/fileChange/requestApproval",
+            "thread_id": "thread-new",
+            "turn_id": "turn-new",
+        },
+    }
+    new_context = {
+        "selected_thread_id": "thread-new",
+        "selection_generation": 2,
+        "bridge_generation": 1,
+        "control_available": True,
+    }
+    assert controller.apply_snapshot(new_snapshot, **new_context)
+    new_request = controller.begin_request("approval-new", "decline", **new_context)
+
+    assert new_request is not None
+    assert new_request.key != old_request.key
+    completion = controller.complete_request(
+        old_request.key,
+        success=True,
+        selected_thread_id="thread-new",
+        selection_generation=2,
+        bridge_generation=1,
+    )
+    assert completion.matched
+    assert completion.refresh_status
+    assert controller.in_flight == new_request
+    assert controller.state.request_id == "approval-new"
+    assert not controller.state.resolved

@@ -74,6 +74,7 @@ from .codex_update_controller import (
 )
 from .codex_updates import CodexUpdateInfo, CodexUpdateProbe
 from .common.activity_state import ActivityState
+from .common.approval_binding import ApprovalControlBinding
 from .common.approval_controller import ApprovalContext, ApprovalController
 from .common.runtime import (
     RuntimeController,
@@ -423,6 +424,21 @@ class MainWindow(QMainWindow):
         self._history_timeline = HistoryTimelineState()
         self._activity_state = ActivityState()
         self._approval_controller = ApprovalController()
+        self._approval_binding = ApprovalControlBinding(
+            controller=self._approval_controller,
+            context_provider=self._approval_context,
+            token_provider=lambda: self._control_token,
+            post_approval=lambda token, request_id, decision, key: (
+                self._client.post_control_approval(
+                    token,
+                    request_id=request_id,
+                    decision=decision,
+                    key=key,
+                )
+            ),
+            refresh_controls=lambda: self.activity_pane.refresh_approval_state(),
+            request_status=self._request_selected_status,
+        )
         self._external_running_threads: dict[str, dict[str, object]] = {}
         self._external_thread_monitor = external_thread_monitor
         self._usage_presentation = UsagePresentationController(
@@ -774,16 +790,18 @@ class MainWindow(QMainWindow):
         return self._approval_controller.in_flight is not None
 
     def _approval_context(self) -> ApprovalContext:
+        managed_control_available = self._runtime_state == "console_started"
+        control_token_available = isinstance(self._control_token, str) and bool(self._control_token)
         return ApprovalContext(
             selected_thread_id=self._selected_thread_id,
             selection_generation=self._selection_generation,
             bridge_generation=self._bridge_generation,
             control_available=(
-                self._runtime_state == "console_started"
-                and self._control_token is not None
-                and not self._closing
+                managed_control_available and control_token_available and not self._closing
             ),
             closing=self._closing,
+            managed_control_available=managed_control_available,
+            control_token_available=control_token_available,
         )
 
     @property

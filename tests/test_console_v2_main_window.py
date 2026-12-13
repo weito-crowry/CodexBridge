@@ -2386,3 +2386,280 @@ def test_v2_global_stream_external_candidates_notifications_retry_and_stale_even
     window.thread_button.click()
     assert window.thread_pane.thread_count == 1
     assert thread_list_renders == [None]
+
+
+def _v2_pending_status(
+    *,
+    state: str = "needs_approval",
+    method: str = "item/permissions/requestApproval",
+    request_id: int | str = "approval-1",
+    include_activity: bool = True,
+) -> dict[str, object]:
+    pending: dict[str, object] = {
+        "request_id": request_id,
+        "method": method,
+        "thread_id": "thread-a",
+        "turn_id": "turn-live",
+        "item_id": "item-pending",
+        "summary": "Need repository access",
+        "permission": {
+            "reason": "Read the selected source files",
+            "cwd": "C:/workspace",
+            "requested_permissions": {
+                "fileSystem": {"entries": [{"access": "read", "path": "C:/workspace"}]}
+            },
+            "allowed_scopes": ["turn", "session"],
+        },
+    }
+    recent_activities: list[dict[str, object]] = []
+    if include_activity:
+        recent_activities.extend(
+            [
+                {
+                    "activity_id": "command-start",
+                    "thread_id": "thread-a",
+                    "turn_id": "turn-live",
+                    "item_id": "item-command",
+                    "type": "command_started",
+                    "status": "in_progress",
+                    "summary": "python build.py",
+                    "details": {"process_id": "app-server-1", "cwd": "C:/workspace"},
+                },
+                {
+                    "activity_id": "command-output",
+                    "thread_id": "thread-a",
+                    "turn_id": "turn-live",
+                    "item_id": "item-command",
+                    "type": "command_output",
+                    "status": "in_progress",
+                    "summary": "build output\n",
+                    "details": {},
+                },
+                {
+                    "activity_id": "activity-message",
+                    "thread_id": "thread-a",
+                    "turn_id": "turn-live",
+                    "type": "agent_message",
+                    "status": "completed",
+                    "summary": "Build is waiting for access.",
+                    "details": {},
+                },
+            ]
+        )
+    return {
+        "thread_id": "thread-a",
+        "state": state,
+        "pending_request": pending,
+        "thread_metadata": {
+            "sandbox_mode": "workspace-write",
+            "approval_policy": "on-request",
+            "approvals_reviewer": "user",
+        },
+        "last_turn": {
+            "status": "needs_approval",
+            "reason": "approval_required",
+            "evidence": "live",
+            "needs_attention": True,
+        },
+        "current_diff": "diff --git a/source.py b/source.py",
+        "recent_activities": recent_activities,
+    }
+
+
+def _select_v2_thread(window: Any, client: FakeClient) -> None:
+    window.show()
+    client.result(
+        "threads",
+        {"threads": [{"id": "thread-a", "name": "Alpha", "cwd": "C:/workspace"}]},
+    )
+    window._on_thread_selected("thread-a")
+
+
+def test_v2_pending_approval_is_sticky_and_execution_details_reuse_one_activity_pane(
+    managed_v2_shell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window, client, _runtime, _probe, _settings = managed_v2_shell()
+    _select_v2_thread(window, client)
+    snapshot = _v2_pending_status()
+    client.result("selection:1:status", snapshot)
+
+    pending = window.pending_approval_widget
+    assert pending.isVisible()
+    assert pending.parentWidget() is window._thread_page
+    assert "Alpha" in pending.title_label.text()
+    assert "C:/workspace" in pending.details.toPlainText()
+    assert "Allowed scopes: turn, session" in pending.details.toPlainText()
+    assert pending.approval_buttons["accept"].isEnabled()
+    assert len(window.activity_pane._activity_state.rows) == 2
+    (command_panel,) = window.activity_pane.command_output.panels.values()
+    assert command_panel.output == "build output\n"
+    assert not window.activity_pane.approval_buttons_widget.isVisible()
+
+    old_count = len(client.requests)
+    monkeypatch.setattr(window.activity_pane.process_monitor, "refresh_processes", lambda: None)
+    window.execution_details_button.click()
+    assert window.execution_details_dialog.isVisible()
+    assert not window.execution_details_dialog.isModal()
+    assert "workspace-write" in window.activity_pane.sandbox_mode_label.text()
+    assert "Last turn" in window.activity_pane.last_turn_label.text()
+    assert window.activity_pane.approval_details_label.textFormat() == Qt.TextFormat.PlainText
+    assert len(window.activity_pane._activity_state.rows) == 2
+    window.execution_details_dialog.close()
+    assert len(window.activity_pane._activity_state.rows) == 2
+    assert len(client.requests) == old_count
+
+
+@pytest.mark.parametrize(
+    ("state", "method", "guidance"),
+    [
+        ("needs_input", "item/requestUserInput", "MCP client"),
+        ("needs_approval", "item/unknown/requestApproval", "not supported"),
+    ],
+)
+def test_v2_input_and_unhandled_approval_requests_are_display_only(
+    state: str, method: str, guidance: str, managed_v2_shell
+) -> None:
+    window, client, _runtime, _probe, _settings = managed_v2_shell()
+    _select_v2_thread(window, client)
+    client.result(
+        "selection:1:status",
+        _v2_pending_status(state=state, method=method, include_activity=False),
+    )
+
+    pending = window.pending_approval_widget
+    assert pending.isVisible()
+    assert guidance.casefold() in pending.guidance_label.text().casefold()
+    assert not any(button.isVisible() for button in pending.approval_buttons.values())
+    assert not any(button.isEnabled() for button in pending.approval_buttons.values())
+    assert window.activity_pane.approval_request_id is None
+
+
+def test_v2_status_failure_keeps_last_good_details_disables_controls_and_recovers(
+    managed_v2_shell,
+) -> None:
+    window, client, _runtime, _probe, _settings = managed_v2_shell()
+    _select_v2_thread(window, client)
+    snapshot = _v2_pending_status(include_activity=False)
+    client.result("selection:1:status", snapshot)
+    assert window.pending_approval_widget.approval_buttons["accept"].isEnabled()
+
+    window._request_selected_status()
+    client.result(
+        "selection:1:status",
+        {"thread_id": "thread-stale", "state": "in_progress", "recent_activities": []},
+    )
+
+    assert window.pending_approval_widget.isVisible()
+    assert "C:/workspace" in window.pending_approval_widget.details.toPlainText()
+    assert not window.pending_approval_widget.approval_buttons["accept"].isEnabled()
+
+    window._request_selected_status()
+    client.result("selection:1:status", snapshot)
+    assert window.pending_approval_widget.approval_buttons["accept"].isEnabled()
+
+
+def test_v2_approval_posts_once_acknowledges_and_hides_old_thread_in_draft_or_workflow(
+    managed_v2_shell,
+) -> None:
+    window, client, _runtime, _probe, _settings = managed_v2_shell()
+    _select_v2_thread(window, client)
+    client.result("selection:1:status", _v2_pending_status(include_activity=False))
+    pending = window.pending_approval_widget
+
+    pending.approval_buttons["acceptForSession"].click()
+    pending.approval_buttons["acceptForSession"].click()
+    assert len(client.approval_requests) == 1
+    token, request_id, decision, key = client.approval_requests[0]
+    assert token == "private-test-token"
+    assert request_id == "approval-1"
+    assert decision == "acceptForSession"
+    assert key == "control:approval:1"
+    assert not pending.approval_buttons["decline"].isEnabled()
+
+    client.control_success(key)
+    assert not pending.approval_buttons["accept"].isEnabled()
+    assert sum(request[0] == "selection:1:status" for request in client.requests) == 2
+
+    window._new_action_button.click()
+    assert pending.isHidden()
+    client.activity(
+        client.streams[-1][1],
+        {
+            "activity_id": "draft-live-activity",
+            "thread_id": "thread-a",
+            "turn_id": "turn-live",
+            "type": "agent_message",
+            "status": "in_progress",
+            "summary": "Still monitoring the selected thread",
+            "details": {},
+        },
+    )
+    assert any(row.activity_id == "draft-live-activity" for row in window._activity_state.rows)
+    window.workflow_button.click()
+    assert pending.isHidden()
+    assert window.execution_details_dialog.isHidden()
+    window.thread_button.click()
+    assert any(row.activity_id == "draft-live-activity" for row in window._activity_state.rows)
+
+
+def test_v2_bridge_generation_clears_old_activity_and_inflight_approval(
+    managed_v2_shell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window, client, runtime, _probe, _settings = managed_v2_shell()
+    _select_v2_thread(window, client)
+    monkeypatch.setattr(window.activity_pane.process_monitor, "refresh_processes", lambda: None)
+    client.result("selection:1:status", _v2_pending_status())
+    assert window._activity_state.rows
+    assert window.activity_pane.command_output.panels
+    assert window.activity_pane.process_monitor.record_count
+    window.execution_details_button.click()
+    assert window.execution_details_dialog.isVisible()
+    window.pending_approval_widget.approval_buttons["accept"].click()
+    old_key = client.approval_requests[0][3]
+
+    old_generation = runtime._bridge_generation
+    runtime._bridge_generation += 1
+    window._on_selection_bridge_generation_changed(old_generation, runtime._bridge_generation)
+
+    assert window._activity_state.thread_id is None
+    assert not window._activity_state.rows
+    assert window.pending_approval_widget.isHidden()
+    assert window.activity_pane.command_output.panels == {}
+    assert window.activity_pane.process_monitor.record_count == 0
+    assert window.execution_details_dialog.isVisible()
+    assert window.activity_pane.state_label.text() == "Select a thread to view history."
+    client.result("selection:1:status", _v2_pending_status(include_activity=False))
+    window.pending_approval_widget.approval_buttons["decline"].click()
+    new_key = client.approval_requests[-1][3]
+
+    assert new_key != old_key
+    client.control_success(old_key)
+    assert window._approval_controller.in_flight is not None
+    assert window._approval_controller.in_flight.key == new_key
+
+
+def test_v2_exit_disables_approval_and_cleans_up_open_execution_details(managed_v2_shell) -> None:
+    window, client, runtime, _probe, _settings = managed_v2_shell()
+    _select_v2_thread(window, client)
+    client.result("selection:1:status", _v2_pending_status(include_activity=False))
+    window.execution_details_button.click()
+    assert window.execution_details_dialog.isVisible()
+
+    window.request_sigint()
+    runtime._on_signal_tick()
+
+    assert runtime._closing
+    assert runtime._exit_shutdown_pending
+    assert client.control_requests == [(runtime._control_token, "control:shutdown")]
+    assert window.pending_approval_widget.isHidden()
+    assert not window._approval_controller.state.can_resolve
+
+    client.control_success("control:shutdown")
+    assert runtime._stop_confirmation_active
+    runtime._on_stop_confirmation_confirmed()
+
+    assert runtime._exit_finished
+    assert window.execution_details_dialog.isHidden()
+    assert window.activity_pane.process_monitor._closed
+    assert window.pending_approval_widget.isHidden()
+    assert not window._approval_controller.state.can_resolve

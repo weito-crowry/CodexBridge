@@ -23,12 +23,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..activity_pane import ActivityPane
 from ..api_client import ApiClient
 from ..api_error_presentation import format_api_error
 from ..appearance import install_appearance
 from ..bulk_thread_naming import BulkThreadNamingController, BulkThreadNamingPorts
 from ..codex_links import open_codex_uri
 from ..common.activity_state import ActivityState
+from ..common.approval_binding import ApprovalControlBinding
+from ..common.approval_controller import ApprovalContext, ApprovalController
 from ..common.runtime import RuntimeController, RuntimeExitCallbacks, RuntimeViewCallbacks
 from ..common.runtime_binding import bind_runtime_services
 from ..common.thread_list_activity import (
@@ -67,6 +70,7 @@ from ..timer_bootstrap import RuntimeTimerCallbacks, build_runtime_timers
 from ..tray_controller import TrayController, TrayControllerPorts, TrayState
 from ..widget_helpers import copy_to_clipboard
 from ..widgets import HistoryPane
+from .pending_approval import ExecutionDetailsDialog, PendingApprovalWidget
 
 _EXIT_TIMEOUT_SECONDS = 12.0
 _DEFAULT_NAVIGATION_WIDTH = 280
@@ -140,6 +144,9 @@ class MainWindow(QMainWindow):
         self._selected_read_errors: dict[str, str] = {}
         self._history_items_loaded = False
         self._activity_state = ActivityState()
+        self._approval_controller = ApprovalController()
+        self._latest_activity_snapshot: Mapping[str, object] | None = None
+        self._selected_status_usable = False
         self._selection_read_binding = SelectionReadBinding(
             self._client,
             self._thread_session,
@@ -156,6 +163,21 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("CodexBridge Console")
         self.setMinimumSize(360, 320)
         self._build_ui()
+        self._approval_binding = ApprovalControlBinding(
+            controller=self._approval_controller,
+            context_provider=self._approval_context,
+            token_provider=lambda: self._runtime_controller._control_token,
+            post_approval=lambda token, request_id, decision, key: (
+                self._client.post_control_approval(
+                    token,
+                    request_id=request_id,
+                    decision=decision,
+                    key=key,
+                )
+            ),
+            refresh_controls=self._sync_approval_controls,
+            request_status=self._request_selected_status,
+        )
         install_appearance(self, settings, appearance_system_scheme_getter)
         self._install_settings_menu()
         self._restore_window_state()
@@ -223,7 +245,7 @@ class MainWindow(QMainWindow):
             apply_status_snapshot=self._apply_activity_snapshot,
             accept_activity=self._accept_selected_activity,
             set_error=self._set_history_bottom_error,
-            observe_approval_resolved=lambda _activity: False,
+            observe_approval_resolved=self._observe_approval_resolved_activity,
             set_stream_status=self._history_stream_status_label.setText,
             set_bottom_status=self._bottom_status_label.setText,
             request_selected_status=self._request_selected_status,
@@ -231,7 +253,7 @@ class MainWindow(QMainWindow):
             set_thread_active=self._set_thread_active,
             update_thread_activity=self._update_thread_activity,
             schedule_turn_usage_snapshot=_ignore_runtime_callback,
-            sync_approval_controls=_ignore_runtime_callback,
+            sync_approval_controls=self._sync_approval_controls,
             start_stream=self._client.start_stream,
             reconnect_timer=self._timers.selected_stream_retry_timer,
         )
@@ -248,7 +270,7 @@ class MainWindow(QMainWindow):
             format_error=format_api_error,
             set_bottom_error=self._bottom_status_label.setText,
             set_history_error=self._set_initial_history_error,
-            status_request_failed=self._history_stream.status_request_failed,
+            status_request_failed=self._on_selected_status_failed,
             apply_detail=self._apply_selected_detail,
             set_detail_error=self._set_detail_error,
             set_live_history_error=self._set_live_history_error,
@@ -411,6 +433,22 @@ class MainWindow(QMainWindow):
         return self._history_pane
 
     @property
+    def activity_pane(self) -> ActivityPane:
+        return self._activity_pane
+
+    @property
+    def pending_approval_widget(self) -> PendingApprovalWidget:
+        return self._pending_approval_widget
+
+    @property
+    def execution_details_button(self) -> QPushButton:
+        return self._execution_details_button
+
+    @property
+    def execution_details_dialog(self) -> ExecutionDetailsDialog:
+        return self._execution_details_dialog
+
+    @property
     def composer_widget(self) -> ComposerWidget:
         return self._composer_widget
 
@@ -519,7 +557,17 @@ class MainWindow(QMainWindow):
         self._history_stream_status_label.setObjectName("v2HistoryStreamStatus")
         thread_heading.addWidget(self._history_stream_status_label)
         thread_heading.addWidget(self._thread_status_label)
+        self._execution_details_button = QPushButton(tr("Execution details"), self._thread_page)
+        self._execution_details_button.setObjectName("v2ExecutionDetailsButton")
+        self._execution_details_button.setEnabled(False)
+        self._execution_details_button.clicked.connect(self._show_execution_details)
+        thread_heading.addWidget(self._execution_details_button)
         thread_layout.addLayout(thread_heading)
+        self._pending_approval_widget = PendingApprovalWidget(
+            self._approval_controller, self._thread_page
+        )
+        self._pending_approval_widget.decision_requested.connect(self._resolve_approval)
+        thread_layout.addWidget(self._pending_approval_widget)
         self._thread_context_label = QLabel(self._thread_page)
         self._thread_context_label.setObjectName("v2ThreadContext")
         self._thread_context_label.setTextInteractionFlags(
@@ -541,6 +589,14 @@ class MainWindow(QMainWindow):
         self._history_pane.activity_toggle_button.hide()
         self._history_pane.older_requested.connect(self._request_older_history)
         thread_layout.addWidget(self._history_pane, 1)
+        self._activity_pane = ActivityPane(
+            activity_state=self._activity_state,
+            approval_controller=self._approval_controller,
+            approval_context_provider=self._approval_context,
+            show_approval_controls=False,
+            show_pending_details=True,
+        )
+        self._execution_details_dialog = ExecutionDetailsDialog(self._activity_pane, self)
         self._draft_workspace_label = QLabel(self._thread_page)
         self._draft_workspace_label.setObjectName("v2DraftWorkspace")
         self._draft_workspace_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -686,6 +742,8 @@ class MainWindow(QMainWindow):
                 coordinator.render_current_thread_list()
         else:
             self._new_action_button.setEnabled(False)
+            self._execution_details_dialog.hide()
+        self._sync_approval_controls()
 
     def _set_navigation_open(self, opened: bool, *, persist: bool = True) -> None:
         collapsed = not opened
@@ -866,6 +924,75 @@ class MainWindow(QMainWindow):
             bridge_generation=self._runtime_controller._bridge_generation,
         )
 
+    def _approval_context(self) -> ApprovalContext:
+        runtime = self._runtime_controller
+        selected_thread_id = self._thread_session.selected_thread_id
+        token = runtime._control_token
+        managed_control_available = bool(runtime._bridge_control_allowed())
+        control_token_available = isinstance(token, str) and bool(token)
+        composer = getattr(self, "_composer_controller", None)
+        composer_state = getattr(composer, "state", None)
+        is_new_draft = bool(getattr(composer_state, "is_new_draft", False))
+        thread_mode = not hasattr(self, "_page_stack") or self._page_stack.currentIndex() == 0
+        control_available = bool(
+            selected_thread_id is not None
+            and self._selected_status_usable
+            and managed_control_available
+            and control_token_available
+            and not is_new_draft
+            and thread_mode
+            and not runtime._closing
+        )
+        return ApprovalContext(
+            selected_thread_id=selected_thread_id,
+            selection_generation=self._thread_session.selection_generation,
+            bridge_generation=runtime._bridge_generation,
+            control_available=control_available,
+            closing=runtime._closing,
+            managed_control_available=managed_control_available,
+            control_token_available=control_token_available,
+        )
+
+    def _selected_activity_thread_label(self) -> str:
+        thread_id = self._thread_session.selected_thread_id
+        if thread_id is None:
+            return ""
+        name = (
+            self._selected_detail_name
+            if self._selected_detail_name_id == thread_id
+            else self._last_selected_thread_name
+            if self._last_selected_thread_name_id == thread_id
+            else self._thread_pane.thread_name(thread_id)
+        )
+        return f"{name} ({thread_id})" if name and name != thread_id else thread_id
+
+    def _sync_approval_controls(self) -> None:
+        context = self._approval_context()
+        self._approval_controller.set_control_available(context.control_available)
+        self._activity_pane.refresh_approval_state()
+        composer = getattr(self, "_composer_controller", None)
+        composer_state = getattr(composer, "state", None)
+        is_new_draft = bool(getattr(composer_state, "is_new_draft", False))
+        can_present = bool(
+            context.selected_thread_id is not None
+            and not is_new_draft
+            and self._page_stack.currentIndex() == 0
+            and self._latest_activity_snapshot is not None
+            and not self._runtime_controller._closing
+        )
+        self._pending_approval_widget.set_snapshot(
+            self._latest_activity_snapshot if can_present else None,
+            self._selected_activity_thread_label(),
+        )
+        self._execution_details_button.setEnabled(can_present)
+
+    def _show_execution_details(self) -> None:
+        if not self._execution_details_button.isEnabled():
+            return
+        self._execution_details_dialog.show()
+        self._execution_details_dialog.raise_()
+        self._execution_details_dialog.activateWindow()
+
     def _composer_selection_context(self) -> SelectionContext:
         return SelectionContext(
             self._thread_session.selected_thread_id,
@@ -900,6 +1027,7 @@ class MainWindow(QMainWindow):
         composer = getattr(self, "_composer_controller", None)
         if composer is not None:
             composer.select_thread(thread_id)
+        self._sync_approval_controls()
 
     def _sync_composer_workspace(self, state: ComposerState) -> None:
         if state.is_new_draft:
@@ -912,12 +1040,15 @@ class MainWindow(QMainWindow):
             self._draft_workspace_label.setText(state.target)
             self._draft_workspace_label.show()
             self._history_pane.hide()
+            self._execution_details_dialog.hide()
+            self._sync_approval_controls()
             return
         self._draft_workspace_label.hide()
         self._history_pane.show()
         self._thread_context_label.setText(self._thread_context_cwd)
         self._thread_context_label.setVisible(bool(self._thread_context_cwd))
         self._present_selected_thread()
+        self._sync_approval_controls()
 
     def _request_snapshot(self, generation: int) -> None:
         self._selection_read_binding.request_snapshot(
@@ -967,6 +1098,7 @@ class MainWindow(QMainWindow):
         if self._runtime_controller._closing:
             return
         self._composer_controller.sync_bridge_ownership()
+        self._clear_selected_activity()
         self._history_requests.reset()
         self._history_stream.reset_selection(self._thread_session.selected_thread_id)
         self._timers.selected_stream_retry_timer.stop()
@@ -981,12 +1113,20 @@ class MainWindow(QMainWindow):
         self._history_timeline.reset()
         self._selected_read_errors.clear()
         self._history_items_loaded = False
-        self._activity_state.reset()
+        self._clear_selected_activity()
         self._selected_detail_name_id = None
         self._selected_detail_name = ""
         self._thread_context_cwd = ""
         self._thread_context_label.clear()
         self._thread_context_label.hide()
+
+    def _clear_selected_activity(self) -> None:
+        self._selected_status_usable = False
+        self._latest_activity_snapshot = None
+        self._activity_pane.set_empty_state(
+            tr("Select a thread to view history."), release_inflight=True
+        )
+        self._sync_approval_controls()
 
     def _show_empty_selection(self) -> None:
         self._history_status_label.clear()
@@ -1131,7 +1271,24 @@ class MainWindow(QMainWindow):
         return self._activity_state.accept_activity(activity)
 
     def _apply_activity_snapshot(self, snapshot: Mapping[str, object]) -> None:
-        self._activity_state.apply_snapshot(snapshot)
+        self._selected_status_usable = True
+        self._latest_activity_snapshot = dict(snapshot)
+        self._activity_pane.set_snapshot(snapshot)
+
+    def _on_selected_status_failed(self, message: str) -> None:
+        if not self._runtime_controller._closing:
+            self._selected_status_usable = False
+            self._approval_controller.set_control_available(False)
+            self._activity_pane.refresh_approval_state()
+            self._sync_approval_controls()
+        self._history_stream.status_request_failed(message)
+
+    def _observe_approval_resolved_activity(self, activity: Mapping[str, object]) -> bool:
+        resolved = self._approval_controller.observe_resolved_activity(activity)
+        if resolved:
+            self._activity_pane.refresh_approval_state()
+            self._sync_approval_controls()
+        return resolved
 
     def _apply_selected_status(self, payload: object) -> None:
         self._history_stream.apply_status(payload)
@@ -1441,11 +1598,24 @@ class MainWindow(QMainWindow):
     def _connect_runtime(self) -> None:
         self._client.json_succeeded.connect(self._apply_api_result)
         self._client.json_failed.connect(self._apply_api_error)
-        self._client.control_succeeded.connect(self._runtime_binding.apply_control_success)
-        self._client.control_failed.connect(self._runtime_binding.apply_control_failure)
+        self._client.control_succeeded.connect(self._apply_control_success)
+        self._client.control_failed.connect(self._apply_control_failure)
         state_changed = getattr(self._runtime_controller.tunnel, "state_changed", None)
         if state_changed is not None:
             state_changed.connect(self._on_tunnel_state_changed)
+
+    def _apply_control_success(self, key: str) -> bool:
+        if self._runtime_binding.apply_control_success(key):
+            return True
+        return self._approval_binding.apply_control_success(key)
+
+    def _apply_control_failure(self, key: str, message: str) -> bool:
+        if self._runtime_binding.apply_control_failure(key, message):
+            return True
+        return self._approval_binding.apply_control_failure(key, message)
+
+    def _resolve_approval(self, request_id: object, decision: str) -> None:
+        self._approval_binding.resolve(request_id, decision)
 
     def _bind_runtime_view(self) -> None:
         self._runtime_controller.bind_view(
@@ -1454,7 +1624,7 @@ class MainWindow(QMainWindow):
                 runtime_state_changed=_ignore_runtime_callback,
                 notify_workflow_readiness=_ignore_runtime_callback,
                 sync_composer_ownership=self._composer_controller.sync_bridge_ownership,
-                sync_approval_controls=_ignore_runtime_callback,
+                sync_approval_controls=self._sync_approval_controls,
                 begin_usage_sequence=_ignore_runtime_callback,
                 invalidate_usage_sequence=_ignore_runtime_callback,
                 auth_connection_changed=_ignore_runtime_callback,
@@ -1492,6 +1662,7 @@ class MainWindow(QMainWindow):
 
     def _disable_composer_controls(self) -> None:
         self._composer_controller.set_control_available(False)
+        self._sync_approval_controls()
         self._cancel_non_runtime_operations()
 
     def _cancel_non_runtime_operations(self) -> None:
@@ -1613,6 +1784,8 @@ class MainWindow(QMainWindow):
         self._client.stop_stream()
 
     def _cleanup_view_resources(self) -> None:
+        self._execution_details_dialog.hide()
+        self._activity_pane.process_monitor.shutdown()
         self._save_window_state()
         icon = self._tray_state.tray_icon
         if icon is not None:
@@ -1640,3 +1813,5 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self._save_window_state()
         self._tray_controller.handle_close_event(event)
+        if not event.isAccepted():
+            self._execution_details_dialog.hide()

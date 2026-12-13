@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
@@ -13,6 +14,7 @@ APPROVAL_METHODS = frozenset(
     }
 )
 APPROVAL_DECISIONS = frozenset({"accept", "acceptForSession", "decline", "cancel"})
+_MAX_STALE_APPROVAL_REQUESTS = 32
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,8 @@ class ApprovalContext:
     bridge_generation: int
     control_available: bool
     closing: bool = False
+    managed_control_available: bool = False
+    control_token_available: bool = False
 
 
 @dataclass(frozen=True)
@@ -62,8 +66,8 @@ class ApprovalState:
             and self.selected_thread_id is not None
             and self.thread_id == self.selected_thread_id
             and self.control_available
-            and not self.global_busy
             and not self.busy
+            and not self.global_busy
             and not self.resolved
         )
 
@@ -81,6 +85,7 @@ class ApprovalController:
         self._state = ApprovalState()
         self._selected_identity: tuple[object, ...] | None = None
         self._inflight: ApprovalRequestContext | None = None
+        self._stale_inflight: OrderedDict[str, ApprovalRequestContext] = OrderedDict()
         self._feedback = ""
         self._resolved = False
         self._compat_busy = False
@@ -88,10 +93,17 @@ class ApprovalController:
 
     @property
     def state(self) -> ApprovalState:
-        busy = self._compat_busy or self._matches_inflight(self._selected_identity)
+        busy = (
+            self._compat_busy
+            or self._matches_inflight(self._selected_identity)
+            or self._matches_stale(self._selected_identity)
+        )
         feedback = self._feedback
-        if self._inflight is not None and self._state.has_approval and not busy and not feedback:
+        has_global_busy = self._inflight is not None
+        if has_global_busy and self._state.has_approval and not busy and not feedback:
             feedback = tr("Another approval is being resolved…")
+        elif busy and self._state.has_approval and not feedback:
+            feedback = tr("Resolving approval…")
         return ApprovalState(
             waiting_for_approval=self._state.waiting_for_approval,
             waiting_for_input=self._state.waiting_for_input,
@@ -104,7 +116,7 @@ class ApprovalController:
             selection_generation=self._state.selection_generation,
             bridge_generation=self._state.bridge_generation,
             busy=busy,
-            global_busy=self._inflight is not None,
+            global_busy=has_global_busy,
             resolved=self._resolved,
             feedback=feedback,
             control_available=self._state.control_available,
@@ -204,7 +216,10 @@ class ApprovalController:
         )
         return True
 
-    def clear_pending(self) -> None:
+    def clear_pending(self, *, release_inflight: bool = False) -> None:
+        if release_inflight and self._inflight is not None:
+            self._remember_stale(self._inflight)
+            self._inflight = None
         self._selected_identity = None
         self._feedback = ""
         self._resolved = False
@@ -246,6 +261,7 @@ class ApprovalController:
         current = self._state
         if (
             self._inflight is not None
+            or self._matches_stale(self._selected_identity)
             or closing
             or not control_available
             or not current.control_available
@@ -297,7 +313,11 @@ class ApprovalController:
     ) -> ApprovalCompletion:
         context = self._inflight
         if context is None or key != context.key:
-            return ApprovalCompletion(False)
+            stale = self._stale_inflight.pop(key, None)
+            if stale is None:
+                return ApprovalCompletion(False)
+            conflict = "already resolved" in message.casefold()
+            return ApprovalCompletion(True, success or conflict)
         self._inflight = None
         self._compat_busy = False
         conflict = "already resolved" in message.casefold()
@@ -366,3 +386,25 @@ class ApprovalController:
                 context.bridge_generation,
             )
         )
+
+    def _matches_stale(self, identity: tuple[object, ...] | None) -> bool:
+        if identity is None:
+            return False
+        return any(
+            identity
+            == (
+                context.request_id,
+                context.method,
+                context.thread_id,
+                context.turn_id,
+                context.selection_generation,
+                context.bridge_generation,
+            )
+            for context in self._stale_inflight.values()
+        )
+
+    def _remember_stale(self, context: ApprovalRequestContext) -> None:
+        self._stale_inflight[context.key] = context
+        self._stale_inflight.move_to_end(context.key)
+        while len(self._stale_inflight) > _MAX_STALE_APPROVAL_REQUESTS:
+            self._stale_inflight.popitem(last=False)
