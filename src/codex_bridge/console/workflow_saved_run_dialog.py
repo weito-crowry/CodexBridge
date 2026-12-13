@@ -45,6 +45,8 @@ class SavedWorkflowRunDialog(QDialog):
         self._allowed_roots = tuple(allowed_roots)
         self._in_flight = False
         self._outcome_unknown = False
+        self._available = True
+        self._retry_allowed = False
         self._force_close = False
         self._closed_emitted = False
 
@@ -157,10 +159,11 @@ class SavedWorkflowRunDialog(QDialog):
     def set_unknown(self, *, retry_allowed: bool, message: str) -> None:
         self._in_flight = False
         self._outcome_unknown = True
+        self._retry_allowed = retry_allowed
         self._set_editable(False)
         self.start_button.setEnabled(False)
         self.retry_button.setVisible(retry_allowed)
-        self.retry_button.setEnabled(retry_allowed)
+        self.retry_button.setEnabled(retry_allowed and self._available)
         self.close_button.setEnabled(True)
         self.status_label.setText(message)
 
@@ -169,14 +172,25 @@ class SavedWorkflowRunDialog(QDialog):
         self._outcome_unknown = False
         self._set_editable(True)
         self.retry_button.setVisible(False)
-        self.start_button.setEnabled(True)
+        self.start_button.setEnabled(self._available)
         self.close_button.setEnabled(True)
         self.status_label.setText(saved_workflow_run_error_message(code))
 
     def set_retry_allowed(self, allowed: bool) -> None:
+        self._retry_allowed = allowed
         if self._outcome_unknown:
-            self.retry_button.setEnabled(allowed)
+            self.retry_button.setEnabled(allowed and self._available)
             self.retry_button.setVisible(allowed)
+
+    def set_available(self, available: bool) -> None:
+        self._available = available
+        if self._in_flight:
+            return
+        if self._outcome_unknown:
+            self.start_button.setEnabled(False)
+            self.retry_button.setEnabled(available and self._retry_allowed)
+        else:
+            self.start_button.setEnabled(available)
 
     def accept_run(self) -> None:
         self._in_flight = False
@@ -187,6 +201,8 @@ class SavedWorkflowRunDialog(QDialog):
         self._emit_closed_once()
 
     def _submit(self) -> None:
+        if not self._available or self._in_flight or self._outcome_unknown:
+            return
         payload, error = self.collect_input()
         if error is not None or payload is None:
             self.status_label.setText(_input_error_message(error or "input_invalid"))
@@ -226,6 +242,21 @@ class SavedWorkflowRunDialog(QDialog):
     def force_close(self) -> None:
         self._force_close = True
         self.close()
+
+    def confirm_console_exit(self) -> bool:
+        if not self._in_flight and not self._outcome_unknown:
+            return True
+        answer = QMessageBox.question(
+            self,
+            tr("Unresolved saved run request"),
+            tr(
+                "The saved run may still be active on the server. Exiting does not cancel it, "
+                "and the retry information will not be preserved after Console exits. Exit now?"
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._force_close:

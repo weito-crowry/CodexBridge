@@ -174,6 +174,15 @@ class _SavedWorkflowRunSession(WorkflowSavedRunSession):
         self._dialog.show()
         self.raise_and_activate()
 
+    def hide(self) -> None:
+        self._dialog.hide()
+
+    def confirm_console_exit(self) -> bool:
+        return self._dialog.confirm_console_exit()
+
+    def set_available(self, available: bool) -> None:
+        self._dialog.set_available(available)
+
     def set_retry_allowed(self, allowed: bool) -> None:
         self._dialog.set_retry_allowed(allowed)
 
@@ -197,8 +206,9 @@ class _SavedWorkflowRunSession(WorkflowSavedRunSession):
 
 
 class _SavedWorkflowRunSessionFactory(WorkflowSavedRunSessionFactory):
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, *, modal: bool = True) -> None:
         self._parent = parent
+        self._modal = modal
 
     def open(
         self,
@@ -211,6 +221,7 @@ class _SavedWorkflowRunSessionFactory(WorkflowSavedRunSessionFactory):
         on_closed: Callable[[WorkflowSavedRunSession], None],
     ) -> WorkflowSavedRunSession:
         dialog = SavedWorkflowRunDialog(definition, allowed_roots, self._parent)
+        dialog.setModal(self._modal)
         session = _SavedWorkflowRunSession(dialog)
         dialog.submitted.connect(on_submit)
         dialog.retry_requested.connect(on_retry)
@@ -349,6 +360,7 @@ class WorkflowDefinitionsV2Adapter(QObject):
         readiness_provider: Callable[[], tuple[bool, str | None]],
         editor: WorkflowDefinitionEditorWidget,
         definition_list: WorkflowDefinitionListWidget,
+        saved_run_start_allowed: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(parent)
         self._parent_widget = parent
@@ -366,7 +378,8 @@ class WorkflowDefinitionsV2Adapter(QObject):
             session=self._session,
             confirm_discard=lambda action: self._editor.confirm_discard(action),
             confirm_pending_mutation_discard=self._confirm_pending_mutation_discard,
-            saved_run_sessions=_SavedWorkflowRunSessionFactory(parent),
+            saved_run_sessions=_SavedWorkflowRunSessionFactory(parent, modal=False),
+            saved_run_start_allowed=saved_run_start_allowed,
             parent=self,
         )
         self._connect_actions()
@@ -402,6 +415,13 @@ class WorkflowDefinitionsV2Adapter(QObject):
     @property
     def has_pending_saved_run(self) -> bool:
         return self._controller.has_pending_saved_run
+
+    @property
+    def has_saved_run_session(self) -> bool:
+        return self._controller._saved_run_session is not None
+
+    def notify_start_availability_changed(self) -> None:
+        self._controller._update_saved_run_availability()
 
     def open(self) -> None:
         if self._shutdown or self._view_active:
@@ -536,6 +556,7 @@ class WorkflowDefinitionsV2Adapter(QObject):
         self._editor.reload_requested.connect(controller._reload_selected)
         self._editor.validate_requested.connect(controller._validate_draft)
         self._editor.save_requested.connect(controller._save_draft)
+        self._editor.run_saved_revision_requested.connect(controller._open_saved_run_dialog)
         self._editor.retry_requested.connect(controller._retry_pending_mutation)
         self._editor.discard_pending_requested.connect(controller._discard_pending_mutation)
         self._editor.close_requested.connect(controller.on_close_confirmed)

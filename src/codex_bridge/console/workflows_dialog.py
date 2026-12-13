@@ -633,6 +633,7 @@ class StartWorkflowDialog(QDialog):
         self._payload: dict[str, object] | None = None
         self._request_in_flight = False
         self._outcome_unknown = False
+        self._submission_allowed = True
         self._force_close = False
 
         layout = QVBoxLayout(self)
@@ -709,6 +710,14 @@ class StartWorkflowDialog(QDialog):
     def set_retry_allowed(self, allowed: bool) -> None:
         if self.has_unknown_outcome:
             self.retry_button.setVisible(allowed)
+            self.retry_button.setEnabled(allowed and self._submission_allowed)
+
+    def set_submission_enabled(self, allowed: bool) -> None:
+        self._submission_allowed = allowed
+        if self._payload is None:
+            self._update_preview()
+        elif self.has_unknown_outcome:
+            self.retry_button.setEnabled(allowed and self.retry_button.isVisible())
 
     def _choose_yaml_file(self) -> None:
         filename, _selected_filter = QFileDialog.getOpenFileName(
@@ -786,9 +795,11 @@ class StartWorkflowDialog(QDialog):
         self.preview_label.setText(
             tr("Workflow file: {p0}\nCodex workspace: {p1}", p0=Path(filename).name, p1=workspace)
         )
-        self.submit_button.setEnabled(True)
+        self.submit_button.setEnabled(self._submission_allowed)
 
     def submit(self) -> None:
+        if not self._submission_allowed or self._request_in_flight:
+            return
         if self._payload is not None:
             self.retry_same_request()
             return
@@ -830,7 +841,12 @@ class StartWorkflowDialog(QDialog):
             self.submitted.emit(self._request_id, dict(self._payload))
 
     def retry_same_request(self) -> None:
-        if self._request_id is None or self._payload is None:
+        if (
+            not self._submission_allowed
+            or self._request_in_flight
+            or self._request_id is None
+            or self._payload is None
+        ):
             return
         self._send_saved_request()
 
@@ -853,6 +869,7 @@ class StartWorkflowDialog(QDialog):
                     tr("Send result is unknown. Update the list and do not start a new run.")
                 )
         self.retry_button.setVisible(retry_allowed)
+        self.retry_button.setEnabled(retry_allowed and self._submission_allowed)
         self.cancel_button.setEnabled(not self._request_in_flight)
 
     def show_request_accepted(self) -> None:
@@ -883,6 +900,22 @@ class StartWorkflowDialog(QDialog):
                 "Closing this dialog does not cancel the request sent to the server. "
                 "Any job it started may continue. Check the workflow list before starting "
                 "another run."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def confirm_console_exit(self) -> bool:
+        if not self._request_in_flight and not self._outcome_unknown:
+            return True
+        answer = QMessageBox.question(
+            self,
+            tr("Unresolved workflow request"),
+            tr(
+                "The workflow request may already have started a server-side run. "
+                "Exiting does not cancel it, and the retry information will not be "
+                "preserved after Console exits. Exit now?"
             ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,

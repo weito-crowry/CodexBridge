@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QWidget
@@ -12,13 +12,13 @@ from .workflow_controller import (
     WorkflowListUpdate,
     WorkflowManagementClient,
     WorkflowManagementController,
-    WorkflowStartSession,
 )
 from .workflow_definitions_v1_adapter import WorkflowDefinitionsV1Adapter
 from .workflow_execution_projection import ExecutionIdentity
 from .workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from .workflow_graph_widget import WorkflowExecutionGraphWidget
-from .workflows_dialog import StartWorkflowDialog, WorkflowManagementDialog
+from .workflow_start_session_factory import WorkflowStartDialogSessionFactory
+from .workflows_dialog import WorkflowManagementDialog
 
 
 class _WorkflowManagementDialogPort:
@@ -188,31 +188,6 @@ class _WorkflowGraphWidgetPort:
         self._dialog.show_execution_schema(version)
 
 
-class _WorkflowStartSessionFactory:
-    def __init__(self, parent: WorkflowManagementDialog) -> None:
-        self._parent = parent
-
-    def open(
-        self,
-        allowed_roots: Sequence[str],
-        on_submit: Callable[[str, object], None],
-        on_closed: Callable[[WorkflowStartSession], None],
-    ) -> WorkflowStartSession:
-        dialog = StartWorkflowDialog(allowed_roots, self._parent)
-        dialog.submitted.connect(on_submit)
-        dialog.finished.connect(lambda _result, dialog=dialog: self._finish(dialog, on_closed))
-        dialog.show()
-        return dialog
-
-    @staticmethod
-    def _finish(
-        dialog: StartWorkflowDialog,
-        on_closed: Callable[[WorkflowStartSession], None],
-    ) -> None:
-        on_closed(dialog)
-        dialog.deleteLater()
-
-
 class WorkflowManagementV1Adapter(WorkflowManagementController):
     """Composes the V1 dialogs and their signal wiring around the common controller."""
 
@@ -243,7 +218,7 @@ class WorkflowManagementV1Adapter(WorkflowManagementController):
             readiness_provider=self._readiness_snapshot,
             view=self._view_port,
             graph=self._graph_port,
-            start_sessions=_WorkflowStartSessionFactory(self._dialog),
+            start_sessions=WorkflowStartDialogSessionFactory(self._dialog),
             definitions=self._definitions_adapter,
             parent=window,
         )

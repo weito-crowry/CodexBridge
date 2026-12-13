@@ -666,6 +666,15 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self._session.set_draft(self._draft_value_from_controls())
         return self._session.saved_run_revision()
 
+    def _can_start_saved_revision(self) -> bool:
+        snapshot = self._session.snapshot()
+        return (
+            self._saved_run_start_enabled
+            and snapshot.can_start_saved_run
+            and self._draft_value_from_controls() == snapshot.draft
+            and not self.graph_widget.has_unapplied_property_fragment
+        )
+
     def restore_revision_selector(self) -> None:
         self._suppress_changes = True
         if self._selected_revision > 0:
@@ -1197,9 +1206,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
             and not self.mutation_locked
             and not self._definition_busy
         )
-        self.run_saved_revision_button.setEnabled(
-            self._saved_run_start_enabled and self.saved_run_revision() is not None
-        )
+        self.run_saved_revision_button.setEnabled(self._can_start_saved_revision())
         self.graph_widget.set_read_only(not editable)
         if self._graph_is_visible():
             model = self.graph_widget.model

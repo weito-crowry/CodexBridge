@@ -285,6 +285,69 @@ def _v2_definition_detail(
     }
 
 
+def _load_v2_saved_revision(
+    window: Any,
+    client: FakeClient,
+    *,
+    definition_id: str,
+    latest_revision: int,
+    selected_revision: int,
+) -> None:
+    window.workflow_button.click()
+    definition_list = client.workflow_definition_calls[-1]
+    assert definition_list[0] == "list"
+    client.workflow_succeeded.emit(
+        definition_list[1],
+        200,
+        {
+            "definitions": [
+                _v2_definition_summary(definition_id, "Saved recipe", revision=latest_revision)
+            ],
+            "next_cursor": None,
+        },
+    )
+    latest = client.workflow_definition_calls[-1]
+    assert latest[0] == "detail"
+    latest_payload = _v2_definition_detail(definition_id, revision=latest_revision)
+    latest_payload.update(
+        {
+            "max_live_codex_jobs": 3,
+            "contract": {
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer"}},
+                }
+            },
+            "contract_version": 2,
+            "contract_sha256": "c" * 64,
+            "binding_digest": "d" * 64,
+        }
+    )
+    client.workflow_succeeded.emit(latest[1], 200, latest_payload)
+    if selected_revision != latest_revision:
+        editor = window._workflow_feature.definition_editor
+        editor.revision_spin.setValue(selected_revision)
+        historical = client.workflow_definition_calls[-1]
+        assert historical[0] == "detail"
+        assert historical[3] == (definition_id, selected_revision)
+        historical_payload = _v2_definition_detail(definition_id, revision=selected_revision)
+        historical_payload.update(
+            {
+                "max_live_codex_jobs": 3,
+                "contract": {
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"count": {"type": "integer"}},
+                    }
+                },
+                "contract_version": 2,
+                "contract_sha256": "c" * 64,
+                "binding_digest": "d" * 64,
+            }
+        )
+        client.workflow_succeeded.emit(historical[1], 200, historical_payload)
+
+
 def _open_v2_workflow_runs(window: Any) -> Any:
     window.workflow_button.click()
     navigation = window._shell.workflow_navigation
@@ -550,7 +613,7 @@ def test_v2_window_state_reports_qsettings_error_as_unsaved(
 def test_v2_navigation_header_splitter_and_mode_specific_actions(
     v2_shell_factory, size: tuple[int, int]
 ) -> None:
-    window, _client, _runtime, _probe, _settings = v2_shell_factory()
+    window, _client, runtime, _probe, _settings = v2_shell_factory()
     window.resize(*size)
     window.show()
     _application().processEvents()
@@ -574,6 +637,7 @@ def test_v2_navigation_header_splitter_and_mode_specific_actions(
     window.new_action_button.setFocus(Qt.FocusReason.OtherFocusReason)
     assert window.new_action_button.hasFocus()
 
+    _make_v2_workflow_ready(runtime)
     window.workflow_button.click()
     assert window.page_stack.currentIndex() == 1
     assert window.navigation_stack.currentIndex() == 1
@@ -613,9 +677,7 @@ def test_v2_narrow_header_keeps_primary_controls_available_in_english_and_japane
         settings = FakeSettings()
         settings.values["language"] = language
         settings.values["appearance/mode"] = theme
-        window, _client, _runtime, _probe, _settings = v2_shell_factory(
-            appearance_settings=settings
-        )
+        window, _client, runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
         window.resize(360, 520)
         window.show()
         _application().processEvents()
@@ -634,6 +696,7 @@ def test_v2_narrow_header_keeps_primary_controls_available_in_english_and_japane
         assert window.thread_button.text() == ("Thread" if language == "en" else "スレッド")
         assert window.workflow_button.text() == ("Workflow" if language == "en" else "ワークフロー")
         assert window._appearance_controller.theme.scheme == theme.casefold()
+        _make_v2_workflow_ready(runtime)
         window.workflow_button.click()
         assert window.new_action_button.isEnabled()
 
@@ -1618,7 +1681,7 @@ def test_v2_thread_context_actions_enable_existing_thread_operations(
 ) -> None:
     opened: list[str] = []
     monkeypatch.setattr(v2_main_window, "open_codex_uri", lambda uri: opened.append(uri) or True)
-    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    window, client, runtime, _probe, _settings = v2_shell_factory()
     client.result(
         "threads",
         {"threads": [{"id": "thread-a", "name": "Alpha", "cwd": str(Path.cwd())}]},
@@ -1640,6 +1703,7 @@ def test_v2_thread_context_actions_enable_existing_thread_operations(
     assert window.thread_pane.name_untitled_button.isEnabled()
     window.thread_pane.thread_open_requested.emit("thread-a")
     assert opened == ["codex://threads/thread-a"]
+    _make_v2_workflow_ready(runtime)
     window.workflow_button.click()
     assert window._new_action_button.isEnabled()
 
@@ -2338,7 +2402,7 @@ def test_v2_definition_filter_and_load_more_keep_selection_local(v2_shell_factor
     )
     assert editor.selected_revision == editor.latest_revision == 3
     assert not editor.yaml_editor.isReadOnly()
-    assert not editor.run_saved_revision_button.isEnabled()
+    assert editor.run_saved_revision_button.isEnabled()
 
     navigation.definition_search_edit.clear()
     navigation.definitions_load_more_button.click()
@@ -3474,6 +3538,502 @@ def test_v2_workflow_readiness_epochs_auth_block_and_empty_failure_states(
     assert navigation.list_status_label.property("state") == "failed"
     assert navigation.workflow_list.topLevelItemCount() == 1
     assert navigation.workflow_list.topLevelItem(0).data(0, Qt.ItemDataRole.UserRole) == "run-kept"
+
+
+def test_v2_run_header_opens_shared_start_session_and_resumes_hidden_ack(
+    tmp_path, v2_shell_factory
+) -> None:
+    from codex_bridge.console.workflows_dialog import StartWorkflowDialog
+
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    window.composer_controller.open_new_thread_draft(str(tmp_path))
+    window.composer_widget.input.setPlainText("keep the Thread draft")
+    thread_draft = window.composer_controller.state
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    navigation = window._shell.workflow_navigation
+    navigation.run_history_button.click()
+    list_call = calls[-1]
+    assert list_call["kind"] == "list"
+    _succeed_v2_workflow_call(client, list_call, {"workflows": []})
+
+    assert window.new_action_button.isEnabled()
+    window.new_action_button.click()
+    controller = window._workflow_management_controller
+    dialog = controller._active_start_dialog
+    assert isinstance(dialog, StartWorkflowDialog)
+    assert not dialog.isModal()
+    assert dialog.isVisible()
+    assert not any(call["kind"] == "start" for call in calls)
+
+    yaml_file = tmp_path / "workflow.yaml"
+    yaml_file.write_bytes(b"document:\n  name: Ad hoc\n")
+    dialog.yaml_path_edit.setText(str(yaml_file))
+    dialog.workspace_path_edit.setText(str(tmp_path))
+    dialog.job_count_combo.setCurrentIndex(dialog.job_count_combo.findData(2))
+    assert dialog.submit_button.isEnabled()
+
+    navigation.definitions_button.click()
+    assert dialog.isHidden()
+    definition_id = "00000000-0000-4000-8000-000000000721"
+    _load_v2_saved_revision(
+        window,
+        client,
+        definition_id=definition_id,
+        latest_revision=1,
+        selected_revision=1,
+    )
+    editor = window._workflow_feature.definition_editor
+    assert not editor.run_saved_revision_button.isEnabled()
+    assert any(call[0] == "list" for call in client.workflow_definition_calls)
+
+    navigation.run_history_button.click()
+    assert controller._active_start_dialog is dialog
+    assert dialog.isVisible()
+    assert dialog.yaml_path_edit.text() == str(yaml_file)
+    assert dialog.workspace_path_edit.text() == str(tmp_path)
+
+    runtime._runtime_state = "external"
+    runtime._detached_launch_started = False
+    runtime._control_token = None
+    runtime._bridge_ready = False
+    runtime._app_server_ready = False
+    runtime._view_callbacks.notify_workflow_readiness()
+    assert not dialog.submit_button.isEnabled()
+    _make_v2_workflow_ready(runtime)
+    assert dialog.submit_button.isEnabled()
+
+    dialog.submit_button.click()
+    start_call = next(call for call in calls if call["kind"] == "start")
+    assert start_call["token"] == "v2-workflow-token"
+    payload = start_call["payload"]
+    assert isinstance(payload, dict)
+    assert payload["workflow_yaml"] == "document:\n  name: Ad hoc\n"
+    assert payload["workspace_root"] == str(tmp_path.resolve())
+    assert payload["max_live_codex_jobs"] == 2
+    assert not dialog.submit_button.isEnabled()
+    dialog.submit_button.click()
+    assert sum(call["kind"] == "start" for call in calls) == 1
+
+    window.thread_button.click()
+    assert dialog.isHidden()
+    assert controller._active_start_dialog is dialog
+    assert start_call["key"] not in aborted
+    calls_before_ack = len(calls)
+    accepted_id = "00000000-0000-4000-8000-000000000799"
+    client.workflow_succeeded.emit(start_call["key"], 202, {"workflow_id": accepted_id})
+    assert len(calls) == calls_before_ack
+    assert window._shell.current_page_index == 0
+    assert window.composer_controller.state == thread_draft
+    assert controller._pending_selected_workflow_id == accepted_id
+    assert controller._active_start_dialog is None
+
+    window.workflow_button.click()
+    assert navigation.subpage == "runs"
+    resumed_list = calls[-1]
+    assert resumed_list["kind"] == "list"
+    _succeed_v2_workflow_call(
+        client,
+        resumed_list,
+        {"workflows": [{"workflow_id": "another-run", "status": "running"}]},
+    )
+    assert controller.snapshot.selected_workflow_id == accepted_id
+    assert navigation.selected_workflow_id == accepted_id
+    assert navigation.workflow_list.currentItem() is None
+    assert "newest 50" in navigation.list_status_label.text().casefold()
+    detail_call = next(
+        call for call in calls if call["kind"] == "detail" and call["workflow_id"] == accepted_id
+    )
+    _succeed_v2_workflow_call(
+        client,
+        detail_call,
+        {
+            "workflow_id": accepted_id,
+            "run_id": "run-accepted-799",
+            "status": "pending",
+            "created_at": "2026-12-14T00:00:00Z",
+            "updated_at": "2026-12-14T00:00:00Z",
+            "worker_state": "queued",
+            "terminal": False,
+        },
+    )
+    assert controller.snapshot.selected_workflow_id == accepted_id
+
+
+@pytest.mark.parametrize("hidden_before_ack", [False, True])
+def test_v2_saved_run_pins_revision_and_preserves_session_on_acceptance(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+    hidden_before_ack: bool,
+) -> None:
+    from codex_bridge.console.workflow_saved_run_dialog import SavedWorkflowRunDialog
+
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, _aborted = _instrument_v2_workflow_client(client)
+    saved_calls: list[dict[str, object]] = []
+    client.post_control_saved_workflow = lambda definition_id, token, payload, *, key: (
+        saved_calls.append(
+            {
+                "definition_id": definition_id,
+                "token": token,
+                "payload": dict(payload),
+                "key": key,
+            }
+        )
+        or True
+    )
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    definition_id = "00000000-0000-4000-8000-000000000722"
+    _load_v2_saved_revision(
+        window,
+        client,
+        definition_id=definition_id,
+        latest_revision=3,
+        selected_revision=2,
+    )
+
+    adapter = window._workflow_feature.definition_adapter
+    editor = adapter.editor
+    assert editor.run_saved_revision_button.isEnabled()
+    editor.run_saved_revision_button.click()
+    saved_session = adapter.controller._saved_run_session
+    assert saved_session is not None
+    dialog = saved_session.dialog
+    assert isinstance(dialog, SavedWorkflowRunDialog)
+    assert not dialog.isModal()
+    assert dialog.definition.definition_id == definition_id
+    assert dialog.definition.revision == 2
+    assert dialog.job_profile_label.text() == "3"
+    assert not dialog.contract_schema_group.isHidden()
+    assert saved_calls == []
+
+    navigation = window._shell.workflow_navigation
+    navigation.run_history_button.click()
+    assert dialog.isHidden()
+    assert not window.new_action_button.isEnabled()
+    window._workflow_management_controller._start_new_workflow()
+    assert window._workflow_management_controller._active_start_dialog is None
+    assert saved_calls == []
+    navigation.definitions_button.click()
+    assert dialog.isVisible()
+    assert dialog.start_button.isEnabled(), dialog.status_label.text()
+    assert adapter.controller._can_request()
+
+    dialog.workspace_edit.setText(str(tmp_path))
+    dialog.input_editor.setPlainText('{"count": 5}')
+    assert dialog.collect_input() == (
+        {"workspace_root": str(tmp_path.resolve()), "input": {"count": 5}},
+        None,
+    )
+    dialog.start_button.click()
+    assert len(saved_calls) == 1, dialog.status_label.text()
+    saved = saved_calls[0]
+    assert saved["definition_id"] == definition_id
+    assert saved["token"] == "v2-workflow-token"
+    payload = saved["payload"]
+    assert isinstance(payload, dict)
+    assert payload["revision"] == 2
+    assert payload["workspace_root"] == str(tmp_path.resolve())
+    assert payload["input"] == {"count": 5}
+    assert not any(call["kind"] == "start" for call in calls)
+
+    workflow_id = "00000000-0000-4000-8000-000000000723"
+    accepted = {
+        "workflow_id": workflow_id,
+        "definition_id": definition_id,
+        "revision": 2,
+        "run_id": "run-" + "f" * 32,
+        "status": "queued",
+    }
+    question_calls: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda _parent, _title, message, *_args: (
+            question_calls.append(message) or QMessageBox.StandardButton.No
+        ),
+    )
+    if hidden_before_ack:
+        window.thread_button.click()
+        thread_draft = window.composer_controller.state
+        calls_before_ack = len(calls)
+        client.workflow_succeeded.emit(saved["key"], 202, accepted)
+        assert len(calls) == calls_before_ack
+        assert window._shell.current_page_index == 0
+        assert window.composer_controller.state == thread_draft
+        assert navigation.subpage == "runs"
+        window.workflow_button.click()
+    else:
+        client.workflow_succeeded.emit(saved["key"], 202, accepted)
+        assert window._shell.current_page_index == 1
+        assert navigation.subpage == "runs"
+
+    assert question_calls == []
+    assert adapter.session_alive
+    assert not adapter.is_open
+    assert adapter.session.current_definition_id == definition_id
+    assert adapter.session.selected_revision == 2
+    assert editor.current_definition_id == definition_id
+
+    accepted_list = calls[-1]
+    assert accepted_list["kind"] == "list"
+    _succeed_v2_workflow_call(
+        client,
+        accepted_list,
+        {"workflows": [{"workflow_id": "unrelated-run", "status": "running"}]},
+    )
+    assert window._workflow_management_controller.snapshot.selected_workflow_id == workflow_id
+    detail_call = next(
+        call for call in calls if call["kind"] == "detail" and call["workflow_id"] == workflow_id
+    )
+    assert navigation.workflow_list.currentItem() is None
+    assert "newest 50" in navigation.list_status_label.text().casefold()
+    _succeed_v2_workflow_call(
+        client,
+        detail_call,
+        {
+            "workflow_id": workflow_id,
+            "run_id": "run-" + "f" * 32,
+            "status": "pending",
+            "created_at": "2026-12-14T00:00:00Z",
+            "updated_at": "2026-12-14T00:00:00Z",
+            "worker_state": "queued",
+            "terminal": False,
+        },
+    )
+
+
+def test_v2_saved_run_unknown_retry_keeps_frozen_request_and_requires_discard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    definition_id = "00000000-0000-4000-8000-000000000724"
+    _load_v2_saved_revision(
+        window,
+        client,
+        definition_id=definition_id,
+        latest_revision=1,
+        selected_revision=1,
+    )
+    adapter = window._workflow_feature.definition_adapter
+    saved_calls: list[dict[str, object]] = []
+    client.post_control_saved_workflow = lambda run_definition_id, token, payload, *, key: (
+        saved_calls.append(
+            {
+                "definition_id": run_definition_id,
+                "token": token,
+                "payload": dict(payload),
+                "key": key,
+            }
+        )
+        or True
+    )
+
+    adapter.editor.run_saved_revision_button.click()
+    saved_session = adapter.controller._saved_run_session
+    assert saved_session is not None
+    dialog = saved_session.dialog
+    dialog.workspace_edit.setText(str(tmp_path))
+    dialog.input_editor.setPlainText('{"count": 1}')
+    assert saved_calls == []
+    dialog.start_button.click()
+    assert len(saved_calls) == 1
+    original = saved_calls[0]
+    assert original["definition_id"] == definition_id
+    assert original["token"] == "v2-workflow-token"
+    assert original["payload"] == {
+        "client_request_id": original["payload"]["client_request_id"],
+        "revision": 1,
+        "workspace_root": str(tmp_path.resolve()),
+        "input": {"count": 1},
+    }
+
+    client.workflow_failed.emit(original["key"], 0, "timeout")
+    assert adapter.has_pending_saved_run
+    assert dialog.retry_button.isVisible()
+    assert dialog.retry_button.isEnabled()
+    runtime._runtime_state = "external"
+    runtime._detached_launch_started = False
+    runtime._control_token = None
+    runtime._bridge_ready = False
+    runtime._app_server_ready = False
+    runtime._view_callbacks.notify_workflow_readiness()
+    assert not dialog.retry_button.isEnabled()
+    _make_v2_workflow_ready(runtime)
+    assert dialog.retry_button.isEnabled()
+
+    dialog.retry_button.click()
+    assert len(saved_calls) == 2
+    retry = saved_calls[1]
+    assert retry["key"] != original["key"]
+    assert retry["payload"] == original["payload"]
+    dialog.retry_button.click()
+    assert len(saved_calls) == 2
+    client.workflow_failed.emit(retry["key"], 0, "timeout")
+    assert adapter.has_pending_saved_run
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.No,
+    )
+    dialog.close_button.click()
+    assert adapter.has_pending_saved_run
+    assert dialog.isVisible()
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.Yes,
+    )
+    dialog.close_button.click()
+    assert not adapter.has_pending_saved_run
+    assert adapter.controller._saved_run_session is None
+    assert len(saved_calls) == 2
+
+
+def test_v2_ad_hoc_unknown_retry_uses_frozen_payload_and_explicit_discard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, _aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    navigation = _open_v2_workflow_runs(window)
+    _succeed_v2_workflow_call(client, calls[-1], {"workflows": []})
+    window.new_action_button.click()
+    controller = window._workflow_management_controller
+    dialog = controller._active_start_dialog
+    assert dialog is not None
+    yaml_file = tmp_path / "retry.yaml"
+    yaml_file.write_bytes(b"document:\n  name: Retry\n")
+    dialog.yaml_path_edit.setText(str(yaml_file))
+    dialog.workspace_path_edit.setText(str(tmp_path))
+    dialog.job_count_combo.setCurrentIndex(dialog.job_count_combo.findData(2))
+    dialog.submit_button.click()
+    first = next(call for call in calls if call["kind"] == "start")
+    frozen_request_id = dialog._request_id
+    frozen_payload = dict(first["payload"])
+    assert frozen_request_id == frozen_payload["client_request_id"]
+
+    client.workflow_failed.emit(first["key"], 0, "timeout")
+    assert dialog.has_unknown_outcome
+    assert dialog.retry_button.isVisible()
+    assert dialog.retry_button.isEnabled()
+    runtime._runtime_state = "external"
+    runtime._detached_launch_started = False
+    runtime._control_token = None
+    runtime._bridge_ready = False
+    runtime._app_server_ready = False
+    runtime._view_callbacks.notify_workflow_readiness()
+    assert not dialog.retry_button.isEnabled()
+    _make_v2_workflow_ready(runtime)
+    recovered_list = calls[-1]
+    assert recovered_list["kind"] == "list"
+    _succeed_v2_workflow_call(client, recovered_list, {"workflows": []})
+    assert controller.snapshot.display_active
+    assert controller._readiness_snapshot()[0]
+    assert controller._can_submit_active_start()
+    assert dialog.retry_button.isEnabled()
+
+    dialog.retry_button.click()
+    start_calls = [call for call in calls if call["kind"] == "start"]
+    assert len(start_calls) == 2
+    retry = start_calls[-1]
+    assert retry["key"] != first["key"]
+    assert retry["payload"] == frozen_payload
+    assert dialog._request_id == frozen_request_id
+    client.workflow_succeeded.emit(
+        first["key"], 202, {"workflow_id": "00000000-0000-4000-8000-000000000725"}
+    )
+    assert controller._inflight is not None
+    assert controller._inflight.key == retry["key"]
+    assert controller._active_start_dialog is dialog
+    assert navigation.selected_workflow_id is None
+
+    client.workflow_failed.emit(retry["key"], 0, "timeout")
+    assert dialog.has_unknown_outcome
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.No,
+    )
+    dialog.close()
+    assert controller._active_start_dialog is dialog
+    assert dialog.isVisible()
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.Yes,
+    )
+    dialog.close()
+    assert controller._active_start_dialog is None
+    assert len([call for call in calls if call["kind"] == "start"]) == 2
+
+
+def test_v2_prepare_exit_no_keeps_unknown_start_and_definition_draft(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    navigation = window._shell.workflow_navigation
+    navigation.run_history_button.click()
+    list_call = calls[-1]
+    _succeed_v2_workflow_call(client, list_call, {"workflows": []})
+    window.new_action_button.click()
+    dialog = window._workflow_management_controller._active_start_dialog
+    assert dialog is not None
+    yaml_file = tmp_path / "unknown.yaml"
+    yaml_file.write_text("document:\n  name: Pending\n", encoding="utf-8")
+    dialog.yaml_path_edit.setText(str(yaml_file))
+    dialog.workspace_path_edit.setText(str(tmp_path))
+    dialog.submit_button.click()
+    start_call = next(call for call in calls if call["kind"] == "start")
+    frozen_payload = dict(start_call["payload"])
+    client.workflow_failed.emit(start_call["key"], 0, "timeout")
+    assert dialog.has_unknown_outcome
+
+    navigation.definitions_button.click()
+    adapter = window._workflow_feature.definition_adapter
+    adapter.new_definition()
+    editor = adapter.editor
+    editor.yaml_editor.setPlainText("document:\n  name: Keep this draft\n")
+    draft = adapter.session.snapshot()
+    assert adapter.session.is_dirty
+    timer_state = window._workflow_management_controller.timer.isActive()
+    prompts: list[str] = []
+    answers = iter([QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No])
+
+    def answer_prompt(_parent, _title, message, *_args):
+        prompts.append(message)
+        return next(answers)
+
+    monkeypatch.setattr(QMessageBox, "question", answer_prompt)
+    assert not window._workflow_feature.confirm_exit()
+    assert len(prompts) == 2
+    assert "will not be preserved" in prompts[0].casefold()
+    assert "does not cancel" in prompts[0].casefold()
+    assert dialog.has_unknown_outcome
+    assert dialog._payload == frozen_payload
+    assert adapter.session.snapshot() == draft
+    assert adapter.session.is_dirty
+    assert window._workflow_management_controller.timer.isActive() == timer_state
+    assert start_call["key"] not in aborted
+    assert runtime._exit_callbacks.prepare_exit == window._workflow_feature.confirm_exit
 
 
 def test_v2_workflow_deactivation_resume_exit_and_mode_actions_preserve_thread_draft(

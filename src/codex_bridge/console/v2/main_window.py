@@ -1323,7 +1323,7 @@ class MainWindow(QMainWindow):
                 cleanup_view_resources=self._cleanup_view_resources,
                 show_restart_failure=self._show_restart_failure,
                 quit_application=self._quit_application,
-                prepare_exit=self._workflow_feature.definition_adapter.confirm_exit,
+                prepare_exit=self._workflow_feature.confirm_exit,
             )
         )
 
