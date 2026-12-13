@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QFontDatabase, QTextCursor
@@ -1181,6 +1181,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
             and self._session.definition_sync_state == "ready"
             and not self.mutation_locked
             and not self._definition_busy
+            and not self._saved_start_busy
             and not graph_fragment_pending
         )
         self.validate_button.setEnabled(can_validate)
@@ -1192,19 +1193,25 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self.save_revision_button.setEnabled(
             self._draft_kind == "loaded" and editable and not graph_fragment_pending
         )
-        self.reload_button.setEnabled(self._draft_kind != "none" and not self.mutation_locked)
-        self._definition_list_widget.set_mutation_locked(self.mutation_locked)
+        self.reload_button.setEnabled(
+            self._draft_kind != "none" and not self.mutation_locked and not self._saved_start_busy
+        )
+        self._definition_list_widget.set_mutation_locked(
+            self.mutation_locked or self._saved_start_busy
+        )
         self.latest_button.setEnabled(
             self._draft_kind == "loaded"
             and (self._selected_revision != self._latest_revision or self._latest_available)
             and not self.mutation_locked
             and not self._definition_busy
+            and not self._saved_start_busy
         )
         self.revision_spin.setEnabled(
             self._draft_kind == "loaded"
             and self._latest_revision > 1
             and not self.mutation_locked
             and not self._definition_busy
+            and not self._saved_start_busy
         )
         self.run_saved_revision_button.setEnabled(self._can_start_saved_revision())
         self.graph_widget.set_read_only(not editable)
@@ -1213,7 +1220,12 @@ class WorkflowDefinitionEditorWidget(QWidget):
             if model is None or model.source_yaml != self.yaml_editor.toPlainText():
                 self._graph_refresh_timer.start()
 
-    def confirm_close(self, *, action: str = "closing this dialog") -> bool:
+    def confirm_close(
+        self,
+        *,
+        action: str = "closing this dialog",
+        confirm_discard: Callable[[str], bool] | None = None,
+    ) -> bool:
         if self.mutation_in_flight:
             answer = QMessageBox.question(
                 self,
@@ -1225,7 +1237,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
             if answer != QMessageBox.StandardButton.Yes:
                 return False
             self.close_requested.emit()
-        elif self.is_dirty and not self.confirm_discard(tr(action)):
+        elif self.is_dirty and not (confirm_discard or self.confirm_discard)(tr(action)):
             return False
         elif self.is_dirty:
             self.close_requested.emit()
@@ -1355,7 +1367,9 @@ class WorkflowDefinitionsDialog(QDialog):
         self.close()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if not self._force_close and not self.editor.confirm_close():
+        if not self._force_close and not self.editor.confirm_close(
+            confirm_discard=self.confirm_discard
+        ):
             event.ignore()
             return
         super().closeEvent(event)

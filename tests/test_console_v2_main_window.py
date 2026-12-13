@@ -292,6 +292,7 @@ def _load_v2_saved_revision(
     definition_id: str,
     latest_revision: int,
     selected_revision: int,
+    additional_definitions: tuple[tuple[str, str, int], ...] = (),
 ) -> None:
     window.workflow_button.click()
     definition_list = client.workflow_definition_calls[-1]
@@ -301,7 +302,11 @@ def _load_v2_saved_revision(
         200,
         {
             "definitions": [
-                _v2_definition_summary(definition_id, "Saved recipe", revision=latest_revision)
+                _v2_definition_summary(definition_id, "Saved recipe", revision=latest_revision),
+                *[
+                    _v2_definition_summary(other_id, name, revision=revision)
+                    for other_id, name, revision in additional_definitions
+                ],
             ],
             "next_cursor": None,
         },
@@ -3662,6 +3667,204 @@ def test_v2_run_header_opens_shared_start_session_and_resumes_hidden_ack(
     assert controller.snapshot.selected_workflow_id == accepted_id
 
 
+def test_v2_saved_run_dialog_keeps_definition_selection_fixed_until_closed(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    definition_id = "00000000-0000-4000-8000-000000000724"
+    other_definition_id = "00000000-0000-4000-8000-000000000725"
+    _load_v2_saved_revision(
+        window,
+        client,
+        definition_id=definition_id,
+        latest_revision=2,
+        selected_revision=2,
+        additional_definitions=((other_definition_id, "Other recipe", 1),),
+    )
+
+    adapter = window._workflow_feature.definition_adapter
+    controller = adapter.controller
+    editor = adapter.editor
+    navigation = window._shell.workflow_navigation
+    editor.run_saved_revision_button.click()
+    saved_session = controller._saved_run_session
+    assert saved_session is not None
+    generation = controller._selection_generation
+    calls_before = len(client.workflow_definition_calls)
+    assert not window.new_action_button.isEnabled()
+    assert not navigation.definitions_refresh_button.isEnabled()
+    assert not navigation.new_definition_button.isEnabled()
+    assert not editor.revision_spin.isEnabled()
+    assert not editor.reload_button.isEnabled()
+    assert not editor.validate_button.isEnabled()
+    assert not editor.save_revision_button.isEnabled()
+
+    navigation.definition_list_widget.definition_selected.emit(other_definition_id)
+    editor.revision_requested.emit(definition_id, 1)
+    editor.latest_requested.emit()
+    editor.reload_requested.emit()
+    navigation.definition_list_widget.new_definition_requested.emit()
+    editor.validate_requested.emit()
+    editor.save_requested.emit()
+
+    assert controller._selection_generation == generation
+    assert controller.is_open
+    assert controller._selected_definition_id == definition_id
+    assert editor.current_definition_id == definition_id
+    assert editor.selected_revision == 2
+    assert saved_session.definition.definition_id == definition_id
+    assert saved_session.definition.revision == 2
+    assert len(client.workflow_definition_calls) == calls_before
+    assert navigation.definitions_list.currentItem().data(Qt.ItemDataRole.UserRole) == definition_id
+
+    saved_session.dialog.close_button.click()
+    assert controller._saved_run_session is None
+    assert navigation.definitions_refresh_button.isEnabled()
+    assert navigation.new_definition_button.isEnabled()
+    assert editor.revision_spin.isEnabled()
+
+
+def test_v2_saved_run_inflight_survives_definition_actions_tray_hide_and_hidden_ack(
+    tmp_path, v2_shell_factory
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, aborted = _instrument_v2_workflow_client(client)
+    saved_calls: list[dict[str, object]] = []
+    client.post_control_saved_workflow = lambda definition_id, token, payload, *, key: (
+        saved_calls.append(
+            {
+                "definition_id": definition_id,
+                "token": token,
+                "payload": dict(payload),
+                "key": key,
+            }
+        )
+        or True
+    )
+    window.show()
+    window.composer_controller.open_new_thread_draft(str(tmp_path))
+    window.composer_widget.input.setPlainText("keep the Thread draft")
+    thread_draft = window.composer_controller.state
+    _make_v2_workflow_ready(runtime)
+    definition_id = "00000000-0000-4000-8000-000000000726"
+    other_definition_id = "00000000-0000-4000-8000-000000000727"
+    _load_v2_saved_revision(
+        window,
+        client,
+        definition_id=definition_id,
+        latest_revision=2,
+        selected_revision=2,
+        additional_definitions=((other_definition_id, "Other recipe", 1),),
+    )
+
+    adapter = window._workflow_feature.definition_adapter
+    controller = adapter.controller
+    editor = adapter.editor
+    navigation = window._shell.workflow_navigation
+    editor.run_saved_revision_button.click()
+    saved_session = controller._saved_run_session
+    assert saved_session is not None
+    dialog = saved_session.dialog
+    dialog.workspace_edit.setText(str(tmp_path))
+    dialog.input_editor.setPlainText('{"count": 4}')
+    dialog.start_button.click()
+    assert len(saved_calls) == 1
+    frozen = saved_calls[0]
+    inflight = controller._inflight
+    assert inflight is not None and inflight.kind == "saved_start"
+    selection_generation = controller._selection_generation
+    definition_calls_before = len(client.workflow_definition_calls)
+
+    window._refresh_button.click()
+    navigation.definitions_refresh_button.click()
+    navigation.definition_list_widget.refresh_requested.emit()
+    navigation.definition_list_widget.new_definition_requested.emit()
+    navigation.definition_list_widget.definition_selected.emit(other_definition_id)
+    editor.revision_requested.emit(definition_id, 1)
+    editor.latest_requested.emit()
+    editor.reload_requested.emit()
+    editor.validate_requested.emit()
+    editor.save_requested.emit()
+
+    assert not window.new_action_button.isEnabled()
+    assert not navigation.definitions_refresh_button.isEnabled()
+    assert not navigation.new_definition_button.isEnabled()
+    assert not editor.revision_spin.isEnabled()
+    assert not editor.latest_button.isEnabled()
+    assert not editor.reload_button.isEnabled()
+    assert not editor.validate_button.isEnabled()
+    assert not editor.save_revision_button.isEnabled()
+    assert controller._selection_generation == selection_generation
+    assert controller._inflight is inflight
+    assert controller._pending_saved_run is inflight
+    assert inflight.key not in aborted
+    assert len(saved_calls) == 1
+    assert frozen["payload"]["revision"] == 2
+    assert len(client.workflow_definition_calls) == definition_calls_before
+
+    navigation.run_history_button.click()
+    assert dialog.isHidden()
+    run_list = calls[-1]
+    assert run_list["kind"] == "list"
+    _succeed_v2_workflow_call(client, run_list, {"workflows": []})
+    window._refresh_button.click()
+    run_refresh = calls[-1]
+    assert run_refresh["kind"] == "list"
+    assert len(client.workflow_definition_calls) == definition_calls_before
+    navigation.definitions_button.click()
+    assert dialog.isVisible()
+    assert controller._inflight is inflight
+    assert len(client.workflow_definition_calls) == definition_calls_before
+
+    window.thread_button.click()
+    window._tray_state.usable = True
+    window._tray_state.notified = True
+    assert not window.close()
+    assert window.isHidden()
+    assert dialog.isHidden()
+    assert controller._inflight is inflight
+    assert inflight.key not in aborted
+    window.show()
+    assert window.composer_controller.state == thread_draft
+    assert controller._inflight is inflight
+
+    workflow_id = "00000000-0000-4000-8000-000000000728"
+    client.workflow_succeeded.emit(
+        inflight.key,
+        202,
+        {
+            "workflow_id": workflow_id,
+            "definition_id": definition_id,
+            "revision": 2,
+            "run_id": "run-" + "a" * 32,
+            "status": "queued",
+        },
+    )
+    assert window._shell.current_page_index == 0
+    assert window.composer_controller.state == thread_draft
+    assert navigation.subpage == "runs"
+    assert controller._saved_run_session is None
+    assert controller._pending_saved_run is None
+    assert not any(call["kind"] == "start" for call in calls)
+
+    window.workflow_button.click()
+    assert navigation.subpage == "runs"
+    accepted_list = calls[-1]
+    assert accepted_list["kind"] == "list"
+    _succeed_v2_workflow_call(
+        client,
+        accepted_list,
+        {"workflows": [{"workflow_id": workflow_id, "status": "running"}]},
+    )
+    assert window._workflow_management_controller.snapshot.selected_workflow_id == workflow_id
+    navigation.definitions_button.click()
+    assert adapter.controller._saved_run_session is None
+    assert window.new_action_button.isEnabled()
+    assert navigation.new_definition_button.isEnabled()
+
+
 @pytest.mark.parametrize("hidden_before_ack", [False, True])
 def test_v2_saved_run_pins_revision_and_preserves_session_on_acceptance(
     tmp_path,
@@ -3870,6 +4073,27 @@ def test_v2_saved_run_unknown_retry_keeps_frozen_request_and_requires_discard(
     _make_v2_workflow_ready(runtime)
     assert dialog.retry_button.isEnabled()
 
+    controller = adapter.controller
+    navigation = window._shell.workflow_navigation
+    generation = controller._selection_generation
+    definition_calls_before = len(client.workflow_definition_calls)
+    pending_request = controller._pending_saved_run
+    window._refresh_button.click()
+    navigation.definition_list_widget.refresh_requested.emit()
+    navigation.definition_list_widget.new_definition_requested.emit()
+    navigation.definition_list_widget.definition_selected.emit(definition_id)
+    adapter.editor.revision_requested.emit(definition_id, 1)
+    adapter.editor.latest_requested.emit()
+    adapter.editor.reload_requested.emit()
+    adapter.editor.validate_requested.emit()
+    adapter.editor.save_requested.emit()
+
+    assert controller._selection_generation == generation
+    assert controller._pending_saved_run is pending_request
+    assert len(client.workflow_definition_calls) == definition_calls_before
+    assert saved_session.definition.revision == 1
+    assert dialog.retry_button.isEnabled()
+
     dialog.retry_button.click()
     assert len(saved_calls) == 2
     retry = saved_calls[1]
@@ -3897,6 +4121,11 @@ def test_v2_saved_run_unknown_retry_keeps_frozen_request_and_requires_discard(
     assert not adapter.has_pending_saved_run
     assert adapter.controller._saved_run_session is None
     assert len(saved_calls) == 2
+    assert navigation.definitions_refresh_button.isEnabled()
+    assert navigation.new_definition_button.isEnabled()
+    assert window.new_action_button.isEnabled()
+    window.new_action_button.click()
+    assert adapter.editor.is_new_draft
 
 
 def test_v2_ad_hoc_unknown_retry_uses_frozen_payload_and_explicit_discard(

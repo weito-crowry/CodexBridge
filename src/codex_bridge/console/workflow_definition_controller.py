@@ -181,6 +181,7 @@ class WorkflowDefinitionController(QObject):
     opened = Signal()
     closed = Signal()
     saved_run_accepted = Signal(str)
+    saved_run_session_changed = Signal()
 
     def __init__(
         self,
@@ -237,6 +238,13 @@ class WorkflowDefinitionController(QObject):
     @property
     def has_pending_saved_run(self) -> bool:
         return self._pending_saved_run is not None
+
+    def _saved_run_start_active(self) -> bool:
+        return (
+            self._saved_run_session is not None
+            or self._pending_saved_run is not None
+            or (self._inflight is not None and self._inflight.kind == "saved_start")
+        )
 
     def open(self) -> None:
         if self._shutdown:
@@ -298,6 +306,7 @@ class WorkflowDefinitionController(QObject):
                 and old_token != snapshot[1]
                 and self._pending_saved_run is None
                 and self._inflight is None
+                and not self._saved_run_start_active()
             ):
                 self._request_list(append=False, cursor=None)
 
@@ -320,6 +329,8 @@ class WorkflowDefinitionController(QObject):
 
     def refresh(self) -> None:
         self.notify_readiness_changed()
+        if self._saved_run_start_active():
+            return
         if not self.is_open or not self._view_active or not self._availability[0]:
             self._view.set_status(tr("Bridge unavailable"))
             return
@@ -343,7 +354,8 @@ class WorkflowDefinitionController(QObject):
 
     def load_more(self) -> None:
         if (
-            not self.is_open
+            self._saved_run_start_active()
+            or not self.is_open
             or not self._view_active
             or self._next_cursor is None
             or self._pending_mutation is not None
@@ -402,11 +414,8 @@ class WorkflowDefinitionController(QObject):
             and self._saved_run_start_allowed()
             and (self._inflight is None or self._inflight.kind in {"list", "validate"})
         )
-        busy = (
-            self._saved_run_session is not None
-            or self._pending_saved_run is not None
-            or (self._inflight is not None and self._inflight.kind == "saved_start")
-            or self._selected_definition_id != self._session.current_definition_id
+        busy = self._saved_run_start_active() or (
+            self._selected_definition_id != self._session.current_definition_id
         )
         self._session.set_saved_run_availability(bridge_ready=can_start, busy=busy)
         self._view.set_saved_run_availability(bridge_ready=can_start, busy=busy)
@@ -417,6 +426,8 @@ class WorkflowDefinitionController(QObject):
             )
 
     def _request_list(self, *, append: bool, cursor: str | None) -> None:
+        if self._saved_run_start_active():
+            return
         self._send_request(
             "list",
             send=lambda key, token: self._client.get_control_workflow_definitions(
@@ -433,6 +444,8 @@ class WorkflowDefinitionController(QObject):
         latest_revision: int,
         draft_generation: int | None = None,
     ) -> None:
+        if self._saved_run_start_active():
+            return
         self._session.set_definition_busy(True)
         self._view.set_definition_busy(True)
         self._send_request(
@@ -450,7 +463,11 @@ class WorkflowDefinitionController(QObject):
 
     def _continue_pending_revision_reload(self) -> bool:
         pending = self._pending_revision_sync
-        if pending is None or self._session.definition_sync_state != "pending":
+        if (
+            self._saved_run_start_active()
+            or pending is None
+            or self._session.definition_sync_state != "pending"
+        ):
             return False
         if (
             pending.selection_generation != self._selection_generation
@@ -471,7 +488,12 @@ class WorkflowDefinitionController(QObject):
 
     def _resume_interrupted_read(self) -> bool:
         intent = self._interrupted_read
-        if intent is None or self._inflight is not None or not self._can_request():
+        if (
+            self._saved_run_start_active()
+            or intent is None
+            or self._inflight is not None
+            or not self._can_request()
+        ):
             return False
         self._interrupted_read = None
         if intent.kind == "list":
@@ -500,6 +522,8 @@ class WorkflowDefinitionController(QObject):
         return self._inflight is not None and self._inflight.kind == "detail"
 
     def _resume_pending_reads(self) -> bool:
+        if self._saved_run_start_active():
+            return False
         if self._pending_revision_sync is not None:
             return self._continue_pending_revision_reload()
         if self._interrupted_read is not None:
@@ -509,7 +533,7 @@ class WorkflowDefinitionController(QObject):
     def _retry_saved_revision_sync(self) -> bool:
         self.notify_readiness_changed()
         pending = self._pending_revision_sync
-        if pending is None or not self._can_request():
+        if self._saved_run_start_active() or pending is None or not self._can_request():
             return False
         if (
             pending.selection_generation != self._selection_generation
@@ -554,6 +578,8 @@ class WorkflowDefinitionController(QObject):
         mutation_id: str | None = None,
         append: bool = False,
     ) -> None:
+        if self._saved_run_start_active():
+            return
         token = self._availability[1]
         if not isinstance(token, str) or not self._can_request():
             if kind == "detail" and self._pending_revision_sync is None:
@@ -614,6 +640,9 @@ class WorkflowDefinitionController(QObject):
                 self._view.set_status(workflow_definition_error_message("invalid_request"))
 
     def _select_definition(self, definition_id: str) -> None:
+        if self._saved_run_start_active():
+            self._view.select_list_definition(self._session.current_definition_id)
+            return
         if self._pending_mutation is not None or self.has_inflight_mutation:
             self._view.select_list_definition(self._session.current_definition_id)
             return
@@ -635,6 +664,9 @@ class WorkflowDefinitionController(QObject):
         self._request_detail(definition_id, revision=None, latest_revision=latest)
 
     def _select_revision(self, definition_id: str, revision: int) -> None:
+        if self._saved_run_start_active():
+            self._view.restore_revision_selector()
+            return
         if self._pending_mutation is not None or self.has_inflight_mutation:
             self._view.restore_revision_selector()
             return
@@ -653,6 +685,9 @@ class WorkflowDefinitionController(QObject):
         self._request_detail(definition_id, revision=revision, latest_revision=latest)
 
     def _select_latest(self) -> None:
+        if self._saved_run_start_active():
+            self._view.restore_revision_selector()
+            return
         if self._pending_mutation is not None or self.has_inflight_mutation:
             self._view.restore_revision_selector()
             return
@@ -673,6 +708,8 @@ class WorkflowDefinitionController(QObject):
         self._request_detail(definition_id, revision=None, latest_revision=latest)
 
     def _new_definition(self) -> None:
+        if self._saved_run_start_active():
+            return
         if self._pending_mutation is not None or self.has_inflight_mutation:
             return
         if self._session.is_dirty and not self._confirm_discard(tr("starting a new definition")):
@@ -687,6 +724,8 @@ class WorkflowDefinitionController(QObject):
         self._view.render_new_draft()
 
     def _reload_selected(self) -> None:
+        if self._saved_run_start_active():
+            return
         if self._pending_mutation is not None or self.has_inflight_mutation:
             return
         if self._pending_revision_sync is not None:
@@ -712,7 +751,8 @@ class WorkflowDefinitionController(QObject):
 
     def _validate_draft(self) -> None:
         if (
-            self._pending_mutation is not None
+            self._saved_run_start_active()
+            or self._pending_mutation is not None
             or self.has_inflight_mutation
             or self._session.definition_busy
             or self._session.definition_sync_state != "ready"
@@ -780,6 +820,7 @@ class WorkflowDefinitionController(QObject):
         )
         self._saved_run_session = run_dialog
         self._update_saved_run_availability()
+        self.saved_run_session_changed.emit()
         run_dialog.show()
 
     def _submit_saved_run(self, collected: object) -> None:
@@ -899,10 +940,12 @@ class WorkflowDefinitionController(QObject):
             self._saved_run_session = None
             self._saved_revision = None
             self._update_saved_run_availability()
+            self.saved_run_session_changed.emit()
 
     def _save_draft(self) -> None:
         if (
-            self._pending_mutation is not None
+            self._saved_run_start_active()
+            or self._pending_mutation is not None
             or self.has_inflight_mutation
             or self._session.definition_busy
             or self._session.definition_sync_state != "ready"
@@ -957,7 +1000,7 @@ class WorkflowDefinitionController(QObject):
         self._send_mutation(request)
 
     def _send_mutation(self, frozen: _DefinitionRequest) -> None:
-        if not self._can_request() or self._inflight is not None:
+        if self._saved_run_start_active() or not self._can_request() or self._inflight is not None:
             self._view.set_status(tr("Bridge unavailable"))
             return
         if frozen.payload is None:
@@ -1001,7 +1044,11 @@ class WorkflowDefinitionController(QObject):
             self._view.set_status(workflow_definition_error_message("invalid_request"))
 
     def _retry_pending_mutation(self) -> None:
-        if self._pending_mutation is None or self._inflight is not None:
+        if (
+            self._saved_run_start_active()
+            or self._pending_mutation is None
+            or self._inflight is not None
+        ):
             return
         if not self._can_request():
             self._view.set_status(tr("Bridge unavailable"))
@@ -1009,7 +1056,7 @@ class WorkflowDefinitionController(QObject):
         self._send_mutation(self._pending_mutation)
 
     def _discard_pending_mutation(self) -> None:
-        if self._pending_mutation is None:
+        if self._saved_run_start_active() or self._pending_mutation is None:
             return
         if not self._confirm_pending_mutation_discard():
             return

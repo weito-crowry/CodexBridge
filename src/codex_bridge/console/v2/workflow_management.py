@@ -227,6 +227,7 @@ class WorkflowManagementV2Adapter(WorkflowManagementController):
         self._navigation.workflow_selected.connect(self._on_workflow_selected)
         self._navigation.selection_cleared.connect(self._on_selection_cleared)
         definitions.saved_run_accepted.connect(self.saved_run_accepted)
+        definitions.controller.saved_run_session_changed.connect(self._update_buttons)
 
     @property
     def has_start_session(self) -> bool:
@@ -338,6 +339,9 @@ class WorkflowManagementV2Adapter(WorkflowManagementController):
 
     def _can_start(self) -> bool:
         return super()._can_start() and not self._has_saved_start_session()
+
+    def _can_open_definitions(self) -> bool:
+        return super()._can_open_definitions() and not self._has_saved_start_session()
 
     def _update_buttons(self) -> None:
         super()._update_buttons()
