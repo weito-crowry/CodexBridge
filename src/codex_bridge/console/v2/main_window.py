@@ -26,7 +26,8 @@ from PySide6.QtWidgets import (
 from ..api_client import ApiClient
 from ..api_error_presentation import format_api_error
 from ..appearance import install_appearance
-from ..codex_links import codex_thread_uri, open_codex_uri
+from ..bulk_thread_naming import BulkThreadNamingController, BulkThreadNamingPorts
+from ..codex_links import open_codex_uri
 from ..common.activity_state import ActivityState
 from ..common.runtime import RuntimeController, RuntimeExitCallbacks, RuntimeViewCallbacks
 from ..common.runtime_binding import bind_runtime_services
@@ -37,6 +38,18 @@ from ..common.thread_list_activity import (
 from ..common.thread_selection import ThreadSelectionController
 from ..common.thread_session import ThreadSession
 from ..common.ui_version import UIVersion, install_ui_version_menu
+from ..composer_adapter import (
+    ask_full_access,
+    create_composer_widget_binding,
+    find_thread_item,
+)
+from ..composer_controller import (
+    ComposerController,
+    ComposerState,
+    ControlContext,
+    SelectionContext,
+)
+from ..composer_widget import ComposerWidget
 from ..config import ConsoleConfig
 from ..history_requests import HistoryRequestContext, HistoryRequestCoordinator
 from ..history_results import SelectionResultController
@@ -47,10 +60,12 @@ from ..notification_controller import NotificationController
 from ..project_folder_actions import ProjectFolderActionsController, ProjectFolderActionsPorts
 from ..project_names import read_local_project_names
 from ..selection_read_binding import SelectionReadBinding
+from ..thread_interactions import ThreadInteractionOperations, ThreadInteractionPorts
 from ..thread_list_pane import ThreadListPane
 from ..thread_state_observations import observe_runtime_thread_status
 from ..timer_bootstrap import RuntimeTimerCallbacks, build_runtime_timers
 from ..tray_controller import TrayController, TrayControllerPorts, TrayState
+from ..widget_helpers import copy_to_clipboard
 from ..widgets import HistoryPane
 
 _EXIT_TIMEOUT_SECONDS = 12.0
@@ -119,6 +134,7 @@ class MainWindow(QMainWindow):
         self._last_selected_thread_name = ""
         self._selected_detail_name_id: str | None = None
         self._selected_detail_name = ""
+        self._renamed_thread_names: dict[str, str] = {}
         self._thread_context_cwd = ""
         self._history_timeline = HistoryTimelineState()
         self._selected_read_errors: dict[str, str] = {}
@@ -190,8 +206,6 @@ class MainWindow(QMainWindow):
             retry_count_changed=lambda count: setattr(self, "_global_stream_retries", count),
         )
         self._connect_runtime()
-        self._bind_runtime_view()
-        self._bind_runtime_exit()
         self._build_tray(tray_factory)
         self._notification_controller = NotificationController(
             self._appearance_settings,
@@ -253,12 +267,72 @@ class MainWindow(QMainWindow):
             show_loading_state=self._show_loading_selection,
             start_status_timer=self._timers.selected_status_timer.start,
             request_snapshot=self._request_snapshot,
+            selection_committed=self._on_selection_committed,
         )
         self._selection_read_binding.set_bridge_generation_changed_handler(
             self._on_selection_bridge_generation_changed
         )
         self._connect_selected_history_stream()
         self._connect_global_activity()
+        self._composer_controller = ComposerController(
+            self._client,
+            allowed_roots=self._config.allowed_roots,
+            selection_context=self._composer_selection_context,
+            control_context=self._composer_control_context,
+            thread_lookup=self._thread_pane._thread_for_id,
+            refresh_threads=self._request_threads,
+            refresh_selected_status=self._request_selected_status,
+            request_thread_selection=self._request_thread_selection,
+            full_access_confirmation=lambda: ask_full_access(self._composer_widget),
+            activity_is_current=self._history_stream.is_current_activity,
+            process_selected_status_signals=False,
+            parent=self,
+        )
+        self._composer_binding = create_composer_widget_binding(
+            self._composer_widget, self._composer_controller, parent=self
+        )
+        self._composer_controller.state_changed.connect(self._sync_composer_workspace)
+        self._sync_composer_workspace(self._composer_controller.state)
+        self._composer_widget.new_thread_requested.connect(
+            self._composer_controller.start_new_thread_from_selection
+        )
+        self._new_action_button.clicked.connect(
+            self._composer_controller.start_new_thread_from_selection
+        )
+        self._thread_interaction_operations = ThreadInteractionOperations(
+            ThreadInteractionPorts(
+                client=self._client,
+                parent=self,
+                thread_name=self._thread_pane.thread_name,
+                update_thread_name=self._update_thread_name,
+                open_uri=open_codex_uri,
+                report_status=self._bottom_status_label.setText,
+                copy_to_clipboard=copy_to_clipboard,
+            )
+        )
+        self._bulk_thread_naming = BulkThreadNamingController(
+            BulkThreadNamingPorts(
+                client=self._client,
+                parent=self,
+                load_untitled_threads=self._thread_pane.loaded_untitled_threads,
+                request_threads=self._request_threads,
+            )
+        )
+        self._thread_pane.thread_rename_requested.connect(
+            self._thread_interaction_operations.rename_thread
+        )
+        self._thread_pane.thread_open_requested.connect(
+            self._thread_interaction_operations.open_thread_in_codex
+        )
+        self._thread_pane.thread_copy_requested.connect(
+            self._thread_interaction_operations.copy_thread_content
+        )
+        self._thread_pane.bulk_thread_naming_requested.connect(
+            self._bulk_thread_naming.open_preview
+        )
+        self._bind_runtime_view()
+        self._bind_runtime_exit()
+        self._composer_controller.sync_bridge_ownership()
         self._runtime_controller._codex_probe_controller.attach(
             self._runtime_controller.codex_probe
         )
@@ -336,6 +410,14 @@ class MainWindow(QMainWindow):
     def history_pane(self) -> HistoryPane:
         return self._history_pane
 
+    @property
+    def composer_widget(self) -> ComposerWidget:
+        return self._composer_widget
+
+    @property
+    def composer_controller(self) -> ComposerController:
+        return self._composer_controller
+
     def _build_ui(self) -> None:
         root = QWidget(self)
         layout = QVBoxLayout(root)
@@ -387,7 +469,6 @@ class MainWindow(QMainWindow):
         right_layout.setSpacing(6)
         self._new_action_button = QPushButton(self._right_header)
         self._new_action_button.setEnabled(False)
-        self._new_action_button.setToolTip(tr("Available in a later version."))
         self._connection_status_label = QLabel(
             tr("Connection: {p0}", p0=tr("Connection checking")), self._right_header
         )
@@ -460,6 +541,28 @@ class MainWindow(QMainWindow):
         self._history_pane.activity_toggle_button.hide()
         self._history_pane.older_requested.connect(self._request_older_history)
         thread_layout.addWidget(self._history_pane, 1)
+        self._draft_workspace_label = QLabel(self._thread_page)
+        self._draft_workspace_label.setObjectName("v2DraftWorkspace")
+        self._draft_workspace_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._draft_workspace_label.setWordWrap(True)
+        self._draft_workspace_label.hide()
+        thread_layout.addWidget(self._draft_workspace_label, 1)
+        composer_container = QWidget(self._thread_page)
+        composer_container.setObjectName("v2ComposerContainer")
+        composer_layout = QHBoxLayout(composer_container)
+        composer_layout.setContentsMargins(0, 0, 0, 0)
+        composer_layout.setSpacing(0)
+        self._composer_widget = ComposerWidget(
+            self._config.allowed_roots,
+            composer_container,
+            attachment_staging_directory=self._config.attachment_staging_directory,
+        )
+        self._composer_widget.setMaximumWidth(960)
+        self._composer_widget.new_thread_button.hide()
+        composer_layout.addStretch(1)
+        composer_layout.addWidget(self._composer_widget)
+        composer_layout.addStretch(1)
+        thread_layout.addWidget(composer_container)
         self._workflow_page = self._placeholder_page(
             "Workflow view is under development.", self._page_stack
         )
@@ -477,11 +580,10 @@ class MainWindow(QMainWindow):
         thread_navigation_layout.addWidget(self._thread_load_status_label)
         self._thread_pane = ThreadListPane(
             thread_navigation,
-            allow_thread_modification=False,
+            allow_thread_modification=True,
             notify_on_current_item=True,
         )
         self._thread_pane.thread_selected.connect(self._on_thread_selected)
-        self._thread_pane.thread_open_requested.connect(self._open_thread_in_codex)
         self._thread_pane.refresh_requested.connect(self._request_threads)
         thread_navigation_layout.addWidget(self._thread_pane, 1)
         self._workflow_navigation = self._placeholder_page(
@@ -514,7 +616,9 @@ class MainWindow(QMainWindow):
         self._project_folder_actions = ProjectFolderActionsController(
             ProjectFolderActionsPorts(
                 validate_folder=self._thread_pane._openable_cwd,
-                new_thread_for_folder=lambda _folder: None,
+                new_thread_for_folder=lambda folder: (
+                    self._composer_controller.open_new_thread_draft(folder)
+                ),
                 open_folder=self._open_project_folder_location,
                 open_terminal=self._open_project_terminal_location,
                 report_status=self._bottom_status_label.setText,
@@ -525,6 +629,9 @@ class MainWindow(QMainWindow):
         )
         self._thread_pane.folder_terminal_requested.connect(
             self._project_folder_actions.open_project_terminal
+        )
+        self._thread_pane.new_thread_for_folder_requested.connect(
+            self._project_folder_actions.new_thread_for_folder
         )
         self.setCentralWidget(root)
         self._page_group.idClicked.connect(self._select_page)
@@ -573,9 +680,12 @@ class MainWindow(QMainWindow):
         self._new_action_button.setText(mode)
         self._new_action_button.setAccessibleName(mode)
         if index == 0:
+            self._new_action_button.setEnabled(True)
             coordinator = getattr(self, "_thread_list_activity", None)
             if coordinator is not None:
                 coordinator.render_current_thread_list()
+        else:
+            self._new_action_button.setEnabled(False)
 
     def _set_navigation_open(self, opened: bool, *, persist: bool = True) -> None:
         collapsed = not opened
@@ -662,6 +772,14 @@ class MainWindow(QMainWindow):
     def _apply_api_result(self, key: str, payload: object) -> None:
         if self._runtime_binding.apply_result(key, payload):
             return
+        if key in self._thread_interaction_operations._pending_thread_copies:
+            self._thread_interaction_operations.apply_thread_copy_page(key, payload)
+            return
+        if self._bulk_thread_naming.handle_result(key, payload):
+            return
+        if key.startswith("rename:"):
+            self._thread_interaction_operations.apply_rename_success(key)
+            return
         if key == "threads":
             if not self._thread_list_activity.apply_thread_list(payload):
                 self._render_thread_list_load_status()
@@ -669,15 +787,32 @@ class MainWindow(QMainWindow):
         if key.startswith("selection:"):
             if not self._selection_read_binding.is_current_response(key):
                 return
+            selection = self._thread_session.current_selection(key)
             self._selection_read_binding.finish_response(key)
             payload_error = self._selected_payload_error(key, payload)
             if payload_error is not None:
                 self._selection_result_controller.apply_error(key, payload_error)
                 return
             self._selection_result_controller.apply_success(key, payload)
+            if (
+                selection is not None
+                and selection[1] == "status"
+                and isinstance(self._thread_session.selected_thread_id, str)
+            ):
+                self._composer_controller.apply_selected_status_response(
+                    selection[0], self._thread_session.selected_thread_id, payload
+                )
 
     def _apply_api_error(self, key: str, message: str) -> None:
         if self._runtime_binding.apply_error(key, message):
+            return
+        if key in self._thread_interaction_operations._pending_thread_copies:
+            self._thread_interaction_operations.discard_copy(key)
+            return
+        if self._bulk_thread_naming.handle_error(key, message):
+            return
+        if key.startswith("rename:"):
+            self._thread_interaction_operations.discard_rename(key)
             return
         if key == "threads":
             self._set_thread_list_error()
@@ -685,8 +820,17 @@ class MainWindow(QMainWindow):
         if key.startswith("selection:"):
             if not self._selection_read_binding.is_current_response(key):
                 return
+            selection = self._thread_session.current_selection(key)
             self._selection_read_binding.finish_response(key)
             self._selection_result_controller.apply_error(key, message)
+            if (
+                selection is not None
+                and selection[1] == "status"
+                and isinstance(self._thread_session.selected_thread_id, str)
+            ):
+                self._composer_controller.apply_selected_status_error(
+                    selection[0], self._thread_session.selected_thread_id
+                )
 
     def _history_request_context(self) -> HistoryRequestContext:
         return HistoryRequestContext(
@@ -703,6 +847,59 @@ class MainWindow(QMainWindow):
             closing=self._runtime_controller._closing,
             bridge_generation=self._runtime_controller._bridge_generation,
         )
+
+    def _composer_selection_context(self) -> SelectionContext:
+        return SelectionContext(
+            self._thread_session.selected_thread_id,
+            self._thread_session.selection_generation,
+        )
+
+    def _composer_control_context(self) -> ControlContext:
+        runtime = self._runtime_controller
+        token = runtime._control_token
+        available = bool(
+            runtime._bridge_control_allowed()
+            and isinstance(token, str)
+            and token
+            and not runtime._closing
+        )
+        return ControlContext(available, token, runtime._bridge_generation)
+
+    def _request_thread_selection(self, thread_id: str) -> bool:
+        item = find_thread_item(self._thread_pane.list_widget, thread_id)
+        if item is None:
+            return False
+        generation = self._thread_session.selection_generation
+        is_new_draft = self._composer_controller.state.is_new_draft
+        self._thread_pane.list_widget.setCurrentItem(item)
+        if self._thread_session.selected_thread_id != thread_id or (
+            is_new_draft and self._thread_session.selection_generation == generation
+        ):
+            self._thread_pane.thread_selected.emit(thread_id)
+        return self._thread_session.selected_thread_id == thread_id
+
+    def _on_selection_committed(self, thread_id: str | None, _generation: int) -> None:
+        composer = getattr(self, "_composer_controller", None)
+        if composer is not None:
+            composer.select_thread(thread_id)
+
+    def _sync_composer_workspace(self, state: ComposerState) -> None:
+        if state.is_new_draft:
+            self._thread_title_label.setText(state.target)
+            self._thread_status_label.clear()
+            self._thread_presence_label.clear()
+            self._thread_presence_label.hide()
+            self._thread_context_label.setText(state.cwd or "")
+            self._thread_context_label.setVisible(bool(state.cwd))
+            self._draft_workspace_label.setText(state.target)
+            self._draft_workspace_label.show()
+            self._history_pane.hide()
+            return
+        self._draft_workspace_label.hide()
+        self._history_pane.show()
+        self._thread_context_label.setText(self._thread_context_cwd)
+        self._thread_context_label.setVisible(bool(self._thread_context_cwd))
+        self._present_selected_thread()
 
     def _request_snapshot(self, generation: int) -> None:
         self._selection_read_binding.request_snapshot(
@@ -751,6 +948,7 @@ class MainWindow(QMainWindow):
     def _on_selection_bridge_generation_changed(self, _previous: int, _current: int) -> None:
         if self._runtime_controller._closing:
             return
+        self._composer_controller.sync_bridge_ownership()
         self._history_requests.reset()
         self._history_stream.reset_selection(self._thread_session.selected_thread_id)
         self._timers.selected_stream_retry_timer.stop()
@@ -899,6 +1097,7 @@ class MainWindow(QMainWindow):
             return
         name = detail.get("name")
         if isinstance(name, str) and name.strip():
+            name = self._renamed_thread_names.get(thread_id, name.strip())
             self._selected_detail_name_id = thread_id
             self._selected_detail_name = name.strip()
             self._last_selected_thread_name_id = thread_id
@@ -935,6 +1134,19 @@ class MainWindow(QMainWindow):
         self._render_timeline(prepend=prepend)
         if not self._history_timeline.entries:
             self._history_pane.set_empty_message(tr("No conversation history."))
+        thread_id = self._thread_session.selected_thread_id
+        if thread_id is not None:
+            self._composer_controller.apply_history_model_metadata(
+                thread_id,
+                self._thread_session.selection_generation,
+                tuple(
+                    entry.turn_id
+                    for entry in self._history_timeline.entries
+                    if isinstance(entry.turn_id, str)
+                ),
+                self._history_timeline.turn_model_metadata,
+                turn_access_metadata=self._history_timeline.turn_access_metadata,
+            )
 
     def _render_timeline(self, *, prepend: bool = False) -> None:
         snapshot = self._history_timeline.render(
@@ -988,6 +1200,17 @@ class MainWindow(QMainWindow):
     def _render_thread_list_projection(self, projection: ThreadListProjection) -> None:
         self._remember_selected_thread_name(projection.session.selected_thread_id)
         threads = [dict(thread) for thread in projection.threads]
+        for thread in threads:
+            thread_id = thread.get("id")
+            if not isinstance(thread_id, str):
+                continue
+            renamed = self._renamed_thread_names.get(thread_id)
+            if renamed is None:
+                continue
+            if thread.get("name") == renamed:
+                self._renamed_thread_names.pop(thread_id, None)
+            else:
+                thread["name"] = renamed
         self._thread_pane.set_threads(
             threads,
             thread_statuses=projection.session.thread_turn_statuses,
@@ -1013,7 +1236,9 @@ class MainWindow(QMainWindow):
         self._present_selected_thread()
 
     def _on_thread_selected(self, thread_id: str) -> None:
-        self._thread_selection_controller.select_thread(thread_id)
+        changed = self._thread_selection_controller.select_thread(thread_id)
+        if not changed and self._composer_controller.state.is_new_draft:
+            self._composer_controller.select_thread(thread_id)
         self._present_selected_thread()
 
     def _update_thread_activity(self, thread_id: str, status: str) -> None:
@@ -1025,6 +1250,10 @@ class MainWindow(QMainWindow):
         self._present_selected_thread()
 
     def _present_selected_thread(self) -> None:
+        composer = getattr(self, "_composer_controller", None)
+        if composer is not None and composer.state.is_new_draft:
+            self._sync_composer_workspace(composer.state)
+            return
         thread_id = self._thread_session.selected_thread_id
         if thread_id is None:
             self._thread_title_label.setText(tr("No thread selected."))
@@ -1067,6 +1296,17 @@ class MainWindow(QMainWindow):
             self._last_selected_thread_name_id = thread_id
             self._last_selected_thread_name = name
 
+    def _update_thread_name(self, thread_id: str, name: str) -> None:
+        self._renamed_thread_names[thread_id] = name
+        self._thread_pane.update_thread_name(thread_id, name)
+        if self._last_selected_thread_name_id == thread_id:
+            self._last_selected_thread_name = name
+        if self._selected_detail_name_id == thread_id:
+            self._selected_detail_name = name
+        self._composer_controller.thread_updated(thread_id)
+        if self._thread_session.selected_thread_id == thread_id:
+            self._present_selected_thread()
+
     def _apply_global_activity(self, generation: int, payload: object) -> None:
         self._thread_list_activity.apply_global_activity(generation, payload)
 
@@ -1099,19 +1339,6 @@ class MainWindow(QMainWindow):
 
         if sys.platform != "win32":
             QApplication.beep()
-
-    def _open_thread_in_codex(self, thread_id: str) -> None:
-        try:
-            opened = open_codex_uri(codex_thread_uri(thread_id))
-        except Exception:
-            opened = False
-        if not opened:
-            self._bottom_status_label.setText(
-                tr(
-                    "Could not open thread in Codex App. Check that the codex:// URI handler "
-                    "is available."
-                )
-            )
 
     @staticmethod
     def _open_project_folder_location(folder: str) -> bool:
@@ -1194,7 +1421,7 @@ class MainWindow(QMainWindow):
                 present_snapshot=self._present_runtime_snapshot,
                 runtime_state_changed=_ignore_runtime_callback,
                 notify_workflow_readiness=_ignore_runtime_callback,
-                sync_composer_ownership=_ignore_runtime_callback,
+                sync_composer_ownership=self._composer_controller.sync_bridge_ownership,
                 sync_approval_controls=_ignore_runtime_callback,
                 begin_usage_sequence=_ignore_runtime_callback,
                 invalidate_usage_sequence=_ignore_runtime_callback,
@@ -1223,7 +1450,9 @@ class MainWindow(QMainWindow):
                 stop_external_thread_monitor=self._stop_external_monitor,
                 abort_codex_update_probe=_ignore_runtime_callback,
                 invalidate_usage_sequence=_ignore_runtime_callback,
-                disable_composer_controls=_ignore_runtime_callback,
+                disable_composer_controls=lambda: self._composer_controller.set_control_available(
+                    False
+                ),
                 reset_history_requests=self._reset_selected_requests_for_exit,
                 cleanup_view_resources=self._cleanup_view_resources,
                 show_restart_failure=self._show_restart_failure,

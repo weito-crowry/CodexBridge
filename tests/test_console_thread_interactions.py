@@ -250,6 +250,10 @@ def test_rename_result_and_error_clear_pending_name() -> None:
 
     assert window.thread_pane.updated_names == [("thread/a", "Renamed")]
     assert controller._pending_rename_names == {}
+    assert window.bottom_status_label.text in {
+        "Could not rename thread",
+        "スレッド名を変更できませんでした",
+    }
 
 
 @pytest.mark.parametrize("opener_result", [True, False, RuntimeError("unavailable")])
@@ -370,6 +374,10 @@ def test_copy_error_discards_pending_copy() -> None:
     controller.discard_copy(key)
 
     assert controller._pending_thread_copies == {}
+    assert window.bottom_status_label.text in {
+        "Could not copy thread content",
+        "スレッドの内容をコピーできませんでした",
+    }
 
 
 def test_selection_lifecycle_resets_old_state_and_requests_current_snapshot() -> None:

@@ -547,6 +547,8 @@
   "Thread ID: {p0}": "スレッドID: {p0}",
   "Open in Codex App": "Codex Appで開く",
   "Copy thread content": "スレッドの内容をコピー",
+  "Could not copy thread content": "スレッドの内容をコピーできませんでした",
+  "Could not rename thread": "スレッド名を変更できませんでした",
   "Waiting for approval": "承認待ち",
   "Waiting for input": "入力待ち",
   "Waiting": "待機中",

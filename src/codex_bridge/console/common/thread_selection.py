@@ -22,6 +22,7 @@ class ThreadSelectionController:
         show_loading_state: Callable[[], None],
         start_status_timer: Callable[[], None],
         request_snapshot: Callable[[int], None],
+        selection_committed: Callable[[str | None, int], None] | None = None,
     ) -> None:
         self._session = session
         self._reset_history_requests = reset_history_requests
@@ -34,10 +35,11 @@ class ThreadSelectionController:
         self._show_loading_state = show_loading_state
         self._start_status_timer = start_status_timer
         self._request_snapshot = request_snapshot
+        self._selection_committed = selection_committed or (lambda _thread_id, _generation: None)
 
-    def select_thread(self, thread_id: str | None) -> None:
+    def select_thread(self, thread_id: str | None) -> bool:
         if thread_id == self._session.selected_thread_id:
-            return
+            return False
         generation = self._session.select_thread(thread_id)
         self._reset_history_requests()
         self._reset_history_stream(thread_id)
@@ -47,7 +49,10 @@ class ThreadSelectionController:
         self._stop_status_timer()
         if thread_id is None:
             self._show_empty_state()
-            return
+            self._selection_committed(thread_id, generation)
+            return True
         self._show_loading_state()
+        self._selection_committed(thread_id, generation)
         self._start_status_timer()
         self._request_snapshot(generation)
+        return True

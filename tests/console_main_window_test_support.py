@@ -49,6 +49,7 @@ class FakeClient:
         self.stopped_streams = 0
         self.aborted_all = False
         self.control_requests: list[tuple[str, str]] = []
+        self.control_json_gets: list[tuple[str, str, str]] = []
         self.approval_requests: list[tuple[str, object, str, str]] = []
         self.json_posts: list[tuple[str, str, dict[str, object]]] = []
         self.control_json_posts: list[tuple[str, dict[str, object], str, str]] = []
@@ -60,6 +61,13 @@ class FakeClient:
 
     def post_json(self, path: str, payload: dict[str, object], *, key: str) -> bool:
         self.json_posts.append((key, path, payload))
+        return True
+
+    def get_control_json(self, path: str, token: str, *, key: str) -> bool:
+        if not path.startswith("/ui-api/control/") or key in self._pending_control_json:
+            return False
+        self.control_json_gets.append((path, token, key))
+        self._pending_control_json.add(key)
         return True
 
     def post_control_json(

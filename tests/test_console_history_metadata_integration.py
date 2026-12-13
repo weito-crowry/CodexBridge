@@ -109,15 +109,17 @@ def test_history_summary_tracks_older_pages_live_refresh_and_reload() -> None:
     assert widget.model_combo.itemText(0) == "Model: Multiple"
     assert "t3" in widget.model_combo.toolTip()
 
+    window.thread_pane.thread_selected.emit("thread-b")
+    assert widget.model_combo.itemText(0) == "Model: Unknown"
     window.thread_pane.thread_selected.emit("thread-a")
     assert widget.model_combo.itemText(0) == "Model: Unknown"
     client.result(
-        "selection:2:status",
+        "selection:3:status",
         {"thread_id": "thread-a", "state": "not_loaded", "thread_metadata": None},
     )
-    client.result("selection:2:turns", {"turns": []})
+    client.result("selection:3:turns", {"turns": []})
     client.result(
-        "selection:2:items",
+        "selection:3:items",
         {
             "items": [{"turn_id": "t4", "item": _item("latest", "agentMessage", text="fresh")}],
             "turn_model_metadata": {"t4": _entry("gpt-6", "low")},

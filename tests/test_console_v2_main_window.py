@@ -7,9 +7,15 @@ from typing import Any
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QSettings, Qt, QTimer
+from PySide6.QtGui import QInputMethodEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QTreeWidgetItem
 
+from codex_bridge.console import thread_interactions
 from codex_bridge.console.common.runtime import RuntimeController
+from codex_bridge.console.composer_widget import ComposerWidget
+from codex_bridge.console.config import ConsoleConfig
+from codex_bridge.console.v2 import main_window as v2_main_window
 from codex_bridge.console.widgets import HistoryPane, TimelineEntry
 from tests.console_main_window_test_support import (
     FakeClient,
@@ -68,14 +74,16 @@ def _window(
     *,
     appearance_settings: FakeSettings | None = None,
     quit_application=None,
+    config: ConsoleConfig | None = None,
 ):
     from tests.console_main_window_test_support import _config
 
     application = _application()
+    console_config = config or _config()
     client = FakeClient()
     probe = FakeCodexProbe()
     runtime = RuntimeController(
-        _config(),
+        console_config,
         client,
         parent=application,
         codex_probe=probe,
@@ -86,7 +94,7 @@ def _window(
     settings.values["console/ui_version"] = saved_version
     window_type = _main_window_type()
     window = window_type(
-        _config(),
+        console_config,
         api_client=client,
         runtime_controller=runtime,
         appearance_settings=settings,
@@ -106,6 +114,23 @@ def _thread_item(window: Any, thread_id: str) -> QTreeWidgetItem:
             if item.data(0, Qt.ItemDataRole.UserRole) == thread_id:
                 return item
     raise AssertionError(f"thread row not found: {thread_id}")
+
+
+def _enable_v2_composer_control(
+    window: Any,
+    client: FakeClient,
+    runtime: RuntimeController,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runtime, "_detached_launch_started", True)
+    monkeypatch.setattr(runtime, "_runtime_state", "console_started")
+    monkeypatch.setattr(runtime, "_control_token", "private-test-token")
+    monkeypatch.setattr(runtime, "_bridge_generation", 7)
+    runtime._view_callbacks.sync_composer_ownership()
+    assert len(client.control_json_gets) == 1
+    key = client.control_json_gets[0][2]
+    client.control_json_result(key, {"models": [], "defaults": {}})
+    assert window.composer_controller.state.control_available
 
 
 def _seed_v2_selected_history(window: Any, client: FakeClient) -> None:
@@ -183,6 +208,33 @@ def v2_shell_factory():
         runtime.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     application.processEvents()
+
+
+@pytest.fixture
+def managed_v2_shell(v2_shell_factory, monkeypatch: pytest.MonkeyPatch):
+    created: list[tuple[RuntimeController, bool, str, str | None, int]] = []
+
+    def create(*args: Any, **kwargs: Any):
+        window, client, runtime, probe, settings = v2_shell_factory(*args, **kwargs)
+        created.append(
+            (
+                runtime,
+                runtime._detached_launch_started,
+                runtime._runtime_state,
+                runtime._control_token,
+                runtime._bridge_generation,
+            )
+        )
+        _enable_v2_composer_control(window, client, runtime, monkeypatch)
+        return window, client, runtime, probe, settings
+
+    yield create
+
+    for runtime, managed, state, token, generation in created:
+        runtime._detached_launch_started = managed
+        runtime._runtime_state = state
+        runtime._control_token = token
+        runtime._bridge_generation = generation
 
 
 def test_v2_shell_switches_placeholders_refreshes_only_runtime_and_shows_observed_status(
@@ -376,10 +428,10 @@ def test_v2_navigation_header_splitter_and_mode_specific_actions(v2_shell_factor
     assert window.navigation_splitter.widget(1) is window.page_stack
     assert window.navigation_splitter.sizes()[0] >= 240
     assert window.navigation_toggle_button.isCheckable()
-    assert not window.new_action_button.isEnabled()
+    assert window.new_action_button.isEnabled()
     assert "thread" in window.new_action_button.text().casefold()
     assert window.thread_pane.name_untitled_button.isVisible()
-    assert not window.thread_pane.name_untitled_button.isEnabled()
+    assert window.thread_pane.name_untitled_button.isEnabled()
 
     window.workflow_button.click()
     assert window.page_stack.currentIndex() == 1
@@ -411,13 +463,9 @@ def test_v2_narrow_header_keeps_primary_controls_available_in_english_and_japane
             window._settings_button,
         )
         assert all(control.isVisible() and control.width() > 0 for control in controls)
+        assert window.new_action_button.isEnabled()
+        window.workflow_button.click()
         assert not window.new_action_button.isEnabled()
-        expected_tooltip = (
-            "後続バージョンで利用できます。"
-            if language == "ja-JP"
-            else "Available in a later version."
-        )
-        assert window.new_action_button.toolTip() == expected_tooltip
 
 
 def test_v2_navigation_width_collapse_restore_invalid_settings_and_narrow_window(
@@ -1276,9 +1324,11 @@ def test_v2_ignores_thread_list_failure_after_runtime_closing(v2_shell_factory) 
     assert window.thread_list_activity.load_state == state_before
 
 
-def test_v2_thread_context_actions_keep_local_actions_and_disable_later_operations(
-    v2_shell_factory,
+def test_v2_thread_context_actions_enable_existing_thread_operations(
+    v2_shell_factory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(v2_main_window, "open_codex_uri", lambda uri: opened.append(uri) or True)
     window, client, _runtime, _probe, _settings = v2_shell_factory()
     client.result(
         "threads",
@@ -1287,17 +1337,637 @@ def test_v2_thread_context_actions_keep_local_actions_and_disable_later_operatio
     item_menu = window.thread_pane._context_menu_for_item(_thread_item(window, "thread-a"))
     assert item_menu is not None
     item_actions = {action.text(): action for action in item_menu.actions() if action.text()}
-    assert not item_actions["Rename…"].isEnabled()
+    assert item_actions["Rename…"].isEnabled()
     assert item_actions["Copy thread ID"].isEnabled()
     assert item_actions["Copy thread information"].isEnabled()
-    assert not item_actions["Copy thread content"].isEnabled()
+    assert item_actions["Copy thread content"].isEnabled()
 
     folder_menu = window.thread_pane._project_context_menu(str(Path.cwd()))
     folder_actions = {action.text(): action for action in folder_menu.actions() if action.text()}
-    assert not folder_actions["Start a new thread…"].isEnabled()
+    assert folder_actions["Start a new thread…"].isEnabled()
     assert folder_actions["Open in Explorer"].isEnabled()
     assert folder_actions["Copy folder path"].isEnabled()
     assert folder_actions["Open in Terminal"].isEnabled()
+    assert window.thread_pane.name_untitled_button.isEnabled()
+    window.thread_pane.thread_open_requested.emit("thread-a")
+    assert opened == ["codex://threads/thread-a"]
+    window.workflow_button.click()
+    assert not window._new_action_button.isEnabled()
+
+
+def test_v2_folder_action_opens_local_composer_draft_without_post(v2_shell_factory) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    folder = str(Path.cwd())
+    missing_folder = str(Path.cwd() / "missing-folder-for-composer-test")
+
+    window.thread_pane.new_thread_for_folder_requested.emit(missing_folder)
+
+    assert not window.composer_controller.state.is_new_draft
+    assert "no longer available" in window._bottom_status_label.text().casefold()
+
+    window.thread_pane.new_thread_for_folder_requested.emit(folder)
+
+    assert window.composer_controller.state.is_new_draft
+    assert window.composer_controller.state.cwd == folder
+    assert client.json_posts == []
+    assert client.control_json_posts == []
+
+
+def test_v2_rename_result_updates_list_and_selected_header(
+    v2_shell_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result("selection:1:detail", {"id": "thread-a", "name": "Alpha"})
+    monkeypatch.setattr(
+        thread_interactions.QInputDialog,
+        "getText",
+        lambda *_args: ("Renamed", True),
+    )
+    window.thread_pane.thread_rename_requested.emit("thread-a")
+    key, path, payload = client.json_posts[-1]
+    assert key == "rename:thread-a"
+    assert path == "/ui-api/threads/thread-a/name"
+    assert payload == {"name": "Renamed"}
+
+    client.result(key, {})
+
+    assert window.thread_pane.thread_name("thread-a") == "Renamed"
+    assert window.thread_title_label.text() == "Renamed"
+    assert "Renamed" in window.composer_controller.state.target
+    window._apply_selected_detail({"id": "thread-a", "name": "Alpha"})
+    assert window.thread_title_label.text() == "Renamed"
+    window._request_threads()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    assert window.thread_pane.thread_name("thread-a") == "Renamed"
+    assert window.thread_title_label.text() == "Renamed"
+
+
+def test_v2_copy_content_uses_shared_paging_and_result_route(v2_shell_factory, monkeypatch) -> None:
+    copied: list[str] = []
+    monkeypatch.setattr(v2_main_window, "copy_to_clipboard", copied.append)
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+
+    window.thread_pane.thread_copy_requested.emit("thread/a")
+    key = client.requests[-1][0]
+    assert client.requests[-1] == (
+        key,
+        "/ui-api/threads/thread%2Fa/items",
+        {"limit": 100, "sort_direction": "desc"},
+    )
+    client.result(
+        key,
+        {
+            "items": [
+                {"turn_id": "turn-1", "item": {"id": "new", "type": "agentMessage", "text": "New"}}
+            ],
+            "next_cursor": "older",
+        },
+    )
+
+    assert client.requests[-1] == (
+        key,
+        "/ui-api/threads/thread%2Fa/items",
+        {"limit": 100, "sort_direction": "desc", "cursor": "older"},
+    )
+    client.result(
+        key,
+        {
+            "items": [
+                {"turn_id": "turn-1", "item": {"id": "old", "type": "userMessage", "text": "Old"}},
+                {
+                    "turn_id": "turn-1",
+                    "item": {"id": "new", "type": "agentMessage", "text": "Duplicate"},
+                },
+            ]
+        },
+    )
+
+    assert copied == ["User:\nOld\n\nAgent:\nNew"]
+
+
+def test_v2_thread_operation_errors_use_shared_failure_status(
+    v2_shell_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    monkeypatch.setattr(
+        thread_interactions.QInputDialog,
+        "getText",
+        lambda *_args: ("Renamed", True),
+    )
+
+    window.thread_pane.thread_rename_requested.emit("thread-a")
+    client.failure("rename:thread-a", "private detail")
+
+    assert window._thread_interaction_operations._pending_rename_names == {}
+    assert window._bottom_status_label.text() == "Could not rename thread"
+
+    window.thread_pane.thread_copy_requested.emit("thread-a")
+    copy_key = window._thread_interaction_operations._pending_thread_copies
+    key = next(iter(copy_key))
+    client.failure(key, "private detail")
+
+    assert window._thread_interaction_operations._pending_thread_copies == {}
+    assert window._bottom_status_label.text() == "Could not copy thread content"
+
+
+def test_v2_bulk_naming_preview_posts_and_routes_completion(v2_shell_factory) -> None:
+    application = _application()
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    client.result(
+        "threads",
+        {"threads": [{"id": "thread-untitled", "preview": "# Design the layout"}]},
+    )
+
+    window.thread_pane.name_untitled_button.click()
+    dialog = window._bulk_thread_naming.dialog
+    assert dialog is not None
+    assert dialog.table.rowCount() == 1
+    dialog.confirm_button.click()
+    application.processEvents()
+
+    key, path, payload = client.json_posts[-1]
+    assert key.startswith("bulk-rename:")
+    assert path == "/ui-api/threads/thread-untitled/name"
+    assert payload == {"name": "Design the layout", "only_if_untitled": True}
+
+    client.result(key, {"thread_id": "thread-untitled", "status": "renamed"})
+    application.processEvents()
+
+    assert "Renamed 1" in dialog.progress_label.text()
+    assert any(request_key == "threads" for request_key, _, _ in client.requests)
+    dialog.confirm_button.click()
+
+
+def test_v2_composer_input_uses_ime_enter_and_unknown_send_keeps_draft(
+    managed_v2_shell,
+) -> None:
+    window, client, _runtime, _probe, _settings = managed_v2_shell()
+    window.composer_controller.open_new_thread_draft(str(Path.cwd()))
+    window.show()
+    input_box = window.composer_widget.input
+
+    QCoreApplication.sendEvent(input_box, QInputMethodEvent("にほん", []))
+    QTest.keyClick(input_box, Qt.Key.Key_Return)
+    assert client.control_json_posts == []
+
+    commit = QInputMethodEvent("", [])
+    commit.setCommitString("日本語")
+    QCoreApplication.sendEvent(input_box, commit)
+    QCoreApplication.processEvents()
+    input_box.setPlainText("typed with Enter")
+    assert window.composer_controller.state.send_enabled
+    QTest.keyClick(input_box, Qt.Key.Key_Return)
+    path, payload, token, key = client.control_json_posts[-1]
+    assert path == "/ui-api/control/threads"
+    assert token == "private-test-token"
+    assert payload["prompt"] == "typed with Enter"
+    input_box.setPlainText("late edit after send")
+
+    client.control_json_failure(key, "network_timeout")
+
+    assert window.composer_controller.state.prompt == "late edit after send"
+    assert "result is unknown" in window.composer_widget.status_label.text().casefold()
+    assert len(client.control_json_posts) == 1
+
+
+def test_v2_full_access_revalidates_and_uses_configured_attachment_staging(
+    managed_v2_shell, tmp_path: Path
+) -> None:
+    root_a = tmp_path / "project-a"
+    root_b = tmp_path / "project-b"
+    root_a.mkdir()
+    root_b.mkdir()
+    staging = root_a / "custom-staging" / "attachments"
+    external = tmp_path / "external.txt"
+    external.write_text("attachment", encoding="utf-8")
+    config = ConsoleConfig(
+        allowed_roots=(str(root_a), str(root_b)),
+        attachment_staging_directory=str(staging),
+    )
+    window, client, _runtime, _probe, _settings = managed_v2_shell(config=config)
+    composer = window.composer_controller
+    widget = window.composer_widget
+    composer._confirm_full_access = lambda: False
+    composer.open_new_thread_draft(str(root_a))
+    widget.access_combo.setCurrentIndex(widget.access_combo.findData("danger-full-access"))
+    widget.input.setPlainText("message before confirmation")
+    widget.add_attachments([str(external)])
+    staged = str(staging / external.name)
+    assert widget.attachments == (staged,)
+    assert Path(staged).read_text(encoding="utf-8") == "attachment"
+    assert client.control_json_posts == []
+    assert composer.state.send_enabled
+    assert widget.send_button.isEnabled()
+
+    composer._confirm_full_access = lambda: composer.change_cwd(str(root_b)) or True
+    widget.send_button.click()
+
+    assert client.control_json_posts == []
+    composer.open_new_thread_draft(str(root_a))
+    assert "changed while confirming" in widget.status_label.text().casefold()
+    assert widget.input.toPlainText() == "message before confirmation"
+    assert widget.attachments == (staged,)
+    assert widget.selected_access == "danger-full-access"
+
+    composer._confirm_full_access = lambda: True
+    assert composer.state.send_enabled
+    widget.send_button.click()
+    path, payload, token, key = client.control_json_posts[-1]
+    assert path == "/ui-api/control/threads"
+    assert payload["cwd"] == str(root_a)
+    assert payload["attachments"] == [staged]
+    assert payload["confirm_full_access"] is True
+    assert token == "private-test-token"
+    widget.input.setPlainText("late edit after accepted send")
+    composer.open_new_thread_draft(str(root_b))
+    widget.input.setPlainText("draft in another folder")
+    window.workflow_button.click()
+
+    client.control_json_result(
+        key,
+        {"thread_id": "created-thread", "turn_id": "turn-a", "state": "in_progress"},
+    )
+
+    assert composer.state.is_new_draft
+    assert composer.state.cwd == str(root_b)
+    assert composer.state.prompt == "draft in another folder"
+    assert composer.state.attachments == ()
+    client.result(
+        "threads",
+        {"threads": [{"id": "created-thread", "name": "Created", "cwd": str(root_a)}]},
+    )
+    QCoreApplication.processEvents()
+    assert composer.state.is_new_draft
+    assert composer.state.cwd == str(root_b)
+    assert composer.state.prompt == "draft in another folder"
+    assert window.thread_session.selected_thread_id is None
+    window.thread_button.click()
+    composer.open_new_thread_draft(str(root_a))
+    assert composer.state.prompt == "late edit after accepted send"
+    assert composer.state.attachments == ()
+    assert len(client.control_json_posts) == 1
+
+
+def test_v2_stop_uses_current_thread_turn_and_does_not_retry_unknown_result(
+    managed_v2_shell,
+) -> None:
+    window, client, _runtime, _probe, _settings = managed_v2_shell()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result(
+        "selection:1:status",
+        {
+            "thread_id": "thread-a",
+            "state": "in_progress",
+            "turn_id": "turn-a",
+            "pending_request": None,
+            "recent_activities": [],
+        },
+    )
+    assert window.composer_widget.stop_button.isEnabled()
+
+    window.composer_widget.stop_button.click()
+    window.workflow_button.click()
+
+    path, payload, token, key = client.control_json_posts[-1]
+    assert path == "/ui-api/control/threads/thread-a/turns/turn-a/interrupt"
+    assert payload["client_request_id"]
+    assert token == "private-test-token"
+    client.control_json_failure(key, "network_timeout")
+
+    assert not window.composer_widget.stop_button.isEnabled()
+    assert len(client.control_json_posts) == 1
+    status_key = next(
+        request_key
+        for request_key, _path, _query in client.requests
+        if request_key.startswith("composer:refresh-status:")
+    )
+    client.result(
+        status_key,
+        {
+            "thread_id": "thread-a",
+            "state": "in_progress",
+            "turn_id": "turn-a",
+            "pending_request": None,
+            "recent_activities": [],
+        },
+    )
+    assert window.composer_widget.stop_button.isEnabled()
+    window.thread_button.click()
+
+
+def test_v2_created_thread_is_selected_by_id_when_it_reaches_the_list(managed_v2_shell) -> None:
+    application = _application()
+    window, client, _runtime, _probe, _settings = managed_v2_shell()
+    folder = str(Path.cwd())
+    window.composer_controller.open_new_thread_draft(folder)
+    window.composer_widget.input.setPlainText("create in the selected folder")
+    assert window.composer_controller.send()
+    path, payload, token, key = client.control_json_posts[-1]
+    assert path == "/ui-api/control/threads"
+    assert payload["cwd"] == folder
+    assert token == "private-test-token"
+
+    client.control_json_result(
+        key,
+        {"thread_id": "created-thread", "turn_id": "turn-created", "state": "in_progress"},
+    )
+    assert window.composer_controller.state.is_new_draft
+    client.result(
+        "threads",
+        {"threads": [{"id": "created-thread", "name": "Created", "cwd": folder}]},
+    )
+    QCoreApplication.processEvents()
+
+    assert window.thread_session.selected_thread_id == "created-thread"
+    assert window.composer_controller.state.thread_id == "created-thread"
+    assert not window.composer_controller.state.is_new_draft
+    assert window.composer_widget.target_label.text().startswith("Thread: Created")
+    assert len(client.control_json_posts) == 1
+    assert application is not None
+
+
+def test_v2_header_starts_shared_composer_draft_without_post(v2_shell_factory) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+
+    composer = window.composer_controller
+    assert isinstance(window.composer_widget, ComposerWidget)
+    assert window.composer_widget.new_thread_button.isHidden()
+    assert window._new_action_button.isEnabled()
+    assert not composer.state.is_new_draft
+
+    window._new_action_button.click()
+
+    assert composer.state.is_new_draft
+    assert "CWD:" in window.composer_widget.target_label.text()
+    assert client.json_posts == []
+    assert client.control_json_posts == []
+    assert client.control_json_gets == []
+
+
+def test_v2_runtime_ownership_loads_capabilities_and_exit_disables_composer(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    original_runtime_state = runtime._runtime_state
+    original_managed = runtime._detached_launch_started
+    original_token = runtime._control_token
+    original_generation = runtime._bridge_generation
+    assert client.control_json_gets == []
+    assert not window.composer_controller.state.control_available
+
+    runtime._detached_launch_started = True
+    runtime._runtime_state = "console_started"
+    runtime._control_token = "private-test-token"
+    runtime._bridge_generation = 7
+    runtime._view_callbacks.sync_composer_ownership()
+
+    assert len(client.control_json_gets) == 1
+    path, token, key = client.control_json_gets[0]
+    assert path == "/ui-api/control/capabilities"
+    assert token == "private-test-token"
+    client.control_json_result(
+        key,
+        {
+            "models": [
+                {
+                    "model": "model-a",
+                    "display_name": "Model A",
+                    "reasoning_efforts": [{"id": "high"}],
+                }
+            ],
+            "defaults": {"model": "model-a", "reasoning_effort": "high"},
+        },
+    )
+
+    assert window.composer_controller.state.control_available
+    assert window.composer_controller.state.capabilities_available
+    window._new_action_button.click()
+    assert window.composer_widget.model_combo.findData("model-a") >= 0
+    assert "private-test-token" not in repr(runtime.snapshot())
+    assert "private-test-token" not in repr(window.composer_controller.state)
+
+    runtime._exit_callbacks.disable_composer_controls()
+    assert not window.composer_controller.state.control_available
+    assert not window.composer_widget.send_button.isEnabled()
+    assert not window.composer_widget.stop_button.isEnabled()
+    runtime._detached_launch_started = original_managed
+    runtime._runtime_state = original_runtime_state
+    runtime._control_token = original_token
+    runtime._bridge_generation = original_generation
+
+
+def test_v2_composer_only_accepts_tracked_selected_status(v2_shell_factory) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    status = {
+        "thread_id": "thread-a",
+        "state": "in_progress",
+        "turn_id": "turn-a",
+        "pending_request": None,
+        "recent_activities": [],
+    }
+
+    client.result("selection:1:status", status)
+    assert window.composer_controller.state.stop_visible
+
+    window._request_selected_status()
+    window._selection_read_binding.finish_response("selection:1:status")
+    client.result(
+        "selection:1:status",
+        {**status, "state": "completed", "turn_id": "turn-a"},
+    )
+
+    assert window.composer_controller.state.stop_visible
+
+
+def test_v2_composer_selection_is_committed_before_synchronous_status_response(
+    monkeypatch: pytest.MonkeyPatch, v2_shell_factory
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    original_get_json = client.get_json
+
+    def get_json(path: str, *, key: str, query: dict[str, object] | None = None) -> bool:
+        accepted = original_get_json(path, key=key, query=query)
+        if accepted and key == "selection:1:status":
+            client.result(
+                key,
+                {
+                    "thread_id": "thread-a",
+                    "state": "in_progress",
+                    "turn_id": "turn-a",
+                    "pending_request": None,
+                    "thread_metadata": {
+                        "model": "model-a",
+                        "reasoning_effort": "high",
+                        "sandbox_mode": "workspace-write",
+                    },
+                    "recent_activities": [],
+                },
+            )
+        return accepted
+
+    monkeypatch.setattr(client, "get_json", get_json)
+    window._on_thread_selected("thread-a")
+
+    state = window.composer_controller.state
+    assert state.thread_id == "thread-a"
+    assert state.stop_visible
+    assert state.readonly_metadata.model == "model-a"
+    assert state.readonly_metadata.effort == "high"
+
+
+def test_v2_composer_ignores_stop_confirmation_from_old_bridge_generation(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result(
+        "selection:1:status",
+        {
+            "thread_id": "thread-a",
+            "state": "in_progress",
+            "turn_id": "turn-a",
+            "pending_request": None,
+            "recent_activities": [],
+        },
+    )
+    assert window.composer_controller.state.stop_visible
+
+    window.composer_controller._request_status("thread-a", confirms_stop=True)
+    old_status_key = next(
+        key for key, _path, _query in client.requests if key.startswith("composer:refresh-status:")
+    )
+    runtime._bridge_generation += 1
+    runtime._view_callbacks.sync_composer_ownership()
+    client.result(
+        old_status_key,
+        {
+            "thread_id": "thread-a",
+            "state": "in_progress",
+            "turn_id": "turn-a",
+            "pending_request": None,
+            "recent_activities": [],
+        },
+    )
+
+    assert not window.composer_controller.state.stop_visible
+
+
+def test_v2_history_model_and_access_metadata_reach_shared_composer(
+    v2_shell_factory,
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._on_thread_selected("thread-a")
+    client.result(
+        "selection:1:status",
+        {
+            "thread_id": "thread-a",
+            "state": "not_loaded",
+            "recent_activities": [],
+        },
+    )
+    client.result(
+        "selection:1:items",
+        {
+            "items": [
+                {
+                    "turn_id": "turn-a",
+                    "item": {"id": "item-a", "type": "agentMessage", "text": "hello"},
+                }
+            ],
+            "next_cursor": None,
+            "turn_model_metadata": {
+                "turn-a": {
+                    "model_candidates": [{"model": "model-a", "reasoning_effort": "high"}],
+                    "model_resolution_status": "resolved",
+                }
+            },
+            "turn_access_metadata": {
+                "turn-a": {
+                    "access_candidates": ["workspace-write"],
+                    "access_resolution_status": "resolved",
+                }
+            },
+        },
+    )
+
+    metadata = window.composer_controller.state.readonly_metadata
+    assert metadata.model == "model-a"
+    assert metadata.effort == "high"
+    assert metadata.access == "workspace-write"
+    assert "turn-a" in window.composer_widget.model_combo.toolTip()
+    assert "turn-a" in window.composer_widget.access_combo.toolTip()
+
+
+def test_v2_new_draft_hides_history_without_losing_selection_or_history(
+    v2_shell_factory,
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    client.result(
+        "threads",
+        {"threads": [{"id": "thread-a", "name": "Alpha", "cwd": str(Path.cwd())}]},
+    )
+    window._on_thread_selected("thread-a")
+    client.result(
+        "selection:1:items",
+        {
+            "items": [
+                {
+                    "turn_id": "turn-a",
+                    "item": {"id": "item-a", "type": "agentMessage", "text": "saved history"},
+                }
+            ],
+            "next_cursor": None,
+        },
+    )
+    entries = tuple(window._history_timeline.entries)
+    selection_generation = window.thread_session.selection_generation
+
+    window._new_action_button.click()
+    window.composer_widget.input.setPlainText("draft kept across list updates")
+    window.composer_widget.access_combo.setCurrentIndex(
+        window.composer_widget.access_combo.findData("danger-full-access")
+    )
+    assert window.composer_controller.state.is_new_draft
+    assert window.history_pane.isHidden()
+    assert window._thread_title_label.text() == window.composer_controller.state.target
+    assert tuple(window._history_timeline.entries) == entries
+
+    client.result(
+        "threads",
+        {"threads": [{"id": "thread-a", "name": "Alpha", "cwd": str(Path.cwd())}]},
+    )
+    window.thread_pane.filter_edit.setText("Alpha")
+    window.workflow_button.click()
+    window.thread_button.click()
+
+    assert window.composer_controller.state.is_new_draft
+    assert window.composer_controller.state.prompt == "draft kept across list updates"
+    assert window.composer_controller.state.access == "danger-full-access"
+    assert window._thread_title_label.text() == window.composer_controller.state.target
+    assert window.thread_session.selection_generation == selection_generation
+    assert tuple(window._history_timeline.entries) == entries
+
+    window._on_thread_selected("thread-a")
+    assert not window.composer_controller.state.is_new_draft
+    assert not window.history_pane.isHidden()
+    assert window.thread_session.selection_generation == selection_generation
+    assert tuple(window._history_timeline.entries) == entries
+
+    window._new_action_button.click()
+    assert window.composer_controller.state.is_new_draft
+    assert window.composer_controller.state.prompt == "draft kept across list updates"
+    assert window.composer_controller.state.access == "danger-full-access"
 
 
 def test_v2_global_stream_external_candidates_notifications_retry_and_stale_events(

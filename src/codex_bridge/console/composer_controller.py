@@ -112,6 +112,7 @@ class StopContext:
 class StatusRequestContext:
     thread_id: str
     selection_generation: int | None
+    bridge_generation: int
     confirms_stop: bool
 
 
@@ -143,6 +144,7 @@ class ComposerController(QObject):
         request_thread_selection: Callable[[str], bool],
         full_access_confirmation: Callable[[], bool] | None = None,
         activity_is_current: Callable[[int, object], bool] | None = None,
+        process_selected_status_signals: bool = True,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -154,6 +156,7 @@ class ComposerController(QObject):
         self._refresh_selected_status_callback = refresh_selected_status
         self._request_thread_selection = request_thread_selection
         self._activity_is_current = activity_is_current
+        self._process_selected_status_signals = process_selected_status_signals
         self._allowed_roots = tuple(allowed_roots)
         self._confirm_full_access = full_access_confirmation or (lambda: False)
         self._drafts: dict[str, str] = {"new:unselected": ""}
@@ -172,6 +175,7 @@ class ComposerController(QObject):
         self._current_cwd: str | None = None
         self._is_new_draft = False
         self._control_available = False
+        self._control_generation: int | None = None
         self._capabilities_key: str | None = None
         self._capabilities_sequence = 0
         self._capabilities_available = False
@@ -227,14 +231,27 @@ class ComposerController(QObject):
             and isinstance(context.token, str)
             and context.token
         )
-        if available == self._control_available:
+        generation_changed = (
+            self._control_generation is not None and self._control_generation != context.generation
+        )
+        availability_changed = available != self._control_available
+        self._control_generation = context.generation
+        if not availability_changed and not generation_changed:
             self._publish_state()
             return
         self._control_available = available
+        self._status_requests.clear()
         self._stop_target = None
         self._stop_target_selection = None
         self._stop_waiting_for_status = None
+        if generation_changed:
+            self._thread_states.clear()
+            self._current_state = None
+            self._active_thread_metadata = None
         if available:
+            self._capabilities_key = None
+            self._capabilities_available = False
+            self._models.clear()
             self._request_capabilities()
         else:
             self._capabilities_available = False
@@ -293,6 +310,11 @@ class ComposerController(QObject):
             and status.selection_generation == selection_generation
             and status.state == "not_loaded"
         ):
+            self._publish_state()
+
+    def thread_updated(self, thread_id: str) -> None:
+        """Refresh state derived from the selected thread after a list mutation."""
+        if not self._is_new_draft and self._current_thread_id == thread_id:
             self._publish_state()
 
     def _is_current_metadata_selection(self, thread_id: str, generation: int) -> bool:
@@ -940,6 +962,8 @@ class ComposerController(QObject):
             return
         request = self._status_requests.pop(key, None)
         if request is not None:
+            if request.bridge_generation != self._control_context().generation:
+                return
             current_selection = (
                 request.selection_generation is not None
                 and request.selection_generation == self._selection_context().generation
@@ -956,6 +980,8 @@ class ComposerController(QObject):
             return
         status = self._status_key(key)
         if status is not None:
+            if not self._process_selected_status_signals:
+                return
             generation, thread_id, current_selection = status
             if current_selection:
                 selection = self._selection_context()
@@ -970,6 +996,8 @@ class ComposerController(QObject):
     def _on_json_failure(self, key: str, _message: str) -> None:
         request = self._status_requests.pop(key, None)
         if request is not None:
+            if request.bridge_generation != self._control_context().generation:
+                return
             self._thread_states.pop(request.thread_id, None)
             current_selection = (
                 request.selection_generation is not None
@@ -993,6 +1021,8 @@ class ComposerController(QObject):
         status = self._status_key(key)
         if status is None:
             return
+        if not self._process_selected_status_signals:
+            return
         generation, thread_id, current_selection = status
         if current_selection:
             selection = self._selection_context()
@@ -1008,6 +1038,31 @@ class ComposerController(QObject):
             self._stop_target = None
             self._stop_target_selection = None
             self._publish_state()
+
+    def apply_selected_status_response(
+        self, generation: int, thread_id: str, payload: object
+    ) -> bool:
+        if not self._is_current_selected_status(generation, thread_id):
+            return False
+        self._apply_status(thread_id, payload, current_selection=True)
+        return True
+
+    def apply_selected_status_error(self, generation: int, thread_id: str) -> bool:
+        if not self._is_current_selected_status(generation, thread_id):
+            return False
+        self._thread_states.pop(thread_id, None)
+        self._current_state = None
+        self._stop_target = None
+        self._stop_target_selection = None
+        self._publish_state()
+        return True
+
+    def _is_current_selected_status(self, generation: int, thread_id: str) -> bool:
+        return (
+            not self._is_new_draft
+            and self._current_thread_id == thread_id
+            and self._selection_context() == SelectionContext(thread_id, generation)
+        )
 
     @staticmethod
     def _status_key(key: str) -> tuple[int, str, bool] | None:
@@ -1186,6 +1241,7 @@ class ComposerController(QObject):
         self._status_requests[key] = StatusRequestContext(
             thread_id,
             generation if isinstance(generation, int) else None,
+            self._control_context().generation,
             confirms_stop,
         )
         if not getter(
