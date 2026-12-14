@@ -6,13 +6,14 @@ from collections.abc import Mapping, Sequence
 from PySide6.QtCore import QModelIndex, QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QStackedWidget,
+    QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -20,8 +21,14 @@ from PySide6.QtWidgets import (
 )
 
 from ..i18n import tr
-from ..workflow_controller import WorkflowDetailSnapshot, WorkflowListUpdate
+from ..workflow_controller import (
+    WorkflowDetailSnapshot,
+    WorkflowGraphSnapshot,
+    WorkflowListUpdate,
+)
 from ..workflow_definitions_dialog import WorkflowDefinitionListWidget
+from ..workflow_execution_v2_widget import WorkflowExecutionV2Widget
+from ..workflow_graph_widget import WorkflowExecutionGraphWidget
 from ..workflow_messages import workflow_error_message
 from ..workflows_dialog import (
     _codex_job_list_item,
@@ -311,7 +318,9 @@ class WorkflowNavigationPage(QWidget):
 
 
 class WorkflowWorkspacePage(QWidget):
-    """Central V2 Workflow definition placeholder and selected-run details."""
+    """Central V2 Workflow workspace for definitions and read-only run monitoring."""
+
+    graph_visibility_changed = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -320,6 +329,8 @@ class WorkflowWorkspacePage(QWidget):
         self._detail_snapshot_loaded = False
         self._result_snapshot_loaded = False
         self._read_errors: dict[str, str | None] = {"detail": None, "result": None}
+        self._selected_workflow_id: str | None = None
+        self._graph_tab_active = True
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(8)
@@ -352,38 +363,84 @@ class WorkflowWorkspacePage(QWidget):
         self.detail_heading = QLabel(tr("Selected workflow run"), self.run_page)
         self.detail_heading.setObjectName("v2WorkflowDetailHeading")
         run_layout.addWidget(self.detail_heading)
-        form = QFormLayout()
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        header = QGridLayout()
+        header.setHorizontalSpacing(8)
+        header.setVerticalSpacing(3)
         self.workflow_id_label = _selectable_label(self.run_page)
         self.status_value_label = _selectable_label(self.run_page)
         self.run_id_label = _selectable_label(self.run_page)
-        form.addRow(tr("Workflow ID"), self.workflow_id_label)
-        form.addRow(tr("Status"), self.status_value_label)
-        form.addRow(tr("Run ID"), self.run_id_label)
-        run_layout.addLayout(form)
-        self.detail_status_label = QLabel(tr("Details not loaded."), self.run_page)
+        self.definition_identity_label = _selectable_label(self.run_page)
+        self.definition_identity_label.setText(tr("Pinned definition: not available"))
+        for column, (title, value) in enumerate(
+            (
+                (tr("Workflow ID"), self.workflow_id_label),
+                (tr("Status"), self.status_value_label),
+                (tr("Run ID"), self.run_id_label),
+            )
+        ):
+            header.addWidget(QLabel(title, self.run_page), 0, column * 2)
+            header.addWidget(value, 0, column * 2 + 1)
+            header.setColumnStretch(column * 2 + 1, 1)
+        header.addWidget(QLabel(tr("Definition"), self.run_page), 1, 0)
+        header.addWidget(self.definition_identity_label, 1, 1, 1, 5)
+        run_layout.addLayout(header)
+
+        self.graph_tabs = QTabWidget(self.run_page)
+        self.graph_tabs.setObjectName("v2WorkflowRunViews")
+        self.graph_page = QWidget(self.graph_tabs)
+        graph_layout = QVBoxLayout(self.graph_page)
+        graph_layout.setContentsMargins(4, 4, 4, 4)
+        graph_layout.setSpacing(4)
+        self.graph_status_label = QLabel(
+            tr("Select a run to view its execution graph."), self.graph_page
+        )
+        self.graph_status_label.setObjectName("v2WorkflowGraphStatus")
+        self.graph_status_label.setWordWrap(True)
+        self.graph_status_label.setProperty("state", "empty")
+        graph_layout.addWidget(self.graph_status_label)
+        self.graph_stack = QStackedWidget(self.graph_page)
+        self.graph_widget = WorkflowExecutionGraphWidget(self.graph_stack)
+        self.graph_v2_widget = WorkflowExecutionV2Widget(self.graph_stack)
+        self.graph_stack.addWidget(self.graph_widget)
+        self.graph_stack.addWidget(self.graph_v2_widget)
+        self.graph_stack.setCurrentWidget(self.graph_v2_widget)
+        graph_layout.addWidget(self.graph_stack, 1)
+        self.graph_tabs.addTab(self.graph_page, tr("Execution graph"))
+
+        self.details_page = QWidget(self.graph_tabs)
+        details_layout = QVBoxLayout(self.details_page)
+        details_layout.setContentsMargins(4, 4, 4, 4)
+        self.detail_status_label = QLabel(tr("Details not loaded."), self.details_page)
         self.detail_status_label.setObjectName("v2WorkflowDetailStatus")
         self.detail_status_label.setWordWrap(True)
-        run_layout.addWidget(self.detail_status_label)
-        self.detail_text = QPlainTextEdit(self.run_page)
+        details_layout.addWidget(self.detail_status_label)
+        self.detail_text = QPlainTextEdit(self.details_page)
         self.detail_text.setObjectName("v2WorkflowDetailFields")
         self.detail_text.setReadOnly(True)
         self.detail_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.detail_text.setPlaceholderText(tr("Select a run to see its details."))
         self.detail_text.setAccessibleName(tr("Workflow run details"))
-        run_layout.addWidget(self.detail_text, 2)
-        self.result_heading = QLabel(tr("Result"), self.run_page)
-        run_layout.addWidget(self.result_heading)
-        self.result_status_label = QLabel(tr("Result not loaded."), self.run_page)
+        details_layout.addWidget(self.detail_text, 1)
+        self.graph_tabs.addTab(self.details_page, tr("Details"))
+
+        self.result_page = QWidget(self.graph_tabs)
+        result_layout = QVBoxLayout(self.result_page)
+        result_layout.setContentsMargins(4, 4, 4, 4)
+        self.result_heading = QLabel(tr("Result"), self.result_page)
+        result_layout.addWidget(self.result_heading)
+        self.result_status_label = QLabel(tr("Result not loaded."), self.result_page)
         self.result_status_label.setObjectName("v2WorkflowResultStatus")
         self.result_status_label.setWordWrap(True)
-        run_layout.addWidget(self.result_status_label)
-        self.result_view = QPlainTextEdit(self.run_page)
+        result_layout.addWidget(self.result_status_label)
+        self.result_view = QPlainTextEdit(self.result_page)
         self.result_view.setObjectName("v2WorkflowResult")
         self.result_view.setReadOnly(True)
         self.result_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.result_view.setAccessibleName(tr("Workflow result"))
-        run_layout.addWidget(self.result_view, 1)
+        result_layout.addWidget(self.result_view, 1)
+        self.graph_tabs.addTab(self.result_page, tr("Result"))
+        self.graph_tabs.currentChanged.connect(self._run_view_changed)
+        run_layout.addWidget(self.graph_tabs, 1)
         self.subpage_stack.addWidget(self.run_page)
         self.set_subpage(DEFINITIONS_SUBPAGE)
         self.clear_detail()
@@ -409,6 +466,75 @@ class WorkflowWorkspacePage(QWidget):
         )
         self.subpage_stack.setCurrentIndex(1 if self._subpage == RUN_HISTORY_SUBPAGE else 0)
 
+    @property
+    def graph_tab_active(self) -> bool:
+        return self._graph_tab_active
+
+    def show_execution_schema(self, version: int) -> None:
+        self.graph_stack.setCurrentIndex(1 if version == 2 else 0)
+
+    def _run_view_changed(self, index: int) -> None:
+        active = index == 0
+        if active == self._graph_tab_active:
+            return
+        self._graph_tab_active = active
+        self.graph_visibility_changed.emit(active)
+
+    def set_selected_workflow_id(self, workflow_id: str | None) -> None:
+        if workflow_id == self._selected_workflow_id:
+            return
+        self._selected_workflow_id = workflow_id
+        self.workflow_id_label.setText(_display_identifier(workflow_id))
+        self.workflow_id_label.setToolTip(self.workflow_id_label.text())
+        if workflow_id is None:
+            self.status_value_label.setText(tr("Unknown"))
+            self.run_id_label.clear()
+            self.set_graph_status("empty")
+        else:
+            self.status_value_label.setText(tr("Unknown"))
+            self.run_id_label.clear()
+            self.definition_identity_label.setText(tr("Pinned definition: not available"))
+            self.set_graph_status("unloaded")
+
+    def set_graph_identity(self, snapshot: WorkflowGraphSnapshot | None) -> None:
+        if (
+            snapshot is None
+            or snapshot.definition_id is None
+            or snapshot.definition_revision is None
+        ):
+            self.definition_identity_label.setText(tr("Pinned definition: not available"))
+        else:
+            self.definition_identity_label.setText(
+                tr("Pinned definition: {definition_id} revision {revision}").format(
+                    definition_id=snapshot.definition_id,
+                    revision=snapshot.definition_revision,
+                )
+            )
+        self.definition_identity_label.setToolTip(self.definition_identity_label.text())
+
+    def set_graph_status(self, state: str, message: str | None = None) -> None:
+        if state == "loading":
+            displayed = tr("Loading execution graph…")
+        elif state == "refreshing":
+            displayed = tr("Refreshing execution graph; previous graph remains visible.")
+        elif state == "success":
+            displayed = tr("Execution graph loaded.")
+        elif state == "stale":
+            displayed = tr("Showing the previous execution graph; it may be stale.")
+        elif state == "failed":
+            displayed = message or tr("Could not load the execution graph.")
+        elif state == "unsupported":
+            displayed = tr("This execution graph schema is unsupported.")
+        elif state == "empty":
+            displayed = tr("Select a run to view its execution graph.")
+        else:
+            state = "not_loaded"
+            displayed = tr("Execution graph has not been loaded.")
+        if message and state not in {"failed", "unsupported"}:
+            displayed = f"{displayed}\n{message}"
+        self.graph_status_label.setProperty("state", state)
+        self.graph_status_label.setText(displayed)
+
     def set_message(self, message: str) -> None:
         self.message_label.setText(message)
         self.message_label.setVisible(bool(message))
@@ -420,7 +546,8 @@ class WorkflowWorkspacePage(QWidget):
         self._detail_snapshot_loaded = False
         self._read_errors["detail"] = None
         self._render_read_status("detail", "not_loaded")
-        self.workflow_id_label.clear()
+        self.workflow_id_label.setText(_display_identifier(self._selected_workflow_id))
+        self.workflow_id_label.setToolTip(self.workflow_id_label.text())
         self.status_value_label.setText(tr("Unknown"))
         self.run_id_label.clear()
         self.detail_text.clear()
@@ -428,6 +555,7 @@ class WorkflowWorkspacePage(QWidget):
 
     def set_detail(self, detail: WorkflowDetailSnapshot) -> None:
         self._detail_snapshot_loaded = True
+        self._selected_workflow_id = detail.workflow_id
         self.workflow_id_label.setText(_display_identifier(detail.workflow_id))
         self.workflow_id_label.setToolTip(self.workflow_id_label.text())
         self.status_value_label.setText(workflow_status_label(detail.status))

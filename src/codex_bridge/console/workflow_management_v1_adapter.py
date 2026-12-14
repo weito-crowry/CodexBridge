@@ -7,16 +7,14 @@ from PySide6.QtWidgets import QWidget
 
 from .workflow_controller import (
     WorkflowDetailSnapshot,
-    WorkflowGraphEvents,
-    WorkflowGraphSnapshot,
     WorkflowListUpdate,
     WorkflowManagementClient,
     WorkflowManagementController,
 )
 from .workflow_definitions_v1_adapter import WorkflowDefinitionsV1Adapter
-from .workflow_execution_projection import ExecutionIdentity
 from .workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from .workflow_graph_widget import WorkflowExecutionGraphWidget
+from .workflow_graph_widget_binding import WorkflowGraphWidgetBinding
 from .workflow_start_session_factory import WorkflowStartDialogSessionFactory
 from .workflows_dialog import WorkflowManagementDialog
 
@@ -76,116 +74,19 @@ class _WorkflowManagementDialogPort:
         self.dialog.set_saved_definitions_open(opened)
 
 
-class _WorkflowGraphWidgetPort:
+class _WorkflowGraphWidgetPort(WorkflowGraphWidgetBinding):
     def __init__(
         self,
         dialog: WorkflowManagementDialog,
         legacy: WorkflowExecutionGraphWidget,
         current: WorkflowExecutionV2Widget,
     ) -> None:
-        self._dialog = dialog
-        self._legacy = legacy
-        self._current = current
-
-    @property
-    def active(self) -> bool:
-        return self._dialog.graph_tab_active
-
-    @property
-    def selected_scope_identity(self) -> ExecutionIdentity | None:
-        return self._current.selected_scope_identity
-
-    @property
-    def selected_scope_is_child(self) -> bool:
-        return self._current.selected_scope_is_child
-
-    def event_cursor(self, projection_version: int) -> int:
-        return self._current.event_cursor if projection_version == 2 else self._legacy.event_cursor
-
-    def has_child_graph(self, definition_id: str, revision: int) -> bool:
-        return self._current.has_child_graph(definition_id, revision)
-
-    def is_child_graph_unavailable(self, definition_id: str, revision: int) -> bool:
-        return self._current.is_child_graph_unavailable(definition_id, revision)
-
-    def clear_child_graph_unavailable_cache(self) -> None:
-        self._current.clear_child_graph_unavailable_cache()
-
-    def clear_child_graph_cache(self) -> None:
-        self._current.clear_child_graph_cache()
-
-    def set_snapshot(
-        self,
-        workflow_id: str,
-        payload: object,
-        projection_version: int,
-    ) -> WorkflowGraphSnapshot | None:
-        if projection_version == 2:
-            if not self._current.set_snapshot(workflow_id, payload):
-                return None
-            snapshot = self._current.snapshot
-            if snapshot is None:
-                return None
-            return WorkflowGraphSnapshot(snapshot.run_id, snapshot.workflow_status)
-        if not self._legacy.set_snapshot(workflow_id, payload):
-            return None
-        identity = self._legacy.snapshot_identity
-        if identity is None:
-            return None
-        return WorkflowGraphSnapshot(identity[1])
-
-    def set_events(
-        self,
-        projection_version: int,
-        after_id: int,
-        payload: object,
-    ) -> WorkflowGraphEvents | None:
-        if projection_version == 2:
-            page = self._current.set_events(after_id, payload)
-            if page is None:
-                return None
-            return WorkflowGraphEvents(
-                cursor=self._current.event_cursor,
-                coverage=page.coverage,
-                has_more=page.has_more,
-                retry_pending=page.retry_pending,
-                reset_required=page.reset_required,
-                truncated=page.truncated,
-            )
-        if not self._legacy.set_events(payload):
-            return None
-        return WorkflowGraphEvents(cursor=self._legacy.event_cursor)
-
-    def set_child_graph(self, definition_id: str, revision: int, payload: object) -> bool:
-        return self._current.set_child_graph(definition_id, revision, payload)
-
-    def set_child_graph_unavailable(self, definition_id: str, revision: int) -> None:
-        self._current.set_child_graph_unavailable(definition_id, revision)
-
-    def set_stale(self, projection_version: int, message: str) -> None:
-        if projection_version == 2:
-            self._current.set_stale(message)
-        else:
-            self._legacy.set_error(message)
-
-    def set_error(self, projection_version: int, message: str) -> None:
-        if projection_version == 2:
-            self._current.set_error(message)
-        else:
-            self._legacy.set_error(message)
-
-    def clear_projection(self, projection_version: int) -> None:
-        if projection_version == 2:
-            self._current.clear_data()
-        else:
-            self._legacy.clear_data()
-
-    def clear(self) -> None:
-        self._legacy.clear_data()
-        self._current.clear_data()
-
-    def show_schema(self, version: int) -> None:
-        self._dialog.show_execution_schema(version)
+        super().__init__(
+            legacy,
+            current,
+            active_provider=lambda: dialog.graph_tab_active,
+            show_schema=dialog.show_execution_schema,
+        )
 
 
 class WorkflowManagementV1Adapter(WorkflowManagementController):

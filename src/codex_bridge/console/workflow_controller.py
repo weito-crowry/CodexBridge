@@ -142,6 +142,8 @@ class WorkflowListUpdate:
 class WorkflowGraphSnapshot:
     run_id: str
     workflow_status: str | None = None
+    definition_id: str | None = None
+    definition_revision: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +241,13 @@ class WorkflowGraphPort(Protocol):
     def clear_child_graph_unavailable_cache(self) -> None: ...
 
     def clear_child_graph_cache(self) -> None: ...
+
+    def clear_child_graph_pending(self) -> None: ...
+
+    @property
+    def has_snapshot(self) -> bool: ...
+
+    def set_loading(self, projection_version: int) -> None: ...
 
     def set_snapshot(
         self, workflow_id: str, payload: object, projection_version: int
@@ -665,7 +674,16 @@ class WorkflowManagementController(QObject):
         if self._view_flag("refresh_detail_on_resume") and self._selected_workflow_id is not None:
             self._pending_detail_workflow_id = self._selected_workflow_id
         self._mark_read_feedback_stale(cancelled_request)
-        self._reset_graph_state(clear_widget=True)
+        if bool(getattr(self._graph, "has_snapshot", False)):
+            self._graph_scope_generation += 1
+            self._graph_terminal_complete = False
+            self._graph_terminal_run_id = None
+            self._graph.set_stale(
+                self._graph_projection_version,
+                tr("Bridge readiness changed; the previous execution graph is retained."),
+            )
+        else:
+            self._reset_graph_state(clear_widget=True)
         if self._auth_blocked_token is not None and snapshot[1] != self._auth_blocked_token:
             self._auth_blocked_token = None
         self._view.set_bridge_ready(ready)
@@ -847,7 +865,16 @@ class WorkflowManagementController(QObject):
                 "child_graph",
             }:
                 self._cancel_inflight()
-            self._graph.clear_child_graph_cache()
+            clear_pending = getattr(self._graph, "clear_child_graph_pending", None)
+            if callable(clear_pending):
+                clear_pending()
+            else:
+                self._graph.clear_child_graph_cache()
+            if bool(getattr(self._graph, "has_snapshot", False)):
+                self._graph.set_stale(
+                    self._graph_projection_version,
+                    tr("Graph monitoring is paused while this view is hidden."),
+                )
             return
         self._graph_terminal_complete = False
         self._request_graph_tasks()
@@ -864,6 +891,9 @@ class WorkflowManagementController(QObject):
         ):
             return
         version = self._graph_projection_version
+        set_loading = getattr(self._graph, "set_loading", None)
+        if callable(set_loading):
+            set_loading(version)
         self._graph.show_schema(version)
         self._send_request(
             "tasks",
@@ -940,6 +970,9 @@ class WorkflowManagementController(QObject):
         self._graph_scope_generation += 1
         if self._inflight is not None and self._inflight.kind == "child_graph":
             self._cancel_inflight()
+            clear_pending = getattr(self._graph, "clear_child_graph_pending", None)
+            if callable(clear_pending):
+                clear_pending()
 
     def _request_selected_child_graph(self) -> None:
         if not self._graph.selected_scope_is_child:
@@ -1009,6 +1042,15 @@ class WorkflowManagementController(QObject):
                 self._set_read_failure("detail", message)
             elif kind == "result":
                 self._set_read_failure("result", message)
+            elif kind in {"tasks", "task_events"}:
+                self._graph.set_error(
+                    projection_version or self._graph_projection_version,
+                    message,
+                )
+            elif kind == "child_graph":
+                if definition_id is not None and definition_revision is not None:
+                    self._graph.set_child_graph_unavailable(definition_id, definition_revision)
+                self._graph.set_stale(2, message)
             else:
                 self._set_message(message)
             if kind == "list":
@@ -1131,7 +1173,7 @@ class WorkflowManagementController(QObject):
             count=len(frozen_rows),
             truncated=truncated,
         )
-        if self._inflight is None:
+        if self._inflight is None and self._pending_detail_workflow_id is None:
             self._request_graph_tasks()
 
     def _apply_workflow_detail(self, request: _WorkflowRequest, payload: object) -> None:
@@ -1155,8 +1197,8 @@ class WorkflowManagementController(QObject):
             return
         run_id = payload.get("run_id")
         if (
-            self._graph_terminal_complete
-            and isinstance(run_id, str)
+            isinstance(run_id, str)
+            and self._graph_run_id is not None
             and run_id != self._graph_run_id
         ):
             self._reset_graph_state(clear_widget=True)
@@ -1234,7 +1276,10 @@ class WorkflowManagementController(QObject):
                 self._graph_run_id = run_id
             self._request_graph_events(workflow_id)
             return
-        self._graph.set_error(2, workflow_error_message("invalid_response"))
+        if type(schema_version) is int and schema_version not in {1, 2}:
+            self._graph.set_error(2, tr("This execution graph schema is unsupported."))
+        else:
+            self._graph.set_error(2, workflow_error_message("invalid_response"))
 
     def _apply_workflow_task_events(self, request: _WorkflowRequest, payload: object) -> None:
         workflow_id = request.workflow_id

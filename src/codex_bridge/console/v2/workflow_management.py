@@ -9,9 +9,7 @@ from ..common.runtime import RuntimeController
 from ..i18n import tr
 from ..workflow_controller import (
     WorkflowDetailSnapshot,
-    WorkflowGraphEvents,
     WorkflowGraphPort,
-    WorkflowGraphSnapshot,
     WorkflowListUpdate,
     WorkflowManagementClient,
     WorkflowManagementController,
@@ -21,7 +19,7 @@ from ..workflow_controller import (
 from ..workflow_definition_session import DefinitionEditingSession
 from ..workflow_definitions_dialog import WorkflowDefinitionEditorWidget
 from ..workflow_definitions_v1_adapter import WorkflowDefinitionsV2Adapter
-from ..workflow_execution_projection import ExecutionIdentity
+from ..workflow_graph_widget_binding import WorkflowGraphWidgetBinding
 from ..workflow_start_session_factory import WorkflowStartDialogSessionFactory
 from .shell import ConsoleV2Shell
 from .workflow_widgets import (
@@ -62,10 +60,12 @@ class _WorkflowV2ViewPort(WorkflowManagementViewPort):
     ) -> WorkflowListUpdate:
         self.applying_workflows = True
         try:
-            return self._navigation.set_workflows(
+            result = self._navigation.set_workflows(
                 rows,
                 selected_workflow_id=selected_workflow_id,
             )
+            self._workspace.set_selected_workflow_id(result.selected_workflow_id)
+            return result
         finally:
             self.applying_workflows = False
 
@@ -131,68 +131,6 @@ class _WorkflowV2ViewPort(WorkflowManagementViewPort):
         )
 
 
-class _InactiveWorkflowGraphPort(WorkflowGraphPort):
-    """A's graph boundary: inactive means the controller issues no graph requests."""
-
-    @property
-    def active(self) -> bool:
-        return False
-
-    @property
-    def selected_scope_identity(self) -> ExecutionIdentity | None:
-        return None
-
-    @property
-    def selected_scope_is_child(self) -> bool:
-        return False
-
-    def event_cursor(self, _projection_version: int) -> int:
-        return 0
-
-    def has_child_graph(self, _definition_id: str, _revision: int) -> bool:
-        return False
-
-    def is_child_graph_unavailable(self, _definition_id: str, _revision: int) -> bool:
-        return False
-
-    def clear_child_graph_unavailable_cache(self) -> None:
-        return
-
-    def clear_child_graph_cache(self) -> None:
-        return
-
-    def set_snapshot(
-        self, _workflow_id: str, _payload: object, _projection_version: int
-    ) -> WorkflowGraphSnapshot | None:
-        return None
-
-    def set_events(
-        self, _projection_version: int, _after_id: int, _payload: object
-    ) -> WorkflowGraphEvents | None:
-        return None
-
-    def set_child_graph(self, _definition_id: str, _revision: int, _payload: object) -> bool:
-        return False
-
-    def set_child_graph_unavailable(self, _definition_id: str, _revision: int) -> None:
-        return
-
-    def set_stale(self, _projection_version: int, _message: str) -> None:
-        return
-
-    def set_error(self, _projection_version: int, _message: str) -> None:
-        return
-
-    def clear_projection(self, _projection_version: int) -> None:
-        return
-
-    def clear(self) -> None:
-        return
-
-    def show_schema(self, _version: int) -> None:
-        return
-
-
 class WorkflowManagementV2Adapter(WorkflowManagementController):
     """Connect the V2 Widgets to the shared Workflow management controller."""
 
@@ -205,6 +143,7 @@ class WorkflowManagementV2Adapter(WorkflowManagementController):
         runtime: RuntimeController,
         navigation: WorkflowNavigationPage,
         workspace: WorkflowWorkspacePage,
+        graph: WorkflowGraphPort,
         definitions: WorkflowDefinitionsV2Adapter,
         start_sessions: WorkflowStartSessionFactory,
         shell: ConsoleV2Shell,
@@ -219,7 +158,7 @@ class WorkflowManagementV2Adapter(WorkflowManagementController):
             allowed_roots=allowed_roots,
             readiness_provider=self._readiness_snapshot,
             view=self._view_port,
-            graph=_InactiveWorkflowGraphPort(),
+            graph=graph,
             start_sessions=start_sessions,
             definitions=definitions,
             parent=parent,
@@ -385,6 +324,7 @@ class WorkflowV2Feature(QObject):
         super().__init__(owner)
         self._shell = shell
         self._window_visible = False
+        self._graph_visible = False
         self.navigation = WorkflowNavigationPage()
         self.workspace = WorkflowWorkspacePage()
         self.definition_session = DefinitionEditingSession()
@@ -406,12 +346,21 @@ class WorkflowV2Feature(QObject):
             self.navigation.definition_list_widget,
             saved_run_start_allowed=self._saved_run_start_allowed,
         )
+        self.graph_port = WorkflowGraphWidgetBinding(
+            self.workspace.graph_widget,
+            self.workspace.graph_v2_widget,
+            active_provider=lambda: self.is_graph_active,
+            show_schema=self.workspace.show_execution_schema,
+            status_changed=self.workspace.set_graph_status,
+            snapshot_changed=self.workspace.set_graph_identity,
+        )
         self.controller = WorkflowManagementV2Adapter(
             client,
             allowed_roots,
             runtime,
             self.navigation,
             self.workspace,
+            self.graph_port,
             self.definition_adapter,
             WorkflowStartDialogSessionFactory(owner, modal=False),
             shell,
@@ -420,6 +369,18 @@ class WorkflowV2Feature(QObject):
         self.controller.accepted_workflow.connect(self._on_ad_hoc_accepted)
         self.definition_adapter.saved_run_accepted.connect(self._on_saved_run_accepted)
         self.navigation.subpage_selected.connect(self._on_subpage_selected)
+        self.navigation.workflow_selected.connect(self._on_workflow_selected)
+        self.navigation.selection_cleared.connect(self._on_selection_cleared)
+        self.workspace.graph_visibility_changed.connect(self._on_graph_visibility_changed)
+        self.workspace.graph_v2_widget.child_graph_requested.connect(
+            self.controller._request_child_graph
+        )
+        self.workspace.graph_v2_widget.refresh_events_requested.connect(
+            self.controller._reload_graph_events
+        )
+        self.workspace.graph_v2_widget.scope_changed.connect(
+            self.controller._on_execution_scope_changed
+        )
         self._shell.mode_changed.connect(self._sync_activation)
         self._sync_workflow_subpage(self.navigation.subpage)
 
@@ -437,6 +398,14 @@ class WorkflowV2Feature(QObject):
             self._window_visible
             and self._shell.current_page_index == 1
             and self.navigation.subpage == DEFINITIONS_SUBPAGE
+        )
+
+    @property
+    def is_graph_active(self) -> bool:
+        return (
+            self.is_run_history_active
+            and self.workspace.graph_tab_active
+            and not self.controller._shutdown
         )
 
     def _readiness_snapshot(self) -> tuple[bool, str | None]:
@@ -460,6 +429,20 @@ class WorkflowV2Feature(QObject):
         return self.definition_adapter.confirm_exit()
 
     def shutdown(self) -> None:
+        self._window_visible = False
+        self.navigation.subpage_selected.disconnect(self._on_subpage_selected)
+        self.navigation.workflow_selected.disconnect(self._on_workflow_selected)
+        self.navigation.selection_cleared.disconnect(self._on_selection_cleared)
+        self.workspace.graph_visibility_changed.disconnect(self._on_graph_visibility_changed)
+        self.workspace.graph_v2_widget.child_graph_requested.disconnect(
+            self.controller._request_child_graph
+        )
+        self.workspace.graph_v2_widget.refresh_events_requested.disconnect(
+            self.controller._reload_graph_events
+        )
+        self.workspace.graph_v2_widget.scope_changed.disconnect(
+            self.controller._on_execution_scope_changed
+        )
         self.controller.shutdown()
 
     def set_window_visible(self, visible: bool) -> None:
@@ -485,12 +468,30 @@ class WorkflowV2Feature(QObject):
         elif self.navigation.subpage == DEFINITIONS_SUBPAGE and self.is_definitions_active:
             self.definition_adapter.new_definition()
 
-    def _on_ad_hoc_accepted(self, _workflow_id: str) -> None:
+    def _on_ad_hoc_accepted(self, workflow_id: str) -> None:
+        self.workspace.set_selected_workflow_id(workflow_id)
         if not self._window_visible or self._shell.current_page_index == 0:
             self.navigation.select_subpage(RUN_HISTORY_SUBPAGE)
 
-    def _on_saved_run_accepted(self, _workflow_id: str) -> None:
+    def _on_saved_run_accepted(self, workflow_id: str) -> None:
+        self.workspace.set_selected_workflow_id(workflow_id)
         self.navigation.select_subpage(RUN_HISTORY_SUBPAGE)
+
+    def _on_workflow_selected(self, workflow_id: str) -> None:
+        self.workspace.set_selected_workflow_id(workflow_id)
+
+    def _on_selection_cleared(self) -> None:
+        self.workspace.set_selected_workflow_id(None)
+
+    def _on_graph_visibility_changed(self, _active: bool) -> None:
+        self._sync_graph_visibility()
+
+    def _sync_graph_visibility(self) -> None:
+        active = self.is_graph_active
+        if active == self._graph_visible:
+            return
+        self._graph_visible = active
+        self.controller._on_graph_visibility_changed(active)
 
     def _on_subpage_selected(self, subpage: str) -> None:
         self._sync_workflow_subpage(subpage)
@@ -501,6 +502,7 @@ class WorkflowV2Feature(QObject):
         self._shell.set_workflow_subpage(subpage)
 
     def _sync_activation(self, _page_index: int | None = None) -> None:
+        self._sync_graph_visibility()
         if self.is_run_history_active:
             self.definition_adapter.deactivate_view()
             self.controller.activate()

@@ -414,6 +414,9 @@ class WorkflowExecutionV2Widget(QWidget):
         self._child_graphs.clear()
         self._child_graph_pending = None
 
+    def clear_child_graph_pending(self) -> None:
+        self._child_graph_pending = None
+
     def _remove_event(self, event_id: int) -> None:
         event = self._events.pop(event_id, None)
         if event is not None:
