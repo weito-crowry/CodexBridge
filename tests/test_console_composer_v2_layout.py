@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QCoreApplication
+from dataclasses import fields, replace
+
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtGui import QFont, QInputMethodEvent
 from PySide6.QtWidgets import QApplication
 
 from codex_bridge.console.composer_widget import ComposerWidget
+from codex_bridge.console.history_data import TimelineEntry
 from tests.console_main_window_test_support import _application
+from tests.test_console_v2_main_window import FakeSettings, _window
 
 
 def _show_composer(widget: ComposerWidget, width: int) -> QApplication:
@@ -14,6 +18,32 @@ def _show_composer(widget: ComposerWidget, width: int) -> QApplication:
     widget.show()
     app.processEvents()
     return app
+
+
+def _close_fake_v2_window(window, runtime, app: QApplication) -> None:
+    if not runtime._exit_finished:
+        if runtime._exit_callbacks is not None:
+            runtime._exit_callbacks = replace(runtime._exit_callbacks, prepare_exit=None)
+        runtime._detached_launch_started = False
+        runtime._control_token = None
+        runtime._bridge_ready = False
+        runtime._app_server_ready = False
+        runtime._runtime_state = "unavailable"
+        runtime._bridge_transition = False
+        runtime._restart_after_settings_apply = False
+        runtime.request_sigint()
+        runtime._on_signal_tick()
+    assert runtime._exit_finished
+    if runtime.timers is not None:
+        for timer_field in fields(runtime.timers):
+            timer = getattr(runtime.timers, timer_field.name)
+            if hasattr(timer, "stop"):
+                timer.stop()
+    window.hide()
+    window.deleteLater()
+    runtime.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
 
 
 def test_v2_composer_input_grows_to_six_visual_lines_and_shrinks_after_clear() -> None:
@@ -151,6 +181,28 @@ def test_v2_composer_keeps_controls_reachable_and_attachment_row_collapses() -> 
         widget.set_attachments(())
         app.processEvents()
         assert not widget.attachment_bar.isVisible()
+
+        widget.new_thread_button.hide()
+        widget.set_cwd_options(
+            (r"C:\ui7-fake-data\workspace",),
+            r"C:\ui7-fake-data\workspace",
+        )
+        widget.set_attachments(("fake-note.txt",))
+        widget.setFixedHeight(240)
+        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+        app.processEvents()
+        assert widget._ultra_compact_controls
+        assert widget.attachment_bar.isVisible()
+        for control in (
+            widget.attachment_add_button,
+            widget.access_combo,
+            widget.model_combo,
+            widget.effort_combo,
+            widget.stop_button,
+            widget.send_button,
+        ):
+            assert widget.controls_container.contentsRect().contains(control.geometry())
     finally:
         widget.close()
 
@@ -164,3 +216,62 @@ def test_v1_composer_keeps_its_fixed_input_and_separate_attachment_control() -> 
         assert widget.attachment_add_button.parentWidget() is widget.attachment_bar
     finally:
         widget.close()
+
+
+def test_v2_workspace_keeps_narrow_draft_attachment_controls_inside_container() -> None:
+    app = _application()
+    settings = FakeSettings()
+    settings.values["language"] = "en"
+    settings.values["appearance/mode"] = "Light"
+    window, _client, runtime, _probe, _settings = _window("v2", appearance_settings=settings)
+    try:
+        window._thread_page.thread_title_label.setText("Synthetic UI7 preview thread")
+        window._history_pane.set_timeline(
+            (
+                TimelineEntry(
+                    "synthetic-turn",
+                    "synthetic-item",
+                    "Message",
+                    "User",
+                    "Synthetic history content for layout review.",
+                    None,
+                    (),
+                ),
+            )
+        )
+        window.show()
+        app.processEvents()
+        window.resize(420, 540)
+        app.processEvents()
+
+        composer = window.composer_widget
+        fake_workspace = r"C:\ui7-fake-data\workspace"
+        composer.set_draft_mode(True)
+        composer.set_cwd_options((fake_workspace,), fake_workspace)
+        composer.set_model_options([("gpt-6.1-sol", "gpt-6.1-sol")], "gpt-6.1-sol", available=True)
+        composer.set_effort_options([("extra high", "extra high")], "extra high")
+        composer.set_access("danger-full-access")
+        composer.set_attachments((r"C:\ui7-fake-data\preview-note.txt",))
+        composer.set_send_enabled(True)
+        composer.set_stop_state(visible=False, enabled=False)
+
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+        app.processEvents()
+
+        assert composer.width() == 204
+        assert composer.attachment_bar.isVisible()
+        assert composer.cwd_container.isVisible()
+        assert composer._ultra_compact_controls
+        for control in (
+            composer.attachment_add_button,
+            composer.access_combo,
+            composer.model_combo,
+            composer.effort_combo,
+            composer.send_button,
+        ):
+            assert composer.controls_container.contentsRect().contains(control.geometry())
+        assert window._history_pane._scroll.viewport().height() > 0
+    finally:
+        _close_fake_v2_window(window, runtime, app)

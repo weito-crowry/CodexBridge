@@ -394,12 +394,19 @@ class ComposerWidget(QWidget):
             self.controls_grid.setColumnStretch(column, 0)
         if self._presentation_mode == "v2":
             combo_widths = (45, 45, 45) if ultra_compact else (76, 96, 76)
+            control_height = 28 if compact else 30
+            self.controls_grid.setVerticalSpacing(2 if compact else 4)
+            self.controls_container.setMinimumHeight(2 * control_height + (2 if compact else 0))
+            self.attachment_add_button.setFixedSize(32, control_height)
             for combo, minimum_width in zip(
                 (self.access_combo, self.model_combo, self.effort_combo),
                 combo_widths,
                 strict=True,
             ):
                 combo.setMinimumWidth(minimum_width)
+                combo.setFixedHeight(control_height)
+            self.send_button.setFixedHeight(control_height)
+            self.stop_button.setFixedHeight(control_height)
             if ultra_compact:
                 self.controls_grid.addWidget(self.attachment_add_button, 0, 0)
                 self.controls_grid.addWidget(self.access_combo, 0, 1)
