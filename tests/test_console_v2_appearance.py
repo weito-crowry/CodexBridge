@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QPalette
+from PySide6.QtWidgets import QToolButton
 
 from codex_bridge.console.main_window import MainWindow
 from tests.console_main_window_test_support import (
@@ -64,6 +66,7 @@ def test_v1_window_does_not_receive_v2_stylesheet_extension() -> None:
     try:
         assert "QWidget#consoleV2Shell" not in window.styleSheet()
         assert "QFrame#conversationUser" in window.styleSheet()
+        assert window.history_pane._floating_newest_button is None
     finally:
         window.close()
 
@@ -92,5 +95,65 @@ def test_v2_connection_pill_tracks_observed_runtime_state() -> None:
         window._runtime_feature.present_snapshot(replace(ready, tunnel_state="unavailable"))
         assert window.connection_status_label.property("runtimeStatus") == "degraded"
         assert window.connection_status_label.text() == "● Needs attention"
+    finally:
+        _close_fake_v2_window(window, runtime, app)
+
+
+def test_v2_disabled_composer_buttons_keep_disabled_palette_colors() -> None:
+    app = _application()
+    settings = FakeSettings()
+    settings.values.update({"language": "en", "appearance/mode": "Light"})
+    window, _client, runtime, _probe, _settings = _window("v2", appearance_settings=settings)
+    try:
+        send = window.composer_widget.send_button
+        stop = window.composer_widget.stop_button
+        assert not send.isEnabled()
+        assert not stop.isEnabled()
+
+        for mode, alternate, disabled, border in (
+            ("Light", "#eef1f5", "#777e88", "#c6cbd2"),
+            ("Dark", "#303134", "#858b93", "#42464a"),
+        ):
+            window._appearance_actions[mode].trigger()
+            stylesheet = window.styleSheet()
+            assert "QPushButton#composerSend:disabled" in stylesheet
+            assert "QPushButton#composerStop:disabled" in stylesheet
+            assert alternate in stylesheet
+            assert disabled in stylesheet
+            assert border in stylesheet
+            assert send.isEnabled() is False
+            assert stop.isEnabled() is False
+    finally:
+        _close_fake_v2_window(window, runtime, app)
+
+
+def test_v2_newest_button_styles_the_actual_toolbutton_and_tracks_theme() -> None:
+    app = _application()
+    settings = FakeSettings()
+    settings.values.update({"language": "en", "appearance/mode": "Light"})
+    window, _client, runtime, _probe, _settings = _window("v2", appearance_settings=settings)
+    try:
+        button = window.history_pane._floating_newest_button
+        assert isinstance(button, QToolButton)
+        assert button.objectName() == "v2HistoryScrollToNewest"
+        assert button.size() == QSize(40, 40)
+        assert button.parentWidget() is window.history_pane._scroll.viewport()
+        button_stylesheet = button.styleSheet()
+        assert "QToolButton#v2HistoryScrollToNewest {" in button_stylesheet
+        assert "border: 1px solid palette(mid);" in button_stylesheet
+        assert "background: palette(base);" in button_stylesheet
+        assert "color: palette(link);" in button_stylesheet
+        assert "border-radius: 20px;" in button_stylesheet
+        assert "QToolButton#v2HistoryScrollToNewest:hover" in button_stylesheet
+        assert "background: palette(alternate-base);" in button_stylesheet
+        assert "QToolButton#v2HistoryScrollToNewest:focus" in button_stylesheet
+        assert "border: 2px solid palette(link);" in button_stylesheet
+        assert "QPushButton#v2HistoryScrollToNewest" not in window.styleSheet()
+
+        window._appearance_actions["Dark"].trigger()
+        palette = button.palette()
+        assert palette.color(QPalette.ColorRole.Base).name() == "#292a2d"
+        assert palette.color(QPalette.ColorRole.Link).name() == "#8ab4f8"
+        assert button.styleSheet() == button_stylesheet
     finally:
         _close_fake_v2_window(window, runtime, app)

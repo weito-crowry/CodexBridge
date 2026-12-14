@@ -139,10 +139,6 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
         QWidget#consoleV2Shell QPushButton#conversationDisclosure {{
             background-color: transparent; border: 0; color: {link};
         }}
-        QWidget#consoleV2Shell QPushButton#v2HistoryScrollToNewest {{
-            background-color: {surface}; border: 1px solid {border}; border-radius: 14px;
-            color: {link}; padding: 5px 10px;
-        }}
         QWidget#consoleV2Shell QWidget#composerRoot[presentationMode="v2"] {{
             background-color: {alternate}; border: 1px solid {border}; border-radius: 10px;
         }}
@@ -156,6 +152,10 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
         QWidget#consoleV2Shell QPushButton#composerStop {{
             background-color: {alternate}; color: {muted}; border-color: {border};
             border-radius: 7px;
+        }}
+        QWidget#consoleV2Shell QPushButton#composerSend:disabled,
+        QWidget#consoleV2Shell QPushButton#composerStop:disabled {{
+            background-color: {alternate}; color: {disabled}; border-color: {border};
         }}
         QWidget#consoleV2Shell QWidget#v2WorkflowNavigation,
         QWidget#consoleV2Shell QWidget#v2WorkflowWorkspace {{

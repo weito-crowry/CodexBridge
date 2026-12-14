@@ -351,10 +351,12 @@ class HistoryPane(QWidget):
             button.setStyleSheet(
                 "QToolButton#v2HistoryScrollToNewest {"
                 "border: 1px solid palette(mid); border-radius: 20px;"
-                "background: palette(highlight); color: palette(highlighted-text);"
+                "background: palette(base); color: palette(link);"
                 "font-size: 20px; font-weight: bold; }"
                 "QToolButton#v2HistoryScrollToNewest:hover {"
-                "background: palette(midlight); }"
+                "background: palette(alternate-base); }"
+                "QToolButton#v2HistoryScrollToNewest:focus {"
+                "border: 2px solid palette(link); }"
             )
             button.clicked.connect(self._jump_to_newest)
             self._floating_newest_button = button
