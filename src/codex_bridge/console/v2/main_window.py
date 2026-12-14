@@ -36,7 +36,7 @@ from ..common.thread_list_activity import (
 )
 from ..common.thread_selection import ThreadSelectionController
 from ..common.thread_session import ThreadSession
-from ..common.ui_version import UIVersion, install_ui_version_menu
+from ..common.ui_version import UIVersion
 from ..composer_adapter import (
     ask_full_access,
     create_composer_widget_binding,
@@ -54,7 +54,7 @@ from ..history_requests import HistoryRequestContext, HistoryRequestCoordinator
 from ..history_results import SelectionResultController
 from ..history_stream import HistoryStreamContext, HistoryStreamCoordinator
 from ..history_timeline import HistoryTimelineState
-from ..i18n import initialize_language, install_language_menu, tr
+from ..i18n import initialize_language, tr
 from ..notification_controller import NotificationController
 from ..project_folder_actions import (
     ProjectFolderActionsController,
@@ -72,6 +72,7 @@ from ..tray_controller import TrayController, TrayControllerPorts, TrayState
 from ..widget_helpers import copy_to_clipboard
 from ..widgets import HistoryPane
 from .pending_approval import ExecutionDetailsDialog, PendingApprovalWidget
+from .runtime_feature import V2RuntimeFeature
 from .selected_read_presentation import SelectedReadPresentation
 from .shell import ConsoleV2Shell
 from .workflow_management import WorkflowV2Feature
@@ -130,7 +131,6 @@ class MainWindow(QMainWindow):
         )
         self._quit_application = quit_application or self._quit_qapplication
         self._tray_state = TrayState()
-        self._last_connection_status = ""
         self._thread_session = ThreadSession()
         self._global_stream_generation = 1
         self._global_stream_retries = 0
@@ -382,7 +382,7 @@ class MainWindow(QMainWindow):
         return self._workflow_button
 
     @property
-    def connection_status_label(self) -> QLabel:
+    def connection_status_label(self) -> QToolButton:
         return self._connection_status_label
 
     @property
@@ -1226,23 +1226,29 @@ class MainWindow(QMainWindow):
         return open_project_terminal_location(folder)
 
     def _install_settings_menu(self) -> None:
-        menu = QMenu(self)
-        install_language_menu(menu, self._appearance_settings)
-        self.screen_version_menu = install_ui_version_menu(
-            menu,
-            self._appearance_settings,
+        self._runtime_feature = V2RuntimeFeature(
+            parent=self,
+            config=self._config,
+            runtime=self._runtime_controller,
+            status_button=self._connection_status_label,
+            request_health=self._request_health,
+            synchronize_bridge_generation=(
+                self._selection_read_binding.synchronize_bridge_generation
+            ),
+            set_bottom_status=self._runtime_controller._set_bottom_status,
+        )
+        self._runtime_feature.install_settings_menu(
+            settings=self._appearance_settings,
+            appearance_menu=self._appearance_menu,
+            settings_button=self._settings_button,
             current_version=self._ui_version,
             ask_restart=lambda: self._confirm_ui_version_restart(),
             request_restart=self._request_ui_version_restart,
             show_save_error=self._show_ui_version_save_error,
+            begin_exit=self._runtime_controller._begin_exit,
         )
-        menu.addSeparator()
-        appearance = menu.addMenu(tr("Appearance"))
-        appearance.addActions(self._appearance_menu.actions())
-        menu.addSeparator()
-        menu.addAction(tr("Exit"), self._runtime_controller._begin_exit)
-        self._settings_menu = menu
-        self._settings_button.setMenu(menu)
+        self.screen_version_menu = self._runtime_feature.screen_version_menu
+        self._settings_menu = self._runtime_feature.settings_menu
 
     def _build_tray(self, tray_factory: Callable[[QWidget], Any] | None) -> None:
         icon = self.windowIcon()
@@ -1266,9 +1272,7 @@ class MainWindow(QMainWindow):
         self._client.json_failed.connect(self._apply_api_error)
         self._client.control_succeeded.connect(self._apply_control_success)
         self._client.control_failed.connect(self._apply_control_failure)
-        state_changed = getattr(self._runtime_controller.tunnel, "state_changed", None)
-        if state_changed is not None:
-            state_changed.connect(self._on_tunnel_state_changed)
+        self._runtime_feature.connect_runtime_signals()
 
     def _apply_control_success(self, key: str) -> bool:
         if self._runtime_binding.apply_control_success(key):
@@ -1347,30 +1351,10 @@ class MainWindow(QMainWindow):
         self._runtime_controller._bridge_managed_retry_coordinator.on_retry_timeout()
 
     def _present_runtime_snapshot(self, snapshot: Any) -> None:
-        self._selection_read_binding.synchronize_bridge_generation()
-        if snapshot.closing:
-            state = tr("Closing")
-        elif snapshot.launch_in_progress:
-            state = tr("Starting…")
-        elif not snapshot.health_observed or not snapshot.status_observed:
-            state = tr("Connection checking")
-        elif snapshot.health_ok and snapshot.bridge_ready and snapshot.app_server_ready:
-            owner = tr("Managed by Console") if snapshot.managed_launch else tr("External Bridge")
-            state = tr("Connected · {p0}", p0=owner)
-        else:
-            state = tr("Connection unavailable")
-        text = tr("Connection: {p0}", p0=state)
-        if text != self._last_connection_status:
-            self._connection_status_label.setText(text)
-            self._connection_status_label.setToolTip(text)
-            self._last_connection_status = text
+        self._runtime_feature.present_snapshot(snapshot)
 
     def _apply_codex_resolution(self, _resolution: Any) -> None:
         self._runtime_controller._maybe_auto_start_bridge()
-
-    def _on_tunnel_state_changed(self, state: str) -> None:
-        self._runtime_controller._tunnel_state = state
-        self._runtime_controller.publish_snapshot()
 
     def _confirm_ui_version_restart(self) -> bool:
         from PySide6.QtWidgets import QMessageBox
@@ -1452,6 +1436,7 @@ class MainWindow(QMainWindow):
 
     def _cleanup_view_resources(self) -> None:
         self._execution_details_dialog.hide()
+        self._runtime_feature.cleanup()
         self._activity_pane.process_monitor.shutdown()
         self._save_window_state()
         icon = self._tray_state.tray_icon
@@ -1482,3 +1467,4 @@ class MainWindow(QMainWindow):
         self._tray_controller.handle_close_event(event)
         if not event.isAccepted():
             self._execution_details_dialog.hide()
+            self._runtime_feature.hide_for_tray()

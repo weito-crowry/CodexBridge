@@ -26,6 +26,127 @@ _RUNTIME_LABELS = {
 }
 
 
+def runtime_state_display(state: str, label: str | None) -> str:
+    return label or (
+        tr(_RUNTIME_LABELS[state]) if state in _RUNTIME_LABELS else tr("Runtime: {p0}", p0=state)
+    )
+
+
+def runtime_overall_state(snapshot: RuntimeUiSnapshot) -> str:
+    bridge_ready = snapshot.health_ok and snapshot.bridge_ready and snapshot.app_server_ready
+    if bridge_ready:
+        if snapshot.tunnel_state == "ready":
+            state = "ready"
+        elif snapshot.tunnel_state in {"checking", "starting", "running", "stopping"}:
+            state = "starting"
+        else:
+            state = "degraded"
+    elif (
+        snapshot.launch_in_progress
+        or snapshot.bridge_transition
+        or snapshot.managed_start_active
+        or snapshot.runtime_state
+        in {
+            "launching",
+            "restarting",
+            "stopping",
+            "recovering",
+            "external_unreachable",
+            "console_started_unreachable",
+        }
+    ):
+        state = "starting"
+    elif snapshot.bridge_start_retry_exhausted or snapshot.runtime_state in {
+        "launch_failed",
+        "control_failed",
+        "stop_timed_out",
+        "port_conflict",
+        "recovery_failed",
+    }:
+        state = "error"
+    elif not snapshot.health_observed and not snapshot.status_observed:
+        state = "starting"
+    else:
+        state = "error"
+    return state
+
+
+def runtime_overall_status(snapshot: RuntimeUiSnapshot) -> str:
+    labels = {
+        "ready": "Ready",
+        "starting": "Starting",
+        "degraded": "Degraded",
+        "error": "Error",
+    }
+    state = tr(labels[runtime_overall_state(snapshot)])
+    return f"● {state}"
+
+
+def runtime_retry_available(snapshot: RuntimeUiSnapshot) -> bool:
+    bridge_ready = snapshot.health_ok and snapshot.bridge_ready and snapshot.app_server_ready
+    return (
+        not snapshot.closing
+        and not snapshot.launch_in_progress
+        and not snapshot.bridge_transition
+        and (not bridge_ready or snapshot.tunnel_state != "ready")
+    )
+
+
+def tunnel_client_presentation(snapshot: RuntimeUiSnapshot) -> tuple[str, str | None]:
+    if snapshot.tunnel_client_version is None:
+        text = tr("Tunnel Client: unavailable")
+    else:
+        text = tr(
+            "Tunnel Client: {p0} · {p1}",
+            p0=snapshot.tunnel_client_version,
+            p1=snapshot.tunnel_resolution_source,
+        )
+    tooltip = snapshot.tunnel_resolution_error or snapshot.tunnel_executable
+    return text, tooltip
+
+
+def tunnel_initialization_diagnostics(snapshot: RuntimeUiSnapshot) -> str:
+    resolution_status = snapshot.tunnel_resolution_status
+    resolution_detail = snapshot.tunnel_resolution_error if resolution_status == "failed" else None
+    profile_status = snapshot.tunnel_profile_status
+    profile_detail = (
+        snapshot.tunnel_resolution_error
+        if profile_status == "failed"
+        else snapshot.tunnel_profile_skip_reason
+        if profile_status == "not_run"
+        else None
+    )
+    validation_status = snapshot.tunnel_validation_status
+    validation_detail = snapshot.tunnel_validation_detail
+    if validation_status == "not_run" and profile_status == "failed":
+        validation_detail = tr("Managed profile generation and doctor validation failed")
+
+    return "\n".join(
+        (
+            tunnel_stage_line(tr("Executable resolution"), resolution_status, resolution_detail),
+            tunnel_stage_line(
+                tr("Managed profile generation and doctor"), profile_status, profile_detail
+            ),
+            tunnel_stage_line(
+                tr("Tunnel Supervisor validation"), validation_status, validation_detail
+            ),
+        )
+    )
+
+
+def tunnel_stage_line(name: str, status: object, detail: object) -> str:
+    labels = {
+        "passed": tr("Passed"),
+        "failed": tr("Failed"),
+        "running": tr("Running"),
+    }
+    label = labels.get(status, "Not run") if isinstance(status, str) else tr("Not run")
+    line = f"{name}: {label}"
+    if isinstance(detail, str) and detail:
+        line += f" — {detail}"
+    return line
+
+
 class RuntimeUiPresenter:
     def __init__(self, window: MainWindow) -> None:
         self._window = window
@@ -52,65 +173,18 @@ class RuntimeUiPresenter:
     def _update_tunnel_client_status(self) -> None:
         window = self._window
         snapshot = self._current_snapshot()
-        version = snapshot.tunnel_client_version
-        source = snapshot.tunnel_resolution_source
-        executable = snapshot.tunnel_executable
-        if version is None:
-            text = tr("Tunnel Client: unavailable")
-        else:
-            text = tr("Tunnel Client: {p0} · {p1}", p0=version, p1=source)
+        text, tooltip = tunnel_client_presentation(snapshot)
         window.tunnel_client_status_label.setText(text)
-        if executable is not None:
-            window.tunnel_client_status_label.setToolTip(executable)
-        if snapshot.tunnel_resolution_error is not None:
-            window.tunnel_client_status_label.setToolTip(snapshot.tunnel_resolution_error)
+        if tooltip is not None:
+            window.tunnel_client_status_label.setToolTip(tooltip)
         window.tunnel_init_diagnostics_label.setText(self._tunnel_initialization_diagnostics())
 
     def _tunnel_initialization_diagnostics(self) -> str:
-        snapshot = self._current_snapshot()
-        resolution_status = snapshot.tunnel_resolution_status
-        resolution_detail = (
-            snapshot.tunnel_resolution_error if resolution_status == "failed" else None
-        )
-        profile_status = snapshot.tunnel_profile_status
-        profile_detail = (
-            snapshot.tunnel_resolution_error
-            if profile_status == "failed"
-            else snapshot.tunnel_profile_skip_reason
-            if profile_status == "not_run"
-            else None
-        )
-        validation_status = snapshot.tunnel_validation_status
-        validation_detail = snapshot.tunnel_validation_detail
-        if validation_status == "not_run" and profile_status == "failed":
-            validation_detail = tr("Managed profile generation and doctor validation failed")
-
-        return "\n".join(
-            (
-                self._tunnel_stage_line(
-                    tr("Executable resolution"), resolution_status, resolution_detail
-                ),
-                self._tunnel_stage_line(
-                    tr("Managed profile generation and doctor"), profile_status, profile_detail
-                ),
-                self._tunnel_stage_line(
-                    tr("Tunnel Supervisor validation"), validation_status, validation_detail
-                ),
-            )
-        )
+        return tunnel_initialization_diagnostics(self._current_snapshot())
 
     @staticmethod
     def _tunnel_stage_line(name: str, status: object, detail: object) -> str:
-        labels = {
-            "passed": tr("Passed"),
-            "failed": tr("Failed"),
-            "running": tr("Running"),
-        }
-        label = labels.get(status, "Not run") if isinstance(status, str) else tr("Not run")
-        line = f"{name}: {label}"
-        if isinstance(detail, str) and detail:
-            line += f" — {detail}"
-        return line
+        return tunnel_stage_line(name, status, detail)
 
     def _apply_tunnel_controls(self, start: bool, stop: bool, restart: bool) -> None:
         window = self._window
@@ -191,42 +265,7 @@ class RuntimeUiPresenter:
     def _sync_overall_status(self) -> None:
         window = self._window
         snapshot = self._current_snapshot()
-        bridge_ready = snapshot.health_ok and snapshot.bridge_ready and snapshot.app_server_ready
-        if bridge_ready:
-            if snapshot.tunnel_state == "ready":
-                state = tr("Ready")
-            elif snapshot.tunnel_state in {"checking", "starting", "running", "stopping"}:
-                state = tr("Starting")
-            else:
-                state = tr("Degraded")
-        elif (
-            snapshot.launch_in_progress
-            or snapshot.bridge_transition
-            or snapshot.managed_start_active
-            or snapshot.runtime_state
-            in {
-                "launching",
-                "restarting",
-                "stopping",
-                "recovering",
-                "external_unreachable",
-                "console_started_unreachable",
-            }
-        ):
-            state = tr("Starting")
-        elif snapshot.bridge_start_retry_exhausted or snapshot.runtime_state in {
-            "launch_failed",
-            "control_failed",
-            "stop_timed_out",
-            "port_conflict",
-            "recovery_failed",
-        }:
-            state = tr("Error")
-        elif not snapshot.health_observed and not snapshot.status_observed:
-            state = tr("Starting")
-        else:
-            state = tr("Error")
-        text = f"● {state}"
+        text = runtime_overall_status(snapshot)
         window.overall_status_label.setText(text)
         window.overall_detail_label.setText(text)
 
@@ -241,14 +280,7 @@ class RuntimeUiPresenter:
     def _update_lifecycle_controls(self) -> None:
         window = self._window
         snapshot = self._current_snapshot()
-        bridge_ready = snapshot.health_ok and snapshot.bridge_ready and snapshot.app_server_ready
-        retry_enabled = (
-            not snapshot.closing
-            and not snapshot.launch_in_progress
-            and not snapshot.bridge_transition
-            and (not bridge_ready or snapshot.tunnel_state != "ready")
-        )
-        window.retry_now_button.setEnabled(retry_enabled)
+        window.retry_now_button.setEnabled(runtime_retry_available(snapshot))
 
     def _current_snapshot(self) -> RuntimeUiSnapshot:
         if self._snapshot is None:

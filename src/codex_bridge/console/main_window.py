@@ -128,7 +128,7 @@ from .project_folder_actions import (
     open_project_terminal_location,
 )
 from .project_names import read_local_project_names
-from .runtime_ui import _RUNTIME_LABELS, RuntimeUiPresenter
+from .runtime_ui import RuntimeUiPresenter, runtime_state_display
 from .selection_read_binding import SelectionReadBinding
 from .settings_actions import SettingsActionController, SettingsActionState
 from .settings_view_binding import AccountAuthView, SettingsViewBinding
@@ -1277,14 +1277,7 @@ class MainWindow(QMainWindow):
         self._runtime_controller._set_runtime_state(state, label=label)
 
     def _present_runtime_state(self, state: str, label: str | None = None) -> None:
-        self.runtime_status_label.setText(
-            label
-            or (
-                tr(_RUNTIME_LABELS[state])
-                if state in _RUNTIME_LABELS
-                else tr("Runtime: {p0}", p0=state)
-            )
-        )
+        self.runtime_status_label.setText(runtime_state_display(state, label))
 
     def _request_usage(self, *, force: bool = False) -> None:
         self._usage_requests.request_usage(force=force)

@@ -10,12 +10,20 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QSettings, Qt, QTimer
 from PySide6.QtGui import QInputMethodEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QTreeWidgetItem, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QLabel,
+    QMessageBox,
+    QTreeWidgetItem,
+    QWidget,
+)
 
 from codex_bridge.console import thread_interactions
 from codex_bridge.console.common.runtime import RuntimeController
 from codex_bridge.console.composer_widget import ComposerWidget
 from codex_bridge.console.config import ConsoleConfig
+from codex_bridge.console.tunnel_supervisor import TunnelActionState
 from codex_bridge.console.v2 import main_window as v2_main_window
 from codex_bridge.console.widgets import HistoryPane, TimelineEntry
 from tests.console_main_window_test_support import (
@@ -456,7 +464,8 @@ def test_v2_shell_switches_placeholders_refreshes_only_runtime_and_shows_observe
     assert runtime.timers.health_timer.isActive()
     assert not runtime.timers.external_thread_timer.isActive()
     assert not runtime.timers.selected_status_timer.isActive()
-    assert "Connected" not in window.connection_status_label.text()
+    assert window.connection_status_label.text() == "● Checking"
+    assert "Health: Not observed" in window.connection_status_label.toolTip()
     assert window.thread_load_status_label.text() == "Loading thread list…"
 
     client.result("health:0", {"status": "ok"})
@@ -466,8 +475,9 @@ def test_v2_shell_switches_placeholders_refreshes_only_runtime_and_shows_observe
     assert runtime.snapshot().status_observed
     assert runtime.snapshot().runtime_state == "external"
     assert not runtime.snapshot().control_available
-    assert "Connected" in window.connection_status_label.text()
-    assert "External Bridge" in window.connection_status_label.text()
+    assert window.connection_status_label.text() == "● Needs attention"
+    assert "External Bridge" in window.connection_status_label.toolTip()
+    assert "Tunnel: unavailable" in window.connection_status_label.toolTip()
     assert client.global_streams == [1]
     assert client.streams == []
     assert "console/v1/geometry" not in settings.values
@@ -698,6 +708,15 @@ def test_v2_narrow_header_keeps_primary_controls_available_in_english_and_japane
         )
         assert all(control.isVisible() and control.width() > 0 for control in controls)
         assert window.new_action_button.isEnabled()
+        assert window.connection_status_label.text() == (
+            "● Checking" if language == "en" else "● 確認中"
+        )
+        QTest.mouseClick(window.connection_status_label, Qt.MouseButton.LeftButton)
+        runtime_dialog = _runtime_details_dialog(window)
+        assert runtime_dialog is not None
+        assert runtime_dialog.windowTitle() == (
+            "Runtime status" if language == "en" else "Runtime状態"
+        )
         assert window.thread_button.text() == ("Thread" if language == "en" else "スレッド")
         assert window.workflow_button.text() == ("Workflow" if language == "en" else "ワークフロー")
         assert window._appearance_controller.theme.scheme == theme.casefold()
@@ -6122,3 +6141,318 @@ def test_v2_workflow_graph_event_reset_retry_truncation_and_terminal_completion(
     completed_call_count = len(calls)
     controller._request_graph_tasks()
     assert len(calls) == completed_call_count
+
+
+def _runtime_details_dialog(window: QWidget) -> QDialog | None:
+    dialogs = window.findChildren(QDialog, "v2RuntimeDetailsDialog")
+    return dialogs[0] if len(dialogs) == 1 else None
+
+
+def test_v2_status_header_and_menu_reuse_one_runtime_dialog_and_refresh_only_runtime(
+    v2_shell_factory,
+) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory(
+        quit_application=lambda: None,
+    )
+    window.show()
+    _application().processEvents()
+    requests_before = list(client.requests)
+    timers_before = len(window.findChildren(QTimer))
+
+    QTest.keyClick(window.connection_status_label, Qt.Key.Key_Space)
+    _application().processEvents()
+
+    dialog = _runtime_details_dialog(window)
+    assert dialog is not None, "the connection status control should open Runtime details"
+    assert not dialog.isModal()
+    assert len(window.findChildren(QTimer)) == timers_before
+    assert client.requests == requests_before
+
+    runtime_action = next(
+        (action for action in window._settings_menu.actions() if action.data() == "runtime"),
+        None,
+    )
+    assert runtime_action is not None and runtime_action.isEnabled()
+    runtime_action.trigger()
+    _application().processEvents()
+    assert _runtime_details_dialog(window) is dialog
+    assert len(window.findChildren(QTimer)) == timers_before
+
+    dialog.refresh_button.click()
+    assert [(path, key) for key, path, _query in client.requests[len(requests_before) :]] == [
+        ("/healthz", "health:0"),
+        ("/ui-api/status", "bridge-status:0"),
+    ]
+    assert client.json_posts == []
+    assert client.workflow_definition_calls == []
+
+
+def test_v2_common_menu_disables_later_ui6_actions_and_keeps_existing_controls_enabled(
+    v2_shell_factory,
+) -> None:
+    window, _client, _runtime, _probe, _settings = v2_shell_factory()
+    actions = {
+        str(action.data()): action
+        for action in window._settings_menu.actions()
+        if action.data() is not None
+    }
+
+    assert actions["runtime"].isEnabled()
+    assert not actions["account"].isEnabled()
+    assert not actions["usage"].isEnabled()
+    assert not actions["settings"].isEnabled()
+    assert not actions["diagnostics"].isEnabled()
+    assert not actions["codex-update"].isEnabled()
+    for name in ("account", "usage", "settings", "diagnostics", "codex-update"):
+        assert actions[name].toolTip()
+
+    menu_actions = [
+        action for action in window._settings_menu.actions() if not action.isSeparator()
+    ]
+    enabled_titles = {action.text() for action in menu_actions if action.isEnabled()}
+    assert "Exit" in enabled_titles
+    assert any(action.menu() is not None and "Language" in action.text() for action in menu_actions)
+    assert any(
+        action.menu() is not None and "Screen version" in action.text() for action in menu_actions
+    )
+    assert any(
+        action.menu() is not None and "Appearance" in action.text() for action in menu_actions
+    )
+
+
+@pytest.mark.parametrize(
+    ("state", "health_ok", "bridge_ready", "app_ready", "tunnel", "header", "detail"),
+    (
+        ("external", True, True, True, "ready", "● Ready", "Runtime: external"),
+        (
+            "console_started",
+            True,
+            True,
+            True,
+            "ready",
+            "● Ready",
+            "Runtime: console_started",
+        ),
+        ("launching", False, False, False, "unavailable", "● Starting", "Runtime: launching"),
+        (
+            "recovering",
+            False,
+            False,
+            False,
+            "unavailable",
+            "● Starting",
+            "Runtime: recovering managed Bridge",
+        ),
+        (
+            "launch_timed_out",
+            False,
+            False,
+            False,
+            "unavailable",
+            "● Error",
+            "Runtime: launch timed out",
+        ),
+        (
+            "port_conflict",
+            False,
+            False,
+            False,
+            "unavailable",
+            "● Error",
+            "Runtime: Bridge port conflict",
+        ),
+        (
+            "stop_timed_out",
+            False,
+            False,
+            False,
+            "unavailable",
+            "● Error",
+            "Runtime: stop timed out",
+        ),
+        ("stopped", False, False, False, "stopped", "● Error", "Runtime: stopped"),
+    ),
+)
+def test_v2_runtime_snapshot_keeps_ownership_health_and_transition_states_distinct(
+    v2_shell_factory,
+    state: str,
+    health_ok: bool,
+    bridge_ready: bool,
+    app_ready: bool,
+    tunnel: str,
+    header: str,
+    detail: str,
+) -> None:
+    window, _client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _application().processEvents()
+    QTest.mouseClick(window.connection_status_label, Qt.MouseButton.LeftButton)
+    dialog = _runtime_details_dialog(window)
+    assert dialog is not None, "Runtime details should be available from the header"
+
+    runtime._control_token = "private-runtime-token"
+    runtime._runtime_state = state
+    runtime._health_observed = True
+    runtime._status_observed = True
+    runtime._health_ok = health_ok
+    runtime._bridge_ready = bridge_ready
+    runtime._app_server_ready = app_ready
+    runtime._launch_in_progress = state == "launching"
+    runtime._bridge_transition = state in {"stopping", "restarting"}
+    runtime._detached_launch_started = state == "console_started"
+    runtime._tunnel.state = tunnel
+    runtime._tunnel_state = tunnel
+    runtime.publish_snapshot()
+
+    assert window.connection_status_label.text() == header
+    runtime_state = dialog.findChild(QLabel, "v2RuntimeStateValue")
+    assert runtime_state is not None
+    assert runtime_state.text() == detail
+    owner = dialog.findChild(QLabel, "v2RuntimeOwnerValue")
+    assert owner is not None
+    if state == "external":
+        assert owner.text() == "External Bridge"
+    elif state == "console_started":
+        assert owner.text() == "Managed by Console"
+    assert "private-runtime-token" not in window.connection_status_label.toolTip()
+    for value in dialog.findChildren(QLabel):
+        assert "private-runtime-token" not in value.text()
+        assert "private-runtime-token" not in value.toolTip()
+    if state == "external":
+        assert not dialog.stop_bridge_button.isEnabled()
+        assert not dialog.restart_bridge_button.isEnabled()
+
+
+def test_v2_runtime_actions_recheck_bridge_permissions_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    window, _client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _application().processEvents()
+    QTest.mouseClick(window.connection_status_label, Qt.MouseButton.LeftButton)
+    dialog = _runtime_details_dialog(window)
+    assert dialog is not None, "Runtime controls should be available from the header"
+
+    lifecycle = runtime._bridge_lifecycle_controller
+    starts: list[bool] = []
+    transitions: list[tuple[str, bool]] = []
+    monkeypatch.setattr(lifecycle, "start_bridge", lambda *, managed=False: starts.append(managed))
+    monkeypatch.setattr(
+        runtime,
+        "_begin_bridge_transition",
+        lambda action, *, tunnel_running: transitions.append((action, tunnel_running)),
+    )
+    monkeypatch.setattr(runtime, "_tunnel_owned_running", lambda: True)
+
+    monkeypatch.setattr(lifecycle, "can_start_bridge", lambda: True)
+    runtime.publish_snapshot()
+    assert dialog.start_bridge_button.isEnabled()
+    monkeypatch.setattr(lifecycle, "can_start_bridge", lambda: False)
+    dialog.start_bridge_button.click()
+    assert starts == []
+    monkeypatch.setattr(lifecycle, "can_start_bridge", lambda: True)
+    dialog.start_bridge_button.click()
+    assert starts == [False]
+
+    monkeypatch.setattr(lifecycle, "bridge_control_allowed", lambda: True)
+    runtime.publish_snapshot()
+    assert dialog.stop_bridge_button.isEnabled()
+    monkeypatch.setattr(lifecycle, "bridge_control_allowed", lambda: False)
+    dialog.stop_bridge_button.click()
+    dialog.restart_bridge_button.click()
+    assert transitions == []
+
+    monkeypatch.setattr(lifecycle, "bridge_control_allowed", lambda: True)
+    dialog.stop_bridge_button.click()
+    dialog.restart_bridge_button.click()
+    assert transitions == [("stop", True), ("restart", True)]
+
+    retry_calls: list[str] = []
+    runtime._codex_resolution = object()
+    monkeypatch.setattr(lifecycle, "retry_now", lambda: retry_calls.append("retry"))
+    dialog.retry_button.click()
+    assert retry_calls == ["retry"]
+
+
+def test_v2_tunnel_controls_follow_live_action_state_and_existing_signal_paths(
+    v2_shell_factory,
+) -> None:
+    window, _client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _application().processEvents()
+    QTest.mouseClick(window.connection_status_label, Qt.MouseButton.LeftButton)
+    dialog = _runtime_details_dialog(window)
+    assert dialog is not None, "Tunnel controls should be available from Runtime details"
+    tunnel = runtime._tunnel
+    tunnel.action_state = TunnelActionState(True, True, True)
+    tunnel.controls_changed.emit(True, True, True)
+    assert dialog.start_tunnel_button.isEnabled()
+
+    tunnel.action_state = TunnelActionState(False, False, False)
+    dialog.start_tunnel_button.click()
+    assert tunnel.started == 0
+    tunnel.controls_changed.emit(False, False, False)
+    assert not dialog.stop_tunnel_button.isEnabled()
+    assert not dialog.restart_tunnel_button.isEnabled()
+
+    tunnel.action_state = TunnelActionState(True, True, True)
+    tunnel.controls_changed.emit(True, True, True)
+    dialog.start_tunnel_button.click()
+    dialog.stop_tunnel_button.click()
+    dialog.restart_tunnel_button.click()
+    assert (tunnel.started, tunnel.stopped, tunnel.restarted) == (1, 1, 1)
+
+    runtime._bridge_transition = True
+    runtime.publish_snapshot()
+    assert not dialog.start_tunnel_button.isEnabled()
+    tunnel.message_changed.emit("Tunnel: failed")
+    assert window._bottom_status_label.text() == "Tunnel: failed"
+
+
+def test_v2_runtime_dialog_respects_prepare_exit_cancel_and_cleans_up_on_exit(
+    v2_shell_factory,
+) -> None:
+    window, _client, runtime, _probe, _settings = v2_shell_factory(
+        quit_application=lambda: None,
+    )
+    window.show()
+    _application().processEvents()
+    QTest.mouseClick(window.connection_status_label, Qt.MouseButton.LeftButton)
+    dialog = _runtime_details_dialog(window)
+    assert dialog is not None, "Runtime details should be available before exit"
+    callbacks = runtime._exit_callbacks
+    assert callbacks is not None
+    runtime._exit_callbacks = replace(callbacks, prepare_exit=lambda: False)
+
+    runtime._begin_exit()
+
+    assert not runtime._closing
+    assert dialog.isVisible()
+    runtime._exit_callbacks = callbacks
+    runtime._begin_exit()
+
+    assert runtime._exit_finished
+    assert not dialog.isVisible()
+    assert window._runtime_feature.dialog is None
+
+
+def test_v2_runtime_refresh_is_disabled_and_ignored_during_closing(v2_shell_factory) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _application().processEvents()
+    QTest.mouseClick(window.connection_status_label, Qt.MouseButton.LeftButton)
+    dialog = _runtime_details_dialog(window)
+    assert dialog is not None
+
+    runtime._closing = True
+    runtime.publish_snapshot()
+    requests_before = list(client.requests)
+    assert window.connection_status_label.text() == "● Closing"
+    assert not dialog.refresh_button.isEnabled()
+    dialog.refresh_button.click()
+    window._runtime_feature._refresh_runtime()
+
+    assert client.requests == requests_before
+    runtime._closing = False
+    runtime.publish_snapshot()

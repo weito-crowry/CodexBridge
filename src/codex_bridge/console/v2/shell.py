@@ -92,15 +92,14 @@ class V2Header(QWidget):
         right_layout.setSpacing(6)
         self.new_action_button = QPushButton(self.right_header)
         self.new_action_button.setEnabled(False)
-        self.connection_status_label = QLabel(
-            tr("Connection: {p0}", p0=tr("Connection checking")), self.right_header
-        )
+        self.connection_status_label = QToolButton(self.right_header)
+        self.connection_status_label.setText(tr("Connection checking"))
+        self.connection_status_label.setAutoRaise(True)
+        self.connection_status_label.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.connection_status_label.setObjectName("v2ConnectionStatus")
-        self.connection_status_label.setAccessibleName(tr("Connection"))
+        self.connection_status_label.setAccessibleName(tr("Connection status and runtime controls"))
         self.connection_status_label.setMinimumWidth(70)
-        self.connection_status_label.setToolTip(
-            tr("Connection: {p0}", p0=tr("Connection checking"))
-        )
+        self.connection_status_label.setToolTip(tr("Open runtime status details"))
         self.refresh_button = QPushButton(tr("Refresh"), self.right_header)
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
         self.settings_button = QToolButton(self.right_header)
