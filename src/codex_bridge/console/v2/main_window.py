@@ -23,16 +23,25 @@ from PySide6.QtWidgets import (
 
 from .. import usage_history
 from ..account_auth_controller import (
-    AccountAuthClientPort,
+    AccountAuthClientPort as AccountAuthClientPort,
+)
+from ..account_auth_controller import (
     AccountAuthController,
-    AccountAuthPorts,
+)
+from ..account_auth_controller import (
+    AccountAuthPorts as AccountAuthPorts,
 )
 from ..account_auth_widget import AccountAuthDialog, AccountAuthPanel
 from ..activity_pane import ActivityPane
 from ..api_client import ApiClient
-from ..api_error_presentation import format_api_error
+from ..api_error_presentation import format_api_error as format_api_error
 from ..appearance import install_appearance
-from ..bulk_thread_naming import BulkThreadNamingController, BulkThreadNamingPorts
+from ..bulk_thread_naming import (
+    BulkThreadNamingController,
+)
+from ..bulk_thread_naming import (
+    BulkThreadNamingPorts as BulkThreadNamingPorts,
+)
 from ..codex_links import open_codex_uri
 from ..codex_resolver import CodexResolution
 from ..codex_updates import CodexUpdateProbe
@@ -41,9 +50,13 @@ from ..common.approval_binding import ApprovalControlBinding
 from ..common.approval_controller import ApprovalContext, ApprovalController
 from ..common.runtime import (
     RuntimeController,
-    RuntimeExitCallbacks,
-    RuntimeViewCallbacks,
     can_display_control_token,
+)
+from ..common.runtime import (
+    RuntimeExitCallbacks as RuntimeExitCallbacks,
+)
+from ..common.runtime import (
+    RuntimeViewCallbacks as RuntimeViewCallbacks,
 )
 from ..common.runtime_binding import bind_runtime_services
 from ..common.thread_list_activity import (
@@ -54,8 +67,12 @@ from ..common.thread_selection import ThreadSelectionController
 from ..common.thread_session import ThreadSession
 from ..common.ui_version import UIVersion
 from ..composer_adapter import (
-    ask_full_access,
-    create_composer_widget_binding,
+    ask_full_access as ask_full_access,
+)
+from ..composer_adapter import (
+    create_composer_widget_binding as create_composer_widget_binding,
+)
+from ..composer_adapter import (
     find_thread_item,
 )
 from ..composer_controller import (
@@ -84,15 +101,42 @@ from ..project_names import read_local_project_names
 from ..selection_read_binding import SelectionReadBinding
 from ..settings_actions import SettingsActionController, SettingsActionState
 from ..settings_view_binding import AccountAuthView, SettingsViewBinding
-from ..thread_interactions import ThreadInteractionOperations, ThreadInteractionPorts
+from ..thread_interactions import (
+    ThreadInteractionOperations,
+)
+from ..thread_interactions import (
+    ThreadInteractionPorts as ThreadInteractionPorts,
+)
 from ..thread_list_pane import ThreadListPane
 from ..thread_state_observations import observe_runtime_thread_status
 from ..timer_bootstrap import RuntimeTimerCallbacks, build_runtime_timers
-from ..tray_controller import TrayController, TrayControllerPorts, TrayState
+from ..tray_controller import (
+    TrayController,
+    TrayState,
+)
+from ..tray_controller import (
+    TrayControllerPorts as TrayControllerPorts,
+)
 from ..widget_helpers import copy_to_clipboard
 from ..widgets import HistoryPane
 from .codex_update_feature import V2CodexUpdateFeature
 from .diagnostics_feature import V2DiagnosticsFeature
+from .main_window_feature_binding import (
+    bind_v2_account_settings,
+    bind_v2_runtime_exit,
+    bind_v2_runtime_view,
+    build_v2_tray,
+    close_v2_auth,
+    connect_v2_runtime,
+    install_v2_settings_menu,
+    on_v2_auth_connection_changed,
+    refresh_v2_auth_controls,
+)
+from .main_window_history_binding import (
+    bind_v2_selected_read_view,
+    bind_v2_thread_workspace,
+    initialize_v2_thread_state,
+)
 from .pending_approval import ExecutionDetailsDialog, PendingApprovalWidget
 from .runtime_feature import V2RuntimeFeature
 from .selected_read_presentation import SelectedReadPresentation
@@ -117,8 +161,42 @@ class MainWindow(QMainWindow):
     _account_auth_view: AccountAuthView
     _codex_update_probe: CodexUpdateProbe
     _diagnostics_reader: DiagnosticsReaderPort
+    _settings_action_state: SettingsActionState
     _settings_controller: SettingsActionController
     _settings_view_binding: SettingsViewBinding
+    _thread_session: ThreadSession
+    _history_timeline: HistoryTimelineState
+    _activity_state: ActivityState
+    _approval_controller: ApprovalController
+    _approval_binding: ApprovalControlBinding
+    _latest_activity_snapshot: Mapping[str, object] | None
+    _selected_status_usable: bool
+    _selection_read_binding: SelectionReadBinding
+    _selected_read_presentation: SelectedReadPresentation
+    _history_requests: HistoryRequestCoordinator
+    _history_stream: HistoryStreamCoordinator
+    _selection_result_controller: SelectionResultController
+    _thread_selection_controller: ThreadSelectionController
+    _composer_controller: ComposerController
+    _composer_binding: Any
+    _thread_interaction_operations: ThreadInteractionOperations
+    _bulk_thread_naming: BulkThreadNamingController
+    _tray_controller: TrayController
+    _runtime_feature: V2RuntimeFeature
+    _global_stream_generation: int
+    _global_stream_retries: int
+    _last_selected_thread_name_id: str | None
+    _last_selected_thread_name: str
+    _selected_detail_name_id: str | None
+    _selected_detail_name: str
+    _renamed_thread_names: dict[str, str]
+    _thread_context_cwd: str
+    account_auth_dialog: AccountAuthDialog
+    account_auth_panel: AccountAuthPanel
+    account_auth_view: AccountAuthView
+    screen_version_menu: QMenu | None
+    _settings_menu: QMenu | None
+    _settings_detail_menu: QMenu | None
 
     def __init__(
         self,
@@ -168,36 +246,12 @@ class MainWindow(QMainWindow):
             if usage_history_path is None
             else usage_history_path
         )
-        self._settings_action_state = SettingsActionState(
-            active_config=config,
-            explicit_overrides=dict(config.explicit_overrides),
-        )
         self._tray_available = (
             QSystemTrayIcon.isSystemTrayAvailable() if tray_available is None else tray_available
         )
         self._quit_application = quit_application or self._quit_qapplication
         self._tray_state = TrayState()
-        self._thread_session = ThreadSession()
-        self._global_stream_generation = 1
-        self._global_stream_retries = 0
-        self._last_selected_thread_name_id: str | None = None
-        self._last_selected_thread_name = ""
-        self._selected_detail_name_id: str | None = None
-        self._selected_detail_name = ""
-        self._renamed_thread_names: dict[str, str] = {}
-        self._thread_context_cwd = ""
-        self._history_timeline = HistoryTimelineState()
-        self._activity_state = ActivityState()
-        self._approval_controller = ApprovalController()
-        self._latest_activity_snapshot: Mapping[str, object] | None = None
-        self._selected_status_usable = False
-        self._selection_read_binding = SelectionReadBinding(
-            self._client,
-            self._thread_session,
-            bridge_generation=lambda: self._runtime_controller._bridge_generation,
-            is_closing=lambda: self._runtime_controller._closing,
-            allow_untracked_responses=False,
-        )
+        initialize_v2_thread_state(self)
         application = QApplication.instance()
         if isinstance(application, QApplication):
             self.setWindowIcon(application.windowIcon())
@@ -205,28 +259,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("CodexBridge Console")
         self.setMinimumSize(360, 320)
         self._build_ui()
-        self._selected_read_presentation = SelectedReadPresentation(
-            self._thread_session,
-            self._history_timeline,
-            self._history_pane,
-            self._history_status_label,
-            is_closing=lambda: self._runtime_controller._closing,
-        )
-        self._approval_binding = ApprovalControlBinding(
-            controller=self._approval_controller,
-            context_provider=self._approval_context,
-            token_provider=lambda: self._runtime_controller._control_token,
-            post_approval=lambda token, request_id, decision, key: (
-                self._client.post_control_approval(
-                    token,
-                    request_id=request_id,
-                    decision=decision,
-                    key=key,
-                )
-            ),
-            refresh_controls=self._sync_approval_controls,
-            request_status=self._request_selected_status,
-        )
+        bind_v2_selected_read_view(self)
         install_appearance(self, settings, appearance_system_scheme_getter)
         self._create_account_settings_binding()
         self._install_settings_menu()
@@ -327,119 +360,10 @@ class MainWindow(QMainWindow):
             activate_console=self._tray_controller.show_console,
             play_sound=self._play_notification_sound,
         )
-        self._history_requests = HistoryRequestCoordinator(
-            self._selection_read_binding,
-            self._timers.history_refresh_timer,
-        )
-        self._history_stream = HistoryStreamCoordinator(
-            context_provider=self._history_stream_context,
-            apply_status_snapshot=self._apply_activity_snapshot,
-            accept_activity=self._accept_selected_activity,
-            set_error=self._set_history_bottom_error,
-            observe_approval_resolved=self._observe_approval_resolved_activity,
-            set_stream_status=self._history_stream_status_label.setText,
-            set_bottom_status=self._bottom_status_label.setText,
-            request_selected_status=self._request_selected_status,
-            schedule_selected_history_refresh=self._schedule_selected_history_refresh,
-            set_thread_active=self._set_thread_active,
-            update_thread_activity=self._update_thread_activity,
-            schedule_turn_usage_snapshot=self._usage_feature.schedule_turn_snapshot,
-            sync_approval_controls=self._sync_approval_controls,
-            start_stream=self._client.start_stream,
-            reconnect_timer=self._timers.selected_stream_retry_timer,
-        )
-        self._selection_result_controller = SelectionResultController(
-            self._thread_session,
-            self._history_timeline,
-            apply_items=lambda payload, prepend, live_refresh: self._apply_items(
-                payload, prepend=prepend, live_refresh=live_refresh
-            ),
-            apply_status=self._apply_selected_status,
-            update_thread_activity=self._update_thread_activity,
-            render_timeline=self._render_timeline,
-            finish_request=self._finish_history_request,
-            format_error=format_api_error,
-            set_bottom_error=self._bottom_status_label.setText,
-            set_history_error=self._set_initial_history_error,
-            status_request_failed=self._on_selected_status_failed,
-            apply_detail=self._apply_selected_detail,
-            set_detail_error=self._set_detail_error,
-            set_live_history_error=self._set_live_history_error,
-            record_read_success=self._record_selected_read_success,
-            record_read_error=self._record_selected_read_error,
-        )
-        self._thread_selection_controller = ThreadSelectionController(
-            self._thread_session,
-            reset_history_requests=self._history_requests.reset,
-            reset_history_stream=self._history_stream.reset_selection,
-            reset_history_timeline=self._reset_history_timeline,
-            abort_selection_requests=self._selection_read_binding.abort_selection_requests,
-            stop_selected_stream=self._client.stop_stream,
-            stop_status_timer=self._timers.selected_status_timer.stop,
-            show_empty_state=self._show_empty_selection,
-            show_loading_state=self._show_loading_selection,
-            start_status_timer=self._timers.selected_status_timer.start,
-            request_snapshot=self._request_snapshot,
-            selection_committed=self._on_selection_committed,
-        )
-        self._selection_read_binding.set_bridge_generation_changed_handler(
-            self._on_selection_bridge_generation_changed
-        )
-        self._connect_selected_history_stream()
-        self._connect_global_activity()
-        self._composer_controller = ComposerController(
-            self._client,
-            allowed_roots=self._config.allowed_roots,
-            selection_context=self._composer_selection_context,
-            control_context=self._composer_control_context,
-            thread_lookup=self._thread_pane._thread_for_id,
-            refresh_threads=self._request_threads,
-            refresh_selected_status=self._request_selected_status,
-            request_thread_selection=self._request_thread_selection,
-            full_access_confirmation=lambda: ask_full_access(self._composer_widget),
-            activity_is_current=self._history_stream.is_current_activity,
-            process_selected_status_signals=False,
-            parent=self,
-        )
-        self._composer_binding = create_composer_widget_binding(
-            self._composer_widget, self._composer_controller, parent=self
-        )
-        self._composer_controller.state_changed.connect(self._sync_composer_workspace)
-        self._sync_composer_workspace(self._composer_controller.state)
-        self._thread_page.new_thread_requested.connect(
-            self._composer_controller.start_new_thread_from_selection
-        )
-        self._shell.new_action_requested.connect(self._route_new_action)
-        self._thread_interaction_operations = ThreadInteractionOperations(
-            ThreadInteractionPorts(
-                client=self._client,
-                parent=self,
-                thread_name=self._thread_pane.thread_name,
-                update_thread_name=self._update_thread_name,
-                open_uri=open_codex_uri,
-                report_status=self._bottom_status_label.setText,
-                copy_to_clipboard=copy_to_clipboard,
-            )
-        )
-        self._bulk_thread_naming = BulkThreadNamingController(
-            BulkThreadNamingPorts(
-                client=self._client,
-                parent=self,
-                load_untitled_threads=self._thread_pane.loaded_untitled_threads,
-                request_threads=self._request_threads,
-            )
-        )
-        self._thread_pane.thread_rename_requested.connect(
-            self._thread_interaction_operations.rename_thread
-        )
-        self._thread_pane.thread_open_requested.connect(
-            self._thread_interaction_operations.open_thread_in_codex
-        )
-        self._thread_pane.thread_copy_requested.connect(
-            self._thread_interaction_operations.copy_thread_content
-        )
-        self._thread_pane.bulk_thread_naming_requested.connect(
-            self._bulk_thread_naming.open_preview
+        bind_v2_thread_workspace(
+            self,
+            open_uri=open_codex_uri,
+            copy_clipboard=copy_to_clipboard,
         )
         self._bind_runtime_view()
         self._bind_runtime_exit()
@@ -1360,80 +1284,16 @@ class MainWindow(QMainWindow):
         return open_project_terminal_location(folder)
 
     def _install_settings_menu(self) -> None:
-        self._runtime_feature = V2RuntimeFeature(
-            parent=self,
-            config=self._config,
-            runtime=self._runtime_controller,
-            status_button=self._connection_status_label,
-            request_health=self._request_health,
-            synchronize_bridge_generation=(
-                self._selection_read_binding.synchronize_bridge_generation
-            ),
-            set_bottom_status=self._runtime_controller._set_bottom_status,
-        )
-        self._runtime_feature.install_settings_menu(
-            settings=self._appearance_settings,
-            appearance_menu=self._appearance_menu,
-            settings_button=self._settings_button,
-            current_version=self._ui_version,
-            ask_restart=lambda: self._confirm_ui_version_restart(),
-            request_restart=self._request_ui_version_restart,
-            show_save_error=self._show_ui_version_save_error,
-            begin_exit=self._runtime_controller._begin_exit,
-            open_account=self._settings_view_binding.show_status,
-            open_usage=self._open_usage_history_window,
-            open_diagnostics=lambda: self._diagnostics_feature.open(),
-            open_codex_update=lambda: self._codex_update_feature.open(),
-            populate_settings_menu=self._settings_view_binding.populate_v2_settings_menu,
-        )
-        self.screen_version_menu = self._runtime_feature.screen_version_menu
-        self._settings_menu = self._runtime_feature.settings_menu
-        self._settings_detail_menu = self._runtime_feature.settings_detail_menu
+        install_v2_settings_menu(self, runtime_feature_factory=V2RuntimeFeature)
 
     def _create_account_settings_binding(self) -> None:
-        self._settings_controller = SettingsActionController(self._settings_action_state)
-        dialog = AccountAuthDialog(self)
-        panel = dialog.panel
-        self.account_auth_dialog = dialog
-        self.account_auth_panel = panel
-        self._account_auth_panel = panel
-        self._account_auth_view = AccountAuthView(
-            dialog,
-            panel.status_label,
-            panel.refresh_button,
-            panel.login_button,
-            panel.device_button,
-            panel.cancel_button,
-        )
-        self.account_auth_view = self._account_auth_view
-        self._settings_view_binding = SettingsViewBinding(
+        bind_v2_account_settings(
             self,
-            None,
-            self._appearance_settings,
-            self._appearance_menu,
-            self._ui_version,
-            self._settings_controller,
-            self._bottom_status_label,
-            self._bottom_status_label,
-            self._account_auth_view,
-            can_display_control_token=self._can_display_control_token,
-            control_token=lambda: self._runtime_controller._control_token,
-            request_restart=lambda arguments: self._runtime_binding.request_restart(arguments),
-            control_token_identity=self._account_auth_token_identity,
+            settings_controller_factory=SettingsActionController,
+            account_dialog_factory=AccountAuthDialog,
+            auth_controller_factory=AccountAuthController,
+            message_dialog_factory=lambda: QMessageBox(self),
         )
-        self._account_auth_controller = AccountAuthController(
-            AccountAuthPorts(
-                client=cast(AccountAuthClientPort, self._client),
-                parent=self,
-                can_control=self._can_display_control_token,
-                control_token=lambda: self._runtime_controller._control_token,
-                status_active=dialog.isVisible,
-                request_usage=lambda force: self._request_usage(force=force),
-                render_status=self._settings_view_binding.render_account_auth,
-                create_message_dialog=lambda: QMessageBox(self),
-            )
-        )
-        self._settings_view_binding.bind_account_auth_controller(self._account_auth_controller)
 
     def _can_display_control_token(self) -> bool:
         runtime = self._runtime_controller
@@ -1453,51 +1313,23 @@ class MainWindow(QMainWindow):
         return runtime._bridge_generation, id(token) if isinstance(token, str) else None
 
     def _on_auth_connection_changed(self, connected: bool) -> None:
-        self._usage_feature.synchronize_identity()
-        connected = connected and not self._runtime_controller._closing
-        self._account_auth_controller.on_connection_changed(
-            connected,
-            connection_identity=self._account_auth_token_identity(),
-        )
+        on_v2_auth_connection_changed(self, connected)
 
     def _refresh_auth_controls(self) -> None:
-        self._usage_feature.synchronize_identity()
-        self._on_auth_connection_changed(
-            self._runtime_controller._bridge_ready and self._runtime_controller._app_server_ready
-        )
-        self._account_auth_controller.refresh_controls()
-        self._settings_view_binding.refresh_auth_controls()
+        refresh_v2_auth_controls(self)
 
     def _close_auth(self) -> None:
-        self._account_auth_controller.close()
-        self._settings_view_binding.close_for_exit()
+        close_v2_auth(self)
 
     def _build_tray(self, tray_factory: Callable[[QWidget], Any] | None) -> None:
-        icon = self.windowIcon()
-        self._tray_controller = TrayController(
-            TrayControllerPorts(
-                parent=self,
-                state=self._tray_state,
-                tray_available=self._tray_available,
-                window_icon=icon,
-                tray_factory=tray_factory or (lambda owner: QSystemTrayIcon(icon, owner)),
-                is_closing=lambda: self._runtime_controller._closing,
-                begin_exit=self._runtime_controller._begin_exit,
-                action_callbacks=self._runtime_feature.tray_action_callbacks(),
-                before_hide=self._hide_auxiliary_windows_for_tray,
-                keep_visible_on_cancelled_exit=True,
-                message_clicked=self._handle_notification_message_clicked,
-            )
+        build_v2_tray(
+            self,
+            tray_factory,
+            create_tray_icon=lambda icon, owner: QSystemTrayIcon(icon, owner),
         )
-        self._tray_controller.build()
-        self._runtime_feature.bind_tray_actions(self._tray_state.actions)
 
     def _connect_runtime(self) -> None:
-        self._client.json_succeeded.connect(self._apply_api_result)
-        self._client.json_failed.connect(self._apply_api_error)
-        self._client.control_succeeded.connect(self._apply_control_success)
-        self._client.control_failed.connect(self._apply_control_failure)
-        self._runtime_feature.connect_runtime_signals()
+        connect_v2_runtime(self)
 
     def _apply_control_success(self, key: str) -> bool:
         if self._runtime_binding.apply_control_success(key):
@@ -1513,48 +1345,10 @@ class MainWindow(QMainWindow):
         self._approval_binding.resolve(request_id, decision)
 
     def _bind_runtime_view(self) -> None:
-        self._runtime_controller.bind_view(
-            RuntimeViewCallbacks(
-                present_snapshot=self._present_runtime_snapshot,
-                runtime_state_changed=_ignore_runtime_callback,
-                notify_workflow_readiness=self._workflow_feature.notify_readiness_changed,
-                sync_composer_ownership=self._composer_controller.sync_bridge_ownership,
-                sync_approval_controls=self._sync_approval_controls,
-                begin_usage_sequence=self._usage_feature.begin_sequence,
-                invalidate_usage_sequence=self._usage_feature.invalidate_sequence,
-                auth_connection_changed=self._on_auth_connection_changed,
-                schedule_codex_update_auto_check=(self._codex_update_feature.schedule_auto_check),
-                apply_codex_resolution=self._apply_codex_resolution,
-                apply_codex_probe_failure=self._codex_update_feature.apply_probe_failure,
-                set_bottom_status=self._bottom_status_label.setText,
-                set_bridge_status=_ignore_runtime_callback,
-                set_app_server_status=_ignore_runtime_callback,
-                set_codex_status=_ignore_runtime_callback,
-                apply_launch_health=self._runtime_controller._apply_launch_health,
-                apply_launch_status=self._runtime_controller._apply_launch_status,
-                sync_empty_state=_ignore_runtime_callback,
-                request_health=self._request_health,
-                refresh_auth_controls=self._refresh_auth_controls,
-            )
-        )
+        bind_v2_runtime_view(self, ignore_callback=_ignore_runtime_callback)
 
     def _bind_runtime_exit(self) -> None:
-        self._runtime_controller.bind_exit_callbacks(
-            RuntimeExitCallbacks(
-                close_auth=self._close_auth,
-                notify_workflow_readiness=self._workflow_feature.notify_readiness_changed,
-                shutdown_workflows=self._workflow_feature.shutdown,
-                stop_external_thread_monitor=self._stop_external_monitor,
-                abort_codex_update_probe=self._codex_update_feature.abort,
-                invalidate_usage_sequence=self._usage_feature.invalidate_sequence,
-                disable_composer_controls=self._disable_composer_controls,
-                reset_history_requests=self._reset_selected_requests_for_exit,
-                cleanup_view_resources=self._cleanup_view_resources,
-                show_restart_failure=self._show_restart_failure,
-                quit_application=self._quit_application,
-                prepare_exit=self._workflow_feature.confirm_exit,
-            )
-        )
+        bind_v2_runtime_exit(self)
 
     def _disable_composer_controls(self) -> None:
         self._composer_controller.set_control_available(False)
