@@ -58,7 +58,9 @@ class _ElidedWorkflowLabel(QLabel):
     ) -> None:
         super().__init__(parent)
         self._full_text = ""
+        self._compact_text: str | None = None
         self._compact = False
+        self._use_compact_text = False
         self._elide_mode = elide_mode
         self.setWordWrap(True)
         self.set_full_text(text)
@@ -78,20 +80,29 @@ class _ElidedWorkflowLabel(QLabel):
         self.setWordWrap(not compact)
         self._update_elided_text()
 
+    def set_compact_text(self, text: str) -> None:
+        self._compact_text = text
+        self._update_elided_text()
+
+    def use_compact_text(self, use_compact_text: bool) -> None:
+        self._use_compact_text = use_compact_text
+        self._update_elided_text()
+
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
         self._update_elided_text()
 
     def _update_elided_text(self) -> None:
         width = self.contentsRect().width()
+        source = (
+            self._compact_text
+            if self._use_compact_text and self._compact_text is not None
+            else self._full_text
+        )
         display = (
-            self._full_text
+            source
             if not self._compact or width < 1 or not self.isVisible()
-            else QFontMetrics(self.font()).elidedText(
-                self._full_text,
-                self._elide_mode,
-                width,
-            )
+            else (QFontMetrics(self.font()).elidedText(source, self._elide_mode, width))
         )
         QLabel.setText(self, display)
 
@@ -146,6 +157,7 @@ class WorkflowExecutionV2Widget(QWidget):
             self.coverage_label,
             self.freshness_label,
         )
+        self._metadata_layout = metadata
         metadata.addWidget(self.status_label, 1)
         metadata.addWidget(self.pinned_revision_label, 1)
         metadata.addWidget(self.coverage_label, 2)
@@ -261,8 +273,21 @@ class WorkflowExecutionV2Widget(QWidget):
 
     def _update_metadata_density(self) -> None:
         compact = self._compact_metadata_enabled
+        narrow = compact and self.width() < 520
+        child_selected = self.selected_scope_is_child
         for label in self._metadata_labels:
             label.set_compact(compact)
+            label.use_compact_text(narrow)
+        self.status_label.setVisible(not narrow)
+        self.pinned_revision_label.setVisible(not narrow or child_selected)
+        self.coverage_label.setVisible(True)
+        self.freshness_label.setVisible(not narrow)
+        self._metadata_layout.setStretch(0, 0 if narrow else 1)
+        self._metadata_layout.setStretch(
+            1, 1 if narrow and child_selected else (0 if narrow else 1)
+        )
+        self._metadata_layout.setStretch(2, 3 if narrow else 2)
+        self._metadata_layout.setStretch(3, 0 if narrow else 1)
 
     @property
     def snapshot(self) -> WorkflowExecutionSnapshot | None:
@@ -415,6 +440,7 @@ class WorkflowExecutionV2Widget(QWidget):
                 "saved graph unavailable. Showing observed pointers."
             ).format(definition_id=definition_id, revision=revision)
         )
+        self.pinned_revision_label.set_compact_text(f"r{revision}")
         self._render_selected_graph(force_pointer_fallback=True)
 
     def set_stale(self, message: str) -> None:
@@ -450,9 +476,15 @@ class WorkflowExecutionV2Widget(QWidget):
         self.event_list.clear()
         self.graph_widget.clear_data()
         self.status_label.set_full_text(tr("Authoritative run status: unknown"))
+        self.status_label.set_compact_text(tr("unknown"))
         self.pinned_revision_label.set_full_text(tr("Pinned definition: not available"))
+        self.pinned_revision_label.set_compact_text("")
         self.coverage_label.set_full_text(tr("Execution coverage: unavailable"))
+        self.coverage_label.set_compact_text(
+            tr("Cov: {coverage}").format(coverage=tr("unavailable"))
+        )
         self.freshness_label.set_full_text(tr("Execution graph is current"))
+        self._update_metadata_density()
         self.event_cursor_label.setText(tr("Event cursor: 0"))
 
     def reset_events(self) -> None:
@@ -515,6 +547,7 @@ class WorkflowExecutionV2Widget(QWidget):
         self.status_label.set_full_text(
             tr("Authoritative run status: {status}").format(status=tr(snapshot.workflow_status))
         )
+        self.status_label.set_compact_text(tr(snapshot.workflow_status))
         if snapshot.root_definition_id is None or snapshot.root_definition_revision is None:
             pinned = tr("Pinned definition: not available")
         else:
@@ -523,6 +556,11 @@ class WorkflowExecutionV2Widget(QWidget):
                 revision=snapshot.root_definition_revision,
             )
         self.pinned_revision_label.set_full_text(pinned)
+        self.pinned_revision_label.set_compact_text(
+            ""
+            if snapshot.root_definition_revision is None
+            else f"r{snapshot.root_definition_revision}"
+        )
         summary = snapshot.journal_summary
         reasons = ", ".join(tr(code) for code in summary.reason_codes) or tr(
             snapshot.execution_coverage_reason or "None"
@@ -538,6 +576,9 @@ class WorkflowExecutionV2Widget(QWidget):
                 excluded=summary.excluded_attempt_count + summary.excluded_event_count,
                 omitted=omitted,
             )
+        )
+        self.coverage_label.set_compact_text(
+            tr("Cov: {coverage}").format(coverage=snapshot.execution_coverage)
         )
         flags: list[str] = []
         orphaned = (
@@ -582,6 +623,7 @@ class WorkflowExecutionV2Widget(QWidget):
             self.coverage_label.set_full_text(
                 self.coverage_label.full_text + " · " + " · ".join(flags[:3])
             )
+        self._update_metadata_density()
 
     def _render_scope_tree(self, preferred_execution_id: str | None) -> None:
         snapshot = self._snapshot
@@ -704,6 +746,7 @@ class WorkflowExecutionV2Widget(QWidget):
         self._render_occurrences()
         self._render_evidence()
         self._render_event_list()
+        self._update_metadata_density()
 
     def _render_attempt_selector(self, preferred_attempt_id: str | None) -> None:
         snapshot = self._snapshot
@@ -816,6 +859,7 @@ class WorkflowExecutionV2Widget(QWidget):
                         "loading saved revision graph. Run-local source is not reverified."
                     ).format(definition_id=identity_key[0], revision=identity_key[1])
                 )
+                self.pinned_revision_label.set_compact_text(f"r{identity_key[1]}")
                 self._show_scope_pointers(scope.identity.execution_id)
                 return
             if saved_graph is None:
@@ -886,6 +930,7 @@ class WorkflowExecutionV2Widget(QWidget):
                     revision=scope.identity.definition_revision,
                 )
             )
+            self.pinned_revision_label.set_compact_text(f"r{scope.identity.definition_revision}")
 
     @staticmethod
     def _graph_version(graph: DefinitionStaticGraph) -> str:

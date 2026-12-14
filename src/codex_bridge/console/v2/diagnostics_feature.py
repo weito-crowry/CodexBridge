@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QCloseEvent, QFontDatabase
+from PySide6.QtGui import QCloseEvent, QFontDatabase, QHideEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -34,6 +34,7 @@ class DiagnosticsDialog(QDialog):
         self.setMinimumSize(420, 300)
         self.resize(720, 480)
         self._close_handler: Callable[[], None] | None = None
+        self._hidden_handler: Callable[[], None] | None = None
 
         root = QVBoxLayout(self)
         toolbar = QHBoxLayout()
@@ -58,10 +59,18 @@ class DiagnosticsDialog(QDialog):
     def set_close_handler(self, callback: Callable[[], None]) -> None:
         self._close_handler = callback
 
+    def set_hidden_handler(self, callback: Callable[[], None]) -> None:
+        self._hidden_handler = callback
+
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._close_handler is not None:
             self._close_handler()
         super().closeEvent(event)
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        if self._hidden_handler is not None:
+            self._hidden_handler()
+        super().hideEvent(event)
 
 
 class V2DiagnosticsFeature:
@@ -110,6 +119,7 @@ class V2DiagnosticsFeature:
             )
             dialog.clear_button.clicked.connect(controller.clear)
             dialog.set_close_handler(lambda: controller.set_visible(False))
+            dialog.set_hidden_handler(controller.stop_polling)
             self._dialog = dialog
             self._controller = controller
 

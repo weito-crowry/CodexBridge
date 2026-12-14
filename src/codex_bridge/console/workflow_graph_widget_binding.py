@@ -143,7 +143,12 @@ class WorkflowGraphWidgetBinding:
             self._current.set_error(message)
         else:
             self._legacy.set_error(message)
-        self._notify_status("failed", message)
+        state = (
+            "unsupported"
+            if message == tr("This execution graph schema is unsupported.")
+            else "failed"
+        )
+        self._notify_status(state, message)
 
     def clear_projection(self, projection_version: int) -> None:
         if projection_version == 2:

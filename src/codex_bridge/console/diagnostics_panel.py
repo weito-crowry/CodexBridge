@@ -128,6 +128,9 @@ class DiagnosticsPanelController:
     def set_visible(self, visible: bool) -> None:
         self._set_diagnostics_visible(visible)
 
+    def stop_polling(self) -> None:
+        self._ports.timer().stop()
+
     def _set_diagnostics_visible(self, visible: bool) -> None:
         view = self._ports.view
         if visible == (not view.is_hidden()):

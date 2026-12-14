@@ -533,6 +533,8 @@ class WorkflowExecutionGraphWidget(QWidget):
         self._compact_view = False
 
         layout = QVBoxLayout(self)
+        self._layout = layout
+        self._default_layout_margins = layout.contentsMargins()
         self.metadata_label = QLabel(tr("Select a workflow to view its execution graph."), self)
         self.metadata_label.setWordWrap(True)
         self.graph_status_label = QLabel("", self)
@@ -574,6 +576,13 @@ class WorkflowExecutionGraphWidget(QWidget):
     def set_compact_view(self, compact: bool) -> None:
         """Hide the legacy detail column when the v2 execution pane owns details."""
         self._compact_view = compact
+        margins = self._default_layout_margins
+        if compact:
+            self._layout.setContentsMargins(margins.left(), 4, margins.right(), 4)
+        else:
+            self._layout.setContentsMargins(
+                margins.left(), margins.top(), margins.right(), margins.bottom()
+            )
         self.graph_view.setMinimumWidth(220 if compact else 360)
         self.details_panel.setVisible(not compact)
         self.metadata_label.setVisible(not compact)

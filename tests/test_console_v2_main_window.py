@@ -5933,6 +5933,7 @@ def test_v2_workflow_graph_uses_shared_schema2_projection_and_visibility_lifecyc
     assert tasks_call["kind"] == "tasks"
     assert tasks_call["projection_version"] == 2
     assert workspace.graph_status_label.property("state") == "loading"
+    assert workspace.graph_status_label.text() == "Loading execution graph…"
 
     snapshot_payload = _snapshot_payload()
     snapshot_payload["workflow_status"] = "running"
@@ -5944,13 +5945,17 @@ def test_v2_workflow_graph_uses_shared_schema2_projection_and_visibility_lifecyc
     _succeed_v2_workflow_call(client, events_call, _event_page())
 
     graph = workspace.graph_v2_widget
+    assert workspace.graph_status_label.property("state") == "success"
+    assert workspace.graph_status_label.text() == "Execution graph loaded."
     assert graph.snapshot is not None
     assert graph.snapshot.root_definition_id == "00000000-0000-4000-8000-000000000001"
     assert graph.snapshot.root_definition_revision == 1
     assert "00000000-0000-4000-8000-000000000001" in workspace.definition_identity_label.text()
     assert "revision 1" in workspace.definition_identity_label.text()
     assert graph.status_label.text().endswith("running")
-    assert graph.coverage_label.text().startswith("Execution coverage: partial")
+    assert graph.coverage_label.text().startswith(("Execution coverage: partial", "Cov: partial"))
+    assert graph.coverage_label.toolTip().startswith("Execution coverage: partial")
+    assert graph.coverage_label.accessibleDescription() == graph.coverage_label.toolTip()
     assert graph.event_cursor == 1
     assert graph.attempt_selector.currentData() == "attempt-root"
     assert graph.occurrence_table.rowCount() == 1
@@ -6009,10 +6014,13 @@ def test_v2_workflow_graph_uses_shared_schema2_projection_and_visibility_lifecyc
     controller._request_graph_tasks()
     stale_tasks = calls[-1]
     assert stale_tasks["kind"] == "tasks"
+    assert workspace.graph_status_label.property("state") == "refreshing"
+    assert "previous graph remains visible" in workspace.graph_status_label.text().casefold()
     workspace.graph_tabs.setCurrentIndex(1)
     assert stale_tasks["key"] in aborted
     assert not window._workflow_feature.is_graph_active
     assert workspace.graph_status_label.property("state") == "stale"
+    assert "previous execution graph" in workspace.graph_status_label.text().casefold()
     assert graph.snapshot is previous_snapshot
     assert graph.event_cursor == 1
     assert graph.has_child_graph(CHILD_DEFINITION_ID, 1)
@@ -6475,6 +6483,7 @@ def test_v2_cleared_run_selection_removes_graph_and_pinned_identity(
     assert workspace.definition_identity_label.text() == "Pinned definition: not available"
     assert workspace.graph_v2_widget.snapshot is None
     assert workspace.graph_status_label.property("state") == "empty"
+    assert workspace.graph_status_label.text() == "Select a run to view its execution graph."
 
 
 @pytest.mark.parametrize("language", ["en", "ja-JP"])
@@ -6504,15 +6513,18 @@ def test_v2_workflow_run_graph_tabs_fit_narrow_layout_and_localize(
     assert workspace.graph_status_label.text()
 
 
+@pytest.mark.parametrize("language", ["en", "ja-JP"])
 @pytest.mark.parametrize("size", [(1_280, 800), (900, 600), (420, 540)])
 def test_v2_workflow_graph_layout_prioritizes_viewport_and_keeps_inspector_reachable(
-    v2_shell_factory, size: tuple[int, int]
+    v2_shell_factory, size: tuple[int, int], language: str
 ) -> None:
     from PySide6.QtWidgets import QGridLayout, QLabel, QSplitter
 
     from tests.test_console_workflow_execution_projection import _event_page, _snapshot_payload
 
-    window, client, runtime, _probe, _settings = v2_shell_factory()
+    settings = FakeSettings()
+    settings.values["language"] = language
+    window, client, runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
     calls, _aborted = _instrument_v2_workflow_client(client)
     window.resize(*size)
     window.show()
@@ -6548,23 +6560,38 @@ def test_v2_workflow_graph_layout_prioritizes_viewport_and_keeps_inspector_reach
     assert graph.detail_tabs.width() >= graph.graph_widget.width() - 4
     header = workspace.run_page.findChild(QGridLayout)
     assert header is not None
+    expected_header_titles = (
+        ("Workflow ID", "Status", "Run ID", "Definition")
+        if language == "en"
+        else ("ワークフローID", "状態", "Run ID", "定義")
+    )
     header_labels = {
         label.text(): label
         for label in workspace.run_page.findChildren(QLabel)
-        if label.text() in {"Workflow ID", "Status", "Run ID", "Definition"}
+        if label.text() in expected_header_titles
     }
-    assert set(header_labels) == {"Workflow ID", "Status", "Run ID", "Definition"}
+    assert set(header_labels) == set(expected_header_titles)
     header_rows = [
         header.getItemPosition(header.indexOf(header_labels[title]))[0]
-        for title in ("Workflow ID", "Status", "Run ID", "Definition")
+        for title in expected_header_titles
     ]
     assert header_rows == ([0, 1, 2, 3] if size[0] <= 420 else [0, 0, 0, 1])
     minimum_graph_width = {1_280: 480, 900: 240, 420: 160}[size[0]]
     assert graph.graph_widget.width() >= minimum_graph_width
     minimum_graph_height = {1_280: 240, 900: 120, 420: 40}[size[0]]
     assert graph.graph_widget.graph_view.height() >= minimum_graph_height
-    assert graph.coverage_label.toolTip().startswith("Execution coverage: partial")
+    tooltip_prefix = (
+        "Execution coverage: partial" if language == "en" else "実行証跡coverage: partial"
+    )
+    assert graph.coverage_label.toolTip().startswith(tooltip_prefix)
     assert graph.coverage_label.accessibleDescription() == graph.coverage_label.toolTip()
+    if size[0] <= 420:
+        assert not graph.status_label.isVisible()
+        assert not graph.freshness_label.isVisible()
+        assert graph.coverage_label.isVisible()
+        assert graph.coverage_label.text() == (
+            "Cov: partial" if language == "en" else "証跡: partial"
+        )
 
 
 def test_v2_workflow_graph_reports_unknown_schema_without_drawing_nodes(
@@ -6599,7 +6626,7 @@ def test_v2_workflow_graph_reports_unknown_schema_without_drawing_nodes(
     )
 
     workspace = window._shell.workflow_page
-    assert workspace.graph_status_label.property("state") == "failed"
+    assert workspace.graph_status_label.property("state") == "unsupported"
     assert "schema is unsupported" in workspace.graph_status_label.text().casefold()
     assert workspace.graph_v2_widget.snapshot is None
     assert workspace.graph_widget.snapshot_identity is None
@@ -6984,6 +7011,41 @@ def test_v2_diagnostics_timeout_is_ignored_after_exit_starts(v2_shell_factory) -
     assert reader.polls == 1
 
 
+@pytest.mark.parametrize("hide_path", ["reject", "direct-hide"], ids=["esc-reject", "hide"])
+def test_v2_diagnostics_stops_polling_for_reject_and_direct_hide(
+    v2_shell_factory, hide_path: str
+) -> None:
+    reader = FakeDiagnosticsReader([["[Bridge stdout] first"], ["[Bridge stdout] reopened"]])
+    window, _client, _runtime, _probe, _settings = v2_shell_factory(diagnostics_reader=reader)
+    feature = window._diagnostics_feature
+    feature.open()
+    dialog = feature.dialog
+    assert dialog is not None
+    assert reader.polls == 1 and reader.resets == 1
+    assert window._timers.diagnostics_timer.isActive()
+
+    feature.open()
+    assert feature.dialog is dialog
+    assert reader.polls == 1 and reader.resets == 1
+
+    if hide_path == "reject":
+        dialog.reject()
+    else:
+        dialog.hide()
+
+    assert not dialog.isVisible()
+    assert not window._timers.diagnostics_timer.isActive()
+    feature.on_timeout()
+    assert reader.polls == 1
+
+    feature.open()
+    assert feature.dialog is dialog and dialog.isVisible()
+    assert window._timers.diagnostics_timer.isActive()
+    assert reader.polls == 2 and reader.resets == 2
+    feature.open()
+    assert reader.polls == 2 and reader.resets == 2
+
+
 def test_v2_codex_update_menu_and_runtime_detail_share_manual_update_dialog(
     v2_shell_factory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -7051,6 +7113,7 @@ def test_v2_codex_update_auto_check_uses_ready_timer_once(v2_shell_factory) -> N
     )
     resolution = CodexResolution("C:/Codex/codex.exe", "1.2.3", "path")
     codex_probe.result(resolution)
+    codex_probe.result(resolution)
     runtime._bridge_ready = True
     runtime._app_server_ready = True
     runtime._schedule_codex_update_auto_check()
@@ -7064,6 +7127,50 @@ def test_v2_codex_update_auto_check_uses_ready_timer_once(v2_shell_factory) -> N
 
     assert update_probe.check_calls == [resolution]
     assert window._codex_update_feature.controller.auto_check_started
+
+
+def test_v2_codex_update_auto_check_schedules_when_resolution_arrives_after_ready(
+    v2_shell_factory,
+) -> None:
+    update_probe = FakeCodexUpdateProbe()
+    window, _client, runtime, codex_probe, _settings = v2_shell_factory(
+        codex_update_probe=update_probe
+    )
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    runtime._schedule_codex_update_auto_check()
+
+    timer = window._timers.codex_update_auto_timer
+    assert not timer.isActive()
+    resolution = CodexResolution("C:/Codex/codex.exe", "1.2.3", "path")
+    codex_probe.result(resolution)
+    codex_probe.result(resolution)
+
+    assert timer.isActive()
+    assert timer.interval() == 5_000
+    timer.timeout.emit()
+    timer.timeout.emit()
+
+    assert update_probe.check_calls == [resolution]
+    assert window._codex_update_feature.controller.auto_check_started
+
+
+@pytest.mark.parametrize("closing", [False, True], ids=["not-ready", "closing"])
+def test_v2_codex_update_resolution_does_not_schedule_before_ready_or_during_exit(
+    v2_shell_factory, closing: bool
+) -> None:
+    update_probe = FakeCodexUpdateProbe()
+    window, _client, runtime, codex_probe, _settings = v2_shell_factory(
+        codex_update_probe=update_probe
+    )
+    runtime._closing = closing
+    try:
+        codex_probe.result(CodexResolution("C:/Codex/codex.exe", "1.2.3", "path"))
+
+        assert not window._timers.codex_update_auto_timer.isActive()
+        assert update_probe.check_calls == []
+    finally:
+        runtime._closing = False
 
 
 def test_v2_codex_update_check_result_is_ignored_after_resolution_changes(

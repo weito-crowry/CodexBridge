@@ -1582,6 +1582,7 @@ class MainWindow(QMainWindow):
 
     def _apply_codex_resolution(self, resolution: CodexResolution) -> None:
         self._codex_update_feature.apply_resolution(resolution)
+        self._codex_update_feature.schedule_auto_check()
         self._runtime_controller._maybe_auto_start_bridge()
 
     def _confirm_ui_version_restart(self) -> bool:

@@ -1111,6 +1111,7 @@
   "Workflow status": "ワークフロー状態",
   "Workflow": "ワークフロー",
   "Coverage": "カバレッジ",
+  "Cov: {coverage}": "証跡: {coverage}",
   "Task coverage is incomplete or unavailable": "タスクの観測範囲は不完全または利用できません",
   "Event cursor": "イベント位置",
   "Truncated items": "省略項目数",
