@@ -416,6 +416,7 @@ class SettingsMenuBinding:
         view.apply_pending_action.setEnabled(
             view._settings_controller.state.pending_config is not None
         )
+        menu.addAction(tr("Notification settings"), view.show_notification_settings)
         menu.addSeparator()
         developer_menu = menu.addMenu(tr("Developer"))
         view.actions["Control API token…"] = developer_menu.addAction(

@@ -46,6 +46,8 @@ class TrayControllerPorts:
     begin_exit: Callable[[], None]
     action_callbacks: tuple[tuple[str, Callable[..., None]], ...]
     message_clicked: Callable[[], None]
+    before_hide: Callable[[], None] | None = None
+    keep_visible_on_cancelled_exit: bool = False
 
 
 class TrayController:
@@ -122,6 +124,8 @@ class TrayController:
         parent.activateWindow()
 
     def hide_console(self) -> None:
+        if self._ports.before_hide is not None:
+            self._ports.before_hide()
         self._ports.parent.hide()
 
     def on_activated(self, reason: object) -> None:
@@ -141,6 +145,8 @@ class TrayController:
             event.accept()
             return
         if self._state.usable:
+            if self._ports.before_hide is not None:
+                self._ports.before_hide()
             self._ports.parent.hide()
             if not self._state.notified and self._state.tray_icon is not None:
                 show_message = getattr(self._state.tray_icon, "showMessage", None)
@@ -156,5 +162,10 @@ class TrayController:
             event.ignore()
             return
         self._ports.begin_exit()
+        if self._ports.keep_visible_on_cancelled_exit and not self._ports.is_closing():
+            event.ignore()
+            return
+        if self._ports.before_hide is not None:
+            self._ports.before_hide()
         self._ports.parent.hide()
         event.ignore()

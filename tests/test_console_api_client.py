@@ -139,6 +139,27 @@ def test_api_client_suppresses_duplicate_key_and_maps_network_error() -> None:
     assert failures == [("health", "Bridge unavailable")]
 
 
+def test_aborted_json_group_cannot_deliver_an_old_reply_to_a_reused_key() -> None:
+    _application()
+    old_reply = FakeReply(b'{"generation":"old"}')
+    new_reply = FakeReply(b'{"generation":"new"}')
+    manager = FakeManager([old_reply, new_reply])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    received: list[tuple[str, object]] = []
+    client.json_succeeded.connect(lambda key, payload: received.append((key, payload)))
+
+    assert client.get_json("/ui-api/account/rate-limits", key="usage")
+    client.abort_json_group("usage")
+    assert old_reply.aborted
+    assert client.get_json("/ui-api/account/rate-limits", key="usage")
+
+    old_reply.finished.emit()
+    assert received == []
+    new_reply.finished.emit()
+
+    assert received == [("usage", {"generation": "new"})]
+
+
 def test_api_client_streams_safe_activity_and_ignores_stale_reply() -> None:
     _application()
     old_reply = FakeReply()

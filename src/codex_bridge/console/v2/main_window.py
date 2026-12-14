@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any, cast
 
 from PySide6.QtCore import QSettings
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import usage_history
 from ..account_auth_controller import (
     AccountAuthClientPort,
     AccountAuthController,
@@ -89,6 +91,7 @@ from .pending_approval import ExecutionDetailsDialog, PendingApprovalWidget
 from .runtime_feature import V2RuntimeFeature
 from .selected_read_presentation import SelectedReadPresentation
 from .shell import ConsoleV2Shell
+from .usage_feature import V2UsageFeature
 from .workflow_management import WorkflowV2Feature
 
 _EXIT_TIMEOUT_SECONDS = 12.0
@@ -123,6 +126,7 @@ class MainWindow(QMainWindow):
         tray_factory: Callable[[QWidget], Any] | None = None,
         tray_available: bool | None = None,
         quit_application: Callable[[], None] | None = None,
+        usage_history_path: Path | None = None,
     ) -> None:
         super().__init__(parent)
         del enable_external_thread_monitor
@@ -145,6 +149,11 @@ class MainWindow(QMainWindow):
         self._runtime_controller = runtime_controller
         self._client = client
         self._ui_version = ui_version
+        self._usage_history_path = (
+            usage_history.default_usage_history_path()
+            if usage_history_path is None
+            else usage_history_path
+        )
         self._settings_action_state = SettingsActionState(
             active_config=config,
             explicit_overrides=dict(config.explicit_overrides),
@@ -221,6 +230,10 @@ class MainWindow(QMainWindow):
                 selected_stream_retry=self._on_history_stream_retry,
                 readiness_tick=self._runtime_controller._on_readiness_tick,
                 bridge_start_retry_timeout=self._on_bridge_start_retry_timeout,
+                usage_initial_timeout=self._on_usage_initial_timeout,
+                usage_retry_timeout=self._on_usage_retry_timeout,
+                usage_poll_timeout=self._on_usage_poll_timeout,
+                turn_usage_snapshot_timeout=self._on_turn_usage_snapshot_timeout,
                 stop_confirmation_tick=self._runtime_controller._on_stop_confirmation_tick,
                 exit_timeout=self._runtime_controller._on_exit_timeout,
                 signal_tick=self._runtime_controller._on_signal_tick,
@@ -232,6 +245,25 @@ class MainWindow(QMainWindow):
         if timers is None:
             raise RuntimeError("V2 RuntimeTimerCollection was not initialized")
         self._timers = timers
+        self._usage_feature = V2UsageFeature(
+            parent=self,
+            client=self._client,
+            runtime=self._runtime_controller,
+            timers=self._timers,
+            history_database_path=self._usage_history_path,
+            settings=self._appearance_settings,
+            appearance=lambda: getattr(
+                getattr(self, "_appearance_controller", None), "theme", None
+            ),
+            status_label=self._shell.header.usage_status_label,
+            detail_label=self._shell.header.usage_detail_label,
+            selected_thread_id=lambda: self._thread_session.selected_thread_id,
+            has_timeline_entry_for_turns=lambda turn_ids: any(
+                entry.turn_id in turn_ids for entry in self._history_timeline.entries
+            ),
+            render_timeline=self._render_timeline,
+        )
+        self._usage_presentation = self._usage_feature.presentation_controller
         self._runtime_binding = bind_runtime_services(self._runtime_controller)
         self._thread_list_activity = ThreadListActivityCoordinator(
             self._client,
@@ -279,7 +311,7 @@ class MainWindow(QMainWindow):
             schedule_selected_history_refresh=self._schedule_selected_history_refresh,
             set_thread_active=self._set_thread_active,
             update_thread_activity=self._update_thread_activity,
-            schedule_turn_usage_snapshot=_ignore_runtime_callback,
+            schedule_turn_usage_snapshot=self._usage_feature.schedule_turn_snapshot,
             sync_approval_controls=self._sync_approval_controls,
             start_stream=self._client.start_stream,
             reconnect_timer=self._timers.selected_stream_retry_timer,
@@ -412,6 +444,11 @@ class MainWindow(QMainWindow):
     @property
     def history_status_label(self) -> QLabel:
         return self._history_status_label
+
+    @property
+    def _usage_history_window(self) -> Any | None:
+        usage_feature = getattr(self, "_usage_feature", None)
+        return usage_feature.history_window if usage_feature is not None else None
 
     @property
     def navigation_splitter(self) -> QSplitter:
@@ -607,6 +644,7 @@ class MainWindow(QMainWindow):
     def _refresh_runtime_and_threads(self) -> None:
         if self._workflow_feature.refresh_current():
             return
+        self._usage_feature.request_usage(force=True)
         self._request_health()
         self._request_threads()
         thread_id = self._thread_session.selected_thread_id
@@ -625,6 +663,9 @@ class MainWindow(QMainWindow):
             return
         if self._runtime_controller._closing:
             self._cancel_non_runtime_operations()
+            return
+        if key == "usage":
+            self._usage_feature.apply_result(payload)
             return
         if key in self._thread_interaction_operations._pending_thread_copies:
             self._thread_interaction_operations.apply_thread_copy_page(key, payload)
@@ -663,6 +704,9 @@ class MainWindow(QMainWindow):
             return
         if self._runtime_controller._closing:
             self._cancel_non_runtime_operations()
+            return
+        if key == "usage":
+            self._usage_feature.apply_error(message)
             return
         if key in self._thread_interaction_operations._pending_thread_copies:
             self._thread_interaction_operations.discard_copy(key)
@@ -1024,7 +1068,7 @@ class MainWindow(QMainWindow):
     def _render_timeline(self, *, prepend: bool = False) -> None:
         snapshot = self._history_timeline.render(
             selected_thread_id=self._thread_session.selected_thread_id,
-            usage_snapshots={},
+            usage_snapshots=self._usage_feature.usage_snapshots,
         )
         self._history_pane.set_timeline(
             snapshot.entries,
@@ -1234,6 +1278,32 @@ class MainWindow(QMainWindow):
     def _handle_notification_message_clicked(self) -> None:
         self._notification_controller.handle_message_clicked()
 
+    def _open_usage_history_window(self) -> None:
+        self._usage_feature.open_history_window()
+
+    def _request_usage(self, *, force: bool = False) -> None:
+        self._usage_feature.request_usage(force=force)
+
+    def _on_usage_initial_timeout(self) -> None:
+        self._usage_feature.initial_timeout()
+
+    def _on_usage_retry_timeout(self) -> None:
+        self._usage_feature.retry_timeout()
+
+    def _on_usage_poll_timeout(self) -> None:
+        self._usage_feature.poll_timeout()
+
+    def _on_turn_usage_snapshot_timeout(self) -> None:
+        self._usage_feature.snapshot_timeout()
+
+    def _hide_auxiliary_windows_for_tray(self) -> None:
+        if not self._runtime_controller._closing:
+            self._save_window_state()
+        self._execution_details_dialog.hide()
+        self._runtime_feature.hide_for_tray()
+        self._settings_view_binding.hide_for_tray()
+        self._usage_feature.hide_for_tray()
+
     @staticmethod
     def _play_notification_sound() -> None:
         import sys
@@ -1271,6 +1341,7 @@ class MainWindow(QMainWindow):
             show_save_error=self._show_ui_version_save_error,
             begin_exit=self._runtime_controller._begin_exit,
             open_account=self._settings_view_binding.show_status,
+            open_usage=self._open_usage_history_window,
             populate_settings_menu=self._settings_view_binding.populate_v2_settings_menu,
         )
         self.screen_version_menu = self._runtime_feature.screen_version_menu
@@ -1315,7 +1386,7 @@ class MainWindow(QMainWindow):
                 can_control=self._can_display_control_token,
                 control_token=lambda: self._runtime_controller._control_token,
                 status_active=dialog.isVisible,
-                request_usage=lambda _force: None,
+                request_usage=lambda force: self._request_usage(force=force),
                 render_status=self._settings_view_binding.render_account_auth,
                 create_message_dialog=lambda: QMessageBox(self),
             )
@@ -1340,6 +1411,7 @@ class MainWindow(QMainWindow):
         return runtime._bridge_generation, id(token) if isinstance(token, str) else None
 
     def _on_auth_connection_changed(self, connected: bool) -> None:
+        self._usage_feature.synchronize_identity()
         connected = connected and not self._runtime_controller._closing
         self._account_auth_controller.on_connection_changed(
             connected,
@@ -1347,6 +1419,7 @@ class MainWindow(QMainWindow):
         )
 
     def _refresh_auth_controls(self) -> None:
+        self._usage_feature.synchronize_identity()
         self._on_auth_connection_changed(
             self._runtime_controller._bridge_ready and self._runtime_controller._app_server_ready
         )
@@ -1368,11 +1441,14 @@ class MainWindow(QMainWindow):
                 tray_factory=tray_factory or (lambda owner: QSystemTrayIcon(icon, owner)),
                 is_closing=lambda: self._runtime_controller._closing,
                 begin_exit=self._runtime_controller._begin_exit,
-                action_callbacks=(),
+                action_callbacks=self._runtime_feature.tray_action_callbacks(),
+                before_hide=self._hide_auxiliary_windows_for_tray,
+                keep_visible_on_cancelled_exit=True,
                 message_clicked=self._handle_notification_message_clicked,
             )
         )
         self._tray_controller.build()
+        self._runtime_feature.bind_tray_actions(self._tray_state.actions)
 
     def _connect_runtime(self) -> None:
         self._client.json_succeeded.connect(self._apply_api_result)
@@ -1402,8 +1478,8 @@ class MainWindow(QMainWindow):
                 notify_workflow_readiness=self._workflow_feature.notify_readiness_changed,
                 sync_composer_ownership=self._composer_controller.sync_bridge_ownership,
                 sync_approval_controls=self._sync_approval_controls,
-                begin_usage_sequence=_ignore_runtime_callback,
-                invalidate_usage_sequence=_ignore_runtime_callback,
+                begin_usage_sequence=self._usage_feature.begin_sequence,
+                invalidate_usage_sequence=self._usage_feature.invalidate_sequence,
                 auth_connection_changed=self._on_auth_connection_changed,
                 schedule_codex_update_auto_check=_ignore_runtime_callback,
                 apply_codex_resolution=self._apply_codex_resolution,
@@ -1428,7 +1504,7 @@ class MainWindow(QMainWindow):
                 shutdown_workflows=self._workflow_feature.shutdown,
                 stop_external_thread_monitor=self._stop_external_monitor,
                 abort_codex_update_probe=_ignore_runtime_callback,
-                invalidate_usage_sequence=_ignore_runtime_callback,
+                invalidate_usage_sequence=self._usage_feature.invalidate_sequence,
                 disable_composer_controls=self._disable_composer_controls,
                 reset_history_requests=self._reset_selected_requests_for_exit,
                 cleanup_view_resources=self._cleanup_view_resources,
@@ -1459,6 +1535,7 @@ class MainWindow(QMainWindow):
 
     def _present_runtime_snapshot(self, snapshot: Any) -> None:
         self._runtime_feature.present_snapshot(snapshot)
+        self._usage_feature.synchronize_identity()
         self._on_auth_connection_changed(snapshot.bridge_ready and snapshot.app_server_ready)
 
     def _apply_codex_resolution(self, _resolution: Any) -> None:
@@ -1546,6 +1623,7 @@ class MainWindow(QMainWindow):
         self._execution_details_dialog.hide()
         self._runtime_feature.cleanup()
         self._settings_view_binding.close_for_exit()
+        self._usage_feature.cleanup()
         self._activity_pane.process_monitor.shutdown()
         self._save_window_state()
         icon = self._tray_state.tray_icon
@@ -1572,9 +1650,4 @@ class MainWindow(QMainWindow):
         self._runtime_controller.request_sigint()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        self._save_window_state()
         self._tray_controller.handle_close_event(event)
-        if not event.isAccepted():
-            self._execution_details_dialog.hide()
-            self._runtime_feature.hide_for_tray()
-            self._settings_view_binding.hide_for_tray()

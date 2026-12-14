@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QSettings, Qt, QTimer
-from PySide6.QtGui import QDesktopServices, QInputMethodEvent
+from PySide6.QtGui import QAction, QDesktopServices, QInputMethodEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -24,6 +24,7 @@ from codex_bridge.console.common.runtime import RuntimeController
 from codex_bridge.console.composer_widget import ComposerWidget
 from codex_bridge.console.config import ConsoleConfig
 from codex_bridge.console.tunnel_supervisor import TunnelActionState
+from codex_bridge.console.usage_history import get_usage_samples
 from codex_bridge.console.v2 import main_window as v2_main_window
 from codex_bridge.console.widgets import HistoryPane, TimelineEntry
 from tests.console_main_window_test_support import (
@@ -586,6 +587,463 @@ def test_v2_close_to_tray_still_saves_without_exiting(v2_shell_factory) -> None:
     assert settings.values["console/v2/maximized"] is False
 
 
+def test_v2_usage_entrypoints_share_the_existing_history_window(v2_shell_factory) -> None:
+    window, _client, _runtime, _probe, _settings = v2_shell_factory()
+    assert window._usage_feature.stale
+    assert "Stale" in window._shell.header.usage_status_label.text()
+
+    usage_action = next(
+        action for action in window._settings_menu.actions() if action.data() == "usage"
+    )
+    assert usage_action.isEnabled()
+    usage_action.trigger()
+    history_window = window._usage_feature.history_window
+    assert history_window is not None
+    assert history_window.isVisible()
+
+    window._shell.header.usage_status_label.activated.emit()
+
+    assert window._usage_feature.history_window is history_window
+
+
+def test_v2_usage_history_window_tracks_existing_appearance_theme(v2_shell_factory) -> None:
+    window, _client, _runtime, _probe, _settings = v2_shell_factory()
+    window._open_usage_history_window()
+    history_window = window._usage_feature.history_window
+    assert history_window is not None
+    assert history_window._appearance.scheme == "light"
+
+    window._appearance_controller.set_mode("Dark")
+
+    assert history_window._appearance.scheme == "dark"
+
+
+def _set_v2_usage_ready(window: Any, runtime: RuntimeController) -> None:
+    runtime._runtime_state = "external"
+    runtime._bridge_generation = 7
+    runtime._control_token = "fake-external-token"
+    runtime._health_observed = True
+    runtime._status_observed = True
+    runtime._health_ok = True
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    window._usage_feature.begin_sequence()
+
+
+def _v2_usage_payload(*, five_hour_used: int = 100, weekly_used: int = 25) -> dict[str, object]:
+    return {
+        "rateLimits": {
+            "primary": {
+                "windowDurationMins": 300,
+                "usedPercent": five_hour_used,
+                "resetsAt": "2026-12-14T13:00:00Z",
+            },
+            "weekly": {
+                "windowDurationMins": 10080,
+                "usedPercent": weekly_used,
+                "resetsAt": "2026-12-18T13:00:00Z",
+            },
+        }
+    }
+
+
+def test_v2_usage_initial_periodic_manual_and_auth_refresh_use_shared_api(
+    isolated_usage_history_path: Path,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    _set_v2_usage_ready(window, runtime)
+
+    window._on_usage_initial_timeout()
+    assert window._usage_feature.request_mode == "initial"
+    assert client.requests[-1][:2] == ("usage", "/ui-api/account/rate-limits")
+    client.result("usage", _v2_usage_payload())
+    assert window._usage_feature.usage.five_hour is not None
+    assert window._usage_feature.usage.five_hour.remaining_percent == 0
+    assert window._usage_feature.usage.weekly is not None
+    assert window._usage_feature.usage.weekly.remaining_percent == 75
+    assert "Updated:" in window._shell.header.usage_status_label.toolTip()
+    assert window._usage_feature.stale is False
+
+    window._on_usage_poll_timeout()
+    assert window._usage_feature.request_mode == "periodic"
+    client.result("usage", _v2_usage_payload(five_hour_used=40, weekly_used=30))
+    assert window._usage_feature.usage.five_hour is not None
+    assert window._usage_feature.usage.five_hour.remaining_percent == 60
+
+    window._open_usage_history_window()
+    history_window = window._usage_feature.history_window
+    assert history_window is not None
+    history_window.refresh_button.click()
+    assert window._usage_feature.request_mode == "manual"
+    client.result("usage", _v2_usage_payload(five_hour_used=10, weekly_used=20))
+
+    window._account_auth_controller._ports.request_usage(True)
+    assert window._usage_feature.request_mode == "manual"
+    client.result("usage", _v2_usage_payload(five_hour_used=5, weekly_used=15))
+
+    samples = get_usage_samples(
+        0.0,
+        4_102_444_800.0,
+        database_path=isolated_usage_history_path,
+    )
+    assert len(samples) == 1
+    assert samples[0].five_hour_remaining == 95
+    assert samples[0].weekly_remaining == 85
+
+
+def test_v2_header_refresh_preserves_thread_and_workflow_mode_contracts(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    _set_v2_usage_ready(window, runtime)
+
+    window._shell.header.refresh_button.click()
+    assert window._usage_feature.request_mode == "manual"
+    assert sum(key == "usage" for key, _path, _query in client.requests) == 1
+    client.result("usage", _v2_usage_payload())
+
+    window.workflow_button.click()
+    usage_requests_before_workflow_refresh = sum(
+        key == "usage" for key, _path, _query in client.requests
+    )
+    window._shell.header.refresh_button.click()
+
+    assert sum(key == "usage" for key, _path, _query in client.requests) == (
+        usage_requests_before_workflow_refresh
+    )
+
+
+def test_v2_usage_failure_keeps_last_good_stale_and_never_records_invalid_data(
+    isolated_usage_history_path: Path,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    _set_v2_usage_ready(window, runtime)
+    window._usage_feature.request_usage(force=True)
+    client.result("usage", _v2_usage_payload(five_hour_used=35, weekly_used=55))
+    window._open_usage_history_window()
+    history_window = window._usage_feature.history_window
+    assert history_window is not None
+
+    before = window._usage_feature.usage
+    before_samples = get_usage_samples(
+        0.0,
+        4_102_444_800.0,
+        database_path=isolated_usage_history_path,
+    )
+    window._usage_feature.request_usage(force=True)
+    client.result("usage", {"rateLimits": {"primary": {"windowDurationMins": 5}}})
+
+    after_samples = get_usage_samples(
+        0.0,
+        4_102_444_800.0,
+        database_path=isolated_usage_history_path,
+    )
+    assert window._usage_feature.usage == before
+    assert window._usage_feature.stale
+    assert "Stale" in window._shell.header.usage_status_label.text()
+    assert history_window.live_label.text() == "Stale"
+    assert "Updated " in history_window.updated_label.text()
+    assert len(after_samples) == len(before_samples)
+
+    window._usage_feature.request_usage(force=True)
+    window._usage_feature.invalidate_sequence()
+    requests_after_invalidation = list(client.requests)
+    assert client.aborted_groups[-1] == "usage"
+    client.result("usage", _v2_usage_payload(five_hour_used=0, weekly_used=0))
+    assert window._usage_feature.usage == before
+    assert client.requests == requests_after_invalidation
+    assert len(
+        get_usage_samples(
+            0.0,
+            4_102_444_800.0,
+            database_path=isolated_usage_history_path,
+        )
+    ) == len(before_samples)
+
+
+def test_v2_usage_exit_aborts_in_flight_request_and_ignores_late_reply(
+    isolated_usage_history_path: Path,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window._usage_feature.request_usage(force=True)
+
+    runtime._begin_exit()
+
+    assert runtime._exit_finished
+    assert "usage" in client.aborted_groups
+    assert not runtime.timers.usage_poll_timer.isActive()
+    client.result("usage", _v2_usage_payload(five_hour_used=0, weekly_used=0))
+    assert window._usage_feature.usage.five_hour is None
+    assert (
+        get_usage_samples(
+            0.0,
+            4_102_444_800.0,
+            database_path=isolated_usage_history_path,
+        )
+        == []
+    )
+
+
+def test_v2_turn_usage_snapshot_is_shared_by_stream_and_filtered_to_selected_thread(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_usage_history_path: Path,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    _set_v2_usage_ready(window, runtime)
+    runtime.timers.usage_initial_timer.stop()
+    window._on_thread_selected("thread-a")
+    window._history_timeline.entries = [
+        TimelineEntry("turn-a", "item-a", "message", "User", "hello", None, ())
+    ]
+    rendered: list[dict[str, object]] = []
+    original_set_timeline = window._history_pane.set_timeline
+
+    def capture_timeline(*args: object, **kwargs: object) -> None:
+        rendered.append(dict(kwargs))
+        original_set_timeline(*args, **kwargs)
+
+    monkeypatch.setattr(window._history_pane, "set_timeline", capture_timeline)
+    client.activity_received.emit(
+        window._history_stream._stream_generation,
+        {
+            "thread_id": "thread-a",
+            "turn_id": "turn-a",
+            "type": "turn_completed",
+            "status": "completed",
+        },
+    )
+    window._history_stream._schedule_turn_usage_snapshot("thread-b", "turn-b")
+    runtime.timers.turn_usage_snapshot_timer.stop()
+    window._on_turn_usage_snapshot_timeout()
+
+    assert window._usage_feature.request_mode == "turn_snapshot"
+    client.result("usage", _v2_usage_payload(five_hour_used=20, weekly_used=40))
+
+    assert window._usage_feature.usage_snapshots[("thread-a", "turn-a")] is not None
+    assert window._usage_feature.usage_snapshots[("thread-b", "turn-b")] is not None
+    assert window._usage_feature.usage.five_hour is None
+    assert rendered
+    snapshot_by_turn = rendered[-1]["turn_usage_snapshots"]
+    assert isinstance(snapshot_by_turn, Mapping)
+    assert "turn-a" in snapshot_by_turn
+    assert "turn-b" not in snapshot_by_turn
+    assert (
+        get_usage_samples(
+            0.0,
+            4_102_444_800.0,
+            database_path=isolated_usage_history_path,
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize("identity_change", ["generation", "token", "readiness"])
+def test_v2_usage_invalidation_discards_pending_turns_before_a_new_sequence(
+    v2_shell_factory,
+    identity_change: str,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    _set_v2_usage_ready(window, runtime)
+    runtime.timers.usage_initial_timer.stop()
+    window._usage_feature.schedule_turn_snapshot("thread-a", "old-turn")
+    window._on_turn_usage_snapshot_timeout()
+    assert window._usage_feature.request_mode == "turn_snapshot"
+
+    if identity_change == "generation":
+        runtime._bridge_generation += 1
+        window._usage_feature.synchronize_identity()
+    elif identity_change == "token":
+        runtime._control_token = "replacement-external-token"
+        window._usage_feature.synchronize_identity()
+    else:
+        runtime._bridge_ready = False
+        runtime._invalidate_usage_sequence()
+
+    assert client.aborted_groups[-1] == "usage"
+    assert not window._usage_feature._snapshots.pending_turns
+    assert not window._usage_feature._snapshots.request_turns
+    window._usage_feature.begin_sequence()
+    runtime.timers.usage_initial_timer.stop()
+    window._on_turn_usage_snapshot_timeout()
+    assert window._usage_feature.request_mode is None
+    client.result("usage", _v2_usage_payload())
+    assert window._usage_feature.usage_snapshots[("thread-a", "old-turn")] is None
+
+
+@pytest.mark.parametrize("accept_settings", [False, True])
+def test_v2_notification_settings_action_reuses_dialog_and_persists_only_on_accept(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+    accept_settings: bool,
+) -> None:
+    window, _client, _runtime, _probe, settings = v2_shell_factory()
+    settings.values.update(
+        {
+            "notifications/completion_mode": "inactive",
+            "notifications/approval_enabled": True,
+        }
+    )
+    settings_menu = next(
+        action.menu() for action in window._settings_menu.actions() if action.data() == "settings"
+    )
+    assert settings_menu is not None
+    notification_action = next(
+        action for action in settings_menu.actions() if action.text() == "Notification settings"
+    )
+
+    def finish_dialog(dialog: Any) -> int:
+        dialog.completion_mode.setCurrentIndex(dialog.completion_mode.findData("off"))
+        dialog.approval_enabled.setChecked(False)
+        if accept_settings:
+            dialog.accept()
+        else:
+            dialog.reject()
+        return int(dialog.result())
+
+    monkeypatch.setattr(
+        "codex_bridge.console.settings_view_binding.NotificationSettingsDialog.exec",
+        finish_dialog,
+    )
+    notification_action.trigger()
+
+    assert settings.values["notifications/completion_mode"] == (
+        "off" if accept_settings else "inactive"
+    )
+    assert settings.values["notifications/approval_enabled"] is (not accept_settings)
+
+
+@pytest.mark.parametrize("hide_by_close", [False, True])
+def test_v2_tray_hide_hides_auxiliary_windows_but_keeps_usage_and_auth_polling(
+    v2_shell_factory,
+    hide_by_close: bool,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _set_v2_usage_ready(window, runtime)
+    window._usage_feature.open_history_window()
+    window._runtime_feature.open_runtime_details()
+    window._settings_view_binding.show_status()
+    window._execution_details_dialog.show()
+    window.workflow_button.click()
+    assert runtime.timers.usage_poll_timer.isActive()
+    window.thread_button.click()
+    assert runtime.timers.usage_poll_timer.isActive()
+    window.workflow_button.click()
+    window._shell.workflow_navigation.run_history_button.click()
+    window._account_auth_controller._login_pending = True
+    window._account_auth_controller._poll_timer.start()
+    runtime.timers.usage_initial_timer.stop()
+
+    if hide_by_close:
+        window._tray_state.usable = True
+        window._tray_state.notified = True
+        closed = window.close()
+        assert not closed
+    else:
+        window._tray_controller.hide_console()
+
+    assert window.isHidden()
+    assert not window._workflow_feature._window_visible
+    assert not window._execution_details_dialog.isVisible()
+    assert window._runtime_feature.dialog is not None
+    assert not window._runtime_feature.dialog.isVisible()
+    assert not window._settings_view_binding._account_auth_view.status_dialog.isVisible()
+    assert window._usage_feature.history_window is not None
+    assert not window._usage_feature.history_window.isVisible()
+    assert runtime.timers.usage_poll_timer.isActive()
+    assert window._account_auth_controller._login_pending
+    assert window._account_auth_controller._poll_timer.isActive()
+
+    request_count = sum(key == "usage" for key, _path, _query in client.requests)
+    window.show()
+    _application().processEvents()
+    assert sum(key == "usage" for key, _path, _query in client.requests) == request_count
+
+
+def test_v2_cancelled_exit_without_usable_tray_keeps_parent_and_dialogs_visible(
+    v2_shell_factory,
+) -> None:
+    window, _client, runtime, _probe, settings = v2_shell_factory()
+    window.show()
+    window._runtime_feature.open_runtime_details()
+    dialog = window._runtime_feature.dialog
+    assert dialog is not None and dialog.isVisible()
+    callbacks = runtime._exit_callbacks
+    assert callbacks is not None
+    runtime._exit_callbacks = replace(callbacks, prepare_exit=lambda: False)
+
+    assert not window.close()
+
+    assert not runtime._closing
+    assert window.isVisible()
+    assert dialog.isVisible()
+    assert "console/v2/geometry" not in settings.values
+
+
+def test_v2_tray_actions_follow_snapshot_and_recheck_current_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    window, _client, runtime, _probe, _settings = v2_shell_factory()
+    labels = (
+        "Start Bridge",
+        "Stop Bridge",
+        "Restart Bridge",
+        "Start Tunnel",
+        "Stop Tunnel",
+        "Restart Tunnel",
+    )
+    actions = {label: QAction(label, window) for label in labels}
+    callbacks = dict(window._runtime_feature.tray_action_callbacks())
+    for label, action in actions.items():
+        action.triggered.connect(callbacks[label])
+    window._runtime_feature.bind_tray_actions(actions)
+
+    runtime._runtime_state = "external"
+    runtime._health_observed = True
+    runtime._status_observed = True
+    runtime._health_ok = True
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    runtime.publish_snapshot()
+    assert not actions["Start Bridge"].isEnabled()
+    assert not actions["Stop Bridge"].isEnabled()
+    assert not actions["Restart Bridge"].isEnabled()
+    callbacks["Stop Bridge"]()
+
+    transitions: list[str] = []
+    monkeypatch.setattr(runtime, "_bridge_control_allowed", lambda: False)
+    monkeypatch.setattr(
+        runtime,
+        "_begin_bridge_transition",
+        lambda action, *, tunnel_running: transitions.append(action),
+    )
+    callbacks["Stop Bridge"]()
+    assert transitions == []
+
+    monkeypatch.setattr(runtime, "_bridge_control_allowed", lambda: True)
+    callbacks["Restart Bridge"]()
+    assert transitions == ["restart"]
+
+    runtime._tunnel.action_state = TunnelActionState(True, True, True)
+    runtime._tunnel.controls_changed.emit(True, True, True)
+    assert actions["Start Tunnel"].isEnabled()
+    assert actions["Stop Tunnel"].isEnabled()
+    assert actions["Restart Tunnel"].isEnabled()
+    actions["Start Tunnel"].trigger()
+    assert runtime._tunnel.started == 1
+
+    runtime._bridge_transition = True
+    runtime.publish_snapshot()
+    assert not actions["Start Tunnel"].isEnabled()
+    actions["Stop Tunnel"].trigger()
+    assert runtime._tunnel.stopped == 0
+
+
 def test_v2_window_state_save_exception_does_not_block_runtime_quit(
     caplog: pytest.LogCaptureFixture,
     v2_shell_factory,
@@ -703,10 +1161,12 @@ def test_v2_narrow_header_keeps_primary_controls_available_in_english_and_japane
             window.workflow_button,
             window.new_action_button,
             window.connection_status_label,
+            window._shell.header.usage_status_label,
             window._refresh_button,
             window._settings_button,
         )
         assert all(control.isVisible() and control.width() > 0 for control in controls)
+        assert window._shell.header.usage_status_label.text()
         assert window.new_action_button.isEnabled()
         assert window.connection_status_label.text() == (
             "● Checking" if language == "en" else "● 確認中"
@@ -6187,7 +6647,7 @@ def test_v2_status_header_and_menu_reuse_one_runtime_dialog_and_refresh_only_run
     assert client.workflow_definition_calls == []
 
 
-def test_v2_common_menu_disables_later_ui6_actions_and_keeps_existing_controls_enabled(
+def test_v2_common_menu_enables_usage_and_keeps_later_ui6_actions_disabled(
     v2_shell_factory,
 ) -> None:
     window, _client, _runtime, _probe, _settings = v2_shell_factory()
@@ -6199,11 +6659,11 @@ def test_v2_common_menu_disables_later_ui6_actions_and_keeps_existing_controls_e
 
     assert actions["runtime"].isEnabled()
     assert actions["account"].isEnabled()
-    assert not actions["usage"].isEnabled()
+    assert actions["usage"].isEnabled()
     assert actions["settings"].isEnabled()
     assert not actions["diagnostics"].isEnabled()
     assert not actions["codex-update"].isEnabled()
-    for name in ("usage", "diagnostics", "codex-update"):
+    for name in ("diagnostics", "codex-update"):
         assert actions[name].toolTip()
 
     menu_actions = [
@@ -6234,6 +6694,7 @@ def test_v2_common_menu_disables_later_ui6_actions_and_keeps_existing_controls_e
         action.menu() is not None and "Appearance" in action.text()
         for action in settings_menu.actions()
     )
+    assert any(action.text() == "Notification settings" for action in settings_menu.actions())
     developer_menu = next(
         action.menu()
         for action in settings_menu.actions()

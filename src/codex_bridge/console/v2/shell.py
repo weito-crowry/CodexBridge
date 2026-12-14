@@ -26,6 +26,7 @@ from ..composer_widget import ComposerWidget
 from ..config import ConsoleConfig
 from ..i18n import tr
 from ..thread_list_pane import ThreadListPane
+from ..usage_shortcut_label import UsageShortcutLabel
 from ..widgets import HistoryPane
 from .pending_approval import ExecutionDetailsDialog, PendingApprovalWidget
 
@@ -87,9 +88,9 @@ class V2Header(QWidget):
         self.page_group.idClicked.connect(self.mode_selected.emit)
 
         self.right_header = QWidget(self)
-        right_layout = QHBoxLayout(self.right_header)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(6)
+        self.right_header_layout = QHBoxLayout(self.right_header)
+        self.right_header_layout.setContentsMargins(0, 0, 0, 0)
+        self.right_header_layout.setSpacing(6)
         self.new_action_button = QPushButton(self.right_header)
         self.new_action_button.setEnabled(False)
         self.connection_status_label = QToolButton(self.right_header)
@@ -100,15 +101,23 @@ class V2Header(QWidget):
         self.connection_status_label.setAccessibleName(tr("Connection status and runtime controls"))
         self.connection_status_label.setMinimumWidth(70)
         self.connection_status_label.setToolTip(tr("Open runtime status details"))
+        self.usage_status_label = UsageShortcutLabel(
+            tr("Codex Usage  unavailable"), self.right_header
+        )
+        self.usage_status_label.setObjectName("v2UsageStatus")
+        self.usage_detail_label = QLabel(self)
+        self.usage_detail_label.setObjectName("v2UsageDetail")
+        self.usage_detail_label.hide()
         self.refresh_button = QPushButton(tr("Refresh"), self.right_header)
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
         self.settings_button = QToolButton(self.right_header)
         self.settings_button.setText(tr("Settings"))
         self.settings_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        right_layout.addWidget(self.new_action_button)
-        right_layout.addWidget(self.connection_status_label, 1)
-        right_layout.addWidget(self.refresh_button)
-        right_layout.addWidget(self.settings_button)
+        self.right_header_layout.addWidget(self.new_action_button)
+        self.right_header_layout.addWidget(self.connection_status_label, 1)
+        self.right_header_layout.addWidget(self.usage_status_label)
+        self.right_header_layout.addWidget(self.refresh_button)
+        self.right_header_layout.addWidget(self.settings_button)
         self.new_action_button.clicked.connect(self.new_action_requested.emit)
 
         self.layout_grid.addWidget(brand_group, 0, 0)
@@ -146,7 +155,10 @@ class V2Header(QWidget):
         self.new_action_button.setAccessibleName(mode)
 
     def layout_for_width(self, width: int) -> None:
+        right_layout = self.right_header_layout
         if width < 760:
+            self.layout_grid.setVerticalSpacing(4)
+            right_layout.removeWidget(self.usage_status_label)
             self.layout_grid.addWidget(
                 self.right_header,
                 1,
@@ -155,7 +167,18 @@ class V2Header(QWidget):
                 3,
                 Qt.AlignmentFlag.AlignRight,
             )
+            self.layout_grid.addWidget(
+                self.usage_status_label,
+                2,
+                0,
+                1,
+                3,
+                Qt.AlignmentFlag.AlignRight,
+            )
         else:
+            self.layout_grid.setVerticalSpacing(6)
+            self.layout_grid.removeWidget(self.usage_status_label)
+            right_layout.insertWidget(2, self.usage_status_label)
             self.layout_grid.addWidget(self.right_header, 0, 2, Qt.AlignmentFlag.AlignRight)
 
 

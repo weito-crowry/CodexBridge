@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
@@ -283,6 +284,7 @@ class V2RuntimeFeature:
         self._set_bottom_status = set_bottom_status
         self._snapshot = runtime.snapshot()
         self._dialog: RuntimeDetailsDialog | None = None
+        self._tray_actions: dict[str, QAction] | None = None
         self.settings_menu: QMenu | None = None
         self.settings_detail_menu: QMenu | None = None
         self.screen_version_menu: QMenu | None = None
@@ -307,14 +309,15 @@ class V2RuntimeFeature:
         show_save_error: Callable[[], None],
         begin_exit: Callable[[], None],
         open_account: Callable[[], None],
+        open_usage: Callable[[], None],
         populate_settings_menu: Callable[[QMenu], None],
     ) -> None:
         menu = QMenu(self._parent)
         menu.setObjectName("v2CommonMenu")
         self._add_menu_action(menu, "runtime", "Status and runtime management", True)
         self._add_menu_action(menu, "account", "Codex account", True, open_account)
+        self._add_menu_action(menu, "usage", "Usage and history", True, open_usage)
         for action_id, title in (
-            ("usage", "Usage and history"),
             ("diagnostics", "Diagnostics"),
             ("codex-update", "Codex update"),
         ):
@@ -381,6 +384,40 @@ class V2RuntimeFeature:
         self._status_button.setToolTip(_runtime_tooltip(snapshot))
         if self._dialog is not None:
             self._dialog.apply_snapshot(snapshot, self._config)
+        self._sync_tray_actions(snapshot)
+
+    def tray_action_callbacks(self) -> tuple[tuple[str, Callable[[], None]], ...]:
+        return (
+            ("Start Bridge", self._start_bridge),
+            ("Stop Bridge", lambda: self._transition_bridge("stop")),
+            ("Restart Bridge", lambda: self._transition_bridge("restart")),
+            ("Start Tunnel", lambda: self._operate_tunnel("start")),
+            ("Stop Tunnel", lambda: self._operate_tunnel("stop")),
+            ("Restart Tunnel", lambda: self._operate_tunnel("restart")),
+        )
+
+    def bind_tray_actions(self, actions: dict[str, QAction]) -> None:
+        self._tray_actions = actions
+        self._sync_tray_actions(self._snapshot)
+
+    def _sync_tray_actions(self, snapshot: RuntimeUiSnapshot) -> None:
+        actions = getattr(self, "_tray_actions", None)
+        if actions is None:
+            return
+        closing = snapshot.closing
+        tunnel_available = not snapshot.bridge_transition and not closing
+        enabled = {
+            "Start Bridge": snapshot.start_available and not closing,
+            "Stop Bridge": snapshot.control_available and not closing,
+            "Restart Bridge": snapshot.control_available and not closing,
+            "Start Tunnel": tunnel_available and snapshot.tunnel_actions.start_enabled,
+            "Stop Tunnel": tunnel_available and snapshot.tunnel_actions.stop_enabled,
+            "Restart Tunnel": tunnel_available and snapshot.tunnel_actions.restart_enabled,
+        }
+        for label, state in enabled.items():
+            action = actions.get(label)
+            if action is not None:
+                action.setEnabled(state)
 
     def open_runtime_details(self) -> None:
         if self._dialog is None:
