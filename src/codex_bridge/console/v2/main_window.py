@@ -1340,6 +1340,7 @@ class MainWindow(QMainWindow):
         return runtime._bridge_generation, id(token) if isinstance(token, str) else None
 
     def _on_auth_connection_changed(self, connected: bool) -> None:
+        connected = connected and not self._runtime_controller._closing
         self._account_auth_controller.on_connection_changed(
             connected,
             connection_identity=self._account_auth_token_identity(),

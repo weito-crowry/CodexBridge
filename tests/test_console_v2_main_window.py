@@ -6343,6 +6343,113 @@ def test_v2_account_status_replacement_and_failure_do_not_change_bridge_readines
     assert client.control_json_posts == []
 
 
+@pytest.mark.parametrize("hide_account_dialog", [False, True])
+def test_v2_auth_stays_closed_after_exit_notifications_with_ready_snapshot(
+    v2_shell_factory,
+    hide_account_dialog: bool,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory(
+        quit_application=lambda: None,
+    )
+    window.show()
+    runtime._runtime_state = "external"
+    runtime._health_observed = True
+    runtime._status_observed = True
+    runtime._health_ok = True
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    runtime._view_callbacks.auth_connection_changed(True)
+    status_key = next(
+        key for key, path, _query in client.requests if path == "/ui-api/account/auth"
+    )
+    window._settings_view_binding.show_status()
+    assert window._account_auth_controller._poll_timer.isActive()
+    if hide_account_dialog:
+        window.account_auth_dialog.hide()
+
+    callbacks = runtime._exit_callbacks
+    assert callbacks is not None
+    runtime.bind_exit_callbacks(replace(callbacks, prepare_exit=lambda: True))
+    runtime._begin_exit()
+
+    assert runtime._closing
+    assert runtime._exit_finished
+    assert runtime._bridge_ready and runtime._app_server_ready
+    assert not window._account_auth_controller._poll_timer.isActive()
+    reads_before = sum(path == "/ui-api/account/auth" for _key, path, _query in client.requests)
+    auth_posts_before = sum(
+        path.startswith("/ui-api/control/account/auth/")
+        for path, _payload, _token, _key in client.control_json_posts
+    )
+    assert auth_posts_before == 0
+
+    runtime.publish_snapshot()
+    assert (
+        sum(path == "/ui-api/account/auth" for _key, path, _query in client.requests)
+        == reads_before
+    )
+    runtime._tunnel.state_changed.emit("ready")
+    runtime._view_callbacks.auth_connection_changed(True)
+    runtime._view_callbacks.refresh_auth_controls()
+
+    assert (
+        sum(path == "/ui-api/account/auth" for _key, path, _query in client.requests)
+        == reads_before
+    )
+    assert (
+        sum(
+            path.startswith("/ui-api/control/account/auth/")
+            for path, _payload, _token, _key in client.control_json_posts
+        )
+        == auth_posts_before
+    )
+    assert not window._account_auth_controller._connected
+    assert not window._account_auth_controller._poll_timer.isActive()
+
+    status_text_before_late_reply = window.account_auth_panel.status_label.text()
+    client.result(
+        status_key,
+        {"state": "signed_in", "account_type": "chatgpt", "plan_type": "plus"},
+    )
+    assert window._account_auth_controller._last_status is None
+    assert window.account_auth_panel.status_label.text() == status_text_before_late_reply
+
+
+def test_v2_prepare_exit_cancel_preserves_open_account_status_and_poll(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    runtime._runtime_state = "external"
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    runtime._view_callbacks.auth_connection_changed(True)
+    status_key = next(
+        key for key, path, _query in client.requests if path == "/ui-api/account/auth"
+    )
+    window._settings_view_binding.show_status()
+    controller = window._account_auth_controller
+    assert controller._poll_timer.isActive()
+    assert status_key in controller._requests
+
+    callbacks = runtime._exit_callbacks
+    assert callbacks is not None
+    runtime.bind_exit_callbacks(replace(callbacks, prepare_exit=lambda: False))
+    runtime._begin_exit()
+
+    assert not runtime._closing
+    assert not runtime._exit_finished
+    assert controller._connected
+    assert controller._poll_timer.isActive()
+    assert status_key in controller._requests
+    client.result(
+        status_key,
+        {"state": "signed_in", "account_type": "chatgpt", "plan_type": "plus"},
+    )
+    assert controller._last_status is not None
+    assert controller._last_status["state"] == "signed_in"
+
+
 def test_v2_managed_device_login_keeps_secret_local_and_polls_after_tray_hide(
     monkeypatch: pytest.MonkeyPatch,
     v2_shell_factory,
