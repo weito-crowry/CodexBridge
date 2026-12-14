@@ -44,6 +44,7 @@ from .account_auth_controller import (
     AccountAuthPorts,
     AccountAuthPresentation,
 )
+from .account_auth_widget import AccountAuthPanel
 from .api_client import ApiClient
 from .api_error_presentation import format_api_error
 from .api_result_dispatcher import ApiResultDispatcher
@@ -82,6 +83,7 @@ from .common.runtime import (
     RuntimeSessionAlias,
     RuntimeTimerAlias,
     RuntimeViewCallbacks,
+    can_display_control_token,
 )
 from .common.runtime_binding import RuntimeBinding, bind_runtime_services
 from .common.thread_list_activity import (
@@ -237,6 +239,7 @@ class MainWindow(QMainWindow):
     status_refresh_button: QPushButton
     status_close_button: QPushButton
     account_auth_status_label: QLabel
+    account_auth_panel: AccountAuthPanel
     account_auth_login_button: QPushButton
     account_auth_device_button: QPushButton
     account_auth_cancel_button: QPushButton
@@ -985,16 +988,14 @@ class MainWindow(QMainWindow):
         self._settings_view_binding.show_notification_settings()
 
     def _can_display_control_token(self) -> bool:
-        token = self._control_token
-        return (
-            not self._closing
-            and self._runtime_state == "console_started"
-            and self._bridge_ready
-            and self._app_server_ready
-            and not self._bridge_transition
-            and self._detached_launch_started
-            and isinstance(token, str)
-            and bool(token.strip())
+        return can_display_control_token(
+            runtime_state=self._runtime_state,
+            bridge_ready=self._bridge_ready,
+            app_server_ready=self._app_server_ready,
+            managed_launch=self._detached_launch_started,
+            token=self._control_token,
+            transitioning=self._bridge_transition,
+            closing=self._closing,
         )
 
     def _is_control_token_current(self, token: str) -> bool:

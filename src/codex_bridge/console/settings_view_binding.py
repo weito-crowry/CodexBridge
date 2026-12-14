@@ -27,6 +27,8 @@ from .i18n import install_language_menu, tr
 from .notification_controller import NotificationSettingsDialog
 from .settings_actions import SettingsActionController
 
+_NO_TOKEN_IDENTITY = object()
+
 
 @dataclass(frozen=True)
 class AccountAuthView:
@@ -44,7 +46,7 @@ class SettingsViewBinding:
     def __init__(
         self,
         parent: QWidget,
-        menu: QMenu,
+        menu: QMenu | None,
         appearance_settings: Any,
         appearance_menu: QMenu,
         ui_version: UIVersion,
@@ -56,6 +58,7 @@ class SettingsViewBinding:
         can_display_control_token: Callable[[], bool],
         control_token: Callable[[], object],
         request_restart: Callable[[tuple[str, ...]], None],
+        control_token_identity: Callable[[], object] | None = None,
     ) -> None:
         self._parent = parent
         self.menu = menu
@@ -69,10 +72,12 @@ class SettingsViewBinding:
         self._can_display_control_token = can_display_control_token
         self._control_token = control_token
         self._request_restart = request_restart
+        self._control_token_identity = control_token_identity
         self._account_auth_controller: AccountAuthController | None = None
         self.actions: dict[str, Any] = {}
         self.apply_pending_action: Any | None = None
         self.control_token_dialog: ControlTokenDialog | None = None
+        self._control_token_dialog_identity: object | None = None
 
     def bind_account_auth_controller(self, controller: AccountAuthController) -> None:
         self._account_auth_controller = controller
@@ -86,10 +91,12 @@ class SettingsViewBinding:
     def show_status(self) -> None:
         controller = self._require_account_auth_controller()
         dialog = self._account_auth_view.status_dialog
+        was_visible = dialog.isVisible()
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
-        controller.on_status_opened()
+        if not was_visible:
+            controller.on_status_opened()
 
     def render_account_auth(self, presentation: AccountAuthPresentation) -> None:
         view = self._account_auth_view
@@ -112,52 +119,10 @@ class SettingsViewBinding:
                 action.setEnabled(presentation.login_enabled)
 
     def install_menu(self) -> None:
-        controller = self._require_account_auth_controller()
-        pending = self.apply_pending_action
-        pending_enabled = pending.isEnabled() if pending is not None else False
-        self.menu.clear()
-        self.actions = {
-            "Open settings file": self.menu.addAction(
-                tr("Open settings file"), self.open_settings_file
-            ),
-            "Reload settings": self.menu.addAction(
-                tr("Reload settings"), self.reload_configuration
-            ),
-            "Open settings folder": self.menu.addAction(
-                tr("Open settings folder"), self.open_settings_folder
-            ),
-        }
-        install_language_menu(self.menu, self._appearance_settings)
-        self.menu.addSeparator()
-        appearance_menu_item = self.menu.addMenu(tr("Appearance"))
-        appearance_menu_item.addActions(self._appearance_menu.actions())
-        self.menu.addSeparator()
-        self.apply_pending_action = self.menu.addAction(
-            tr("Restart Console to apply pending settings…"), self.apply_pending_configuration
-        )
-        self.apply_pending_action.setEnabled(pending_enabled)
-        install_ui_version_menu(
-            self.menu,
-            self._appearance_settings,
-            current_version=self._ui_version,
-            ask_restart=self.confirm_ui_version_restart,
-            request_restart=self.request_ui_version_restart,
-            show_save_error=self.show_ui_version_save_error,
-        )
-        self.menu.addAction(tr("Notification settings"), self.show_notification_settings)
-        account_menu = self.menu.addMenu(tr("Codex account"))
-        self.actions["Sign in / Re-sign in"] = account_menu.addAction(
-            tr("Sign in / Re-sign in"), controller.start_chatgpt_login
-        )
-        self.actions["Sign in with device code"] = account_menu.addAction(
-            tr("Sign in with device code"), controller.start_device_code_login
-        )
-        developer_menu = self.menu.addMenu(tr("Developer"))
-        self.actions["Control API token…"] = developer_menu.addAction(
-            tr("Control API token…"), self.show_control_token_dialog
-        )
-        developer_menu.aboutToShow.connect(self.update_control_token_action)
-        self.update_control_token_action()
+        SettingsMenuBinding(self).install_v1_menu()
+
+    def populate_v2_settings_menu(self, menu: QMenu) -> None:
+        SettingsMenuBinding(self).populate_v2_settings_menu(menu)
 
     def active_config_path(self) -> Path | None:
         return self._settings_controller.active_config_path()
@@ -294,28 +259,70 @@ class SettingsViewBinding:
         dialog = NotificationSettingsDialog(self._appearance_settings, self._parent)
         dialog.exec()
 
-    def control_token_is_current(self, token: str) -> bool:
-        return self._can_display_control_token() and self._control_token() == token
+    def control_token_is_current(self, token: str, identity: object = _NO_TOKEN_IDENTITY) -> bool:
+        if not self._can_display_control_token() or self._control_token() != token:
+            return False
+        if identity is _NO_TOKEN_IDENTITY or self._control_token_identity is None:
+            return True
+        return identity == self._control_token_identity()
 
     def update_control_token_action(self) -> None:
         action = self.actions.get("Control API token…")
         if action is not None:
             action.setEnabled(self._can_display_control_token())
 
+    def refresh_auth_controls(self) -> None:
+        self.update_control_token_action()
+        dialog = self.control_token_dialog
+        if dialog is None:
+            return
+        identity_changed = (
+            self._control_token_identity is not None
+            and self._control_token_dialog_identity != self._control_token_identity()
+        )
+        if identity_changed or not self._can_display_control_token():
+            dialog.close()
+
+    def hide_for_tray(self) -> None:
+        self._account_auth_view.status_dialog.hide()
+        dialog = self.control_token_dialog
+        if dialog is not None:
+            dialog.hide()
+
+    def close_for_exit(self) -> None:
+        self._account_auth_view.status_dialog.close()
+        dialog = self.control_token_dialog
+        if dialog is not None:
+            dialog.close()
+
     def show_control_token_dialog(self) -> None:
         if not self._can_display_control_token():
             self.update_control_token_action()
             return
+        identity = (
+            self._control_token_identity() if self._control_token_identity is not None else None
+        )
         active_dialog = self.control_token_dialog
         if active_dialog is not None and active_dialog.isVisible():
-            active_dialog.raise_()
-            active_dialog.activateWindow()
-            return
+            if self._control_token_dialog_identity == identity:
+                active_dialog.raise_()
+                active_dialog.activateWindow()
+                return
+            active_dialog.close()
         token = self._control_token()
         if not isinstance(token, str):
             return
-        dialog = ControlTokenDialog(token, self.control_token_is_current, self._parent)
+
+        def is_token_current(candidate: str, expected: object = identity) -> bool:
+            return self.control_token_is_current(candidate, expected)
+
+        dialog = ControlTokenDialog(
+            token,
+            is_token_current,
+            self._parent,
+        )
         self.control_token_dialog = dialog
+        self._control_token_dialog_identity = identity
         dialog.finished.connect(
             lambda _result, finished_dialog=dialog: self.forget_control_token_dialog(
                 finished_dialog
@@ -326,9 +333,94 @@ class SettingsViewBinding:
     def forget_control_token_dialog(self, dialog: ControlTokenDialog) -> None:
         if self.control_token_dialog is dialog:
             self.control_token_dialog = None
+            self._control_token_dialog_identity = None
 
     def _require_account_auth_controller(self) -> AccountAuthController:
         controller = self._account_auth_controller
         if controller is None:
             raise RuntimeError("AccountAuthController has not been bound")
         return controller
+
+
+class SettingsMenuBinding:
+    """Compose version-specific menus over the shared settings and account ports."""
+
+    def __init__(self, view: SettingsViewBinding) -> None:
+        self._view = view
+
+    def install_v1_menu(self) -> None:
+        view = self._view
+        menu = view.menu
+        if menu is None:
+            raise RuntimeError("V1 settings menu is unavailable")
+        controller = view._require_account_auth_controller()
+        pending = view.apply_pending_action
+        pending_enabled = pending.isEnabled() if pending is not None else False
+        menu.clear()
+        view.actions = {
+            "Open settings file": menu.addAction(tr("Open settings file"), view.open_settings_file),
+            "Reload settings": menu.addAction(tr("Reload settings"), view.reload_configuration),
+            "Open settings folder": menu.addAction(
+                tr("Open settings folder"), view.open_settings_folder
+            ),
+        }
+        install_language_menu(menu, view._appearance_settings)
+        menu.addSeparator()
+        appearance_menu_item = menu.addMenu(tr("Appearance"))
+        appearance_menu_item.addActions(view._appearance_menu.actions())
+        menu.addSeparator()
+        view.apply_pending_action = menu.addAction(
+            tr("Restart Console to apply pending settings…"), view.apply_pending_configuration
+        )
+        view.apply_pending_action.setEnabled(pending_enabled)
+        install_ui_version_menu(
+            menu,
+            view._appearance_settings,
+            current_version=view._ui_version,
+            ask_restart=view.confirm_ui_version_restart,
+            request_restart=view.request_ui_version_restart,
+            show_save_error=view.show_ui_version_save_error,
+        )
+        menu.addAction(tr("Notification settings"), view.show_notification_settings)
+        account_menu = menu.addMenu(tr("Codex account"))
+        view.actions["Sign in / Re-sign in"] = account_menu.addAction(
+            tr("Sign in / Re-sign in"), controller.start_chatgpt_login
+        )
+        view.actions["Sign in with device code"] = account_menu.addAction(
+            tr("Sign in with device code"), controller.start_device_code_login
+        )
+        developer_menu = menu.addMenu(tr("Developer"))
+        view.actions["Control API token…"] = developer_menu.addAction(
+            tr("Control API token…"), view.show_control_token_dialog
+        )
+        developer_menu.aboutToShow.connect(view.update_control_token_action)
+        view.update_control_token_action()
+
+    def populate_v2_settings_menu(self, menu: QMenu) -> None:
+        view = self._view
+        view.actions = {
+            "Open settings file": menu.addAction(tr("Open settings file"), view.open_settings_file),
+            "Open settings folder": menu.addAction(
+                tr("Open settings folder"), view.open_settings_folder
+            ),
+            "Reload settings": menu.addAction(tr("Reload settings"), view.reload_configuration),
+        }
+        view.actions["Open settings file"].setData("open-settings-file")
+        view.actions["Open settings folder"].setData("open-settings-folder")
+        view.actions["Reload settings"].setData("reload-settings")
+        menu.addSeparator()
+        view.apply_pending_action = menu.addAction(
+            tr("Restart Console to apply pending settings…"), view.apply_pending_configuration
+        )
+        view.apply_pending_action.setData("apply-settings")
+        view.apply_pending_action.setEnabled(
+            view._settings_controller.state.pending_config is not None
+        )
+        menu.addSeparator()
+        developer_menu = menu.addMenu(tr("Developer"))
+        view.actions["Control API token…"] = developer_menu.addAction(
+            tr("Control API token…"), view.show_control_token_dialog
+        )
+        view.actions["Control API token…"].setData("control-token")
+        developer_menu.aboutToShow.connect(view.update_control_token_action)
+        view.update_control_token_action()

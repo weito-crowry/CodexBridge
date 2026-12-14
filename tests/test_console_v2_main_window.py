@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QSettings, Qt, QTimer
-from PySide6.QtGui import QInputMethodEvent
+from PySide6.QtGui import QDesktopServices, QInputMethodEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -6198,12 +6198,12 @@ def test_v2_common_menu_disables_later_ui6_actions_and_keeps_existing_controls_e
     }
 
     assert actions["runtime"].isEnabled()
-    assert not actions["account"].isEnabled()
+    assert actions["account"].isEnabled()
     assert not actions["usage"].isEnabled()
-    assert not actions["settings"].isEnabled()
+    assert actions["settings"].isEnabled()
     assert not actions["diagnostics"].isEnabled()
     assert not actions["codex-update"].isEnabled()
-    for name in ("account", "usage", "settings", "diagnostics", "codex-update"):
+    for name in ("usage", "diagnostics", "codex-update"):
         assert actions[name].toolTip()
 
     menu_actions = [
@@ -6211,13 +6211,456 @@ def test_v2_common_menu_disables_later_ui6_actions_and_keeps_existing_controls_e
     ]
     enabled_titles = {action.text() for action in menu_actions if action.isEnabled()}
     assert "Exit" in enabled_titles
-    assert any(action.menu() is not None and "Language" in action.text() for action in menu_actions)
+    settings_menu = actions["settings"].menu()
+    assert settings_menu is not None
+    settings_actions = {
+        str(action.data()): action
+        for action in settings_menu.actions()
+        if action.data() is not None
+    }
+    assert {"open-settings-file", "open-settings-folder", "reload-settings", "apply-settings"} <= (
+        set(settings_actions)
+    )
+    assert not settings_actions["apply-settings"].isEnabled()
     assert any(
-        action.menu() is not None and "Screen version" in action.text() for action in menu_actions
+        action.menu() is not None and "Language" in action.text()
+        for action in settings_menu.actions()
     )
     assert any(
-        action.menu() is not None and "Appearance" in action.text() for action in menu_actions
+        action.menu() is not None and "Screen version" in action.text()
+        for action in settings_menu.actions()
     )
+    assert any(
+        action.menu() is not None and "Appearance" in action.text()
+        for action in settings_menu.actions()
+    )
+    developer_menu = next(
+        action.menu()
+        for action in settings_menu.actions()
+        if action.menu() is not None and action.text() == "Developer"
+    )
+    token_action = next(
+        action for action in developer_menu.actions() if action.data() == "control-token"
+    )
+    assert not token_action.isEnabled()
+
+
+def test_v2_account_menu_and_runtime_details_reuse_readonly_account_dialog(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    runtime._runtime_state = "external"
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    runtime._control_token = "external-token"
+    runtime._view_callbacks.auth_connection_changed(True)
+    header_before = window.connection_status_label.text()
+
+    status_requests = [
+        (key, path) for key, path, _query in client.requests if path == "/ui-api/account/auth"
+    ]
+    assert len(status_requests) == 1
+    status_key, _ = status_requests[0]
+    assert client.control_json_posts == []
+
+    account_action = next(
+        action for action in window._settings_menu.actions() if action.data() == "account"
+    )
+    account_action.trigger()
+    dialog = window.account_auth_view.status_dialog
+    assert dialog.isVisible()
+    assert not dialog.isModal()
+    request_count = len(status_requests)
+    account_action.trigger()
+    assert (
+        len([path for _key, path, _query in client.requests if path == "/ui-api/account/auth"])
+        == request_count
+    )
+
+    client.result(
+        status_key,
+        {
+            "state": "signed_in",
+            "account_type": "chatgpt",
+            "plan_type": "plus",
+            "email": "PRIVATE-EMAIL",
+            "user_id": "PRIVATE-USER",
+        },
+    )
+    assert "Account recognized" in window.account_auth_panel.status_label.text()
+    assert "plus" in window.account_auth_panel.status_label.text()
+    assert "PRIVATE" not in window.account_auth_panel.status_label.text()
+    assert window.connection_status_label.text() == header_before
+    assert not window.account_auth_panel.login_button.isEnabled()
+    assert not window.account_auth_panel.device_button.isEnabled()
+
+    window._runtime_feature.open_runtime_details()
+    runtime_dialog = window._runtime_feature.dialog
+    assert runtime_dialog is not None
+    runtime_dialog.account_button.click()
+    assert window.account_auth_view.status_dialog is dialog
+    assert dialog.isVisible()
+
+    dialog.close()
+    _application().processEvents()
+    assert not window._account_auth_controller._poll_timer.isActive()
+
+
+def test_v2_account_status_replacement_and_failure_do_not_change_bridge_readiness(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    runtime._runtime_state = "external"
+    runtime._health_observed = True
+    runtime._status_observed = True
+    runtime._health_ok = True
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    runtime._control_token = "external-token"
+    runtime.publish_snapshot()
+    header_before = window.connection_status_label.text()
+
+    status_keys = [key for key, path, _query in client.requests if path == "/ui-api/account/auth"]
+    assert len(status_keys) == 1
+    old_key = status_keys[0]
+    runtime._bridge_generation += 1
+    runtime.publish_snapshot()
+    status_keys = [key for key, path, _query in client.requests if path == "/ui-api/account/auth"]
+    assert len(status_keys) == 2
+    assert status_keys[-1] != old_key
+
+    client.result(
+        old_key,
+        {"state": "signed_in", "account_type": "chatgpt", "plan_type": "plus"},
+    )
+    assert "status unavailable" in window.account_auth_panel.status_label.text()
+    assert window.connection_status_label.text() == header_before
+
+    client.failure(status_keys[-1], "account endpoint unavailable")
+    assert "status unavailable" in window.account_auth_panel.status_label.text()
+    assert window.connection_status_label.text() == header_before
+    assert client.control_json_posts == []
+
+
+def test_v2_managed_device_login_keeps_secret_local_and_polls_after_tray_hide(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    browser_urls: list[str] = []
+
+    def fake_browser_opener(url) -> bool:
+        browser_urls.append(url.toString())
+        return False
+
+    monkeypatch.setattr(QDesktopServices, "openUrl", fake_browser_opener)
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    assert window._account_auth_controller._browser_opener is fake_browser_opener
+    _enable_v2_composer_control(window, client, runtime, monkeypatch)
+    runtime._runtime_state = "console_started"
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    runtime._refresh_auth_controls()
+
+    refresh = next(
+        row for row in client.control_json_posts if row[0] == "/ui-api/control/account/auth/refresh"
+    )
+    client.control_json_result(
+        refresh[3],
+        {
+            "state": "login_required",
+            "revision": 1,
+            "login_revision": 0,
+            "login_state": "idle",
+            "login_result": "none",
+        },
+    )
+    account_action = next(
+        action for action in window._settings_menu.actions() if action.data() == "account"
+    )
+    account_action.trigger()
+    status_key = next(
+        key for key, path, _query in client.requests if path == "/ui-api/account/auth"
+    )
+    client.result(
+        status_key,
+        {
+            "state": "login_required",
+            "revision": 1,
+            "login_revision": 0,
+            "login_state": "idle",
+            "login_result": "none",
+        },
+    )
+
+    window.account_auth_panel.device_button.click()
+    start = next(
+        row
+        for row in client.control_json_posts
+        if row[0] == "/ui-api/control/account/auth/login/start"
+    )
+    assert start[1] == {"flow_type": "chatgptDeviceCode"}
+    assert start[2] == "private-test-token"
+    client.control_json_result(
+        start[3],
+        {
+            "login_id": "PRIVATE-LOGIN-ID",
+            "flow_type": "chatgptDeviceCode",
+            "login_revision": 1,
+            "revision": 2,
+            "state": "login_required",
+            "login_state": "waiting",
+            "login_result": "none",
+            "auth_warning": "none",
+            "verification_url": "https://auth.openai.com/codex/device",
+            "user_code": "PRIVATE-DEVICE-CODE",
+        },
+    )
+
+    assert browser_urls == ["https://auth.openai.com/codex/device"]
+    secret_dialog = window._account_auth_controller._secret_dialogs[-1]
+    assert "PRIVATE-DEVICE-CODE" in secret_dialog.text()
+    assert "PRIVATE-DEVICE-CODE" not in window.account_auth_panel.status_label.text()
+    assert "private-test-token" not in window.account_auth_panel.status_label.text()
+    assert window._account_auth_controller._login_pending
+    assert window._account_auth_controller._poll_timer.isActive()
+    post_start_status_key = [
+        key for key, path, _query in client.requests if path == "/ui-api/account/auth"
+    ][-1]
+    client.result(
+        post_start_status_key,
+        {
+            "state": "login_required",
+            "revision": 2,
+            "login_revision": 1,
+            "login_state": "waiting",
+            "login_result": "none",
+        },
+    )
+
+    window.show()
+    window._tray_state.usable = True
+    assert window.close() is False
+    assert not window.account_auth_dialog.isVisible()
+    assert window._account_auth_controller._login_pending
+    assert window._account_auth_controller._poll_timer.isActive()
+    before_poll = len(
+        [path for _key, path, _query in client.requests if path == "/ui-api/account/auth"]
+    )
+    window._account_auth_controller._poll_timer.timeout.emit()
+    after_poll = len(
+        [path for _key, path, _query in client.requests if path == "/ui-api/account/auth"]
+    )
+    assert after_poll == before_poll + 1
+
+    window.account_auth_panel.cancel_button.click()
+    cancel = next(
+        row
+        for row in client.control_json_posts
+        if row[0] == "/ui-api/control/account/auth/login/cancel"
+    )
+    assert cancel[1] == {"login_revision": 1, "login_id": "PRIVATE-LOGIN-ID"}
+    assert cancel[2] == "private-test-token"
+
+
+def test_v2_chatgpt_oauth_url_is_passed_to_fake_opener_only(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    browser_urls: list[str] = []
+
+    def fake_browser_opener(url) -> bool:
+        browser_urls.append(url.toString())
+        return False
+
+    monkeypatch.setattr(QDesktopServices, "openUrl", fake_browser_opener)
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    assert window._account_auth_controller._browser_opener is fake_browser_opener
+    _enable_v2_composer_control(window, client, runtime, monkeypatch)
+    runtime._runtime_state = "console_started"
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    runtime._refresh_auth_controls()
+
+    window.account_auth_panel.login_button.click()
+    start = next(
+        row
+        for row in client.control_json_posts
+        if row[0] == "/ui-api/control/account/auth/login/start"
+    )
+    auth_url = "https://auth.openai.com/oauth/authorize?state=FAKE-STATE"
+    client.control_json_result(
+        start[3],
+        {
+            "login_id": "PRIVATE-LOGIN-ID",
+            "flow_type": "chatgpt",
+            "login_revision": 1,
+            "revision": 2,
+            "state": "login_required",
+            "login_state": "waiting",
+            "login_result": "none",
+            "auth_warning": "none",
+            "auth_url": auth_url,
+        },
+    )
+
+    assert browser_urls == [auth_url]
+    assert window._account_auth_controller._secret_dialogs[-1].text().endswith(auth_url)
+    assert all(
+        path.startswith("/ui-api/control/account/auth/") for path, *_ in client.control_json_posts
+    )
+    assert client.json_posts == []
+
+
+def test_v2_settings_reload_pending_and_prepare_exit_cancel_preserve_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    from tests.console_main_window_test_support import _config
+
+    base_config = _config()
+    config = replace(base_config, explicit_overrides={"console.port": base_config.port})
+    window, _client, runtime, _probe, _settings = v2_shell_factory(config=config)
+    original = window._config
+    candidate = replace(original, port=original.port + 1)
+    information: list[tuple[object, ...]] = []
+    warnings: list[tuple[object, ...]] = []
+    reload_arguments: list[dict[str, object]] = []
+
+    def load_candidate(_cls: type[ConsoleConfig], **kwargs: object) -> ConsoleConfig:
+        reload_arguments.append(dict(kwargs))
+        return candidate
+
+    monkeypatch.setattr(ConsoleConfig, "from_sources", classmethod(load_candidate))
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: information.append(args))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
+
+    settings_menu = next(
+        action.menu() for action in window._settings_menu.actions() if action.data() == "settings"
+    )
+    actions = {str(action.data()): action for action in settings_menu.actions() if action.data()}
+    actions["reload-settings"].trigger()
+
+    assert reload_arguments == [dict(window._settings_action_state.explicit_overrides)]
+    assert reload_arguments[0] == {"console.port": base_config.port}
+    assert window._settings_action_state.active_config is original
+    assert window._settings_action_state.pending_config == candidate
+    assert actions["apply-settings"].isEnabled()
+    assert "Console UI port" in str(information[-1])
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args: QMessageBox.StandardButton.Yes,
+    )
+    assert runtime._exit_callbacks is not None
+    runtime.bind_exit_callbacks(replace(runtime._exit_callbacks, prepare_exit=lambda: False))
+    actions["apply-settings"].trigger()
+
+    assert not runtime._closing
+    assert not runtime._restart_after_settings_apply
+    assert runtime._restart_arguments is None
+    assert window._settings_action_state.pending_config == candidate
+
+    monkeypatch.setattr(
+        ConsoleConfig,
+        "from_sources",
+        classmethod(lambda cls, **_kwargs: original),
+    )
+    actions["reload-settings"].trigger()
+    assert window._settings_action_state.pending_config is None
+    assert not actions["apply-settings"].isEnabled()
+    assert window._settings_action_state.active_config is original
+
+    monkeypatch.setattr(
+        ConsoleConfig,
+        "from_sources",
+        classmethod(lambda cls, **_kwargs: candidate),
+    )
+    actions["reload-settings"].trigger()
+    assert window._settings_action_state.pending_config == candidate
+    from codex_bridge.console.config import ConsoleConfigurationError
+
+    def reject_candidate(_cls: type[ConsoleConfig], **_kwargs: object) -> ConsoleConfig:
+        raise ConsoleConfigurationError("invalid settings")
+
+    monkeypatch.setattr(
+        ConsoleConfig,
+        "from_sources",
+        classmethod(reject_candidate),
+    )
+    actions["reload-settings"].trigger()
+    assert window._settings_action_state.active_config is original
+    assert window._settings_action_state.pending_config == candidate
+    assert warnings
+
+
+def test_v2_control_token_requires_managed_ready_state_and_closes_on_rotation(
+    v2_shell_factory,
+) -> None:
+    window, _client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    runtime._runtime_state = "external"
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    runtime._detached_launch_started = False
+    runtime._control_token = "external-token"
+    runtime._refresh_auth_controls()
+    settings_menu = next(
+        action.menu() for action in window._settings_menu.actions() if action.data() == "settings"
+    )
+    developer_menu = next(
+        action.menu()
+        for action in settings_menu.actions()
+        if action.menu() is not None and action.text() == "Developer"
+    )
+    token_action = next(
+        action for action in developer_menu.actions() if action.data() == "control-token"
+    )
+    assert not token_action.isEnabled()
+
+    runtime._runtime_state = "console_started"
+    runtime._detached_launch_started = True
+    runtime._control_token = "managed-token"
+    runtime._refresh_auth_controls()
+    assert token_action.isEnabled()
+    token_action.trigger()
+    dialog = window._settings_view_binding.control_token_dialog
+    assert dialog is not None and dialog.isVisible()
+    assert dialog.token_edit.text() == "managed-token"
+    assert "managed-token" not in window.connection_status_label.toolTip()
+    assert "managed-token" not in window.account_auth_panel.status_label.text()
+
+    runtime._control_token = "rotated-managed-token"
+    runtime._refresh_auth_controls()
+    assert window._settings_view_binding.control_token_dialog is None
+    assert not dialog.isVisible()
+    assert dialog.token_edit.text() == ""
+
+
+def test_v2_settings_open_file_and_folder_use_active_config_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    v2_shell_factory,
+) -> None:
+    config_path = tmp_path / "console.toml"
+    config = replace(ConsoleConfig(allowed_roots=(str(tmp_path),)), config_path=str(config_path))
+    window, _client, _runtime, _probe, _settings = v2_shell_factory(config=config)
+    opened: list[str] = []
+    monkeypatch.setattr(
+        QDesktopServices,
+        "openUrl",
+        lambda url: opened.append(url.toLocalFile()) or True,
+    )
+
+    settings_menu = next(
+        action.menu() for action in window._settings_menu.actions() if action.data() == "settings"
+    )
+    actions = {str(action.data()): action for action in settings_menu.actions() if action.data()}
+    actions["open-settings-file"].trigger()
+    actions["open-settings-folder"].trigger()
+
+    assert [Path(path) for path in opened] == [config_path, tmp_path]
 
 
 @pytest.mark.parametrize(

@@ -14,6 +14,7 @@ from .i18n import tr
 _LOGIN_TIMEOUT_MS = 15 * 60 * 1000
 _STATUS_POLL_MS = 15_000
 _LOGIN_POLL_MS = 3_000
+_UNSET_CONNECTION_IDENTITY = object()
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ class AccountAuthController(QObject):
         self._requests: dict[str, _RequestOwner] = {}
         self._status_in_flight_key: str | None = None
         self._connected = False
+        self._connection_identity: object | None = None
         self._last_server_revision = -1
         self._last_status: Mapping[str, object] | None = None
         self._baseline_server_revision = 0
@@ -111,20 +113,35 @@ class AccountAuthController(QObject):
             control_failure.connect(self._on_control_failure)
         self._render_status(None)
 
-    def on_connection_changed(self, connected: bool) -> None:
-        if connected == self._connected:
+    def on_connection_changed(
+        self,
+        connected: bool,
+        *,
+        connection_identity: object = _UNSET_CONNECTION_IDENTITY,
+    ) -> None:
+        identity_supplied = connection_identity is not _UNSET_CONNECTION_IDENTITY
+        identity_changed = (
+            connected
+            and self._connected
+            and identity_supplied
+            and connection_identity != self._connection_identity
+        )
+        if connected == self._connected and not identity_changed:
             return
         self._connected = connected
+        if identity_supplied:
+            self._connection_identity = connection_identity if connected else None
         self._generation += 1
         self._last_server_revision = -1
         self._status_in_flight_key = None
-        if not connected:
+        if not connected or identity_changed:
             self._requests.clear()
+            self._last_status = None
             self._forget_login()
             self._poll_timer.stop()
-            self._last_status = None
             self._render_status(None)
-            return
+            if not connected:
+                return
         if self._can_control():
             self.refresh()
         else:
@@ -149,6 +166,7 @@ class AccountAuthController(QObject):
             self.cancel_login()
         self._generation += 1
         self._connected = False
+        self._connection_identity = None
         self._poll_timer.stop()
         self._requests.clear()
         self._forget_login()

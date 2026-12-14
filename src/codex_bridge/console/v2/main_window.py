@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, cast
 
 from PySide6.QtCore import QSettings
 from PySide6.QtGui import QCloseEvent
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPushButton,
     QSplitter,
     QStackedWidget,
@@ -19,6 +20,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..account_auth_controller import (
+    AccountAuthClientPort,
+    AccountAuthController,
+    AccountAuthPorts,
+)
+from ..account_auth_widget import AccountAuthDialog, AccountAuthPanel
 from ..activity_pane import ActivityPane
 from ..api_client import ApiClient
 from ..api_error_presentation import format_api_error
@@ -28,7 +35,12 @@ from ..codex_links import open_codex_uri
 from ..common.activity_state import ActivityState
 from ..common.approval_binding import ApprovalControlBinding
 from ..common.approval_controller import ApprovalContext, ApprovalController
-from ..common.runtime import RuntimeController, RuntimeExitCallbacks, RuntimeViewCallbacks
+from ..common.runtime import (
+    RuntimeController,
+    RuntimeExitCallbacks,
+    RuntimeViewCallbacks,
+    can_display_control_token,
+)
 from ..common.runtime_binding import bind_runtime_services
 from ..common.thread_list_activity import (
     ThreadListActivityCoordinator,
@@ -64,6 +76,8 @@ from ..project_folder_actions import (
 )
 from ..project_names import read_local_project_names
 from ..selection_read_binding import SelectionReadBinding
+from ..settings_actions import SettingsActionController, SettingsActionState
+from ..settings_view_binding import AccountAuthView, SettingsViewBinding
 from ..thread_interactions import ThreadInteractionOperations, ThreadInteractionPorts
 from ..thread_list_pane import ThreadListPane
 from ..thread_state_observations import observe_runtime_thread_status
@@ -89,6 +103,11 @@ class MainWindow(QMainWindow):
     """V2 shell over the shared Console runtime and thread-list services."""
 
     _appearance_menu: QMenu
+    _account_auth_controller: AccountAuthController
+    _account_auth_panel: AccountAuthPanel
+    _account_auth_view: AccountAuthView
+    _settings_controller: SettingsActionController
+    _settings_view_binding: SettingsViewBinding
 
     def __init__(
         self,
@@ -126,6 +145,10 @@ class MainWindow(QMainWindow):
         self._runtime_controller = runtime_controller
         self._client = client
         self._ui_version = ui_version
+        self._settings_action_state = SettingsActionState(
+            active_config=config,
+            explicit_overrides=dict(config.explicit_overrides),
+        )
         self._tray_available = (
             QSystemTrayIcon.isSystemTrayAvailable() if tray_available is None else tray_available
         )
@@ -182,6 +205,7 @@ class MainWindow(QMainWindow):
             request_status=self._request_selected_status,
         )
         install_appearance(self, settings, appearance_system_scheme_getter)
+        self._create_account_settings_binding()
         self._install_settings_menu()
         self._restore_window_state()
         self._restore_navigation_state()
@@ -1246,9 +1270,91 @@ class MainWindow(QMainWindow):
             request_restart=self._request_ui_version_restart,
             show_save_error=self._show_ui_version_save_error,
             begin_exit=self._runtime_controller._begin_exit,
+            open_account=self._settings_view_binding.show_status,
+            populate_settings_menu=self._settings_view_binding.populate_v2_settings_menu,
         )
         self.screen_version_menu = self._runtime_feature.screen_version_menu
         self._settings_menu = self._runtime_feature.settings_menu
+        self._settings_detail_menu = self._runtime_feature.settings_detail_menu
+
+    def _create_account_settings_binding(self) -> None:
+        self._settings_controller = SettingsActionController(self._settings_action_state)
+        dialog = AccountAuthDialog(self)
+        panel = dialog.panel
+        self.account_auth_dialog = dialog
+        self.account_auth_panel = panel
+        self._account_auth_panel = panel
+        self._account_auth_view = AccountAuthView(
+            dialog,
+            panel.status_label,
+            panel.refresh_button,
+            panel.login_button,
+            panel.device_button,
+            panel.cancel_button,
+        )
+        self.account_auth_view = self._account_auth_view
+        self._settings_view_binding = SettingsViewBinding(
+            self,
+            None,
+            self._appearance_settings,
+            self._appearance_menu,
+            self._ui_version,
+            self._settings_controller,
+            self._bottom_status_label,
+            self._bottom_status_label,
+            self._account_auth_view,
+            can_display_control_token=self._can_display_control_token,
+            control_token=lambda: self._runtime_controller._control_token,
+            request_restart=lambda arguments: self._runtime_binding.request_restart(arguments),
+            control_token_identity=self._account_auth_token_identity,
+        )
+        self._account_auth_controller = AccountAuthController(
+            AccountAuthPorts(
+                client=cast(AccountAuthClientPort, self._client),
+                parent=self,
+                can_control=self._can_display_control_token,
+                control_token=lambda: self._runtime_controller._control_token,
+                status_active=dialog.isVisible,
+                request_usage=lambda _force: None,
+                render_status=self._settings_view_binding.render_account_auth,
+                create_message_dialog=lambda: QMessageBox(self),
+            )
+        )
+        self._settings_view_binding.bind_account_auth_controller(self._account_auth_controller)
+
+    def _can_display_control_token(self) -> bool:
+        runtime = self._runtime_controller
+        return can_display_control_token(
+            runtime_state=runtime._runtime_state,
+            bridge_ready=runtime._bridge_ready,
+            app_server_ready=runtime._app_server_ready,
+            managed_launch=runtime._detached_launch_started,
+            token=runtime._control_token,
+            transitioning=runtime._bridge_transition,
+            closing=runtime._closing,
+        )
+
+    def _account_auth_token_identity(self) -> tuple[int, int | None]:
+        runtime = self._runtime_controller
+        token = runtime._control_token
+        return runtime._bridge_generation, id(token) if isinstance(token, str) else None
+
+    def _on_auth_connection_changed(self, connected: bool) -> None:
+        self._account_auth_controller.on_connection_changed(
+            connected,
+            connection_identity=self._account_auth_token_identity(),
+        )
+
+    def _refresh_auth_controls(self) -> None:
+        self._on_auth_connection_changed(
+            self._runtime_controller._bridge_ready and self._runtime_controller._app_server_ready
+        )
+        self._account_auth_controller.refresh_controls()
+        self._settings_view_binding.refresh_auth_controls()
+
+    def _close_auth(self) -> None:
+        self._account_auth_controller.close()
+        self._settings_view_binding.close_for_exit()
 
     def _build_tray(self, tray_factory: Callable[[QWidget], Any] | None) -> None:
         icon = self.windowIcon()
@@ -1297,7 +1403,7 @@ class MainWindow(QMainWindow):
                 sync_approval_controls=self._sync_approval_controls,
                 begin_usage_sequence=_ignore_runtime_callback,
                 invalidate_usage_sequence=_ignore_runtime_callback,
-                auth_connection_changed=_ignore_runtime_callback,
+                auth_connection_changed=self._on_auth_connection_changed,
                 schedule_codex_update_auto_check=_ignore_runtime_callback,
                 apply_codex_resolution=self._apply_codex_resolution,
                 apply_codex_probe_failure=_ignore_runtime_callback,
@@ -1309,14 +1415,14 @@ class MainWindow(QMainWindow):
                 apply_launch_status=self._runtime_controller._apply_launch_status,
                 sync_empty_state=_ignore_runtime_callback,
                 request_health=self._request_health,
-                refresh_auth_controls=_ignore_runtime_callback,
+                refresh_auth_controls=self._refresh_auth_controls,
             )
         )
 
     def _bind_runtime_exit(self) -> None:
         self._runtime_controller.bind_exit_callbacks(
             RuntimeExitCallbacks(
-                close_auth=_ignore_runtime_callback,
+                close_auth=self._close_auth,
                 notify_workflow_readiness=self._workflow_feature.notify_readiness_changed,
                 shutdown_workflows=self._workflow_feature.shutdown,
                 stop_external_thread_monitor=self._stop_external_monitor,
@@ -1352,6 +1458,7 @@ class MainWindow(QMainWindow):
 
     def _present_runtime_snapshot(self, snapshot: Any) -> None:
         self._runtime_feature.present_snapshot(snapshot)
+        self._on_auth_connection_changed(snapshot.bridge_ready and snapshot.app_server_ready)
 
     def _apply_codex_resolution(self, _resolution: Any) -> None:
         self._runtime_controller._maybe_auto_start_bridge()
@@ -1437,6 +1544,7 @@ class MainWindow(QMainWindow):
     def _cleanup_view_resources(self) -> None:
         self._execution_details_dialog.hide()
         self._runtime_feature.cleanup()
+        self._settings_view_binding.close_for_exit()
         self._activity_pane.process_monitor.shutdown()
         self._save_window_state()
         icon = self._tray_state.tray_icon
@@ -1468,3 +1576,4 @@ class MainWindow(QMainWindow):
         if not event.isAccepted():
             self._execution_details_dialog.hide()
             self._runtime_feature.hide_for_tray()
+            self._settings_view_binding.hide_for_tray()

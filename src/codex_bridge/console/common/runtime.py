@@ -42,6 +42,28 @@ if TYPE_CHECKING:
 _T = TypeVar("_T")
 
 
+def can_display_control_token(
+    *,
+    runtime_state: str,
+    bridge_ready: bool,
+    app_server_ready: bool,
+    managed_launch: bool,
+    token: object,
+    transitioning: bool,
+    closing: bool,
+) -> bool:
+    return (
+        not closing
+        and runtime_state == "console_started"
+        and bridge_ready
+        and app_server_ready
+        and managed_launch
+        and isinstance(token, str)
+        and bool(token.strip())
+        and not transitioning
+    )
+
+
 @dataclass(slots=True, repr=False)
 class RuntimeSession:
     """The single in-memory owner of Bridge and Tunnel session state."""

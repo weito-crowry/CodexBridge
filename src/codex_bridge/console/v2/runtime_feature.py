@@ -29,6 +29,7 @@ from ..runtime_ui import (
     tunnel_client_presentation,
     tunnel_initialization_diagnostics,
 )
+from ..tunnel_supervisor import tunnel_state_label
 
 
 def _observed_text(value: str | None) -> str:
@@ -73,7 +74,7 @@ def _runtime_tooltip(snapshot: RuntimeUiSnapshot) -> str:
         if snapshot.health_ok
         else tr("Unavailable")
     )
-    tunnel_status = tr(f"Tunnel: {snapshot.tunnel_state}")
+    tunnel_status = tunnel_state_label(snapshot.tunnel_state)
     return "\n".join(
         (
             runtime_state_display(snapshot.runtime_state, snapshot.runtime_status_label),
@@ -171,7 +172,9 @@ class RuntimeDetailsDialog(QDialog):
 
         footer = QHBoxLayout()
         footer.addStretch(1)
+        self.account_button = self._button("Codex account", "v2RuntimeAccount")
         self.close_button = self._button("Close", "v2RuntimeClose")
+        footer.addWidget(self.account_button)
         footer.addWidget(self.close_button)
         root.addLayout(footer)
         self.close_button.clicked.connect(self.close)
@@ -212,7 +215,7 @@ class RuntimeDetailsDialog(QDialog):
         self.app_server_status_value.setText(_observed_text(snapshot.app_server_status_text))
         self.codex_status_value.setText(_observed_text(snapshot.codex_status_text))
         self.codex_status_value.setToolTip(snapshot.codex_status_tooltip)
-        self.tunnel_status_value.setText(tr(f"Tunnel: {snapshot.tunnel_state}"))
+        self.tunnel_status_value.setText(tunnel_state_label(snapshot.tunnel_state))
         self.connection_address_value.setText(config.base_url)
         self.configuration_file_value.setText(_observed_text(config.config_path))
         self.tunnel_profile_value.setText(config.tunnel_profile)
@@ -281,7 +284,9 @@ class V2RuntimeFeature:
         self._snapshot = runtime.snapshot()
         self._dialog: RuntimeDetailsDialog | None = None
         self.settings_menu: QMenu | None = None
+        self.settings_detail_menu: QMenu | None = None
         self.screen_version_menu: QMenu | None = None
+        self._open_account: Callable[[], None] = lambda: None
         self._status_button.setAccessibleName(tr("Connection status and runtime controls"))
         self._status_button.clicked.connect(lambda _checked=False: self.open_runtime_details())
         self.present_snapshot(self._snapshot)
@@ -301,44 +306,59 @@ class V2RuntimeFeature:
         request_restart: Callable[[list[str]], None],
         show_save_error: Callable[[], None],
         begin_exit: Callable[[], None],
+        open_account: Callable[[], None],
+        populate_settings_menu: Callable[[QMenu], None],
     ) -> None:
         menu = QMenu(self._parent)
         menu.setObjectName("v2CommonMenu")
         self._add_menu_action(menu, "runtime", "Status and runtime management", True)
+        self._add_menu_action(menu, "account", "Codex account", True, open_account)
         for action_id, title in (
-            ("account", "Codex account"),
             ("usage", "Usage and history"),
-            ("settings", "Settings"),
             ("diagnostics", "Diagnostics"),
             ("codex-update", "Codex update"),
         ):
             self._add_menu_action(menu, action_id, title, False)
         menu.addSeparator()
-        install_language_menu(menu, settings)
+        settings_menu = menu.addMenu(tr("Settings"))
+        settings_menu.menuAction().setData("settings")
+        self.settings_detail_menu = settings_menu
+        populate_settings_menu(settings_menu)
+        settings_menu.addSeparator()
+        install_language_menu(settings_menu, settings)
         self.screen_version_menu = install_ui_version_menu(
-            menu,
+            settings_menu,
             settings,
             current_version=current_version,
             ask_restart=ask_restart,
             request_restart=request_restart,
             show_save_error=show_save_error,
         )
-        appearance = menu.addMenu(tr("Appearance"))
+        appearance = settings_menu.addMenu(tr("Appearance"))
         appearance.addActions(appearance_menu.actions())
         menu.addSeparator()
         exit_action = menu.addAction(tr("Exit"))
         exit_action.setData("exit")
         exit_action.triggered.connect(lambda _checked=False: begin_exit())
+        self._open_account = open_account
         self.settings_menu = menu
         settings_button.setMenu(menu)
         self.present_snapshot(self._snapshot)
 
-    def _add_menu_action(self, menu: QMenu, action_id: str, title: str, enabled: bool) -> None:
+    def _add_menu_action(
+        self,
+        menu: QMenu,
+        action_id: str,
+        title: str,
+        enabled: bool,
+        callback: Callable[[], None] | None = None,
+    ) -> None:
         action = menu.addAction(tr(title))
         action.setData(action_id)
         action.setEnabled(enabled)
         if enabled:
-            action.triggered.connect(lambda _checked=False: self.open_runtime_details())
+            target = callback or self.open_runtime_details
+            action.triggered.connect(lambda _checked=False: target())
         else:
             action.setToolTip(tr("Available in a later UI6 phase."))
 
@@ -377,6 +397,7 @@ class V2RuntimeFeature:
             self._dialog.restart_tunnel_button.clicked.connect(
                 lambda: self._operate_tunnel("restart")
             )
+            self._dialog.account_button.clicked.connect(self._open_account)
         snapshot = self._runtime.snapshot()
         self.present_snapshot(snapshot)
         self._dialog.show()

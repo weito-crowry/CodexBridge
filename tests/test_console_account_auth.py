@@ -171,6 +171,40 @@ def test_account_auth_controller_uses_explicit_ports_for_readonly_status() -> No
     parent.deleteLater()
 
 
+def test_account_auth_controller_discards_responses_from_a_replaced_connection() -> None:
+    _application()
+    parent = QWidget()
+    client = FakeClient()
+    presentations: list[AccountAuthPresentation | None] = []
+    controller = AccountAuthController(
+        AccountAuthPorts(
+            client=client,
+            parent=parent,
+            can_control=lambda: False,
+            control_token=lambda: None,
+            status_active=lambda: False,
+            request_usage=lambda _force: None,
+            render_status=presentations.append,
+            create_message_dialog=lambda: QMessageBox(parent),
+        )
+    )
+
+    controller.on_connection_changed(True, connection_identity=(1, 10))
+    old_key = client.gets[-1][1]
+    controller.on_connection_changed(True, connection_identity=(2, 10))
+    current_key = client.gets[-1][1]
+    assert current_key != old_key
+
+    client.json_succeeded.emit(
+        old_key,
+        {"state": "signed_in", "account_type": "chatgpt", "plan_type": "plus"},
+    )
+
+    assert "status unavailable" in presentations[-1].text
+    controller.close()
+    parent.deleteLater()
+
+
 def test_account_auth_controller_keeps_status_private_and_uses_control_route() -> None:
     _application()
     window = FakeWindow()
