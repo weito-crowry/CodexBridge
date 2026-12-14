@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from math import ceil
+from typing import Literal
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QInputMethodEvent, QKeyEvent, QResizeEvent, QTextOption
 from PySide6.QtWidgets import (
     QComboBox,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -24,7 +27,13 @@ from .i18n import tr
 class ComposerInput(QPlainTextEdit):
     send_requested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        auto_grow: bool = False,
+        max_visible_lines: int = 6,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("composerInput")
         self.setPlaceholderText(tr("Work with Codex"))
@@ -32,11 +41,80 @@ class ComposerInput(QPlainTextEdit):
         option = self.document().defaultTextOption()
         option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.document().setDefaultTextOption(option)
-        self.setMinimumHeight(70)
-        self.setMaximumHeight(150)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._auto_grow = auto_grow
+        self._max_visible_lines = max(1, max_visible_lines)
+        self._height_update_timer: QTimer | None = None
+        if auto_grow:
+            self.setMinimumHeight(0)
+            self.setMaximumHeight(16777215)
+            self.setFrameShape(QFrame.Shape.NoFrame)
+            self._height_update_timer = QTimer(self)
+            self._height_update_timer.setSingleShot(True)
+            self._height_update_timer.timeout.connect(self._update_height_to_document)
+            self.textChanged.connect(self._queue_height_update)
+            self.document().documentLayout().documentSizeChanged.connect(
+                self._on_document_size_changed
+            )
+            self._update_height_to_document()
+        else:
+            self.setMinimumHeight(70)
+            self.setMaximumHeight(150)
         self._preedit_active = False
         self._ime_commit_pending = False
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if self._auto_grow and event.oldSize().width() != event.size().width():
+            self._queue_height_update()
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if not self._auto_grow:
+            return
+        event_types = {
+            QEvent.Type.FontChange,
+            QEvent.Type.ApplicationFontChange,
+            QEvent.Type.StyleChange,
+            QEvent.Type.ContentsRectChange,
+        }
+        for event_name in ("ScreenChangeInternal", "DevicePixelRatioChange"):
+            event_type = getattr(QEvent.Type, event_name, None)
+            if event_type is not None:
+                event_types.add(event_type)
+        if event.type() in event_types:
+            self._queue_height_update()
+
+    def _queue_height_update(self, *_args: object) -> None:
+        timer = self._height_update_timer
+        if timer is not None and not timer.isActive():
+            timer.start(0)
+
+    def _on_document_size_changed(self, _size: object) -> None:
+        self._queue_height_update()
+
+    def _update_height_to_document(self) -> None:
+        if not self._auto_grow:
+            return
+        line_height = max(self.fontMetrics().lineSpacing(), 1)
+        document_margin = max(self.document().documentMargin(), 0.0)
+        layout_height = self.document().documentLayout().documentSize().height()
+        visual_lines = max(1, ceil(layout_height))
+        visible_lines = min(visual_lines, self._max_visible_lines)
+        margins = self.contentsMargins()
+        viewport_margins = self.viewportMargins()
+        vertical_padding = 4
+        target_height = ceil(
+            visible_lines * line_height
+            + 2 * document_margin
+            + 2 * self.frameWidth()
+            + margins.top()
+            + margins.bottom()
+            + viewport_margins.top()
+            + viewport_margins.bottom()
+            + vertical_padding
+        )
+        self.setFixedHeight(max(target_height, 1))
 
     def inputMethodEvent(self, event: QInputMethodEvent) -> None:
         preedit = event.preeditString()
@@ -88,9 +166,14 @@ class ComposerWidget(QWidget):
         parent: QWidget | None = None,
         *,
         attachment_staging_directory: str | None = None,
+        presentation_mode: Literal["v1", "v2"] = "v1",
     ) -> None:
         super().__init__(parent)
+        if presentation_mode not in {"v1", "v2"}:
+            raise ValueError(f"Unsupported composer presentation mode: {presentation_mode}")
+        self._presentation_mode = presentation_mode
         self.setObjectName("composerRoot")
+        self.setProperty("presentationMode", presentation_mode)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._new_draft = False
@@ -132,7 +215,7 @@ class ComposerWidget(QWidget):
         self.cwd_container.hide()
         self.set_cwd_options(allowed_roots, None)
 
-        self.input = ComposerInput(self)
+        self.input = ComposerInput(self, auto_grow=presentation_mode == "v2")
         self.input.send_requested.connect(self.send_requested.emit)
         self.input.textChanged.connect(self._emit_prompt_changed)
         self.attachment_bar = ComposerAttachmentBar(
@@ -141,6 +224,7 @@ class ComposerWidget(QWidget):
             staging_directory=attachment_staging_directory,
         )
         self.attachment_bar.attachments_changed.connect(self.attachments_changed.emit)
+        self.attachment_bar.attachments_changed.connect(self._sync_attachment_bar_visibility)
         self.attachment_bar.validation_notice.connect(self._on_attachment_notice)
         self.attachment_add_button = self.attachment_bar.add_button
 
@@ -181,12 +265,36 @@ class ComposerWidget(QWidget):
         self.stop_button.clicked.connect(self.stop_requested.emit)
 
         self.controls_container = QWidget(self)
+        self.controls_container.setObjectName("composerControls")
         self.controls_grid = QGridLayout(self.controls_container)
         self.controls_grid.setContentsMargins(0, 0, 0, 0)
-        self.controls_grid.setHorizontalSpacing(6)
-        self.controls_grid.setVerticalSpacing(6)
+        self.controls_grid.setHorizontalSpacing(4 if presentation_mode == "v2" else 6)
+        self.controls_grid.setVerticalSpacing(4 if presentation_mode == "v2" else 6)
+        if presentation_mode == "v2":
+            attachment_layout = self.attachment_bar.layout()
+            if attachment_layout is not None:
+                attachment_layout.removeWidget(self.attachment_add_button)
+            self.attachment_add_button.setFixedSize(32, 30)
+            for control, minimum_width in zip(
+                (self.access_combo, self.model_combo, self.effort_combo),
+                (76, 96, 76),
+                strict=True,
+            ):
+                control.setSizeAdjustPolicy(
+                    QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+                )
+                control.setMinimumContentsLength(0)
+                control.setMinimumWidth(minimum_width)
+                control.setMinimumHeight(30)
+            self.send_button.setFixedWidth(68)
+            self.stop_button.setFixedWidth(68)
+            self.send_button.setMinimumHeight(30)
+            self.stop_button.setMinimumHeight(30)
         self._compact_controls: bool | None = None
+        self._ultra_compact_controls = False
         self._set_controls_compact(False)
+        if presentation_mode == "v2":
+            self.attachment_bar.hide()
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("composerStatus")
@@ -195,14 +303,19 @@ class ComposerWidget(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(6)
+        if presentation_mode == "v2":
+            layout.setContentsMargins(10, 6, 10, 6)
+        else:
+            layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(4 if presentation_mode == "v2" else 6)
         layout.addLayout(target_row)
         layout.addWidget(self.cwd_container)
         layout.addWidget(self.input)
         layout.addWidget(self.attachment_bar)
         layout.addWidget(self.controls_container)
         layout.addWidget(self.status_label)
+        if presentation_mode == "v2":
+            self.status_label.hide()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -215,6 +328,12 @@ class ComposerWidget(QWidget):
     @staticmethod
     def _refresh_combo_size_hint(combo: QComboBox) -> None:
         # Invalidate the cached hint while retaining expansion into the stretched cell.
+        if (
+            combo.sizeAdjustPolicy()
+            == QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        ):
+            combo.updateGeometry()
+            return
         combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContentsOnFirstShow)
         combo.updateGeometry()
@@ -225,6 +344,35 @@ class ComposerWidget(QWidget):
         margins = outer_layout.contentsMargins() if outer_layout is not None else None
         horizontal_margins = margins.left() + margins.right() if margins is not None else 0
         spacing = max(self.controls_grid.horizontalSpacing(), 0)
+        if self._presentation_mode == "v2":
+            v2_controls: list[QWidget] = [
+                self.attachment_add_button,
+                self.access_combo,
+                self.model_combo,
+                self.effort_combo,
+            ]
+            if not self.stop_button.isHidden():
+                v2_controls.append(self.stop_button)
+            v2_controls.append(self.send_button)
+            standard_widths = [32, 76, 96, 76]
+            if not self.stop_button.isHidden():
+                standard_widths.append(68)
+            standard_widths.append(68)
+            single_row_width = sum(standard_widths)
+            single_row_width += max(0, len(v2_controls) - 1) * spacing
+            single_row_width += horizontal_margins
+            compact_row_width = (
+                max(
+                    32 + 76 + 96 + 5 * spacing,
+                    76 + 68 + 68 + 5 * spacing,
+                )
+                + horizontal_margins
+            )
+            self._set_controls_compact(
+                available_width < single_row_width,
+                ultra_compact=available_width < compact_row_width,
+            )
+            return
         controls: list[QWidget] = [self.access_combo, self.model_combo, self.effort_combo]
         if not self.stop_button.isHidden():
             controls.append(self.stop_button)
@@ -234,14 +382,56 @@ class ComposerWidget(QWidget):
         single_row_width += horizontal_margins
         self._set_controls_compact(available_width < single_row_width)
 
-    def _set_controls_compact(self, compact: bool) -> None:
-        if compact == self._compact_controls:
+    def _set_controls_compact(self, compact: bool, *, ultra_compact: bool = False) -> None:
+        if compact == self._compact_controls and ultra_compact == self._ultra_compact_controls:
             return
         self._compact_controls = compact
+        self._ultra_compact_controls = ultra_compact
         while self.controls_grid.count():
             self.controls_grid.takeAt(0)
-        for column in range(5):
+        column_count = 6 if self._presentation_mode == "v2" else 5
+        for column in range(column_count):
             self.controls_grid.setColumnStretch(column, 0)
+        if self._presentation_mode == "v2":
+            combo_widths = (45, 45, 45) if ultra_compact else (76, 96, 76)
+            for combo, minimum_width in zip(
+                (self.access_combo, self.model_combo, self.effort_combo),
+                combo_widths,
+                strict=True,
+            ):
+                combo.setMinimumWidth(minimum_width)
+            if ultra_compact:
+                self.controls_grid.addWidget(self.attachment_add_button, 0, 0)
+                self.controls_grid.addWidget(self.access_combo, 0, 1)
+                self.controls_grid.addWidget(self.model_combo, 0, 2)
+                self.controls_grid.addWidget(self.effort_combo, 0, 3)
+                self.controls_grid.addWidget(self.stop_button, 1, 0, 1, 2)
+                self.controls_grid.addWidget(self.send_button, 1, 2, 1, 2)
+                for column in (1, 2, 3):
+                    self.controls_grid.setColumnStretch(column, 1)
+            elif compact:
+                self.controls_grid.addWidget(self.attachment_add_button, 0, 0)
+                self.controls_grid.addWidget(self.access_combo, 0, 1, 1, 2)
+                self.controls_grid.addWidget(self.model_combo, 0, 3, 1, 3)
+                self.controls_grid.addWidget(self.effort_combo, 1, 1, 1, 2)
+                self.controls_grid.addWidget(self.stop_button, 1, 3, 1, 2)
+                self.controls_grid.addWidget(self.send_button, 1, 5)
+                self.controls_grid.setColumnStretch(1, 1)
+                self.controls_grid.setColumnStretch(2, 1)
+                self.controls_grid.setColumnStretch(3, 2)
+                self.controls_grid.setColumnStretch(4, 1)
+                self.controls_grid.setColumnStretch(5, 1)
+            else:
+                self.controls_grid.addWidget(self.attachment_add_button, 0, 0)
+                self.controls_grid.addWidget(self.access_combo, 0, 1)
+                self.controls_grid.addWidget(self.model_combo, 0, 2)
+                self.controls_grid.addWidget(self.effort_combo, 0, 3)
+                self.controls_grid.addWidget(self.stop_button, 0, 4)
+                self.controls_grid.addWidget(self.send_button, 0, 5)
+                self.controls_grid.setColumnStretch(1, 1)
+                self.controls_grid.setColumnStretch(2, 2)
+                self.controls_grid.setColumnStretch(3, 1)
+            return
         if compact:
             self.controls_grid.addWidget(self.access_combo, 0, 0, 1, 2)
             self.controls_grid.addWidget(self.model_combo, 1, 0, 1, 2)
@@ -295,12 +485,15 @@ class ComposerWidget(QWidget):
         self.input.blockSignals(True)
         self.input.setPlainText(value)
         self.input.blockSignals(False)
+        self.input._queue_height_update()
 
     def set_attachments(self, paths: Sequence[str]) -> None:
         self.attachment_bar.set_attachments(paths)
+        self._sync_attachment_bar_visibility()
 
     def add_attachments(self, paths: Sequence[str]) -> None:
         self.attachment_bar.add_paths(paths)
+        self._sync_attachment_bar_visibility()
 
     def set_target(self, text: str) -> None:
         self.target_label.setText(text)
@@ -417,6 +610,8 @@ class ComposerWidget(QWidget):
 
     def set_status(self, text: str, *, error: bool = False) -> None:
         self.status_label.setText(text)
+        if self._presentation_mode == "v2":
+            self.status_label.setVisible(bool(text))
         self.status_label.setProperty("error", error)
         self.status_label.style().unpolish(self.status_label)
         self.status_label.style().polish(self.status_label)
@@ -424,6 +619,10 @@ class ComposerWidget(QWidget):
     def _on_attachment_notice(self, message: str) -> None:
         self.set_status(message, error=True)
         self.attachment_notice.emit(message)
+
+    def _sync_attachment_bar_visibility(self, *_args: object) -> None:
+        if self._presentation_mode == "v2":
+            self.attachment_bar.setVisible(bool(self.attachments))
 
     def set_send_enabled(self, enabled: bool) -> None:
         self.send_button.setEnabled(enabled)

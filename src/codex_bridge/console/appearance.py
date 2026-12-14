@@ -219,6 +219,19 @@ def stylesheet_for_theme(theme: AppearanceTheme) -> str:
         QWidget#composerRoot {{
             background-color: {surface}; border-top: 1px solid {border};
         }}
+        QWidget#composerRoot[presentationMode="v2"] {{
+            background-color: {surface}; border: 1px solid {border}; border-radius: 9px;
+        }}
+        QWidget#composerRoot[presentationMode="v2"] QPlainTextEdit#composerInput {{
+            background-color: transparent; border: 0; border-radius: 0; padding: 2px 4px;
+        }}
+        QWidget#composerRoot[presentationMode="v2"] QComboBox {{
+            background-color: {alternate}; border: 1px solid {border}; border-radius: 4px;
+            padding: 3px 6px;
+        }}
+        QWidget#composerRoot[presentationMode="v2"] QPushButton#composerAttachmentAdd {{
+            padding: 0; border-radius: 5px;
+        }}
         QFrame#composerAttachmentChip {{
             background-color: {alternate}; border: 1px solid {border}; border-radius: 4px;
         }}

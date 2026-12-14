@@ -275,6 +275,7 @@ class ThreadWorkspacePage(QWidget):
             config.allowed_roots,
             composer_container,
             attachment_staging_directory=config.attachment_staging_directory,
+            presentation_mode="v2",
         )
         self.composer_widget.setMaximumWidth(960)
         self.composer_widget.setSizePolicy(
