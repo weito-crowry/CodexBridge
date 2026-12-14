@@ -43,6 +43,7 @@ class DiagnosticsPanelPorts:
     reader: DiagnosticsReaderPort
     timer: Callable[[], DiagnosticsTimerPort]
     view: DiagnosticsPanelViewPort
+    is_closing: Callable[[], bool] = lambda: False
 
 
 class QtDiagnosticsPanelView:
@@ -51,7 +52,7 @@ class QtDiagnosticsPanelView:
     def __init__(
         self,
         pane: QWidget,
-        toggle_button: QPushButton,
+        toggle_button: QPushButton | None,
         text: QPlainTextEdit,
         *,
         warning_foreground: Callable[[], QColor],
@@ -68,7 +69,8 @@ class QtDiagnosticsPanelView:
         self._pane.setVisible(visible)
 
     def set_toggle_label(self, label: str) -> None:
-        self._toggle_button.setText(label)
+        if self._toggle_button is not None:
+            self._toggle_button.setText(label)
 
     def clear(self) -> None:
         self._text.clear()
@@ -123,8 +125,13 @@ class DiagnosticsPanelController:
     def toggle_diagnostics(self) -> None:
         self._set_diagnostics_visible(self._ports.view.is_hidden())
 
+    def set_visible(self, visible: bool) -> None:
+        self._set_diagnostics_visible(visible)
+
     def _set_diagnostics_visible(self, visible: bool) -> None:
         view = self._ports.view
+        if visible == (not view.is_hidden()):
+            return
         view.set_visible(visible)
         view.set_toggle_label(tr("Hide Diagnostics") if visible else tr("Diagnostics"))
         if visible:
@@ -136,6 +143,8 @@ class DiagnosticsPanelController:
             self._ports.timer().stop()
 
     def _on_diagnostics_timeout(self) -> None:
+        if self._ports.view.is_hidden() or self._ports.is_closing():
+            return
         try:
             lines = self._ports.reader.poll()
         except Exception:

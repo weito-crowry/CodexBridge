@@ -43,6 +43,7 @@ def bind_runtime_services(
     runtime: RuntimeController,
     *,
     sync_codex_update_controls: Callable[[], None] | None = None,
+    apply_codex_probe_failure: Callable[[str], None] | None = None,
     generate_control_token: Callable[[], str] | None = None,
     clock: Callable[[], float] = monotonic,
 ) -> RuntimeBinding:
@@ -56,6 +57,7 @@ def bind_runtime_services(
         runtime,
         update_start_button=runtime._update_start_button,
         sync_codex_update_controls=sync_codex_update_controls or (lambda: None),
+        apply_probe_failure=apply_codex_probe_failure,
     )
     runtime._bridge_managed_retry_coordinator = BridgeManagedRetryCoordinator(
         runtime.bridge_start_retry_timer,

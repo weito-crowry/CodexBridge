@@ -34,6 +34,8 @@ from ..api_error_presentation import format_api_error
 from ..appearance import install_appearance
 from ..bulk_thread_naming import BulkThreadNamingController, BulkThreadNamingPorts
 from ..codex_links import open_codex_uri
+from ..codex_resolver import CodexResolution
+from ..codex_updates import CodexUpdateProbe
 from ..common.activity_state import ActivityState
 from ..common.approval_binding import ApprovalControlBinding
 from ..common.approval_controller import ApprovalContext, ApprovalController
@@ -64,6 +66,8 @@ from ..composer_controller import (
 )
 from ..composer_widget import ComposerWidget
 from ..config import ConsoleConfig
+from ..diagnostics import DiagnosticsReader
+from ..diagnostics_panel import DiagnosticsReaderPort, DiagnosticsTimerPort
 from ..history_requests import HistoryRequestContext, HistoryRequestCoordinator
 from ..history_results import SelectionResultController
 from ..history_stream import HistoryStreamContext, HistoryStreamCoordinator
@@ -87,6 +91,8 @@ from ..timer_bootstrap import RuntimeTimerCallbacks, build_runtime_timers
 from ..tray_controller import TrayController, TrayControllerPorts, TrayState
 from ..widget_helpers import copy_to_clipboard
 from ..widgets import HistoryPane
+from .codex_update_feature import V2CodexUpdateFeature
+from .diagnostics_feature import V2DiagnosticsFeature
 from .pending_approval import ExecutionDetailsDialog, PendingApprovalWidget
 from .runtime_feature import V2RuntimeFeature
 from .selected_read_presentation import SelectedReadPresentation
@@ -109,6 +115,8 @@ class MainWindow(QMainWindow):
     _account_auth_controller: AccountAuthController
     _account_auth_panel: AccountAuthPanel
     _account_auth_view: AccountAuthView
+    _codex_update_probe: CodexUpdateProbe
+    _diagnostics_reader: DiagnosticsReaderPort
     _settings_controller: SettingsActionController
     _settings_view_binding: SettingsViewBinding
 
@@ -127,6 +135,8 @@ class MainWindow(QMainWindow):
         tray_available: bool | None = None,
         quit_application: Callable[[], None] | None = None,
         usage_history_path: Path | None = None,
+        diagnostics_reader: DiagnosticsReaderPort | None = None,
+        codex_update_probe: CodexUpdateProbe | None = None,
     ) -> None:
         super().__init__(parent)
         del enable_external_thread_monitor
@@ -149,6 +159,10 @@ class MainWindow(QMainWindow):
         self._runtime_controller = runtime_controller
         self._client = client
         self._ui_version = ui_version
+        self._diagnostics_reader = diagnostics_reader or DiagnosticsReader()
+        self._codex_update_probe = (
+            codex_update_probe if codex_update_probe is not None else CodexUpdateProbe(parent=self)
+        )
         self._usage_history_path = (
             usage_history.default_usage_history_path()
             if usage_history_path is None
@@ -234,6 +248,8 @@ class MainWindow(QMainWindow):
                 usage_retry_timeout=self._on_usage_retry_timeout,
                 usage_poll_timeout=self._on_usage_poll_timeout,
                 turn_usage_snapshot_timeout=self._on_turn_usage_snapshot_timeout,
+                codex_update_auto_timeout=self._on_codex_update_auto_timeout,
+                diagnostics_timeout=self._on_diagnostics_timeout,
                 stop_confirmation_tick=self._runtime_controller._on_stop_confirmation_tick,
                 exit_timeout=self._runtime_controller._on_exit_timeout,
                 signal_tick=self._runtime_controller._on_signal_tick,
@@ -245,6 +261,19 @@ class MainWindow(QMainWindow):
         if timers is None:
             raise RuntimeError("V2 RuntimeTimerCollection was not initialized")
         self._timers = timers
+        self._diagnostics_feature = V2DiagnosticsFeature(
+            self,
+            reader=self._diagnostics_reader,
+            timer=cast(DiagnosticsTimerPort, self._timers.diagnostics_timer),
+            is_closing=lambda: self._runtime_controller._closing,
+        )
+        self._codex_update_feature = V2CodexUpdateFeature(
+            self,
+            probe=self._codex_update_probe,
+            runtime=self._runtime_controller,
+            auto_timer=self._timers.codex_update_auto_timer,
+            confirm_parent=self,
+        )
         self._usage_feature = V2UsageFeature(
             parent=self,
             client=self._client,
@@ -264,7 +293,10 @@ class MainWindow(QMainWindow):
             render_timeline=self._render_timeline,
         )
         self._usage_presentation = self._usage_feature.presentation_controller
-        self._runtime_binding = bind_runtime_services(self._runtime_controller)
+        self._runtime_binding = bind_runtime_services(
+            self._runtime_controller,
+            apply_codex_probe_failure=self._runtime_controller._apply_codex_probe_error,
+        )
         self._thread_list_activity = ThreadListActivityCoordinator(
             self._client,
             self._thread_session,
@@ -1296,11 +1328,19 @@ class MainWindow(QMainWindow):
     def _on_turn_usage_snapshot_timeout(self) -> None:
         self._usage_feature.snapshot_timeout()
 
+    def _on_diagnostics_timeout(self) -> None:
+        self._diagnostics_feature.on_timeout()
+
+    def _on_codex_update_auto_timeout(self) -> None:
+        self._codex_update_feature.auto_check_timeout()
+
     def _hide_auxiliary_windows_for_tray(self) -> None:
         if not self._runtime_controller._closing:
             self._save_window_state()
         self._execution_details_dialog.hide()
         self._runtime_feature.hide_for_tray()
+        self._diagnostics_feature.hide_for_tray()
+        self._codex_update_feature.hide_for_tray()
         self._settings_view_binding.hide_for_tray()
         self._usage_feature.hide_for_tray()
 
@@ -1342,6 +1382,8 @@ class MainWindow(QMainWindow):
             begin_exit=self._runtime_controller._begin_exit,
             open_account=self._settings_view_binding.show_status,
             open_usage=self._open_usage_history_window,
+            open_diagnostics=lambda: self._diagnostics_feature.open(),
+            open_codex_update=lambda: self._codex_update_feature.open(),
             populate_settings_menu=self._settings_view_binding.populate_v2_settings_menu,
         )
         self.screen_version_menu = self._runtime_feature.screen_version_menu
@@ -1481,9 +1523,9 @@ class MainWindow(QMainWindow):
                 begin_usage_sequence=self._usage_feature.begin_sequence,
                 invalidate_usage_sequence=self._usage_feature.invalidate_sequence,
                 auth_connection_changed=self._on_auth_connection_changed,
-                schedule_codex_update_auto_check=_ignore_runtime_callback,
+                schedule_codex_update_auto_check=(self._codex_update_feature.schedule_auto_check),
                 apply_codex_resolution=self._apply_codex_resolution,
-                apply_codex_probe_failure=_ignore_runtime_callback,
+                apply_codex_probe_failure=self._codex_update_feature.apply_probe_failure,
                 set_bottom_status=self._bottom_status_label.setText,
                 set_bridge_status=_ignore_runtime_callback,
                 set_app_server_status=_ignore_runtime_callback,
@@ -1503,7 +1545,7 @@ class MainWindow(QMainWindow):
                 notify_workflow_readiness=self._workflow_feature.notify_readiness_changed,
                 shutdown_workflows=self._workflow_feature.shutdown,
                 stop_external_thread_monitor=self._stop_external_monitor,
-                abort_codex_update_probe=_ignore_runtime_callback,
+                abort_codex_update_probe=self._codex_update_feature.abort,
                 invalidate_usage_sequence=self._usage_feature.invalidate_sequence,
                 disable_composer_controls=self._disable_composer_controls,
                 reset_history_requests=self._reset_selected_requests_for_exit,
@@ -1538,7 +1580,8 @@ class MainWindow(QMainWindow):
         self._usage_feature.synchronize_identity()
         self._on_auth_connection_changed(snapshot.bridge_ready and snapshot.app_server_ready)
 
-    def _apply_codex_resolution(self, _resolution: Any) -> None:
+    def _apply_codex_resolution(self, resolution: CodexResolution) -> None:
+        self._codex_update_feature.apply_resolution(resolution)
         self._runtime_controller._maybe_auto_start_bridge()
 
     def _confirm_ui_version_restart(self) -> bool:
@@ -1622,6 +1665,8 @@ class MainWindow(QMainWindow):
     def _cleanup_view_resources(self) -> None:
         self._execution_details_dialog.hide()
         self._runtime_feature.cleanup()
+        self._diagnostics_feature.cleanup()
+        self._codex_update_feature.cleanup()
         self._settings_view_binding.close_for_exit()
         self._usage_feature.cleanup()
         self._activity_pane.process_monitor.shutdown()

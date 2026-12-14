@@ -607,6 +607,7 @@ class MainWindow(QMainWindow):
                     self.diagnostics_text,
                     warning_foreground=lambda: self.palette().color(self.foregroundRole()),
                 ),
+                is_closing=lambda: self._closing,
             )
         )
         self._connect_client()

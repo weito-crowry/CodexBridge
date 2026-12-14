@@ -176,10 +176,32 @@ def test_hide_toggle_updates_button_and_stops_timer_without_clearing() -> None:
 def test_poll_error_or_empty_result_does_not_append(result: list[str] | Exception) -> None:
     window = FakeWindow()
     window._diagnostics_reader.result = result
+    window.diagnostics_pane.hidden = False
 
     window.controller._on_diagnostics_timeout()
 
     assert window.events == ["poll"]
+
+
+def test_visibility_is_idempotent_and_hidden_timeout_does_not_read() -> None:
+    window = FakeWindow()
+
+    window.controller.set_visible(True)
+    window.controller.set_visible(True)
+    window.controller.set_visible(False)
+    window.controller._on_diagnostics_timeout()
+
+    assert window.events == [
+        ("visible", True),
+        ("button", "Hide Diagnostics"),
+        "clear",
+        "reset",
+        "poll",
+        "start",
+        ("visible", False),
+        ("button", "Diagnostics"),
+        "stop",
+    ]
 
 
 @pytest.mark.parametrize(

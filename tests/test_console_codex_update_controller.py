@@ -55,13 +55,19 @@ class FakeProbe:
         self.update_calls: list[CodexResolution] = []
         self.check_result = True
         self.update_result = True
+        self.check_exception: Exception | None = None
+        self.update_exception: Exception | None = None
 
     def check_for_updates(self, resolution: CodexResolution) -> bool:
         self.check_calls.append(resolution)
+        if self.check_exception is not None:
+            raise self.check_exception
         return self.check_result
 
     def update(self, resolution: CodexResolution) -> bool:
         self.update_calls.append(resolution)
+        if self.update_exception is not None:
+            raise self.update_exception
         return self.update_result
 
 
@@ -193,6 +199,41 @@ def test_manual_check_parses_result_and_updates_status_banner_and_controls() -> 
     assert window.codex_update_button.enabled
 
 
+def test_check_result_for_superseded_resolution_cannot_become_installable() -> None:
+    controller, window = _new_controller()
+    original = window._codex_resolution
+    controller.check_codex_updates()
+    window._codex_resolution = CodexResolution("C:/Codex/new.exe", "2.0.0", "path")
+    window.confirmation_hook = lambda *_args: True
+    controller.apply_codex_update_busy(False)
+
+    controller.apply_codex_update_check(
+        CodexUpdateInfo("1.2.3", "1.4.0", "ok", "codex update", None, "1.2.3")
+    )
+    controller.update_codex()
+
+    assert original is not None
+    assert window.codex_latest_label.text() == "Not checked"
+    assert window.codex_update_status_label.text() == "Not checked"
+    assert not window.codex_update_button.enabled
+    assert window._codex_update_probe.update_calls == []
+
+
+def test_cached_update_candidate_is_disabled_after_resolution_changes() -> None:
+    controller, window = _new_controller()
+    controller.apply_codex_update_check(
+        CodexUpdateInfo("1.2.3", "1.4.0", "ok", "codex update", None, "1.2.3")
+    )
+    window._codex_resolution = CodexResolution("C:/Codex/other.exe", "2.0.0", "path")
+    window.confirmation_hook = lambda *_args: True
+
+    controller.sync_codex_update_controls()
+    controller.update_codex()
+
+    assert not window.codex_update_button.enabled
+    assert window._codex_update_probe.update_calls == []
+
+
 def test_rejected_check_shows_unavailable_and_clears_update_state() -> None:
     probe = FakeProbe()
     probe.check_result = False
@@ -205,6 +246,20 @@ def test_rejected_check_shows_unavailable_and_clears_update_state() -> None:
     assert window.codex_update_message_label.text() == "Codex update check failed"
     assert window.codex_update_banner_label.text() == ""
     assert not window.codex_update_banner_label.visible
+    assert window.codex_update_check_button.enabled
+    assert not window.codex_update_button.enabled
+
+
+def test_check_exception_shows_existing_unavailable_failure() -> None:
+    probe = FakeProbe()
+    probe.check_exception = OSError("process start failed")
+    controller, window = _new_controller(FakeWindow(probe))
+
+    controller.check_codex_updates()
+
+    assert window.codex_update_status_label.text() == "Unavailable"
+    assert window.codex_latest_label.text() == "Unavailable"
+    assert window.codex_update_message_label.text() == "Codex update check failed"
     assert window.codex_update_check_button.enabled
     assert not window.codex_update_button.enabled
 
@@ -291,6 +346,26 @@ def test_rejected_update_shows_the_existing_failure_message(
     assert window._codex_update_probe.update_calls == [window._codex_resolution]
     assert window.codex_update_status_label.text() == "Update failed"
     assert window.codex_update_message_label.text() == "Codex update failed"
+    assert window.codex_update_button.enabled
+
+
+def test_update_exception_shows_existing_failure_and_keeps_candidate_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = FakeProbe()
+    probe.update_exception = OSError("process start failed")
+    controller, window = _new_controller(FakeWindow(probe))
+    controller.apply_codex_update_check(
+        CodexUpdateInfo("1.2.3", "1.3.0", "ok", "codex update", None, "1.2.3")
+    )
+    window.confirmation_hook = lambda *_args: True
+
+    controller.update_codex()
+
+    assert probe.update_calls == [window._codex_resolution]
+    assert window.codex_update_status_label.text() == "Update failed"
+    assert window.codex_update_message_label.text() == "Codex update failed"
+    assert window.codex_update_banner_label.visible
     assert window.codex_update_button.enabled
 
 

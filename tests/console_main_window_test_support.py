@@ -214,7 +214,7 @@ class FakeClient:
 
 
 class FakeDiagnosticsReader:
-    def __init__(self, batches: list[list[str]] | None = None) -> None:
+    def __init__(self, batches: list[list[str] | Exception] | None = None) -> None:
         self.batches = list(batches or [])
         self.polls = 0
         self.resets = 0
@@ -224,7 +224,10 @@ class FakeDiagnosticsReader:
 
     def poll(self) -> list[str]:
         self.polls += 1
-        return self.batches.pop(0) if self.batches else []
+        result = self.batches.pop(0) if self.batches else []
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 class FakeCodexProbe:
@@ -257,17 +260,23 @@ class FakeCodexUpdateProbe:
         self.busy_changed = Signal()
         self.check_calls: list[CodexResolution] = []
         self.update_calls: list[CodexResolution] = []
+        self.check_exception: Exception | None = None
+        self.update_exception: Exception | None = None
         self.busy = False
         self.aborts = 0
 
     def check_for_updates(self, resolution: CodexResolution) -> bool:
         self.check_calls.append(resolution)
+        if self.check_exception is not None:
+            raise self.check_exception
         self.busy = True
         self.busy_changed.emit(True)
         return True
 
     def update(self, resolution: CodexResolution) -> bool:
         self.update_calls.append(resolution)
+        if self.update_exception is not None:
+            raise self.update_exception
         self.busy = True
         self.busy_changed.emit(True)
         return True

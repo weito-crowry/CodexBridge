@@ -19,10 +19,12 @@ class CodexProbeController:
         *,
         update_start_button: Callable[[], None],
         sync_codex_update_controls: Callable[[], None],
+        apply_probe_failure: Callable[[str], None] | None = None,
     ) -> None:
         self._runtime = runtime
         self._update_start_button = update_start_button
         self._sync_codex_update_controls = sync_codex_update_controls
+        self._apply_probe_failure = apply_probe_failure
         self._generation = 0
         self._active: Any | None = None
         self._initial_failed = False
@@ -71,8 +73,9 @@ class CodexProbeController:
         if self._is_current(probe, generation):
             self._probing = False
             self._initial_failed = True
-            del message
             self.apply_failure()
+            if self._apply_probe_failure is not None:
+                self._apply_probe_failure(message)
 
     def _diagnostic(self, probe: Any, generation: int, diagnostic: CodexProbeDiagnostic) -> None:
         if self._is_current(probe, generation):

@@ -47,6 +47,10 @@ class CodexUpdateController:
     def __init__(self, ports: CodexUpdatePorts) -> None:
         self._ports = ports
         self._codex_update_info: CodexUpdateInfo | None = None
+        self._info_resolution: CodexResolution | None = None
+        self._check_resolution: CodexResolution | None = None
+        self._update_resolution: CodexResolution | None = None
+        self._discard_next_check_result = False
         self._codex_update_busy = False
         self._codex_update_auto_check_started = False
         self._decision_generation = 0
@@ -61,6 +65,11 @@ class CodexUpdateController:
     def auto_check_started(self) -> bool:
         return self._codex_update_auto_check_started
 
+    @property
+    def update_available_but_not_installable(self) -> bool:
+        info = self._codex_update_info
+        return info is not None and info.update_available and not info.can_update
+
     def _can_check(self) -> bool:
         return not self._ports.is_closing() and self._ports.resolution() is not None
 
@@ -69,6 +78,7 @@ class CodexUpdateController:
         return (
             not self._ports.is_closing()
             and self._ports.resolution() is not None
+            and self._info_resolution == self._ports.resolution()
             and not self._codex_update_busy
             and info is not None
             and info.can_update
@@ -120,25 +130,41 @@ class CodexUpdateController:
         if not self._can_check() or resolution is None or self._codex_update_busy:
             return
         self._codex_update_busy = True
+        self._check_resolution = resolution
+        self._discard_next_check_result = False
         self._decision_generation += 1
         self._status_text = tr("Checking…")
         self._message = ""
         self.sync_codex_update_controls()
-        if not self._ports.probe.check_for_updates(resolution):
+        try:
+            accepted = self._ports.probe.check_for_updates(resolution)
+        except Exception:
+            accepted = False
+        if not accepted:
             self.apply_codex_update_check_error(tr("Codex update check failed"))
 
     def apply_codex_update_check(self, payload: object) -> None:
         resolution = self._ports.resolution()
         if self._ports.is_closing() or resolution is None:
             return
+        if self._discard_next_check_result or (
+            self._check_resolution is not None and resolution != self._check_resolution
+        ):
+            self._reset_for_current_resolution()
+            return
+        self._check_resolution = None
         info = (
             payload
             if isinstance(payload, CodexUpdateInfo)
             else parse_codex_update_info(payload, current_version=resolution.version or "")
         )
+        if info.current_version != (resolution.version or ""):
+            self._reset_for_current_resolution()
+            return
         if info != self._codex_update_info:
             self._decision_generation += 1
         self._codex_update_info = info
+        self._info_resolution = resolution
         self._latest_version = info.latest_version or tr("Unavailable")
         self._status_text = tr(info.display_status)
         self._message = (
@@ -151,14 +177,55 @@ class CodexUpdateController:
     def apply_codex_update_check_error(self, message: str) -> None:
         if self._ports.is_closing():
             return
+        resolution = self._ports.resolution()
+        if self._discard_next_check_result or (
+            self._check_resolution is not None and resolution != self._check_resolution
+        ):
+            self._reset_for_current_resolution()
+            return
+        self._check_resolution = None
         self._decision_generation += 1
         self._codex_update_busy = False
         self._codex_update_info = None
+        self._info_resolution = None
         self._latest_version = tr("Unavailable")
         self._status_text = tr("Unavailable")
         self._message = message
         self._banner_text = ""
         self._banner_visible = False
+        self.sync_codex_update_controls()
+
+    def invalidate_for_resolution_change(self, *, available: bool) -> None:
+        if self._ports.is_closing():
+            return
+        if self._check_resolution is not None:
+            self._discard_next_check_result = True
+            self._check_resolution = None
+        self._decision_generation += 1
+        self._codex_update_info = None
+        self._info_resolution = None
+        status = tr("Not checked") if available else tr("Unavailable")
+        self._latest_version = status
+        self._status_text = status
+        self._message = ""
+        self._banner_text = ""
+        self._banner_visible = False
+        self.sync_codex_update_controls()
+
+    def _reset_for_current_resolution(self) -> None:
+        self._check_resolution = None
+        self._discard_next_check_result = False
+        self._codex_update_info = None
+        self._info_resolution = None
+        resolution = self._ports.resolution()
+        status = tr("Not checked") if resolution is not None else tr("Unavailable")
+        self._latest_version = status
+        self._status_text = status
+        self._message = ""
+        self._banner_text = ""
+        self._banner_visible = False
+        self._codex_update_busy = False
+        self._decision_generation += 1
         self.sync_codex_update_controls()
 
     def update_codex(self) -> None:
@@ -175,6 +242,7 @@ class CodexUpdateController:
             self._ports.is_closing()
             or current_resolution is None
             or current_resolution != resolution
+            or self._info_resolution != resolution
             or self._codex_update_info != info
             or self._codex_update_busy
             or self._decision_generation != decision_generation
@@ -183,19 +251,33 @@ class CodexUpdateController:
             return
 
         self._codex_update_busy = True
+        self._update_resolution = resolution
         self._decision_generation += 1
         self._status_text = tr("Updating…")
         self._message = ""
         self.sync_codex_update_controls()
-        if not self._ports.probe.update(resolution):
+        try:
+            accepted = self._ports.probe.update(resolution)
+        except Exception:
+            accepted = False
+        if not accepted:
             self.apply_codex_update_failure(tr("Codex update failed"))
 
     def apply_codex_update_success(self) -> None:
         if self._ports.is_closing():
             return
+        if (
+            self._update_resolution is not None
+            and self._ports.resolution() != self._update_resolution
+        ):
+            self._update_resolution = None
+            self._reset_for_current_resolution()
+            return
+        self._update_resolution = None
         self._decision_generation += 1
         self._codex_update_busy = False
         self._codex_update_info = None
+        self._info_resolution = None
         self._status_text = tr("Update completed; restart required")
         self._message = ""
         self._banner_text = ""
@@ -205,6 +287,14 @@ class CodexUpdateController:
     def apply_codex_update_failure(self, message: str) -> None:
         if self._ports.is_closing():
             return
+        if (
+            self._update_resolution is not None
+            and self._ports.resolution() != self._update_resolution
+        ):
+            self._update_resolution = None
+            self._reset_for_current_resolution()
+            return
+        self._update_resolution = None
         self._decision_generation += 1
         self._codex_update_busy = False
         self._status_text = tr("Update failed")

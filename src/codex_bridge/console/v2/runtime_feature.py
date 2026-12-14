@@ -171,6 +171,13 @@ class RuntimeDetailsDialog(QDialog):
         advanced_layout.addWidget(self.restart_tunnel_button, 1, 0, 1, 2)
         root.addWidget(advanced)
 
+        utility = QHBoxLayout()
+        self.diagnostics_button = self._button("Diagnostics", "v2RuntimeDiagnostics")
+        self.codex_update_button = self._button("Codex update", "v2RuntimeCodexUpdate")
+        utility.addWidget(self.diagnostics_button)
+        utility.addWidget(self.codex_update_button)
+        root.addLayout(utility)
+
         footer = QHBoxLayout()
         footer.addStretch(1)
         self.account_button = self._button("Codex account", "v2RuntimeAccount")
@@ -289,6 +296,8 @@ class V2RuntimeFeature:
         self.settings_detail_menu: QMenu | None = None
         self.screen_version_menu: QMenu | None = None
         self._open_account: Callable[[], None] = lambda: None
+        self._open_diagnostics: Callable[[], None] = lambda: None
+        self._open_codex_update: Callable[[], None] = lambda: None
         self._status_button.setAccessibleName(tr("Connection status and runtime controls"))
         self._status_button.clicked.connect(lambda _checked=False: self.open_runtime_details())
         self.present_snapshot(self._snapshot)
@@ -310,6 +319,8 @@ class V2RuntimeFeature:
         begin_exit: Callable[[], None],
         open_account: Callable[[], None],
         open_usage: Callable[[], None],
+        open_diagnostics: Callable[[], None],
+        open_codex_update: Callable[[], None],
         populate_settings_menu: Callable[[QMenu], None],
     ) -> None:
         menu = QMenu(self._parent)
@@ -317,11 +328,8 @@ class V2RuntimeFeature:
         self._add_menu_action(menu, "runtime", "Status and runtime management", True)
         self._add_menu_action(menu, "account", "Codex account", True, open_account)
         self._add_menu_action(menu, "usage", "Usage and history", True, open_usage)
-        for action_id, title in (
-            ("diagnostics", "Diagnostics"),
-            ("codex-update", "Codex update"),
-        ):
-            self._add_menu_action(menu, action_id, title, False)
+        self._add_menu_action(menu, "diagnostics", "Diagnostics", True, open_diagnostics)
+        self._add_menu_action(menu, "codex-update", "Codex update", True, open_codex_update)
         menu.addSeparator()
         settings_menu = menu.addMenu(tr("Settings"))
         settings_menu.menuAction().setData("settings")
@@ -344,6 +352,8 @@ class V2RuntimeFeature:
         exit_action.setData("exit")
         exit_action.triggered.connect(lambda _checked=False: begin_exit())
         self._open_account = open_account
+        self._open_diagnostics = open_diagnostics
+        self._open_codex_update = open_codex_update
         self.settings_menu = menu
         settings_button.setMenu(menu)
         self.present_snapshot(self._snapshot)
@@ -435,6 +445,8 @@ class V2RuntimeFeature:
                 lambda: self._operate_tunnel("restart")
             )
             self._dialog.account_button.clicked.connect(self._open_account)
+            self._dialog.diagnostics_button.clicked.connect(self._open_diagnostics)
+            self._dialog.codex_update_button.clicked.connect(self._open_codex_update)
         snapshot = self._runtime.snapshot()
         self.present_snapshot(snapshot)
         self._dialog.show()

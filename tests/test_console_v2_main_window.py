@@ -21,6 +21,8 @@ from PySide6.QtWidgets import (
 )
 
 from codex_bridge.console import thread_interactions
+from codex_bridge.console.codex_resolver import CodexResolution
+from codex_bridge.console.codex_updates import CodexUpdateInfo
 from codex_bridge.console.common.runtime import RuntimeController
 from codex_bridge.console.composer_widget import ComposerWidget
 from codex_bridge.console.config import ConsoleConfig
@@ -32,6 +34,8 @@ from codex_bridge.console.widgets import HistoryPane, TimelineEntry
 from tests.console_main_window_test_support import (
     FakeClient,
     FakeCodexProbe,
+    FakeCodexUpdateProbe,
+    FakeDiagnosticsReader,
     FakeLauncher,
     StableTunnel,
 )
@@ -87,6 +91,8 @@ def _window(
     appearance_settings: FakeSettings | None = None,
     quit_application=None,
     config: ConsoleConfig | None = None,
+    diagnostics_reader: FakeDiagnosticsReader | None = None,
+    codex_update_probe: FakeCodexUpdateProbe | None = None,
 ):
     from tests.console_main_window_test_support import _config
 
@@ -113,6 +119,8 @@ def _window(
         ui_version="v2",
         tray_available=False,
         quit_application=quit_application,
+        diagnostics_reader=diagnostics_reader or FakeDiagnosticsReader(),
+        codex_update_probe=codex_update_probe or FakeCodexUpdateProbe(),
     )
     return window, client, runtime, probe, settings
 
@@ -6790,7 +6798,7 @@ def test_v2_status_header_and_menu_reuse_one_runtime_dialog_and_refresh_only_run
     assert client.workflow_definition_calls == []
 
 
-def test_v2_common_menu_enables_usage_and_keeps_later_ui6_actions_disabled(
+def test_v2_common_menu_enables_current_ui6_actions_and_preserves_settings(
     v2_shell_factory,
 ) -> None:
     window, _client, _runtime, _probe, _settings = v2_shell_factory()
@@ -6803,11 +6811,11 @@ def test_v2_common_menu_enables_usage_and_keeps_later_ui6_actions_disabled(
     assert actions["runtime"].isEnabled()
     assert actions["account"].isEnabled()
     assert actions["usage"].isEnabled()
+    assert actions["diagnostics"].isEnabled()
+    assert actions["codex-update"].isEnabled()
     assert actions["settings"].isEnabled()
-    assert not actions["diagnostics"].isEnabled()
-    assert not actions["codex-update"].isEnabled()
-    for name in ("diagnostics", "codex-update"):
-        assert actions[name].toolTip()
+    assert "later UI6 phase" not in actions["diagnostics"].toolTip()
+    assert "later UI6 phase" not in actions["codex-update"].toolTip()
 
     menu_actions = [
         action for action in window._settings_menu.actions() if not action.isSeparator()
@@ -6847,6 +6855,472 @@ def test_v2_common_menu_enables_usage_and_keeps_later_ui6_actions_disabled(
         action for action in developer_menu.actions() if action.data() == "control-token"
     )
     assert not token_action.isEnabled()
+
+
+def test_v2_diagnostics_menu_and_runtime_detail_reuse_one_on_demand_dialog(
+    v2_shell_factory,
+) -> None:
+    reader = FakeDiagnosticsReader(
+        [["[Bridge stdout] first", "[Bridge stderr] warning"], ["[Bridge stdout] reopened"]]
+    )
+    window, _client, _runtime, _probe, _settings = v2_shell_factory(diagnostics_reader=reader)
+    timer_count = len(window.findChildren(QTimer))
+    action = next(item for item in window._settings_menu.actions() if item.data() == "diagnostics")
+    assert action.isEnabled()
+
+    action.trigger()
+    _application().processEvents()
+    feature = window._diagnostics_feature
+    dialog = feature.dialog
+    assert dialog is not None and not dialog.isModal() and dialog.isVisible()
+    assert len(window.findChildren(QTimer)) == timer_count
+    assert reader.polls == 1 and reader.resets == 1
+    assert dialog.text_view.isReadOnly()
+    assert dialog.text_view.document().blockCount() == 2
+
+    action.trigger()
+    _application().processEvents()
+    assert feature.dialog is dialog
+    assert reader.polls == 1 and reader.resets == 1
+
+    dialog.filter_combo.setCurrentIndex(2)
+    assert dialog.text_view.toPlainText() == "[Bridge stderr] warning"
+    dialog.clear_button.click()
+    assert dialog.text_view.toPlainText() == ""
+    assert reader.resets == 1
+
+    runtime_action = next(
+        item for item in window._settings_menu.actions() if item.data() == "runtime"
+    )
+    runtime_action.trigger()
+    runtime_dialog = _runtime_details_dialog(window)
+    assert runtime_dialog is not None
+    runtime_dialog.diagnostics_button.click()
+    _application().processEvents()
+    assert feature.dialog is dialog and dialog.isVisible()
+    assert len(window.findChildren(QDialog, "v2DiagnosticsDialog")) == 1
+
+    window._hide_auxiliary_windows_for_tray()
+    assert not dialog.isVisible()
+    assert not window._timers.diagnostics_timer.isActive()
+    feature.on_timeout()
+    assert reader.polls == 1
+
+    feature.open()
+    assert feature.dialog is dialog and dialog.isVisible()
+    assert reader.polls == 2 and reader.resets == 2
+    dialog.close()
+    assert not window._timers.diagnostics_timer.isActive()
+    feature.on_timeout()
+    assert reader.polls == 2
+
+
+def test_v2_diagnostics_view_caps_history_and_preserves_scroll(v2_shell_factory) -> None:
+    batches = [
+        [f"[Bridge stdout] line {index}" for index in range(start, start + 256)]
+        for start in range(0, 2048, 256)
+    ]
+    reader = FakeDiagnosticsReader(batches)
+    window, _client, _runtime, _probe, _settings = v2_shell_factory(diagnostics_reader=reader)
+    window.show()
+    _application().processEvents()
+    action = next(item for item in window._settings_menu.actions() if item.data() == "diagnostics")
+    action.trigger()
+    _application().processEvents()
+    feature = window._diagnostics_feature
+    dialog = feature.dialog
+    assert dialog is not None
+
+    for _ in range(7):
+        feature.on_timeout()
+    _application().processEvents()
+
+    assert dialog.text_view.document().blockCount() == 2000
+    assert dialog.text_view.toPlainText().splitlines()[0] == "[Bridge stdout] line 48"
+    scrollbar = dialog.text_view.verticalScrollBar()
+    scrollbar.setValue(0)
+    reader.batches.append(["[Bridge stdout] later"])
+    feature.on_timeout()
+    _application().processEvents()
+    assert dialog.text_view.document().blockCount() == 2000
+    assert scrollbar.value() == 0
+
+
+def test_v2_diagnostics_reader_failure_isolated_from_runtime(v2_shell_factory) -> None:
+    reader = FakeDiagnosticsReader([OSError("temporary read error"), OSError("still unavailable")])
+    window, _client, runtime, _probe, _settings = v2_shell_factory(diagnostics_reader=reader)
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    before = runtime.snapshot()
+    window.show()
+    _application().processEvents()
+
+    action = next(item for item in window._settings_menu.actions() if item.data() == "diagnostics")
+    action.trigger()
+    feature = window._diagnostics_feature
+    dialog = feature.dialog
+    assert dialog is not None
+    feature.on_timeout()
+
+    assert reader.polls == 2
+    assert dialog.text_view.toPlainText() == ""
+    assert runtime.snapshot() == before
+
+
+def test_v2_diagnostics_timeout_is_ignored_after_exit_starts(v2_shell_factory) -> None:
+    reader = FakeDiagnosticsReader([["[Bridge stdout] before exit"]])
+    window, _client, runtime, _probe, _settings = v2_shell_factory(diagnostics_reader=reader)
+    feature = window._diagnostics_feature
+    feature.open()
+    assert reader.polls == 1
+    assert window._timers.diagnostics_timer.isActive()
+    assert runtime._exit_callbacks is not None
+    runtime._exit_callbacks = replace(runtime._exit_callbacks, prepare_exit=None)
+    runtime._begin_exit()
+
+    assert runtime._closing
+    assert not window._timers.diagnostics_timer.isActive()
+    feature.on_timeout()
+    assert reader.polls == 1
+
+
+def test_v2_codex_update_menu_and_runtime_detail_share_manual_update_dialog(
+    v2_shell_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    update_probe = FakeCodexUpdateProbe()
+    window, _client, runtime, codex_probe, _settings = v2_shell_factory(
+        codex_update_probe=update_probe
+    )
+    window.show()
+    _application().processEvents()
+    feature = window._codex_update_feature
+    action = next(item for item in window._settings_menu.actions() if item.data() == "codex-update")
+    assert action.isEnabled()
+    action.trigger()
+    _application().processEvents()
+    dialog = feature.dialog
+    assert dialog is not None and not dialog.isModal() and dialog.isVisible()
+    assert dialog.status_label.text() == "Unavailable"
+    assert not dialog.check_button.isEnabled()
+
+    resolution = CodexResolution("C:/Codex/codex.exe", "1.2.3", "path")
+    codex_probe.result(resolution)
+    assert dialog.current_version_value.text() == "1.2.3"
+    assert dialog.current_source_value.text() == "path"
+    assert dialog.current_path_value.text() == "C:/Codex/codex.exe"
+
+    runtime_action = next(
+        item for item in window._settings_menu.actions() if item.data() == "runtime"
+    )
+    runtime_action.trigger()
+    runtime_dialog = _runtime_details_dialog(window)
+    assert runtime_dialog is not None
+    runtime_dialog.codex_update_button.click()
+    _application().processEvents()
+    assert feature.dialog is dialog
+    assert len(window.findChildren(QDialog, "v2CodexUpdateDialog")) == 1
+
+    dialog.check_button.click()
+    assert update_probe.check_calls == [resolution]
+    assert dialog.status_label.text() == "Checking…"
+    update_probe.result(
+        CodexUpdateInfo("1.2.3", "1.4.0", "ok", "codex update", "2030-01-02", "1.2.3")
+    )
+    assert dialog.latest_version_value.text() == "1.4.0"
+    assert dialog.status_label.text() == "Update available"
+    assert dialog.banner_label.isVisible()
+    assert dialog.update_button.isEnabled()
+
+    answers = iter([QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes])
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: next(answers))
+    dialog.update_button.click()
+    assert update_probe.update_calls == []
+    assert dialog.status_label.text() == "Update available"
+    dialog.update_button.click()
+    assert update_probe.update_calls == [resolution]
+    assert dialog.status_label.text() == "Updating…"
+    update_probe.update_success()
+    assert dialog.status_label.text() == "Update completed; restart required"
+    assert not dialog.update_button.isEnabled()
+
+
+def test_v2_codex_update_auto_check_uses_ready_timer_once(v2_shell_factory) -> None:
+    update_probe = FakeCodexUpdateProbe()
+    window, _client, runtime, codex_probe, _settings = v2_shell_factory(
+        codex_update_probe=update_probe
+    )
+    resolution = CodexResolution("C:/Codex/codex.exe", "1.2.3", "path")
+    codex_probe.result(resolution)
+    runtime._bridge_ready = True
+    runtime._app_server_ready = True
+    runtime._schedule_codex_update_auto_check()
+    runtime._schedule_codex_update_auto_check()
+
+    timer = window._timers.codex_update_auto_timer
+    assert timer.isActive()
+    assert timer.interval() == 5_000
+    timer.timeout.emit()
+    timer.timeout.emit()
+
+    assert update_probe.check_calls == [resolution]
+    assert window._codex_update_feature.controller.auto_check_started
+
+
+def test_v2_codex_update_check_result_is_ignored_after_resolution_changes(
+    v2_shell_factory,
+) -> None:
+    update_probe = FakeCodexUpdateProbe()
+    window, _client, _runtime, codex_probe, _settings = v2_shell_factory(
+        codex_update_probe=update_probe
+    )
+    feature = window._codex_update_feature
+    feature.open()
+    dialog = feature.dialog
+    assert dialog is not None
+    original = CodexResolution("C:/Codex/old.exe", "1.2.3", "path")
+    replacement = CodexResolution("C:/Codex/new.exe", "2.0.0", "path")
+    codex_probe.result(original)
+    dialog.check_button.click()
+    feature.controller.check_codex_updates()
+    assert update_probe.check_calls == [original]
+    codex_probe.result(replacement)
+    update_probe.result(CodexUpdateInfo("1.2.3", "1.4.0", "ok", "codex update", None, "1.2.3"))
+
+    assert dialog.current_version_value.text() == "2.0.0"
+    assert dialog.latest_version_value.text() == "Not checked"
+    assert dialog.status_label.text() == "Not checked"
+    assert not dialog.banner_label.isVisible()
+    assert not dialog.update_button.isEnabled()
+
+
+def test_v2_codex_update_confirmation_rechecks_resolution_identity(
+    v2_shell_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    update_probe = FakeCodexUpdateProbe()
+    window, _client, _runtime, codex_probe, _settings = v2_shell_factory(
+        codex_update_probe=update_probe
+    )
+    feature = window._codex_update_feature
+    feature.open()
+    dialog = feature.dialog
+    assert dialog is not None
+    original = CodexResolution("C:/Codex/old.exe", "1.2.3", "path")
+    replacement = CodexResolution("C:/Codex/new.exe", "2.0.0", "path")
+    codex_probe.result(original)
+    update_probe.result(CodexUpdateInfo("1.2.3", "1.4.0", "ok", "codex update", None, "1.2.3"))
+
+    def switch_resolution(*_args: object) -> QMessageBox.StandardButton:
+        codex_probe.result(replacement)
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", switch_resolution)
+    dialog.update_button.click()
+
+    assert update_probe.update_calls == []
+    assert dialog.current_version_value.text() == "2.0.0"
+    assert dialog.status_label.text() == "Not checked"
+    assert not dialog.update_button.isEnabled()
+
+
+def test_v2_codex_update_unavailable_and_check_failure_are_visible(
+    v2_shell_factory,
+) -> None:
+    update_probe = FakeCodexUpdateProbe()
+    window, _client, _runtime, codex_probe, _settings = v2_shell_factory(
+        codex_update_probe=update_probe
+    )
+    feature = window._codex_update_feature
+    feature.open()
+    dialog = feature.dialog
+    assert dialog is not None
+    resolution = CodexResolution("C:/Codex/codex.exe", "1.2.3", "path")
+    codex_probe.result(resolution)
+    update_probe.result(CodexUpdateInfo("1.2.3", "1.4.0", "ok", "manual", None, "1.2.3"))
+    assert dialog.latest_version_value.text() == "1.4.0"
+    assert dialog.status_label.text() == "Update installation unavailable"
+    assert dialog.banner_label.isVisible()
+    assert not dialog.update_button.isEnabled()
+
+    dialog.check_button.click()
+    update_probe.failure()
+    assert dialog.status_label.text() == "Unavailable"
+    assert dialog.message_label.text() == "Codex update check failed"
+    assert not dialog.banner_label.isVisible()
+
+    codex_probe.failure("Codex version could not be verified")
+    assert dialog.current_version_value.text() == "Unavailable"
+    assert dialog.current_path_value.text() == "Unavailable"
+    assert dialog.latest_version_value.text() == "Unavailable"
+    assert dialog.status_label.text() == "Unavailable"
+    assert dialog.message_label.text() == "Codex version could not be verified"
+    assert not dialog.check_button.isEnabled()
+
+
+def test_v2_codex_update_failure_keeps_candidate_available_for_retry(
+    v2_shell_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    update_probe = FakeCodexUpdateProbe()
+    window, _client, _runtime, codex_probe, _settings = v2_shell_factory(
+        codex_update_probe=update_probe
+    )
+    feature = window._codex_update_feature
+    feature.open()
+    dialog = feature.dialog
+    assert dialog is not None
+    resolution = CodexResolution("C:/Codex/codex.exe", "1.2.3", "path")
+    codex_probe.result(resolution)
+    update_probe.result(CodexUpdateInfo("1.2.3", "1.4.0", "ok", "codex update", None, "1.2.3"))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+
+    dialog.update_button.click()
+    update_probe.update_failure("Codex update failed")
+
+    assert dialog.status_label.text() == "Update failed"
+    assert dialog.message_label.text() == "Codex update failed"
+    assert dialog.banner_label.isVisible()
+    assert dialog.update_button.isEnabled()
+
+
+def test_v2_codex_update_probe_exceptions_show_existing_failures(
+    v2_shell_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    update_probe = FakeCodexUpdateProbe()
+    window, _client, _runtime, codex_probe, _settings = v2_shell_factory(
+        codex_update_probe=update_probe
+    )
+    feature = window._codex_update_feature
+    feature.open()
+    dialog = feature.dialog
+    assert dialog is not None
+    resolution = CodexResolution("C:/Codex/codex.exe", "1.2.3", "path")
+    codex_probe.result(resolution)
+
+    update_probe.check_exception = OSError("process start failed")
+    dialog.check_button.click()
+    assert dialog.status_label.text() == "Unavailable"
+    assert dialog.message_label.text() == "Codex update check failed"
+    assert dialog.check_button.isEnabled()
+
+    update_probe.check_exception = None
+    dialog.check_button.click()
+    update_probe.result(CodexUpdateInfo("1.2.3", "1.4.0", "ok", "codex update", None, "1.2.3"))
+    update_probe.update_exception = OSError("process start failed")
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+    dialog.update_button.click()
+
+    assert dialog.status_label.text() == "Update failed"
+    assert dialog.message_label.text() == "Codex update failed"
+    assert dialog.banner_label.isVisible()
+    assert dialog.update_button.isEnabled()
+
+
+def test_v2_codex_update_hide_and_cancelled_exit_preserve_running_probe(
+    v2_shell_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    update_probe = FakeCodexUpdateProbe()
+    window, _client, runtime, codex_probe, _settings = v2_shell_factory(
+        codex_update_probe=update_probe
+    )
+    feature = window._codex_update_feature
+    feature.open()
+    dialog = feature.dialog
+    assert dialog is not None
+    resolution = CodexResolution("C:/Codex/codex.exe", "1.2.3", "path")
+    codex_probe.result(resolution)
+    update_probe.result(CodexUpdateInfo("1.2.3", "1.4.0", "ok", "codex update", None, "1.2.3"))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+    dialog.update_button.click()
+    assert dialog.status_label.text() == "Updating…"
+    feature.controller.update_codex()
+    assert update_probe.update_calls == [resolution]
+
+    window._hide_auxiliary_windows_for_tray()
+    assert not dialog.isVisible()
+    assert update_probe.aborts == 0
+    assert update_probe.busy
+    assert runtime._exit_callbacks is not None
+    runtime._exit_callbacks = replace(runtime._exit_callbacks, prepare_exit=lambda: False)
+    runtime._begin_exit()
+
+    assert not runtime._closing
+    assert update_probe.aborts == 0
+    assert dialog.status_label.text() == "Updating…"
+    update_probe.update_failure()
+    assert dialog.status_label.text() == "Update failed"
+    feature.open()
+    assert feature.dialog is dialog and dialog.isVisible()
+
+
+def test_v2_codex_update_exit_aborts_probe_and_ignores_late_signals(
+    v2_shell_factory,
+) -> None:
+    update_probe = FakeCodexUpdateProbe()
+    window, _client, runtime, codex_probe, _settings = v2_shell_factory(
+        codex_update_probe=update_probe
+    )
+    feature = window._codex_update_feature
+    feature.open()
+    dialog = feature.dialog
+    assert dialog is not None
+    codex_probe.result(CodexResolution("C:/Codex/codex.exe", "1.2.3", "path"))
+    dialog.check_button.click()
+    assert dialog.status_label.text() == "Checking…"
+    assert runtime._exit_callbacks is not None
+    runtime._exit_callbacks = replace(runtime._exit_callbacks, prepare_exit=None)
+    runtime._begin_exit()
+    before = (
+        dialog.latest_version_value.text(),
+        dialog.status_label.text(),
+        dialog.message_label.text(),
+        dialog.update_button.isEnabled(),
+    )
+
+    assert update_probe.aborts == 1
+    update_probe.result(CodexUpdateInfo("1.2.3", "1.4.0", "ok", "codex update", None, "1.2.3"))
+    update_probe.update_failure("late failure")
+    assert (
+        dialog.latest_version_value.text(),
+        dialog.status_label.text(),
+        dialog.message_label.text(),
+        dialog.update_button.isEnabled(),
+    ) == before
+
+
+@pytest.mark.parametrize("language", ["en", "ja-JP"])
+@pytest.mark.parametrize("theme", ["Light", "Dark"])
+def test_v2_diagnostics_and_codex_update_dialogs_localize_and_fit_narrow_layout(
+    v2_shell_factory, language: str, theme: str
+) -> None:
+    from codex_bridge.console.i18n import tr
+
+    settings = FakeSettings()
+    settings.values["language"] = language
+    settings.values["appearance/mode"] = theme
+    window, _client, _runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
+    window.show()
+    window.resize(400, 340)
+    diagnostics_action = next(
+        item for item in window._settings_menu.actions() if item.data() == "diagnostics"
+    )
+    update_action = next(
+        item for item in window._settings_menu.actions() if item.data() == "codex-update"
+    )
+    diagnostics_action.trigger()
+    update_action.trigger()
+    _application().processEvents()
+    diagnostics_dialog = window._diagnostics_feature.dialog
+    update_dialog = window._codex_update_feature.dialog
+    assert diagnostics_dialog is not None and not diagnostics_dialog.isModal()
+    assert update_dialog is not None and not update_dialog.isModal()
+    assert diagnostics_dialog.windowTitle() == tr("Diagnostics")
+    assert update_dialog.windowTitle() == tr("Codex update")
+    diagnostics_dialog.resize(400, 340)
+    update_dialog.resize(400, 340)
+    _application().processEvents()
+    assert diagnostics_dialog.width() <= 420
+    assert update_dialog.width() <= 420
+    assert diagnostics_dialog.filter_combo.isVisible()
+    assert update_dialog.check_button.isVisible()
 
 
 def test_v2_account_menu_and_runtime_details_reuse_readonly_account_dialog(
