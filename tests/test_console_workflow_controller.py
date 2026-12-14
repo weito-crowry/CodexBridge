@@ -647,6 +647,46 @@ def test_workflow_controller_only_falls_back_for_explicit_unknown_projection_que
     controller.shutdown()
 
 
+def test_v1_readiness_change_clears_graph_and_renegotiates_schema2(
+    managed_controller: ControllerFactory,
+) -> None:
+    window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-one"))
+    client.succeed(client.calls[-1], 200, _detail("workflow-one"))
+    controller.dialog.result_tabs.setCurrentIndex(1)
+
+    schema2_tasks = client.calls[-1]
+    assert schema2_tasks[0] == "tasks"
+    assert client.projection_versions[schema2_tasks[1]] == 2
+    client.fail(schema2_tasks, 400, "invalid_query")
+    schema1_tasks = client.calls[-1]
+    assert client.projection_versions[schema1_tasks[1]] == 1
+    client.succeed(schema1_tasks, 200, _graph_snapshot())
+    schema1_events = client.calls[-1]
+    assert schema1_events[0] == "task_events"
+    client.succeed(schema1_events, 200, _graph_events())
+    assert controller.dialog.graph_widget.snapshot_identity is not None
+
+    window._ready = False
+    controller.notify_readiness_changed()
+
+    assert controller.dialog.graph_widget.snapshot_identity is None
+    assert controller.snapshot.graph_projection_version == 2
+    assert client.calls[-1][0] != "list"
+
+    window._ready = True
+    window._control_token = "token-two"
+    controller.notify_readiness_changed()
+    refreshed_list = client.calls[-1]
+    assert refreshed_list[0] == "list"
+    assert refreshed_list[2] == "token-two"
+    client.succeed(refreshed_list, 200, _list_payload("workflow-one"))
+    refreshed_tasks = client.calls[-1]
+    assert refreshed_tasks[0] == "tasks"
+    assert client.projection_versions[refreshed_tasks[1]] == 2
+    controller.shutdown()
+
+
 @pytest.mark.parametrize(
     ("status", "code"),
     [(403, "forbidden"), (0, "timeout")],

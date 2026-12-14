@@ -388,6 +388,7 @@ class WorkflowManagementController(QObject):
         start_sessions: WorkflowStartSessionFactory,
         definitions: WorkflowDefinitionPort,
         parent: QObject | None = None,
+        retain_graph_on_readiness_loss: bool = False,
     ) -> None:
         super().__init__(parent)
         self._client = client
@@ -397,6 +398,7 @@ class WorkflowManagementController(QObject):
         self._graph = graph
         self._start_sessions = start_sessions
         self._definitions = definitions
+        self._retain_graph_on_readiness_loss = retain_graph_on_readiness_loss
         self._signal_connections: list[tuple[Any, Any]] = []
         self._timer = QTimer(self)
         self._timer.setInterval(3_000)
@@ -674,16 +676,19 @@ class WorkflowManagementController(QObject):
         if self._view_flag("refresh_detail_on_resume") and self._selected_workflow_id is not None:
             self._pending_detail_workflow_id = self._selected_workflow_id
         self._mark_read_feedback_stale(cancelled_request)
-        if bool(getattr(self._graph, "has_snapshot", False)):
-            self._graph_scope_generation += 1
-            self._graph_terminal_complete = False
-            self._graph_terminal_run_id = None
+        previous_projection_version = self._graph_projection_version
+        retain_graph = (
+            self._retain_graph_on_readiness_loss
+            and not ready
+            and bool(getattr(self._graph, "has_snapshot", False))
+        )
+        self._reset_graph_state(clear_widget=not retain_graph)
+        if retain_graph:
+            self._graph.clear_child_graph_cache()
             self._graph.set_stale(
-                self._graph_projection_version,
+                previous_projection_version,
                 tr("Bridge readiness changed; the previous execution graph is retained."),
             )
-        else:
-            self._reset_graph_state(clear_widget=True)
         if self._auth_blocked_token is not None and snapshot[1] != self._auth_blocked_token:
             self._auth_blocked_token = None
         self._view.set_bridge_ready(ready)

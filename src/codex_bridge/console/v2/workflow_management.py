@@ -162,6 +162,7 @@ class WorkflowManagementV2Adapter(WorkflowManagementController):
             start_sessions=start_sessions,
             definitions=definitions,
             parent=parent,
+            retain_graph_on_readiness_loss=True,
         )
         self._navigation.workflow_selected.connect(self._on_workflow_selected)
         self._navigation.selection_cleared.connect(self._on_selection_cleared)

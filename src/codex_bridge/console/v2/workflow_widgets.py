@@ -4,6 +4,7 @@ import json
 from collections.abc import Mapping, Sequence
 
 from PySide6.QtCore import QModelIndex, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QGridLayout,
@@ -359,10 +360,7 @@ class WorkflowWorkspacePage(QWidget):
         self.run_page = QWidget(self.subpage_stack)
         run_layout = QVBoxLayout(self.run_page)
         run_layout.setContentsMargins(0, 0, 0, 0)
-        run_layout.setSpacing(8)
-        self.detail_heading = QLabel(tr("Selected workflow run"), self.run_page)
-        self.detail_heading.setObjectName("v2WorkflowDetailHeading")
-        run_layout.addWidget(self.detail_heading)
+        run_layout.setSpacing(4)
         header = QGridLayout()
         header.setHorizontalSpacing(8)
         header.setVerticalSpacing(3)
@@ -371,18 +369,16 @@ class WorkflowWorkspacePage(QWidget):
         self.run_id_label = _selectable_label(self.run_page)
         self.definition_identity_label = _selectable_label(self.run_page)
         self.definition_identity_label.setText(tr("Pinned definition: not available"))
-        for column, (title, value) in enumerate(
-            (
-                (tr("Workflow ID"), self.workflow_id_label),
-                (tr("Status"), self.status_value_label),
-                (tr("Run ID"), self.run_id_label),
-            )
-        ):
-            header.addWidget(QLabel(title, self.run_page), 0, column * 2)
-            header.addWidget(value, 0, column * 2 + 1)
-            header.setColumnStretch(column * 2 + 1, 1)
-        header.addWidget(QLabel(tr("Definition"), self.run_page), 1, 0)
-        header.addWidget(self.definition_identity_label, 1, 1, 1, 5)
+        self._run_header_fields = (
+            (QLabel(tr("Workflow ID"), self.run_page), self.workflow_id_label),
+            (QLabel(tr("Status"), self.run_page), self.status_value_label),
+            (QLabel(tr("Run ID"), self.run_page), self.run_id_label),
+        )
+        self._definition_title = QLabel(tr("Definition"), self.run_page)
+        self._run_header_layout = header
+        self._run_header_compact: bool | None = None
+        self._layout_run_header(compact=self.width() < 520)
+        self.definition_identity_label.setToolTip(self.definition_identity_label.text())
         run_layout.addLayout(header)
 
         self.graph_tabs = QTabWidget(self.run_page)
@@ -401,6 +397,7 @@ class WorkflowWorkspacePage(QWidget):
         self.graph_stack = QStackedWidget(self.graph_page)
         self.graph_widget = WorkflowExecutionGraphWidget(self.graph_stack)
         self.graph_v2_widget = WorkflowExecutionV2Widget(self.graph_stack)
+        self.graph_v2_widget.set_compact_metadata(True)
         self.graph_stack.addWidget(self.graph_widget)
         self.graph_stack.addWidget(self.graph_v2_widget)
         self.graph_stack.setCurrentWidget(self.graph_v2_widget)
@@ -426,8 +423,6 @@ class WorkflowWorkspacePage(QWidget):
         self.result_page = QWidget(self.graph_tabs)
         result_layout = QVBoxLayout(self.result_page)
         result_layout.setContentsMargins(4, 4, 4, 4)
-        self.result_heading = QLabel(tr("Result"), self.result_page)
-        result_layout.addWidget(self.result_heading)
         self.result_status_label = QLabel(tr("Result not loaded."), self.result_page)
         self.result_status_label.setObjectName("v2WorkflowResultStatus")
         self.result_status_label.setWordWrap(True)
@@ -444,6 +439,33 @@ class WorkflowWorkspacePage(QWidget):
         self.subpage_stack.addWidget(self.run_page)
         self.set_subpage(DEFINITIONS_SUBPAGE)
         self.clear_detail()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._layout_run_header(compact=self.width() < 520)
+
+    def _layout_run_header(self, *, compact: bool) -> None:
+        if compact == self._run_header_compact:
+            return
+        self._run_header_compact = compact
+        while self._run_header_layout.count():
+            self._run_header_layout.takeAt(0)
+        for column in range(6):
+            self._run_header_layout.setColumnStretch(column, 0)
+        if compact:
+            for row, (title, value) in enumerate(self._run_header_fields):
+                self._run_header_layout.addWidget(title, row, 0)
+                self._run_header_layout.addWidget(value, row, 1)
+            self._run_header_layout.addWidget(self._definition_title, 3, 0)
+            self._run_header_layout.addWidget(self.definition_identity_label, 3, 1)
+            self._run_header_layout.setColumnStretch(1, 1)
+            return
+        for column, (title, value) in enumerate(self._run_header_fields):
+            self._run_header_layout.addWidget(title, 0, column * 2)
+            self._run_header_layout.addWidget(value, 0, column * 2 + 1)
+            self._run_header_layout.setColumnStretch(column * 2 + 1, 1)
+        self._run_header_layout.addWidget(self._definition_title, 1, 0)
+        self._run_header_layout.addWidget(self.definition_identity_label, 1, 1, 1, 5)
 
     def set_definitions_editor(self, editor: QWidget) -> None:
         if getattr(self, "_definitions_editor", None) is editor:

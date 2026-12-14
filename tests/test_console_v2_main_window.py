@@ -5370,6 +5370,7 @@ def test_v2_workflow_graph_uses_shared_schema2_projection_and_visibility_lifecyc
     assert graph.selected_scope_identity is not None
     assert graph.selected_scope_identity.execution_id == "child-01"
     assert graph.attempt_selector.currentData() == "attempt-child"
+    assert graph.has_child_graph(CHILD_DEFINITION_ID, 1)
 
     graph.graph_widget.graph_view.scale(1.2, 1.2)
     previous_transform = graph.graph_widget.graph_view.transform()
@@ -5383,6 +5384,8 @@ def test_v2_workflow_graph_uses_shared_schema2_projection_and_visibility_lifecyc
     assert not window._workflow_feature.is_graph_active
     assert workspace.graph_status_label.property("state") == "stale"
     assert graph.snapshot is previous_snapshot
+    assert graph.event_cursor == 1
+    assert graph.has_child_graph(CHILD_DEFINITION_ID, 1)
     _succeed_v2_workflow_call(client, stale_tasks, snapshot_payload)
     assert graph.snapshot is previous_snapshot
     assert graph.graph_widget.graph_view.transform() == previous_transform
@@ -5405,6 +5408,8 @@ def test_v2_workflow_graph_uses_shared_schema2_projection_and_visibility_lifecyc
     _succeed_v2_workflow_call(client, refreshed_events, _event_page(cursor=1))
     assert graph.selected_scope_identity is not None
     assert graph.selected_scope_identity.execution_id == "child-01"
+    assert graph.event_cursor == 1
+    assert graph.has_child_graph(CHILD_DEFINITION_ID, 1)
     assert graph.graph_widget.graph_view.transform() == previous_transform
 
 
@@ -5639,6 +5644,208 @@ def test_v2_workflow_graph_falls_back_to_schema1_through_the_shared_controller(
     assert workspace.definition_identity_label.text() == "Pinned definition: not available"
     assert workspace.graph_widget.node_items == {}
 
+    legacy_identity = workspace.graph_widget.snapshot_identity
+    assert legacy_identity is not None
+    _make_v2_exit_immediate(runtime)
+    runtime._view_callbacks.notify_workflow_readiness()
+    assert workspace.graph_widget.snapshot_identity == legacy_identity
+    assert workspace.graph_status_label.property("state") == "stale"
+
+    _make_v2_workflow_ready(runtime, "v2-workflow-token-next")
+    assert workspace.graph_widget.snapshot_identity is None
+    assert window._workflow_management_controller.snapshot.graph_projection_version == 2
+    refreshed_list = calls[-1]
+    assert refreshed_list["kind"] == "list"
+    assert refreshed_list["token"] == "v2-workflow-token-next"
+    _succeed_v2_workflow_call(
+        client,
+        refreshed_list,
+        {"workflows": [{"workflow_id": "workflow-one", "status": "running"}]},
+    )
+    refreshed_detail = calls[-1]
+    assert refreshed_detail["kind"] == "detail"
+    _succeed_v2_workflow_call(
+        client,
+        refreshed_detail,
+        {"workflow_id": "workflow-one", "run_id": "run-one", "status": "running"},
+    )
+    refreshed_tasks = calls[-1]
+    assert refreshed_tasks["kind"] == "tasks"
+    assert refreshed_tasks["projection_version"] == 2
+
+
+def test_v2_workflow_readiness_generation_rejects_old_child_and_refetches_graph(
+    v2_shell_factory,
+) -> None:
+    from codex_bridge.console.workflow_execution_projection import normalize_definition_graph
+    from tests.test_console_workflow_execution_projection import (
+        CHILD_DEFINITION_ID,
+        _event_page,
+        _snapshot_payload,
+    )
+
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    _make_v2_workflow_ready(runtime, "v2-workflow-token-one")
+    navigation = _open_v2_workflow_runs(window)
+    _succeed_v2_workflow_call(
+        client,
+        calls[-1],
+        {"workflows": [{"workflow_id": "workflow-root", "status": "running"}]},
+    )
+    navigation.workflow_list.setCurrentItem(navigation.workflow_list.topLevelItem(0))
+    _succeed_v2_workflow_call(
+        client,
+        calls[-1],
+        {"workflow_id": "workflow-root", "run_id": "run-01", "status": "running"},
+    )
+    first_tasks = calls[-1]
+    assert first_tasks["kind"] == "tasks"
+    assert first_tasks["projection_version"] == 2
+    _succeed_v2_workflow_call(client, first_tasks, _snapshot_payload())
+    first_events = calls[-1]
+    assert first_events["kind"] == "events"
+    terminal_events = _event_page()
+    terminal_events["has_more"] = False
+    _succeed_v2_workflow_call(client, first_events, terminal_events)
+
+    workspace = window._shell.workflow_page
+    graph = workspace.graph_v2_widget
+    controller = window._workflow_management_controller
+    child_scope = graph.scope_tree.topLevelItem(0).child(0).child(0)
+    assert child_scope is not None
+    graph.scope_tree.setCurrentItem(child_scope)
+    old_child_call = calls[-1]
+    assert old_child_call["kind"] == "definition_graph"
+    assert old_child_call["definition_id"] == CHILD_DEFINITION_ID
+    previous_snapshot = graph.snapshot
+    assert previous_snapshot is not None
+    assert controller.snapshot.graph_terminal_complete
+    previous_child_graph = normalize_definition_graph(
+        CHILD_DEFINITION_ID,
+        2,
+        {
+            "definition_id": CHILD_DEFINITION_ID,
+            "revision": 2,
+            "etag": '"workflow-definition-v2-' + "b" * 64 + '"',
+            "graph": {
+                "schema_version": 1,
+                "nodes": [],
+                "edges": [],
+            },
+        },
+    )
+    assert previous_child_graph is not None
+    graph._child_graphs[(CHILD_DEFINITION_ID, 2)] = previous_child_graph
+    assert graph.has_child_graph(CHILD_DEFINITION_ID, 2)
+
+    _make_v2_exit_immediate(runtime)
+    runtime._view_callbacks.notify_workflow_readiness()
+    assert old_child_call["key"] in aborted
+    assert graph.snapshot is previous_snapshot
+    assert not graph.has_child_graph(CHILD_DEFINITION_ID, 2)
+    assert not controller.snapshot.graph_terminal_complete
+    assert workspace.graph_status_label.property("state") == "stale"
+
+    child_graph_payload = {
+        "definition_id": CHILD_DEFINITION_ID,
+        "revision": 1,
+        "etag": '"workflow-definition-v2-' + "a" * 64 + '"',
+        "graph": {
+            "schema_version": 1,
+            "nodes": [
+                {
+                    "node_id": "/do/0/work",
+                    "operation": "call",
+                    "order": 0,
+                    "parent_scope": "/do",
+                    "attributes": {},
+                }
+            ],
+            "edges": [],
+        },
+    }
+    _succeed_v2_workflow_call(client, old_child_call, child_graph_payload)
+    assert not graph.has_child_graph(CHILD_DEFINITION_ID, 1)
+
+    _make_v2_workflow_ready(runtime, "v2-workflow-token-two")
+    assert graph.snapshot is None
+    assert controller.snapshot.graph_projection_version == 2
+    refreshed_list = calls[-1]
+    assert refreshed_list["kind"] == "list"
+    assert refreshed_list["token"] == "v2-workflow-token-two"
+    _succeed_v2_workflow_call(
+        client,
+        refreshed_list,
+        {"workflows": [{"workflow_id": "workflow-root", "status": "running"}]},
+    )
+    _succeed_v2_workflow_call(
+        client,
+        calls[-1],
+        {"workflow_id": "workflow-root", "run_id": "run-02", "status": "running"},
+    )
+    refreshed_tasks = calls[-1]
+    assert refreshed_tasks["kind"] == "tasks"
+    assert refreshed_tasks["projection_version"] == 2
+    _succeed_v2_workflow_call(client, refreshed_tasks, _snapshot_payload())
+    if calls[-1]["kind"] == "events":
+        refreshed_events = calls[-1]
+        assert refreshed_events["after_id"] == 0
+        _succeed_v2_workflow_call(client, refreshed_events, _event_page())
+        child_scope = graph.scope_tree.topLevelItem(0).child(0).child(0)
+        assert child_scope is not None
+        graph.scope_tree.setCurrentItem(child_scope)
+        refreshed_child_call = calls[-1]
+    else:
+        refreshed_child_call = calls[-1]
+    assert refreshed_child_call["kind"] == "definition_graph"
+    assert refreshed_child_call["key"] != old_child_call["key"]
+    assert refreshed_child_call["token"] == "v2-workflow-token-two"
+    _succeed_v2_workflow_call(client, refreshed_child_call, child_graph_payload)
+    assert graph.has_child_graph(CHILD_DEFINITION_ID, 1)
+    refreshed_events = calls[-1]
+    assert refreshed_events["kind"] == "events"
+    assert refreshed_events["after_id"] == 0
+
+
+def test_v2_cleared_run_selection_removes_graph_and_pinned_identity(
+    v2_shell_factory,
+) -> None:
+    from tests.test_console_workflow_execution_projection import _event_page, _snapshot_payload
+
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, _aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    navigation = _open_v2_workflow_runs(window)
+    _succeed_v2_workflow_call(
+        client,
+        calls[-1],
+        {"workflows": [{"workflow_id": "workflow-root", "status": "running"}]},
+    )
+    navigation.workflow_list.setCurrentItem(navigation.workflow_list.topLevelItem(0))
+    _succeed_v2_workflow_call(
+        client,
+        calls[-1],
+        {"workflow_id": "workflow-root", "run_id": "run-01", "status": "running"},
+    )
+    snapshot = _snapshot_payload()
+    snapshot["workflow_status"] = "running"
+    _succeed_v2_workflow_call(client, calls[-1], snapshot)
+    _succeed_v2_workflow_call(client, calls[-1], _event_page())
+
+    workspace = window._shell.workflow_page
+    assert "00000000-0000-4000-8000-000000000001" in workspace.definition_identity_label.text()
+    assert workspace.run_id_label.text() == "run-01"
+    navigation.workflow_list.setCurrentItem(None)
+
+    assert window._workflow_management_controller.snapshot.selected_workflow_id is None
+    assert workspace.run_id_label.text() == ""
+    assert workspace.definition_identity_label.text() == "Pinned definition: not available"
+    assert workspace.graph_v2_widget.snapshot is None
+    assert workspace.graph_status_label.property("state") == "empty"
+
 
 @pytest.mark.parametrize("language", ["en", "ja-JP"])
 def test_v2_workflow_run_graph_tabs_fit_narrow_layout_and_localize(
@@ -5665,6 +5872,69 @@ def test_v2_workflow_run_graph_tabs_fit_narrow_layout_and_localize(
     assert workspace.graph_widget.isVisible()
     assert workspace.graph_widget.width() > 0
     assert workspace.graph_status_label.text()
+
+
+@pytest.mark.parametrize("size", [(1_280, 800), (900, 600), (420, 540)])
+def test_v2_workflow_graph_layout_prioritizes_viewport_and_keeps_inspector_reachable(
+    v2_shell_factory, size: tuple[int, int]
+) -> None:
+    from PySide6.QtWidgets import QGridLayout, QLabel, QSplitter
+
+    from tests.test_console_workflow_execution_projection import _event_page, _snapshot_payload
+
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, _aborted = _instrument_v2_workflow_client(client)
+    window.resize(*size)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    navigation = _open_v2_workflow_runs(window)
+    _succeed_v2_workflow_call(
+        client,
+        calls[-1],
+        {"workflows": [{"workflow_id": "workflow-root", "status": "running"}]},
+    )
+    navigation.workflow_list.setCurrentItem(navigation.workflow_list.topLevelItem(0))
+    _succeed_v2_workflow_call(
+        client,
+        calls[-1],
+        {"workflow_id": "workflow-root", "run_id": "run-01", "status": "running"},
+    )
+    snapshot = _snapshot_payload()
+    snapshot["workflow_status"] = "running"
+    _succeed_v2_workflow_call(client, calls[-1], snapshot)
+    _succeed_v2_workflow_call(client, calls[-1], _event_page())
+
+    if size[0] <= 420:
+        window.navigation_toggle_button.click()
+    _application().processEvents()
+
+    workspace = window._shell.workflow_page
+    graph = workspace.graph_v2_widget
+    splitters = graph.findChildren(QSplitter)
+    assert any(splitter.orientation() == Qt.Orientation.Vertical for splitter in splitters)
+    assert workspace.run_page.findChild(QLabel, "v2WorkflowDetailHeading") is None
+    assert not any(label.text() == "Result" for label in workspace.result_page.findChildren(QLabel))
+    assert graph.detail_tabs.isVisible()
+    assert graph.detail_tabs.width() >= graph.graph_widget.width() - 4
+    header = workspace.run_page.findChild(QGridLayout)
+    assert header is not None
+    header_labels = {
+        label.text(): label
+        for label in workspace.run_page.findChildren(QLabel)
+        if label.text() in {"Workflow ID", "Status", "Run ID", "Definition"}
+    }
+    assert set(header_labels) == {"Workflow ID", "Status", "Run ID", "Definition"}
+    header_rows = [
+        header.getItemPosition(header.indexOf(header_labels[title]))[0]
+        for title in ("Workflow ID", "Status", "Run ID", "Definition")
+    ]
+    assert header_rows == ([0, 1, 2, 3] if size[0] <= 420 else [0, 0, 0, 1])
+    minimum_graph_width = {1_280: 480, 900: 240, 420: 160}[size[0]]
+    assert graph.graph_widget.width() >= minimum_graph_width
+    minimum_graph_height = {1_280: 240, 900: 120, 420: 40}[size[0]]
+    assert graph.graph_widget.graph_view.height() >= minimum_graph_height
+    assert graph.coverage_label.toolTip().startswith("Execution coverage: partial")
+    assert graph.coverage_label.accessibleDescription() == graph.coverage_label.toolTip()
 
 
 def test_v2_workflow_graph_reports_unknown_schema_without_drawing_nodes(

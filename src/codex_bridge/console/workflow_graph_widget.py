@@ -574,6 +574,7 @@ class WorkflowExecutionGraphWidget(QWidget):
     def set_compact_view(self, compact: bool) -> None:
         """Hide the legacy detail column when the v2 execution pane owns details."""
         self._compact_view = compact
+        self.graph_view.setMinimumWidth(220 if compact else 360)
         self.details_panel.setVisible(not compact)
         self.metadata_label.setVisible(not compact)
         self.graph_status_label.setVisible(not compact)
