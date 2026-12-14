@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 from collections.abc import Mapping
 from dataclasses import fields, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from codex_bridge.console.config import ConsoleConfig
 from codex_bridge.console.tunnel_supervisor import TunnelActionState
 from codex_bridge.console.usage_history import get_usage_samples
 from codex_bridge.console.v2 import main_window as v2_main_window
+from codex_bridge.console.v2 import usage_feature as v2_usage_feature
 from codex_bridge.console.widgets import HistoryPane, TimelineEntry
 from tests.console_main_window_test_support import (
     FakeClient,
@@ -872,6 +874,147 @@ def test_v2_usage_invalidation_discards_pending_turns_before_a_new_sequence(
     assert window._usage_feature.request_mode is None
     client.result("usage", _v2_usage_payload())
     assert window._usage_feature.usage_snapshots[("thread-a", "old-turn")] is None
+
+
+def test_v2_ready_runtime_snapshot_restarts_usage_after_identity_change(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_usage_history_path: Path,
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    _set_v2_usage_ready(window, runtime)
+    runtime.timers.usage_initial_timer.stop()
+    window._on_usage_initial_timeout()
+    assert window._usage_feature.request_mode == "initial"
+    old_usage = window._usage_feature.usage
+    usage_request_count = sum(key == "usage" for key, _path, _query in client.requests)
+    sequence_begins: list[None] = []
+    begin_sequence = window._usage_feature._requests.begin_sequence
+
+    def record_sequence_begin() -> None:
+        sequence_begins.append(None)
+        begin_sequence()
+
+    monkeypatch.setattr(window._usage_feature._requests, "begin_sequence", record_sequence_begin)
+
+    runtime._control_token = "replacement-external-token"
+    status_payload = {"bridge": "ready", "app_server": "ready"}
+    assert runtime.apply_api_result(f"bridge-status:{runtime._bridge_generation}", status_payload)
+
+    assert client.aborted_groups[-1] == "usage"
+    assert not window._usage_feature._requests.request_in_flight
+    assert runtime.timers.usage_initial_timer.isActive()
+    assert runtime.timers.usage_poll_timer.isActive()
+    assert not runtime.timers.usage_retry_timer.isActive()
+    assert len(sequence_begins) == 1
+    assert runtime.apply_api_result(f"bridge-status:{runtime._bridge_generation}", status_payload)
+    assert len(sequence_begins) == 1
+    assert sum(key == "usage" for key, _path, _query in client.requests) == usage_request_count
+
+    client.result("usage", _v2_usage_payload(five_hour_used=1, weekly_used=2))
+    assert window._usage_feature.usage == old_usage
+    assert window._usage_feature.stale
+
+    runtime.timers.usage_initial_timer.timeout.emit()
+    assert window._usage_feature.request_mode == "initial"
+    assert sum(key == "usage" for key, _path, _query in client.requests) == (
+        usage_request_count + 1
+    )
+    client.result("usage", _v2_usage_payload(five_hour_used=35, weekly_used=45))
+    assert not window._usage_feature.stale
+    assert window._usage_feature.usage.five_hour is not None
+    assert window._usage_feature.usage.five_hour.remaining_percent == 65
+
+    runtime.timers.usage_poll_timer.timeout.emit()
+    assert window._usage_feature.request_mode == "periodic"
+    assert sum(key == "usage" for key, _path, _query in client.requests) == (
+        usage_request_count + 2
+    )
+    client.result("usage", _v2_usage_payload(five_hour_used=25, weekly_used=35))
+    assert not window._usage_feature.stale
+    assert window._usage_feature.usage.five_hour is not None
+    assert window._usage_feature.usage.five_hour.remaining_percent == 75
+
+
+@pytest.mark.parametrize("blocked_state", ["not_ready", "closing"])
+def test_v2_usage_identity_change_does_not_restart_when_not_ready_or_closing(
+    v2_shell_factory,
+    blocked_state: str,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    _set_v2_usage_ready(window, runtime)
+    runtime.timers.usage_initial_timer.stop()
+    runtime._control_token = "replacement-external-token"
+    if blocked_state == "not_ready":
+        runtime._bridge_ready = False
+    else:
+        runtime._closing = True
+
+    runtime.publish_snapshot()
+
+    assert not runtime.timers.usage_initial_timer.isActive()
+    assert not runtime.timers.usage_poll_timer.isActive()
+    requests_before_repeat = sum(key == "usage" for key, _path, _query in client.requests)
+    runtime.publish_snapshot()
+    assert sum(key == "usage" for key, _path, _query in client.requests) == requests_before_repeat
+    assert not runtime.timers.usage_initial_timer.isActive()
+    assert not runtime.timers.usage_poll_timer.isActive()
+    runtime._closing = False
+
+
+def test_v2_history_window_preserves_observation_time_across_redraw_and_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_shell_factory,
+) -> None:
+    first_expected = datetime(2026, 12, 14, 1, 2, tzinfo=UTC)
+    second_expected = datetime(2026, 12, 14, 1, 4, tzinfo=UTC)
+    observation_times = [first_expected, second_expected]
+
+    class ObservationClock:
+        @staticmethod
+        def now() -> datetime:
+            return observation_times.pop(0)
+
+    monkeypatch.setattr(v2_usage_feature, "datetime", ObservationClock)
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    _set_v2_usage_ready(window, runtime)
+    window._open_usage_history_window()
+    history_window = window._usage_feature.history_window
+    assert history_window is not None
+    assert history_window.updated_label.text() == "Updated —"
+
+    window._usage_feature.request_usage(force=True)
+    assert history_window.updated_label.text() == "Updated —"
+    client.result("usage", _v2_usage_payload(five_hour_used=35, weekly_used=55))
+    first_observation = window._usage_feature._last_observed_at
+    assert first_observation is not None
+    first_label = history_window.updated_label.text()
+    assert first_label == (
+        "Updated " + first_observation.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+    history_window.preset_buttons["7 days"].click()
+    assert history_window.updated_label.text() == first_label
+    history_window.hide()
+    window._open_usage_history_window()
+    assert window._usage_feature.history_window is history_window
+    assert history_window.updated_label.text() == first_label
+    history_window.refresh_button.click()
+    assert window._usage_feature.request_mode == "manual"
+    assert history_window.updated_label.text() == first_label
+    client.failure("usage", "network unavailable")
+    assert history_window.updated_label.text() == first_label
+    assert history_window.live_label.text() == "Stale"
+
+    window._usage_feature.request_usage(force=True)
+    client.result("usage", _v2_usage_payload(five_hour_used=20, weekly_used=30))
+    second_observation = window._usage_feature._last_observed_at
+    assert second_observation == second_expected
+    assert history_window.updated_label.text() == (
+        "Updated " + second_observation.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    )
+    assert history_window.live_label.text() == "● Live"
+    history_window.close()
 
 
 @pytest.mark.parametrize("accept_settings", [False, True])

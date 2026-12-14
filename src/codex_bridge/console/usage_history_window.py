@@ -151,6 +151,7 @@ class UsageHistoryWindow(QMainWindow):
         appearance: AppearanceTheme | None = None,
         usage_provider: Callable[[], CodexUsage] | None = None,
         request_usage: Callable[[], None] | None = None,
+        track_observation_status: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -163,6 +164,9 @@ class UsageHistoryWindow(QMainWindow):
         self._settings = settings if settings is not None else QSettings("CodexBridge", "Console")
         self._appearance = appearance or system_appearance_theme()
         self._request_usage = request_usage
+        self._track_observation_status = track_observation_status
+        self._observation_captured_at: datetime | None = None
+        self._observation_stale = True
         self.setPalette(self._appearance.make_palette())
         self.setStyleSheet(stylesheet_for_theme(self._appearance))
         self._selected_preset = "1 month"
@@ -637,12 +641,15 @@ class UsageHistoryWindow(QMainWindow):
         self._render_forecasts(forecast_samples, forecast_now, lookback_hours)
         self.empty_state_label.setVisible(not samples)
         self.chart_stack.setCurrentWidget(self.chart_content)
-        self.updated_label.setText(
-            tr(
-                "Updated {p0}",
-                p0=datetime.fromtimestamp(self._now()).astimezone().strftime("%H:%M"),
+        if self._track_observation_status:
+            self._render_observation_status()
+        else:
+            self.updated_label.setText(
+                tr(
+                    "Updated {p0}",
+                    p0=datetime.fromtimestamp(self._now()).astimezone().strftime("%H:%M"),
+                )
             )
-        )
         return True
 
     def _refresh_requested(self) -> None:
@@ -656,14 +663,22 @@ class UsageHistoryWindow(QMainWindow):
         captured_at: datetime | None,
         stale: bool,
     ) -> None:
-        self.live_label.setText(tr("Stale") if stale else tr("● Live"))
-        if captured_at is not None:
-            self.updated_label.setText(
-                tr(
-                    "Updated {p0}",
-                    p0=captured_at.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
-                )
+        self._observation_captured_at = captured_at
+        self._observation_stale = stale
+        self._render_observation_status()
+
+    def _render_observation_status(self) -> None:
+        captured_at = self._observation_captured_at
+        self.live_label.setText(tr("Stale") if self._observation_stale else tr("● Live"))
+        if captured_at is None:
+            self.updated_label.setText(tr("Updated —"))
+            return
+        self.updated_label.setText(
+            tr(
+                "Updated {p0}",
+                p0=captured_at.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
             )
+        )
 
     def _render_forecasts(
         self, samples: list[UsageHistorySample], now_epoch: float, lookback_hours: int

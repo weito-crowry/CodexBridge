@@ -147,18 +147,26 @@ class V2UsageFeature:
             id(token) if isinstance(token, str) else None,
         )
 
-    def synchronize_identity(self) -> None:
+    def synchronize_identity(self) -> bool:
         identity = self._current_identity()
         if identity == self._request_identity:
-            return
+            return False
         self.invalidate_sequence()
         self._request_identity = identity
+        if self._usage_ready() and not self._runtime._closing:
+            self._requests.begin_sequence()
+        return True
 
     def _usage_ready(self) -> bool:
         return self._runtime._bridge_ready and self._runtime._app_server_ready
 
     def begin_sequence(self) -> None:
-        self.synchronize_identity()
+        if self.synchronize_identity():
+            return
+        if self._runtime._closing or not self._usage_ready():
+            return
+        if self._requests.sequence_active:
+            return
         self._requests.begin_sequence()
 
     def invalidate_sequence(self) -> None:
@@ -297,6 +305,7 @@ class V2UsageFeature:
                 appearance=self._appearance(),
                 usage_provider=lambda: self._presentation.usage,
                 request_usage=lambda: self.request_usage(force=True),
+                track_observation_status=True,
                 parent=self._parent,
             )
         else:
