@@ -44,6 +44,7 @@ class V2Header(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("v2Header")
         self.layout_grid = QGridLayout(self)
         self.layout_grid.setContentsMargins(0, 0, 0, 0)
         self.layout_grid.setHorizontalSpacing(10)
@@ -59,12 +60,24 @@ class V2Header(QWidget):
         self.navigation_toggle_button.setText("☰")
         self.navigation_toggle_button.setCheckable(True)
         self.navigation_toggle_button.setChecked(True)
+        self.navigation_toggle_button.setObjectName("v2NavigationToggle")
         self.navigation_toggle_button.setAccessibleName(tr("Toggle navigation"))
         self.navigation_toggle_button.setToolTip(tr("Toggle navigation"))
         self.navigation_toggle_button.clicked.connect(
             lambda opened: self.navigation_toggled.emit(opened)
         )
-        brand_layout.addWidget(self.navigation_toggle_button)
+        brand_icon_label = QLabel(brand_group)
+        brand_icon_label.setObjectName("v2BrandIcon")
+        brand_icon_label.setAccessibleName("CodexBridge")
+        brand_icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        brand_icon_label.setFixedSize(24, 24)
+        application_icon = self.window().windowIcon()
+        if application_icon.isNull():
+            brand_icon_label.setText("↗")
+        else:
+            brand_icon_label.setPixmap(application_icon.pixmap(20, 20))
+        self.brand_icon_label = brand_icon_label
+        brand_layout.addWidget(brand_icon_label)
         brand = QLabel("CodexBridge", brand_group)
         brand.setObjectName("v2Brand")
         brand_layout.addWidget(brand)
@@ -77,9 +90,11 @@ class V2Header(QWidget):
         self.page_group.setExclusive(True)
         self.thread_button = QPushButton(tr("Thread"), mode_group)
         self.thread_button.setCheckable(True)
+        self.thread_button.setObjectName("v2ThreadMode")
         self.thread_button.setAccessibleName(tr("Thread"))
         self.workflow_button = QPushButton(tr("Workflow"), mode_group)
         self.workflow_button.setCheckable(True)
+        self.workflow_button.setObjectName("v2WorkflowMode")
         self.workflow_button.setAccessibleName(tr("Workflow"))
         self.page_group.addButton(self.thread_button, 0)
         self.page_group.addButton(self.workflow_button, 1)
@@ -92,6 +107,7 @@ class V2Header(QWidget):
         self.right_header_layout.setContentsMargins(0, 0, 0, 0)
         self.right_header_layout.setSpacing(6)
         self.new_action_button = QPushButton(self.right_header)
+        self.new_action_button.setObjectName("v2NewAction")
         self.new_action_button.setEnabled(False)
         self.connection_status_label = QToolButton(self.right_header)
         self.connection_status_label.setText(tr("Connection checking"))
@@ -111,13 +127,17 @@ class V2Header(QWidget):
         self.refresh_button = QPushButton(tr("Refresh"), self.right_header)
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
         self.settings_button = QToolButton(self.right_header)
+        self.settings_button.setObjectName("v2SettingsButton")
         self.settings_button.setText(tr("Settings"))
+        self.settings_button.setAccessibleName(tr("Settings"))
+        self.settings_button.setToolTip(tr("Settings"))
         self.settings_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.right_header_layout.addWidget(self.new_action_button)
         self.right_header_layout.addWidget(self.connection_status_label, 1)
         self.right_header_layout.addWidget(self.usage_status_label)
         self.right_header_layout.addWidget(self.refresh_button)
         self.right_header_layout.addWidget(self.settings_button)
+        self.right_header_layout.addWidget(self.navigation_toggle_button)
         self.new_action_button.clicked.connect(self.new_action_requested.emit)
 
         self.layout_grid.addWidget(brand_group, 0, 0)
@@ -199,8 +219,8 @@ class ThreadWorkspacePage(QWidget):
         super().__init__(parent)
         self.setObjectName("v2ThreadWorkspace")
         thread_layout = QVBoxLayout(self)
-        thread_layout.setContentsMargins(8, 6, 8, 6)
-        thread_layout.setSpacing(10)
+        thread_layout.setContentsMargins(8, 6, 8, 4)
+        thread_layout.setSpacing(6)
         thread_heading = QHBoxLayout()
         self.thread_title_label = QLabel(tr("No thread selected."), self)
         self.thread_title_label.setObjectName("v2ThreadTitle")
@@ -312,6 +332,7 @@ class ThreadNavigationPage(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("v2ThreadNavigation")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
@@ -347,6 +368,7 @@ class ConsoleV2Shell(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setObjectName("consoleV2Shell")
         self._settings = settings
         self._navigation_width = DEFAULT_NAVIGATION_WIDTH
         self._navigation_collapsed = False
@@ -354,9 +376,10 @@ class ConsoleV2Shell(QWidget):
         self._workflow_subpage = "definitions"
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 8)
-        layout.setSpacing(8)
+        layout.setContentsMargins(8, 0, 8, 4)
+        layout.setSpacing(4)
         self.header = V2Header(self)
+        self.header.layout_grid.setContentsMargins(12, 5, 12, 6)
         layout.addWidget(self.header)
 
         self.page_stack = QStackedWidget(self)

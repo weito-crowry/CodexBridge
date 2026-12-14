@@ -325,11 +325,13 @@ class AppearanceController(QObject):
         settings: QSettings,
         *,
         system_scheme_getter: Callable[[], object] | None = None,
+        stylesheet_extension: Callable[[AppearanceTheme], str] | None = None,
     ) -> None:
         super().__init__(window)
         self._window = window
         self._settings = settings
         self._system_scheme_getter = system_scheme_getter or self._read_system_scheme
+        self._stylesheet_extension = stylesheet_extension
         stored_mode = settings.value(self.settings_key, "System")
         self.mode: AppearanceMode = stored_mode if stored_mode in self.modes else "System"
         self.theme = self._resolve_theme()
@@ -418,7 +420,10 @@ class AppearanceController(QObject):
         if isinstance(application, QApplication):
             application.setPalette(palette)
         window.setPalette(palette)
-        window.setStyleSheet(stylesheet_for_theme(self.theme))
+        stylesheet = stylesheet_for_theme(self.theme)
+        if self._stylesheet_extension is not None:
+            stylesheet += self._stylesheet_extension(self.theme)
+        window.setStyleSheet(stylesheet)
         usage_presentation = getattr(window, "_usage_presentation", None)
         if usage_presentation is not None:
             usage_presentation.render_usage_status()
@@ -431,12 +436,26 @@ def install_appearance(
     window: Any,
     settings: QSettings | None,
     system_scheme_getter: Callable[[], object] | None,
+    *,
+    stylesheet_extension: Callable[[AppearanceTheme], str] | None = None,
 ) -> None:
     appearance_settings = settings if settings is not None else QSettings("CodexBridge", "Console")
+    resolved_extension = stylesheet_extension
+    shell = getattr(window, "_shell", None)
+    shell_object_name = getattr(shell, "objectName", None)
+    if (
+        resolved_extension is None
+        and callable(shell_object_name)
+        and shell_object_name() == "consoleV2Shell"
+    ):
+        from .v2.appearance import stylesheet_for_v2_theme
+
+        resolved_extension = stylesheet_for_v2_theme
     window._appearance_settings = appearance_settings
     window._appearance_controller = AppearanceController(
         window,
         appearance_settings,
         system_scheme_getter=system_scheme_getter,
+        stylesheet_extension=resolved_extension,
     )
     window._appearance_controller.apply()

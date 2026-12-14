@@ -156,6 +156,7 @@ def test_v2_composer_keeps_controls_reachable_and_attachment_row_collapses() -> 
                     assert widget.controls_container.contentsRect().contains(control.geometry())
 
             if width == 900:
+                assert widget.controls_container.minimumHeight() == 30
                 row_controls = (
                     widget.attachment_add_button,
                     widget.access_combo,
@@ -165,6 +166,8 @@ def test_v2_composer_keeps_controls_reachable_and_attachment_row_collapses() -> 
                     widget.send_button,
                 )
                 assert len({control.geometry().center().y() for control in row_controls}) == 1
+            elif width == 420:
+                assert widget.controls_container.minimumHeight() == 58
 
         widget.set_status("Request failed", error=True)
         assert widget.status_label.isVisible()

@@ -391,6 +391,13 @@ class V2RuntimeFeature:
         self._synchronize_bridge_generation()
         self._snapshot = snapshot
         self._status_button.setText(_short_runtime_status(snapshot))
+        runtime_status = runtime_overall_state(snapshot)
+        if self._status_button.property("runtimeStatus") != runtime_status:
+            self._status_button.setProperty("runtimeStatus", runtime_status)
+            style = self._status_button.style()
+            style.unpolish(self._status_button)
+            style.polish(self._status_button)
+            self._status_button.update()
         self._status_button.setToolTip(_runtime_tooltip(snapshot))
         if self._dialog is not None:
             self._dialog.apply_snapshot(snapshot, self._config)
