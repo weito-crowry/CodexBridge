@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import fields, replace
 
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint
 from PySide6.QtGui import QFont, QInputMethodEvent
 from PySide6.QtWidgets import QApplication
 
@@ -105,7 +105,7 @@ def test_v2_composer_recalculates_silent_restore_ime_font_and_width_changes() ->
 
         font.setPointSizeF(font.pointSizeF() - 4)
         widget.input.setFont(font)
-        widget.set_prompt_text("x" * 350)
+        widget.set_prompt_text("x" * 250)
         app.processEvents()
         wide_wrapped_height = widget.input.height()
         widget.resize(320, 360)
@@ -126,14 +126,18 @@ def test_v2_composer_keeps_controls_reachable_and_attachment_row_collapses() -> 
         widget.set_access("danger-full-access")
         widget.set_stop_state(visible=True, enabled=True)
         widget.set_send_enabled(True)
+        widget.options_button.click()
 
         for width in (900, 420, 320, 204):
             app = _show_composer(widget, width)
             app.processEvents()
 
-            assert widget.attachment_add_button.parentWidget() is widget.controls_container
+            assert widget.input_bar_layout.indexOf(widget.attachment_add_button) >= 0
+            assert widget.input_bar_layout.indexOf(widget.input) >= 0
+            assert widget.input_bar_layout.indexOf(widget.send_button) >= 0
+            assert widget.input_bar_layout.indexOf(widget.stop_button) >= 0
             assert not widget.attachment_bar.isVisible()
-            assert widget.controls_grid.rowCount() <= 2
+            assert widget.controls_container.isVisible()
             assert widget.cwd_container.isVisible()
             assert widget.selected_access == "danger-full-access"
             assert widget.selected_model == "gpt-6.1-sol"
@@ -145,29 +149,29 @@ def test_v2_composer_keeps_controls_reachable_and_attachment_row_collapses() -> 
 
             if width == 204:
                 assert widget._ultra_compact_controls
-                for control in (
-                    widget.attachment_add_button,
-                    widget.access_combo,
-                    widget.model_combo,
-                    widget.effort_combo,
-                    widget.stop_button,
-                    widget.send_button,
-                ):
+                assert widget.controls_grid.rowCount() == 3
+                for control in (widget.access_combo, widget.model_combo, widget.effort_combo):
                     assert widget.controls_container.contentsRect().contains(control.geometry())
 
             if width == 900:
                 assert widget.controls_container.minimumHeight() == 30
                 row_controls = (
                     widget.attachment_add_button,
-                    widget.access_combo,
-                    widget.model_combo,
-                    widget.effort_combo,
+                    widget.input,
                     widget.stop_button,
                     widget.send_button,
                 )
-                assert len({control.geometry().center().y() for control in row_controls}) == 1
+                assert (
+                    len(
+                        {
+                            control.mapTo(widget, control.rect().center()).y()
+                            for control in row_controls
+                        }
+                    )
+                    == 1
+                )
             elif width == 420:
-                assert widget.controls_container.minimumHeight() == 58
+                assert widget.controls_container.minimumHeight() == 30
 
         widget.set_status("Request failed", error=True)
         assert widget.status_label.isVisible()
@@ -195,17 +199,76 @@ def test_v2_composer_keeps_controls_reachable_and_attachment_row_collapses() -> 
         app.processEvents()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
         app.processEvents()
+        widget.options_button.setChecked(True)
+        app.processEvents()
         assert widget._ultra_compact_controls
         assert widget.attachment_bar.isVisible()
-        for control in (
-            widget.attachment_add_button,
-            widget.access_combo,
-            widget.model_combo,
-            widget.effort_combo,
-            widget.stop_button,
-            widget.send_button,
-        ):
+        for control in (widget.access_combo, widget.model_combo, widget.effort_combo):
             assert widget.controls_container.contentsRect().contains(control.geometry())
+        assert widget.input.width() >= 48
+    finally:
+        widget.close()
+
+
+def test_v2_composer_puts_input_actions_in_one_bar_and_reveals_settings_on_demand() -> None:
+    app = _application()
+    widget = ComposerWidget(presentation_mode="v2")
+    try:
+        widget.set_draft_mode(True)
+        widget.set_model_options([("gpt-6.1-sol", "gpt-6.1-sol")], "gpt-6.1-sol", available=True)
+        widget.set_effort_options([("high", "high")], "high")
+        widget.set_access("danger-full-access")
+        widget.set_send_enabled(True)
+        widget.set_stop_state(visible=True, enabled=False)
+        _show_composer(widget, 900)
+
+        assert widget.target_label.isHidden()
+        assert widget.composer_surface.isVisible()
+        assert widget.input_bar_layout.indexOf(widget.attachment_add_button) >= 0
+        assert widget.input_bar_layout.indexOf(widget.input) >= 0
+        assert widget.input_bar_layout.indexOf(widget.send_button) >= 0
+        assert widget.input_bar_layout.indexOf(widget.stop_button) >= 0
+        row_centers = {
+            control.mapTo(widget, control.rect().center()).y()
+            for control in (
+                widget.attachment_add_button,
+                widget.input,
+                widget.send_button,
+                widget.stop_button,
+            )
+        }
+        assert len(row_centers) == 1
+        assert widget.send_button.isEnabled()
+        assert widget.stop_button.isVisible() and not widget.stop_button.isEnabled()
+        assert not widget.access_combo.isVisible()
+        assert not widget.model_combo.isVisible()
+        assert not widget.effort_combo.isVisible()
+        assert "Full Access" in widget.option_summary_label.text()
+        assert "gpt-6.1-sol" in widget.option_summary_label.text()
+        assert "high" in widget.option_summary_label.text()
+
+        widget.options_button.click()
+        app.processEvents()
+        assert widget.controls_container.isVisible()
+        assert all(
+            control.isVisible()
+            for control in (widget.access_combo, widget.model_combo, widget.effort_combo)
+        )
+
+        widget.resize(220, 360)
+        widget.set_prompt_text("この画面構成を確認しています。")
+        app.processEvents()
+        assert widget.input.width() >= 48
+        assert widget.input.verticalScrollBar().maximum() == 0
+        input_bottom = widget.input.mapTo(widget, QPoint(0, 0)).y() + widget.input.height()
+        options_top = widget.options_button.mapTo(widget, QPoint(0, 0)).y()
+        assert input_bottom <= options_top
+        assert not widget.option_summary_label.isVisible()
+        assert "Access: Full Access" in widget.options_button.accessibleDescription()
+        assert widget.access_combo.isVisible()
+        assert widget.controls_grid.rowCount() >= 2
+        assert widget.send_button.accessibleName() == "Send"
+        assert widget.stop_button.accessibleName() == "Stop"
     finally:
         widget.close()
 
@@ -217,6 +280,10 @@ def test_v1_composer_keeps_its_fixed_input_and_separate_attachment_control() -> 
         assert widget.input.minimumHeight() == 70
         assert widget.input.maximumHeight() == 150
         assert widget.attachment_add_button.parentWidget() is widget.attachment_bar
+        assert widget.send_button.accessibleName() == ""
+        assert widget.send_button.toolTip() == ""
+        assert widget.stop_button.accessibleName() == ""
+        assert widget.stop_button.toolTip() == ""
     finally:
         widget.close()
 
@@ -257,6 +324,7 @@ def test_v2_workspace_keeps_narrow_draft_attachment_controls_inside_container() 
         composer.set_attachments((r"C:\ui7-fake-data\preview-note.txt",))
         composer.set_send_enabled(True)
         composer.set_stop_state(visible=False, enabled=False)
+        composer.options_button.click()
 
         QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
         app.processEvents()
@@ -267,14 +335,10 @@ def test_v2_workspace_keeps_narrow_draft_attachment_controls_inside_container() 
         assert composer.attachment_bar.isVisible()
         assert composer.cwd_container.isVisible()
         assert composer._ultra_compact_controls
-        for control in (
-            composer.attachment_add_button,
-            composer.access_combo,
-            composer.model_combo,
-            composer.effort_combo,
-            composer.send_button,
-        ):
+        assert composer.options_button.isChecked()
+        for control in (composer.access_combo, composer.model_combo, composer.effort_combo):
             assert composer.controls_container.contentsRect().contains(control.geometry())
+        assert composer.input.width() >= 48
         assert window._history_pane._scroll.viewport().height() > 0
     finally:
         _close_fake_v2_window(window, runtime, app)

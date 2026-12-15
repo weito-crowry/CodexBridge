@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from math import ceil
+from typing import Literal
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -247,8 +248,12 @@ class HistoryPane(QWidget):
         *,
         floating_newest_button: bool = False,
         center_content_max_width: int | None = None,
+        presentation_mode: Literal["v1", "v2"] = "v1",
     ) -> None:
         super().__init__(parent)
+        if presentation_mode not in {"v1", "v2"}:
+            raise ValueError(f"Unsupported history presentation mode: {presentation_mode}")
+        self._presentation_mode = presentation_mode
         self._mode = "Conversation"
         self._expanded_conversation_items: set[tuple[str, str]] = set()
         self._timeline_turn_ids: set[str] = set()
@@ -258,12 +263,18 @@ class HistoryPane(QWidget):
         self._pending_request_label = ""
         self.conversation_mode_button = QPushButton(tr("Conversation"))
         self.conversation_mode_button.setObjectName("historyModeButton")
+        if presentation_mode == "v2":
+            self.conversation_mode_button.setProperty("presentationMode", "v2")
         self.conversation_mode_button.setCheckable(True)
         self.details_mode_button = QPushButton(tr("Details"))
         self.details_mode_button.setObjectName("historyModeButton")
+        if presentation_mode == "v2":
+            self.details_mode_button.setProperty("presentationMode", "v2")
         self.details_mode_button.setCheckable(True)
         self.messages_mode_button = QPushButton(tr("Messages"))
         self.messages_mode_button.setObjectName("historyModeButton")
+        if presentation_mode == "v2":
+            self.messages_mode_button.setProperty("presentationMode", "v2")
         self.messages_mode_button.setCheckable(True)
         mode_group = QButtonGroup(self)
         mode_group.setExclusive(True)
@@ -305,6 +316,13 @@ class HistoryPane(QWidget):
         self._content_layout = QVBoxLayout(self._content)
         self._content_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self._scroll = QScrollArea()
+        if presentation_mode == "v2":
+            self._scroll.setObjectName("v2HistoryScroll")
+            self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+            self._scroll.viewport().setObjectName("v2HistoryViewport")
+            self._content.setObjectName("v2HistoryContent")
+            self._content_layout.setContentsMargins(24, 14, 24, 20)
+            self._content_layout.setSpacing(14)
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setWidget(self._content)
@@ -333,6 +351,9 @@ class HistoryPane(QWidget):
         scrollbar.sliderPressed.connect(self._on_slider_pressed)
         scrollbar.sliderReleased.connect(self._on_slider_released)
         layout = QVBoxLayout(self)
+        if presentation_mode == "v2":
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(8)
         layout.addLayout(mode_bar)
         layout.addWidget(self.execution_details_button, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.pending_notice_label)
@@ -498,7 +519,7 @@ class HistoryPane(QWidget):
                 def on_expanded_changed(expanded: bool) -> None:
                     self._set_conversation_item_expanded(item_key, expanded)
 
-                return build_conversation_row(
+                widget = build_conversation_row(
                     entry,
                     expanded=item_key in self._expanded_conversation_items,
                     is_running=_item_is_running(entry),
@@ -506,7 +527,11 @@ class HistoryPane(QWidget):
                     spinner_factory=_HistoryRunningSpinner,
                     copy_text=copy_to_clipboard,
                     on_expanded_changed=on_expanded_changed,
+                    presentation_mode=self._presentation_mode,
                 )
+                if self._presentation_mode == "v2":
+                    widget.setMaximumWidth(840)
+                return widget
             return self._card(row.value)
         assert isinstance(row.value, str)
         label = QLabel(row.value)

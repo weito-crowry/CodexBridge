@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QSettings, Qt, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QProcess, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QDesktopServices, QInputMethodEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
     QDialog,
     QLabel,
     QMessageBox,
+    QPushButton,
+    QSplitter,
     QTreeWidgetItem,
     QWidget,
 )
@@ -1269,6 +1271,135 @@ def test_v2_navigation_header_splitter_and_mode_specific_actions(
     assert "workflow" in window.new_action_button.text().casefold()
     window.thread_button.setFocus(Qt.FocusReason.OtherFocusReason)
     assert window.thread_button.hasFocus()
+
+
+def test_v2_reference_layout_uses_valid_splitter_and_coherent_synthetic_preview(
+    monkeypatch,
+    v2_shell_factory,
+) -> None:
+    original_set_collapsible = QSplitter.setCollapsible
+    splitter_updates: list[tuple[int, int]] = []
+
+    def set_collapsible_after_child(splitter: QSplitter, index: int, collapsible: bool) -> None:
+        assert 0 <= index < splitter.count()
+        splitter_updates.append((index, splitter.count()))
+        original_set_collapsible(splitter, index, collapsible)
+
+    monkeypatch.setattr(QSplitter, "setCollapsible", set_collapsible_after_child)
+    window, _client, _runtime, _probe, _settings = v2_shell_factory()
+    application = _application()
+
+    assert sorted(index for index, _count in splitter_updates) == [0, 1]
+    assert window.navigation_splitter.count() == 2
+    assert window._shell.header.mode_group_widget.objectName() == "v2ModeGroup"
+    assert window.thread_button.parentWidget() is window.workflow_button.parentWidget()
+    assert window.thread_button.parentWidget().minimumWidth() >= 320
+    assert window._shell.header.brand_label.minimumHeight() >= 28
+    assert window.thread_pane._presentation_mode == "v2"
+    assert window.history_pane._presentation_mode == "v2"
+
+    for size in ((1_280, 800), (1_648, 928), (900, 600), (420, 540)):
+        window.resize(*size)
+        window.show()
+        application.processEvents()
+        header = window._shell.header
+        for control in (
+            header.mode_group_widget,
+            window.new_action_button,
+            window.connection_status_label,
+            window._refresh_button,
+            window._settings_button,
+            window.navigation_toggle_button,
+        ):
+            top_left = control.mapTo(header, control.rect().topLeft())
+            bottom_right = control.mapTo(header, control.rect().bottomRight())
+            assert top_left.x() >= 0
+            assert top_left.y() >= 0
+            assert bottom_right.x() <= header.width()
+            assert bottom_right.y() <= header.height()
+            assert control.width() > 0
+
+    window.thread_pane.set_threads(
+        [
+            {"id": "preview-selected", "name": "Appearance review", "cwd": r"C:\\preview\\console"},
+            {
+                "id": "preview-running",
+                "name": "Running workflow check",
+                "cwd": r"C:\\preview\\console",
+            },
+            {"id": "preview-three", "name": "Thread list actions", "cwd": r"C:\\preview\\console"},
+            {"id": "preview-four", "name": "Compact navigation", "cwd": r"C:\\preview\\console"},
+            {
+                "id": "preview-five",
+                "name": "History scroll behavior",
+                "cwd": r"C:\\preview\\console",
+            },
+        ],
+        active_thread_ids={"preview-running"},
+        thread_statuses={"preview-selected": "completed", "preview-running": "in_progress"},
+        project_names={r"C:\\preview\\console": "Console"},
+    )
+    selected_item = window.thread_pane._tree_item_for_thread("preview-selected")
+    running_item = window.thread_pane._tree_item_for_thread("preview-running")
+    assert selected_item is not None and running_item is not None
+    assert selected_item.sizeHint(0).height() >= 42
+    assert running_item.data(0, window.thread_pane._RUNNING_MARKER_ROLE) == "managed"
+    window.thread_pane.restore_selected_thread("preview-selected")
+    assert window.thread_pane.list_widget.currentItem() is selected_item
+    assert selected_item.data(0, Qt.ItemDataRole.UserRole) == "preview-selected"
+
+    window._thread_page.thread_title_label.setText("Appearance review")
+    window._thread_page.thread_status_label.setText("Completed")
+    window.history_pane.set_timeline(
+        (
+            TimelineEntry(
+                "preview-turn",
+                "preview-user",
+                "User",
+                "You",
+                "Review this layout.",
+                None,
+                (),
+                1_000,
+                1_200,
+            ),
+            TimelineEntry(
+                "preview-turn",
+                "preview-agent",
+                "Agent",
+                "Codex",
+                "The selected thread and history agree.",
+                None,
+                (),
+                1_300,
+                1_700,
+            ),
+            TimelineEntry(
+                "preview-turn",
+                "preview-tool",
+                "Command",
+                "Terminal",
+                "uv run pytest -q tests/test_console_v2_main_window.py",
+                "completed",
+                ("exit code: 0",),
+                1_800,
+                2_100,
+            ),
+        ),
+        turn_statuses={"preview-turn": "completed"},
+    )
+    tool_row = window.history_pane._timeline_row_widgets[("card", "preview-turn", "preview-tool")]
+    assert tool_row.findChild(QPushButton, "conversationDisclosure") is not None
+    assert window.thread_title_label.text() == "Appearance review"
+    assert window.thread_status_label.text() == "Completed"
+    window._shell.header.usage_status_label.setText("Usage fixture · 62%")
+    assert "fixture" in window._shell.header.usage_status_label.text().casefold()
+    window.composer_widget.set_prompt_text("この画面構成を確認しています。")
+    _process_layout(application)
+    composer = window.composer_widget
+    input_bottom = composer.input.mapTo(composer, QPoint(0, 0)).y() + composer.input.height()
+    options_top = composer.options_button.mapTo(composer, QPoint(0, 0)).y()
+    assert input_bottom <= options_top
 
 
 def test_v2_shell_exposes_replaceable_workflow_page_boundary(v2_shell_factory) -> None:

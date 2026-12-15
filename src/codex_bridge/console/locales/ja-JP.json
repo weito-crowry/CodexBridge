@@ -354,6 +354,8 @@
   "CWD": "作業フォルダー",
   "Access: Default": "アクセス: 既定",
   "Access: Full Access": "アクセス: Full Access",
+  "Composer options": "入力オプション",
+  "Composer option values": "入力オプションの実効値",
   "Model: Default": "モデル: 既定",
   "Effort: Default": "推論量: 既定",
   "Send": "送信",

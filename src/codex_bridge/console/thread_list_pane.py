@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import os
 from collections.abc import Collection, Mapping, Sequence
-from typing import cast
+from typing import Literal, cast
 
-from PySide6.QtCore import QDir, QPoint, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QDir, QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -89,8 +89,14 @@ class ThreadListPane(QWidget):
         *,
         allow_thread_modification: bool = True,
         notify_on_current_item: bool = False,
+        presentation_mode: Literal["v1", "v2"] = "v1",
     ) -> None:
         super().__init__(parent)
+        if presentation_mode not in {"v1", "v2"}:
+            raise ValueError(f"Unsupported thread list presentation mode: {presentation_mode}")
+        self._presentation_mode = presentation_mode
+        if presentation_mode == "v2":
+            self.setObjectName("v2ThreadListPane")
         self._allow_thread_modification = allow_thread_modification
         self._threads: list[dict[str, object]] = []
         self._server_threads: list[dict[str, object]] = []
@@ -112,12 +118,22 @@ class ThreadListPane(QWidget):
         self._spinner_timer.setInterval(_SPINNER_INTERVAL_MS)
         self._spinner_timer.timeout.connect(self._advance_running_spinner)
         title = QLabel(tr("Threads"))
+        if presentation_mode == "v2":
+            title.setObjectName("v2ThreadListTitle")
         self.refresh_button = QPushButton(tr("Refresh"))
+        if presentation_mode == "v2":
+            self.refresh_button.setObjectName("v2ThreadListRefresh")
         self.filter_edit = QLineEdit()
+        if presentation_mode == "v2":
+            self.filter_edit.setObjectName("v2ThreadListFilter")
+            self.filter_edit.setMinimumHeight(38)
         self.filter_edit.setPlaceholderText(tr("Filter threads"))
         self.list_widget = QTreeWidget()
         self.list_widget.setObjectName("threadList")
         self.list_widget.setHeaderHidden(True)
+        if presentation_mode == "v2":
+            self.list_widget.setIconSize(QSize(16, 16))
+            self.list_widget.setIndentation(16)
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
         self.filter_edit.textChanged.connect(self._render)
         self.list_widget.itemActivated.connect(self._emit_selected)
@@ -132,10 +148,18 @@ class ThreadListPane(QWidget):
         header, self.name_untitled_button = build_thread_list_header(
             title, self.refresh_button, self.bulk_thread_naming_requested.emit
         )
+        if presentation_mode == "v2":
+            header.setContentsMargins(0, 0, 0, 0)
+            header.setSpacing(5)
+            self.name_untitled_button.setMinimumHeight(30)
+            self.refresh_button.setMinimumHeight(30)
         if not allow_thread_modification:
             self.name_untitled_button.setEnabled(False)
             self.name_untitled_button.setToolTip(tr("Available in a later version."))
         layout = QVBoxLayout(self)
+        if presentation_mode == "v2":
+            layout.setContentsMargins(14, 10, 14, 12)
+            layout.setSpacing(10)
         layout.addLayout(header)
         layout.addWidget(self.filter_edit)
         layout.addWidget(self.list_widget, 1)
@@ -442,6 +466,8 @@ class ThreadListPane(QWidget):
                 group_cwd = group_cwds[group_key]
                 state_key = group_key if group_key is not None else self._OTHER_GROUP_KEY
                 parent = QTreeWidgetItem([project_label(group_key, group_cwd)])
+                if self._presentation_mode == "v2":
+                    parent.setSizeHint(0, QSize(0, 36))
                 parent.setData(0, Qt.ItemDataRole.UserRole, None)
                 if running:
                     parent.setData(0, self._RUNNING_PROJECT_ROLE, True)
@@ -471,6 +497,8 @@ class ThreadListPane(QWidget):
                     )
                     status_marker = "" if marker_kind is not None else _thread_status_marker(status)
                     item = QTreeWidgetItem([f"{status_marker}{title}" if status_marker else title])
+                    if self._presentation_mode == "v2":
+                        item.setSizeHint(0, QSize(0, 44))
                     item.setData(0, Qt.ItemDataRole.UserRole, thread_id)
                     item.setToolTip(0, thread_id)
                     last = self._last_turns.get(thread_id)
@@ -549,6 +577,8 @@ class ThreadListPane(QWidget):
             ]
             if matching_running_groups:
                 running_section = QTreeWidgetItem([tr("Currently running")])
+                if self._presentation_mode == "v2":
+                    running_section.setSizeHint(0, QSize(0, 38))
                 running_section.setData(0, Qt.ItemDataRole.UserRole, None)
                 running_section.setData(0, self._RUNNING_SECTION_ROLE, True)
                 self.list_widget.addTopLevelItem(running_section)

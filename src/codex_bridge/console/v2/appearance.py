@@ -37,15 +37,23 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
         QWidget#consoleV2Shell {{ background-color: {window}; color: {text}; }}
         QWidget#consoleV2Shell QWidget#v2Header {{
             background-color: {surface}; border-bottom: 1px solid {border};
+            min-height: 40px;
         }}
         QWidget#consoleV2Shell QLabel#v2Brand {{
-            color: {text}; font-size: 15px; font-weight: 700;
+            color: {text}; font-size: 22px; font-weight: 700;
         }}
         QWidget#consoleV2Shell QLabel#v2BrandIcon {{
-            color: {link}; font-size: 18px; font-weight: 700;
+            color: {link}; font-size: 22px; font-weight: 700;
         }}
         QWidget#consoleV2Shell QPushButton, QWidget#consoleV2Shell QToolButton {{
-            border-radius: 6px; padding: 4px 8px;
+            border-radius: 7px; padding: 5px 10px; min-height: 30px;
+        }}
+        QWidget#consoleV2Shell QPushButton[compactHeader="true"],
+        QWidget#consoleV2Shell QToolButton[compactHeader="true"] {{
+            padding: 2px 7px; min-height: 20px;
+        }}
+        QWidget#consoleV2Shell QLabel#v2UsageStatus[compactHeader="true"] {{
+            padding: 0 6px;
         }}
         QWidget#consoleV2Shell QPushButton:focus, QWidget#consoleV2Shell QToolButton:focus,
         QWidget#consoleV2Shell QLineEdit:focus, QWidget#consoleV2Shell QComboBox:focus {{
@@ -53,16 +61,24 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
         }}
         QWidget#consoleV2Shell QToolButton#v2NavigationToggle,
         QWidget#consoleV2Shell QToolButton#v2SettingsButton {{
-            min-width: 26px; padding: 3px 6px;
+            min-width: 30px; padding: 3px 7px; color: {muted};
+        }}
+        QWidget#consoleV2Shell QWidget#v2ModeGroup {{
+            background-color: {alternate}; border: 1px solid {border};
+            border-radius: 14px;
         }}
         QWidget#consoleV2Shell QPushButton#v2ThreadMode,
         QWidget#consoleV2Shell QPushButton#v2WorkflowMode {{
-            background-color: transparent; border: 0; border-radius: 12px;
-            padding: 4px 12px;
+            background-color: transparent; border: 0; border-radius: 11px;
+            padding: 5px 18px; font-size: 14px; font-weight: 600;
         }}
         QWidget#consoleV2Shell QPushButton#v2ThreadMode:checked,
         QWidget#consoleV2Shell QPushButton#v2WorkflowMode:checked {{
             background-color: {selected_surface}; color: {text};
+        }}
+        QWidget#consoleV2Shell QPushButton#v2ThreadMode[compactHeader="true"],
+        QWidget#consoleV2Shell QPushButton#v2WorkflowMode[compactHeader="true"] {{
+            padding: 2px 12px;
         }}
         QWidget#consoleV2Shell QPushButton#v2NewAction {{
             background-color: {selection}; color: {selection_text};
@@ -94,28 +110,65 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
         QWidget#consoleV2Shell QWidget#v2ThreadNavigation {{
             background-color: {alternate};
         }}
-        QWidget#consoleV2Shell QWidget#v2ThreadNavigation QLineEdit {{
+        QWidget#consoleV2Shell QWidget#v2ThreadListPane {{
+            background-color: {alternate};
+        }}
+        QWidget#consoleV2Shell QLabel#v2ThreadListTitle {{
+            color: {text}; font-size: 16px; font-weight: 650;
+        }}
+        QWidget#consoleV2Shell QLineEdit#v2ThreadListFilter {{
             background-color: {surface}; border: 1px solid {border};
-            border-radius: 8px; padding: 5px 8px;
+            border-radius: 11px; padding: 8px 12px; font-size: 14px;
+        }}
+        QWidget#consoleV2Shell QPushButton#nameUntitledThreadsButton,
+        QWidget#consoleV2Shell QPushButton#v2ThreadListRefresh {{
+            background-color: transparent; border: 0; color: {muted};
+            font-size: 12px; padding: 4px 5px;
+        }}
+        QWidget#consoleV2Shell QPushButton#nameUntitledThreadsButton:hover,
+        QWidget#consoleV2Shell QPushButton#v2ThreadListRefresh:hover {{
+            background-color: {selected_surface}; color: {text};
         }}
         QWidget#consoleV2Shell QTreeWidget#threadList {{
-            background-color: {alternate}; border: 0; padding: 3px;
+            background-color: {alternate}; border: 0; padding: 0;
         }}
         QWidget#consoleV2Shell QTreeWidget#threadList::item {{
-            padding: 4px 6px; border-radius: 5px;
+            padding: 7px 9px; border-radius: 9px;
         }}
         QWidget#consoleV2Shell QTreeWidget#threadList::item:selected {{
             background-color: {selected_surface}; color: {text};
         }}
+        QWidget#consoleV2Shell QTreeWidget#threadList::item:hover {{
+            background-color: {selected_surface};
+        }}
         QWidget#consoleV2Shell QLabel#v2ThreadTitle {{
-            color: {text}; font-size: 16px; font-weight: 650;
+            color: {text}; font-size: 22px; font-weight: 700;
         }}
         QWidget#consoleV2Shell QLabel#v2ThreadStatus {{
             background-color: {alternate}; border: 1px solid {border};
-            border-radius: 10px; color: {muted}; padding: 2px 8px;
+            border-radius: 11px; color: {muted}; padding: 4px 9px;
+        }}
+        QWidget#consoleV2Shell QLabel#v2HistoryStreamStatus {{
+            color: {muted}; font-size: 11px;
+        }}
+        QWidget#consoleV2Shell QPushButton#v2ExecutionDetailsButton {{
+            background-color: transparent; border: 0; color: {muted};
+            font-size: 18px; padding: 0;
         }}
         QWidget#consoleV2Shell QWidget#v2HistoryPane {{
             background-color: {surface}; border: 0;
+        }}
+        QWidget#consoleV2Shell QScrollArea#v2HistoryScroll,
+        QWidget#consoleV2Shell QWidget#v2HistoryViewport,
+        QWidget#consoleV2Shell QWidget#v2HistoryContent {{
+            background-color: {surface}; border: 0;
+        }}
+        QWidget#consoleV2Shell QPushButton#historyModeButton[presentationMode="v2"] {{
+            background-color: transparent; border: 0; border-bottom: 2px solid transparent;
+            border-radius: 0; color: {muted}; padding: 4px 8px; font-size: 12px;
+        }}
+        QWidget#consoleV2Shell QPushButton#historyModeButton[presentationMode="v2"]:checked {{
+            color: {text}; border-bottom: 2px solid {link}; font-weight: 600;
         }}
         QWidget#consoleV2Shell QFrame#conversationUser {{
             background-color: {user_surface}; border: 1px solid {border}; border-radius: 9px;
@@ -130,9 +183,35 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
         QWidget#consoleV2Shell QFrame#conversationEvent {{
             background-color: {alternate}; border: 1px solid {border}; border-radius: 7px;
         }}
+        QWidget#consoleV2Shell QFrame#conversationUser[presentationMode="v2"],
+        QWidget#consoleV2Shell QFrame#conversationAgent[presentationMode="v2"],
+        QWidget#consoleV2Shell QFrame#conversationCommentary[presentationMode="v2"],
+        QWidget#consoleV2Shell QFrame#conversationPlan[presentationMode="v2"] {{
+            background-color: transparent; border: 0; border-radius: 0;
+        }}
+        QWidget#consoleV2Shell QFrame#conversationUserBubble {{
+            background-color: {user_surface}; border: 0; border-radius: 13px;
+        }}
+        QWidget#consoleV2Shell QLabel#conversationRoleMarker {{
+            color: {link}; font-size: 11px; font-weight: 700;
+        }}
+        QWidget#consoleV2Shell QLabel#conversationRoleMarker[messageRole="agent"] {{
+            color: {muted};
+        }}
         QWidget#consoleV2Shell QLabel#conversationMessageKind,
         QWidget#consoleV2Shell QLabel#conversationEventTitle {{
             color: {text}; font-weight: 600;
+        }}
+        QWidget#consoleV2Shell QLabel#conversationMessageKind {{
+            color: {muted}; font-size: 12px;
+        }}
+        QWidget#consoleV2Shell QLabel#conversationTimestamp {{
+            color: {muted}; font-size: 11px;
+        }}
+        QWidget#consoleV2Shell QPushButton#conversationCopyMessageButton {{
+            background-color: transparent; border: 0; color: {muted};
+            min-width: 24px; max-width: 28px; min-height: 24px; max-height: 28px;
+            padding: 2px;
         }}
         QWidget#consoleV2Shell QLabel#conversationMetadata,
         QWidget#consoleV2Shell QLabel#conversationEventMetadata {{ color: {muted}; }}
@@ -140,18 +219,36 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
             background-color: transparent; border: 0; color: {link};
         }}
         QWidget#consoleV2Shell QWidget#composerRoot[presentationMode="v2"] {{
-            background-color: {alternate}; border: 1px solid {border}; border-radius: 10px;
+            background-color: transparent; border: 0;
         }}
-        QWidget#consoleV2Shell QWidget#composerRoot[presentationMode="v2"] QComboBox {{
-            border-radius: 6px; padding: 3px 6px;
+        QWidget#consoleV2Shell QWidget#composerSurface[presentationMode="v2"] {{
+            background-color: {surface}; border: 1px solid {border}; border-radius: 14px;
+        }}
+        QWidget#consoleV2Shell QWidget#composerSurface[presentationMode="v2"] QPlainTextEdit {{
+            background-color: transparent; border: 0; padding: 4px 3px;
+            color: {text}; font-size: 14px;
+        }}
+        QWidget#consoleV2Shell QLabel#composerOptionSummary {{
+            color: {muted}; font-size: 11px;
+        }}
+        QWidget#consoleV2Shell QToolButton#composerOptionsButton {{
+            background-color: transparent; border: 0; color: {muted};
+            font-size: 19px; padding: 0;
+        }}
+        QWidget#consoleV2Shell QToolButton#composerOptionsButton:checked,
+        QWidget#consoleV2Shell QToolButton#composerOptionsButton:hover {{
+            background-color: {alternate}; color: {text};
+        }}
+        QWidget#consoleV2Shell QWidget#composerControls QComboBox {{
+            border-radius: 7px; padding: 4px 7px;
         }}
         QWidget#consoleV2Shell QPushButton#composerSend {{
             background-color: {selection}; color: {selection_text}; border-color: {selection};
-            border-radius: 7px; font-weight: 600;
+            border-radius: 8px; font-weight: 600; min-width: 56px;
         }}
         QWidget#consoleV2Shell QPushButton#composerStop {{
             background-color: {alternate}; color: {muted}; border-color: {border};
-            border-radius: 7px;
+            border-radius: 8px; min-width: 56px;
         }}
         QWidget#consoleV2Shell QPushButton#composerSend:disabled,
         QWidget#consoleV2Shell QPushButton#composerStop:disabled {{

@@ -30,7 +30,7 @@ from ..usage_shortcut_label import UsageShortcutLabel
 from ..widgets import HistoryPane
 from .pending_approval import ExecutionDetailsDialog, PendingApprovalWidget
 
-DEFAULT_NAVIGATION_WIDTH = 280
+DEFAULT_NAVIGATION_WIDTH = 330
 MIN_NAVIGATION_WIDTH = 180
 MIN_WORKSPACE_WIDTH = 220
 MAX_NAVIGATION_WIDTH = 560
@@ -52,49 +52,50 @@ class V2Header(QWidget):
         self._page_index = 0
         self._workflow_subpage = "definitions"
 
-        brand_group = QWidget(self)
-        brand_layout = QHBoxLayout(brand_group)
+        self.brand_group = QWidget(self)
+        brand_layout = QHBoxLayout(self.brand_group)
         brand_layout.setContentsMargins(0, 0, 0, 0)
-        brand_layout.setSpacing(8)
-        self.navigation_toggle_button = QToolButton(brand_group)
-        self.navigation_toggle_button.setText("☰")
-        self.navigation_toggle_button.setCheckable(True)
-        self.navigation_toggle_button.setChecked(True)
-        self.navigation_toggle_button.setObjectName("v2NavigationToggle")
-        self.navigation_toggle_button.setAccessibleName(tr("Toggle navigation"))
-        self.navigation_toggle_button.setToolTip(tr("Toggle navigation"))
-        self.navigation_toggle_button.clicked.connect(
-            lambda opened: self.navigation_toggled.emit(opened)
-        )
-        brand_icon_label = QLabel(brand_group)
+        brand_layout.setSpacing(10)
+        brand_icon_label = QLabel(self.brand_group)
         brand_icon_label.setObjectName("v2BrandIcon")
         brand_icon_label.setAccessibleName("CodexBridge")
         brand_icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        brand_icon_label.setFixedSize(24, 24)
+        brand_icon_label.setFixedSize(28, 28)
         application_icon = self.window().windowIcon()
         if application_icon.isNull():
             brand_icon_label.setText("↗")
         else:
-            brand_icon_label.setPixmap(application_icon.pixmap(20, 20))
+            brand_icon_label.setPixmap(application_icon.pixmap(24, 24))
         self.brand_icon_label = brand_icon_label
         brand_layout.addWidget(brand_icon_label)
-        brand = QLabel("CodexBridge", brand_group)
-        brand.setObjectName("v2Brand")
-        brand_layout.addWidget(brand)
+        self.brand_label = QLabel("CodexBridge", self.brand_group)
+        self.brand_label.setObjectName("v2Brand")
+        self.brand_label.setMinimumHeight(30)
+        brand_layout.addWidget(self.brand_label)
 
-        mode_group = QWidget(self)
-        mode_layout = QHBoxLayout(mode_group)
-        mode_layout.setContentsMargins(0, 0, 0, 0)
+        self.mode_group_widget = QWidget(self)
+        self.mode_group_widget.setObjectName("v2ModeGroup")
+        self.mode_group_widget.setMinimumWidth(320)
+        self.mode_group_widget.setMaximumWidth(380)
+        self.mode_group_widget.setMinimumHeight(44)
+        self.mode_group_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        mode_layout = QHBoxLayout(self.mode_group_widget)
+        self._mode_layout = mode_layout
+        mode_layout.setContentsMargins(4, 4, 4, 4)
         mode_layout.setSpacing(4)
         self.page_group = QButtonGroup(self)
         self.page_group.setExclusive(True)
-        self.thread_button = QPushButton(tr("Thread"), mode_group)
+        self.thread_button = QPushButton(tr("Thread"), self.mode_group_widget)
         self.thread_button.setCheckable(True)
         self.thread_button.setObjectName("v2ThreadMode")
+        self.thread_button.setMinimumHeight(34)
+        self.thread_button.setMinimumWidth(120)
         self.thread_button.setAccessibleName(tr("Thread"))
-        self.workflow_button = QPushButton(tr("Workflow"), mode_group)
+        self.workflow_button = QPushButton(tr("Workflow"), self.mode_group_widget)
         self.workflow_button.setCheckable(True)
         self.workflow_button.setObjectName("v2WorkflowMode")
+        self.workflow_button.setMinimumHeight(34)
+        self.workflow_button.setMinimumWidth(120)
         self.workflow_button.setAccessibleName(tr("Workflow"))
         self.page_group.addButton(self.thread_button, 0)
         self.page_group.addButton(self.workflow_button, 1)
@@ -103,9 +104,10 @@ class V2Header(QWidget):
         self.page_group.idClicked.connect(self.mode_selected.emit)
 
         self.right_header = QWidget(self)
-        self.right_header_layout = QHBoxLayout(self.right_header)
+        self.right_header_layout = QGridLayout(self.right_header)
         self.right_header_layout.setContentsMargins(0, 0, 0, 0)
-        self.right_header_layout.setSpacing(6)
+        self.right_header_layout.setHorizontalSpacing(6)
+        self.right_header_layout.setVerticalSpacing(4)
         self.new_action_button = QPushButton(self.right_header)
         self.new_action_button.setObjectName("v2NewAction")
         self.new_action_button.setEnabled(False)
@@ -125,27 +127,35 @@ class V2Header(QWidget):
         self.usage_detail_label.setObjectName("v2UsageDetail")
         self.usage_detail_label.hide()
         self.refresh_button = QPushButton(tr("Refresh"), self.right_header)
+        self.refresh_button.setAccessibleName(tr("Refresh"))
+        self.refresh_button.setToolTip(tr("Refresh"))
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
+        self.navigation_toggle_button = QToolButton(self.right_header)
+        self.navigation_toggle_button.setText("☰")
+        self.navigation_toggle_button.setCheckable(True)
+        self.navigation_toggle_button.setChecked(True)
+        self.navigation_toggle_button.setObjectName("v2NavigationToggle")
+        self.navigation_toggle_button.setAccessibleName(tr("Toggle navigation"))
+        self.navigation_toggle_button.setToolTip(tr("Toggle navigation"))
+        self.navigation_toggle_button.clicked.connect(
+            lambda opened: self.navigation_toggled.emit(opened)
+        )
         self.settings_button = QToolButton(self.right_header)
         self.settings_button.setObjectName("v2SettingsButton")
         self.settings_button.setText(tr("Settings"))
         self.settings_button.setAccessibleName(tr("Settings"))
         self.settings_button.setToolTip(tr("Settings"))
         self.settings_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.right_header_layout.addWidget(self.new_action_button)
-        self.right_header_layout.addWidget(self.connection_status_label, 1)
-        self.right_header_layout.addWidget(self.usage_status_label)
-        self.right_header_layout.addWidget(self.refresh_button)
-        self.right_header_layout.addWidget(self.settings_button)
-        self.right_header_layout.addWidget(self.navigation_toggle_button)
         self.new_action_button.clicked.connect(self.new_action_requested.emit)
-
-        self.layout_grid.addWidget(brand_group, 0, 0)
-        self.layout_grid.addWidget(mode_group, 0, 1, Qt.AlignmentFlag.AlignHCenter)
-        self.layout_grid.addWidget(self.right_header, 0, 2, Qt.AlignmentFlag.AlignRight)
-        self.layout_grid.setColumnStretch(0, 0)
-        self.layout_grid.setColumnStretch(1, 1)
-        self.layout_grid.setColumnStretch(2, 0)
+        self._right_controls = (
+            self.new_action_button,
+            self.connection_status_label,
+            self.usage_status_label,
+            self.refresh_button,
+            self.settings_button,
+            self.navigation_toggle_button,
+        )
+        self.layout_for_width(self.width())
 
     def set_page(self, index: int) -> None:
         thread_selected = index == 0
@@ -175,10 +185,80 @@ class V2Header(QWidget):
         self.new_action_button.setAccessibleName(mode)
 
     def layout_for_width(self, width: int) -> None:
-        right_layout = self.right_header_layout
-        if width < 760:
-            self.layout_grid.setVerticalSpacing(4)
-            right_layout.removeWidget(self.usage_status_label)
+        compact_header = width < 1_120
+        narrow_header = width < 560
+        self.mode_group_widget.setMaximumHeight(16_777_215)
+        self.mode_group_widget.setMinimumHeight(
+            26 if narrow_header else 40 if compact_header else 44
+        )
+        self._mode_layout.setContentsMargins(
+            2 if narrow_header else 4,
+            1 if narrow_header else 4,
+            2 if narrow_header else 4,
+            1 if narrow_header else 4,
+        )
+        self.brand_icon_label.setFixedSize(26 if narrow_header else 28, 26 if narrow_header else 28)
+        if narrow_header:
+            self.brand_label.setFixedHeight(26)
+        else:
+            self.brand_label.setMaximumHeight(16_777_215)
+            self.brand_label.setMinimumHeight(30)
+        for button in (self.thread_button, self.workflow_button):
+            button.setMaximumHeight(16_777_215)
+            button.setProperty("compactHeader", narrow_header)
+            button.style().unpolish(button)
+            button.style().polish(button)
+            if narrow_header:
+                button.setFixedHeight(24)
+            else:
+                button.setMinimumHeight(30 if compact_header else 34)
+        for control in self._right_controls:
+            control.setMaximumHeight(16_777_215)
+            control.setProperty("compactHeader", narrow_header)
+            control.style().unpolish(control)
+            control.style().polish(control)
+            if compact_header:
+                control.setFixedHeight(24 if narrow_header else 28)
+            else:
+                control.setMinimumHeight(30)
+        if width < 560:
+            self.layout_grid.setContentsMargins(12, 0, 12, 0)
+            self.layout_grid.setVerticalSpacing(0)
+            self.right_header_layout.setHorizontalSpacing(4)
+            self.right_header_layout.setVerticalSpacing(0)
+        elif compact_header:
+            self.layout_grid.setContentsMargins(18, 4, 18, 4)
+            self.layout_grid.setVerticalSpacing(3)
+            self.right_header_layout.setHorizontalSpacing(6)
+            self.right_header_layout.setVerticalSpacing(3)
+        else:
+            self.layout_grid.setContentsMargins(18, 12, 18, 12)
+            self.layout_grid.setVerticalSpacing(6)
+            self.right_header_layout.setHorizontalSpacing(6)
+            self.right_header_layout.setVerticalSpacing(4)
+        for widget in (self.brand_group, self.mode_group_widget, self.right_header):
+            self.layout_grid.removeWidget(widget)
+        for widget in self._right_controls:
+            self.right_header_layout.removeWidget(widget)
+
+        if width >= 1_120:
+            self.layout_grid.setVerticalSpacing(6)
+            self.layout_grid.addWidget(self.brand_group, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+            self.layout_grid.addWidget(self.mode_group_widget, 0, 1, Qt.AlignmentFlag.AlignHCenter)
+            self.layout_grid.addWidget(self.right_header, 0, 2, Qt.AlignmentFlag.AlignRight)
+            for column, widget in enumerate(self._right_controls):
+                self.right_header_layout.addWidget(widget, 0, column)
+        elif width >= 760:
+            self.layout_grid.setVerticalSpacing(5)
+            self.layout_grid.addWidget(self.brand_group, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+            self.layout_grid.addWidget(
+                self.mode_group_widget,
+                0,
+                1,
+                1,
+                2,
+                Qt.AlignmentFlag.AlignHCenter,
+            )
             self.layout_grid.addWidget(
                 self.right_header,
                 1,
@@ -187,19 +267,28 @@ class V2Header(QWidget):
                 3,
                 Qt.AlignmentFlag.AlignRight,
             )
-            self.layout_grid.addWidget(
-                self.usage_status_label,
-                2,
-                0,
-                1,
-                3,
-                Qt.AlignmentFlag.AlignRight,
-            )
+            for column, widget in enumerate(self._right_controls):
+                self.right_header_layout.addWidget(widget, 0, column)
         else:
-            self.layout_grid.setVerticalSpacing(6)
-            self.layout_grid.removeWidget(self.usage_status_label)
-            right_layout.insertWidget(2, self.usage_status_label)
-            self.layout_grid.addWidget(self.right_header, 0, 2, Qt.AlignmentFlag.AlignRight)
+            self.layout_grid.setVerticalSpacing(4)
+            self.layout_grid.addWidget(self.brand_group, 0, 0, 1, 3, Qt.AlignmentFlag.AlignLeft)
+            self.layout_grid.addWidget(
+                self.mode_group_widget, 1, 0, 1, 3, Qt.AlignmentFlag.AlignHCenter
+            )
+            self.layout_grid.addWidget(self.right_header, 2, 0, 1, 3, Qt.AlignmentFlag.AlignHCenter)
+            self.right_header_layout.addWidget(self.new_action_button, 0, 0)
+            self.right_header_layout.addWidget(self.connection_status_label, 0, 1)
+            self.right_header_layout.addWidget(self.settings_button, 0, 2)
+            self.right_header_layout.addWidget(
+                self.usage_status_label, 1, 0, 1, 2, Qt.AlignmentFlag.AlignLeft
+            )
+            self.right_header_layout.addWidget(self.refresh_button, 1, 2)
+            self.right_header_layout.addWidget(self.navigation_toggle_button, 1, 3)
+        self.layout_grid.setColumnStretch(0, 0)
+        self.layout_grid.setColumnStretch(1, 1)
+        self.layout_grid.setColumnStretch(2, 0)
+        self.layout_grid.activate()
+        self.setMinimumHeight(max(64, self.layout_grid.sizeHint().height()))
 
 
 class ThreadWorkspacePage(QWidget):
@@ -219,11 +308,17 @@ class ThreadWorkspacePage(QWidget):
         super().__init__(parent)
         self.setObjectName("v2ThreadWorkspace")
         thread_layout = QVBoxLayout(self)
-        thread_layout.setContentsMargins(8, 6, 8, 4)
-        thread_layout.setSpacing(6)
-        thread_heading = QHBoxLayout()
+        thread_layout.setContentsMargins(16, 10, 16, 8)
+        thread_layout.setSpacing(8)
+        self._thread_heading_layout = QGridLayout()
+        self._thread_heading_layout.setContentsMargins(0, 0, 0, 0)
+        self._thread_heading_layout.setHorizontalSpacing(10)
+        self._thread_heading_layout.setVerticalSpacing(4)
         self.thread_title_label = QLabel(tr("No thread selected."), self)
         self.thread_title_label.setObjectName("v2ThreadTitle")
+        self.thread_title_label.setWordWrap(True)
+        self.thread_title_label.setMinimumWidth(0)
+        self.thread_title_label.setToolTip(tr("No thread selected."))
         self.thread_title_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
@@ -233,18 +328,18 @@ class ThreadWorkspacePage(QWidget):
         self.thread_presence_label.setObjectName("v2ThreadPresence")
         self.thread_presence_label.setAccessibleName(tr("Thread presence"))
         self.thread_presence_label.hide()
-        thread_heading.addWidget(self.thread_title_label, 1)
-        thread_heading.addWidget(self.thread_presence_label)
         self.history_stream_status_label = QLabel(tr("Stream: idle"), self)
         self.history_stream_status_label.setObjectName("v2HistoryStreamStatus")
-        thread_heading.addWidget(self.history_stream_status_label)
-        thread_heading.addWidget(self.thread_status_label)
         self.execution_details_button = QPushButton(tr("Execution details"), self)
         self.execution_details_button.setObjectName("v2ExecutionDetailsButton")
+        self.execution_details_button.setText("⋯")
+        self.execution_details_button.setAccessibleName(tr("Execution details"))
+        self.execution_details_button.setToolTip(tr("Execution details"))
+        self.execution_details_button.setFixedSize(34, 30)
         self.execution_details_button.setEnabled(False)
         self.execution_details_button.clicked.connect(self.execution_details_requested.emit)
-        thread_heading.addWidget(self.execution_details_button)
-        thread_layout.addLayout(thread_heading)
+        thread_layout.addLayout(self._thread_heading_layout)
+        self._layout_thread_heading(0)
 
         self.pending_approval_widget = PendingApprovalWidget(approval_controller, self)
         self.pending_approval_widget.decision_requested.connect(
@@ -267,6 +362,7 @@ class ThreadWorkspacePage(QWidget):
             self,
             floating_newest_button=True,
             center_content_max_width=960,
+            presentation_mode="v2",
         )
         self.history_pane.setObjectName("v2HistoryPane")
         self.history_pane.activity_toggle_button.hide()
@@ -310,8 +406,33 @@ class ThreadWorkspacePage(QWidget):
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
+        self._layout_thread_heading(event.size().width())
         composer_width = min(max(0, event.size().width() - 16), 960)
         self.composer_widget.setFixedWidth(composer_width)
+
+    def _layout_thread_heading(self, width: int) -> None:
+        widgets = (
+            self.thread_title_label,
+            self.thread_presence_label,
+            self.history_stream_status_label,
+            self.thread_status_label,
+            self.execution_details_button,
+        )
+        for widget in widgets:
+            self._thread_heading_layout.removeWidget(widget)
+        if width < 560:
+            self._thread_heading_layout.addWidget(self.thread_title_label, 0, 0, 1, 3)
+            self._thread_heading_layout.addWidget(self.thread_status_label, 1, 0)
+            self._thread_heading_layout.addWidget(self.thread_presence_label, 1, 1)
+            self._thread_heading_layout.addWidget(self.history_stream_status_label, 2, 0)
+            self._thread_heading_layout.addWidget(self.execution_details_button, 2, 2)
+        else:
+            self._thread_heading_layout.addWidget(self.thread_title_label, 0, 0)
+            self._thread_heading_layout.addWidget(self.thread_presence_label, 0, 1)
+            self._thread_heading_layout.addWidget(self.history_stream_status_label, 0, 2)
+            self._thread_heading_layout.addWidget(self.thread_status_label, 0, 3)
+            self._thread_heading_layout.addWidget(self.execution_details_button, 0, 4)
+        self._thread_heading_layout.setColumnStretch(0, 1)
 
 
 class WorkflowPlaceholderPage(QWidget):
@@ -344,6 +465,7 @@ class ThreadNavigationPage(QWidget):
             self,
             allow_thread_modification=True,
             notify_on_current_item=True,
+            presentation_mode="v2",
         )
         self.thread_pane.thread_selected.connect(self.thread_selected.emit)
         self.thread_pane.refresh_requested.connect(self.refresh_requested.emit)
@@ -379,7 +501,7 @@ class ConsoleV2Shell(QWidget):
         layout.setContentsMargins(8, 0, 8, 4)
         layout.setSpacing(4)
         self.header = V2Header(self)
-        self.header.layout_grid.setContentsMargins(12, 5, 12, 6)
+        self.header.layout_grid.setContentsMargins(18, 12, 18, 12)
         layout.addWidget(self.header)
 
         self.page_stack = QStackedWidget(self)
@@ -402,13 +524,13 @@ class ConsoleV2Shell(QWidget):
 
         self.navigation_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.navigation_splitter.setChildrenCollapsible(True)
-        self.navigation_splitter.setCollapsible(0, True)
-        self.navigation_splitter.setCollapsible(1, False)
         self.navigation_splitter.setHandleWidth(5)
         self.navigation_stack.setMinimumWidth(MIN_NAVIGATION_WIDTH)
         self.page_stack.setMinimumWidth(MIN_WORKSPACE_WIDTH)
         self.navigation_splitter.addWidget(self.navigation_stack)
         self.navigation_splitter.addWidget(self.page_stack)
+        self.navigation_splitter.setCollapsible(0, True)
+        self.navigation_splitter.setCollapsible(1, False)
         self.navigation_splitter.setStretchFactor(0, 0)
         self.navigation_splitter.setStretchFactor(1, 1)
         self.navigation_splitter.setSizes(
