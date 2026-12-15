@@ -515,7 +515,7 @@ class MainWindow(QMainWindow):
         self._navigation_stack = self._shell.navigation_stack
         self._navigation_splitter = self._shell.navigation_splitter
         self._thread_pane = self._shell.thread_navigation.thread_pane
-        self._thread_load_status_label = self._shell.thread_navigation.load_status_label
+        self._thread_load_status_label = self._shell.thread_load_status_label
         self._thread_title_label = self._thread_page.thread_title_label
         self._thread_status_label = self._thread_page.thread_status_label
         self._thread_presence_label = self._thread_page.thread_presence_label
@@ -1064,6 +1064,8 @@ class MainWindow(QMainWindow):
         else:
             message = ""
         self._thread_load_status_label.setText(message)
+        self._thread_load_status_label.setToolTip(message)
+        self._thread_load_status_label.setAccessibleDescription(message)
         self._thread_load_status_label.setVisible(bool(message))
 
     @staticmethod

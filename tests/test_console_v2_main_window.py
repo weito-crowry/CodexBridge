@@ -2402,7 +2402,10 @@ def test_v2_thread_list_error_state_survives_hidden_mode_and_success_clears_it(
     client.failure("threads", "temporary network failure")
     assert window.thread_list_activity.load_state.last_request_failed
     assert window.thread_pane.thread_count == 1
+    assert window.thread_load_status_label.isVisible()
 
+    window.navigation_toggle_button.click()
+    assert window._shell.navigation_collapsed
     window.thread_button.click()
     assert window.thread_load_status_label.isVisible()
     assert window.thread_load_status_label.text() == (
@@ -2415,6 +2418,109 @@ def test_v2_thread_list_error_state_survives_hidden_mode_and_success_clears_it(
     assert not window.thread_list_activity.load_state.last_request_failed
     assert not window.thread_load_status_label.isVisible()
     assert window.thread_pane.thread_count == 1
+
+
+def test_v2_thread_list_load_status_keeps_thread_and_footer_geometry_fixed(
+    v2_shell_factory,
+) -> None:
+    application = _application()
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    window.resize(960, 720)
+    window.show()
+
+    status_label = window.thread_load_status_label
+    assert status_label.text() == "Loading thread list…"
+    threads = {
+        "threads": [
+            {"id": f"thread-{index:02}", "name": f"Thread {index:02}", "cwd": str(Path.cwd())}
+            for index in range(40)
+        ]
+    }
+    client.result("threads", threads)
+    _process_layout(application)
+    assert not status_label.isVisible()
+
+    window.thread_pane.list_widget.setCurrentItem(_thread_item(window, "thread-20"))
+    scrollbar = window.thread_pane.list_widget.verticalScrollBar()
+    scrollbar.setValue(scrollbar.maximum())
+    window._bottom_status_label.setText("Runtime operation result remains visible")
+    _process_layout(application)
+
+    def geometry(widget: QWidget) -> tuple[int, int, int, int]:
+        origin = widget.mapToGlobal(QPoint(0, 0))
+        return origin.x(), origin.y(), widget.width(), widget.height()
+
+    widgets = (
+        window._navigation_splitter.widget(0),
+        window.thread_pane,
+        window.thread_pane.list_widget.viewport(),
+        window._shell.header,
+        window.composer_widget,
+        window._bottom_status_label.parentWidget(),
+        window._bottom_status_label,
+        status_label,
+    )
+    stable_geometry = tuple(geometry(widget) for widget in widgets if widget is not None)
+    selected_thread_id = window.thread_session.selected_thread_id
+    scroll_value = scrollbar.value()
+    assert selected_thread_id == "thread-20"
+    assert scrollbar.maximum() > 0
+    assert scroll_value == scrollbar.maximum()
+
+    window._request_threads()
+    _process_layout(application)
+    assert status_label.text() == "Refreshing thread list…"
+    assert tuple(geometry(widget) for widget in widgets if widget is not None) == stable_geometry
+    assert window._bottom_status_label.text() == "Runtime operation result remains visible"
+
+    client.failure("threads", "temporary network failure")
+    _process_layout(application)
+    assert status_label.text() == (
+        "Could not refresh thread list. Showing the last successful list."
+    )
+    assert tuple(geometry(widget) for widget in widgets if widget is not None) == stable_geometry
+    assert window.thread_pane.thread_count == 40
+    assert window.thread_session.selected_thread_id == selected_thread_id
+    assert scrollbar.value() == scroll_value
+    assert window._bottom_status_label.text() == "Runtime operation result remains visible"
+
+    window._request_threads()
+    client.result("threads", threads)
+    _process_layout(application)
+    assert not status_label.isVisible()
+    assert tuple(geometry(widget) for widget in widgets if widget is not None) == stable_geometry
+    assert window.thread_pane.thread_count == 40
+    assert window.thread_session.selected_thread_id == selected_thread_id
+    assert scrollbar.value() == scroll_value
+    assert window._bottom_status_label.text() == "Runtime operation result remains visible"
+
+
+@pytest.mark.parametrize("language", ["en", "ja-JP"])
+def test_v2_thread_load_status_keeps_full_message_in_narrow_footer(
+    v2_shell_factory, language: str
+) -> None:
+    settings = FakeSettings()
+    settings.values["language"] = language
+    window, client, _runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
+    window.resize(520, 600)
+    window.show()
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    window._bottom_status_label.setText("Runtime operation result remains visible")
+
+    window._request_threads()
+    client.failure("threads", "temporary network failure")
+    _process_layout(_application())
+
+    status_label = window.thread_load_status_label
+    message = status_label.text()
+    assert message
+    assert status_label.isVisible()
+    assert not status_label.wordWrap()
+    assert status_label.width() < status_label.fontMetrics().horizontalAdvance(message)
+    assert status_label.toolTip() == message
+    assert status_label.accessibleDescription() == message
+    assert status_label.height() < 2 * status_label.fontMetrics().height()
+    assert window._bottom_status_label.text() == "Runtime operation result remains visible"
 
 
 def test_v2_invalid_initial_thread_list_is_not_shown_as_empty_success(
