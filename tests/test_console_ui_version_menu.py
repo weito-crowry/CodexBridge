@@ -75,6 +75,30 @@ def test_screen_version_menu_reports_running_and_next_start_and_keeps_cancelled_
     assert restart_requests == []
 
 
+def test_screen_version_menu_uses_v2_as_unset_next_start_default() -> None:
+    _application()
+    install_menu = getattr(ui_version, "install_ui_version_menu", None)
+    assert callable(install_menu)
+
+    settings = FakeSettings(None)
+    root = QMenu()
+    version_menu = install_menu(
+        root,
+        settings,
+        current_version="v1",
+        ask_restart=lambda: False,
+        request_restart=lambda _arguments: None,
+        show_save_error=lambda: None,
+    )
+
+    actions = _actions(version_menu)
+    assert "current" in actions["v1"].text().lower()
+    assert "next" in actions["v2"].text().lower()
+    assert actions["v2"].isChecked()
+    assert settings.values == {}
+    assert settings.sync_calls == 0
+
+
 def test_screen_version_menu_save_failure_keeps_saved_choice_and_does_not_restart() -> None:
     _application()
     install_menu = getattr(ui_version, "install_ui_version_menu", None)

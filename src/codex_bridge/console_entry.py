@@ -10,6 +10,7 @@ from typing import Any, TextIO, cast
 from .console.common import ConsoleApplication
 from .console.common.application import ConsoleStartupError
 from .console.common.ui_version import (
+    DEFAULT_UI_VERSION,
     UI_VERSION_SETTINGS_KEY,
     UIVersion,
     resolve_ui_version,
@@ -106,7 +107,9 @@ def _load_main_window_factory(ui_version: UIVersion) -> Callable[..., Any]:
     return create_main_window
 
 
-def _load_gui(ui_version: UIVersion = "v1") -> tuple[type[Any], Callable[..., Any]]:
+def _load_gui(
+    ui_version: UIVersion = DEFAULT_UI_VERSION,
+) -> tuple[type[Any], Callable[..., Any]]:
     try:
         from PySide6.QtWidgets import QApplication
     except ModuleNotFoundError as exc:
@@ -199,7 +202,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = _load_ui_settings()
         ui_version = resolve_ui_version(
             args.ui_version,
-            settings.value(UI_VERSION_SETTINGS_KEY, "v1"),
+            settings.value(UI_VERSION_SETTINGS_KEY, None),
         )
         QApplication, MainWindow = _load_gui(ui_version)
         api_client_factory = _load_api_client_factory()

@@ -68,7 +68,7 @@ def test_entrypoint_constructs_and_runs_gui_after_configuration(monkeypatch) -> 
     client = object()
     icon = object()
     runtime = object()
-    settings = FakeSettings()
+    settings = FakeSettings({"console/ui_version": "v1"})
 
     class FakeApplication:
         def __init__(self, args) -> None:
@@ -276,7 +276,7 @@ def test_entrypoint_sets_application_icon_before_creating_window(monkeypatch) ->
         ) -> None:
             assert enable_external_thread_monitor is False
             assert appearance_settings is settings
-            assert ui_version == "v1"
+            assert ui_version == "v2"
             calls.append(("window", config.port, api_client))
 
         def show(self) -> None:
@@ -398,15 +398,17 @@ def test_gui_parser_rejects_invalid_ui_version(capsys) -> None:
     assert "--ui-version" in capsys.readouterr().err
 
 
-def test_ui_version_resolution_uses_cli_then_valid_setting_then_v1() -> None:
+def test_ui_version_resolution_uses_cli_then_saved_setting_then_v2_default() -> None:
     entry = importlib.import_module("codex_bridge.console_entry")
 
     resolve = getattr(entry, "resolve_ui_version", None)
     assert callable(resolve)
     assert resolve("v2", "v1") == "v2"
+    assert resolve("v1", "v2") == "v1"
+    assert resolve(None, "v1") == "v1"
     assert resolve(None, "v2") == "v2"
     assert resolve(None, "unsupported") == "v1"
-    assert resolve(None, None) == "v1"
+    assert resolve(None, None) == "v2"
 
 
 def test_ui_version_restart_arguments_remove_only_old_version_option() -> None:
@@ -496,10 +498,17 @@ def test_selected_gui_factory_imports_only_its_view_when_invoked(monkeypatch) ->
     assert imported == ["console.main_window"]
 
 
-def test_entrypoint_uses_saved_version_and_passes_one_shared_runtime(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("saved_version", "expected_version"),
+    ((None, "v2"), ("v1", "v1"), ("v2", "v2"), ("unsupported", "v1")),
+)
+def test_entrypoint_uses_saved_or_default_version_and_one_shared_runtime(
+    saved_version, expected_version, monkeypatch
+) -> None:
     entry = importlib.import_module("codex_bridge.console_entry")
     calls: list[object] = []
-    settings = SimpleNamespace(values={"console/ui_version": "v2"})
+    values = {} if saved_version is None else {"console/ui_version": saved_version}
+    settings = SimpleNamespace(values=values)
     settings.value = lambda key, default=None: settings.values.get(key, default)
     settings.setValue = lambda key, value: settings.values.__setitem__(key, value)
     settings.remove = lambda key: settings.values.pop(key, None)
@@ -579,9 +588,9 @@ def test_entrypoint_uses_saved_version_and_passes_one_shared_runtime(monkeypatch
     assert window_call[2] is client
     assert window_call[3] is not None
     assert window_call[4] is settings
-    assert window_call[5] == "v2"
+    assert window_call[5] == expected_version
     assert window_call[6] is False
-    assert settings.values["console/ui_version"] == "v2"
+    assert settings.values.get("console/ui_version") == saved_version
 
 
 def test_cli_ui_version_overrides_saved_setting_without_writing_it(monkeypatch) -> None:
@@ -657,7 +666,6 @@ def test_v2_factory_failure_is_reported_without_constructing_v1() -> None:
             api_client_factory=lambda *_args: object(),
             icon_factory=lambda: object(),
             runtime_controller_factory=FakeRuntime,
-            ui_version="v2",
             startup_error_presenter=lambda message: calls.append(("error", message)),
         )
 

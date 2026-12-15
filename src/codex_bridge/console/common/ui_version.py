@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from PySide6.QtWidgets import QMenu
 
 UIVersion = Literal["v1", "v2"]
+DEFAULT_UI_VERSION: UIVersion = "v2"
 UI_VERSION_SETTINGS_KEY = "console/ui_version"
 _UI_VERSIONS = frozenset({"v1", "v2"})
 
@@ -31,7 +32,10 @@ def normalize_ui_version(value: object) -> UIVersion:
 
 
 def read_saved_ui_version(settings: SettingsPort) -> UIVersion:
-    return normalize_ui_version(settings.value(UI_VERSION_SETTINGS_KEY, "v1"))
+    saved_value = settings.value(UI_VERSION_SETTINGS_KEY, None)
+    if saved_value is None:
+        return DEFAULT_UI_VERSION
+    return normalize_ui_version(saved_value)
 
 
 def resolve_ui_version(cli_value: str | None, saved_value: object) -> UIVersion:
@@ -39,6 +43,8 @@ def resolve_ui_version(cli_value: str | None, saved_value: object) -> UIVersion:
         if cli_value not in _UI_VERSIONS:
             raise ValueError("UI version must be 'v1' or 'v2'")
         return normalize_ui_version(cli_value)
+    if saved_value is None:
+        return DEFAULT_UI_VERSION
     return normalize_ui_version(saved_value)
 
 

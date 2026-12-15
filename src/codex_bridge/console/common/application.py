@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..config import ConsoleConfig
-from .ui_version import UIVersion
+from .ui_version import DEFAULT_UI_VERSION, UIVersion
 
 
 class ConsoleStartupError(RuntimeError):
@@ -14,7 +14,7 @@ class ConsoleStartupError(RuntimeError):
 
 
 class ConsoleApplication:
-    """Compose the existing V1 window and its single API client for GUI startup."""
+    """Compose the selected Console view and its single API client for GUI startup."""
 
     def __init__(
         self,
@@ -27,7 +27,7 @@ class ConsoleApplication:
         icon_factory: Callable[[], Any],
         runtime_controller_factory: Callable[..., Any] | None = None,
         appearance_settings: Any | None = None,
-        ui_version: UIVersion = "v1",
+        ui_version: UIVersion = DEFAULT_UI_VERSION,
         startup_error_presenter: Callable[[str], None] | None = None,
     ) -> None:
         self.application = application_factory([sys.argv[0]])
