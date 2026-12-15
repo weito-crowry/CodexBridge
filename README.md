@@ -693,9 +693,9 @@ V1.
 
 Use `CodexBridge.exe --ui-version v1` to start V1 for one launch when the V2 view cannot be used.
 The `--ui-version` command-line option overrides the saved choice for that launch and does not
-change the setting. To keep a choice, open **Settings > Screen version**, select **V1** or **V2**,
-and confirm the restart. The selected version is saved for later launches, and the restart removes
-an earlier one-launch `--ui-version` override.
+change the setting. To change the saved choice, open **Settings > Screen version**, select the other
+view, and confirm the restart. The changed version is saved for later launches, and the restart
+removes an earlier one-launch `--ui-version` override.
 
 V1 remains a supported fallback for existing users and V2 view recovery. Shared runtime and
 configuration fixes continue to apply to both views; V2-specific interface work does not promise
@@ -706,6 +706,9 @@ Bridge and tunnel processes started by that Console session through their existi
 external processes remain external. A view switch does not guarantee an interruption-free transition
 for a Console-managed runtime. If a defect affects shared runtime or configuration behavior, restore
 the previous known-good Windows package; selecting V1 only changes the view.
+
+See the [UI8 V2 default acceptance record](docs/ui8-v2-default-acceptance.md) for the Windows
+verification evidence and current limitations.
 
 ## Windows packaged app
 
