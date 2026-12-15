@@ -396,7 +396,10 @@ class WorkflowWorkspacePage(QWidget):
         graph_layout.addWidget(self.graph_status_label)
         self.graph_stack = QStackedWidget(self.graph_page)
         self.graph_widget = WorkflowExecutionGraphWidget(self.graph_stack)
-        self.graph_v2_widget = WorkflowExecutionV2Widget(self.graph_stack)
+        self.graph_v2_widget = WorkflowExecutionV2Widget(
+            self.graph_stack,
+            presentation_mode="v2",
+        )
         self.graph_v2_widget.set_compact_metadata(True)
         self.graph_stack.addWidget(self.graph_widget)
         self.graph_stack.addWidget(self.graph_v2_widget)

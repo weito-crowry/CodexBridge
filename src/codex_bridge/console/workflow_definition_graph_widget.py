@@ -57,11 +57,18 @@ from .workflow_definition_graph_model import (
 
 
 class _DefinitionGraphView(QGraphicsView):
-    def __init__(self, scene: QGraphicsScene, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        scene: QGraphicsScene,
+        parent: QWidget | None = None,
+        *,
+        auto_fit_on_resize: bool = False,
+    ) -> None:
         super().__init__(scene, parent)
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self._auto_fit_on_resize = auto_fit_on_resize
         self._pan_anchor: QPoint | None = None
         self._zoom = 1.0
         self._user_adjusted_view = False
@@ -97,7 +104,11 @@ class _DefinitionGraphView(QGraphicsView):
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
-        if not self._user_adjusted_view and not self.scene().itemsBoundingRect().isEmpty():
+        if (
+            self._auto_fit_on_resize
+            and not self._user_adjusted_view
+            and not self.scene().itemsBoundingRect().isEmpty()
+        ):
             self.fit_graph()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -228,7 +239,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.graph_scene = QGraphicsScene(self)
-        self.graph_view = _DefinitionGraphView(self.graph_scene, self.splitter)
+        self.graph_view = _DefinitionGraphView(
+            self.graph_scene,
+            self.splitter,
+            auto_fit_on_resize=presentation_mode == "v2",
+        )
         if presentation_mode == "v2":
             self.graph_view.setMinimumSize(180, 100)
         else:

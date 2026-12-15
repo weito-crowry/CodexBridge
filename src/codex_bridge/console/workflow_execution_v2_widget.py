@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections import OrderedDict
 from collections.abc import Mapping
+from typing import Literal
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFontMetrics, QResizeEvent
@@ -114,8 +115,14 @@ class WorkflowExecutionV2Widget(QWidget):
     refresh_events_requested = Signal()
     scope_changed = Signal(object)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        presentation_mode: Literal["v1", "v2"] = "v1",
+    ) -> None:
         super().__init__(parent)
+        self._v2_presentation = presentation_mode == "v2"
         self._workflow_id: str | None = None
         self._snapshot: WorkflowExecutionSnapshot | None = None
         self._events: OrderedDict[int, ExecutionEvent] = OrderedDict()
@@ -167,6 +174,7 @@ class WorkflowExecutionV2Widget(QWidget):
         self.details_toggle_button.setCheckable(True)
         self.details_toggle_button.setAccessibleName(tr("Show graph evidence"))
         self.details_toggle_button.toggled.connect(self.set_details_expanded)
+        self.details_toggle_button.setVisible(self._v2_presentation)
         metadata.addWidget(self.details_toggle_button)
         root.addLayout(metadata)
 
@@ -260,9 +268,13 @@ class WorkflowExecutionV2Widget(QWidget):
         self.detail_tabs.addTab(events_page, tr("Execution event history"))
         content.addWidget(self.detail_tabs)
         content.setStretchFactor(0, 3)
-        content.setStretchFactor(1, 1)
-        content.setSizes([480, 160])
-        self.detail_tabs.hide()
+        if self._v2_presentation:
+            content.setStretchFactor(1, 1)
+            content.setSizes([480, 160])
+            self.detail_tabs.hide()
+        else:
+            content.setStretchFactor(1, 2)
+            content.setSizes([400, 180])
         main.addWidget(content)
         main.setStretchFactor(0, 1)
         main.setStretchFactor(1, 4)
@@ -273,6 +285,8 @@ class WorkflowExecutionV2Widget(QWidget):
 
     def set_details_expanded(self, expanded: bool) -> None:
         """Show the existing execution inspection tabs without resetting selection."""
+        if not self._v2_presentation:
+            return
         self.detail_tabs.setVisible(expanded)
         label = tr("Hide graph evidence") if expanded else tr("Show graph evidence")
         self.details_toggle_button.setText(label)

@@ -155,6 +155,8 @@ def test_workflow_dialog_graph_tab_is_read_only_and_preserves_result_selection()
     assert dialog.result_tabs.currentIndex() == 0
     assert not dialog.graph_tab_active
     assert dialog.selected_workflow_id == "workflow-one"
+    assert dialog.graph_v2_widget.detail_tabs.isHidden() is False
+    assert dialog.graph_v2_widget.details_toggle_button.isHidden()
     dialog.result_tabs.setCurrentIndex(1)
 
     assert dialog.graph_tab_active

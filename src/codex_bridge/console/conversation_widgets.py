@@ -452,7 +452,8 @@ def _build_v2_message_row(
         timestamp.setObjectName("conversationTimestamp")
         timestamp.setTextFormat(Qt.TextFormat.PlainText)
         header.addWidget(timestamp)
-    header.addStretch(1)
+    if user_container is None:
+        header.addStretch(1)
     if is_running:
         header.addWidget(spinner_factory(frame))
     if entry.kind in {"User", "Agent", "Commentary", "Plan"}:

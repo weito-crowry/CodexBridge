@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QWidget
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QSplitter, QWidget
 
 from codex_bridge.console.appearance import theme_for_scheme
 from codex_bridge.console.history_data import TimelineEntry
@@ -8,11 +10,13 @@ from codex_bridge.console.v2.appearance import stylesheet_for_v2_theme
 from codex_bridge.console.v2.shell import V2Header
 from codex_bridge.console.v2.workflow_widgets import WorkflowWorkspacePage
 from codex_bridge.console.widgets import HistoryPane
+from codex_bridge.console.workflow_definition_graph_widget import WorkflowDefinitionGraphWidget
 from codex_bridge.console.workflow_definition_session import DefinitionEditingSession
 from codex_bridge.console.workflow_definitions_dialog import (
     WorkflowDefinitionEditorWidget,
     WorkflowDefinitionListWidget,
 )
+from codex_bridge.console.workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from tests.test_console_conversation import _process_layout
 from tests.test_console_workflow_execution_projection import _snapshot_payload
 
@@ -57,6 +61,34 @@ def test_v2_user_message_right_aligns_header_body_copy_and_metadata(fake_clipboa
     row = pane._timeline_row_widgets[("card", "turn-1", "user-1")]
     container = row.findChild(QFrame, "conversationUserMessageContainer")
     assert container is not None
+
+    def assert_header_is_compact_and_right_edge_aligned(message_container: QFrame) -> None:
+        marker = message_container.findChild(QLabel, "conversationRoleMarker")
+        title = message_container.findChild(QLabel, "conversationMessageKind")
+        timestamp = message_container.findChild(QLabel, "conversationTimestamp")
+        copy = message_container.findChild(QPushButton, "conversationCopyMessageButton")
+        assert (
+            marker is not None and title is not None and timestamp is not None and copy is not None
+        )
+        assert marker.geometry().right() < title.geometry().left()
+        assert title.geometry().right() < timestamp.geometry().left()
+        header = message_container.layout().itemAt(0).layout()
+        assert header is not None
+        stretch_items = [
+            index
+            for index in range(header.count())
+            if header.itemAt(index).spacerItem() is not None
+        ]
+        assert stretch_items == [0]
+        spinner = message_container.findChild(QWidget, "historyRunningSpinner")
+        if spinner is None:
+            assert 0 <= copy.geometry().left() - timestamp.geometry().right() <= 18
+        else:
+            assert 0 <= spinner.geometry().left() - timestamp.geometry().right() <= 18
+            assert 0 <= copy.geometry().left() - spinner.geometry().right() <= 18
+        assert copy.geometry().right() >= message_container.width() - 4
+
+    assert_header_is_compact_and_right_edge_aligned(container)
     for object_name in (
         "conversationRoleMarker",
         "conversationMessageKind",
@@ -99,8 +131,28 @@ def test_v2_user_message_right_aligns_header_body_copy_and_metadata(fake_clipboa
     agent = pane._timeline_row_widgets[("card", "turn-1", "agent-1")]
     assert agent.findChild(QWidget, "conversationUserMessageContainer") is None
     assert agent.geometry().left() <= row.geometry().left() + 4
+    agent_header = agent.layout().itemAt(0).layout()
+    assert agent_header is not None
+    agent_stretches = [
+        index
+        for index in range(agent_header.count())
+        if agent_header.itemAt(index).spacerItem() is not None
+    ]
+    agent_copy = agent.findChild(QPushButton, "conversationCopyMessageButton")
+    assert agent_copy is not None and len(agent_stretches) == 1
+    assert agent_stretches[0] > 1
+    assert agent_header.indexOf(agent_copy) > agent_stretches[0]
 
-    short_entry = TimelineEntry("turn-2", "user-2", "User", "You", "Hi", None, ())
+    short_entry = TimelineEntry(
+        "turn-2",
+        "user-2",
+        "User",
+        "You",
+        "Hi",
+        None,
+        (),
+        started_at_ms=1_797_350_400_000,
+    )
     pane.set_mode("Conversation")
     pane.set_timeline((short_entry,), turn_statuses={"turn-2": "completed"})
     _process_layout(application)
@@ -108,12 +160,77 @@ def test_v2_user_message_right_aligns_header_body_copy_and_metadata(fake_clipboa
     short_container = short_row.findChild(QFrame, "conversationUserMessageContainer")
     short_metadata = short_row.findChild(QLabel, "conversationTurnMetadata")
     assert short_container is not None and short_metadata is not None
+    assert_header_is_compact_and_right_edge_aligned(short_container)
     assert short_metadata.height() >= short_metadata.fontMetrics().height()
     assert (
         short_metadata.fontMetrics().horizontalAdvance(short_metadata.text())
         <= short_metadata.width()
     )
+
+    pane.resize(420, 520)
+    pane.set_timeline((entry,), turn_statuses={"turn-1": "completed"})
+    _process_layout(application)
+    narrow_row = pane._timeline_row_widgets[("card", "turn-1", "user-1")]
+    narrow_container = narrow_row.findChild(QFrame, "conversationUserMessageContainer")
+    assert narrow_container is not None
+    assert_header_is_compact_and_right_edge_aligned(narrow_container)
+    assert narrow_container.width() <= narrow_row.width()
+    narrow_copy = narrow_container.findChild(QPushButton, "conversationCopyMessageButton")
+    assert narrow_copy is not None
+    narrow_copy.click()
+    assert fake_clipboard.text() == user_text
     pane.close()
+
+
+def test_definition_graph_resize_fit_is_v2_opt_in_and_preserves_manual_pan_zoom() -> None:
+    application = _app()
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: resize, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n" + "".join(f"  - node-{index}: {{set: {{value: {index}}}}}\n" for index in range(14))
+    )
+
+    v1 = WorkflowDefinitionGraphWidget()
+    v1.resize(620, 440)
+    v1.show()
+    _process_layout(application)
+    assert v1.set_source(source)
+    _process_layout(application)
+    v1_transform = v1.graph_view.transform()
+    v1.resize(1_000, 700)
+    _process_layout(application)
+    assert v1.graph_view.transform() == v1_transform
+    v1.close()
+
+    v2 = WorkflowDefinitionGraphWidget(presentation_mode="v2")
+    v2.set_v2_presentation(True)
+    v2.resize(620, 440)
+    v2.show()
+    _process_layout(application)
+    assert v2.set_source(source)
+    _process_layout(application)
+    initial_transform = v2.graph_view.transform()
+    v2.resize(1_000, 700)
+    _process_layout(application)
+    assert v2.graph_view.transform() != initial_transform
+
+    view = v2.graph_view
+    view.zoom_by(1.5)
+    manual_transform = view.transform()
+    center = view.viewport().rect().center()
+    before_pan = view.mapToScene(center)
+    QTest.mousePress(view.viewport(), Qt.MouseButton.MiddleButton, pos=center)
+    QTest.mouseMove(view.viewport(), center + QPoint(70, 45), delay=10)
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.MiddleButton, pos=center + QPoint(70, 45))
+    _process_layout(application)
+    after_pan = view.mapToScene(view.viewport().rect().center())
+    assert after_pan != before_pan
+    assert view.horizontalScrollBar().value() > 0 or view.verticalScrollBar().value() > 0
+    v2.resize(1_100, 760)
+    _process_layout(application)
+    assert view.transform() == manual_transform
+    assert view.horizontalScrollBar().value() > 0 or view.verticalScrollBar().value() > 0
+    v2.close()
 
 
 def test_v2_definition_details_and_node_inspector_preserve_graph_and_draft() -> None:
@@ -189,6 +306,7 @@ def test_v2_run_workspace_keeps_execution_graph_primary_and_details_reopenable()
     assert selected_scope is not None
     assert len(execution.snapshot.scopes) == 2
     assert execution.detail_tabs.isHidden()
+    assert not execution.details_toggle_button.isHidden()
     assert workspace.graph_tabs.currentWidget() is workspace.graph_page
     assert workspace.graph_tab_active
 
@@ -211,6 +329,37 @@ def test_v2_run_workspace_keeps_execution_graph_primary_and_details_reopenable()
     assert workspace.run_details_tabs.currentIndex() == 1
     assert workspace.graph_tabs.currentWidget() is workspace.graph_page
     workspace.close()
+
+
+def test_workflow_execution_evidence_layout_defaults_to_v1_presentation() -> None:
+    application = _app()
+    v1 = WorkflowExecutionV2Widget()
+    v1.resize(900, 560)
+    v1.show()
+    _process_layout(application)
+    assert not v1.detail_tabs.isHidden()
+    assert v1.details_toggle_button.isHidden()
+    v1_splitter = v1.findChild(QSplitter, "workflowExecutionInspectorSplitter")
+    assert v1_splitter is not None
+    v1_sizes = v1_splitter.sizes()
+    assert v1_sizes[0] > v1_sizes[1] > 0
+    v1_ratio = v1_sizes[0] / v1_sizes[1]
+
+    v2 = WorkflowExecutionV2Widget(presentation_mode="v2")
+    v2.resize(900, 560)
+    v2.show()
+    _process_layout(application)
+    assert v2.detail_tabs.isHidden()
+    assert not v2.details_toggle_button.isHidden()
+    v2.set_details_expanded(True)
+    _process_layout(application)
+    v2_splitter = v2.findChild(QSplitter, "workflowExecutionInspectorSplitter")
+    assert v2_splitter is not None
+    v2_sizes = v2_splitter.sizes()
+    assert v2_sizes[0] > v2_sizes[1] > 0
+    assert v2_sizes[0] / v2_sizes[1] > v1_ratio + 0.5
+    v1.close()
+    v2.close()
 
 
 def test_v2_definition_graph_fits_small_main_window_without_clipping() -> None:
