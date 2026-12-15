@@ -131,7 +131,7 @@ class V2Header(QWidget):
         self.refresh_button.setToolTip(tr("Refresh"))
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
         self.navigation_toggle_button = QToolButton(self.right_header)
-        self.navigation_toggle_button.setText("☰")
+        self.navigation_toggle_button.setText("◧")
         self.navigation_toggle_button.setCheckable(True)
         self.navigation_toggle_button.setChecked(True)
         self.navigation_toggle_button.setObjectName("v2NavigationToggle")

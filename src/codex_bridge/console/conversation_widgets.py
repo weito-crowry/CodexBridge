@@ -262,6 +262,7 @@ def build_conversation_row(
     copy_text: Callable[[str], object],
     on_expanded_changed: Callable[[bool], None],
     presentation_mode: Literal["v1", "v2"] = "v1",
+    turn_metadata: tuple[str, ...] = (),
 ) -> QWidget:
     if presentation_mode == "v2":
         if entry.kind not in _MESSAGE_OBJECT_NAMES:
@@ -282,6 +283,7 @@ def build_conversation_row(
             timing=timing,
             spinner_factory=spinner_factory,
             copy_text=copy_text,
+            turn_metadata=turn_metadata,
         )
 
     if entry.kind in _MESSAGE_OBJECT_NAMES:
@@ -405,6 +407,7 @@ def _build_v2_message_row(
     timing: str | None,
     spinner_factory: Callable[[QWidget], QWidget],
     copy_text: Callable[[str], object],
+    turn_metadata: tuple[str, ...],
 ) -> QWidget:
     frame = QFrame()
     frame.setObjectName(_MESSAGE_OBJECT_NAMES[entry.kind])
@@ -415,9 +418,26 @@ def _build_v2_message_row(
     layout.setContentsMargins(0, 4, 0, 12)
     layout.setSpacing(5)
 
+    user_container: QFrame | None = None
+    message_parent: QWidget = frame
+    message_layout = layout
+    if entry.kind == "User":
+        user_container = QFrame(frame)
+        user_container.setObjectName("conversationUserMessageContainer")
+        user_container.setMaximumWidth(960)
+        user_container.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        user_layout = QVBoxLayout(user_container)
+        user_layout.setContentsMargins(0, 0, 0, 0)
+        user_layout.setSpacing(5)
+        layout.addWidget(user_container, 0, Qt.AlignmentFlag.AlignRight)
+        message_parent = user_container
+        message_layout = user_layout
+
     header = QHBoxLayout()
     header.setContentsMargins(0, 0, 0, 0)
     header.setSpacing(7)
+    if user_container is not None:
+        header.addStretch(1)
     marker = QLabel("●")
     marker.setObjectName("conversationRoleMarker")
     marker.setAccessibleName(entry.title)
@@ -436,23 +456,23 @@ def _build_v2_message_row(
     if is_running:
         header.addWidget(spinner_factory(frame))
     if entry.kind in {"User", "Agent", "Commentary", "Plan"}:
-        button = CopyMessageButton(entry.body, copy_text, frame)
+        button = CopyMessageButton(entry.body, copy_text, message_parent)
         button.setObjectName("conversationCopyMessageButton")
         button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         header.addWidget(button)
-    layout.addLayout(header)
+    message_layout.addLayout(header)
 
     body_parent = frame
     body_layout = layout
     if entry.kind == "User":
-        bubble = QFrame(frame)
+        bubble = QFrame(message_parent)
         bubble.setObjectName("conversationUserBubble")
         bubble.setMaximumWidth(760)
         bubble.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         bubble_layout = QVBoxLayout(bubble)
         bubble_layout.setContentsMargins(12, 8, 12, 8)
         bubble_layout.setSpacing(4)
-        layout.addWidget(bubble, 0, Qt.AlignmentFlag.AlignRight)
+        message_layout.addWidget(bubble, 0, Qt.AlignmentFlag.AlignRight)
         body_parent = bubble
         body_layout = bubble_layout
     if entry.body:
@@ -470,10 +490,29 @@ def _build_v2_message_row(
         body_layout.addWidget(image_row)
     metadata = _metadata_text(entry, None)
     if metadata:
-        metadata_label = QLabel(metadata, frame)
+        metadata_label = QLabel(metadata, message_parent)
         metadata_label.setObjectName("conversationMetadata")
         metadata_label.setWordWrap(True)
         metadata_label.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(metadata_label)
+        message_layout.addWidget(
+            metadata_label,
+            0,
+            Qt.AlignmentFlag.AlignRight
+            if user_container is not None
+            else Qt.AlignmentFlag.AlignLeft,
+        )
+    if user_container is not None:
+        for index, text in enumerate(turn_metadata):
+            turn_metadata_label = QLabel(text, user_container)
+            turn_metadata_label.setObjectName(
+                "conversationTurnMetadata" if index == 0 else "conversationTurnUsage"
+            )
+            turn_metadata_label.setWordWrap(True)
+            turn_metadata_label.setTextFormat(Qt.TextFormat.PlainText)
+            turn_metadata_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+            metadata_policy = turn_metadata_label.sizePolicy()
+            metadata_policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
+            turn_metadata_label.setSizePolicy(metadata_policy)
+            message_layout.addWidget(turn_metadata_label)
     frame.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
     return frame

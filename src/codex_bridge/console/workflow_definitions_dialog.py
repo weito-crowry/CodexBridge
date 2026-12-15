@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
+from typing import Literal
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QFontDatabase, QTextCursor
@@ -46,6 +47,7 @@ from .workflow_definition_session import (
     DefinitionEditingSession,
     SavedWorkflowRevision,
 )
+from .workflow_definition_v2_presentation import WorkflowDefinitionV2Presentation
 
 _SAFE_SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 
@@ -286,11 +288,14 @@ class WorkflowDefinitionEditorWidget(QWidget):
         definition_list_widget: WorkflowDefinitionListWidget,
         default_tab: str = "yaml",
         saved_run_start_enabled: bool = True,
+        presentation_mode: Literal["v1", "v2"] = "v1",
     ) -> None:
         super().__init__(parent)
         self._session = session
         self._definition_list_widget = definition_list_widget
         self._saved_run_start_enabled = saved_run_start_enabled
+        self._presentation_mode = presentation_mode
+        self.v2_presentation: WorkflowDefinitionV2Presentation | None = None
         self._suppress_changes = False
         self.setObjectName("workflowDefinitionEditor")
 
@@ -371,7 +376,9 @@ class WorkflowDefinitionEditorWidget(QWidget):
 
         self.draft_tabs = QTabWidget(right)
         self.draft_tabs.addTab(edit_group, tr("YAML and contract"))
-        self.graph_widget = WorkflowDefinitionGraphWidget(self.draft_tabs)
+        self.graph_widget = WorkflowDefinitionGraphWidget(
+            self.draft_tabs, presentation_mode=self._presentation_mode
+        )
         self.draft_tabs.addTab(self.graph_widget, tr("Graph editor"))
         if default_tab == "graph":
             self.draft_tabs.setCurrentWidget(self.graph_widget)
@@ -380,9 +387,6 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self.graph_widget.apply_requested.connect(self._apply_graph_property)
         self.graph_widget.structure_edit_requested.connect(self._apply_graph_structure_edit)
         self.graph_widget.draft_changed.connect(self._draft_changed)
-        self.graph_widget.yaml_fallback_requested.connect(
-            lambda: self.draft_tabs.setCurrentIndex(0)
-        )
         self._graph_refresh_timer = QTimer(self)
         self._graph_refresh_timer.setSingleShot(True)
         self._graph_refresh_timer.setInterval(160)
@@ -425,6 +429,24 @@ class WorkflowDefinitionEditorWidget(QWidget):
             actions.addWidget(button)
         right_layout.addLayout(actions)
         root.addWidget(right, 1)
+        if presentation_mode == "v2":
+            self.v2_presentation = WorkflowDefinitionV2Presentation(
+                self,
+                right,
+                right_layout,
+                identity_group,
+                metadata_group,
+                edit_group,
+                run_row,
+                actions,
+            )
+            self.graph_widget.yaml_fallback_requested.connect(
+                self.v2_presentation.show_yaml_details
+            )
+        else:
+            self.graph_widget.yaml_fallback_requested.connect(
+                lambda: self.draft_tabs.setCurrentIndex(0)
+            )
         self._clear_editor()
 
     @property
@@ -1162,6 +1184,8 @@ class WorkflowDefinitionEditorWidget(QWidget):
         )
 
     def _update_editor_state(self) -> None:
+        if self.v2_presentation is not None:
+            self.v2_presentation.update_summary()
         graph_fragment_pending = self._session.graph_fragment_pending
         editable = (
             self._draft_kind != "none"

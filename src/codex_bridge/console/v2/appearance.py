@@ -63,6 +63,56 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
         QWidget#consoleV2Shell QToolButton#v2SettingsButton {{
             min-width: 30px; padding: 3px 7px; color: {muted};
         }}
+        QWidget#consoleV2Shell QToolButton#v2NavigationToggle {{
+            background-color: {alternate}; color: {text}; border: 1px solid {border};
+            font-size: 17px; font-weight: 600;
+        }}
+        QWidget#consoleV2Shell QToolButton#v2NavigationToggle:hover {{
+            background-color: {_hex(tokens.button_hover)}; color: {text};
+            border-color: {link};
+        }}
+        QWidget#consoleV2Shell QToolButton#v2NavigationToggle:pressed,
+        QWidget#consoleV2Shell QToolButton#v2NavigationToggle:checked {{
+            background-color: {selection}; color: {selection_text}; border-color: {selection};
+        }}
+        QWidget#consoleV2Shell QToolButton#v2NavigationToggle:checked:hover {{
+            background-color: {link}; color: {selection_text}; border-color: {link};
+        }}
+        QWidget#consoleV2Shell QToolButton#v2NavigationToggle:disabled {{
+            background-color: {alternate}; color: {disabled}; border-color: {border};
+        }}
+        QWidget#consoleV2Shell QPushButton#workflowDefinitionDetailsToggle,
+        QWidget#consoleV2Shell QPushButton#workflowDefinitionEditControlsToggle,
+        QWidget#consoleV2Shell QPushButton#workflowDefinitionNodeDetailsToggle,
+        QWidget#consoleV2Shell QPushButton#workflowExecutionDetailsToggle,
+        QWidget#consoleV2Shell QPushButton#v2WorkflowRunDetailsToggle {{
+            background-color: {alternate}; color: {text}; border: 1px solid {border};
+            padding: 3px 9px; min-height: 24px;
+        }}
+        QWidget#consoleV2Shell QPushButton#workflowDefinitionDetailsToggle:hover,
+        QWidget#consoleV2Shell QPushButton#workflowDefinitionEditControlsToggle:hover,
+        QWidget#consoleV2Shell QPushButton#workflowDefinitionNodeDetailsToggle:hover,
+        QWidget#consoleV2Shell QPushButton#workflowExecutionDetailsToggle:hover,
+        QWidget#consoleV2Shell QPushButton#v2WorkflowRunDetailsToggle:hover {{
+            background-color: {_hex(tokens.button_hover)}; border-color: {link};
+        }}
+        QWidget#consoleV2Shell QPushButton#workflowDefinitionDetailsToggle:checked,
+        QWidget#consoleV2Shell QPushButton#workflowDefinitionEditControlsToggle:checked,
+        QWidget#consoleV2Shell QPushButton#workflowDefinitionNodeDetailsToggle:checked,
+        QWidget#consoleV2Shell QPushButton#workflowExecutionDetailsToggle:checked,
+        QWidget#consoleV2Shell QPushButton#v2WorkflowRunDetailsToggle:checked {{
+            background-color: {selected_surface}; border-color: {link};
+        }}
+        QWidget#consoleV2Shell QPushButton#workflowDefinitionDetailsToggle:disabled,
+        QWidget#consoleV2Shell QPushButton#workflowDefinitionEditControlsToggle:disabled,
+        QWidget#consoleV2Shell QPushButton#workflowDefinitionNodeDetailsToggle:disabled,
+        QWidget#consoleV2Shell QPushButton#workflowExecutionDetailsToggle:disabled,
+        QWidget#consoleV2Shell QPushButton#v2WorkflowRunDetailsToggle:disabled {{
+            background-color: {alternate}; color: {disabled}; border-color: {border};
+        }}
+        QWidget#consoleV2Shell QLabel#workflowDefinitionSummary {{
+            color: {text}; font-size: 18px; font-weight: 700; padding: 2px 4px;
+        }}
         QWidget#consoleV2Shell QWidget#v2ModeGroup {{
             background-color: {alternate}; border: 1px solid {border};
             border-radius: 14px;
@@ -192,6 +242,9 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
         QWidget#consoleV2Shell QFrame#conversationUserBubble {{
             background-color: {user_surface}; border: 0; border-radius: 13px;
         }}
+        QWidget#consoleV2Shell QFrame#conversationUserMessageContainer {{
+            background-color: transparent; border: 0;
+        }}
         QWidget#consoleV2Shell QLabel#conversationRoleMarker {{
             color: {link}; font-size: 11px; font-weight: 700;
         }}
@@ -214,6 +267,8 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
             padding: 2px;
         }}
         QWidget#consoleV2Shell QLabel#conversationMetadata,
+        QWidget#consoleV2Shell QLabel#conversationTurnMetadata,
+        QWidget#consoleV2Shell QLabel#conversationTurnUsage,
         QWidget#consoleV2Shell QLabel#conversationEventMetadata {{ color: {muted}; }}
         QWidget#consoleV2Shell QPushButton#conversationDisclosure {{
             background-color: transparent; border: 0; color: {link};

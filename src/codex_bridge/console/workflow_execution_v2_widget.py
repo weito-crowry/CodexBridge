@@ -162,6 +162,12 @@ class WorkflowExecutionV2Widget(QWidget):
         metadata.addWidget(self.pinned_revision_label, 1)
         metadata.addWidget(self.coverage_label, 2)
         metadata.addWidget(self.freshness_label, 1)
+        self.details_toggle_button = QPushButton(tr("Show graph evidence"), self)
+        self.details_toggle_button.setObjectName("workflowExecutionDetailsToggle")
+        self.details_toggle_button.setCheckable(True)
+        self.details_toggle_button.setAccessibleName(tr("Show graph evidence"))
+        self.details_toggle_button.toggled.connect(self.set_details_expanded)
+        metadata.addWidget(self.details_toggle_button)
         root.addLayout(metadata)
 
         legend = QLabel(
@@ -193,6 +199,7 @@ class WorkflowExecutionV2Widget(QWidget):
         content.addWidget(self.graph_widget)
 
         self.detail_tabs = QTabWidget(content)
+        self.detail_tabs.setObjectName("workflowExecutionDetails")
         self.detail_tabs.setMinimumHeight(80)
         details = QWidget(self.detail_tabs)
         details_layout = QVBoxLayout(details)
@@ -253,8 +260,9 @@ class WorkflowExecutionV2Widget(QWidget):
         self.detail_tabs.addTab(events_page, tr("Execution event history"))
         content.addWidget(self.detail_tabs)
         content.setStretchFactor(0, 3)
-        content.setStretchFactor(1, 2)
-        content.setSizes([400, 180])
+        content.setStretchFactor(1, 1)
+        content.setSizes([480, 160])
+        self.detail_tabs.hide()
         main.addWidget(content)
         main.setStretchFactor(0, 1)
         main.setStretchFactor(1, 4)
@@ -262,6 +270,13 @@ class WorkflowExecutionV2Widget(QWidget):
 
         self.attempt_selector.currentIndexChanged.connect(self._filters_changed)
         self.iteration_selector.currentIndexChanged.connect(self._filters_changed)
+
+    def set_details_expanded(self, expanded: bool) -> None:
+        """Show the existing execution inspection tabs without resetting selection."""
+        self.detail_tabs.setVisible(expanded)
+        label = tr("Hide graph evidence") if expanded else tr("Show graph evidence")
+        self.details_toggle_button.setText(label)
+        self.details_toggle_button.setAccessibleName(label)
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)

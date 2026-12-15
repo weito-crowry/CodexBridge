@@ -51,6 +51,7 @@ class _HistoryRenderRow:
     key: tuple[str, ...]
     kind: str
     value: TimelineEntry | str
+    turn_metadata: tuple[str, ...] = ()
 
 
 _TERMINAL_ITEM_STATUSES = {"completed", "failed", "interrupted", "error"}
@@ -337,6 +338,7 @@ class HistoryPane(QWidget):
         self._render_generation = 0
         self._timeline_rows: list[_HistoryRenderRow] = []
         self._timeline_row_widgets: dict[tuple[str, ...], QWidget] = {}
+        self._v2_turns_with_user_message: set[str] = set()
         self._timeline_render_signature: tuple[object, ...] | None = None
         self._scroll_restore_state: tuple[int, int, int, bool, bool, bool] | None = None
         self._scroll_restore_stage = 0
@@ -373,7 +375,7 @@ class HistoryPane(QWidget):
                 "QToolButton#v2HistoryScrollToNewest {"
                 "border: 1px solid palette(mid); border-radius: 20px;"
                 "background: palette(base); color: palette(link);"
-                "font-size: 20px; font-weight: bold; }"
+                "font-size: 20px; font-weight: bold; padding: 0; min-height: 0; }"
                 "QToolButton#v2HistoryScrollToNewest:hover {"
                 "background: palette(alternate-base); }"
                 "QToolButton#v2HistoryScrollToNewest:focus {"
@@ -528,6 +530,7 @@ class HistoryPane(QWidget):
                     copy_text=copy_to_clipboard,
                     on_expanded_changed=on_expanded_changed,
                     presentation_mode=self._presentation_mode,
+                    turn_metadata=row.turn_metadata,
                 )
                 if self._presentation_mode == "v2":
                     widget.setMaximumWidth(840)
@@ -576,6 +579,14 @@ class HistoryPane(QWidget):
         self._update_mode_visibility()
 
     def _row_is_visible_in_mode(self, row: _HistoryRenderRow) -> bool:
+        if (
+            self._presentation_mode == "v2"
+            and self._mode == "Conversation"
+            and row.kind in {"header", "usage"}
+            and len(row.key) > 1
+            and row.key[1] in self._v2_turns_with_user_message
+        ):
+            return False
         if self._mode != "Messages":
             return True
         return (
@@ -629,7 +640,9 @@ class HistoryPane(QWidget):
 
         for row in rows:
             previous = old_rows_by_key.get(row.key)
-            if previous is None or previous.value == row.value:
+            if previous is None or (
+                previous.value == row.value and previous.turn_metadata == row.turn_metadata
+            ):
                 continue
             widget = self._timeline_row_widgets[row.key]
             if row.kind in {"header", "usage"}:
@@ -675,15 +688,33 @@ class HistoryPane(QWidget):
             self._expanded_conversation_items.clear()
         if new_turn_ids:
             self._timeline_turn_ids = new_turn_ids
+        user_item_by_turn: dict[str, str] = {}
+        for entry in render_entries:
+            if entry.kind == "User" and entry.turn_id not in user_item_by_turn:
+                user_item_by_turn[entry.turn_id] = entry.item_id
+        self._v2_turns_with_user_message = (
+            set(user_item_by_turn) if self._presentation_mode == "v2" else set()
+        )
         turn_headers: list[tuple[str, str]] = []
         usage_labels: list[tuple[str, str]] = []
+        turn_metadata_by_user: dict[tuple[str, str], tuple[str, ...]] = {}
         for turn_id in dict.fromkeys(entry.turn_id for entry in render_entries):
             status = turn_statuses.get(turn_id) if turn_statuses else None
             metadata = turn_model_metadata.get(turn_id) if turn_model_metadata else None
-            turn_headers.append((turn_id, _turn_header(status, metadata)))
+            header_text = _turn_header(status, metadata)
+            turn_headers.append((turn_id, header_text))
             snapshot = turn_usage_snapshots.get(turn_id) if turn_usage_snapshots else None
             if snapshot is not None:
-                usage_labels.append((turn_id, format_codex_usage_snapshot(snapshot)))
+                usage_text = format_codex_usage_snapshot(snapshot)
+                usage_labels.append((turn_id, usage_text))
+            else:
+                usage_text = None
+            user_item_id = user_item_by_turn.get(turn_id)
+            if self._presentation_mode == "v2" and user_item_id is not None:
+                metadata_parts = [header_text]
+                if usage_text is not None:
+                    metadata_parts.append(usage_text)
+                turn_metadata_by_user[(turn_id, user_item_id)] = tuple(metadata_parts)
         header_texts = dict(turn_headers)
         usage_texts = dict(usage_labels)
         render_rows: list[_HistoryRenderRow] = []
@@ -713,7 +744,12 @@ class HistoryPane(QWidget):
             else:
                 seen_item_ids.add(entry.item_id)
             render_rows.append(
-                _HistoryRenderRow(("card", entry.turn_id, entry.item_id), "card", entry)
+                _HistoryRenderRow(
+                    ("card", entry.turn_id, entry.item_id),
+                    "card",
+                    entry,
+                    turn_metadata_by_user.get((entry.turn_id, entry.item_id), ()),
+                )
             )
         render_signature = (
             render_entries,

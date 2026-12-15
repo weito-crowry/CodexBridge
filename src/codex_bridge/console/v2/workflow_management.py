@@ -335,6 +335,7 @@ class WorkflowV2Feature(QObject):
             definition_list_widget=self.navigation.definition_list_widget,
             default_tab="graph",
             saved_run_start_enabled=True,
+            presentation_mode="v2",
         )
         self.workspace.set_definitions_editor(self.definition_editor)
         self._shell.set_workflow_page(self.workspace, self.navigation)

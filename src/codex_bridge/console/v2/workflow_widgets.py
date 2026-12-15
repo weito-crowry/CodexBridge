@@ -403,8 +403,9 @@ class WorkflowWorkspacePage(QWidget):
         self.graph_stack.setCurrentWidget(self.graph_v2_widget)
         graph_layout.addWidget(self.graph_stack, 1)
         self.graph_tabs.addTab(self.graph_page, tr("Execution graph"))
+        self.graph_tabs.tabBar().hide()
 
-        self.details_page = QWidget(self.graph_tabs)
+        self.details_page = QWidget()
         details_layout = QVBoxLayout(self.details_page)
         details_layout.setContentsMargins(4, 4, 4, 4)
         self.detail_status_label = QLabel(tr("Details not loaded."), self.details_page)
@@ -418,9 +419,8 @@ class WorkflowWorkspacePage(QWidget):
         self.detail_text.setPlaceholderText(tr("Select a run to see its details."))
         self.detail_text.setAccessibleName(tr("Workflow run details"))
         details_layout.addWidget(self.detail_text, 1)
-        self.graph_tabs.addTab(self.details_page, tr("Details"))
 
-        self.result_page = QWidget(self.graph_tabs)
+        self.result_page = QWidget()
         result_layout = QVBoxLayout(self.result_page)
         result_layout.setContentsMargins(4, 4, 4, 4)
         self.result_status_label = QLabel(tr("Result not loaded."), self.result_page)
@@ -433,9 +433,29 @@ class WorkflowWorkspacePage(QWidget):
         self.result_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.result_view.setAccessibleName(tr("Workflow result"))
         result_layout.addWidget(self.result_view, 1)
-        self.graph_tabs.addTab(self.result_page, tr("Result"))
+        self.run_details_panel = QWidget(self.run_page)
+        self.run_details_panel.setObjectName("v2WorkflowRunDetails")
+        run_details_layout = QVBoxLayout(self.run_details_panel)
+        run_details_layout.setContentsMargins(0, 0, 0, 0)
+        self.run_details_tabs = QTabWidget(self.run_details_panel)
+        self.run_details_tabs.addTab(self.details_page, tr("Details"))
+        self.run_details_tabs.addTab(self.result_page, tr("Result"))
+        run_details_layout.addWidget(self.run_details_tabs)
+        self.run_details_panel.setMaximumHeight(280)
+        self.run_details_panel.hide()
+
+        run_graph_controls = QHBoxLayout()
+        self.run_details_toggle_button = QPushButton(tr("Show run details"), self.run_page)
+        self.run_details_toggle_button.setObjectName("v2WorkflowRunDetailsToggle")
+        self.run_details_toggle_button.setCheckable(True)
+        self.run_details_toggle_button.setAccessibleName(tr("Show run details"))
+        self.run_details_toggle_button.toggled.connect(self.set_run_details_expanded)
+        run_graph_controls.addStretch(1)
+        run_graph_controls.addWidget(self.run_details_toggle_button)
         self.graph_tabs.currentChanged.connect(self._run_view_changed)
+        run_layout.addLayout(run_graph_controls)
         run_layout.addWidget(self.graph_tabs, 1)
+        run_layout.addWidget(self.run_details_panel)
         self.subpage_stack.addWidget(self.run_page)
         self.set_subpage(DEFINITIONS_SUBPAGE)
         self.clear_detail()
@@ -487,6 +507,12 @@ class WorkflowWorkspacePage(QWidget):
             RUN_HISTORY_SUBPAGE if subpage == RUN_HISTORY_SUBPAGE else DEFINITIONS_SUBPAGE
         )
         self.subpage_stack.setCurrentIndex(1 if self._subpage == RUN_HISTORY_SUBPAGE else 0)
+
+    def set_run_details_expanded(self, expanded: bool) -> None:
+        self.run_details_panel.setVisible(expanded)
+        label = tr("Hide run details") if expanded else tr("Show run details")
+        self.run_details_toggle_button.setText(label)
+        self.run_details_toggle_button.setAccessibleName(label)
 
     @property
     def graph_tab_active(self) -> bool:

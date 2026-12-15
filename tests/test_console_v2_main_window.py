@@ -4386,8 +4386,10 @@ def test_v2_run_header_opens_shared_start_session_and_resumes_hidden_ack(
     assert sum(call["kind"] == "start" for call in calls) == 1
 
     workspace = window._shell.workflow_page
-    workspace.graph_tabs.setCurrentIndex(1)
-    assert not window._workflow_feature.is_graph_active
+    workspace.set_run_details_expanded(True)
+    assert window._workflow_feature.is_graph_active
+    workspace.set_run_details_expanded(False)
+    assert window._workflow_feature.is_graph_active
     assert start_call["key"] not in aborted
     workspace.graph_tabs.setCurrentIndex(0)
     assert window._workflow_feature.is_graph_active
@@ -6147,38 +6149,28 @@ def test_v2_workflow_graph_uses_shared_schema2_projection_and_visibility_lifecyc
     assert stale_tasks["kind"] == "tasks"
     assert workspace.graph_status_label.property("state") == "refreshing"
     assert "previous graph remains visible" in workspace.graph_status_label.text().casefold()
-    workspace.graph_tabs.setCurrentIndex(1)
-    assert stale_tasks["key"] in aborted
-    assert not window._workflow_feature.is_graph_active
-    assert workspace.graph_status_label.property("state") == "stale"
-    assert "previous execution graph" in workspace.graph_status_label.text().casefold()
+    workspace.set_run_details_expanded(True)
+    assert window._workflow_feature.is_graph_active
+    assert stale_tasks["key"] not in aborted
+    assert workspace.graph_status_label.property("state") == "refreshing"
     assert graph.snapshot is previous_snapshot
     assert graph.event_cursor == 1
     assert graph.has_child_graph(CHILD_DEFINITION_ID, 1)
     _succeed_v2_workflow_call(client, stale_tasks, snapshot_payload)
-    assert graph.snapshot is previous_snapshot
-    assert graph.graph_widget.graph_view.transform() == previous_transform
-
-    call_count = len(calls)
-    controller._request_graph_tasks()
-    assert len(calls) == call_count
-    workspace.graph_tabs.setCurrentIndex(2)
-    assert not window._workflow_feature.is_graph_active
-    workspace.graph_tabs.setCurrentIndex(0)
-    assert window._workflow_feature.is_graph_active
-    refreshed_tasks = calls[-1]
-    assert refreshed_tasks["kind"] == "tasks"
-    assert refreshed_tasks["projection_version"] == 2
-    _succeed_v2_workflow_call(client, refreshed_tasks, snapshot_payload)
     refreshed_events = calls[-1]
     assert refreshed_events["kind"] == "events"
-    assert refreshed_events["after_id"] == 1
-    assert len([call for call in calls if call["kind"] == "definition_graph"]) == 2
     _succeed_v2_workflow_call(client, refreshed_events, _event_page(cursor=1))
+    assert graph.snapshot is not None
+    assert workspace.graph_status_label.property("state") == "success"
+    assert graph.graph_widget.graph_view.transform() == previous_transform
     assert graph.selected_scope_identity is not None
     assert graph.selected_scope_identity.execution_id == "child-01"
-    assert graph.event_cursor == 1
     assert graph.has_child_graph(CHILD_DEFINITION_ID, 1)
+    workspace.set_run_details_expanded(False)
+    assert window._workflow_feature.is_graph_active
+
+    assert len([call for call in calls if call["kind"] == "definition_graph"]) == 2
+    assert graph.event_cursor == 1
     assert graph.graph_widget.graph_view.transform() == previous_transform
 
 
@@ -6623,25 +6615,30 @@ def test_v2_workflow_run_graph_tabs_fit_narrow_layout_and_localize(
 ) -> None:
     settings = FakeSettings()
     settings.values["language"] = language
-    window, _client, runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
+    window, client, runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
+    calls, _aborted = _instrument_v2_workflow_client(client)
     window.resize(420, 540)
     window.show()
     _make_v2_workflow_ready(runtime)
     _open_v2_workflow_runs(window)
+    _succeed_v2_workflow_call(client, calls[-1], {"workflows": []})
     _application().processEvents()
 
     workspace = window._shell.workflow_page
-    expected = (
-        ("Execution graph", "Details", "Result")
-        if language == "en"
-        else ("実行グラフ", "詳細", "結果")
-    )
-    assert tuple(workspace.graph_tabs.tabText(index) for index in range(3)) == expected
+    workspace.show_execution_schema(2)
+    expected = ("Details", "Result") if language == "en" else ("詳細", "結果")
+    assert workspace.graph_tabs.count() == 1
+    assert workspace.graph_tabs.tabBar().isHidden()
+    assert tuple(workspace.run_details_tabs.tabText(index) for index in range(2)) == expected
+    assert workspace.run_details_panel.isHidden()
     assert workspace.graph_tabs.isVisible()
     assert workspace.graph_tabs.width() > 0
-    assert workspace.graph_widget.isVisible()
-    assert workspace.graph_widget.width() > 0
+    assert workspace.graph_v2_widget.isVisible()
+    assert workspace.graph_v2_widget.width() > 0
     assert workspace.graph_status_label.text()
+    workspace.run_details_toggle_button.click()
+    assert workspace.run_details_panel.isVisible()
+    assert workspace.graph_tab_active
 
 
 @pytest.mark.parametrize("language", ["en", "ja-JP"])
@@ -6687,6 +6684,8 @@ def test_v2_workflow_graph_layout_prioritizes_viewport_and_keeps_inspector_reach
     assert any(splitter.orientation() == Qt.Orientation.Vertical for splitter in splitters)
     assert workspace.run_page.findChild(QLabel, "v2WorkflowDetailHeading") is None
     assert not any(label.text() == "Result" for label in workspace.result_page.findChildren(QLabel))
+    assert graph.detail_tabs.isHidden()
+    graph.set_details_expanded(True)
     assert graph.detail_tabs.isVisible()
     assert graph.detail_tabs.width() >= graph.graph_widget.width() - 4
     header = workspace.run_page.findChild(QGridLayout)
