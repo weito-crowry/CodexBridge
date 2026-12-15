@@ -116,7 +116,7 @@ log `%TEMP%\CodexBridge-UI7-D-f559ac4a-f80f9b875e854913be6cdb0b8b831790\b3-isola
 - D3 strict saved-runは全suiteと今回の個別再試験でFAIL。generation mismatchの根本fieldは未特定。後続D3 issue範囲で調査する。
 - 実Codex新規応答とlive saved Workflow runはNOT_RUN（active Codex turnとの競合、Workflow read endpoint 403）。隔離EXE fixture runはPASS。
 - Banked Reset #172、UI8既定化、PR merge、force push、tag/release、本番反映は対象外。
-- PR #253 CIは最終push後に確認し、結果をTaskHub #776最終報告へ記録する。
+- PR #253 Windows CI run #71（head `b338e14`）の `windows-checks` はsuccess。最終文書commit後の最新CI結果はTaskHub #776最終報告に記録する。
 
 ## 変更・配布
 
