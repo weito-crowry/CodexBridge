@@ -6086,9 +6086,10 @@ def test_v2_workflow_graph_uses_shared_schema2_projection_and_visibility_lifecyc
     assert "00000000-0000-4000-8000-000000000001" in workspace.definition_identity_label.text()
     assert "revision 1" in workspace.definition_identity_label.text()
     assert graph.status_label.text().endswith("running")
+    assert graph.coverage_label.full_text.startswith("Execution coverage: partial")
+    assert graph.coverage_label.toolTip() == graph.coverage_label.full_text
+    assert graph.coverage_label.accessibleDescription() == graph.coverage_label.full_text
     assert graph.coverage_label.text().startswith(("Execution coverage: partial", "Cov: partial"))
-    assert graph.coverage_label.toolTip().startswith("Execution coverage: partial")
-    assert graph.coverage_label.accessibleDescription() == graph.coverage_label.toolTip()
     assert graph.event_cursor == 1
     assert graph.attempt_selector.currentData() == "attempt-root"
     assert graph.occurrence_table.rowCount() == 1
@@ -6719,8 +6720,23 @@ def test_v2_workflow_graph_layout_prioritizes_viewport_and_keeps_inspector_reach
         assert not graph.status_label.isVisible()
         assert not graph.freshness_label.isVisible()
         assert graph.coverage_label.isVisible()
-        assert graph.coverage_label.text() == (
-            "Cov: partial" if language == "en" else "証跡: partial"
+        compact_coverage = "Cov: partial" if language == "en" else "証跡: partial"
+        assert graph.coverage_label.full_text == graph.coverage_label.toolTip()
+        assert not graph.coverage_label.wordWrap()
+        assert graph.coverage_label.text() == compact_coverage
+        assert (
+            graph.coverage_label.fontMetrics().horizontalAdvance(compact_coverage)
+            <= graph.coverage_label.contentsRect().width()
+        )
+        assert graph.details_toggle_button.isVisible()
+        assert graph.details_toggle_button.text() == ("Details" if language == "en" else "詳細")
+        expected_details_name = (
+            "Hide graph evidence" if language == "en" else "実行グラフの証跡を閉じる"
+        )
+        assert graph.details_toggle_button.accessibleName() == expected_details_name
+        assert graph.details_toggle_button.toolTip() == expected_details_name
+        assert (
+            graph.coverage_label.geometry().right() < graph.details_toggle_button.geometry().left()
         )
 
 

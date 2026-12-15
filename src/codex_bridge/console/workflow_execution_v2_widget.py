@@ -125,6 +125,7 @@ class WorkflowExecutionV2Widget(QWidget):
         self._v2_presentation = presentation_mode == "v2"
         self._workflow_id: str | None = None
         self._snapshot: WorkflowExecutionSnapshot | None = None
+        self._details_expanded = False
         self._events: OrderedDict[int, ExecutionEvent] = OrderedDict()
         self._compact_metadata_enabled = False
         self._metadata_labels: tuple[_ElidedWorkflowLabel, ...] = ()
@@ -173,6 +174,7 @@ class WorkflowExecutionV2Widget(QWidget):
         self.details_toggle_button.setObjectName("workflowExecutionDetailsToggle")
         self.details_toggle_button.setCheckable(True)
         self.details_toggle_button.setAccessibleName(tr("Show graph evidence"))
+        self.details_toggle_button.setToolTip(tr("Show graph evidence"))
         self.details_toggle_button.toggled.connect(self.set_details_expanded)
         self.details_toggle_button.setVisible(self._v2_presentation)
         metadata.addWidget(self.details_toggle_button)
@@ -287,10 +289,9 @@ class WorkflowExecutionV2Widget(QWidget):
         """Show the existing execution inspection tabs without resetting selection."""
         if not self._v2_presentation:
             return
+        self._details_expanded = expanded
         self.detail_tabs.setVisible(expanded)
-        label = tr("Hide graph evidence") if expanded else tr("Show graph evidence")
-        self.details_toggle_button.setText(label)
-        self.details_toggle_button.setAccessibleName(label)
+        self._update_details_toggle_label(self._is_narrow_metadata_layout())
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -302,7 +303,7 @@ class WorkflowExecutionV2Widget(QWidget):
 
     def _update_metadata_density(self) -> None:
         compact = self._compact_metadata_enabled
-        narrow = compact and self.width() < 520
+        narrow = self._is_narrow_metadata_layout()
         child_selected = self.selected_scope_is_child
         for label in self._metadata_labels:
             label.set_compact(compact)
@@ -317,6 +318,18 @@ class WorkflowExecutionV2Widget(QWidget):
         )
         self._metadata_layout.setStretch(2, 3 if narrow else 2)
         self._metadata_layout.setStretch(3, 0 if narrow else 1)
+        self._update_details_toggle_label(narrow)
+
+    def _is_narrow_metadata_layout(self) -> bool:
+        return self._compact_metadata_enabled and self.width() < 520
+
+    def _update_details_toggle_label(self, narrow: bool) -> None:
+        accessible_label = (
+            tr("Hide graph evidence") if self._details_expanded else tr("Show graph evidence")
+        )
+        self.details_toggle_button.setText(tr("Details") if narrow else accessible_label)
+        self.details_toggle_button.setAccessibleName(accessible_label)
+        self.details_toggle_button.setToolTip(accessible_label)
 
     @property
     def snapshot(self) -> WorkflowExecutionSnapshot | None:

@@ -161,11 +161,24 @@ def test_v2_user_message_right_aligns_header_body_copy_and_metadata(fake_clipboa
     short_metadata = short_row.findChild(QLabel, "conversationTurnMetadata")
     assert short_container is not None and short_metadata is not None
     assert_header_is_compact_and_right_edge_aligned(short_container)
-    assert short_metadata.height() >= short_metadata.fontMetrics().height()
-    assert (
-        short_metadata.fontMetrics().horizontalAdvance(short_metadata.text())
-        <= short_metadata.width()
+    assert short_metadata.wordWrap()
+    assert short_metadata.alignment() & Qt.AlignmentFlag.AlignRight
+    contents_rect = short_metadata.contentsRect()
+    wrapped_bounds = short_metadata.fontMetrics().boundingRect(
+        contents_rect,
+        int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignRight),
+        short_metadata.text(),
     )
+    if (
+        short_metadata.fontMetrics().horizontalAdvance(short_metadata.text())
+        > contents_rect.width()
+    ):
+        assert (
+            short_metadata.heightForWidth(short_metadata.width())
+            > short_metadata.fontMetrics().height()
+        )
+    assert wrapped_bounds.height() <= contents_rect.height()
+    assert wrapped_bounds.right() <= contents_rect.right()
 
     pane.resize(420, 520)
     pane.set_timeline((entry,), turn_statuses={"turn-1": "completed"})

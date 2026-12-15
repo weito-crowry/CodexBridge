@@ -157,6 +157,16 @@ class ConversationTextBody(QTextBrowser):
             self.setMinimumHeight(max(1, content_height))
 
 
+class _WrappedTurnMetadataLabel(QLabel):
+    """Keep wrapped turn metadata tall enough for its current width."""
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        content_height = self.heightForWidth(self.width())
+        if self.minimumHeight() != content_height:
+            self.setMinimumHeight(max(1, content_height))
+
+
 def _status_label(status: str | None) -> str:
     if status is None:
         return ""
@@ -504,7 +514,7 @@ def _build_v2_message_row(
         )
     if user_container is not None:
         for index, text in enumerate(turn_metadata):
-            turn_metadata_label = QLabel(text, user_container)
+            turn_metadata_label = _WrappedTurnMetadataLabel(text, user_container)
             turn_metadata_label.setObjectName(
                 "conversationTurnMetadata" if index == 0 else "conversationTurnUsage"
             )
