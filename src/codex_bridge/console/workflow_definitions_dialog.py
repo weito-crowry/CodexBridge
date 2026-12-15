@@ -819,6 +819,8 @@ class WorkflowDefinitionEditorWidget(QWidget):
     ) -> None:
         self.retry_button.setVisible(unknown and retry_allowed)
         self.discard_pending_button.setVisible(unknown)
+        if unknown and self.v2_presentation is not None:
+            self.v2_presentation.definition_details_toggle_button.setChecked(True)
         if in_flight:
             self.set_status(tr("Saving definition…"))
         elif unknown:
