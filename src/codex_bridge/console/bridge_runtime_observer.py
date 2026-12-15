@@ -11,7 +11,7 @@ from .i18n import tr
 from .tunnel_profile_job import TunnelProfileJob
 
 if TYPE_CHECKING:
-    from .main_window import MainWindow
+    from .common.runtime import RuntimeController
 
 _BRIDGE_LOSS_THRESHOLD = 2
 
@@ -74,7 +74,7 @@ class TunnelProfileInstallGate:
             return True
 
 
-def advance_bridge_generation(window: MainWindow) -> None:
+def advance_bridge_generation(window: RuntimeController) -> None:
     window._bridge_generation = window._bridge_runtime_observer.advance_generation()
     if window._managed_tunnel_profile is None:
         return
@@ -86,7 +86,7 @@ def advance_bridge_generation(window: MainWindow) -> None:
     window._update_tunnel_client_status()
 
 
-def set_tunnel_bridge_ready(window: MainWindow, ready: bool) -> None:
+def set_tunnel_bridge_ready(window: RuntimeController, ready: bool) -> None:
     if not ready:
         window._tunnel.set_bridge_ready(False)
         return
@@ -142,7 +142,7 @@ def set_tunnel_bridge_ready(window: MainWindow, ready: bool) -> None:
 
 
 class BridgeRuntimeObserver:
-    def __init__(self, window: MainWindow) -> None:
+    def __init__(self, window: RuntimeController) -> None:
         self._window = window
         self._bridge_loss_count = 0
         self._bridge_loss_reason = "bridge_unavailable"

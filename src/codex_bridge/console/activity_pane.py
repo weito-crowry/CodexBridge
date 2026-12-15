@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections import deque
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont, QPalette
@@ -17,6 +16,9 @@ from PySide6.QtWidgets import (
 )
 
 from .command_output import CommandOutputWidget
+from .common.activity_state import ActivityAcceptance, ActivityRow, ActivityState
+from .common.activity_state import activity_row as activity_row
+from .common.approval_controller import ApprovalContext, ApprovalController
 from .i18n import tr
 from .process_monitor import ProcessMonitorWidget
 
@@ -34,41 +36,6 @@ def _safe_text(value: object, limit: int = 16_384) -> str:
     return value[:limit] if isinstance(value, str) else ""
 
 
-def activity_row(activity: Mapping[str, object]) -> str:
-    timestamp = _safe_text(activity.get("timestamp"), 128)
-    activity_type = _safe_text(activity.get("type"), 128)
-    activity_type = {
-        "agent_commentary": tr("Commentary"),
-        "agent_message": tr("Agent"),
-    }.get(activity_type, activity_type)
-    status = _safe_text(activity.get("status"), 128)
-    summary = _safe_text(activity.get("summary"), 2_000)
-    parts = [part for part in (timestamp, activity_type, status, summary) if part]
-    details = activity.get("details")
-    if isinstance(details, Mapping):
-        exit_code = details.get("exit_code")
-        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
-            parts.append(tr("exit {p0}", p0=exit_code))
-        process_id = details.get("process_id")
-        if isinstance(process_id, str):
-            parts.append(tr("App Server process id {p0}", p0=process_id[:512]))
-        cwd = details.get("cwd")
-        if isinstance(cwd, str):
-            parts.append(tr("cwd: {p0}", p0=cwd[:4096]))
-        duration_ms = details.get("duration_ms")
-        if isinstance(duration_ms, int) and not isinstance(duration_ms, bool):
-            parts.append(f"{duration_ms} ms")
-        paths = details.get("paths")
-        if isinstance(paths, list):
-            safe_paths = [path for path in paths[:100] if isinstance(path, str)]
-            if safe_paths:
-                parts.append(tr("paths: ") + ", ".join(safe_paths))
-        decision = details.get("decision")
-        if isinstance(decision, str):
-            parts.append(decision[:256])
-    return " · ".join(parts)
-
-
 class ActivityPane(QWidget):
     approval_decision_requested = Signal(object, str)
     pending_state_changed = Signal(bool, str)
@@ -78,8 +45,15 @@ class ActivityPane(QWidget):
         parent: QWidget | None = None,
         *,
         process_monitor: ProcessMonitorWidget | None = None,
+        activity_state: ActivityState | None = None,
+        approval_controller: ApprovalController | None = None,
+        approval_context_provider: Callable[[], ApprovalContext] | None = None,
+        show_approval_controls: bool = True,
+        show_pending_details: bool = False,
     ) -> None:
         super().__init__(parent)
+        self._show_approval_controls = show_approval_controls
+        self._show_pending_details = show_pending_details
         self.state_label = QLabel(tr("not_loaded"))
         self.state_label.setWordWrap(True)
         self.last_turn_label = QLabel("")
@@ -107,10 +81,12 @@ class ActivityPane(QWidget):
             effective_access_layout.addWidget(access_label)
         self._sandbox_mode_default_font = QFont(self.sandbox_mode_label.font())
         self.pending_label = QLabel("")
+        self.pending_label.setTextFormat(Qt.TextFormat.PlainText)
         self.pending_label.setWordWrap(True)
         self._pending_header = QLabel(tr("Pending request"))
         self.approval_details_label = QLabel("")
         self.approval_details_label.setObjectName("approvalDetails")
+        self.approval_details_label.setTextFormat(Qt.TextFormat.PlainText)
         self.approval_details_label.setWordWrap(True)
         self.approval_control_message = QLabel("")
         self.approval_control_message.setObjectName("approvalControlMessage")
@@ -140,12 +116,9 @@ class ActivityPane(QWidget):
         self.allow_for_session_button = self.approval_buttons["acceptForSession"]
         self.decline_button = self.approval_buttons["decline"]
         self.cancel_button = self.approval_buttons["cancel"]
-        self._pending_approval_id: int | str | None = None
+        self._approval_controller = approval_controller or ApprovalController()
+        self._approval_context_provider = approval_context_provider
         self._pending_request_label = ""
-        self._has_approval = False
-        self._control_available = False
-        self._approval_busy = False
-        self._approval_resolved = False
         self._state_section = QWidget()
         state_layout = QVBoxLayout(self._state_section)
         state_layout.setContentsMargins(0, 0, 0, 0)
@@ -172,10 +145,15 @@ class ActivityPane(QWidget):
         self.command_output_header.setObjectName("commandOutputHeader")
         self.command_output = CommandOutputWidget()
         self.process_monitor = process_monitor or ProcessMonitorWidget()
-        self._thread_id: str | None = None
-        self._activity_ids: set[str] = set()
-        self._command_output_activity_ids: set[str] = set()
-        self._command_output_activity_order: deque[str] = deque()
+        self._activity_state = activity_state or ActivityState()
+        self._activity_state.set_callbacks(
+            on_command_activity=self.command_output.append_activity,
+            on_process_activity=self.process_monitor.append_activity,
+            on_process_id=self.process_monitor.set_app_server_os_pid,
+            on_reset_views=self._reset_activity_views,
+            on_change=self._activity_state_changed,
+        )
+        self._render_activity_rows()
         layout = QVBoxLayout(self)
         layout.addWidget(self._state_section)
         layout.addWidget(self._activity_header)
@@ -185,13 +163,26 @@ class ActivityPane(QWidget):
         layout.addWidget(self.command_output, 1)
 
     def set_snapshot(self, snapshot: Mapping[str, object], *, reset: bool = False) -> None:
-        thread_id = snapshot.get("thread_id")
+        context = self._approval_context(snapshot)
+        snapshot_thread_id = snapshot.get("thread_id")
         if (
-            not reset
-            and self._thread_id is not None
-            and isinstance(thread_id, str)
-            and thread_id
-            and thread_id != self._thread_id
+            context.selected_thread_id is not None
+            and isinstance(snapshot_thread_id, str)
+            and snapshot_thread_id
+            and snapshot_thread_id != context.selected_thread_id
+        ):
+            return
+        if reset:
+            self._approval_controller.clear_pending()
+        if not self._activity_state.apply_snapshot(snapshot, reset=reset):
+            return
+        if not self._approval_controller.apply_snapshot(
+            snapshot,
+            selected_thread_id=context.selected_thread_id,
+            selection_generation=context.selection_generation,
+            bridge_generation=context.bridge_generation,
+            control_available=context.control_available,
+            closing=context.closing,
         ):
             return
         state = _safe_text(snapshot.get("state"), 128) or "not_loaded"
@@ -212,71 +203,52 @@ class ActivityPane(QWidget):
             self.last_turn_label.clear()
         self._set_effective_access(snapshot, state)
         pending = snapshot.get("pending_request")
-        pending_label = ""
+        pending_label = self._approval_controller.state.pending_label
         if isinstance(pending, Mapping):
             self._pending_header.show()
             self.pending_label.show()
-            pending_label = (
-                tr("Approval required") if state == "needs_approval" else tr("Input required")
-            )
             label = pending_label
             summary = _safe_text(pending.get("summary"), 2_000) or _safe_text(
                 pending.get("reason"), 2_000
             )
             self.pending_label.setText(f"{label}\n{summary}".strip())
-            method = pending.get("method")
-            request_id = pending.get("request_id")
-            self._has_approval = (
-                state == "needs_approval"
-                and method
-                in {
-                    "item/commandExecution/requestApproval",
-                    "item/fileChange/requestApproval",
-                    "item/permissions/requestApproval",
-                }
-                and not isinstance(request_id, bool)
-                and isinstance(request_id, (int, str))
-            )
-            self._pending_approval_id = request_id if self._has_approval else None
-            self._approval_busy = False
-            self._approval_resolved = False
-            self._approval_feedback.clear()
-            if self._has_approval:
+            if self._approval_controller.state.has_approval or self._show_pending_details:
                 self.approval_details_label.setText(self._approval_details(pending, snapshot))
                 self.approval_details_label.show()
-                self._approval_feedback.hide()
             else:
                 self.approval_details_label.clear()
                 self.approval_details_label.hide()
-            self._sync_approval_controls()
         else:
             self._pending_header.hide()
             self.pending_label.hide()
             self.pending_label.setText("")
-            self._has_approval = False
-            self._pending_approval_id = None
-            self._approval_busy = False
-            self._approval_resolved = False
             self.approval_details_label.clear()
             self.approval_details_label.hide()
-            self._approval_feedback.clear()
-            self._approval_feedback.hide()
-            self._sync_approval_controls()
         self._state_section.show()
-        if reset:
-            self.process_monitor.reset()
-            self.activity_list.clear()
-            self.command_output.clear()
-            self._thread_id = None
-            self._activity_ids.clear()
-            self._command_output_activity_ids.clear()
-            self._command_output_activity_order.clear()
-        thread_id = snapshot.get("thread_id")
-        if isinstance(thread_id, str) and thread_id:
-            self._thread_id = thread_id
-        self.process_monitor.set_app_server_os_pid(snapshot.get("app_server_os_pid"))
-        self.merge_activities(snapshot.get("recent_activities"))
+        self._sync_approval_controls()
         self._set_pending_request_state(pending_label)
+
+    def _approval_context(self, snapshot: Mapping[str, object]) -> ApprovalContext:
+        if self._approval_context_provider is not None:
+            return self._approval_context_provider()
+        thread_id = snapshot.get("thread_id")
+        if not isinstance(thread_id, str) or not thread_id:
+            pending = snapshot.get("pending_request")
+            pending_thread_id = pending.get("thread_id") if isinstance(pending, Mapping) else None
+            thread_id = (
+                pending_thread_id
+                if isinstance(pending_thread_id, str) and pending_thread_id
+                else self._activity_state.thread_id
+            )
+        current = self._approval_controller.state
+        return ApprovalContext(
+            selected_thread_id=thread_id,
+            selection_generation=current.selection_generation,
+            bridge_generation=current.bridge_generation,
+            control_available=current.control_available,
+            managed_control_available=current.control_available,
+            control_token_available=current.control_available,
+        )
 
     def _set_pending_request_state(self, label: str) -> None:
         if label == self._pending_request_label:
@@ -286,53 +258,47 @@ class ActivityPane(QWidget):
 
     @property
     def approval_request_id(self) -> int | str | None:
-        return self._pending_approval_id
+        return self._approval_controller.state.request_id
 
     def set_control_available(self, available: bool) -> None:
-        self._control_available = available
+        self._approval_controller.set_control_available(available)
         self._sync_approval_controls()
 
     def set_approval_busy(self, busy: bool) -> None:
-        self._approval_busy = busy
-        if busy:
-            self._approval_feedback.setText(tr("Resolving approval…"))
-            self._approval_feedback.show()
+        self._approval_controller.set_busy(busy)
         self._sync_approval_controls()
 
     def set_approval_feedback(self, message: str) -> None:
-        self._approval_feedback.setText(message)
-        self._approval_feedback.setVisible(bool(message) and self._has_approval)
+        self._approval_controller.set_feedback(message)
+        self._sync_approval_controls()
 
-    def mark_approval_resolved(self) -> None:
-        self._approval_resolved = True
-        self._approval_busy = False
-        self._approval_feedback.setText(tr("Approval resolved. Refreshing status…"))
-        self._approval_feedback.show()
+    def mark_approval_resolved(self, message: str | None = None) -> None:
+        self._approval_controller.mark_resolved(message)
         self._sync_approval_controls()
 
     def _sync_approval_controls(self) -> None:
-        active = self._has_approval
-        self.approval_buttons_widget.setVisible(active)
+        state = self._approval_controller.state
+        self.approval_buttons_widget.setVisible(self._show_approval_controls and state.has_approval)
         for button in self.approval_buttons.values():
-            button.setEnabled(
-                active
-                and self._control_available
-                and not self._approval_busy
-                and not self._approval_resolved
-            )
+            button.setEnabled(self._show_approval_controls and state.can_resolve)
         self.approval_control_message.setText(
             tr("Resolve from MCP client; Console control is unavailable for this Bridge.")
         )
-        self.approval_control_message.setVisible(active and not self._control_available)
+        self.approval_control_message.setVisible(
+            self._show_approval_controls and state.has_approval and not state.control_available
+        )
+        self._approval_feedback.setText(state.feedback)
+        self._approval_feedback.setVisible(
+            self._show_approval_controls and bool(state.feedback) and state.has_approval
+        )
 
     def _request_approval_decision(self, decision: str) -> None:
-        if (
-            self._pending_approval_id is not None
-            and self._control_available
-            and not self._approval_busy
-            and not self._approval_resolved
-        ):
-            self.approval_decision_requested.emit(self._pending_approval_id, decision)
+        state = self._approval_controller.state
+        if state.request_id is not None and state.can_resolve:
+            self.approval_decision_requested.emit(state.request_id, decision)
+
+    def refresh_approval_state(self) -> None:
+        self._sync_approval_controls()
 
     @staticmethod
     def _approval_details(pending: Mapping[str, object], snapshot: Mapping[str, object]) -> str:
@@ -342,7 +308,10 @@ class ActivityPane(QWidget):
             "item/fileChange/requestApproval": tr("File change approval"),
             "item/permissions/requestApproval": tr("Permission approval"),
         }
-        parts = [titles.get(method if isinstance(method, str) else "", tr("Approval request"))]
+        method_name = method if isinstance(method, str) else ""
+        parts = [titles.get(method_name, tr("Approval request"))]
+        if method_name and method_name not in titles:
+            parts.append(tr("Method: {p0}", p0=method_name[:512]))
         for key, label in (("thread_id", tr("Thread")), ("turn_id", tr("Turn"))):
             value = _safe_text(pending.get(key), 512)
             if value:
@@ -350,6 +319,40 @@ class ActivityPane(QWidget):
         summary = _safe_text(pending.get("summary"), 2_000)
         if summary:
             parts.append(tr("Summary / command: {p0}", p0=summary))
+
+        seen_values = {summary} if summary else set()
+        for key, label in (
+            ("reason", tr("Reason")),
+            ("command", tr("Command")),
+            ("cwd", tr("Working directory")),
+            ("path", tr("Target path")),
+            ("grantRoot", tr("Access path")),
+        ):
+            detail_value = pending.get(key)
+            if isinstance(detail_value, str) and detail_value and detail_value not in seen_values:
+                parts.append(f"{label}: {_safe_text(detail_value, 2_000)}")
+                seen_values.add(detail_value)
+            elif key == "command" and isinstance(detail_value, (list, tuple)):
+                rendered = json.dumps(detail_value, ensure_ascii=False)[:2_000]
+                if rendered not in seen_values:
+                    parts.append(f"{label}: {rendered}")
+                    seen_values.add(rendered)
+        paths = pending.get("paths")
+        if isinstance(paths, list):
+            safe_paths = [path[:2_000] for path in paths[:100] if isinstance(path, str)]
+            if safe_paths:
+                parts.append(tr("Target paths: {p0}", p0=", ".join(safe_paths)))
+        questions = pending.get("questions")
+        if isinstance(questions, list):
+            for question in questions[:50]:
+                if not isinstance(question, Mapping):
+                    continue
+                header = _safe_text(question.get("header"), 512)
+                prompt = _safe_text(question.get("question"), 2_000)
+                if header or prompt:
+                    parts.append(
+                        tr("Question: {p0}{p1}", p0=f"{header}\n" if header else "", p1=prompt)
+                    )
 
         if method == "item/fileChange/requestApproval":
             diff = _safe_text(snapshot.get("current_diff"), 16_000)
@@ -383,83 +386,61 @@ class ActivityPane(QWidget):
         return "\n".join(parts)[:8_000]
 
     def merge_activities(self, recent: object) -> None:
-        if not isinstance(recent, list):
-            return
-        for activity in recent:
-            if isinstance(activity, Mapping):
-                self.append_activity(activity)
+        self._activity_state.merge_activities(recent)
 
     def append_activity(self, activity: Mapping[str, object]) -> None:
-        thread_id = activity.get("thread_id")
-        if isinstance(thread_id, str) and thread_id:
-            if self._thread_id is not None and thread_id != self._thread_id:
-                return
-            self._thread_id = thread_id
-        activity_id = activity.get("activity_id")
-        if (
-            not isinstance(activity_id, str)
-            or activity_id in self._activity_ids
-            or activity_id in self._command_output_activity_ids
-        ):
-            return
-        activity_type = activity.get("type")
-        if activity_type in {"command_started", "command_output", "command_completed"}:
-            self.command_output.append_activity(activity)
-        if activity_type in {"command_started", "command_completed"}:
-            self.process_monitor.append_activity(activity)
-        if activity_type == "command_output":
-            self._command_output_activity_ids.add(activity_id)
-            self._command_output_activity_order.append(activity_id)
-            while len(self._command_output_activity_order) > 500:
-                self._command_output_activity_ids.discard(
-                    self._command_output_activity_order.popleft()
-                )
-            return
-        self._activity_ids.add(activity_id)
-        row = QListWidgetItem(activity_row(activity))
-        row.setData(Qt.ItemDataRole.UserRole, activity_id)
-        self.activity_list.addItem(row)
-        while self.activity_list.count() > 200:
-            removed = self.activity_list.takeItem(0)
-            if removed is not None:
-                removed_id = removed.data(Qt.ItemDataRole.UserRole)
-                if isinstance(removed_id, str):
-                    self._activity_ids.discard(removed_id)
+        self._activity_state.accept_activity(activity)
 
-    def set_empty_state(self, text: str) -> None:
+    def _activity_state_changed(self, change: ActivityAcceptance | None) -> None:
+        if change is None:
+            self.activity_list.clear()
+        elif change.row is not None:
+            self._append_activity_row(change.row)
+
+    def _render_activity_rows(self) -> None:
+        self.activity_list.clear()
+        for row in self._activity_state.rows:
+            self._append_activity_row(row)
+
+    def _append_activity_row(self, row: ActivityRow) -> None:
+        item = QListWidgetItem(row.text)
+        item.setData(Qt.ItemDataRole.UserRole, row.activity_id)
+        self.activity_list.addItem(item)
+        while self.activity_list.count() > 200:
+            self.activity_list.takeItem(0)
+
+    def _reset_activity_views(self) -> None:
+        self.process_monitor.reset()
+        self.command_output.clear()
+
+    def set_empty_state(self, text: str, *, release_inflight: bool = False) -> None:
         self.state_label.setText(text)
         self.last_turn_label.clear()
         self._set_pending_request_state("")
         self._set_effective_access_unavailable(tr("Unknown"))
         self.pending_label.clear()
-        self._has_approval = False
-        self._pending_approval_id = None
-        self._approval_busy = False
-        self._approval_resolved = False
         self.approval_details_label.clear()
         self.approval_details_label.hide()
-        self._approval_feedback.clear()
-        self._approval_feedback.hide()
+        self._activity_state.reset()
+        self._reset_activity_views()
+        self._approval_controller.clear_pending(release_inflight=release_inflight)
         self._sync_approval_controls()
         self._pending_header.hide()
         self.pending_label.hide()
         self._state_section.hide()
-        self.process_monitor.reset()
-        self.activity_list.clear()
-        self.command_output.clear()
-        self._thread_id = None
-        self._activity_ids.clear()
-        self._command_output_activity_ids.clear()
-        self._command_output_activity_order.clear()
 
     def set_loading_state(self, text: str) -> None:
         self.set_empty_state(text)
         self._state_section.show()
 
-    def set_error(self, text: str) -> None:
+    def set_error(self, text: str, *, show_effective_access: bool = True) -> None:
         self.process_monitor.set_app_server_os_pid(None)
         self.state_label.setText(text)
-        self._set_effective_access_unavailable(tr("Unavailable"))
+        if show_effective_access:
+            self._set_effective_access_unavailable(tr("Unavailable"))
+            self._effective_access_section.show()
+        else:
+            self._effective_access_section.hide()
         self.pending_label.clear()
         self._pending_header.hide()
         self.pending_label.hide()
@@ -516,6 +497,7 @@ class ActivityPane(QWidget):
         return value
 
     def _set_effective_access_unavailable(self, value: str) -> None:
+        self._effective_access_section.show()
         self.sandbox_mode_label.setText(tr("Sandbox: {p0}", p0=value))
         self.sandbox_mode_label.setPalette(QPalette())
         self.sandbox_mode_label.setFont(self._sandbox_mode_default_font)

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from math import ceil
-from typing import Any
+from typing import Literal
 
-from PySide6.QtCore import QDir, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QHideEvent,
     QPainter,
@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QTextBrowser,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -34,25 +35,15 @@ from PySide6.QtWidgets import (
 from .activity_pane import ActivityPane as ActivityPane
 from .activity_pane import activity_row as activity_row
 from .conversation_widgets import build_conversation_row, build_image_attachment_row
+from .history_data import TimelineEntry as TimelineEntry
+from .history_data import _safe_epoch_milliseconds, _safe_status
+from .history_data import format_thread_content as format_thread_content
+from .history_data import timeline_entries as timeline_entries
 from .i18n import tr
 from .thread_list_pane import ThreadListPane as ThreadListPane
 from .usage import CodexUsageSnapshot, format_codex_usage_snapshot
-from .widget_helpers import CopyMessageButton, _safe_text
+from .widget_helpers import CopyMessageButton
 from .widget_helpers import copy_to_clipboard as copy_to_clipboard
-
-
-@dataclass(frozen=True, slots=True)
-class TimelineEntry:
-    turn_id: str
-    item_id: str
-    kind: str
-    title: str
-    body: str
-    status: str | None
-    details: tuple[str, ...]
-    started_at_ms: int | None = None
-    completed_at_ms: int | None = None
-    images: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,28 +51,9 @@ class _HistoryRenderRow:
     key: tuple[str, ...]
     kind: str
     value: TimelineEntry | str
+    turn_metadata: tuple[str, ...] = ()
 
 
-def _safe_local_image_paths(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list):
-        return ()
-    paths: list[str] = []
-    for path in value[:8]:
-        if (
-            isinstance(path, str)
-            and len(path) <= 4_096
-            and QDir.isAbsolutePath(path)
-            and path not in paths
-        ):
-            paths.append(path)
-    return tuple(paths)
-
-
-def _safe_status(value: object) -> str | None:
-    return value if isinstance(value, str) and len(value) <= 128 else None
-
-
-_MAX_EPOCH_MILLISECONDS = 253_402_300_799_999
 _TERMINAL_ITEM_STATUSES = {"completed", "failed", "interrupted", "error"}
 _MESSAGES_EXECUTION_KINDS = {
     "Command",
@@ -100,17 +72,6 @@ _EFFECTIVE_SANDBOX_MODES = {
 }
 _EFFECTIVE_APPROVAL_POLICIES = {"never", "on-request", "untrusted"}
 _EFFECTIVE_APPROVALS_REVIEWERS = {"auto_review", "guardian_subagent", "user"}
-
-
-def _safe_epoch_milliseconds(value: object) -> int | None:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < 0
-        or value > _MAX_EPOCH_MILLISECONDS
-    ):
-        return None
-    return value
 
 
 def _local_datetime(value: object) -> datetime | None:
@@ -183,7 +144,7 @@ def _model_summary(metadata: Mapping[str, object] | None) -> str:
     if not isinstance(metadata, Mapping):
         return tr("Model: unavailable")
     raw_candidates = metadata.get("model_candidates")
-    if not isinstance(raw_candidates, list):
+    if not isinstance(raw_candidates, (list, tuple)):
         return tr("Model: unavailable")
     candidates: list[str] = []
     for raw_candidate in raw_candidates:
@@ -211,144 +172,6 @@ def _turn_header(status: object, metadata: Mapping[str, object] | None) -> str:
         parts.append(tr(safe_status))
     parts.append(_model_summary(metadata))
     return " · ".join(parts)
-
-
-def _entry(turn_id: str, item: Mapping[str, Any]) -> TimelineEntry | None:
-    item_id = item.get("id")
-    item_type = item.get("type")
-    if not isinstance(item_id, str) or not isinstance(item_type, str):
-        return None
-    status = _safe_status(item.get("status"))
-    if item_type == "userMessage":
-        return TimelineEntry(
-            turn_id,
-            item_id,
-            "User",
-            tr("User"),
-            _safe_text(item.get("text"), limit=None),
-            None,
-            (),
-            images=_safe_local_image_paths(item.get("images")),
-        )
-    if item_type == "agentMessage":
-        if item.get("phase") == "commentary":
-            return TimelineEntry(
-                turn_id,
-                item_id,
-                "Commentary",
-                tr("Commentary"),
-                _safe_text(item.get("text"), limit=None),
-                None,
-                (),
-            )
-        return TimelineEntry(
-            turn_id,
-            item_id,
-            "Agent",
-            tr("Agent"),
-            _safe_text(item.get("text"), limit=None),
-            None,
-            (),
-        )
-    if item_type == "plan":
-        return TimelineEntry(
-            turn_id, item_id, "Plan", tr("Plan"), _safe_text(item.get("text"), limit=None), None, ()
-        )
-    if item_type == "commandExecution":
-        details: list[str] = []
-        exit_code = item.get("exit_code")
-        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
-            details.append(tr("exit {p0}", p0=exit_code))
-        duration = item.get("duration_ms")
-        if isinstance(duration, int) and not isinstance(duration, bool):
-            details.append(f"{duration}ms")
-        return TimelineEntry(
-            turn_id,
-            item_id,
-            "Command",
-            tr("Command"),
-            _safe_text(item.get("command")),
-            status,
-            tuple(details),
-        )
-    if item_type == "fileChange":
-        paths = item.get("paths")
-        safe_paths = (
-            tuple(path for path in paths[:100] if isinstance(path, str))
-            if isinstance(paths, list)
-            else ()
-        )
-        return TimelineEntry(
-            turn_id, item_id, "Files", tr("Files"), "\n".join(safe_paths), status, ()
-        )
-    if item_type == "mcpToolCall":
-        server = _safe_text(item.get("server"), 512)
-        tool = _safe_text(item.get("tool"), 512)
-        return TimelineEntry(
-            turn_id, item_id, "MCP", tr("MCP"), f"{server} / {tool}".strip(" /"), status, ()
-        )
-    if item_type == "dynamicToolCall":
-        namespace = _safe_text(item.get("namespace"), 512)
-        tool = _safe_text(item.get("tool"), 512)
-        tool_details: tuple[str, ...] = (namespace,) if namespace else ()
-        return TimelineEntry(
-            turn_id, item_id, "Dynamic tool", tr("Dynamic tool"), tool, status, tool_details
-        )
-    if item_type == "functionCallOutput":
-        name = _safe_text(item.get("name"), 512) or _safe_text(item.get("namespace"), 512)
-        return TimelineEntry(turn_id, item_id, "Function", tr("Function"), name, None, ())
-    if item_type == "collabAgentToolCall":
-        return TimelineEntry(
-            turn_id,
-            item_id,
-            "Collaboration",
-            tr("Collaboration"),
-            _safe_text(item.get("tool")),
-            status,
-            (),
-        )
-    if item_type == "subAgentActivity":
-        return TimelineEntry(
-            turn_id, item_id, "Sub-agent", tr("Sub-agent"), _safe_text(item.get("kind")), None, ()
-        )
-    if item_type == "imageView":
-        return TimelineEntry(
-            turn_id, item_id, "Image", tr("Image"), _safe_text(item.get("path")), None, ()
-        )
-    if item_type in {"contextCompaction", "context_compaction"}:
-        return TimelineEntry(turn_id, item_id, "Context", tr("Context"), tr("Compaction"), None, ())
-    if item_type in {"enteredReviewMode", "exitedReviewMode"}:
-        return TimelineEntry(turn_id, item_id, "Review", tr("Review"), item_type, None, ())
-    return None
-
-
-def timeline_entries(items_payload: Mapping[str, object]) -> tuple[TimelineEntry, ...]:
-    raw_items = items_payload.get("items")
-    if not isinstance(raw_items, list):
-        return ()
-    entries: list[TimelineEntry] = []
-    seen: set[tuple[str, str]] = set()
-    for raw_entry in reversed(raw_items):
-        if not isinstance(raw_entry, Mapping) or not isinstance(raw_entry.get("turn_id"), str):
-            continue
-        item = raw_entry.get("item")
-        if not isinstance(item, Mapping):
-            continue
-        projected = _entry(raw_entry["turn_id"], item)
-        if projected is None or (projected.turn_id, projected.item_id) in seen:
-            continue
-        projected = replace(
-            projected,
-            started_at_ms=_safe_epoch_milliseconds(item.get("started_at_ms")),
-            completed_at_ms=_safe_epoch_milliseconds(item.get("completed_at_ms")),
-        )
-        seen.add((projected.turn_id, projected.item_id))
-        entries.append(projected)
-    return tuple(entries)
-
-
-def format_thread_content(entries: Sequence[TimelineEntry]) -> str:
-    return "\n\n".join(f"{entry.title}:\n{entry.body}" for entry in entries)
 
 
 class _HistoryContent(QWidget):
@@ -420,8 +243,18 @@ class HistoryPane(QWidget):
     _BOTTOM_FOLLOW_THRESHOLD = 20
     _TOP_THRESHOLD = 2
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        floating_newest_button: bool = False,
+        center_content_max_width: int | None = None,
+        presentation_mode: Literal["v1", "v2"] = "v1",
+    ) -> None:
         super().__init__(parent)
+        if presentation_mode not in {"v1", "v2"}:
+            raise ValueError(f"Unsupported history presentation mode: {presentation_mode}")
+        self._presentation_mode = presentation_mode
         self._mode = "Conversation"
         self._expanded_conversation_items: set[tuple[str, str]] = set()
         self._timeline_turn_ids: set[str] = set()
@@ -431,12 +264,18 @@ class HistoryPane(QWidget):
         self._pending_request_label = ""
         self.conversation_mode_button = QPushButton(tr("Conversation"))
         self.conversation_mode_button.setObjectName("historyModeButton")
+        if presentation_mode == "v2":
+            self.conversation_mode_button.setProperty("presentationMode", "v2")
         self.conversation_mode_button.setCheckable(True)
         self.details_mode_button = QPushButton(tr("Details"))
         self.details_mode_button.setObjectName("historyModeButton")
+        if presentation_mode == "v2":
+            self.details_mode_button.setProperty("presentationMode", "v2")
         self.details_mode_button.setCheckable(True)
         self.messages_mode_button = QPushButton(tr("Messages"))
         self.messages_mode_button.setObjectName("historyModeButton")
+        if presentation_mode == "v2":
+            self.messages_mode_button.setProperty("presentationMode", "v2")
         self.messages_mode_button.setCheckable(True)
         mode_group = QButtonGroup(self)
         mode_group.setExclusive(True)
@@ -478,9 +317,19 @@ class HistoryPane(QWidget):
         self._content_layout = QVBoxLayout(self._content)
         self._content_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self._scroll = QScrollArea()
+        if presentation_mode == "v2":
+            self._scroll.setObjectName("v2HistoryScroll")
+            self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+            self._scroll.viewport().setObjectName("v2HistoryViewport")
+            self._content.setObjectName("v2HistoryContent")
+            self._content_layout.setContentsMargins(24, 14, 24, 20)
+            self._content_layout.setSpacing(14)
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setWidget(self._content)
+        if center_content_max_width is not None:
+            self._content.setMaximumWidth(max(1, center_content_max_width))
+            self._scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         self._follow_newest = True
         self._has_older = False
         self._scroll_update_pending = False
@@ -489,6 +338,7 @@ class HistoryPane(QWidget):
         self._render_generation = 0
         self._timeline_rows: list[_HistoryRenderRow] = []
         self._timeline_row_widgets: dict[tuple[str, ...], QWidget] = {}
+        self._v2_turns_with_user_message: set[str] = set()
         self._timeline_render_signature: tuple[object, ...] | None = None
         self._scroll_restore_state: tuple[int, int, int, bool, bool, bool] | None = None
         self._scroll_restore_stage = 0
@@ -497,15 +347,44 @@ class HistoryPane(QWidget):
         self._scroll_restore_timer.timeout.connect(self._advance_timeline_scroll_restore)
         scrollbar = self._scroll.verticalScrollBar()
         scrollbar.valueChanged.connect(self._on_scroll_value_changed)
+        scrollbar.rangeChanged.connect(
+            lambda _minimum, _maximum: self._update_floating_newest_button()
+        )
         scrollbar.sliderPressed.connect(self._on_slider_pressed)
         scrollbar.sliderReleased.connect(self._on_slider_released)
         layout = QVBoxLayout(self)
+        if presentation_mode == "v2":
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(8)
         layout.addLayout(mode_bar)
         layout.addWidget(self.execution_details_button, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.pending_notice_label)
         layout.addWidget(self.load_older_button)
         layout.addWidget(self._empty_label)
         layout.addWidget(self._scroll, 1)
+        self._floating_newest_button: QToolButton | None = None
+        if floating_newest_button:
+            button = QToolButton(self._scroll.viewport())
+            button.setObjectName("v2HistoryScrollToNewest")
+            button.setText("↓")
+            button.setAccessibleName(tr("Scroll to latest"))
+            button.setToolTip(tr("Scroll to latest"))
+            button.setFixedSize(40, 40)
+            button.setAutoRaise(True)
+            button.setStyleSheet(
+                "QToolButton#v2HistoryScrollToNewest {"
+                "border: 1px solid palette(mid); border-radius: 20px;"
+                "background: palette(base); color: palette(link);"
+                "font-size: 20px; font-weight: bold; padding: 0; min-height: 0; }"
+                "QToolButton#v2HistoryScrollToNewest:hover {"
+                "background: palette(alternate-base); }"
+                "QToolButton#v2HistoryScrollToNewest:focus {"
+                "border: 2px solid palette(link); }"
+            )
+            button.clicked.connect(self._jump_to_newest)
+            self._floating_newest_button = button
+            self._scroll.viewport().installEventFilter(self)
+            button.hide()
 
     @property
     def mode(self) -> str:
@@ -555,6 +434,17 @@ class HistoryPane(QWidget):
         )
         self._scroll_restore_stage = 0
         self._scroll_restore_timer.start(0)
+        self._update_floating_newest_button()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self._scroll.viewport() and event.type() in {
+            QEvent.Type.Resize,
+            QEvent.Type.Show,
+            QEvent.Type.Hide,
+        }:
+            self._position_floating_newest_button()
+            self._update_floating_newest_button()
+        return super().eventFilter(watched, event)
 
     def _visible_scroll_anchor(self) -> tuple[tuple[str, ...], int] | None:
         scroll_value = self._scroll.verticalScrollBar().value()
@@ -631,7 +521,7 @@ class HistoryPane(QWidget):
                 def on_expanded_changed(expanded: bool) -> None:
                     self._set_conversation_item_expanded(item_key, expanded)
 
-                return build_conversation_row(
+                widget = build_conversation_row(
                     entry,
                     expanded=item_key in self._expanded_conversation_items,
                     is_running=_item_is_running(entry),
@@ -639,7 +529,12 @@ class HistoryPane(QWidget):
                     spinner_factory=_HistoryRunningSpinner,
                     copy_text=copy_to_clipboard,
                     on_expanded_changed=on_expanded_changed,
+                    presentation_mode=self._presentation_mode,
+                    turn_metadata=row.turn_metadata,
                 )
+                if self._presentation_mode == "v2":
+                    widget.setMaximumWidth(840)
+                return widget
             return self._card(row.value)
         assert isinstance(row.value, str)
         label = QLabel(row.value)
@@ -684,6 +579,14 @@ class HistoryPane(QWidget):
         self._update_mode_visibility()
 
     def _row_is_visible_in_mode(self, row: _HistoryRenderRow) -> bool:
+        if (
+            self._presentation_mode == "v2"
+            and self._mode == "Conversation"
+            and row.kind in {"header", "usage"}
+            and len(row.key) > 1
+            and row.key[1] in self._v2_turns_with_user_message
+        ):
+            return False
         if self._mode != "Messages":
             return True
         return (
@@ -737,7 +640,9 @@ class HistoryPane(QWidget):
 
         for row in rows:
             previous = old_rows_by_key.get(row.key)
-            if previous is None or previous.value == row.value:
+            if previous is None or (
+                previous.value == row.value and previous.turn_metadata == row.turn_metadata
+            ):
                 continue
             widget = self._timeline_row_widgets[row.key]
             if row.kind in {"header", "usage"}:
@@ -783,15 +688,33 @@ class HistoryPane(QWidget):
             self._expanded_conversation_items.clear()
         if new_turn_ids:
             self._timeline_turn_ids = new_turn_ids
+        user_item_by_turn: dict[str, str] = {}
+        for entry in render_entries:
+            if entry.kind == "User" and entry.turn_id not in user_item_by_turn:
+                user_item_by_turn[entry.turn_id] = entry.item_id
+        self._v2_turns_with_user_message = (
+            set(user_item_by_turn) if self._presentation_mode == "v2" else set()
+        )
         turn_headers: list[tuple[str, str]] = []
         usage_labels: list[tuple[str, str]] = []
+        turn_metadata_by_user: dict[tuple[str, str], tuple[str, ...]] = {}
         for turn_id in dict.fromkeys(entry.turn_id for entry in render_entries):
             status = turn_statuses.get(turn_id) if turn_statuses else None
             metadata = turn_model_metadata.get(turn_id) if turn_model_metadata else None
-            turn_headers.append((turn_id, _turn_header(status, metadata)))
+            header_text = _turn_header(status, metadata)
+            turn_headers.append((turn_id, header_text))
             snapshot = turn_usage_snapshots.get(turn_id) if turn_usage_snapshots else None
             if snapshot is not None:
-                usage_labels.append((turn_id, format_codex_usage_snapshot(snapshot)))
+                usage_text = format_codex_usage_snapshot(snapshot)
+                usage_labels.append((turn_id, usage_text))
+            else:
+                usage_text = None
+            user_item_id = user_item_by_turn.get(turn_id)
+            if self._presentation_mode == "v2" and user_item_id is not None:
+                metadata_parts = [header_text]
+                if usage_text is not None:
+                    metadata_parts.append(usage_text)
+                turn_metadata_by_user[(turn_id, user_item_id)] = tuple(metadata_parts)
         header_texts = dict(turn_headers)
         usage_texts = dict(usage_labels)
         render_rows: list[_HistoryRenderRow] = []
@@ -821,7 +744,12 @@ class HistoryPane(QWidget):
             else:
                 seen_item_ids.add(entry.item_id)
             render_rows.append(
-                _HistoryRenderRow(("card", entry.turn_id, entry.item_id), "card", entry)
+                _HistoryRenderRow(
+                    ("card", entry.turn_id, entry.item_id),
+                    "card",
+                    entry,
+                    turn_metadata_by_user.get((entry.turn_id, entry.item_id), ()),
+                )
             )
         render_signature = (
             render_entries,
@@ -832,7 +760,11 @@ class HistoryPane(QWidget):
         if self._timeline_render_signature == render_signature:
             return
 
-        self._mode_scroll_anchor = None
+        self._mode_scroll_anchor = (
+            self._visible_scroll_anchor()
+            if prepend and self._floating_newest_button is not None
+            else None
+        )
         scrollbar = self._scroll.verticalScrollBar()
         old_value = scrollbar.value()
         old_maximum = scrollbar.maximum()
@@ -868,6 +800,7 @@ class HistoryPane(QWidget):
         )
         self._scroll_restore_stage = 0
         self._scroll_restore_timer.start(0)
+        self._update_floating_newest_button()
 
     def _advance_timeline_scroll_restore(self) -> None:
         state = self._scroll_restore_state
@@ -909,7 +842,15 @@ class HistoryPane(QWidget):
             return
         scrollbar = self._scroll.verticalScrollBar()
         if prepend:
-            if old_value <= self._TOP_THRESHOLD and old_maximum <= self._TOP_THRESHOLD:
+            if self._mode_scroll_anchor is not None:
+                anchor_key, offset = self._mode_scroll_anchor
+                anchor_widget = self._timeline_row_widgets.get(anchor_key)
+                target = (
+                    anchor_widget.geometry().top() - offset
+                    if anchor_widget is not None
+                    else old_value
+                )
+            elif old_value <= self._TOP_THRESHOLD and old_maximum <= self._TOP_THRESHOLD:
                 target = 0
             else:
                 target = old_value + (scrollbar.maximum() - old_maximum)
@@ -940,6 +881,11 @@ class HistoryPane(QWidget):
     ) -> None:
         if generation != self._render_generation:
             return
+        if prepend and self._mode_scroll_anchor is not None:
+            anchor_key, offset = self._mode_scroll_anchor
+            anchor_widget = self._timeline_row_widgets.get(anchor_key)
+            if anchor_widget is not None:
+                self._set_programmatic_scroll(anchor_widget.geometry().top() - offset)
         if not prepend and should_follow and has_entries and not self._user_scrolling:
             self._set_programmatic_scroll(self._scroll.verticalScrollBar().maximum())
             self._follow_newest = True
@@ -948,6 +894,65 @@ class HistoryPane(QWidget):
         self._update_load_older_visibility()
         self._scroll_update_pending = False
         self._mode_scroll_anchor = None
+        self._update_floating_newest_button()
+
+    def _jump_to_newest(self) -> None:
+        if self._floating_newest_button is None:
+            return
+        self._render_generation += 1
+        generation = self._render_generation
+        self._scroll_restore_timer.stop()
+        self._scroll_restore_state = None
+        self._scroll_restore_stage = 0
+        self._scroll_update_pending = False
+        self._mode_scroll_anchor = None
+        self._user_scrolling = False
+        self._follow_newest = True
+        self._set_programmatic_scroll(self._scroll.verticalScrollBar().maximum())
+        self._update_load_older_visibility()
+        self._update_floating_newest_button()
+        QTimer.singleShot(0, lambda: self._finish_jump_to_newest(generation))
+
+    def _finish_jump_to_newest(self, generation: int) -> None:
+        if generation != self._render_generation or self._floating_newest_button is None:
+            return
+        self._set_programmatic_scroll(self._scroll.verticalScrollBar().maximum())
+        self._follow_newest = True
+        self._update_load_older_visibility()
+        self._update_floating_newest_button()
+
+    def _position_floating_newest_button(self) -> None:
+        button = self._floating_newest_button
+        if button is None:
+            return
+        viewport = self._scroll.viewport()
+        button.move(
+            QPoint(
+                max(0, (viewport.width() - button.width()) // 2),
+                max(0, viewport.height() - button.height() - 12),
+            )
+        )
+        button.raise_()
+
+    def _update_floating_newest_button(self) -> None:
+        button = self._floating_newest_button
+        if button is None:
+            return
+        scrollbar = self._scroll.verticalScrollBar()
+        has_visible_entries = self._has_visible_timeline_entries()
+        at_bottom = scrollbar.maximum() - scrollbar.value() <= self._BOTTOM_FOLLOW_THRESHOLD
+        should_show = (
+            self.isVisible()
+            and self._scroll.isVisible()
+            and has_visible_entries
+            and scrollbar.maximum() > scrollbar.minimum()
+            and not at_bottom
+        )
+        self._position_floating_newest_button()
+        button.setVisible(should_show)
+
+    def set_empty_message(self, text: str) -> None:
+        self._empty_label.setText(text)
 
     def _set_programmatic_scroll(self, value: int) -> None:
         scrollbar = self._scroll.verticalScrollBar()
@@ -961,6 +966,7 @@ class HistoryPane(QWidget):
         scrollbar = self._scroll.verticalScrollBar()
         self._follow_newest = scrollbar.maximum() - value <= self._BOTTOM_FOLLOW_THRESHOLD
         self._update_load_older_visibility()
+        self._update_floating_newest_button()
 
     def _on_slider_pressed(self) -> None:
         self._user_scrolling = True
@@ -983,6 +989,7 @@ class HistoryPane(QWidget):
                 has_entries,
             )
         self._update_load_older_visibility()
+        self._update_floating_newest_button()
 
     def _update_load_older_visibility(self) -> None:
         scrollbar = self._scroll.verticalScrollBar()
@@ -1049,6 +1056,7 @@ class HistoryPane(QWidget):
         self._scroll.hide()
         self.load_older_button.hide()
         self._content.updateGeometry()
+        self._update_floating_newest_button()
 
     def set_error(self, text: str) -> None:
         self.set_empty_state(text)

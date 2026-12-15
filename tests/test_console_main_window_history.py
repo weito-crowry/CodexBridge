@@ -647,11 +647,15 @@ def test_main_window_resolves_pending_approval_and_refreshes_on_sse() -> None:
     assert window.activity_pane.allow_once_button.isEnabled()
     window.activity_pane.allow_once_button.click()
 
-    assert client.approval_requests == [
-        ("owned-bridge-token", "approval-1", "accept", "control:approval")
-    ]
+    assert client.approval_requests[0][:3] == (
+        "owned-bridge-token",
+        "approval-1",
+        "accept",
+    )
+    approval_key = client.approval_requests[0][3]
+    assert approval_key.startswith("control:approval:")
     assert not window.activity_pane.allow_once_button.isEnabled()
-    client.control_success("control:approval")
+    client.control_success(approval_key)
     assert window.activity_pane._approval_feedback.text() == "Approval sent. Refreshing status…"
 
     before_refresh = len(client.requests)
@@ -661,6 +665,7 @@ def test_main_window_resolves_pending_approval_and_refreshes_on_sse() -> None:
             "activity_id": "approval-resolved",
             "thread_id": "thread-a",
             "turn_id": "turn-a",
+            "request_id": "approval-1",
             "type": "approval_resolved",
             "status": "resolved",
             "summary": "run checks",
@@ -669,6 +674,297 @@ def test_main_window_resolves_pending_approval_and_refreshes_on_sse() -> None:
     )
     assert len(client.requests) > before_refresh
     assert not window.activity_pane.allow_once_button.isEnabled()
+    window.close()
+
+
+def test_idless_approval_resolved_event_refreshes_without_resolving_current_request() -> None:
+    _application()
+    client = FakeClient()
+    window = MainWindow(_config(), api_client=client, tray_available=False)
+    window.select_thread("thread-a")
+    status_key = next(key for key, _, _ in client.requests if key.endswith(":status"))
+    client.result(
+        status_key,
+        {
+            "thread_id": "thread-a",
+            "state": "needs_approval",
+            "pending_request": {
+                "request_id": "approval-current",
+                "method": "item/commandExecution/requestApproval",
+                "thread_id": "thread-a",
+                "turn_id": "turn-a",
+            },
+        },
+    )
+    status_count = sum(key.endswith(":status") for key, _, _ in client.requests)
+
+    client.activity(
+        client.streams[-1][1],
+        {
+            "activity_id": "approval-resolved-without-id",
+            "thread_id": "thread-a",
+            "turn_id": "turn-a",
+            "type": "approval_resolved",
+            "status": "resolved",
+        },
+    )
+
+    assert not window._approval_controller.state.resolved
+    assert window._approval_controller.state.request_id == "approval-current"
+    assert sum(key.endswith(":status") for key, _, _ in client.requests) == status_count + 1
+    window.close()
+
+
+def test_composer_uses_current_stream_identity_after_bridge_generation_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _application()
+    client = FakeClient()
+    window = MainWindow(_config(), api_client=client, tray_available=False)
+    window.thread_pane.thread_selected.emit("thread-a")
+    selection_generation = window._selection_generation
+    status_key = next(key for key, _, _ in client.requests if key.endswith(":status"))
+    initial_status = {
+        "thread_id": "thread-a",
+        "state": "completed",
+        "turn_id": "turn-before-restart",
+        "recent_activities": [],
+    }
+    client.result(status_key, initial_status)
+    first_stream_generation = client.streams[-1][1]
+    assert first_stream_generation == selection_generation
+
+    window._control_token = "owned-token"
+    window._detached_launch_started = True
+    window._runtime_state = "console_started"
+    assert window._bridge_control_allowed()
+    window._bridge_generation += 1
+    stale_before_restart = {
+        "activity_id": "stale-before-restart",
+        "thread_id": "thread-a",
+        "type": "turn_started",
+        "status": "in_progress",
+        "turn_id": "stale-turn",
+    }
+    client.activity(first_stream_generation, stale_before_restart)
+    assert window._composer_controller._current_state == (
+        "completed",
+        "turn-before-restart",
+        False,
+    )
+
+    window._request_selected_status()
+    restarted_status_key = client.requests[-1][0]
+    client.result(restarted_status_key, initial_status)
+    current_stream_generation = client.streams[-1][1]
+    assert current_stream_generation != selection_generation
+    monkeypatch.setattr(
+        client,
+        "get_control_json",
+        lambda path, token, *, key: True,
+        raising=False,
+    )
+    window._composer_controller.sync_bridge_ownership()
+
+    client.activity(first_stream_generation, stale_before_restart)
+    assert window._composer_controller._current_state == (
+        "completed",
+        "turn-before-restart",
+        False,
+    )
+
+    window.composer_widget.input.setPlainText("continue after restart")
+    running_activity = {
+        "activity_id": "current-turn-started",
+        "thread_id": "thread-a",
+        "type": "turn_started",
+        "status": "in_progress",
+        "turn_id": "turn-after-restart",
+    }
+    client.activity(current_stream_generation, running_activity)
+    assert window._composer_controller._current_state == (
+        "in_progress",
+        "turn-after-restart",
+        False,
+    )
+    assert window.composer_widget.stop_button.isEnabled()
+    assert not window.composer_widget.send_button.isEnabled()
+    assert (
+        sum(row.activity_id == "current-turn-started" for row in window._activity_state.rows) == 1
+    )
+    assert window._composer_controller.stop()
+    stop_path, _stop_payload, _token, stop_key = client.control_json_posts[-1]
+    assert stop_path == ("/ui-api/control/threads/thread-a/turns/turn-after-restart/interrupt")
+    client.control_json_result(
+        stop_key,
+        {
+            "thread_id": "thread-a",
+            "turn_id": "turn-after-restart",
+            "state": "in_progress",
+        },
+    )
+
+    client.activity(
+        current_stream_generation,
+        {
+            "activity_id": "current-turn-completed",
+            "thread_id": "thread-a",
+            "type": "turn_completed",
+            "status": "completed",
+            "turn_id": "turn-after-restart",
+        },
+    )
+    assert window._composer_controller._current_state == (
+        "completed",
+        "turn-after-restart",
+        False,
+    )
+    assert window.composer_widget.stop_button.isHidden()
+    assert window.composer_widget.send_button.isEnabled()
+    assert window._composer_controller.send()
+    assert client.control_json_posts[-1][1]["prompt"] == "continue after restart"
+
+    for activity_id, activity_type, turn_id, expected_state in (
+        ("current-approval-requested", "approval_requested", "approval-turn", "needs_approval"),
+        ("current-input-requested", "user_input_requested", "input-turn", "needs_input"),
+    ):
+        client.activity(
+            current_stream_generation,
+            {
+                "activity_id": activity_id,
+                "thread_id": "thread-a",
+                "type": activity_type,
+                "status": "requested",
+                "turn_id": turn_id,
+            },
+        )
+        assert window._composer_controller._current_state == (expected_state, turn_id, True)
+        assert window.composer_widget.stop_button.isHidden()
+    window.close()
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+def test_old_approval_result_does_not_update_new_selection(outcome: str) -> None:
+    _application()
+    client = FakeClient()
+    window = MainWindow(_config(), api_client=client, tray_available=False)
+    window.select_thread("thread-a")
+    status_a = next(key for key, _, _ in client.requests if key.endswith(":status"))
+    snapshot_a = {
+        "thread_id": "thread-a",
+        "state": "needs_approval",
+        "pending_request": {
+            "request_id": "approval-a",
+            "method": "item/commandExecution/requestApproval",
+            "thread_id": "thread-a",
+            "turn_id": "turn-a",
+            "summary": "run A",
+        },
+        "recent_activities": [],
+    }
+    client.result(status_a, snapshot_a)
+    window._runtime_state = "console_started"
+    window._control_token = "owned-token"
+    window._sync_approval_controls()
+    window.activity_pane.allow_once_button.click()
+    request_key = client.approval_requests[-1][-1]
+
+    window.select_thread("thread-b")
+    status_b = [key for key, _, _ in client.requests if key.endswith(":status")][-1]
+    client.result(
+        status_b,
+        {
+            "thread_id": "thread-b",
+            "state": "needs_approval",
+            "pending_request": {
+                "request_id": "approval-b",
+                "method": "item/fileChange/requestApproval",
+                "thread_id": "thread-b",
+                "turn_id": "turn-b",
+                "summary": "change B",
+            },
+            "recent_activities": [],
+        },
+    )
+
+    assert not window.activity_pane.allow_once_button.isEnabled()
+    if outcome == "success":
+        client.control_success(request_key)
+    else:
+        client.control_failure(request_key, "Approval request failed")
+
+    assert window.activity_pane.approval_request_id == "approval-b"
+    assert not window.activity_pane._approval_feedback.text()
+    assert window.activity_pane.allow_once_button.isEnabled()
+    assert not window._approval_control_pending
+    window.close()
+
+
+def test_same_pending_approval_snapshot_keeps_inflight_busy() -> None:
+    _application()
+    client = FakeClient()
+    window = MainWindow(_config(), api_client=client, tray_available=False)
+    window.select_thread("thread-a")
+    status_key = next(key for key, _, _ in client.requests if key.endswith(":status"))
+    snapshot = {
+        "thread_id": "thread-a",
+        "state": "needs_approval",
+        "pending_request": {
+            "request_id": 21,
+            "method": "item/commandExecution/requestApproval",
+            "thread_id": "thread-a",
+            "turn_id": "turn-a",
+        },
+    }
+    client.result(status_key, snapshot)
+    window._runtime_state = "console_started"
+    window._control_token = "owned-token"
+    window._sync_approval_controls()
+    window.activity_pane.allow_once_button.click()
+
+    client.result(status_key, snapshot)
+
+    assert not window.activity_pane.allow_once_button.isEnabled()
+    assert "Resolving" in window.activity_pane._approval_feedback.text()
+    window.close()
+
+
+def test_synchronous_approval_conflict_and_false_return_refresh_only_once() -> None:
+    _application()
+    client = FakeClient()
+    window = MainWindow(_config(), api_client=client, tray_available=False)
+    window.select_thread("thread-a")
+    status_key = next(key for key, _, _ in client.requests if key.endswith(":status"))
+    client.result(
+        status_key,
+        {
+            "thread_id": "thread-a",
+            "state": "needs_approval",
+            "pending_request": {
+                "request_id": 31,
+                "method": "item/commandExecution/requestApproval",
+                "thread_id": "thread-a",
+                "turn_id": "turn-a",
+            },
+        },
+    )
+    window._runtime_state = "console_started"
+    window._control_token = "owned-token"
+    window._sync_approval_controls()
+
+    def reject_synchronously(token, *, request_id, decision, key):
+        client.control_failure(key, "Approval already resolved")
+        return False
+
+    client.post_control_approval = reject_synchronously
+    status_requests_before = sum(key.endswith(":status") for key, _, _ in client.requests)
+    window.activity_pane.allow_once_button.click()
+
+    status_requests_after = sum(key.endswith(":status") for key, _, _ in client.requests)
+    assert status_requests_after == status_requests_before + 1
+    assert window._approval_controller.state.resolved
+    assert "already resolved" in window.activity_pane._approval_feedback.text().casefold()
+    assert not window._approval_control_pending
     window.close()
 
 
@@ -702,8 +998,9 @@ def test_external_bridge_approval_is_read_only_and_conflict_is_nonfatal() -> Non
     window._control_token = "owned-token"
     window._sync_approval_controls()
     window.activity_pane.allow_once_button.click()
-    assert client.approval_requests == [("owned-token", 9, "accept", "control:approval")]
-    client.control_failure("control:approval", "Approval already resolved")
+    assert client.approval_requests[0][:3] == ("owned-token", 9, "accept")
+    approval_key = client.approval_requests[0][3]
+    client.control_failure(approval_key, "Approval already resolved")
 
     assert window.runtime_state == "console_started"
     assert "already resolved" in window.activity_pane._approval_feedback.text().lower()
@@ -1046,17 +1343,32 @@ def test_health_poll_also_refreshes_bridge_status_and_recovers_without_refresh()
     _application()
     client = FakeClient()
     window = MainWindow(_config(), api_client=client, tray_available=False)
+    generation = window._bridge_generation
 
-    client.failure("bridge-status", "Bridge unavailable")
+    client.failure(f"bridge-status:{generation}", "Bridge unavailable")
     assert window.bridge_status_label.text() == "Bridge: disconnected"
     assert window.app_server_status_label.text() == "App Server: failed"
 
     client.requests.clear()
     window._request_health()
 
-    assert [key for key, _, _ in client.requests] == ["health", "bridge-status"]
-    client.result("bridge-status", {"bridge": "ready", "app_server": "ready"})
+    assert [key for key, _, _ in client.requests] == [
+        f"health:{generation}",
+        f"bridge-status:{generation}",
+    ]
+    client.result(
+        f"bridge-status:{generation}",
+        {"bridge": "ready", "app_server": "ready"},
+    )
 
+    assert window.bridge_status_label.text() == "Bridge: connected"
+    assert window.app_server_status_label.text() == "App Server: ready"
+
+    window._bridge_generation = generation + 1
+    client.result(
+        f"bridge-status:{generation}",
+        {"bridge": "failed", "app_server": "failed"},
+    )
     assert window.bridge_status_label.text() == "Bridge: connected"
     assert window.app_server_status_label.text() == "App Server: ready"
     window.close()
@@ -1266,6 +1578,29 @@ def test_main_window_keeps_history_when_turn_model_metadata_is_unavailable() -> 
     assert "Turn · Model: unavailable" in {
         label.text() for label in window.history_pane._content.findChildren(QLabel)
     }
+    window.close()
+
+
+def test_bridge_generation_change_discards_inflight_selected_history_response() -> None:
+    _application()
+    client = FakeClient()
+    window = MainWindow(_config(), api_client=client, tray_available=False)
+    window.select_thread("thread-a")
+    selection_generation = window._selection_generation
+
+    window._bridge_generation += 1
+    client.result(
+        f"selection:{selection_generation}:items",
+        {"items": [{"turn_id": "stale-turn", "item": _item("stale", "agentMessage", text="old")}]},
+    )
+
+    assert window._selected_thread_id == "thread-a"
+    assert window._selection_generation == selection_generation
+    assert window._timeline_entries == []
+    assert any(
+        key == f"selection:{selection_generation}:status"
+        for key, _path, _query in client.requests[4:]
+    )
     window.close()
 
 

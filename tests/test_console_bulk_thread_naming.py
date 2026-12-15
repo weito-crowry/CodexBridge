@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QApplication
 
 from codex_bridge.console.bulk_thread_naming import (
     BulkThreadNamingController,
+    BulkThreadNamingPorts,
     build_untitled_thread_proposals,
 )
 from codex_bridge.console.widgets import ThreadListPane
@@ -30,6 +31,15 @@ class FakeWindow:
 
     def _request_threads(self) -> None:
         self.refreshes += 1
+
+    def bulk_naming_controller(self) -> BulkThreadNamingController:
+        ports = BulkThreadNamingPorts(
+            client=self._client,
+            parent=self.thread_pane,
+            load_untitled_threads=self.thread_pane.loaded_untitled_threads,
+            request_threads=self._request_threads,
+        )
+        return BulkThreadNamingController(ports)
 
 
 def _application() -> QApplication:
@@ -95,7 +105,7 @@ def test_cancel_and_confirm_without_selection_send_no_posts() -> None:
             {"id": "second", "preview": "# Second task"},
         ]
     )
-    controller = BulkThreadNamingController(window)
+    controller = window.bulk_naming_controller()
 
     controller.open_preview()
     assert controller.dialog is not None
@@ -123,7 +133,7 @@ def test_confirm_posts_only_selected_rows_sequentially_and_reports_skip() -> Non
             {"id": "thread-three", "preview": "# Third task"},
         ]
     )
-    controller = BulkThreadNamingController(window)
+    controller = window.bulk_naming_controller()
     controller.open_preview()
     dialog = controller.dialog
     assert dialog is not None
@@ -164,7 +174,7 @@ def test_cancel_during_request_finishes_current_item_then_stops() -> None:
             {"id": "three", "preview": "# Three"},
         ]
     )
-    controller = BulkThreadNamingController(window)
+    controller = window.bulk_naming_controller()
     controller.open_preview()
     dialog = controller.dialog
     assert dialog is not None
@@ -191,7 +201,7 @@ def test_cancel_during_request_finishes_current_item_then_stops() -> None:
 def test_invalid_edited_title_is_rejected_without_echoing_input() -> None:
     _application()
     window = FakeWindow([{"id": "thread", "preview": "# Task"}])
-    controller = BulkThreadNamingController(window)
+    controller = window.bulk_naming_controller()
     controller.open_preview()
     dialog = controller.dialog
     assert dialog is not None
@@ -207,7 +217,7 @@ def test_invalid_edited_title_is_rejected_without_echoing_input() -> None:
 def test_blank_edited_title_is_rejected_without_network_write() -> None:
     _application()
     window = FakeWindow([{"id": "thread", "preview": "# Task"}])
-    controller = BulkThreadNamingController(window)
+    controller = window.bulk_naming_controller()
     controller.open_preview()
     dialog = controller.dialog
     assert dialog is not None
@@ -224,7 +234,7 @@ def test_preview_table_handles_dozen_of_loaded_rows() -> None:
     window = FakeWindow(
         [{"id": f"thread-{index}", "preview": f"# Task {index}"} for index in range(72)]
     )
-    controller = BulkThreadNamingController(window)
+    controller = window.bulk_naming_controller()
 
     controller.open_preview()
 

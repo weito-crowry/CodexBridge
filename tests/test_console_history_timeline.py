@@ -2,37 +2,9 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from datetime import UTC, datetime
-from typing import Any, cast
 
 from codex_bridge.console.history_timeline import HistoryTimelineState
 from codex_bridge.console.usage import CodexUsage, CodexUsageSnapshot
-from codex_bridge.console.widgets import HistoryPane, TimelineEntry
-
-
-class _HistoryPaneRecorder:
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
-
-    def set_timeline(
-        self,
-        entries: list[TimelineEntry],
-        *,
-        has_older: bool = False,
-        turn_statuses: dict[str, str] | None = None,
-        turn_model_metadata: dict[str, Any] | None = None,
-        turn_usage_snapshots: dict[str, CodexUsageSnapshot] | None = None,
-        prepend: bool = False,
-    ) -> None:
-        self.calls.append(
-            {
-                "entries": list(entries),
-                "has_older": has_older,
-                "turn_statuses": turn_statuses,
-                "turn_model_metadata": turn_model_metadata,
-                "turn_usage_snapshots": turn_usage_snapshots,
-                "prepend": prepend,
-            }
-        )
 
 
 def _item(turn_id: str, item_id: str, text: str) -> dict[str, object]:
@@ -208,22 +180,8 @@ def test_invalid_payloads_preserve_state_and_do_not_render() -> None:
         state.next_cursor,
         state.has_loaded_older,
     )
-    pane = _HistoryPaneRecorder()
-
     items_applied = state.apply_items(None, prepend=False)
     turns_applied = state.apply_turns(None, live_refresh=False)
-    if items_applied:
-        state.render(
-            cast(HistoryPane, pane),
-            selected_thread_id="thread-a",
-            usage_snapshots={},
-        )
-    if turns_applied is not None:
-        state.render(
-            cast(HistoryPane, pane),
-            selected_thread_id="thread-a",
-            usage_snapshots={},
-        )
 
     assert items_applied is False
     assert turns_applied is None
@@ -234,10 +192,9 @@ def test_invalid_payloads_preserve_state_and_do_not_render() -> None:
         state.next_cursor,
         state.has_loaded_older,
     ) == before
-    assert pane.calls == []
 
 
-def test_render_passes_only_selected_thread_usage_snapshots() -> None:
+def test_render_snapshot_contains_only_selected_thread_usage_snapshots() -> None:
     state = HistoryTimelineState()
     assert state.apply_items(
         {
@@ -249,12 +206,10 @@ def test_render_passes_only_selected_thread_usage_snapshots() -> None:
         },
         prepend=False,
     )
-    pane = _HistoryPaneRecorder()
     selected_snapshot = CodexUsageSnapshot(CodexUsage(), datetime.now(UTC))
     other_snapshot = CodexUsageSnapshot(CodexUsage(), datetime.now(UTC))
 
-    state.render(
-        cast(HistoryPane, pane),
+    snapshot = state.render(
         selected_thread_id="thread-a",
         usage_snapshots=OrderedDict(
             [
@@ -263,17 +218,45 @@ def test_render_passes_only_selected_thread_usage_snapshots() -> None:
                 (("thread-a", "turn-missing"), None),
             ]
         ),
-        prepend=True,
     )
 
-    assert len(pane.calls) == 1
-    call = pane.calls[0]
-    assert call["turn_usage_snapshots"] == {"turn-a": selected_snapshot}
-    assert call["entries"] == state.entries
-    assert call["has_older"] is True
-    assert call["turn_statuses"] == state.turn_statuses
-    assert call["turn_model_metadata"] == state.turn_model_metadata
-    assert call["prepend"] is True
+    assert snapshot.turn_usage_snapshots == {"turn-a": selected_snapshot}
+    assert snapshot.entries == tuple(state.entries)
+    assert snapshot.has_older is True
+    assert snapshot.turn_statuses == state.turn_statuses
+    assert snapshot.turn_model_metadata == state.turn_model_metadata
+
+
+def test_render_snapshot_cannot_mutate_timeline_state() -> None:
+    state = HistoryTimelineState()
+    assert state.apply_turns(
+        {"turns": [{"id": "turn-a", "status": "in_progress"}]},
+        live_refresh=False,
+    )
+    assert state.apply_items(
+        {
+            "items": [_item("turn-a", "item-a", "answer")],
+            "turn_model_metadata": {"turn-a": _metadata("gpt-5")},
+        },
+        prepend=False,
+    )
+
+    snapshot = state.render(selected_thread_id="thread-a", usage_snapshots={})
+
+    assert isinstance(snapshot.entries, tuple)
+    assert snapshot.entries[0].body == "answer"
+    try:
+        snapshot.turn_statuses["turn-a"] = "failed"  # type: ignore[index]
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("timeline status snapshot must be read-only")
+    candidates = snapshot.turn_model_metadata["turn-a"]["model_candidates"]
+    assert isinstance(candidates, list)
+    candidates[0]["model"] = "changed"
+    assert state.turn_model_metadata["turn-a"]["model_candidates"] == [
+        {"model": "gpt-5", "reasoning_effort": "high"}
+    ]
 
 
 def test_reset_clears_timeline_status_metadata_and_cursor_state() -> None:

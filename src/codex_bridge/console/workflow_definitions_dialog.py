@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import re
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import Literal
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QFontDatabase, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -15,6 +13,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -42,55 +41,235 @@ from .workflow_definition_graph_edit import (
 )
 from .workflow_definition_graph_model import apply_node_property_fragment
 from .workflow_definition_graph_widget import WorkflowDefinitionGraphWidget
-from .workflow_saved_run_dialog import SavedWorkflowRevision
+from .workflow_definition_messages import workflow_definition_error_message
+from .workflow_definition_session import (
+    DefinitionDraftValue,
+    DefinitionEditingSession,
+    SavedWorkflowRevision,
+)
+from .workflow_definition_v2_presentation import WorkflowDefinitionV2Presentation
 
-_MAX_SOURCE_YAML_BYTES = 64 * 1024
-_MAX_HTTP_REQUEST_BYTES = 128 * 1024
-_SAFE_ETAG = re.compile(r'^"workflow-definition-v[12]-[0-9a-f]{64}"\Z', re.ASCII)
 _SAFE_SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 
 
-def workflow_definition_error_message(code: str) -> str:
-    key = {
-        "forbidden": "Saved definition request was not authorized",
-        "not_found": "Saved definition was not found",
-        "invalid": "Saved definition request is invalid",
-        "mutation_conflict": "Saved definition mutation conflicts with an earlier request",
-        "precondition_failed": "Saved definition changed on the server; reload it before saving",
-        "precondition_required": "The current saved revision is required to create a new revision",
-        "workflow_contract_invalid": "The workflow contract is invalid",
-        "workflow_contract_required": "A workflow contract is required for this definition",
-        "workflow_contract_unavailable": "Workflow contract storage is unavailable",
-        "payload_too_large": "Saved definition request exceeded the size limit",
-        "response_too_large": "Saved definition response exceeded the size limit",
-        "request_too_large": "Saved definition request exceeded the size limit",
-        "unapplied_graph_fragment": (
-            "Apply or discard the property fragment before validating or saving"
-        ),
-        "timeout": "Saved definition request timed out",
-        "network_error": "Saved definition connection failed",
-        "invalid_json": "Saved definition response was invalid",
-        "invalid_response": "Saved definition response was invalid",
-        "http_error": "Saved definition request failed",
-        "internal": "Saved definition request failed",
-        "repository_unavailable": "Saved definition storage is unavailable",
-        "invalid_source": "Workflow YAML is not valid UTF-8 text",
-        "source_too_large": "Workflow YAML exceeds 64 KiB",
-        "invalid_profile": "Maximum live Codex jobs must be between 1 and 3",
-        "contract_required": "A workflow contract is required",
-        "invalid_contract_json": "Workflow contract must be a JSON object",
-        "invalid_request": "Saved definition request is invalid",
-    }.get(code, "Saved definition request failed")
-    return tr(key)
-
-
-class WorkflowDefinitionsDialog(QDialog):
-    """Editor for immutable saved workflow definition revisions."""
+class WorkflowDefinitionListWidget(QWidget):
+    """The fetched definition list, reusable in V1 and V2 navigation."""
 
     refresh_requested = Signal()
     load_more_requested = Signal()
     new_definition_requested = Signal()
     definition_selected = Signal(str)
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        filter_enabled: bool = False,
+        show_list_status: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("workflowDefinitionList")
+        self._rows: dict[str, dict[str, object]] = {}
+        self._has_more = False
+        self._mutation_locked = False
+        self._selected_definition_id: str | None = None
+        self._suppress_changes = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        self.list_group = QGroupBox(tr("Saved definitions"), self)
+        group_layout = QVBoxLayout(self.list_group)
+        self.search_edit = QLineEdit(self.list_group)
+        self.search_edit.setObjectName("workflowDefinitionFilter")
+        self.search_edit.setPlaceholderText(tr("Filter loaded definitions"))
+        self.search_edit.setAccessibleName(tr("Filter loaded definitions"))
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setVisible(filter_enabled)
+        group_layout.addWidget(self.search_edit)
+        self.list_status_label = QLabel(
+            tr("Saved definitions have not been loaded."), self.list_group
+        )
+        self.list_status_label.setWordWrap(True)
+        self.list_status_label.setVisible(show_list_status)
+        group_layout.addWidget(self.list_status_label)
+        self.definition_list = QListWidget(self.list_group)
+        self.definition_list.setObjectName("workflowDefinitionListItems")
+        self.definition_list.setWordWrap(True)
+        self.definition_list.setAccessibleName(tr("Saved definitions"))
+        self.definition_list.currentItemChanged.connect(self._selection_changed)
+        self.search_edit.textChanged.connect(self._apply_filter)
+        group_layout.addWidget(self.definition_list, 1)
+        buttons = QHBoxLayout()
+        self.update_button = QPushButton(tr("Update"), self.list_group)
+        self.update_button.clicked.connect(self.refresh_requested.emit)
+        self.load_more_button = QPushButton(tr("Load more"), self.list_group)
+        self.load_more_button.clicked.connect(self.load_more_requested.emit)
+        buttons.addWidget(self.update_button)
+        buttons.addWidget(self.load_more_button)
+        group_layout.addLayout(buttons)
+        self.new_button = QPushButton(tr("New definition"), self.list_group)
+        self.new_button.clicked.connect(self.new_definition_requested.emit)
+        group_layout.addWidget(self.new_button)
+        layout.addWidget(self.list_group, 1)
+
+    @property
+    def has_more(self) -> bool:
+        return self._has_more
+
+    @property
+    def selected_definition_id(self) -> str | None:
+        return self._selected_definition_id
+
+    def set_status(self, message: str) -> None:
+        self.list_status_label.setText(message)
+
+    def set_mutation_locked(self, locked: bool) -> None:
+        self._mutation_locked = locked
+        self.definition_list.setEnabled(not locked)
+        self.update_button.setEnabled(not locked)
+        self.new_button.setEnabled(not locked)
+        self.load_more_button.setEnabled(self._has_more and not locked)
+
+    def set_definition_rows(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        next_cursor: str | None,
+        *,
+        append: bool,
+    ) -> None:
+        selected_id = self._selected_definition_id
+        self._suppress_changes = True
+        blocker = QSignalBlocker(self.definition_list)
+        if not append:
+            self._rows.clear()
+            self.definition_list.clear()
+        for row in rows:
+            definition_id = row.get("definition_id")
+            if not isinstance(definition_id, str):
+                continue
+            saved = dict(row)
+            self._rows[definition_id] = saved
+            name = row.get("document_name")
+            latest = row.get("latest_revision")
+            updated = row.get("updated_at")
+            verification = row.get("verification_status", "verified")
+            item_text = tr(
+                "{p0} · revision {p1} · updated {p2}\n{p3} · {p4}",
+                p0=name if isinstance(name, str) else tr("Unnamed definition"),
+                p1=latest if type(latest) is int else "?",
+                p2=updated if isinstance(updated, str) else tr("Not available"),
+                p3=definition_id,
+                p4=(
+                    tr("Summary not freshly verified")
+                    if verification == "unverified"
+                    else tr("Latest revision verified")
+                    if verification == "revision_verified"
+                    else tr("Verified")
+                ),
+            )
+            item = self._item_for_definition(definition_id)
+            if item is None:
+                item = QListWidgetItem(self.definition_list)
+                item.setData(Qt.ItemDataRole.UserRole, definition_id)
+            item.setText(item_text)
+            item.setToolTip(
+                "\n".join(
+                    part
+                    for part in (
+                        name if isinstance(name, str) else None,
+                        definition_id,
+                        f"{tr('Latest revision')}: {latest}" if type(latest) is int else None,
+                        f"{tr('Updated')}: {updated}" if isinstance(updated, str) else None,
+                        f"{tr('Verification')}: {verification}",
+                    )
+                    if part
+                )
+            )
+        self._selected_definition_id = selected_id
+        self._has_more = bool(next_cursor)
+        self._apply_filter()
+        if selected_id is not None:
+            self._select_list_item(selected_id)
+        self.load_more_button.setEnabled(self._has_more and not self._mutation_locked)
+        self.list_status_label.setText(tr("{p0} saved definitions loaded", p0=len(self._rows)))
+        del blocker
+        self._suppress_changes = False
+
+    def select_list_definition(self, definition_id: str | None) -> None:
+        self._selected_definition_id = definition_id
+        self._suppress_changes = True
+        blocker = QSignalBlocker(self.definition_list)
+        self._select_list_item(definition_id)
+        del blocker
+        self._suppress_changes = False
+
+    def _select_list_item(self, definition_id: str | None) -> None:
+        for index in range(self.definition_list.count()):
+            item = self.definition_list.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == definition_id and not item.isHidden():
+                self.definition_list.setCurrentItem(item)
+                return
+        self.definition_list.setCurrentRow(-1)
+
+    def _item_for_definition(self, definition_id: str) -> QListWidgetItem | None:
+        for index in range(self.definition_list.count()):
+            item = self.definition_list.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == definition_id:
+                return item
+        return None
+
+    def row_for(self, definition_id: str) -> Mapping[str, object] | None:
+        return self._rows.get(definition_id)
+
+    def _matches_filter(self, row: Mapping[str, object]) -> bool:
+        query = self.search_edit.text().strip().casefold()
+        if not query:
+            return True
+        searchable = " ".join(
+            str(row.get(key, ""))
+            for key in (
+                "definition_id",
+                "document_name",
+                "latest_revision",
+                "updated_at",
+                "verification_status",
+            )
+        )
+        return query in searchable.casefold()
+
+    def _apply_filter(self, _text: str = "") -> None:
+        scroll = self.definition_list.verticalScrollBar().value()
+        blocker = QSignalBlocker(self.definition_list)
+        selected_item: QListWidgetItem | None = None
+        for index in range(self.definition_list.count()):
+            item = self.definition_list.item(index)
+            definition_id = item.data(Qt.ItemDataRole.UserRole)
+            row = self._rows.get(definition_id) if isinstance(definition_id, str) else None
+            item.setHidden(row is None or not self._matches_filter(row))
+            if definition_id == self._selected_definition_id and not item.isHidden():
+                selected_item = item
+        if selected_item is None:
+            self.definition_list.setCurrentRow(-1)
+        else:
+            self.definition_list.setCurrentItem(selected_item)
+        self.definition_list.verticalScrollBar().setValue(scroll)
+        del blocker
+
+    def _selection_changed(
+        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
+    ) -> None:
+        if self._suppress_changes or current is None:
+            return
+        definition_id = current.data(Qt.ItemDataRole.UserRole)
+        if isinstance(definition_id, str) and definition_id != self._selected_definition_id:
+            self._selected_definition_id = definition_id
+            self.definition_selected.emit(definition_id)
+
+
+class WorkflowDefinitionEditorWidget(QWidget):
+    """Shared editor for immutable saved Workflow definition revisions."""
+
     revision_requested = Signal(str, int)
     latest_requested = Signal()
     reload_requested = Signal()
@@ -101,60 +280,31 @@ class WorkflowDefinitionsDialog(QDialog):
     close_requested = Signal()
     run_saved_revision_requested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        session: DefinitionEditingSession,
+        definition_list_widget: WorkflowDefinitionListWidget,
+        default_tab: str = "yaml",
+        saved_run_start_enabled: bool = True,
+        presentation_mode: Literal["v1", "v2"] = "v1",
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle(tr("Saved workflow definitions"))
-        self.setModal(False)
-        self.resize(1120, 760)
+        self._session = session
+        self._definition_list_widget = definition_list_widget
+        self._saved_run_start_enabled = saved_run_start_enabled
+        self._presentation_mode = presentation_mode
+        self.v2_presentation: WorkflowDefinitionV2Presentation | None = None
         self._suppress_changes = False
-        self._rows: dict[str, dict[str, object]] = {}
-        self._has_more = False
-        self._current_definition_id: str | None = None
-        self._latest_revision = 0
-        self._selected_revision = 0
-        self._etag: str | None = None
-        self._draft_kind = "none"
-        self._baseline: tuple[str, int, bool, str] | None = None
-        self._contract_is_saved = False
-        self._selected_revision_read_only = False
-        self._latest_available = False
-        self._mutation_in_flight = False
-        self._unknown_mutation = False
-        self._definition_busy = False
-        self._bridge_ready = False
-        self._saved_start_busy = False
-        self._document_name: str | None = None
-        self._input_schema_json: str | None = None
-        self._force_close = False
+        self.setObjectName("workflowDefinitionEditor")
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
         self.status_label = QLabel("", self)
         self.status_label.setWordWrap(True)
         root.addWidget(self.status_label)
-
-        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        left = QWidget(self.splitter)
-        left_layout = QVBoxLayout(left)
-        list_group = QGroupBox(tr("Saved definitions"), left)
-        list_layout = QVBoxLayout(list_group)
-        self.definition_list = QListWidget(list_group)
-        self.definition_list.currentItemChanged.connect(self._selection_changed)
-        list_layout.addWidget(self.definition_list, 1)
-        list_buttons = QHBoxLayout()
-        self.update_button = QPushButton(tr("Update"), list_group)
-        self.update_button.clicked.connect(self.refresh_requested.emit)
-        self.load_more_button = QPushButton(tr("Load more"), list_group)
-        self.load_more_button.clicked.connect(self.load_more_requested.emit)
-        self.new_button = QPushButton(tr("New definition"), list_group)
-        self.new_button.clicked.connect(self.new_definition_requested.emit)
-        list_buttons.addWidget(self.update_button)
-        list_buttons.addWidget(self.load_more_button)
-        list_layout.addLayout(list_buttons)
-        list_layout.addWidget(self.new_button)
-        left_layout.addWidget(list_group)
-        self.splitter.addWidget(left)
-
-        right = QWidget(self.splitter)
+        right = QWidget(self)
         right_layout = QVBoxLayout(right)
         identity_group = QGroupBox(tr("Definition revision"), right)
         identity_form = QFormLayout(identity_group)
@@ -226,16 +376,17 @@ class WorkflowDefinitionsDialog(QDialog):
 
         self.draft_tabs = QTabWidget(right)
         self.draft_tabs.addTab(edit_group, tr("YAML and contract"))
-        self.graph_widget = WorkflowDefinitionGraphWidget(self.draft_tabs)
+        self.graph_widget = WorkflowDefinitionGraphWidget(
+            self.draft_tabs, presentation_mode=self._presentation_mode
+        )
         self.draft_tabs.addTab(self.graph_widget, tr("Graph editor"))
+        if default_tab == "graph":
+            self.draft_tabs.setCurrentWidget(self.graph_widget)
         self.draft_tabs.currentChanged.connect(self._draft_tab_changed)
         self.graph_widget.refresh_requested.connect(self._refresh_graph_if_visible)
         self.graph_widget.apply_requested.connect(self._apply_graph_property)
         self.graph_widget.structure_edit_requested.connect(self._apply_graph_structure_edit)
         self.graph_widget.draft_changed.connect(self._draft_changed)
-        self.graph_widget.yaml_fallback_requested.connect(
-            lambda: self.draft_tabs.setCurrentIndex(0)
-        )
         self._graph_refresh_timer = QTimer(self)
         self._graph_refresh_timer.setSingleShot(True)
         self._graph_refresh_timer.setInterval(160)
@@ -277,54 +428,143 @@ class WorkflowDefinitionsDialog(QDialog):
         ):
             actions.addWidget(button)
         right_layout.addLayout(actions)
-        self.splitter.addWidget(right)
-        self.splitter.setStretchFactor(0, 1)
-        self.splitter.setStretchFactor(1, 3)
-        root.addWidget(self.splitter, 1)
-
-        footer = QHBoxLayout()
-        self.close_button = QPushButton(tr("Close"), self)
-        self.close_button.clicked.connect(self.close)
-        footer.addStretch(1)
-        footer.addWidget(self.close_button)
-        root.addLayout(footer)
+        root.addWidget(right, 1)
+        if presentation_mode == "v2":
+            self.v2_presentation = WorkflowDefinitionV2Presentation(
+                self,
+                right,
+                right_layout,
+                identity_group,
+                metadata_group,
+                edit_group,
+                run_row,
+                actions,
+            )
+            self.graph_widget.yaml_fallback_requested.connect(
+                self.v2_presentation.show_yaml_details
+            )
+        else:
+            self.graph_widget.yaml_fallback_requested.connect(
+                lambda: self.draft_tabs.setCurrentIndex(0)
+            )
         self._clear_editor()
 
     @property
+    def session(self) -> DefinitionEditingSession:
+        return self._session
+
+    @property
+    def definition_list(self) -> QListWidget:
+        return self._definition_list_widget.definition_list
+
+    @property
+    def update_button(self) -> QPushButton:
+        return self._definition_list_widget.update_button
+
+    @property
+    def load_more_button(self) -> QPushButton:
+        return self._definition_list_widget.load_more_button
+
+    @property
+    def new_button(self) -> QPushButton:
+        return self._definition_list_widget.new_button
+
+    @property
+    def _has_more(self) -> bool:
+        return self._definition_list_widget.has_more
+
+    @property
+    def _current_definition_id(self) -> str | None:
+        return self._session.current_definition_id
+
+    @property
+    def _latest_revision(self) -> int:
+        return self._session.latest_revision
+
+    @property
+    def _selected_revision(self) -> int:
+        return self._session.selected_revision
+
+    @property
+    def _etag(self) -> str | None:
+        return self._session.etag
+
+    @property
+    def _draft_kind(self) -> str:
+        return self._session.draft_kind
+
+    @property
+    def _baseline(self) -> DefinitionDraftValue | None:
+        return self._session.baseline
+
+    @property
+    def _contract_is_saved(self) -> bool:
+        return self._session.contract_is_saved
+
+    @property
+    def _selected_revision_read_only(self) -> bool:
+        return self._session.read_only
+
+    @property
+    def _latest_available(self) -> bool:
+        return self._session.latest_available
+
+    @property
+    def _mutation_in_flight(self) -> bool:
+        return self._session.mutation_state == "in_flight"
+
+    @property
+    def _unknown_mutation(self) -> bool:
+        return self._session.mutation_state == "unknown"
+
+    @property
+    def _definition_busy(self) -> bool:
+        return self._session.definition_busy
+
+    @property
+    def _saved_start_busy(self) -> bool:
+        return self._session.saved_start_busy
+
+    @property
+    def _document_name(self) -> str | None:
+        return self._session.document_name
+
+    @property
+    def _input_schema_json(self) -> str | None:
+        return self._session.input_schema_json
+
+    @property
     def current_definition_id(self) -> str | None:
-        return self._current_definition_id
+        return self._session.current_definition_id
 
     @property
     def latest_revision(self) -> int:
-        return self._latest_revision
+        return self._session.latest_revision
 
     @property
     def selected_revision(self) -> int:
-        return self._selected_revision
+        return self._session.selected_revision
 
     @property
     def etag(self) -> str | None:
-        return self._etag
+        return self._session.etag
 
     @property
     def is_new_draft(self) -> bool:
-        return self._draft_kind == "new"
+        return self._session.is_new_draft
 
     @property
     def is_dirty(self) -> bool:
-        if self.graph_widget.has_unapplied_property_fragment:
-            return True
-        if self._draft_kind == "none" or self._baseline is None:
-            return False
-        return self._draft_value() != self._baseline
+        self._session.set_graph_fragment_pending(self.graph_widget.has_unapplied_property_fragment)
+        return self._session.is_dirty
 
     @property
     def mutation_locked(self) -> bool:
-        return self._mutation_in_flight or self._unknown_mutation
+        return self._session.mutation_locked
 
     @property
     def definition_busy(self) -> bool:
-        return self._definition_busy
+        return self._session.definition_busy
 
     def set_status(self, message: str) -> None:
         self.status_label.setText(message)
@@ -336,89 +576,32 @@ class WorkflowDefinitionsDialog(QDialog):
         *,
         append: bool,
     ) -> None:
-        prior_id = self._current_definition_id
-        self._suppress_changes = True
-        if not append:
-            self._rows.clear()
-            self.definition_list.clear()
-        for row in rows:
-            definition_id = row.get("definition_id")
-            if not isinstance(definition_id, str):
-                continue
-            saved = dict(row)
-            self._rows[definition_id] = saved
-            name = row.get("document_name")
-            latest = row.get("latest_revision")
-            updated = row.get("updated_at")
-            verification_status = row.get("verification_status")
-            identity_text = definition_id
-            if verification_status == "unverified":
-                identity_text += f"\n{tr('Summary not freshly verified')}"
-            elif verification_status == "revision_verified":
-                identity_text += f"\n{tr('Latest revision verified')}"
-            item_text = tr(
-                "{p0} · revision {p1} · updated {p2}\n{p3}",
-                p0=name if isinstance(name, str) else tr("Unnamed definition"),
-                p1=latest if type(latest) is int else "?",
-                p2=updated if isinstance(updated, str) else tr("Not available"),
-                p3=identity_text,
-            )
-            existing_item = self._item_for_definition(definition_id)
-            if existing_item is not None:
-                existing_item.setText(item_text)
-                continue
-            item = QListWidgetItem(item_text)
-            item.setData(Qt.ItemDataRole.UserRole, definition_id)
-            self.definition_list.addItem(item)
-        if not append and prior_id is not None:
-            self._select_list_item(prior_id)
-        self._has_more = bool(next_cursor)
-        self.load_more_button.setEnabled(self._has_more and not self.mutation_locked)
-        self._suppress_changes = False
+        self._definition_list_widget.set_definition_rows(rows, next_cursor, append=append)
 
     def select_list_definition(self, definition_id: str | None) -> None:
-        self._suppress_changes = True
-        self._select_list_item(definition_id)
-        self._suppress_changes = False
+        self._definition_list_widget.select_list_definition(definition_id)
 
     def _select_list_item(self, definition_id: str | None) -> None:
-        for index in range(self.definition_list.count()):
-            item = self.definition_list.item(index)
-            if item.data(Qt.ItemDataRole.UserRole) == definition_id:
-                self.definition_list.setCurrentItem(item)
-                return
-        if definition_id is None:
-            self.definition_list.setCurrentRow(-1)
+        self._definition_list_widget._select_list_item(definition_id)
 
     def _item_for_definition(self, definition_id: str) -> QListWidgetItem | None:
-        for index in range(self.definition_list.count()):
-            item = self.definition_list.item(index)
-            if item.data(Qt.ItemDataRole.UserRole) == definition_id:
-                return item
-        return None
+        return self._definition_list_widget._item_for_definition(definition_id)
 
     def row_for(self, definition_id: str) -> Mapping[str, object] | None:
-        return self._rows.get(definition_id)
+        return self._definition_list_widget.row_for(definition_id)
 
     def begin_new_draft(self) -> None:
-        self._current_definition_id = None
-        self._latest_revision = 0
-        self._selected_revision = 0
-        self._etag = None
-        self._draft_kind = "new"
-        self._contract_is_saved = False
-        self._selected_revision_read_only = False
-        self._latest_available = False
-        self._document_name = None
-        self._input_schema_json = None
-        self._baseline = ("", 1, False, "")
+        self._session.begin_new_draft()
+        self.render_new_draft()
+
+    def render_new_draft(self) -> None:
         self._suppress_changes = True
         self._clear_editor()
         self.definition_id_label.setText(tr("New definition"))
         self.latest_revision_label.setText(tr("Not saved"))
         self.revision_spin.setEnabled(False)
         self._set_metadata(None)
-        self.definition_list.setCurrentRow(-1)
+        self._definition_list_widget.select_list_definition(None)
         self._suppress_changes = False
         self.validation_label.setText(tr("Not validated"))
         self.set_status(tr("New definition draft"))
@@ -432,105 +615,86 @@ class WorkflowDefinitionsDialog(QDialog):
         latest_revision: int,
         selected_revision: int,
     ) -> bool:
-        if not self._valid_revision_payload(
+        if not self._session.load_revision_payload(
             payload,
             definition_id=definition_id,
             latest_revision=latest_revision,
             selected_revision=selected_revision,
         ):
             return False
-        source = payload.get("source_yaml")
-        profile = payload.get("max_live_codex_jobs")
-        etag = payload.get("etag")
-        if not isinstance(source, str) or type(profile) is not int or not isinstance(etag, str):
-            return False
-        has_contract = "contract" in payload
-        contract_text = (
-            json.dumps(payload["contract"], ensure_ascii=False, indent=2) if has_contract else ""
-        )
-        self._current_definition_id = definition_id
-        self._latest_revision = latest_revision
-        self._selected_revision = selected_revision
-        self._etag = etag
-        self._draft_kind = "loaded"
-        self._contract_is_saved = has_contract
-        self._selected_revision_read_only = selected_revision < latest_revision
-        self._latest_available = False
-        document_name = payload.get("document_name")
-        self._document_name = document_name if isinstance(document_name, str) else None
-        contract_value = payload.get("contract")
-        input_schema = (
-            contract_value.get("input_schema") if isinstance(contract_value, Mapping) else None
-        )
-        try:
-            self._input_schema_json = (
-                json.dumps(input_schema, ensure_ascii=False, indent=2, allow_nan=False)
-                if input_schema is not None
-                else None
-            )
-        except (TypeError, ValueError, RecursionError):
-            self._input_schema_json = None
-        self._baseline = (source, profile, has_contract, contract_text)
+        self.render_revision(payload)
+        return True
+
+    def render_revision(self, payload: Mapping[str, object]) -> None:
+        state = self._session.snapshot()
+        draft = state.draft
+        definition_id = state.current_definition_id
+        if definition_id is None:
+            return
         self._suppress_changes = True
         self.definition_id_label.setText(definition_id)
-        self.latest_revision_label.setText(str(latest_revision))
-        self.revision_spin.setRange(1, latest_revision)
-        self.revision_spin.setValue(selected_revision)
-        self.revision_spin.setEnabled(latest_revision > 1)
-        self.yaml_editor.setPlainText(source)
-        self.job_count_spin.setValue(profile)
-        self.contract_checkbox.setChecked(has_contract)
-        self.contract_checkbox.setEnabled(not has_contract)
-        self.contract_editor.setPlainText(contract_text)
+        self.latest_revision_label.setText(str(state.latest_revision))
+        self.revision_spin.setRange(1, state.latest_revision)
+        self.revision_spin.setValue(state.selected_revision)
+        self.revision_spin.setEnabled(state.latest_revision > 1)
+        self.yaml_editor.setPlainText(draft.source_yaml)
+        self.job_count_spin.setValue(draft.max_live_codex_jobs)
+        self.contract_checkbox.setChecked(draft.has_contract)
+        self.contract_checkbox.setEnabled(not state.contract_is_saved)
+        self.contract_editor.setPlainText(draft.contract_json)
         self._set_metadata(payload)
         self._suppress_changes = False
         self.validation_label.setText(tr("Not validated"))
         self.set_status(tr("Saved revision loaded"))
         self._update_editor_state()
-        return True
 
     def set_latest_revision(self, revision: int) -> None:
+        self._session.update_latest_revision(revision)
+        self.render_latest_revision(revision)
+
+    def render_latest_revision(self, revision: int) -> None:
         if type(revision) is int and revision >= 1:
-            self._latest_revision = revision
             self.latest_revision_label.setText(str(revision))
             self.revision_spin.setRange(1, revision)
             self.revision_spin.setEnabled(revision > 1)
-            self._selected_revision_read_only = self._selected_revision < revision
             self._update_editor_state()
 
     def set_latest_available(self, available: bool) -> None:
-        self._latest_available = available
+        self._session.set_latest_available(available)
+        self.render_latest_available(available)
+
+    def render_latest_available(self, available: bool) -> None:
+        _ = available
         self._update_editor_state()
 
     def set_definition_busy(self, busy: bool) -> None:
-        self._definition_busy = busy
+        self._session.set_definition_busy(busy)
+        self.render_definition_busy(busy)
+
+    def render_definition_busy(self, busy: bool) -> None:
+        _ = busy
         self._update_editor_state()
 
     def set_saved_run_availability(self, *, bridge_ready: bool, busy: bool) -> None:
-        self._bridge_ready = bridge_ready
-        self._saved_start_busy = busy
+        self._session.set_saved_run_availability(bridge_ready=bridge_ready, busy=busy)
+        self.render_saved_run_availability(bridge_ready=bridge_ready, busy=busy)
+
+    def render_saved_run_availability(self, *, bridge_ready: bool, busy: bool) -> None:
+        _ = (bridge_ready, busy)
         self._update_editor_state()
 
     def saved_run_revision(self) -> SavedWorkflowRevision | None:
-        if (
-            self._draft_kind != "loaded"
-            or self._current_definition_id is None
-            or self._selected_revision < 1
-            or self._document_name is None
-            or self.is_dirty
-            or self.mutation_locked
-            or self._definition_busy
-            or not self._bridge_ready
-            or self._saved_start_busy
-        ):
-            return None
-        return SavedWorkflowRevision(
-            definition_id=self._current_definition_id,
-            revision=self._selected_revision,
-            document_name=self._document_name,
-            has_contract=self._contract_is_saved,
-            max_live_codex_jobs=self.job_count_spin.value(),
-            input_schema_json=self._input_schema_json,
+        self._session.set_graph_fragment_pending(self.graph_widget.has_unapplied_property_fragment)
+        self._session.set_draft(self._draft_value_from_controls())
+        return self._session.saved_run_revision()
+
+    def _can_start_saved_revision(self) -> bool:
+        snapshot = self._session.snapshot()
+        return (
+            self._saved_run_start_enabled
+            and snapshot.can_start_saved_run
+            and self._draft_value_from_controls() == snapshot.draft
+            and not self.graph_widget.has_unapplied_property_fragment
         )
 
     def restore_revision_selector(self) -> None:
@@ -559,25 +723,18 @@ class WorkflowDefinitionsDialog(QDialog):
         return True
 
     def discard_draft(self) -> None:
+        self._session.discard_draft()
+        self.render_discarded_draft()
+
+    def render_discarded_draft(self) -> None:
         self.graph_widget.clear_unapplied_property_fragment()
-        if self._draft_kind == "new":
-            self._draft_kind = "none"
-            self._baseline = None
+        if self._session.draft_kind == "none":
             self._clear_editor()
-            self._current_definition_id = None
-            self._latest_revision = 0
-            self._selected_revision = 0
-            self._etag = None
-            self._selected_revision_read_only = False
-            self._contract_is_saved = False
-            self._document_name = None
-            self._input_schema_json = None
             self.definition_id_label.setText(tr("Not available"))
             self.latest_revision_label.setText(tr("Not available"))
             self._set_metadata(None)
-        elif self._baseline is not None:
-            source, profile, has_contract, contract_text = self._baseline
-            self._set_draft_value((source, profile, has_contract, contract_text))
+        else:
+            self._set_draft_value(self._session.draft)
         self.validation_label.setText(tr("Not validated"))
         self._update_editor_state()
 
@@ -587,61 +744,13 @@ class WorkflowDefinitionsDialog(QDialog):
         return self._current_definition_id, self._selected_revision
 
     def draft_payload(self) -> tuple[dict[str, object] | None, str | None]:
-        if self.graph_widget.has_unapplied_property_fragment:
-            return None, "unapplied_graph_fragment"
-        source_yaml = self.yaml_editor.toPlainText()
-        try:
-            source_size = len(source_yaml.encode("utf-8", errors="strict"))
-        except UnicodeEncodeError:
-            return None, "invalid_source"
-        if source_size > _MAX_SOURCE_YAML_BYTES:
-            return None, "source_too_large"
-        profile = self.job_count_spin.value()
-        if type(profile) is not int or not 1 <= profile <= 3:
-            return None, "invalid_profile"
-        payload: dict[str, object] = {
-            "source_yaml": source_yaml,
-            "max_live_codex_jobs": profile,
-        }
-        if self.contract_checkbox.isChecked():
-            raw_contract = self.contract_editor.toPlainText()
-            if not raw_contract.strip():
-                return None, "contract_required"
-            try:
-                contract = json.loads(
-                    raw_contract,
-                    object_pairs_hook=_unique_object,
-                    parse_constant=_reject_json_constant,
-                )
-            except (json.JSONDecodeError, ValueError, TypeError, RecursionError):
-                return None, "invalid_contract_json"
-            if not isinstance(contract, dict):
-                return None, "invalid_contract_json"
-            payload["contract"] = contract
-        try:
-            encoded_size = len(
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            )
-        except (UnicodeEncodeError, TypeError, ValueError, RecursionError):
-            return None, "invalid_request"
-        if encoded_size > _MAX_HTTP_REQUEST_BYTES - 128:
-            return None, "request_too_large"
-        return payload, None
+        self._session.set_graph_fragment_pending(self.graph_widget.has_unapplied_property_fragment)
+        self._session.set_draft(self._draft_value_from_controls())
+        return self._session.draft_payload()
 
     def draft_fingerprint(self) -> str:
-        payload, error = self.draft_payload()
-        material: object
-        if error is not None or payload is None:
-            material = [
-                self.yaml_editor.toPlainText(),
-                self.job_count_spin.value(),
-                self.contract_checkbox.isChecked(),
-                self.contract_editor.toPlainText(),
-            ]
-        else:
-            material = payload
-        encoded = json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+        self.draft_payload()
+        return self._session.draft_fingerprint()
 
     def set_validation_result(
         self,
@@ -649,23 +758,24 @@ class WorkflowDefinitionsDialog(QDialog):
         *,
         fingerprint: str,
     ) -> bool:
-        if fingerprint != self.draft_fingerprint():
+        self.draft_payload()
+        valid = self._session.apply_validation_response(payload, fingerprint=fingerprint)
+        self.render_validation_result(payload)
+        return valid
+
+    def render_validation_result(self, payload: object) -> None:
+        if self._session.validation_status == "stale":
             self.validation_label.setText(tr("Validation result is stale"))
-            return False
-        if not isinstance(payload, Mapping) or payload.get("valid") is not True:
+            return
+        if self._session.validation_status != "validated":
             self.validation_label.setText(tr("Validation response was invalid"))
-            return False
-        source_hash = payload.get("source_sha256")
-        canonical_hash = payload.get("canonical_sha256")
-        if (
-            not isinstance(source_hash, str)
-            or not _SAFE_SHA256.fullmatch(source_hash)
-            or not isinstance(canonical_hash, str)
-            or not _SAFE_SHA256.fullmatch(canonical_hash)
-            or payload.get("max_live_codex_jobs") != self.job_count_spin.value()
-        ):
+            return
+        state = self._session.snapshot()
+        source_hash = state.validation_source_hash
+        canonical_hash = state.validation_canonical_hash
+        if source_hash is None or canonical_hash is None:
             self.validation_label.setText(tr("Validation response was invalid"))
-            return False
+            return
         self.validation_label.setText(
             tr(
                 "Validated · source {p0} · canonical {p1}",
@@ -673,9 +783,12 @@ class WorkflowDefinitionsDialog(QDialog):
                 p1=canonical_hash[:12],
             )
         )
-        return True
 
     def set_validation_error(self, code: str) -> None:
+        self._session.set_validation_error()
+        self.render_validation_error(code)
+
+    def render_validation_error(self, code: str) -> None:
         self.validation_label.setText(workflow_definition_error_message(code))
 
     def set_mutation_state(
@@ -685,10 +798,29 @@ class WorkflowDefinitionsDialog(QDialog):
         unknown: bool = False,
         retry_allowed: bool = False,
     ) -> None:
-        self._mutation_in_flight = in_flight
-        self._unknown_mutation = unknown
+        if in_flight:
+            self._session.set_mutation_state("in_flight")
+        elif unknown:
+            self._session.set_mutation_state("unknown")
+        else:
+            self._session.set_mutation_state("idle")
+        self.render_mutation_state(
+            in_flight=in_flight,
+            unknown=unknown,
+            retry_allowed=retry_allowed,
+        )
+
+    def render_mutation_state(
+        self,
+        *,
+        in_flight: bool = False,
+        unknown: bool = False,
+        retry_allowed: bool = False,
+    ) -> None:
         self.retry_button.setVisible(unknown and retry_allowed)
         self.discard_pending_button.setVisible(unknown)
+        if unknown and self.v2_presentation is not None:
+            self.v2_presentation.definition_details_toggle_button.setChecked(True)
         if in_flight:
             self.set_status(tr("Saving definition…"))
         elif unknown:
@@ -698,19 +830,11 @@ class WorkflowDefinitionsDialog(QDialog):
         self._update_editor_state()
 
     def clear_mutation_state(self) -> None:
-        self.set_mutation_state()
+        self._session.set_mutation_state("idle")
+        self.render_mutation_state()
 
     def set_request_status(self, text: str) -> None:
         self.set_status(text)
-
-    def _selection_changed(
-        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
-    ) -> None:
-        if self._suppress_changes or current is None:
-            return
-        definition_id = current.data(Qt.ItemDataRole.UserRole)
-        if isinstance(definition_id, str):
-            self.definition_selected.emit(definition_id)
 
     def _revision_changed(self, revision: int) -> None:
         if (
@@ -731,8 +855,11 @@ class WorkflowDefinitionsDialog(QDialog):
     def _draft_changed(self, *_args: object) -> None:
         if self._suppress_changes:
             return
+        self._session.set_draft(self._draft_value_from_controls())
+        self._session.set_graph_fragment_pending(self.graph_widget.has_unapplied_property_fragment)
         if self.validation_label.text().startswith(tr("Validated")):
             self.validation_label.setText(tr("Validation result is stale"))
+        self._session.set_validation_fingerprint(None)
         self._update_editor_state()
 
     def _graph_is_visible(self) -> bool:
@@ -771,6 +898,7 @@ class WorkflowDefinitionsDialog(QDialog):
             or self._selected_revision_read_only
             or self.mutation_locked
             or self._definition_busy
+            or self._session.definition_sync_state != "ready"
             or self._saved_start_busy
         )
 
@@ -786,6 +914,7 @@ class WorkflowDefinitionsDialog(QDialog):
             or self._selected_revision_read_only
             or self.mutation_locked
             or self._definition_busy
+            or self._session.definition_sync_state != "ready"
             or self._saved_start_busy
             or not isinstance(property_path, tuple)
             or self.yaml_editor.toPlainText() != expected_source
@@ -821,6 +950,7 @@ class WorkflowDefinitionsDialog(QDialog):
             or self._selected_revision_read_only
             or self.mutation_locked
             or self._definition_busy
+            or self._session.definition_sync_state != "ready"
             or self._saved_start_busy
         ):
             self.graph_widget.mark_source_stale()
@@ -992,26 +1122,30 @@ class WorkflowDefinitionsDialog(QDialog):
             or self._selected_revision_read_only
             or self.mutation_locked
             or self._definition_busy
+            or self._session.definition_sync_state != "ready"
             or self._saved_start_busy
         )
         self._update_editor_state()
         return True
 
-    def _draft_value(self) -> tuple[str, int, bool, str]:
-        return (
-            self.yaml_editor.toPlainText(),
-            self.job_count_spin.value(),
-            self.contract_checkbox.isChecked(),
-            self.contract_editor.toPlainText(),
+    def _draft_value(self) -> DefinitionDraftValue:
+        return self._session.draft
+
+    def _draft_value_from_controls(self) -> DefinitionDraftValue:
+        return DefinitionDraftValue(
+            source_yaml=self.yaml_editor.toPlainText(),
+            max_live_codex_jobs=self.job_count_spin.value(),
+            has_contract=self.contract_checkbox.isChecked(),
+            contract_json=self.contract_editor.toPlainText(),
         )
 
-    def _set_draft_value(self, value: tuple[str, int, bool, str]) -> None:
-        source, profile, has_contract, contract_text = value
+    def _set_draft_value(self, value: DefinitionDraftValue) -> None:
+        self._session.set_draft(value)
         self._suppress_changes = True
-        self.yaml_editor.setPlainText(source)
-        self.job_count_spin.setValue(profile)
-        self.contract_checkbox.setChecked(has_contract)
-        self.contract_editor.setPlainText(contract_text)
+        self.yaml_editor.setPlainText(value.source_yaml)
+        self.job_count_spin.setValue(value.max_live_codex_jobs)
+        self.contract_checkbox.setChecked(value.has_contract)
+        self.contract_editor.setPlainText(value.contract_json)
         self._suppress_changes = False
         self._update_editor_state()
 
@@ -1051,44 +1185,13 @@ class WorkflowDefinitionsDialog(QDialog):
             " · ".join(contract_parts) if contract_parts else tr("No saved contract metadata")
         )
 
-    @staticmethod
-    def _valid_revision_payload(
-        payload: Mapping[str, object],
-        *,
-        definition_id: str,
-        latest_revision: int,
-        selected_revision: int,
-    ) -> bool:
-        source = payload.get("source_yaml")
-        profile = payload.get("max_live_codex_jobs")
-        etag = payload.get("etag")
-        revision = payload.get("revision")
-        if (
-            payload.get("definition_id") != definition_id
-            or type(revision) is not int
-            or revision != selected_revision
-            or not 1 <= selected_revision <= latest_revision
-            or not isinstance(source, str)
-            or not isinstance(profile, int)
-            or type(profile) is not int
-            or not 1 <= profile <= 3
-            or not isinstance(etag, str)
-            or not _SAFE_ETAG.fullmatch(etag)
-        ):
-            return False
-        try:
-            if len(source.encode("utf-8", errors="strict")) > _MAX_SOURCE_YAML_BYTES:
-                return False
-            if "contract" in payload:
-                json.dumps(payload["contract"], allow_nan=False)
-        except (UnicodeEncodeError, TypeError, ValueError, RecursionError):
-            return False
-        return isinstance(payload.get("document_name"), str)
-
     def _update_editor_state(self) -> None:
-        graph_fragment_pending = self.graph_widget.has_unapplied_property_fragment
+        if self.v2_presentation is not None:
+            self.v2_presentation.update_summary()
+        graph_fragment_pending = self._session.graph_fragment_pending
         editable = (
             self._draft_kind != "none"
+            and self._session.definition_sync_state == "ready"
             and not self._selected_revision_read_only
             and not self.mutation_locked
             and not self._definition_busy
@@ -1101,8 +1204,10 @@ class WorkflowDefinitionsDialog(QDialog):
         self.contract_editor.setEnabled(editable and self.contract_checkbox.isChecked())
         can_validate = (
             self._draft_kind != "none"
+            and self._session.definition_sync_state == "ready"
             and not self.mutation_locked
             and not self._definition_busy
+            and not self._saved_start_busy
             and not graph_fragment_pending
         )
         self.validate_button.setEnabled(can_validate)
@@ -1114,34 +1219,39 @@ class WorkflowDefinitionsDialog(QDialog):
         self.save_revision_button.setEnabled(
             self._draft_kind == "loaded" and editable and not graph_fragment_pending
         )
-        self.reload_button.setEnabled(self._draft_kind != "none" and not self.mutation_locked)
-        self.new_button.setEnabled(not self.mutation_locked)
-        self.update_button.setEnabled(not self.mutation_locked)
-        self.definition_list.setEnabled(not self.mutation_locked)
+        self.reload_button.setEnabled(
+            self._draft_kind != "none" and not self.mutation_locked and not self._saved_start_busy
+        )
+        self._definition_list_widget.set_mutation_locked(
+            self.mutation_locked or self._saved_start_busy
+        )
         self.latest_button.setEnabled(
             self._draft_kind == "loaded"
             and (self._selected_revision != self._latest_revision or self._latest_available)
             and not self.mutation_locked
             and not self._definition_busy
+            and not self._saved_start_busy
         )
         self.revision_spin.setEnabled(
             self._draft_kind == "loaded"
             and self._latest_revision > 1
             and not self.mutation_locked
             and not self._definition_busy
+            and not self._saved_start_busy
         )
-        self.load_more_button.setEnabled(self._has_more and not self.mutation_locked)
-        self.run_saved_revision_button.setEnabled(self.saved_run_revision() is not None)
+        self.run_saved_revision_button.setEnabled(self._can_start_saved_revision())
         self.graph_widget.set_read_only(not editable)
         if self._graph_is_visible():
             model = self.graph_widget.model
             if model is None or model.source_yaml != self.yaml_editor.toPlainText():
                 self._graph_refresh_timer.start()
 
-    def closeEvent(self, event: QCloseEvent) -> None:
-        if self._force_close:
-            super().closeEvent(event)
-            return
+    def confirm_close(
+        self,
+        *,
+        action: str = "closing this dialog",
+        confirm_discard: Callable[[str], bool] | None = None,
+    ) -> bool:
         if self.mutation_in_flight:
             answer = QMessageBox.question(
                 self,
@@ -1151,39 +1261,160 @@ class WorkflowDefinitionsDialog(QDialog):
                 QMessageBox.StandardButton.No,
             )
             if answer != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
+                return False
             self.close_requested.emit()
-        elif self.is_dirty and not self.confirm_discard(tr("closing this dialog")):
-            event.ignore()
-            return
+        elif self.is_dirty and not (confirm_discard or self.confirm_discard)(tr(action)):
+            return False
         elif self.is_dirty:
             self.close_requested.emit()
-        super().closeEvent(event)
+        return True
 
     @property
     def mutation_in_flight(self) -> bool:
         return self._mutation_in_flight
 
+    def prepare_open(self) -> None:
+        self._graph_refresh_timer.stop()
+
+    def stop_graph_refresh(self) -> None:
+        self._graph_refresh_timer.stop()
+
+    def refresh_graph_if_visible(self) -> None:
+        self._refresh_graph_if_visible()
+
+
+class WorkflowDefinitionsDialog(QDialog):
+    """V1 window wrapper retaining the existing dialog close contract."""
+
+    refresh_requested = Signal()
+    load_more_requested = Signal()
+    new_definition_requested = Signal()
+    definition_selected = Signal(str)
+    revision_requested = Signal(str, int)
+    latest_requested = Signal()
+    reload_requested = Signal()
+    validate_requested = Signal()
+    save_requested = Signal()
+    retry_requested = Signal()
+    discard_pending_requested = Signal()
+    close_requested = Signal()
+    run_saved_revision_requested = Signal()
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        session: DefinitionEditingSession | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._session = session or DefinitionEditingSession()
+        self._force_close = False
+        self.setWindowTitle(tr("Saved workflow definitions"))
+        self.setModal(False)
+        self.resize(1120, 760)
+
+        root = QVBoxLayout(self)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.definition_list_widget = WorkflowDefinitionListWidget(
+            self.splitter, filter_enabled=False
+        )
+        self.editor = WorkflowDefinitionEditorWidget(
+            self.splitter,
+            session=self._session,
+            definition_list_widget=self.definition_list_widget,
+            default_tab="yaml",
+        )
+        self.splitter.addWidget(self.definition_list_widget)
+        self.splitter.addWidget(self.editor)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 3)
+        root.addWidget(self.splitter, 1)
+
+        footer = QHBoxLayout()
+        self.close_button = QPushButton(tr("Close"), self)
+        self.close_button.clicked.connect(self.close)
+        footer.addStretch(1)
+        footer.addWidget(self.close_button)
+        root.addLayout(footer)
+        self._connect_child_signals()
+
+    def _connect_child_signals(self) -> None:
+        for source, target in (
+            (self.definition_list_widget.refresh_requested, self.refresh_requested),
+            (self.definition_list_widget.load_more_requested, self.load_more_requested),
+            (self.definition_list_widget.new_definition_requested, self.new_definition_requested),
+            (self.definition_list_widget.definition_selected, self.definition_selected),
+            (self.editor.revision_requested, self.revision_requested),
+            (self.editor.latest_requested, self.latest_requested),
+            (self.editor.reload_requested, self.reload_requested),
+            (self.editor.validate_requested, self.validate_requested),
+            (self.editor.save_requested, self.save_requested),
+            (self.editor.retry_requested, self.retry_requested),
+            (self.editor.discard_pending_requested, self.discard_pending_requested),
+            (self.editor.close_requested, self.close_requested),
+            (self.editor.run_saved_revision_requested, self.run_saved_revision_requested),
+        ):
+            source.connect(target.emit)
+
+    @property
+    def mutation_in_flight(self) -> bool:
+        return self.editor.mutation_in_flight
+
+    def set_definition_rows(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        next_cursor: str | None,
+        *,
+        append: bool,
+    ) -> None:
+        self.definition_list_widget.set_definition_rows(rows, next_cursor, append=append)
+
+    def select_list_definition(self, definition_id: str | None) -> None:
+        self.definition_list_widget.select_list_definition(definition_id)
+
+    def row_for(self, definition_id: str) -> Mapping[str, object] | None:
+        return self.definition_list_widget.row_for(definition_id)
+
+    def _item_for_definition(self, definition_id: str) -> QListWidgetItem | None:
+        return self.definition_list_widget._item_for_definition(definition_id)
+
+    def set_status(self, message: str) -> None:
+        self.editor.set_status(message)
+
+    def prepare_open(self) -> None:
+        self._force_close = False
+        self.editor.prepare_open()
+
+    def confirm_discard(self, action: str) -> bool:
+        return self.editor.confirm_discard(action)
+
     def force_close(self) -> None:
         self._force_close = True
         self.close()
 
-    def prepare_open(self) -> None:
-        self._force_close = False
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._force_close and not self.editor.confirm_close(
+            confirm_discard=self.confirm_discard
+        ):
+            event.ignore()
+            return
+        super().closeEvent(event)
 
-
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate contract field")
-        result[key] = value
-    return result
-
-
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(value)
+    def __getattr__(self, name: str) -> object:
+        attributes = object.__getattribute__(self, "__dict__")
+        editor = attributes.get("editor")
+        if editor is not None:
+            try:
+                return getattr(editor, name)
+            except AttributeError:
+                pass
+        definition_list_widget = attributes.get("definition_list_widget")
+        if definition_list_widget is not None:
+            try:
+                return getattr(definition_list_widget, name)
+            except AttributeError:
+                pass
+        raise AttributeError(name)
 
 
 def _qt_cursor_position(text: str, python_index: int) -> int:

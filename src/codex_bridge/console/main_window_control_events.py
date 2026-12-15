@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
-from ..models import ApprovalDecision
 from .i18n import tr
 
 if TYPE_CHECKING:
@@ -63,11 +62,13 @@ def connect_runtime(window: MainWindow) -> None:
 
 
 def apply_control_success(window: MainWindow, key: str) -> None:
-    if key == "control:approval" and window._approval_control_pending:
-        window._approval_control_pending = False
-        window.activity_pane.set_approval_busy(False)
-        window.activity_pane.set_approval_feedback(tr("Approval sent. Refreshing status…"))
-        window._request_selected_status()
+    runtime_binding = getattr(window, "_runtime_binding", None)
+    runtime = getattr(window, "_runtime_controller", None)
+    if runtime_binding is not None and runtime_binding.apply_control_success(key):
+        return
+    if runtime_binding is None and runtime is not None and runtime.apply_control_success(key):
+        return
+    if window._approval_binding.apply_control_success(key):
         return
     if key != "control:shutdown" or not (
         window._bridge_transition_coordinator.acknowledge_shutdown_success()
@@ -79,17 +80,17 @@ def apply_control_success(window: MainWindow, key: str) -> None:
 
 
 def apply_control_failure(window: MainWindow, key: str, message: str) -> None:
-    if key == "control:approval" and window._approval_control_pending:
-        window._approval_control_pending = False
-        window.activity_pane.set_approval_busy(False)
-        if "already resolved" in message.casefold():
-            window.activity_pane.mark_approval_resolved()
-            window.activity_pane.set_approval_feedback(
-                tr("Approval already resolved. Refreshing status…")
-            )
-            window._request_selected_status()
-        else:
-            window.activity_pane.set_approval_feedback(tr("Approval request failed"))
+    runtime_binding = getattr(window, "_runtime_binding", None)
+    runtime = getattr(window, "_runtime_controller", None)
+    if runtime_binding is not None and runtime_binding.apply_control_failure(key, message):
+        return
+    if (
+        runtime_binding is None
+        and runtime is not None
+        and runtime.apply_control_failure(key, message)
+    ):
+        return
+    if window._approval_binding.apply_control_failure(key, message):
         return
     if key != "control:shutdown":
         return
@@ -114,24 +115,4 @@ def apply_control_failure(window: MainWindow, key: str, message: str) -> None:
 
 
 def resolve_approval(window: MainWindow, request_id: object, decision: str) -> None:
-    if (
-        window._closing
-        or window._approval_control_pending
-        or window._runtime_state != "console_started"
-        or window._control_token is None
-        or request_id != window.activity_pane.approval_request_id
-        or isinstance(request_id, bool)
-        or not isinstance(request_id, (int, str))
-        or decision not in {"accept", "acceptForSession", "decline", "cancel"}
-    ):
-        return
-    window._approval_control_pending = True
-    window.activity_pane.set_approval_busy(True)
-    accepted = window._client.post_control_approval(
-        window._control_token,
-        request_id=request_id,
-        decision=cast(ApprovalDecision, decision),
-        key="control:approval",
-    )
-    if not accepted and window._approval_control_pending:
-        window._apply_control_failure("control:approval", tr("Bridge control request failed"))
+    window._approval_binding.resolve(request_id, decision)

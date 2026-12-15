@@ -22,7 +22,7 @@ from .bridge_runtime_observer import advance_bridge_generation, set_tunnel_bridg
 from .i18n import tr
 
 if TYPE_CHECKING:
-    from .main_window import MainWindow
+    from .common.runtime import RuntimeController
 
 _DEFAULT_SHUTDOWN_GRACE_SECONDS = 3.0
 
@@ -30,7 +30,7 @@ _DEFAULT_SHUTDOWN_GRACE_SECONDS = 3.0
 class BridgeLifecycleController:
     def __init__(
         self,
-        window: MainWindow,
+        window: RuntimeController,
         generate_control_token: Callable[[], str],
     ) -> None:
         self._window = window
@@ -143,7 +143,7 @@ class BridgeLifecycleController:
             window._managed_bridge_runtime_config = None
             window._bridge_transition = False
             window._set_runtime_state("launch_failed")
-            window.bottom_status_label.setText(tr("Bridge launch failed"))
+            window._set_bottom_status(tr("Bridge launch failed"))
             window._schedule_managed_bridge_retry()
             return
         if not result.started:
@@ -154,7 +154,7 @@ class BridgeLifecycleController:
             window._managed_bridge_runtime_config = None
             window._bridge_transition = False
             window._set_runtime_state("launch_failed")
-            window.bottom_status_label.setText(tr("Bridge launch failed"))
+            window._set_bottom_status(tr("Bridge launch failed"))
             window._schedule_managed_bridge_retry()
             return
         window._detached_launch_started = True
@@ -200,7 +200,7 @@ class BridgeLifecycleController:
         if not window._launch_in_progress:
             return
         window._set_runtime_state("launching")
-        window.bottom_status_label.setText(tr("Bridge launch timed out; it may still be starting"))
+        window._set_bottom_status(tr("Bridge launch timed out; it may still be starting"))
         window._bridge_runtime_observer.record_launch_observation(
             "bridge.launch.readiness_soft_timeout",
             reason="readiness_timeout",
@@ -253,10 +253,10 @@ class BridgeLifecycleController:
         window._managed_bridge_runtime_config = None
         window._control_token = None
         window._bridge_runtime_observer.reset_loss_count()
-        window.bridge_status_label.setText(tr("Bridge: disconnected"))
-        window.app_server_status_label.setText(tr("App Server: failed"))
+        window._set_bridge_status(tr("Bridge: disconnected"))
+        window._set_app_server_status(tr("App Server: failed"))
         window._set_runtime_state("launch_failed")
-        window.bottom_status_label.setText(tr("Bridge launch failed"))
+        window._set_bottom_status(tr("Bridge launch failed"))
         set_tunnel_bridge_ready(window, False)
         window._sync_tunnel_controls()
         window._schedule_managed_bridge_retry()
@@ -281,10 +281,8 @@ class BridgeLifecycleController:
         window._bridge_managed_retry_coordinator.reset_after_ready()
         window._bridge_transition = False
         window._set_runtime_state("console_started", label=tr("Runtime: started by Console"))
-        account_auth = getattr(window, "_account_auth_controller", None)
-        if account_auth is not None:
-            account_auth.refresh_controls()
-        window.bottom_status_label.setText(tr("Bridge started by Console"))
+        window._refresh_auth_controls()
+        window._set_bottom_status(tr("Bridge started by Console"))
         set_tunnel_bridge_ready(window, True)
         window._begin_usage_sequence()
         window._restore_restarted_tunnel()
@@ -344,14 +342,14 @@ class BridgeLifecycleController:
         window._app_server_ready = False
         window._set_runtime_state(failure_state)
         if failure_state == "port_conflict":
-            window.bottom_status_label.setText(
+            window._set_bottom_status(
                 tr(
                     "Bridge port conflict: {p0}",
                     p0=self._listener_summary(window._last_bridge_listener_observations),
                 )
             )
         else:
-            window.bottom_status_label.setText(
+            window._set_bottom_status(
                 tr("Bridge recovery failed")
                 if failure_state == "recovery_failed"
                 else tr("Bridge stop timed out")
@@ -567,7 +565,7 @@ class BridgeLifecycleController:
         window._bridge_recovery_failure_state = None
         window._stop_termination_requested = True
         window._set_runtime_state("recovering")
-        window.bottom_status_label.setText(tr("Bridge recovery stopping managed process"))
+        window._set_bottom_status(tr("Bridge recovery stopping managed process"))
         self._record_recovery(
             "bridge.recovery.terminate_requested",
             reason="managed_process_unresponsive",
@@ -610,9 +608,7 @@ class BridgeLifecycleController:
         window._bridge_runtime_observer.reset_loss_count()
         window._launch_in_progress = False
         window._tunnel.set_bridge_ready(False)
-        account_auth = getattr(window, "_account_auth_controller", None)
-        if account_auth is not None:
-            account_auth.on_connection_changed(False)
+        window._notify_auth_connection_changed(False)
         window._bridge_transition_coordinator.clear_pending_action()
         if action == "restart":
             resolution = window._codex_resolution
@@ -620,17 +616,17 @@ class BridgeLifecycleController:
                 window._bridge_transition = False
                 window._bridge_transition_coordinator.clear_restart_flag()
                 window._set_runtime_state("launch_failed")
-                window.bottom_status_label.setText(tr("Bridge relaunch failed"))
+                window._set_bottom_status(tr("Bridge relaunch failed"))
                 return
             window._launch_bridge(resolution.path)
             return
         window._bridge_transition_coordinator.clear_restart_flag()
         window._bridge_transition = False
         window._sync_tunnel_controls()
-        window.bridge_status_label.setText(tr("Bridge: disconnected"))
-        window.app_server_status_label.setText(tr("App Server: failed"))
+        window._set_bridge_status(tr("Bridge: disconnected"))
+        window._set_app_server_status(tr("App Server: failed"))
         window._set_runtime_state("stopped")
-        window.bottom_status_label.setText(tr("Bridge stopped"))
+        window._set_bottom_status(tr("Bridge stopped"))
 
     def _fail_launch_preflight(
         self,
@@ -653,11 +649,11 @@ class BridgeLifecycleController:
         state = window._bridge_recovery_failure_state
         window._set_runtime_state(state)
         if reason == "port_not_free":
-            window.bottom_status_label.setText(
+            window._set_bottom_status(
                 tr("Bridge port conflict: {p0}", p0=self._listener_summary(listeners))
             )
         else:
-            window.bottom_status_label.setText(tr("Bridge endpoint observation failed"))
+            window._set_bottom_status(tr("Bridge endpoint observation failed"))
         if window._bridge_managed_retry_coordinator.managed_active:
             window._bridge_managed_retry_coordinator.schedule_retry()
         self._record_recovery(

@@ -28,6 +28,7 @@ from tests.console_main_window_test_support import (
     _application,
     _complete_history_snapshot,
     _config,
+    _history_items,
     _item,
     _thread_item,
     _usage_window,
@@ -154,47 +155,33 @@ def test_native_menu_bar_actions_delegate_to_existing_handlers(
     window.close()
 
 
-def test_settings_compatibility_methods_delegate_to_controller(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_settings_menu_keeps_existing_action_assembly() -> None:
     _application()
     window = _settings_window(_config())
-    calls: list[tuple[str, object]] = []
-    controller = window._settings_controller
-    monkeypatch.setattr(
-        controller, "install_settings_menu", lambda: calls.append(("install", None))
-    )
-    monkeypatch.setattr(controller, "active_config_path", lambda: Path("settings.toml"))
-    monkeypatch.setattr(controller, "open_settings_file", lambda: calls.append(("file", None)))
-    monkeypatch.setattr(controller, "open_settings_folder", lambda: calls.append(("folder", None)))
-    monkeypatch.setattr(
-        controller,
-        "settings_change_names",
-        lambda candidate: calls.append(("changes", candidate)) or ("Port",),
-    )
-    monkeypatch.setattr(controller, "reload_configuration", lambda: calls.append(("reload", None)))
-    monkeypatch.setattr(
-        controller, "apply_pending_configuration", lambda: calls.append(("apply", None))
-    )
-
-    candidate = _config()
     window._install_settings_menu()
-    assert window._active_config_path() == Path("settings.toml")
-    window._open_settings_file()
-    window._open_settings_folder()
-    assert window._settings_change_names(candidate) == ("Port",)
-    window._reload_configuration()
-    window._apply_pending_configuration()
 
-    assert [name for name, _value in calls] == [
-        "install",
-        "file",
-        "folder",
-        "changes",
-        "reload",
-        "apply",
-    ]
-    assert calls[3][1] is candidate
+    assert set(window._settings_actions) == {
+        "Open settings file",
+        "Reload settings",
+        "Open settings folder",
+        "Sign in / Re-sign in",
+        "Sign in with device code",
+        "Control API token…",
+    }
+    assert window._apply_pending_settings_action.text() == (
+        "Restart Console to apply pending settings…"
+    )
+    window.close()
+
+
+def test_main_window_composes_a_dedicated_settings_view_binding() -> None:
+    from codex_bridge.console.settings_view_binding import SettingsViewBinding
+
+    _application()
+    window = _settings_window(_config())
+
+    assert isinstance(window._settings_view_binding, SettingsViewBinding)
+    assert window._settings_view_binding.menu is window.settings_menu
     window.close()
 
 
@@ -335,7 +322,19 @@ def test_apply_pending_settings_requires_confirmation_before_console_exit(
     window = _settings_window(_config())
     window._pending_config = ConsoleConfig(port=8123, allowed_roots=_config().allowed_roots)
     exits: list[bool] = []
-    monkeypatch.setattr(window, "_begin_exit", lambda: exits.append(True))
+    monkeypatch.setattr(
+        main_window_module.sys,
+        "argv",
+        ["console.exe", "--allowed-root", "D:/repo", "--ui-version", "v1"],
+    )
+    detached: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(
+        main_window_module.QProcess,
+        "startDetached",
+        lambda program, arguments: detached.append((program, arguments)) or (True, 1234),
+    )
+    begin_exit = window._runtime_controller._begin_exit
+    monkeypatch.setattr(window._runtime_controller, "_begin_exit", lambda: exits.append(True))
     monkeypatch.setattr(
         main_window_module.QMessageBox,
         "question",
@@ -356,6 +355,13 @@ def test_apply_pending_settings_requires_confirmation_before_console_exit(
 
     assert exits == [True]
     assert window._restart_after_settings_apply
+    assert window._runtime_controller._restart_arguments == (
+        "--allowed-root",
+        "D:/repo",
+        "--ui-version",
+        "v1",
+    )
+    monkeypatch.setattr(window._runtime_controller, "_begin_exit", begin_exit)
     window.close()
 
 
@@ -872,6 +878,63 @@ def test_main_window_keeps_active_style_and_updates_name_on_thread_refresh() -> 
     window.close()
 
 
+def test_thread_list_removal_preserves_selected_session_status_and_history() -> None:
+    _application()
+    client = FakeClient()
+    window = MainWindow(_config(), api_client=client, tray_available=False)
+    client.result(
+        "threads",
+        {
+            "threads": [
+                {
+                    "id": "thread-a",
+                    "name": "Alpha",
+                    "runtime_status": {"type": "active", "active_flags": []},
+                }
+            ]
+        },
+    )
+    assert window._thread_turn_statuses["thread-a"] == "in_progress"
+    window.thread_pane.thread_selected.emit("thread-a")
+    generation = window._selection_generation
+    client.result(
+        f"selection:{generation}:turns",
+        {"turns": [{"id": "turn-a", "status": "in_progress"}]},
+    )
+    client.result(f"selection:{generation}:items", _history_items(2))
+    history_entries = list(window._timeline_entries)
+    requests = list(client.requests)
+    streams = list(client.streams)
+    stopped_streams = client.stopped_streams
+    aborted_groups = list(client.aborted_groups)
+    assert window._selected_thread_id == "thread-a"
+    assert window.selected_status_timer.isActive()
+    assert history_entries
+    assert window._thread_turn_statuses["thread-a"] == "in_progress"
+
+    client.result("threads", {"threads": []})
+
+    assert window._selected_thread_id == "thread-a"
+    assert window._selection_generation == generation
+    assert window.selected_status_timer.isActive()
+    assert window._thread_turn_statuses["thread-a"] == "in_progress"
+    assert window._timeline_entries == history_entries
+    assert client.streams == streams
+    assert client.stopped_streams == stopped_streams
+    assert client.aborted_groups == aborted_groups
+    assert client.requests == requests
+    assert window.thread_pane.thread_count == 0
+
+    client.result("threads", {"threads": [{"id": "thread-a", "name": "Alpha"}]})
+    current = window.thread_pane.list_widget.currentItem()
+    assert current is not None
+    assert current.data(0, Qt.ItemDataRole.UserRole) == "thread-a"
+    assert window._selected_thread_id == "thread-a"
+    assert window._selection_generation == generation
+    assert client.requests == requests
+    window.close()
+
+
 def test_main_window_reads_project_names_on_thread_refresh_only(monkeypatch, tmp_path) -> None:
     _application()
     client = FakeClient()
@@ -1033,10 +1096,15 @@ def test_project_parent_actions_open_folder_terminal_and_only_create_an_unsent_d
     window = MainWindow(_config(), api_client=client, tray_available=False)
     client.result(
         "threads",
-        {"threads": [{"id": "thread-a", "name": "A", "cwd": str(cwd)}]},
+        {
+            "threads": [
+                {"id": "thread-a", "name": "A", "cwd": str(cwd)},
+                {"id": "thread-b", "name": "B", "cwd": str(cwd)},
+            ]
+        },
     )
-    window.select_thread("thread-a")
-    window.composer_widget.set_prompt_text("unsent existing draft")
+    window.thread_pane.thread_selected.emit("thread-a")
+    window.composer_widget.input.setPlainText("unsent existing draft")
     selected_draft_key = window._composer_controller._current_draft_key
     initial_requests = list(client.requests)
     parent = window.thread_pane.list_widget.topLevelItem(0)
@@ -1053,6 +1121,13 @@ def test_project_parent_actions_open_folder_terminal_and_only_create_an_unsent_d
     assert window._composer_controller._drafts[selected_draft_key] == "unsent existing draft"
     assert client.requests == initial_requests
     assert client.json_posts == []
+
+    window.thread_pane.thread_selected.emit("thread-b")
+    window.thread_pane.thread_selected.emit("thread-a")
+    assert window.composer_widget.prompt_text == "unsent existing draft"
+    assert window._composer_controller._drafts[selected_draft_key] == "unsent existing draft"
+    assert client.json_posts == []
+    selection_requests = list(client.requests)
 
     opened: list[str] = []
     monkeypatch.setattr(
@@ -1079,7 +1154,8 @@ def test_project_parent_actions_open_folder_terminal_and_only_create_an_unsent_d
         assert detached[0] == ("wt.exe", ["-d", str(cwd)], str(cwd))
     else:
         assert detached[0][2] == str(cwd)
-    assert client.requests == initial_requests
+    assert client.requests == selection_requests
+    assert client.json_posts == []
     window.close()
 
 

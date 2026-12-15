@@ -2,16 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import Any, Literal
 
 from PySide6.QtCore import QObject, QSettings, Qt
 from PySide6.QtGui import QAction, QActionGroup, QColor, QPalette
 from PySide6.QtWidgets import QApplication, QMenu
 
 from .i18n import tr
-
-if TYPE_CHECKING:
-    from .main_window import MainWindow
 
 AppearanceMode = Literal["System", "Light", "Dark"]
 AppearanceScheme = Literal["light", "dark"]
@@ -222,6 +219,19 @@ def stylesheet_for_theme(theme: AppearanceTheme) -> str:
         QWidget#composerRoot {{
             background-color: {surface}; border-top: 1px solid {border};
         }}
+        QWidget#composerRoot[presentationMode="v2"] {{
+            background-color: {surface}; border: 1px solid {border}; border-radius: 9px;
+        }}
+        QWidget#composerRoot[presentationMode="v2"] QPlainTextEdit#composerInput {{
+            background-color: transparent; border: 0; border-radius: 0; padding: 2px 4px;
+        }}
+        QWidget#composerRoot[presentationMode="v2"] QComboBox {{
+            background-color: {alternate}; border: 1px solid {border}; border-radius: 4px;
+            padding: 3px 6px;
+        }}
+        QWidget#composerRoot[presentationMode="v2"] QPushButton#composerAttachmentAdd {{
+            padding: 0; border-radius: 5px;
+        }}
         QFrame#composerAttachmentChip {{
             background-color: {alternate}; border: 1px solid {border}; border-radius: 4px;
         }}
@@ -311,15 +321,17 @@ class AppearanceController(QObject):
 
     def __init__(
         self,
-        window: MainWindow,
+        window: Any,
         settings: QSettings,
         *,
         system_scheme_getter: Callable[[], object] | None = None,
+        stylesheet_extension: Callable[[AppearanceTheme], str] | None = None,
     ) -> None:
         super().__init__(window)
         self._window = window
         self._settings = settings
         self._system_scheme_getter = system_scheme_getter or self._read_system_scheme
+        self._stylesheet_extension = stylesheet_extension
         stored_mode = settings.value(self.settings_key, "System")
         self.mode: AppearanceMode = stored_mode if stored_mode in self.modes else "System"
         self.theme = self._resolve_theme()
@@ -408,22 +420,42 @@ class AppearanceController(QObject):
         if isinstance(application, QApplication):
             application.setPalette(palette)
         window.setPalette(palette)
-        window.setStyleSheet(stylesheet_for_theme(self.theme))
-        window._usage_presentation.render_usage_status()
-        if window._usage_history_window is not None:
-            window._usage_history_window.apply_appearance(self.theme)
+        stylesheet = stylesheet_for_theme(self.theme)
+        if self._stylesheet_extension is not None:
+            stylesheet += self._stylesheet_extension(self.theme)
+        window.setStyleSheet(stylesheet)
+        usage_presentation = getattr(window, "_usage_presentation", None)
+        if usage_presentation is not None:
+            usage_presentation.render_usage_status()
+        usage_history_window = getattr(window, "_usage_history_window", None)
+        if usage_history_window is not None:
+            usage_history_window.apply_appearance(self.theme)
 
 
 def install_appearance(
-    window: MainWindow,
+    window: Any,
     settings: QSettings | None,
     system_scheme_getter: Callable[[], object] | None,
+    *,
+    stylesheet_extension: Callable[[AppearanceTheme], str] | None = None,
 ) -> None:
     appearance_settings = settings if settings is not None else QSettings("CodexBridge", "Console")
+    resolved_extension = stylesheet_extension
+    shell = getattr(window, "_shell", None)
+    shell_object_name = getattr(shell, "objectName", None)
+    if (
+        resolved_extension is None
+        and callable(shell_object_name)
+        and shell_object_name() == "consoleV2Shell"
+    ):
+        from .v2.appearance import stylesheet_for_v2_theme
+
+        resolved_extension = stylesheet_for_v2_theme
     window._appearance_settings = appearance_settings
     window._appearance_controller = AppearanceController(
         window,
         appearance_settings,
         system_scheme_getter=system_scheme_getter,
+        stylesheet_extension=resolved_extension,
     )
     window._appearance_controller.apply()

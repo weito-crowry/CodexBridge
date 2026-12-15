@@ -3,7 +3,9 @@ from __future__ import annotations
 import pytest
 
 from codex_bridge.console import thread_interactions
+from codex_bridge.console.common.thread_session import ThreadSession
 from codex_bridge.console.main_window import MainWindow
+from codex_bridge.console.selection_read_binding import SelectionReadBinding
 from codex_bridge.console.thread_interactions import ThreadInteractionController
 
 
@@ -100,8 +102,13 @@ class FakeWindow:
         self.bottom_status_label = FakeLabel()
         self._codex_uri_opener = lambda _uri: True
         self._pending_expected_only_for_type_checking = None
-        self._selection_generation = 0
-        self._selected_thread_id: str | None = None
+        self._thread_session = ThreadSession()
+        self._selection_read_binding = SelectionReadBinding(
+            self._client,
+            self._thread_session,
+            bridge_generation=lambda: 0,
+            is_closing=lambda: False,
+        )
         self._history_requests = FakeHistoryRequests()
         self._history_stream = FakeHistoryStream()
         self._history_timeline = FakeHistoryTimeline()
@@ -120,6 +127,22 @@ class FakeWindow:
 
     def _sync_empty_state(self) -> None:
         self.empty_state_syncs += 1
+
+    @property
+    def _selection_generation(self) -> int:
+        return self._thread_session.selection_generation
+
+    @_selection_generation.setter
+    def _selection_generation(self, value: int) -> None:
+        self._thread_session.selection_generation = value
+
+    @property
+    def _selected_thread_id(self) -> str | None:
+        return self._thread_session.selected_thread_id
+
+    @_selected_thread_id.setter
+    def _selected_thread_id(self, value: str | None) -> None:
+        self._thread_session.selected_thread_id = value
 
 
 def make_controller() -> tuple[FakeWindow, ThreadInteractionController]:
@@ -227,6 +250,10 @@ def test_rename_result_and_error_clear_pending_name() -> None:
 
     assert window.thread_pane.updated_names == [("thread/a", "Renamed")]
     assert controller._pending_rename_names == {}
+    assert window.bottom_status_label.text in {
+        "Could not rename thread",
+        "スレッド名を変更できませんでした",
+    }
 
 
 @pytest.mark.parametrize("opener_result", [True, False, RuntimeError("unavailable")])
@@ -347,6 +374,10 @@ def test_copy_error_discards_pending_copy() -> None:
     controller.discard_copy(key)
 
     assert controller._pending_thread_copies == {}
+    assert window.bottom_status_label.text in {
+        "Could not copy thread content",
+        "スレッドの内容をコピーできませんでした",
+    }
 
 
 def test_selection_lifecycle_resets_old_state_and_requests_current_snapshot() -> None:

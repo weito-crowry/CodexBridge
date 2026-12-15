@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 import yaml
 from PySide6.QtCore import QPoint, QPointF, Qt, Signal
 from PySide6.QtGui import (
@@ -10,6 +12,7 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QResizeEvent,
     QTextCharFormat,
     QTextCursor,
     QWheelEvent,
@@ -54,13 +57,21 @@ from .workflow_definition_graph_model import (
 
 
 class _DefinitionGraphView(QGraphicsView):
-    def __init__(self, scene: QGraphicsScene, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        scene: QGraphicsScene,
+        parent: QWidget | None = None,
+        *,
+        auto_fit_on_resize: bool = False,
+    ) -> None:
         super().__init__(scene, parent)
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self._auto_fit_on_resize = auto_fit_on_resize
         self._pan_anchor: QPoint | None = None
         self._zoom = 1.0
+        self._user_adjusted_view = False
 
     @property
     def zoom_level(self) -> float:
@@ -75,6 +86,7 @@ class _DefinitionGraphView(QGraphicsView):
         event.accept()
 
     def zoom_by(self, factor: float) -> None:
+        self._user_adjusted_view = True
         target = min(3.0, max(0.45, self._zoom * factor))
         factor = target / self._zoom
         self._zoom = target
@@ -86,12 +98,23 @@ class _DefinitionGraphView(QGraphicsView):
             rect = self.sceneRect()
         self.resetTransform()
         self._zoom = 1.0
+        self._user_adjusted_view = False
         self.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
         self._zoom = min(3.0, max(0.45, self.transform().m11()))
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if (
+            self._auto_fit_on_resize
+            and not self._user_adjusted_view
+            and not self.scene().itemsBoundingRect().isEmpty()
+        ):
+            self.fit_graph()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.MiddleButton:
             self._pan_anchor = event.position().toPoint()
+            self._user_adjusted_view = True
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
@@ -126,7 +149,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
     refresh_requested = Signal()
     yaml_fallback_requested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        presentation_mode: Literal["v1", "v2"] = "v1",
+    ) -> None:
         super().__init__(parent)
         self.model: WorkflowDefinitionGraph | None = None
         self._scene_text_items: list[QGraphicsTextItem] = []
@@ -139,6 +167,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_property_row = -1
         self._selected_case_index: int | None = None
         self._restoring_selection = False
+        self.edit_controls_panel: QWidget | None = None
 
         root = QVBoxLayout(self)
         toolbar = QHBoxLayout()
@@ -150,10 +179,17 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.open_child_scope_button.clicked.connect(self._open_selected_child_scope)
         self.refresh_button = QPushButton(tr("Refresh graph"), self)
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
+        self.node_details_toggle_button = QPushButton(tr("Show node details"), self)
+        self.node_details_toggle_button.setObjectName("workflowDefinitionNodeDetailsToggle")
+        self.node_details_toggle_button.setCheckable(True)
+        self.node_details_toggle_button.setAccessibleName(tr("Show node details"))
+        self.node_details_toggle_button.toggled.connect(self.set_node_details_expanded)
+        self.node_details_toggle_button.hide()
         toolbar.addWidget(self.scope_up_button)
         toolbar.addWidget(self.scope_label, 1)
         toolbar.addWidget(self.open_child_scope_button)
         toolbar.addWidget(self.refresh_button)
+        toolbar.addWidget(self.node_details_toggle_button)
         root.addLayout(toolbar)
 
         structure_toolbar = QHBoxLayout()
@@ -175,8 +211,6 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.move_node_down_button,
         ):
             structure_toolbar.addWidget(button)
-        root.addLayout(structure_toolbar)
-
         continuation_toolbar = QHBoxLayout()
         self.continuation_combo = QComboBox(self)
         self.continuation_combo.setMinimumContentsLength(18)
@@ -188,7 +222,16 @@ class WorkflowDefinitionGraphWidget(QWidget):
         continuation_toolbar.addWidget(QLabel(tr("Then"), self))
         continuation_toolbar.addWidget(self.continuation_combo, 1)
         continuation_toolbar.addWidget(self.apply_continuation_button)
-        root.addLayout(continuation_toolbar)
+        if presentation_mode == "v2":
+            self.edit_controls_panel = QWidget(self)
+            edit_controls_layout = QVBoxLayout(self.edit_controls_panel)
+            edit_controls_layout.setContentsMargins(0, 0, 0, 0)
+            edit_controls_layout.addLayout(structure_toolbar)
+            edit_controls_layout.addLayout(continuation_toolbar)
+            root.addWidget(self.edit_controls_panel)
+        else:
+            root.addLayout(structure_toolbar)
+            root.addLayout(continuation_toolbar)
 
         self.status_label = QLabel(tr("Graph view is ready"), self)
         self.status_label.setWordWrap(True)
@@ -196,8 +239,15 @@ class WorkflowDefinitionGraphWidget(QWidget):
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.graph_scene = QGraphicsScene(self)
-        self.graph_view = _DefinitionGraphView(self.graph_scene, self.splitter)
-        self.graph_view.setMinimumSize(300, 240)
+        self.graph_view = _DefinitionGraphView(
+            self.graph_scene,
+            self.splitter,
+            auto_fit_on_resize=presentation_mode == "v2",
+        )
+        if presentation_mode == "v2":
+            self.graph_view.setMinimumSize(180, 100)
+        else:
+            self.graph_view.setMinimumSize(300, 240)
         self.graph_scene.selectionChanged.connect(self._selection_changed)
         self.splitter.addWidget(self.graph_view)
 
@@ -246,12 +296,34 @@ class WorkflowDefinitionGraphWidget(QWidget):
         property_buttons.addWidget(self.discard_fragment_button)
         property_buttons.addWidget(self.yaml_fallback_button)
         property_layout.addLayout(property_buttons)
+        self.properties_panel = properties
         self.splitter.addWidget(properties)
         self.splitter.setStretchFactor(0, 3)
         self.splitter.setStretchFactor(1, 2)
         root.addWidget(self.splitter, 1)
         self.property_editor.textChanged.connect(self._property_editor_changed)
         self._update_property_controls()
+
+    def set_v2_presentation(self, enabled: bool) -> None:
+        """Keep the graph dominant in V2 while retaining its existing inspector."""
+        self.node_details_toggle_button.setVisible(enabled)
+        self.node_details_toggle_button.setChecked(False)
+        self.set_node_details_expanded(False)
+        if self.edit_controls_panel is not None:
+            self.edit_controls_panel.setVisible(not enabled)
+
+    def set_edit_controls_expanded(self, expanded: bool) -> None:
+        if self.edit_controls_panel is not None:
+            self.edit_controls_panel.setVisible(expanded)
+
+    def set_node_details_expanded(self, expanded: bool) -> None:
+        self.properties_panel.setVisible(expanded)
+        label = tr("Hide node details") if expanded else tr("Show node details")
+        self.node_details_toggle_button.setText(label)
+        self.node_details_toggle_button.setAccessibleName(label)
+        if expanded:
+            available = max(600, self.splitter.width())
+            self.splitter.setSizes([round(available * 0.68), round(available * 0.32)])
 
     def set_source(self, source_yaml: str) -> bool:
         if self.has_unapplied_property_fragment:

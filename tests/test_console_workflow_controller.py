@@ -8,7 +8,9 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
-from codex_bridge.console.workflow_controller import WorkflowManagementController
+from codex_bridge.console.workflow_management_v1_adapter import (
+    WorkflowManagementV1Adapter as WorkflowManagementController,
+)
 
 
 class Signal:
@@ -645,6 +647,46 @@ def test_workflow_controller_only_falls_back_for_explicit_unknown_projection_que
     controller.shutdown()
 
 
+def test_v1_readiness_change_clears_graph_and_renegotiates_schema2(
+    managed_controller: ControllerFactory,
+) -> None:
+    window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-one"))
+    client.succeed(client.calls[-1], 200, _detail("workflow-one"))
+    controller.dialog.result_tabs.setCurrentIndex(1)
+
+    schema2_tasks = client.calls[-1]
+    assert schema2_tasks[0] == "tasks"
+    assert client.projection_versions[schema2_tasks[1]] == 2
+    client.fail(schema2_tasks, 400, "invalid_query")
+    schema1_tasks = client.calls[-1]
+    assert client.projection_versions[schema1_tasks[1]] == 1
+    client.succeed(schema1_tasks, 200, _graph_snapshot())
+    schema1_events = client.calls[-1]
+    assert schema1_events[0] == "task_events"
+    client.succeed(schema1_events, 200, _graph_events())
+    assert controller.dialog.graph_widget.snapshot_identity is not None
+
+    window._ready = False
+    controller.notify_readiness_changed()
+
+    assert controller.dialog.graph_widget.snapshot_identity is None
+    assert controller.snapshot.graph_projection_version == 2
+    assert client.calls[-1][0] != "list"
+
+    window._ready = True
+    window._control_token = "token-two"
+    controller.notify_readiness_changed()
+    refreshed_list = client.calls[-1]
+    assert refreshed_list[0] == "list"
+    assert refreshed_list[2] == "token-two"
+    client.succeed(refreshed_list, 200, _list_payload("workflow-one"))
+    refreshed_tasks = client.calls[-1]
+    assert refreshed_tasks[0] == "tasks"
+    assert client.projection_versions[refreshed_tasks[1]] == 2
+    controller.shutdown()
+
+
 @pytest.mark.parametrize(
     ("status", "code"),
     [(403, "forbidden"), (0, "timeout")],
@@ -1274,6 +1316,46 @@ def test_workflow_controller_suppresses_overlapping_poll_and_retries_same_start_
     assert client.calls[-1][0] == "list"
     client.succeed(client.calls[-1], 200, _list_payload("workflow-new"))
     assert controller.dialog.selected_workflow_id == "workflow-new"
+    assert client.calls[-1][0] == "detail"
+    controller.shutdown()
+
+
+def test_workflow_controller_deactivation_keeps_start_response_for_reactivation(
+    managed_controller: ControllerFactory,
+    tmp_path: Path,
+) -> None:
+    _window, client, controller = managed_controller()
+    initial_list = client.calls[-1]
+    controller.deactivate()
+    assert initial_list[1] in client.aborted
+    assert not controller.timer.isActive()
+
+    controller.activate()
+    reactivated_list = client.calls[-1]
+    assert reactivated_list[0] == "list"
+    client.succeed(reactivated_list, 200, _list_payload())
+    controller.dialog.start_button.click()
+    start_dialog = controller._active_start_dialog
+    assert start_dialog is not None
+    yaml_file = tmp_path / "workflow.yaml"
+    yaml_file.write_bytes(b"name: hidden-start\n")
+    start_dialog.yaml_path_edit.setText(str(yaml_file))
+    start_dialog.workspace_path_edit.setText(str(tmp_path))
+    start_dialog.submit_button.click()
+    start_request = client.calls[-1]
+    assert start_request[0] == "start"
+
+    controller.deactivate()
+    assert start_request[1] not in client.aborted
+    calls_before_response = len(client.calls)
+    client.succeed(start_request, 202, {"workflow_id": "workflow-hidden", "status": "queued"})
+    assert controller._pending_selected_workflow_id == "workflow-hidden"
+    assert len(client.calls) == calls_before_response
+
+    controller.activate()
+    assert client.calls[-1][0] == "list"
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-hidden"))
+    assert controller.dialog.selected_workflow_id == "workflow-hidden"
     assert client.calls[-1][0] == "detail"
     controller.shutdown()
 

@@ -96,13 +96,13 @@ def test_global_live_notifications_deduplicate_and_retries_back_off_until_connec
 
     for attempt in range(7):
         window._apply_global_stream_state(window._global_stream_generation, "disconnected")
-        assert window._global_stream_retry_timer.interval() == min(1_000 * (2**attempt), 30_000)
+        assert window._global_stream_retry_timer.interval() == min(1_500 * (2**attempt), 30_000)
         window._retry_global_stream()
     assert len(client.global_streams) == 8
     window._apply_global_stream_state(window._global_stream_generation, "connected")
     assert window._global_stream_retries == 0
     window._apply_global_stream_state(window._global_stream_generation, "disconnected")
-    assert window._global_stream_retry_timer.interval() == 1_000
+    assert window._global_stream_retry_timer.interval() == 1_500
     window._begin_exit()
     window._retry_global_stream()
     assert len(client.global_streams) == 8

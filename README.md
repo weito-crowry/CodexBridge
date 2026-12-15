@@ -685,6 +685,31 @@ MCP client instead.
 
 The local UI API stays bound to `127.0.0.1` and is never exposed through the MCP tunnel.
 
+### Console view selection and recovery
+
+The Windows package starts the V2 Console when `console/ui_version` has no saved value. A valid
+saved `v1` or `v2` choice remains in effect after an update; an invalid saved value falls back to
+V1.
+
+Use `CodexBridge.exe --ui-version v1` to start V1 for one launch when the V2 view cannot be used.
+The `--ui-version` command-line option overrides the saved choice for that launch and does not
+change the setting. To change the saved choice, open **Settings > Screen version**, select the other
+view, and confirm the restart. The changed version is saved for later launches, and the restart
+removes an earlier one-launch `--ui-version` override.
+
+V1 remains a supported fallback for existing users and V2 view recovery. Shared runtime and
+configuration fixes continue to apply to both views; V2-specific interface work does not promise
+full feature parity in V1.
+
+Changing the view restarts the Console and follows its existing shutdown contract. Exit stops only
+Bridge and tunnel processes started by that Console session through their existing shutdown paths;
+external processes remain external. A view switch does not guarantee an interruption-free transition
+for a Console-managed runtime. If a defect affects shared runtime or configuration behavior, restore
+the previous known-good Windows package; selecting V1 only changes the view.
+
+See the [UI8 V2 default acceptance record](docs/ui8-v2-default-acceptance.md) for the Windows
+verification evidence and current limitations.
+
 ## Windows packaged app
 
 A Windows build can be produced with:

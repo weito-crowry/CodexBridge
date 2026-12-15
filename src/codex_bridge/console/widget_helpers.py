@@ -5,11 +5,8 @@ from collections.abc import Callable
 from PySide6.QtCore import QSize, QTimer
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
+from .common.safe_text import _safe_text as _safe_text
 from .i18n import tr
-
-
-def _safe_text(value: object, limit: int | None = 16_384) -> str:
-    return value[:limit] if isinstance(value, str) else ""
 
 
 def copy_to_clipboard(text: str) -> bool:

@@ -8,7 +8,10 @@ from PySide6.QtGui import QFont, QPalette
 
 from codex_bridge.console.usage import CodexUsage
 from codex_bridge.console.usage_history import UsageHistorySample
-from codex_bridge.console.usage_presentation import UsagePresentationController
+from codex_bridge.console.usage_presentation import (
+    UsagePresentationController,
+    UsagePresentationPorts,
+)
 
 
 class FakeFont:
@@ -87,12 +90,40 @@ class FakeWindow:
         self._usage_history_path = Path("usage-history.sqlite3")
         self._usage_history_window = history_window
 
+    def render_usage(self, display: object) -> None:
+        self.usage_status_label.setText(display.status_text)
+        self.usage_status_label.setToolTip(display.tooltip)
+        self.usage_detail_label.setText(display.detail)
+        level = display.level
+        font = self.usage_status_label.font()
+        font.setBold(level != "normal")
+        weight = {
+            "normal": QFont.Weight.Normal,
+            "warning": QFont.Weight.DemiBold,
+            "error": QFont.Weight.Bold,
+        }[level]
+        font.setWeight(weight)
+        self.usage_status_label.setFont(font)
+        palette = self.usage_status_label.palette()
+        role = {
+            "normal": QPalette.ColorRole.Text,
+            "warning": QPalette.ColorRole.Link,
+            "error": QPalette.ColorRole.BrightText,
+        }[level]
+        palette.setColor(QPalette.ColorRole.WindowText, palette.color(role))
+        self.usage_status_label.setPalette(palette)
+
 
 def _controller(
     history_window: FakeHistoryWindow | None = None,
 ) -> tuple[UsagePresentationController, FakeWindow]:
     window = FakeWindow(history_window)
-    return UsagePresentationController(window), window  # type: ignore[arg-type]
+    ports = UsagePresentationPorts(
+        render=window.render_usage,
+        history_database_path=lambda: window._usage_history_path,
+        history_window=lambda: window._usage_history_window,
+    )
+    return UsagePresentationController(ports), window
 
 
 def _usage_payload(*, five_hour_used: int = 28, weekly_used: int = 82) -> dict[str, object]:

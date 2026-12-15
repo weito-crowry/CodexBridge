@@ -115,6 +115,7 @@ def isolate_fake_client_main_window_processes(monkeypatch: pytest.MonkeyPatch) -
     """Keep FakeClient MainWindow tests from starting host executables by default."""
 
     from codex_bridge.console import main_window as main_window_module
+    from codex_bridge.console.common import runtime as runtime_module
     from tests.console_main_window_test_support import (
         FakeClient,
         FakeCodexProbe,
@@ -124,8 +125,8 @@ def isolate_fake_client_main_window_processes(monkeypatch: pytest.MonkeyPatch) -
     )
 
     original_init = main_window_module.MainWindow.__init__
-    real_tunnel_supervisor = main_window_module.TunnelSupervisor
-    real_tunnel_enumerator = main_window_module.enumerate_tunnel_candidates
+    real_tunnel_supervisor = runtime_module.TunnelSupervisor
+    real_tunnel_enumerator = runtime_module.enumerate_tunnel
 
     @wraps(original_init)
     def isolated_init(self: Any, config: Any, parent: Any = None, *args: Any, **kwargs: Any):
@@ -134,8 +135,8 @@ def isolate_fake_client_main_window_processes(monkeypatch: pytest.MonkeyPatch) -
             kwargs.setdefault("codex_update_probe", FakeCodexUpdateProbe())
             kwargs.setdefault("runtime_launcher", FakeLauncher())
             if (
-                main_window_module.TunnelSupervisor is real_tunnel_supervisor
-                and main_window_module.enumerate_tunnel_candidates is real_tunnel_enumerator
+                runtime_module.TunnelSupervisor is real_tunnel_supervisor
+                and runtime_module.enumerate_tunnel is real_tunnel_enumerator
             ):
                 kwargs.setdefault("tunnel_supervisor", StableTunnel())
         return original_init(self, config, parent, *args, **kwargs)

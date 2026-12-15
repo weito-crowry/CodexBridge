@@ -1,18 +1,17 @@
 from __future__ import annotations
 
-import os
 import sys
-from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from secrets import token_urlsafe
 from time import monotonic, time
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from PySide6.QtCore import QTimer
 
-from PySide6.QtCore import QProcess, QSettings, QTimer
+from PySide6.QtCore import QProcess as QProcess
+from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
@@ -38,9 +37,22 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtWidgets import QMessageBox as QMessageBox
 
-from ..tunnel_profile import generate_tunnel_profile
-from .account_auth_controller import AccountAuthController
+from . import main_window_runtime_binding as runtime_callbacks
+from . import main_window_usage_access as usage_access
+from . import main_window_view_callbacks as view_callbacks
+from .account_auth_controller import (
+    AccountAuthClientPort as AccountAuthClientPort,
+)
+from .account_auth_controller import (
+    AccountAuthController,
+    AccountAuthPresentation,
+)
+from .account_auth_controller import (
+    AccountAuthPorts as AccountAuthPorts,
+)
+from .account_auth_widget import AccountAuthPanel
 from .api_client import ApiClient
+from .api_error_presentation import format_api_error as format_api_error
 from .api_result_dispatcher import ApiResultDispatcher
 from .appearance import AppearanceController, install_appearance
 from .bridge_lifecycle_actions import BridgeLifecycleController
@@ -53,33 +65,87 @@ from .bridge_process_recovery import (
 from .bridge_readiness import BridgeReadinessCoordinator
 from .bridge_runtime_observer import BridgeRuntimeObserver
 from .bridge_stop_confirmation import BridgeStopConfirmationCoordinator
-from .bridge_transition import BridgeTransitionContext, BridgeTransitionCoordinator
-from .bulk_thread_naming import BulkThreadNamingController
+from .bridge_transition import BridgeTransitionCoordinator
+from .bulk_thread_naming import (
+    BulkThreadNamingController,
+)
+from .bulk_thread_naming import (
+    BulkThreadNamingPorts as BulkThreadNamingPorts,
+)
 from .codex_links import open_codex_uri
 from .codex_probe_controller import CodexProbeController
 from .codex_resolver import (
     CodexResolution,
-    CodexResolutionError,
     CodexVersionProbe,
-    enumerate_candidates,
 )
-from .codex_update_controller import CodexUpdateController
+from .codex_update_controller import (
+    CodexUpdateController,
+)
+from .codex_update_controller import (
+    CodexUpdatePorts as CodexUpdatePorts,
+)
+from .codex_update_controller import (
+    CodexUpdatePresentation as CodexUpdatePresentation,
+)
+from .codex_updates import CodexUpdateInfo as CodexUpdateInfo
 from .codex_updates import CodexUpdateProbe
-from .composer_controller import create_composer_controller
+from .common.activity_state import ActivityState
+from .common.approval_binding import ApprovalControlBinding
+from .common.approval_controller import ApprovalContext, ApprovalController
+from .common.runtime import (
+    RuntimeController,
+    RuntimeControllerAlias,
+    RuntimeSessionAlias,
+    RuntimeTimerAlias,
+    can_display_control_token,
+)
+from .common.runtime import (
+    RuntimeExitCallbacks as RuntimeExitCallbacks,
+)
+from .common.runtime import (
+    RuntimeViewCallbacks as RuntimeViewCallbacks,
+)
+from .common.runtime_binding import (
+    RuntimeBinding,
+)
+from .common.runtime_binding import (
+    bind_runtime_services as bind_runtime_services,
+)
+from .common.thread_list_activity import (
+    ThreadListActivityCoordinator,
+)
+from .common.thread_list_activity import (
+    ThreadListProjection as ThreadListProjection,
+)
+from .common.thread_session import ThreadSession
+from .common.ui_version import UIVersion
+from .composer_adapter import create_composer_view_adapter as create_composer_view_adapter
 from .config import ConsoleConfig
 from .control_token_dialog import ControlTokenDialog
 from .diagnostics import DiagnosticsReader
-from .diagnostics_panel import DiagnosticsPanelController
-from .external_running_threads import ExternalThreadMonitor
+from .diagnostics_panel import (
+    DiagnosticsPanelController,
+)
+from .diagnostics_panel import (
+    DiagnosticsPanelPorts as DiagnosticsPanelPorts,
+)
+from .diagnostics_panel import (
+    DiagnosticsTimerPort as DiagnosticsTimerPort,
+)
+from .diagnostics_panel import (
+    QtDiagnosticsPanelView as QtDiagnosticsPanelView,
+)
+from .external_running_threads import ExternalThreadMonitor as ExternalThreadMonitor
 from .history_requests import (
     HistoryRequestContext,
     HistoryRequestCoordinator,
 )
+from .history_results import SelectionResultController
 from .history_stream import (
     HistoryStreamContext,
     HistoryStreamCoordinator,
 )
-from .history_timeline import ACTIVE_TURN_STATES, HistoryTimelineState
+from .history_timeline import HistoryTimelineState
 from .i18n import initialize_language, tr
 from .main_window_control_events import (
     apply_control_failure,
@@ -88,38 +154,88 @@ from .main_window_control_events import (
     connect_runtime,
     resolve_approval,
 )
+from .main_window_feature_binding import (
+    bind_v1_diagnostics_panel,
+    bind_v1_settings_features,
+    bind_v1_usage_services,
+    bind_v1_usage_view,
+    bind_v1_workflow_and_update,
+)
+from .main_window_history_binding import (
+    bind_v1_history_pipeline,
+    bind_v1_selection_state,
+    bind_v1_thread_services,
+)
 from .main_window_layout import build_main_window_ui
-from .notification_controller import NotificationController, NotificationSettingsDialog
-from .project_folder_actions import ProjectFolderActionsController
+from .notification_controller import NotificationController
+from .project_folder_actions import (
+    ProjectFolderActionsController,
+    open_project_folder_location,
+    open_project_terminal_location,
+)
+from .project_folder_actions import (
+    ProjectFolderActionsPorts as ProjectFolderActionsPorts,
+)
 from .project_names import read_local_project_names
-from .runtime_launcher import BridgeRuntimeLauncher
-from .runtime_ui import _RUNTIME_LABELS, RuntimeUiPresenter
-from .settings_actions import SettingsActionController
+from .runtime_ui import RuntimeUiPresenter
+from .runtime_ui import runtime_state_display as runtime_state_display
+from .selection_read_binding import SelectionReadBinding
+from .settings_actions import SettingsActionController, SettingsActionState
+from .settings_view_binding import AccountAuthView as AccountAuthView
+from .settings_view_binding import SettingsViewBinding
 from .thread_interactions import ThreadInteractionController
 from .thread_state_observations import (
-    classify_activity_thread_status,
+    classify_activity_thread_status as classify_activity_thread_status,
 )
 from .thread_state_observations import (
     observe_runtime_thread_status as _runtime_thread_status_observation,
 )
 from .timer_bootstrap import build_console_timers
-from .tray_controller import TrayController
-from .tunnel_resolver import TunnelResolutionError
-from .tunnel_resolver import enumerate_candidates as enumerate_tunnel_candidates
-from .tunnel_supervisor import TunnelSupervisor, tunnel_state_label
-from .usage import (
-    CodexUsage,
-    CodexUsageSnapshot,
+from .tray_controller import (
+    TrayController,
+    TrayState,
 )
+from .tray_controller import (
+    TrayControllerPorts as TrayControllerPorts,
+)
+from .tunnel_supervisor import TunnelSupervisor, tunnel_state_label
 from .usage_history import (
     default_usage_history_path,
     record_usage_sample,
 )
 from .usage_history_window import UsageHistoryWindow
-from .usage_presentation import UsagePresentationController
-from .usage_requests import UsageRequestCoordinator
+from .usage_presentation import (
+    UsageHistoryWindowPort as UsageHistoryWindowPort,
+)
+from .usage_presentation import (
+    UsagePresentation as UsagePresentation,
+)
+from .usage_presentation import (
+    UsagePresentationController,
+)
+from .usage_presentation import (
+    UsagePresentationPorts as UsagePresentationPorts,
+)
+from .usage_requests import (
+    UsageRequestCoordinator,
+)
+from .usage_requests import (
+    UsageRequestPorts as UsageRequestPorts,
+)
+from .usage_requests import (
+    UsageTimerPort as UsageTimerPort,
+)
 from .usage_shortcut_label import UsageShortcutLabel
-from .usage_snapshots import UsageSnapshotStore
+from .usage_snapshots import (
+    UsageSnapshotPorts as UsageSnapshotPorts,
+)
+from .usage_snapshots import (
+    UsageSnapshotStore,
+)
+from .usage_snapshots import (
+    UsageSnapshotTimerPort as UsageSnapshotTimerPort,
+)
+from .usage_view_binding import UsagePresentationViewBinding
 from .widgets import (
     ActivityPane,
     HistoryPane,
@@ -127,7 +243,7 @@ from .widgets import (
     TimelineEntry,
     copy_to_clipboard,
 )
-from .workflow_controller import WorkflowManagementController
+from .workflow_management_v1_adapter import WorkflowManagementV1Adapter
 
 _EXIT_TIMEOUT_SECONDS = 12.0
 
@@ -135,22 +251,25 @@ _EXIT_TIMEOUT_SECONDS = 12.0
 class MainWindow(QMainWindow):
     """Read-only desktop view over the existing localhost UI API."""
 
-    health_timer: QTimer
-    thread_timer: QTimer
-    external_thread_timer: QTimer
-    selected_status_timer: QTimer
-    _history_refresh_timer: QTimer
-    readiness_timer: QTimer
-    bridge_start_retry_timer: QTimer
-    usage_initial_timer: QTimer
-    usage_retry_timer: QTimer
-    usage_poll_timer: QTimer
-    turn_usage_snapshot_timer: QTimer
-    codex_update_auto_timer: QTimer
-    stop_confirmation_timer: QTimer
-    diagnostics_timer: QTimer
-    exit_timer: QTimer
-    signal_timer: QTimer
+    health_timer = RuntimeTimerAlias[QTimer]("health_timer")
+    thread_timer = RuntimeTimerAlias[QTimer]("thread_timer")
+    external_thread_timer = RuntimeTimerAlias[QTimer]("external_thread_timer")
+    selected_status_timer = RuntimeTimerAlias[QTimer]("selected_status_timer")
+    _history_refresh_timer = RuntimeTimerAlias[QTimer]("history_refresh_timer")
+    readiness_timer = RuntimeTimerAlias[QTimer]("readiness_timer")
+    bridge_start_retry_timer = RuntimeTimerAlias[QTimer]("bridge_start_retry_timer")
+    usage_initial_timer = RuntimeTimerAlias[QTimer]("usage_initial_timer")
+    usage_retry_timer = RuntimeTimerAlias[QTimer]("usage_retry_timer")
+    usage_poll_timer = RuntimeTimerAlias[QTimer]("usage_poll_timer")
+    turn_usage_snapshot_timer = RuntimeTimerAlias[QTimer]("turn_usage_snapshot_timer")
+    codex_update_auto_timer = RuntimeTimerAlias[QTimer]("codex_update_auto_timer")
+    stop_confirmation_timer = RuntimeTimerAlias[QTimer]("stop_confirmation_timer")
+    diagnostics_timer = RuntimeTimerAlias[QTimer]("diagnostics_timer")
+    exit_timer = RuntimeTimerAlias[QTimer]("exit_timer")
+    signal_timer = RuntimeTimerAlias[QTimer]("signal_timer")
+    _global_stream_retry_timer = RuntimeTimerAlias[QTimer]("global_stream_retry_timer")
+    _history_stream_retry_timer = RuntimeTimerAlias[QTimer]("selected_stream_retry_timer")
+    _thread_session: ThreadSession
 
     bridge_status_label: QLabel
     app_server_status_label: QLabel
@@ -193,21 +312,121 @@ class MainWindow(QMainWindow):
     status_refresh_button: QPushButton
     status_close_button: QPushButton
     account_auth_status_label: QLabel
+    account_auth_panel: AccountAuthPanel
     account_auth_login_button: QPushButton
     account_auth_device_button: QPushButton
     account_auth_cancel_button: QPushButton
     account_auth_refresh_button: QPushButton
     status_dialog: QDialog
     _appearance_menu: QMenu
-    _settings_actions: dict[str, QAction]
-    _apply_pending_settings_action: QAction
     _appearance_actions: dict[str, QAction]
     _appearance_controller: AppearanceController
     _appearance_settings: QSettings
-    _workflow_management_controller: WorkflowManagementController
+    _workflow_management_controller: WorkflowManagementV1Adapter
     _settings_controller: SettingsActionController
+    _settings_action_state: SettingsActionState
+    _settings_view_binding: SettingsViewBinding
     _account_auth_controller: AccountAuthController
-    _bridge_lifecycle_controller: BridgeLifecycleController
+    _notification_controller: NotificationController
+    _diagnostics_panel: DiagnosticsPanelController
+    _codex_update_controller: CodexUpdateController
+    _runtime_binding: RuntimeBinding
+    _runtime_ui: RuntimeUiPresenter
+    _tray_controller: TrayController
+    _usage_presentation: UsagePresentationController
+    _usage_snapshot_store: UsageSnapshotStore
+    _usage_requests: UsageRequestCoordinator
+    _usage_view_binding: UsagePresentationViewBinding
+    _selection_read_binding: SelectionReadBinding
+    _history_timeline: HistoryTimelineState
+    _activity_state: ActivityState
+    _approval_controller: ApprovalController
+    _approval_binding: ApprovalControlBinding
+    _external_running_threads: dict[str, dict[str, object]]
+    _external_thread_monitor: Any | None
+    _thread_list_activity: ThreadListActivityCoordinator
+    _thread_interactions: ThreadInteractionController
+    _api_result_dispatcher: ApiResultDispatcher
+    _bulk_thread_naming: BulkThreadNamingController
+    _history_requests: HistoryRequestCoordinator
+    _history_stream: HistoryStreamCoordinator
+    _selection_result_controller: SelectionResultController
+    _composer_adapter: Any
+    _composer_controller: Any
+    _bridge_lifecycle_controller = RuntimeControllerAlias[BridgeLifecycleController](
+        "_bridge_lifecycle_controller"
+    )
+    _bridge_runtime_observer = RuntimeControllerAlias[BridgeRuntimeObserver](
+        "_bridge_runtime_observer"
+    )
+    _bridge_managed_retry_coordinator = RuntimeControllerAlias[BridgeManagedRetryCoordinator](
+        "_bridge_managed_retry_coordinator"
+    )
+    _bridge_stop_confirmation = RuntimeControllerAlias[BridgeStopConfirmationCoordinator](
+        "_bridge_stop_confirmation"
+    )
+    _bridge_transition_coordinator = RuntimeControllerAlias[BridgeTransitionCoordinator](
+        "_bridge_transition_coordinator"
+    )
+    _bridge_readiness = RuntimeControllerAlias[BridgeReadinessCoordinator]("_bridge_readiness")
+    _codex_probe_controller = RuntimeControllerAlias[CodexProbeController](
+        "_codex_probe_controller"
+    )
+    _runtime_controller: RuntimeController
+    _config = RuntimeSessionAlias[ConsoleConfig]("_config")
+    _restart_after_settings_apply = RuntimeSessionAlias[bool]("_restart_after_settings_apply")
+    _tunnel_resolution_error = RuntimeSessionAlias[str | None]("_tunnel_resolution_error")
+    _tunnel_resolution_status = RuntimeSessionAlias[str]("_tunnel_resolution_status")
+    _tunnel_profile_status = RuntimeSessionAlias[str]("_tunnel_profile_status")
+    _tunnel_profile_skip_reason = RuntimeSessionAlias[str]("_tunnel_profile_skip_reason")
+    _bridge_generation = RuntimeSessionAlias[int]("_bridge_generation")
+    _managed_tunnel_profile = RuntimeSessionAlias[Any]("_managed_tunnel_profile")
+    _managed_tunnel_profile_attempted_generation = RuntimeSessionAlias[int | None](
+        "_managed_tunnel_profile_attempted_generation"
+    )
+    _closing = RuntimeSessionAlias[bool]("_closing")
+    _exit_finished = RuntimeSessionAlias[bool]("_exit_finished")
+    _runtime_state = RuntimeSessionAlias[str]("_runtime_state")
+    _codex_resolution = RuntimeSessionAlias[CodexResolution | None]("_codex_resolution")
+    _bridge_seen_ready = RuntimeSessionAlias[bool]("_bridge_seen_ready")
+    _health_observed = RuntimeSessionAlias[bool]("_health_observed")
+    _status_observed = RuntimeSessionAlias[bool]("_status_observed")
+    _health_ok = RuntimeSessionAlias[bool]("_health_ok")
+    _bridge_ready = RuntimeSessionAlias[bool]("_bridge_ready")
+    _app_server_ready = RuntimeSessionAlias[bool]("_app_server_ready")
+    _launch_in_progress = RuntimeSessionAlias[bool]("_launch_in_progress")
+    _detached_launch_started = RuntimeSessionAlias[bool]("_detached_launch_started")
+    _detached_pid = RuntimeSessionAlias[int | None]("_detached_pid")
+    _detached_process_creation_time_100ns = RuntimeSessionAlias[int | None](
+        "_detached_process_creation_time_100ns"
+    )
+    _managed_bridge_identity = RuntimeSessionAlias[ManagedBridgeIdentity | None](
+        "_managed_bridge_identity"
+    )
+    _managed_bridge_runtime_config = RuntimeSessionAlias[BridgeRuntimeConfig | None](
+        "_managed_bridge_runtime_config"
+    )
+    _bridge_lifecycle_state = RuntimeSessionAlias[str | None]("_bridge_lifecycle_state")
+    _last_bridge_listener_observations = RuntimeSessionAlias[
+        tuple[EndpointListenerObservation, ...]
+    ]("_last_bridge_listener_observations")
+    _stop_termination_requested = RuntimeSessionAlias[bool]("_stop_termination_requested")
+    _bridge_recovery_failure_state = RuntimeSessionAlias[str | None](
+        "_bridge_recovery_failure_state"
+    )
+    _control_token = RuntimeSessionAlias[str | None]("_control_token")
+    _launch_generation = RuntimeSessionAlias[int]("_launch_generation")
+    _bridge_transition = RuntimeSessionAlias[bool]("_bridge_transition")
+    _stop_outcome_uncertain = RuntimeSessionAlias[bool]("_stop_outcome_uncertain")
+    _exit_shutdown_pending = RuntimeSessionAlias[bool]("_exit_shutdown_pending")
+    _exit_deadline = RuntimeSessionAlias[float]("_exit_deadline")
+    _sigint_requested = RuntimeSessionAlias[bool]("_sigint_requested")
+    _tunnel_state = RuntimeSessionAlias[str]("_tunnel_state")
+    _client = RuntimeControllerAlias[ApiClient]("api_client")
+    _codex_probe = RuntimeControllerAlias[Any]("_codex_probe")
+    _launcher = RuntimeControllerAlias[Any]("_launcher")
+    _tunnel = RuntimeControllerAlias[Any]("_tunnel")
+    _tray_state: TrayState
     _project_folder_actions_controller: ProjectFolderActionsController
     advanced_controls: QWidget
     thread_pane: ThreadListPane
@@ -240,6 +459,8 @@ class MainWindow(QMainWindow):
         appearance_system_scheme_getter: Callable[[], object] | None = None,
         enable_external_thread_monitor: bool = False,
         external_thread_monitor: Any | None = None,
+        runtime_controller: RuntimeController | None = None,
+        ui_version: UIVersion = "v1",
     ) -> None:
         super().__init__(parent)
         appearance_settings = (
@@ -248,36 +469,43 @@ class MainWindow(QMainWindow):
             else QSettings("CodexBridge", "Console")
         )
         initialize_language(appearance_settings)
+        if api_client is not None:
+            client = api_client
+        elif runtime_controller is not None:
+            client = runtime_controller.api_client
+        else:
+            client = ApiClient(config.base_url, self)
+        self._runtime_controller = runtime_controller or RuntimeController(
+            config,
+            client,
+            parent=self,
+            codex_probe=codex_probe,
+            runtime_launcher=runtime_launcher,
+            tunnel_supervisor=tunnel_supervisor,
+        )
+        if api_client is not None and self._runtime_controller.api_client is not api_client:
+            raise ValueError("MainWindow and RuntimeController must share one ApiClient")
         self._config = config
-        self._pending_config: ConsoleConfig | None = None
+        self._ui_version = ui_version
+        self._settings_action_state = SettingsActionState(
+            active_config=config,
+            explicit_overrides=dict(config.explicit_overrides),
+        )
         self._restart_after_settings_apply = False
         self._usage_history_path = (
             default_usage_history_path() if usage_history_path is None else usage_history_path
         )
         self._usage_history_window: UsageHistoryWindow | None = None
-        self._client = api_client or ApiClient(config.base_url, self)
-        self._codex_probe = codex_probe if codex_probe is not None else self._new_codex_probe()
+        self._client = client
+        self._codex_probe = self._runtime_controller.codex_probe
         self._codex_update_probe = (
             codex_update_probe if codex_update_probe is not None else CodexUpdateProbe(parent=self)
         )
-        self._launcher = (
-            runtime_launcher if runtime_launcher is not None else BridgeRuntimeLauncher()
-        )
+        self._launcher = self._runtime_controller.launcher
         self._diagnostics_reader = (
             diagnostics_reader if diagnostics_reader is not None else DiagnosticsReader()
         )
-        self._tunnel_resolution_error: str | None = None
-        self._tunnel_resolution_status = "not_run"
-        self._tunnel_profile_status = "not_run"
-        self._tunnel_profile_skip_reason = tr("Managed profile is not configured")
-        self._bridge_generation = 0
-        self._managed_tunnel_profile: (
-            tuple[Mapping[str, object], Path, str, str, Callable[..., object]] | None
-        ) = None
-        self._managed_tunnel_profile_attempted_generation: int | None = None
-        self._tunnel = (
-            tunnel_supervisor if tunnel_supervisor is not None else self._new_tunnel_supervisor()
-        )
+        self._tunnel = self._runtime_controller.tunnel
         self._tray_available = (
             QSystemTrayIcon.isSystemTrayAvailable() if tray_available is None else tray_available
         )
@@ -288,169 +516,44 @@ class MainWindow(QMainWindow):
         )
         self._quit_application = quit_application or self._quit_qapplication
         self._codex_uri_opener = codex_uri_opener or open_codex_uri
-        self.tray_icon: Any | None = None
-        self.tray_menu: QMenu | None = None
-        self._tray_actions: dict[str, QAction] = {}
-        self._tray_usable = False
-        self._tray_notified = False
-        self._closing = False
-        self._exit_finished = False
-        self._selection_generation = 0
-        self._selected_thread_id: str | None = None
-        self._history_timeline = HistoryTimelineState()
-        self._active_thread_ids: set[str] = set()
-        self._thread_turn_statuses: dict[str, str] = {}
-        self._external_running_threads: dict[str, dict[str, object]] = {}
-        self._external_thread_monitor = external_thread_monitor
-        self._runtime_state = "unavailable"
-        self._usage_presentation = UsagePresentationController(self)
-        self._usage_snapshot_store = UsageSnapshotStore(self)
-        self._usage_requests = UsageRequestCoordinator(self)
-        self._codex_resolution: CodexResolution | None = None
-        self._codex_probe_controller = CodexProbeController(self)
-        self._bridge_seen_ready = False
-        self._health_observed = False
-        self._status_observed = False
-        self._health_ok = False
-        self._bridge_ready = False
-        self._app_server_ready = False
-        self._bridge_runtime_observer = BridgeRuntimeObserver(self)
-        self._launch_in_progress = False
-        self._detached_launch_started = False
-        self._detached_pid: int | None = None
-        self._detached_process_creation_time_100ns: int | None = None
-        self._managed_bridge_identity: ManagedBridgeIdentity | None = None
-        self._managed_bridge_runtime_config: BridgeRuntimeConfig | None = None
-        self._bridge_lifecycle_state: str | None = None
-        self._last_bridge_listener_observations: tuple[EndpointListenerObservation, ...] = ()
-        self._stop_termination_requested = False
-        self._bridge_recovery_failure_state: str | None = None
-        self._control_token: str | None = None
-        self._control_token_dialog: ControlTokenDialog | None = None
-        self._approval_control_pending = False
-        self._launch_generation = 0
-        self._bridge_transition = False
-        self._stop_outcome_uncertain = False
-        self._exit_shutdown_pending = False
-        self._exit_deadline = 0.0
-        self._sigint_requested = False
-        self._tunnel_state = getattr(self._tunnel, "state", "unavailable")
-
+        self._tray_state = TrayState()
+        bind_v1_selection_state(self)
+        bind_v1_usage_services(self)
         self.setWindowTitle("CodexBridge Console")
         self._build_ui()
-        self.thread_pane.set_thread_statuses(self._thread_turn_statuses)
+        self.thread_pane.set_thread_statuses(self._thread_session.snapshot().thread_turn_statuses)
+        bind_v1_usage_view(self)
         install_appearance(self, appearance_settings, appearance_system_scheme_getter)
-        self._account_auth_controller = AccountAuthController(self)
-        self._settings_controller = SettingsActionController(self)
-        self._install_settings_menu()
-        self._notification_controller = NotificationController(
-            self._appearance_settings,
-            show_message=self._show_notification,
-            is_window_active=self.isActiveWindow,
-            activate_console=self._show_console,
-            play_sound=self._play_notification_sound,
+        bind_v1_settings_features(
+            self,
+            create_message_dialog=lambda: QMessageBox(self),
         )
         self._global_stream_generation = 1
         self._global_stream_retries = 0
-        self._global_stream_retry_initial_ms = 1_000
+        self._global_stream_retry_initial_ms = 1_500
         self._global_stream_retry_max_ms = 30_000
-        self._global_stream_retry_timer = QTimer(self)
-        self._global_stream_retry_timer.setSingleShot(True)
-        self._global_stream_retry_timer.setInterval(1500)
-        self._global_stream_retry_timer.timeout.connect(self._retry_global_stream)
         self._set_initial_size()
         self._build_timers()
-        if enable_external_thread_monitor and self._external_thread_monitor is None:
-            self._external_thread_monitor = ExternalThreadMonitor(
-                allowed_roots=config.allowed_roots,
-                parent=self,
-            )
-        if self._external_thread_monitor is not None:
-            self._external_thread_monitor.updated.connect(self._apply_external_running_threads)
-            self._request_external_thread_scan()
-        self._bridge_lifecycle_controller = BridgeLifecycleController(
+        runtime_callbacks.bind_v1_runtime_services(
             self,
             generate_control_token=lambda: token_urlsafe(32),
-        )
-        self._thread_interactions = ThreadInteractionController(self)
-        self._api_result_dispatcher = ApiResultDispatcher(
-            self,
-            read_project_names=lambda: read_local_project_names(),
-            observe_thread_status=lambda thread: _runtime_thread_status_observation(thread),
-        )
-        self._project_folder_actions_controller = ProjectFolderActionsController(self)
-        self._bulk_thread_naming = BulkThreadNamingController(self)
-        self._diagnostics_panel = DiagnosticsPanelController(self)
-        self._connect_client()
-        self._workflow_management_controller = WorkflowManagementController(
-            self,
-            self._client,
-            config.allowed_roots,
-        )
-        self._codex_update_controller = CodexUpdateController(self)
-        self._bridge_managed_retry_coordinator = BridgeManagedRetryCoordinator(
-            self.bridge_start_retry_timer,
-            get_is_closing=lambda: self._closing,
-            can_start_bridge=self._can_start_bridge,
-            start_bridge_managed=lambda: self._start_bridge(managed=True),
-            update_start_button=self._update_start_button,
-        )
-        self._bridge_stop_confirmation = BridgeStopConfirmationCoordinator(
-            self.stop_confirmation_timer,
-            on_confirmed=self._on_stop_confirmation_confirmed,
-            on_timed_out=self._on_stop_confirmation_timed_out,
-            request_health=self._request_health,
-            poll_managed_process=self._bridge_lifecycle_controller.poll_managed_stop,
             clock=monotonic,
         )
-        self._bridge_transition_coordinator = BridgeTransitionCoordinator(
-            get_context=lambda: BridgeTransitionContext(
-                self._closing, self._control_token, self._stop_confirmation_active
-            ),
-            stop_tunnel=lambda on_finished: self._tunnel.stop(on_finished=on_finished),
-            post_shutdown=lambda token: self._client.post_control_shutdown(
-                token, key="control:shutdown"
-            ),
-            on_transition_started=self._on_bridge_transition_started,
-            on_request_failure=lambda: self._apply_control_failure(
-                "control:shutdown", tr("Bridge control request failed")
-            ),
+        bind_v1_thread_services(
+            self,
+            enable_external_thread_monitor=enable_external_thread_monitor,
+            external_thread_monitor=external_thread_monitor,
+            read_project_names=lambda: read_local_project_names(),
+            observe_thread_status=_runtime_thread_status_observation,
+            open_folder=open_project_folder_location,
+            open_terminal=open_project_terminal_location,
         )
-        self._bridge_readiness = BridgeReadinessCoordinator(
-            self.readiness_timer,
-            self._client,
-            self.bridge_status_label,
-            self.app_server_status_label,
-            is_closing=lambda: self._closing,
-            is_launch_in_progress=lambda: self._launch_in_progress,
-            on_ready=self._finish_launch_if_ready,
-            on_timeout=self._on_launch_readiness_timeout,
-            is_launch_process_active=self._bridge_lifecycle_controller.launch_process_active,
-            on_process_exit=self._bridge_lifecycle_controller.on_launch_process_exited,
-        )
-        self._history_requests = HistoryRequestCoordinator(
-            self._client,
-            self._history_refresh_timer,
-        )
-        self._history_stream = HistoryStreamCoordinator(
-            self.activity_pane,
-            self.stream_status_label,
-            self.bottom_status_label,
-            context_provider=self._history_stream_context,
-            request_selected_status=self._request_selected_status,
-            schedule_selected_history_refresh=self._schedule_selected_history_refresh,
-            set_thread_active=self._set_thread_active,
-            update_thread_activity=self._update_thread_activity,
-            schedule_turn_usage_snapshot=self._schedule_turn_usage_snapshot,
-            sync_approval_controls=self._sync_approval_controls,
-            start_stream=self._client.start_stream,
-        )
-        self._start_global_stream()
-        self._composer_controller = create_composer_controller(self, self._client)
+        bind_v1_diagnostics_panel(self)
+        self._connect_client()
+        bind_v1_workflow_and_update(self)
+        bind_v1_history_pipeline(self)
         self._connect_runtime()
-        self._tray_controller = TrayController(self)
-        self._build_tray()
-        self._runtime_ui = RuntimeUiPresenter(self)
+        runtime_callbacks.bind_v1_tray_and_runtime_view(self)
         self._update_tunnel_client_status()
         self._sync_tunnel_controls()
         self._sync_bridge_controls()
@@ -461,6 +564,117 @@ class MainWindow(QMainWindow):
     @property
     def runtime_state(self) -> str:
         return self._runtime_state
+
+    @property
+    def _pending_config(self) -> ConsoleConfig | None:
+        return self._settings_action_state.pending_config
+
+    @_pending_config.setter
+    def _pending_config(self, value: ConsoleConfig | None) -> None:
+        self._settings_action_state.pending_config = value
+
+    @property
+    def _settings_actions(self) -> dict[str, QAction]:
+        return cast(dict[str, QAction], self._settings_view_binding.actions)
+
+    @property
+    def _apply_pending_settings_action(self) -> QAction | None:
+        return cast(QAction | None, self._settings_view_binding.apply_pending_action)
+
+    @property
+    def _control_token_dialog(self) -> ControlTokenDialog | None:
+        return self._settings_view_binding.control_token_dialog
+
+    @property
+    def tray_icon(self) -> Any | None:
+        return self._tray_state.tray_icon
+
+    @tray_icon.setter
+    def tray_icon(self, value: Any | None) -> None:
+        self._tray_state.tray_icon = value
+
+    @property
+    def tray_menu(self) -> QMenu | None:
+        return self._tray_state.tray_menu
+
+    @tray_menu.setter
+    def tray_menu(self, value: QMenu | None) -> None:
+        self._tray_state.tray_menu = value
+
+    @property
+    def _tray_actions(self) -> dict[str, QAction]:
+        return self._tray_state.actions
+
+    @_tray_actions.setter
+    def _tray_actions(self, value: dict[str, QAction]) -> None:
+        self._tray_state.actions = value
+
+    @property
+    def _tray_usable(self) -> bool:
+        return self._tray_state.usable
+
+    @_tray_usable.setter
+    def _tray_usable(self, value: bool) -> None:
+        self._tray_state.usable = value
+
+    @property
+    def _tray_notified(self) -> bool:
+        return self._tray_state.notified
+
+    @_tray_notified.setter
+    def _tray_notified(self, value: bool) -> None:
+        self._tray_state.notified = value
+
+    @property
+    def _selection_generation(self) -> int:
+        return self._thread_session.selection_generation
+
+    @_selection_generation.setter
+    def _selection_generation(self, value: int) -> None:
+        self._thread_session.selection_generation = value
+
+    @property
+    def _approval_control_pending(self) -> bool:
+        return self._approval_controller.in_flight is not None
+
+    def _approval_context(self) -> ApprovalContext:
+        managed_control_available = self._runtime_state == "console_started"
+        control_token_available = isinstance(self._control_token, str) and bool(self._control_token)
+        return ApprovalContext(
+            selected_thread_id=self._selected_thread_id,
+            selection_generation=self._selection_generation,
+            bridge_generation=self._bridge_generation,
+            control_available=(
+                managed_control_available and control_token_available and not self._closing
+            ),
+            closing=self._closing,
+            managed_control_available=managed_control_available,
+            control_token_available=control_token_available,
+        )
+
+    @property
+    def _selected_thread_id(self) -> str | None:
+        return self._thread_session.selected_thread_id
+
+    @_selected_thread_id.setter
+    def _selected_thread_id(self, value: str | None) -> None:
+        self._thread_session.selected_thread_id = value
+
+    @property
+    def _active_thread_ids(self) -> set[str]:
+        return self._thread_session.active_thread_ids
+
+    @_active_thread_ids.setter
+    def _active_thread_ids(self, value: set[str]) -> None:
+        self._thread_session.replace_active_thread_ids(value)
+
+    @property
+    def _thread_turn_statuses(self) -> dict[str, str]:
+        return self._thread_session.thread_turn_statuses
+
+    @_thread_turn_statuses.setter
+    def _thread_turn_statuses(self, value: Mapping[str, str]) -> None:
+        self._thread_session.replace_thread_turn_statuses(value)
 
     @property
     def _pending_rename_names(self) -> dict[str, str]:
@@ -527,84 +741,14 @@ class MainWindow(QMainWindow):
             generation=self._selection_generation,
             thread_id=self._selected_thread_id,
             closing=self._closing,
+            bridge_generation=self._bridge_generation,
         )
 
     def _new_codex_probe(self) -> CodexVersionProbe:
-        environ = dict(os.environ)
-        explicit_executable = None
-        config_executable = None
-        if self._config.codex_executable_source == "explicit":
-            explicit_executable = self._config.codex_executable
-        elif self._config.codex_executable_source == "environment":
-            if self._config.codex_executable is not None:
-                environ["CODEX_BRIDGE_CODEX_EXECUTABLE"] = self._config.codex_executable
-        elif self._config.codex_executable_source == "config":
-            config_executable = self._config.codex_executable
-        try:
-            candidates = enumerate_candidates(
-                environ,
-                explicit_executable=explicit_executable,
-                config_executable=config_executable,
-            )
-        except CodexResolutionError:
-            candidates = ()
-        return CodexVersionProbe(candidates, parent=self)
+        return self._runtime_controller._new_codex_probe()
 
     def _new_tunnel_supervisor(self) -> TunnelSupervisor:
-        environ: dict[str, str] = {}
-        config_executable = None
-        if self._config.tunnel_executable_source in {"explicit", "environment"}:
-            if self._config.tunnel_executable is not None:
-                environ["CODEX_BRIDGE_TUNNEL_EXECUTABLE"] = self._config.tunnel_executable
-        elif self._config.tunnel_executable_source == "config":
-            config_executable = self._config.tunnel_executable
-        try:
-            candidates = enumerate_tunnel_candidates(
-                environ=environ,
-                config_executable=config_executable,
-            )
-        except TunnelResolutionError as exc:
-            candidates = ()
-            self._tunnel_resolution_status = "failed"
-            self._tunnel_resolution_error = (
-                tr("Configured Tunnel executable was not found")
-                if str(exc) == "Configured Tunnel executable was not found"
-                else tr("Configured Tunnel executable could not be resolved")
-            )
-        else:
-            self._tunnel_resolution_status = "passed" if candidates else "failed"
-            if not candidates:
-                self._tunnel_resolution_error = tr("Tunnel executable was not found")
-        executable = candidates[0].path if candidates else None
-        profile_file: str | None = None
-        profile_settings = self._config.tunnel_profile_settings
-        has_managed_tunnel_profile = any(key != "config_version" for key in profile_settings)
-        if (
-            executable is not None
-            and self._config.tunnel_profile_file is not None
-            and has_managed_tunnel_profile
-        ):
-            configured_profile_path = Path(self._config.tunnel_profile_file)
-            profile_name = configured_profile_path.stem
-            self._managed_tunnel_profile = (
-                profile_settings,
-                configured_profile_path.parent,
-                profile_name,
-                executable,
-                generate_tunnel_profile,
-            )
-            profile_file = os.fspath(configured_profile_path.parent / f"{profile_name}.yaml")
-            self._tunnel_profile_skip_reason = tr("Waiting for Bridge and App Server readiness")
-        elif executable is None:
-            self._tunnel_profile_skip_reason = tr("Executable resolution failed")
-        return TunnelSupervisor(
-            executable=executable,
-            profile=self._config.tunnel_profile,
-            profile_file=profile_file,
-            resolution_source=candidates[0].source if candidates else "unavailable",
-            validate_version=True,
-            parent=self,
-        )
+        return self._runtime_controller._new_tunnel_supervisor()
 
     def _standard_icon(self) -> QIcon:
         application = QApplication.instance()
@@ -645,10 +789,10 @@ class MainWindow(QMainWindow):
         connect_runtime(self)
 
     def _show_status(self) -> None:
-        self.status_dialog.show()
-        self.status_dialog.raise_()
-        self.status_dialog.activateWindow()
-        self._account_auth_controller.on_status_opened()
+        self._settings_view_binding.show_status()
+
+    def _render_account_auth_presentation(self, presentation: AccountAuthPresentation) -> None:
+        self._settings_view_binding.render_account_auth(presentation)
 
     def _show_workflow_management_dialog(self) -> None:
         self._workflow_management_controller.show()
@@ -659,83 +803,71 @@ class MainWindow(QMainWindow):
             controller.notify_readiness_changed()
 
     def _show_notification_settings(self) -> None:
-        dialog = NotificationSettingsDialog(self._appearance_settings, self)
-        dialog.exec()
+        self._settings_view_binding.show_notification_settings()
 
     def _can_display_control_token(self) -> bool:
-        token = self._control_token
-        return (
-            not self._closing
-            and self._runtime_state == "console_started"
-            and self._bridge_ready
-            and self._app_server_ready
-            and not self._bridge_transition
-            and self._detached_launch_started
-            and isinstance(token, str)
-            and bool(token.strip())
+        return can_display_control_token(
+            runtime_state=self._runtime_state,
+            bridge_ready=self._bridge_ready,
+            app_server_ready=self._app_server_ready,
+            managed_launch=self._detached_launch_started,
+            token=self._control_token,
+            transitioning=self._bridge_transition,
+            closing=self._closing,
         )
 
     def _is_control_token_current(self, token: str) -> bool:
-        return self._can_display_control_token() and self._control_token == token
+        return self._settings_view_binding.control_token_is_current(token)
 
     def _update_control_token_action(self) -> None:
-        action = self._settings_actions.get("Control API token…")
-        if action is not None:
-            action.setEnabled(self._can_display_control_token())
+        self._settings_view_binding.update_control_token_action()
 
     def _show_control_token_dialog(self) -> None:
-        if not self._can_display_control_token():
-            self._update_control_token_action()
-            return
-        active_dialog = self._control_token_dialog
-        if active_dialog is not None and active_dialog.isVisible():
-            active_dialog.raise_()
-            active_dialog.activateWindow()
-            return
-
-        token = self._control_token
-        if not isinstance(token, str):
-            return
-        dialog = ControlTokenDialog(token, self._is_control_token_current, self)
-        self._control_token_dialog = dialog
-        dialog.finished.connect(
-            lambda _result, finished_dialog=dialog: self._forget_control_token_dialog(
-                finished_dialog
-            )
-        )
-        dialog.open()
+        self._settings_view_binding.show_control_token_dialog()
 
     def _forget_control_token_dialog(self, dialog: ControlTokenDialog) -> None:
-        if self._control_token_dialog is dialog:
-            self._control_token_dialog = None
+        self._settings_view_binding.forget_control_token_dialog(dialog)
 
     def _install_settings_menu(self) -> None:
-        self._settings_controller.install_settings_menu()
+        self._settings_view_binding.install_menu()
 
     def _active_config_path(self) -> Path | None:
-        return self._settings_controller.active_config_path()
+        return self._settings_view_binding.active_config_path()
 
     def _open_settings_file(self) -> None:
-        self._settings_controller.open_settings_file()
+        self._settings_view_binding.open_settings_file()
 
     def _open_settings_folder(self) -> None:
-        self._settings_controller.open_settings_folder()
+        self._settings_view_binding.open_settings_folder()
 
     def _settings_change_names(self, candidate: ConsoleConfig) -> tuple[str, ...]:
-        return self._settings_controller.settings_change_names(candidate)
+        return self._settings_view_binding.settings_change_names(candidate)
 
     def _reload_configuration(self) -> None:
-        self._settings_controller.reload_configuration()
+        self._settings_view_binding.reload_configuration()
 
     def _apply_pending_configuration(self) -> None:
-        self._settings_controller.apply_pending_configuration()
+        self._settings_view_binding.apply_pending_configuration()
+
+    def _confirm_pending_configuration(self, candidate: ConsoleConfig) -> bool:
+        return self._settings_view_binding.confirm_pending_configuration(candidate)
+
+    def _request_settings_restart(self, _candidate: ConsoleConfig) -> None:
+        self._settings_view_binding.request_settings_restart()
+
+    def _confirm_ui_version_restart(self) -> bool:
+        return self._settings_view_binding.confirm_ui_version_restart()
+
+    def _show_ui_version_save_error(self) -> None:
+        self._settings_view_binding.show_ui_version_save_error()
+
+    def _request_ui_version_restart(self, arguments: list[str]) -> None:
+        self._settings_view_binding.request_ui_version_restart(arguments)
 
     def _show_notification(self, title: str, body: str) -> None:
-        if self.tray_icon is None:
-            return
-        show_message = getattr(self.tray_icon, "showMessage", None)
-        if callable(show_message):
-            show_message(title, body, QSystemTrayIcon.MessageIcon.Information, 5000)
+        controller = getattr(self, "_tray_controller", None)
+        if controller is not None:
+            controller.show_notification(title, body)
 
     @staticmethod
     def _play_notification_sound() -> None:
@@ -743,46 +875,19 @@ class MainWindow(QMainWindow):
             QApplication.beep()
 
     def _start_global_stream(self) -> None:
-        start = getattr(self._client, "start_global_stream", None)
-        if callable(start) and not self._closing:
-            start(self._global_stream_generation)
+        self._thread_list_activity.start_global_stream()
 
     def _apply_global_activity(self, generation: int, payload: object) -> None:
-        if self._closing or generation != self._global_stream_generation:
-            return
-        if isinstance(payload, Mapping) and payload.get("type") == "external_threads":
-            self._apply_external_running_threads(payload.get("threads", {}))
-            return
-        self._update_thread_status_from_activity(payload)
-        self._notification_controller.handle_activity(payload)
+        self._thread_list_activity.apply_global_activity(generation, payload)
 
     def _update_thread_status_from_activity(self, payload: object) -> None:
-        observation = classify_activity_thread_status(payload)
-        if observation is None:
-            return
-        thread_id, status = observation
-        self._update_thread_activity(thread_id, status)
+        self._thread_list_activity.update_thread_status_from_activity(payload)
 
     def _apply_global_stream_state(self, generation: int, state: str) -> None:
-        if generation != self._global_stream_generation:
-            return
-        if state == "connected":
-            self._global_stream_retries = 0
-            self._global_stream_retry_timer.stop()
-        elif state == "disconnected" and not self._closing:
-            if self._external_thread_monitor is None:
-                self._apply_external_running_threads({})
-            delay_ms = min(
-                self._global_stream_retry_initial_ms * (2**self._global_stream_retries),
-                self._global_stream_retry_max_ms,
-            )
-            self._global_stream_retry_timer.start(delay_ms)
+        self._thread_list_activity.apply_global_stream_state(generation, state)
 
     def _retry_global_stream(self) -> None:
-        if self._closing:
-            return
-        self._global_stream_retries += 1
-        self._start_global_stream()
+        self._thread_list_activity.retry_global_stream()
 
     def _create_or_show_usage_history_window(self) -> None:
         if self._usage_history_window is None:
@@ -805,6 +910,9 @@ class MainWindow(QMainWindow):
 
     def _build_tray(self) -> None:
         self._tray_controller.build()
+
+    def _on_tray_message_clicked(self) -> None:
+        self._notification_controller.handle_message_clicked()
 
     def _show_console(self) -> None:
         self._tray_controller.show_console()
@@ -831,12 +939,10 @@ class MainWindow(QMainWindow):
         self._diagnostics_panel._append_diagnostics_lines(lines)
 
     def request_sigint(self) -> None:
-        self._sigint_requested = True
+        self._runtime_controller.request_sigint()
 
     def _on_signal_tick(self) -> None:
-        if self._sigint_requested:
-            self._sigint_requested = False
-            self._begin_exit()
+        self._runtime_controller._on_signal_tick()
 
     def _apply_tunnel_state(self, state: str) -> None:
         self._tunnel_state = state
@@ -845,16 +951,29 @@ class MainWindow(QMainWindow):
             self._update_tunnel_client_status()
             self._update_bridge_controls()
             self._sync_overall_status()
+        self._runtime_controller.publish_snapshot()
 
     def _update_tunnel_client_status(self) -> None:
-        self._runtime_ui._update_tunnel_client_status()
+        self._runtime_controller._update_tunnel_client_status()
 
     def _apply_tunnel_message(self, message: str) -> None:
         if not self._closing:
-            self.bottom_status_label.setText(message)
+            self._runtime_controller._set_bottom_status(message)
 
     def _apply_tunnel_controls(self, start: bool, stop: bool, restart: bool) -> None:
-        self._runtime_ui._apply_tunnel_controls(start, stop, restart)
+        if self._bridge_transition:
+            start = stop = restart = False
+        self.start_tunnel_button.setEnabled(start)
+        self.stop_tunnel_button.setEnabled(stop)
+        self.restart_tunnel_button.setEnabled(restart)
+        for name, enabled in (
+            ("Start Tunnel", start),
+            ("Stop Tunnel", stop),
+            ("Restart Tunnel", restart),
+        ):
+            action = self._tray_actions.get(name)
+            if action is not None:
+                action.setEnabled(enabled)
 
     def _tunnel_is_transitioning(self) -> bool:
         return getattr(self._tunnel, "state", "unavailable") in {
@@ -863,31 +982,14 @@ class MainWindow(QMainWindow):
             "stopping",
         }
 
-    def _update_bridge_controls(self) -> None:
-        self._runtime_ui._update_bridge_controls()
-
-    def _sync_bridge_controls(self) -> None:
-        self._runtime_ui._sync_bridge_controls()
-
-    def _sync_tunnel_controls(self) -> None:
-        self._runtime_ui._sync_tunnel_controls()
-
-    def _start_tunnel(self) -> None:
-        self._tunnel.start()
-
-    def _stop_tunnel(self) -> None:
-        self._tunnel.stop()
-
-    def _restart_tunnel(self) -> None:
-        self._tunnel.restart()
-
-    def _sync_empty_state(self) -> None:
-        self._runtime_ui._sync_empty_state()
-
-    def _set_unavailable_state(self) -> None:
-        self._bridge_ready = False
-        self._sync_overall_status()
-        self._sync_empty_state()
+    _update_bridge_controls = runtime_callbacks.update_bridge_controls
+    _sync_bridge_controls = runtime_callbacks.sync_bridge_controls
+    _sync_tunnel_controls = runtime_callbacks.sync_tunnel_controls
+    _start_tunnel = runtime_callbacks.start_tunnel
+    _stop_tunnel = runtime_callbacks.stop_tunnel
+    _restart_tunnel = runtime_callbacks.restart_tunnel
+    _sync_empty_state = runtime_callbacks.sync_empty_state
+    _set_unavailable_state = runtime_callbacks.set_unavailable_state
 
     def refresh(self) -> None:
         self._request_health()
@@ -896,20 +998,18 @@ class MainWindow(QMainWindow):
             self._request_snapshot(self._selection_generation)
 
     def _apply_codex_resolution(self, resolution: CodexResolution) -> None:
-        if self._closing:
-            return
-        self._codex_resolution = resolution
-        self.codex_status_label.setText(
-            tr("Codex: {p0} · {p1}", p0=resolution.version, p1=resolution.source)
-        )
-        self.codex_status_label.setToolTip("")
-        self._update_start_button()
-        self._sync_codex_update_controls()
-        self._schedule_codex_update_auto_check()
-        self._maybe_auto_start_bridge()
+        self._runtime_controller._apply_codex_resolution(resolution)
+
+    _present_codex_resolution = view_callbacks.present_codex_resolution
+
+    _present_codex_status = view_callbacks.present_codex_status
 
     def _apply_codex_probe_error(self, _message: str) -> None:
         self._codex_probe_controller.apply_failure()
+
+    _render_codex_update_presentation = view_callbacks.render_codex_update_presentation
+
+    _confirm_codex_update_install = view_callbacks.confirm_codex_update_install
 
     def _sync_codex_update_controls(self) -> None:
         self._codex_update_controller.sync_codex_update_controls()
@@ -946,123 +1046,37 @@ class MainWindow(QMainWindow):
         return self._codex_update_controller.auto_check_started
 
     def _set_runtime_state(self, state: str, *, label: str | None = None) -> None:
-        self._runtime_state = state
-        self.runtime_status_label.setText(
-            label
-            or (
-                tr(_RUNTIME_LABELS[state])
-                if state in _RUNTIME_LABELS
-                else tr("Runtime: {p0}", p0=state)
-            )
-        )
-        self._composer_controller.sync_bridge_ownership()
-        self._sync_approval_controls()
-        self._update_start_button()
-        self._update_bridge_controls()
-        self._sync_overall_status()
-        self._notify_workflow_readiness()
+        self._runtime_controller._set_runtime_state(state, label=label)
 
-    def _request_usage(self, *, force: bool = False) -> None:
-        self._usage_requests.request_usage(force=force)
+    _present_runtime_state = view_callbacks.present_runtime_state
 
-    @property
-    def _usage_ready(self) -> bool:
-        return self._bridge_ready and self._app_server_ready
+    _request_usage = usage_access.request_usage
+    _usage_ready = usage_access.usage_ready_property
+    _usage = usage_access.usage_property
+    _usage_refresh_error = usage_access.usage_refresh_error_property
+    _usage_sequence_active = usage_access.usage_sequence_active_property
+    _usage_attempts = usage_access.usage_attempts_property
+    _usage_request_in_flight = usage_access.usage_request_in_flight_property
+    _usage_request_mode = usage_access.usage_request_mode_property
+    _usage_snapshots = usage_access.usage_snapshots_property
+    _pending_usage_snapshot_turns = usage_access.pending_usage_snapshot_turns_property
+    _usage_snapshot_request_turns = usage_access.usage_snapshot_request_turns_property
+    _begin_usage_sequence = usage_access.begin_usage_sequence
+    _invalidate_usage_sequence = usage_access.invalidate_usage_sequence
+    _start_usage_request = usage_access.start_usage_request
+    _on_usage_initial_timeout = usage_access.on_usage_initial_timeout
+    _on_usage_retry_timeout = usage_access.on_usage_retry_timeout
+    _on_usage_poll_timeout = usage_access.on_usage_poll_timeout
+    _start_usage_snapshot_timer = usage_access.start_usage_snapshot_timer
+    _schedule_turn_usage_snapshot = usage_access.schedule_turn_usage_snapshot
+    _on_turn_usage_snapshot_timeout = usage_access.on_turn_usage_snapshot_timeout
+    _finish_turn_usage_snapshot = usage_access.finish_turn_usage_snapshot
+    _apply_usage = usage_access.apply_usage
+    _apply_usage_failure = usage_access.apply_usage_failure
 
-    @property
-    def _usage(self) -> CodexUsage:
-        return self._usage_presentation.usage
+    _render_usage_presentation = view_callbacks.render_usage_presentation
 
-    @property
-    def _usage_refresh_error(self) -> str | None:
-        return self._usage_presentation.refresh_error
-
-    @property
-    def _usage_sequence_active(self) -> bool:
-        return self._usage_requests.sequence_active
-
-    @_usage_sequence_active.setter
-    def _usage_sequence_active(self, value: bool) -> None:
-        self._usage_requests.sequence_active = value
-
-    @property
-    def _usage_attempts(self) -> int:
-        return self._usage_requests.attempts
-
-    @_usage_attempts.setter
-    def _usage_attempts(self, value: int) -> None:
-        self._usage_requests.attempts = value
-
-    @property
-    def _usage_request_in_flight(self) -> bool:
-        return self._usage_requests.request_in_flight
-
-    @_usage_request_in_flight.setter
-    def _usage_request_in_flight(self, value: bool) -> None:
-        self._usage_requests.request_in_flight = value
-
-    @property
-    def _usage_request_mode(self) -> str | None:
-        return self._usage_requests.request_mode
-
-    @_usage_request_mode.setter
-    def _usage_request_mode(self, value: str | None) -> None:
-        self._usage_requests.request_mode = value
-
-    @property
-    def _usage_snapshots(self) -> OrderedDict[tuple[str, str], CodexUsageSnapshot | None]:
-        return self._usage_snapshot_store.usage_snapshots
-
-    @property
-    def _pending_usage_snapshot_turns(self) -> set[tuple[str, str]]:
-        return self._usage_snapshot_store.pending_turns
-
-    @property
-    def _usage_snapshot_request_turns(self) -> set[tuple[str, str]]:
-        return self._usage_snapshot_store.request_turns
-
-    def _begin_usage_sequence(self) -> None:
-        self._usage_requests.begin_sequence()
-
-    def _invalidate_usage_sequence(self) -> None:
-        self._usage_requests.invalidate_sequence()
-
-    def _start_usage_request(self, mode: str) -> bool:
-        return self._usage_requests.start_request(mode)
-
-    def _on_usage_initial_timeout(self) -> None:
-        self._usage_requests.initial_timeout()
-
-    def _on_usage_retry_timeout(self) -> None:
-        self._usage_requests.retry_timeout()
-
-    def _on_usage_poll_timeout(self) -> None:
-        self._usage_requests.poll_timeout()
-
-    def _start_usage_snapshot_timer(self) -> None:
-        self._usage_snapshot_store.start_timer()
-
-    def _schedule_turn_usage_snapshot(self, thread_id: str, turn_id: str) -> None:
-        self._usage_snapshot_store.schedule_turn(thread_id, turn_id)
-
-    def _on_turn_usage_snapshot_timeout(self) -> None:
-        self._usage_snapshot_store.on_timeout()
-
-    def _finish_turn_usage_snapshot(
-        self,
-        candidates: set[tuple[str, str]],
-        usage: CodexUsage,
-    ) -> None:
-        self._usage_snapshot_store.finish(candidates, usage)
-
-    def _apply_usage(self, payload: object) -> None:
-        self._usage_presentation.apply_usage(payload)
-
-    def _apply_usage_failure(self, message: str) -> None:
-        self._usage_presentation.apply_usage_failure(message)
-
-    def _render_usage_status(self) -> None:
-        self._usage_presentation.render_usage_status()
+    _render_usage_status = view_callbacks.render_usage_status
 
     def _record_usage_history(self) -> None:
         self._usage_presentation.record_usage_history(
@@ -1070,93 +1084,32 @@ class MainWindow(QMainWindow):
             record_sample=record_usage_sample,
         )
 
-    def _sync_overall_status(self) -> None:
-        self._runtime_ui._sync_overall_status()
-
-    def _update_start_button(self) -> None:
-        self._runtime_ui._update_start_button()
-
-    def _update_lifecycle_controls(self) -> None:
-        self._runtime_ui._update_lifecycle_controls()
-
-    def _can_start_bridge(self) -> bool:
-        return self._bridge_lifecycle_controller.can_start_bridge()
-
-    def _maybe_auto_start_bridge(self) -> None:
-        self._bridge_managed_retry_coordinator.maybe_auto_start_bridge()
-
-    def _retry_now(self) -> None:
-        self._codex_probe_controller.retry_now(self._bridge_lifecycle_controller.retry_now)
-
-    def _restart_codexbridge(self) -> None:
-        self._restart_bridge()
-
-    def _schedule_managed_bridge_retry(self) -> None:
-        self._bridge_managed_retry_coordinator.schedule_retry()
-
-    def _on_bridge_start_retry_timeout(self) -> None:
-        self._bridge_managed_retry_coordinator.on_retry_timeout()
-
-    def _start_bridge(self, *, managed: bool = False) -> None:
-        self._bridge_lifecycle_controller.start_bridge(managed=managed)
-
-    def _launch_bridge(self, codex_executable: str) -> None:
-        self._bridge_lifecycle_controller.launch_bridge(codex_executable)
-
-    def _request_launch_readiness(self) -> None:
-        self._bridge_readiness.request()
-
-    def _on_readiness_tick(self) -> None:
-        self._bridge_readiness.tick()
-
-    def _apply_launch_health(self, payload: object) -> None:
-        self._bridge_readiness.apply_health(payload)
-
-    def _apply_launch_status(self, payload: object) -> None:
-        self._bridge_readiness.apply_status(payload)
-
-    def _on_launch_readiness_timeout(self) -> None:
-        self._bridge_lifecycle_controller.on_launch_readiness_timeout()
-
-    def _finish_launch_if_ready(self) -> None:
-        self._bridge_lifecycle_controller.finish_launch_if_ready()
-
-    def _restore_restarted_tunnel(self) -> None:
-        if self._bridge_transition_coordinator.consume_restart_tunnel_flag():
-            self._tunnel.start()
-
-    def _bridge_control_allowed(self) -> bool:
-        return self._bridge_lifecycle_controller.bridge_control_allowed()
-
-    def _tunnel_owned_running(self) -> bool:
-        return self._bridge_lifecycle_controller.tunnel_owned_running()
-
-    def _stop_bridge(self) -> None:
-        if not self._bridge_control_allowed():
-            return
-        self._begin_bridge_transition("stop", tunnel_running=self._tunnel_owned_running())
-
-    def _restart_bridge(self) -> None:
-        if not self._bridge_control_allowed():
-            return
-        self._begin_bridge_transition("restart", tunnel_running=self._tunnel_owned_running())
-
-    def _begin_bridge_transition(
-        self, action: Literal["stop", "restart"], *, tunnel_running: bool
-    ) -> None:
-        self._bridge_transition_coordinator.begin_transition(action, tunnel_running=tunnel_running)
-
-    def _on_bridge_transition_started(self, action: str) -> None:
-        self._bridge_transition = True
-        self._account_auth_controller.refresh_controls()
-        self._sync_tunnel_controls()
-        self._set_runtime_state("restarting" if action == "restart" else "stopping")
-
-    def _on_tunnel_stopped_for_bridge(self) -> None:
-        self._bridge_transition_coordinator.on_tunnel_stopped()
-
-    def _request_bridge_shutdown(self, *, allow_closing: bool = False) -> None:
-        self._bridge_transition_coordinator.request_shutdown(allow_closing=allow_closing)
+    _sync_overall_status = runtime_callbacks.sync_overall_status
+    _update_start_button = runtime_callbacks.update_start_button
+    _update_lifecycle_controls = runtime_callbacks.update_lifecycle_controls
+    _can_start_bridge = runtime_callbacks.can_start_bridge
+    _maybe_auto_start_bridge = runtime_callbacks.maybe_auto_start_bridge
+    _retry_now = runtime_callbacks.retry_now
+    _restart_codexbridge = runtime_callbacks.restart_codexbridge
+    _schedule_managed_bridge_retry = runtime_callbacks.schedule_managed_bridge_retry
+    _on_bridge_start_retry_timeout = runtime_callbacks.on_bridge_start_retry_timeout
+    _start_bridge = runtime_callbacks.start_bridge
+    _launch_bridge = runtime_callbacks.launch_bridge
+    _request_launch_readiness = runtime_callbacks.request_launch_readiness
+    _on_readiness_tick = runtime_callbacks.on_readiness_tick
+    _apply_launch_health = runtime_callbacks.apply_launch_health
+    _apply_launch_status = runtime_callbacks.apply_launch_status
+    _on_launch_readiness_timeout = runtime_callbacks.on_launch_readiness_timeout
+    _finish_launch_if_ready = runtime_callbacks.finish_launch_if_ready
+    _restore_restarted_tunnel = runtime_callbacks.restore_restarted_tunnel
+    _bridge_control_allowed = runtime_callbacks.bridge_control_allowed
+    _tunnel_owned_running = runtime_callbacks.tunnel_owned_running
+    _stop_bridge = runtime_callbacks.stop_bridge
+    _restart_bridge = runtime_callbacks.restart_bridge
+    _begin_bridge_transition = runtime_callbacks.begin_bridge_transition
+    _on_bridge_transition_started = runtime_callbacks.on_bridge_transition_started
+    _on_tunnel_stopped_for_bridge = runtime_callbacks.on_tunnel_stopped_for_bridge
+    _request_bridge_shutdown = runtime_callbacks.request_bridge_shutdown
 
     def _apply_control_success(self, key: str) -> None:
         apply_control_success(self, key)
@@ -1164,55 +1117,15 @@ class MainWindow(QMainWindow):
     def _apply_control_failure(self, key: str, message: str) -> None:
         apply_control_failure(self, key, message)
 
-    def _maybe_finish_stop_confirmation(self) -> None:
-        self._bridge_stop_confirmation.maybe_finish()
-
-    def _begin_stop_confirmation(self, *, reason: str = "control_shutdown_acknowledged") -> None:
-        if self._bridge_stop_confirmation.active:
-            return
-        timeout = self._bridge_lifecycle_controller.begin_stop_confirmation(reason=reason)
-        self._bridge_stop_confirmation.begin(timeout_seconds=timeout)
-        if self._exit_shutdown_pending:
-            self._exit_deadline = monotonic() + timeout + 1.0
-            self.exit_timer.start(int((timeout + 1.0) * 1_000))
-
-    def _on_stop_confirmation_tick(self) -> None:
-        self._bridge_stop_confirmation.tick()
-        if self._exit_shutdown_pending and self._bridge_stop_confirmation.active:
-            deadline = self._bridge_stop_confirmation.deadline + 1.0
-            if deadline > self._exit_deadline:
-                self._exit_deadline = deadline
-                self.exit_timer.start(max(1, int((deadline - monotonic()) * 1_000)))
-
-    def _on_stop_confirmation_confirmed(self) -> None:
-        if self._exit_shutdown_pending:
-            self._finish_exit()
-            return
-        self._confirm_bridge_stopped()
-
-    def _on_stop_confirmation_timed_out(self) -> None:
-        self._bridge_lifecycle_controller.on_stop_confirmation_timed_out()
-
-    def _confirm_bridge_stopped(self) -> None:
-        self._bridge_lifecycle_controller.confirm_bridge_stopped()
-
-    def _apply_runtime_observation(self) -> None:
-        self._bridge_runtime_observer.apply_runtime_observation()
-        self._notify_workflow_readiness()
-
-    def _record_bridge_status_observation(
-        self,
-        available: bool,
-        *,
-        reason: str = "bridge_unavailable",
-    ) -> None:
-        self._bridge_runtime_observer.record_bridge_status_observation(
-            available,
-            reason=reason,
-        )
-
-    def _recover_bridge_after_loss(self) -> None:
-        self._bridge_runtime_observer.recover_bridge_after_loss()
+    _maybe_finish_stop_confirmation = runtime_callbacks.maybe_finish_stop_confirmation
+    _begin_stop_confirmation = runtime_callbacks.begin_stop_confirmation
+    _on_stop_confirmation_tick = runtime_callbacks.on_stop_confirmation_tick
+    _on_stop_confirmation_confirmed = runtime_callbacks.on_stop_confirmation_confirmed
+    _on_stop_confirmation_timed_out = runtime_callbacks.on_stop_confirmation_timed_out
+    _confirm_bridge_stopped = runtime_callbacks.confirm_bridge_stopped
+    _apply_runtime_observation = runtime_callbacks.apply_runtime_observation
+    _record_bridge_status_observation = runtime_callbacks.record_bridge_status_observation
+    _recover_bridge_after_loss = runtime_callbacks.recover_bridge_after_loss
 
     def _request_health(self) -> None:
         if self._launch_in_progress and not self._bridge_stop_confirmation.active:
@@ -1226,7 +1139,7 @@ class MainWindow(QMainWindow):
         self._client.get_json("/ui-api/status", key=f"bridge-status:{self._bridge_generation}")
 
     def _request_threads(self) -> None:
-        self._client.get_json("/ui-api/threads", key="threads", query={"limit": 100})
+        self._thread_list_activity.request_threads()
 
     def _request_external_thread_scan(self) -> None:
         if self._closing or self._external_thread_monitor is None:
@@ -1234,27 +1147,25 @@ class MainWindow(QMainWindow):
         self._external_thread_monitor.request_scan()
 
     def _apply_external_running_threads(self, payload: object) -> None:
-        if self._closing or not isinstance(payload, Mapping):
-            return
-        threads: dict[str, dict[str, object]] = {}
-        for thread_id, thread in payload.items():
-            if not isinstance(thread_id, str) or not isinstance(thread, Mapping):
-                continue
-            if thread.get("id") != thread_id or not isinstance(thread.get("cwd"), str):
-                continue
-            threads[thread_id] = dict(thread)
-        if threads == self._external_running_threads:
-            return
-        self._external_running_threads = threads
-        self.thread_pane.set_external_running_threads(threads)
+        self._thread_list_activity.apply_external_running_threads(payload)
+
+    _render_external_running_threads = view_callbacks.render_external_running_threads
+
+    _render_thread_list_projection = view_callbacks.render_thread_list_projection
 
     def _stop_external_thread_monitor(self) -> None:
+        thread_timer = getattr(self, "thread_timer", None)
+        if thread_timer is not None:
+            thread_timer.stop()
         timer = getattr(self, "external_thread_timer", None)
         if timer is not None:
             timer.stop()
         monitor = getattr(self, "_external_thread_monitor", None)
         if monitor is not None:
             monitor.stop()
+        coordinator = getattr(self, "_thread_list_activity", None)
+        if coordinator is not None:
+            coordinator.stop_global_stream()
 
     def _rename_thread(self, thread_id: str) -> None:
         self._thread_interactions._rename_thread(thread_id, get_text=QInputDialog.getText)
@@ -1271,11 +1182,22 @@ class MainWindow(QMainWindow):
     def _new_thread_for_folder(self, cwd: str) -> None:
         self._project_folder_actions_controller.new_thread_for_folder(cwd)
 
+    def _create_new_thread_draft_for_folder(self, folder: str) -> None:
+        self._composer_controller.open_new_thread_draft(folder)
+
     def _open_project_folder(self, cwd: str) -> None:
         self._project_folder_actions_controller.open_project_folder(cwd)
 
     def _open_project_terminal(self, cwd: str) -> None:
         self._project_folder_actions_controller.open_project_terminal(cwd)
+
+    @staticmethod
+    def _open_project_folder_location(folder: str) -> bool:
+        return open_project_folder_location(folder)
+
+    @staticmethod
+    def _open_project_terminal_location(folder: str) -> bool:
+        return open_project_terminal_location(folder)
 
     def _request_thread_copy_page(
         self, key: str, thread_id: str, cursor: str | None = None
@@ -1310,7 +1232,7 @@ class MainWindow(QMainWindow):
 
     @property
     def _timeline_entries(self) -> list[TimelineEntry]:
-        return self._history_timeline.entries
+        return list(self._history_timeline.entries)
 
     @_timeline_entries.setter
     def _timeline_entries(self, value: list[TimelineEntry]) -> None:
@@ -1341,82 +1263,27 @@ class MainWindow(QMainWindow):
     def apply_json_result(self, key: str, payload: object) -> None:
         self._api_result_dispatcher.apply_result(key, payload)
 
-    def _apply_items(self, payload: object, *, prepend: bool, live_refresh: bool = False) -> None:
-        if self._history_timeline.apply_items(payload, prepend=prepend, live_refresh=live_refresh):
-            self._render_timeline(prepend=prepend)
-            thread_id = self._selected_thread_id
-            generation = self._selection_generation
-            if thread_id is not None:
-                self._composer_controller.apply_history_model_metadata(
-                    thread_id,
-                    generation,
-                    tuple(
-                        entry.turn_id
-                        for entry in self._history_timeline.entries
-                        if isinstance(entry.turn_id, str)
-                    ),
-                    self._history_timeline.turn_model_metadata,
-                    turn_access_metadata=self._history_timeline.turn_access_metadata,
-                )
+    _apply_items = view_callbacks.apply_items
 
-    def _render_timeline(self, *, prepend: bool = False) -> None:
-        self._history_timeline.render(
-            self.history_pane,
-            selected_thread_id=self._selected_thread_id,
-            usage_snapshots=self._usage_snapshots,
-            prepend=prepend,
-        )
+    _render_timeline = view_callbacks.render_timeline
 
-    def _apply_status(self, payload: object) -> None:
-        self._history_stream.apply_status(payload)
-        if isinstance(payload, Mapping) and isinstance(last := payload.get("last_turn"), Mapping):
-            if isinstance(thread_id := payload.get("thread_id"), str):
-                self.thread_pane.set_last_turn(thread_id, last)
+    _apply_status = view_callbacks.apply_status
 
     def _set_thread_active(self, thread_id: str, active: bool) -> None:
-        if active:
-            self._active_thread_ids.add(thread_id)
-        else:
-            self._active_thread_ids.discard(thread_id)
+        self._thread_session.set_thread_active(thread_id, active)
 
-    def _update_thread_activity(self, thread_id: str, state: str) -> None:
-        if state in ACTIVE_TURN_STATES:
-            self._thread_turn_statuses[thread_id] = state
-            self._active_thread_ids.add(thread_id)
-        else:
-            self._thread_turn_statuses.pop(thread_id, None)
-            self._active_thread_ids.discard(thread_id)
-        self.thread_pane.set_thread_statuses(self._thread_turn_statuses)
+    _update_thread_activity = view_callbacks.update_thread_activity
 
-    def load_older(self) -> None:
-        if self._selected_thread_id is None or self._next_cursor is None:
-            return
-        self._history_requests.request_older(self._history_request_context())
+    load_older = view_callbacks.load_older
 
-    def _apply_json_error(self, key: str, message: str) -> None:
-        self._api_result_dispatcher.apply_error(key, message)
+    _apply_json_error = view_callbacks.apply_json_error
 
-    def _apply_activity(self, generation: int, payload: object) -> None:
-        self._history_stream.apply_activity(generation, payload)
-        if (
-            self._closing
-            or generation != self._selection_generation
-            or not isinstance(payload, Mapping)
-            or payload.get("thread_id") != self._selected_thread_id
-        ):
-            return
-        thread_id = payload.get("thread_id")
-        if not isinstance(thread_id, str):
-            return
-        self._notification_controller.handle_activity(payload)
-        self._update_thread_status_from_activity(payload)
+    _apply_activity = view_callbacks.apply_activity
 
     def _sync_approval_controls(self) -> None:
-        self.activity_pane.set_control_available(
-            self._runtime_state == "console_started"
-            and self._control_token is not None
-            and not self._closing
-        )
+        self.activity_pane.set_control_available(self._approval_context().control_available)
+
+    _observe_approval_resolved_activity = view_callbacks.observe_approval_resolved_activity
 
     def _resolve_approval(self, request_id: object, decision: str) -> None:
         resolve_approval(self, request_id, decision)
@@ -1430,69 +1297,30 @@ class MainWindow(QMainWindow):
     def _reconnect(self, generation: int) -> None:
         self._history_stream.reconnect(generation)
 
+    def _on_history_stream_retry(self) -> None:
+        self._history_stream.on_reconnect_timeout()
+
     def closeEvent(self, event: QCloseEvent) -> None:
         self._tray_controller.handle_close_event(event)
 
     def _begin_exit(self) -> None:
-        if self._closing:
-            return
-        self._account_auth_controller.close()
-        self._closing = True
-        self._notify_workflow_readiness()
-        self._workflow_management_controller.shutdown()
-        self._bridge_runtime_observer.close()
-        self._global_stream_retry_timer.stop()
-        self.signal_timer.stop()
-        self.codex_update_auto_timer.stop()
-        self._invalidate_usage_sequence()
+        self._runtime_controller._begin_exit()
+
+    def _on_exit_tunnel_stopped(self) -> None:
+        self._runtime_controller._on_exit_tunnel_stopped()
+
+    def _on_exit_timeout(self) -> None:
+        self._runtime_controller._on_exit_timeout()
+
+    def _finish_exit(self) -> None:
+        self._runtime_controller._finish_exit()
+
+    def _abort_codex_update_probe(self) -> None:
         abort_update = getattr(self._codex_update_probe, "abort", None)
         if callable(abort_update):
             abort_update()
-        self._stop_external_thread_monitor()
-        self._composer_controller.set_control_available(False)
-        self.health_timer.stop()
-        self.thread_timer.stop()
-        self.selected_status_timer.stop()
-        self._history_requests.reset()
-        self.diagnostics_timer.stop()
-        self.readiness_timer.stop()
-        self.bridge_start_retry_timer.stop()
-        self.stop_confirmation_timer.stop()
-        self._codex_probe.abort()
-        self._exit_deadline = monotonic() + _EXIT_TIMEOUT_SECONDS
-        self.exit_timer.start()
-        self._tunnel.close(on_finished=self._on_exit_tunnel_stopped)
 
-    def _on_exit_tunnel_stopped(self) -> None:
-        if self._exit_finished or self._exit_shutdown_pending:
-            return
-        if self._detached_launch_started and self._control_token is not None:
-            self._exit_shutdown_pending = True
-            if self._managed_bridge_identity is not None:
-                timeout = self._bridge_lifecycle_controller.stop_confirmation_timeout()
-                self._exit_deadline = monotonic() + timeout + 1.0
-                self.exit_timer.start(max(1, int((timeout + 1.0) * 1_000)))
-            self._request_bridge_shutdown(allow_closing=True)
-            return
-        self._finish_exit()
-
-    def _on_exit_timeout(self) -> None:
-        if self._bridge_stop_confirmation.active:
-            self._exit_deadline = self._bridge_stop_confirmation.deadline + 1.0
-            self.exit_timer.start(max(1, int((self._exit_deadline - monotonic()) * 1_000)))
-            return
-        self._finish_exit()
-
-    def _finish_exit(self) -> None:
-        if self._exit_finished:
-            return
-        self._exit_finished = True
-        self._stop_external_thread_monitor()
-        self.exit_timer.stop()
-        self.diagnostics_timer.stop()
-        self.stop_confirmation_timer.stop()
-        self._client.abort_all()
-        self._launcher.close()
+    def _cleanup_view_resources(self) -> None:
         if self._usage_history_window is not None:
             self._usage_history_window.close()
         if self.tray_icon is not None:
@@ -1503,22 +1331,10 @@ class MainWindow(QMainWindow):
                     delete_later()
             except Exception:
                 pass
-        if self._restart_after_settings_apply:
-            try:
-                result = QProcess.startDetached(sys.argv[0], list(sys.argv[1:]))
-                restarted = (
-                    bool(result[0]) if isinstance(result, tuple) and result else bool(result)
-                )
-            except Exception:
-                restarted = False
-            self._restart_after_settings_apply = False
-            if not restarted:
-                QMessageBox.warning(
-                    self,
-                    tr("Settings"),
-                    tr(
-                        "Console could not restart. Launch it again to apply "
-                        "the validated settings."
-                    ),
-                )
-        self._quit_application()
+
+    def _show_restart_failure(self) -> None:
+        QMessageBox.warning(
+            self,
+            tr("Settings"),
+            tr("Console could not restart. Launch it again to apply the validated settings."),
+        )

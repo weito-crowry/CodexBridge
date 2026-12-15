@@ -3,7 +3,11 @@ from __future__ import annotations
 import pytest
 from PySide6.QtGui import QColor, QPalette, QTextCursor, QTextDocument
 
-from codex_bridge.console.diagnostics_panel import DiagnosticsPanelController
+from codex_bridge.console.diagnostics_panel import (
+    DiagnosticsPanelController,
+    DiagnosticsPanelPorts,
+    QtDiagnosticsPanelView,
+)
 
 
 class FakeScrollBar:
@@ -114,7 +118,18 @@ class FakeWindow:
         self.diagnostics_text = FakeText(self.events)
         self._diagnostics_reader = FakeReader(self.events)
         self.diagnostics_timer = FakeTimer(self.events)
-        self.controller = DiagnosticsPanelController(self)  # type: ignore[arg-type]
+        view = QtDiagnosticsPanelView(
+            self.diagnostics_pane,
+            self.diagnostics_toggle_button,
+            self.diagnostics_text,
+            warning_foreground=lambda: self.palette().color(self.foregroundRole()),
+        )
+        ports = DiagnosticsPanelPorts(
+            reader=self._diagnostics_reader,
+            timer=lambda: self.diagnostics_timer,
+            view=view,
+        )
+        self.controller = DiagnosticsPanelController(ports)
 
     def palette(self) -> QPalette:
         return self._palette
@@ -161,10 +176,32 @@ def test_hide_toggle_updates_button_and_stops_timer_without_clearing() -> None:
 def test_poll_error_or_empty_result_does_not_append(result: list[str] | Exception) -> None:
     window = FakeWindow()
     window._diagnostics_reader.result = result
+    window.diagnostics_pane.hidden = False
 
     window.controller._on_diagnostics_timeout()
 
     assert window.events == ["poll"]
+
+
+def test_visibility_is_idempotent_and_hidden_timeout_does_not_read() -> None:
+    window = FakeWindow()
+
+    window.controller.set_visible(True)
+    window.controller.set_visible(True)
+    window.controller.set_visible(False)
+    window.controller._on_diagnostics_timeout()
+
+    assert window.events == [
+        ("visible", True),
+        ("button", "Hide Diagnostics"),
+        "clear",
+        "reset",
+        "poll",
+        "start",
+        ("visible", False),
+        ("button", "Diagnostics"),
+        "stop",
+    ]
 
 
 @pytest.mark.parametrize(

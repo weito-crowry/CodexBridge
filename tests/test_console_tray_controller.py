@@ -6,7 +6,11 @@ import pytest
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QMainWindow, QSystemTrayIcon
 
-from codex_bridge.console.tray_controller import TrayController
+from codex_bridge.console.tray_controller import (
+    TrayController,
+    TrayControllerPorts,
+    TrayState,
+)
 
 _APPLICATION: QApplication | None = None
 
@@ -90,14 +94,46 @@ class FakeWindow(QMainWindow):
         self._tray_available = tray_available
         self._window_icon = FakeIcon(null=icon_null)
         self._tray_factory = tray_factory
-        self.tray_icon: Any | None = None
-        self.tray_menu: Any | None = None
-        self._tray_actions: dict[str, QAction] = {}
-        self._tray_usable = False
-        self._tray_notified = False
+        self._tray_state = TrayState()
         self._closing = False
         self.calls: list[str] = []
         self.controller: TrayController | None = None
+
+    @property
+    def tray_icon(self) -> Any | None:
+        return self._tray_state.tray_icon
+
+    @tray_icon.setter
+    def tray_icon(self, value: Any | None) -> None:
+        self._tray_state.tray_icon = value
+
+    @property
+    def tray_menu(self) -> Any | None:
+        return self._tray_state.tray_menu
+
+    @tray_menu.setter
+    def tray_menu(self, value: Any | None) -> None:
+        self._tray_state.tray_menu = value
+
+    @property
+    def _tray_actions(self) -> dict[str, QAction]:
+        return self._tray_state.actions
+
+    @property
+    def _tray_usable(self) -> bool:
+        return self._tray_state.usable
+
+    @_tray_usable.setter
+    def _tray_usable(self, value: bool) -> None:
+        self._tray_state.usable = value
+
+    @property
+    def _tray_notified(self) -> bool:
+        return self._tray_state.notified
+
+    @_tray_notified.setter
+    def _tray_notified(self, value: bool) -> None:
+        self._tray_state.notified = value
 
     def show(self) -> None:
         self.calls.append("show")
@@ -184,7 +220,25 @@ def _controller(
         icon_null=icon_null,
         tray_factory=tray_factory,
     )
-    controller = TrayController(window)
+    ports = TrayControllerPorts(
+        parent=window,
+        state=window._tray_state,
+        tray_available=tray_available,
+        window_icon=window._window_icon,
+        tray_factory=window._tray_factory,
+        is_closing=lambda: window._closing,
+        begin_exit=window._begin_exit,
+        action_callbacks=(
+            ("Start Bridge", window._start_bridge),
+            ("Stop Bridge", window._stop_bridge),
+            ("Restart Bridge", window._restart_bridge),
+            ("Start Tunnel", window._start_tunnel),
+            ("Stop Tunnel", window._stop_tunnel),
+            ("Restart Tunnel", window._restart_tunnel),
+        ),
+        message_clicked=lambda: None,
+    )
+    controller = TrayController(ports)
     window.controller = controller
     return window, controller, fake_tray, factory_calls
 
@@ -215,7 +269,26 @@ def test_build_keeps_tray_unusable_when_factory_or_set_icon_fails(fail_at: str) 
             (_ for _ in ()).throw(RuntimeError("factory failed")) if fail_at == "factory" else tray
         ),
     )
-    controller = TrayController(window)
+    controller = TrayController(
+        TrayControllerPorts(
+            parent=window,
+            state=window._tray_state,
+            tray_available=window._tray_available,
+            window_icon=window._window_icon,
+            tray_factory=window._tray_factory,
+            is_closing=lambda: window._closing,
+            begin_exit=window._begin_exit,
+            action_callbacks=(
+                ("Start Bridge", window._start_bridge),
+                ("Stop Bridge", window._stop_bridge),
+                ("Restart Bridge", window._restart_bridge),
+                ("Start Tunnel", window._start_tunnel),
+                ("Stop Tunnel", window._stop_tunnel),
+                ("Restart Tunnel", window._restart_tunnel),
+            ),
+            message_clicked=lambda: None,
+        )
+    )
     window.controller = controller
 
     controller.build()

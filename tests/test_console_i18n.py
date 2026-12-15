@@ -132,7 +132,18 @@ def test_catalog_placeholders_and_explicit_call_coverage():
     import codex_bridge.console.i18n as i18n
 
     root = Path(i18n.__file__).parent
-    catalog = json.loads((root / "locales" / "ja-JP.json").read_text(encoding="utf-8"))
+
+    def reject_duplicate_keys(entries):
+        result = {}
+        for key, value in entries:
+            assert key not in result, f"duplicate catalog key: {key}"
+            result[key] = value
+        return result
+
+    catalog = json.loads(
+        (root / "locales" / "ja-JP.json").read_text(encoding="utf-8"),
+        object_pairs_hook=reject_duplicate_keys,
+    )
 
     def fields(text):
         return sorted(
@@ -145,7 +156,9 @@ def test_catalog_placeholders_and_explicit_call_coverage():
         assert fields(source) == fields(translation), source
         assert translation, source
     missing = []
-    for path in root.glob("*.py"):
+    dynamic = []
+    for path in root.rglob("*.py"):
+        relative_path = path.relative_to(root).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if (
@@ -153,10 +166,12 @@ def test_catalog_placeholders_and_explicit_call_coverage():
                 and isinstance(node.func, ast.Name)
                 and node.func.id == "tr"
             ):
-                assert not isinstance(node.args[0], ast.JoinedStr), (path.name, node.lineno)
+                if isinstance(node.args[0], ast.JoinedStr):
+                    dynamic.append((relative_path, node.lineno))
                 if isinstance(node.args[0], ast.Constant) and node.args[0].value not in catalog:
-                    missing.append((path.name, node.lineno, node.args[0].value))
-    assert missing == []
+                    missing.append((relative_path, node.lineno, node.args[0].value))
+    assert dynamic == [], dynamic
+    assert missing == [], missing
 
 
 def test_configuration_error_guidance_preserves_source_name(tmp_path: Path):
@@ -440,13 +455,32 @@ def test_japanese_already_resolved_approval_uses_existing_control_branch(tmp_pat
     reply = FakeReply(b'{"error":"already_resolved"}', status=409)
     client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
     client.control_failed.connect(window._apply_control_failure)
-    window._approval_control_pending = True
+    window._selected_thread_id = "thread-1"
+    window._selection_generation = 1
+    window._runtime_state = "console_started"
+    window._control_token = "A" * 32
+    window._sync_approval_controls()
+    window.activity_pane.set_snapshot(
+        {
+            "thread_id": "thread-1",
+            "state": "needs_approval",
+            "pending_request": {
+                "request_id": "raw-id",
+                "method": "item/commandExecution/requestApproval",
+                "thread_id": "thread-1",
+                "turn_id": "turn-1",
+            },
+        }
+    )
+    window._resolve_approval("raw-id", "accept")
+    request = window._approval_controller.in_flight
+    assert request is not None
     try:
         assert client.post_control_approval(
-            "A" * 32, request_id="raw-id", decision="accept", key="control:approval"
+            "A" * 32, request_id="raw-id", decision="accept", key=request.key
         )
         reply.finished.emit()
-        assert window.activity_pane._approval_resolved
+        assert window._approval_controller.state.resolved
         assert not window._approval_control_pending
         assert window.activity_pane._approval_feedback.text() == tr(
             "Approval already resolved. Refreshing status…"

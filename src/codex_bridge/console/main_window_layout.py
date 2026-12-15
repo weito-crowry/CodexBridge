@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .account_auth_widget import AccountAuthPanel
 from .composer_widget import ComposerWidget
 from .configuration_error_presentation import format_configuration_error
 from .i18n import tr
@@ -148,26 +149,16 @@ def build_main_window_ui(window: MainWindow) -> None:
     codex_update_controls_layout.addWidget(window.codex_update_button)
     window.status_refresh_button = QPushButton(tr("Refresh"))
     window.status_close_button = QPushButton(tr("Close"))
-    window.account_auth_status_label = QLabel(tr("Codex account: status unavailable"))
-    window.account_auth_login_button = QPushButton(tr("Sign in / Re-sign in"))
-    window.account_auth_device_button = QPushButton(tr("Sign in with device code"))
-    window.account_auth_cancel_button = QPushButton(tr("Cancel sign-in"))
-    window.account_auth_refresh_button = QPushButton(tr("Refresh account status"))
-
     window.status_dialog = QDialog(window)
     window.status_dialog.setWindowTitle(tr("CodexBridge Status"))
     window.status_dialog.setModal(False)
     dialog_layout = QVBoxLayout(window.status_dialog)
-    account_auth_controls = QWidget(window.status_dialog)
-    account_auth_controls_layout = QHBoxLayout(account_auth_controls)
-    account_auth_controls_layout.setContentsMargins(0, 0, 0, 0)
-    for button in (
-        window.account_auth_login_button,
-        window.account_auth_device_button,
-        window.account_auth_cancel_button,
-        window.account_auth_refresh_button,
-    ):
-        account_auth_controls_layout.addWidget(button)
+    window.account_auth_panel = AccountAuthPanel(window.status_dialog)
+    window.account_auth_status_label = window.account_auth_panel.status_label
+    window.account_auth_login_button = window.account_auth_panel.login_button
+    window.account_auth_device_button = window.account_auth_panel.device_button
+    window.account_auth_cancel_button = window.account_auth_panel.cancel_button
+    window.account_auth_refresh_button = window.account_auth_panel.refresh_button
 
     def add_section(title: str, rows: list[tuple[str, QWidget]]) -> None:
         group = QGroupBox(title, window.status_dialog)
@@ -198,7 +189,7 @@ def build_main_window_ui(window: MainWindow) -> None:
     )
     add_section(
         tr("Codex account"),
-        [(tr("Account"), window.account_auth_status_label), ("", account_auth_controls)],
+        [(tr("Account"), window.account_auth_panel)],
     )
     add_section(
         tr("Usage"),
@@ -262,7 +253,11 @@ def build_main_window_ui(window: MainWindow) -> None:
     conversation_layout.setSpacing(0)
     conversation_layout.addWidget(window.history_pane, 1)
     conversation_layout.addWidget(composer_widget)
-    window.activity_pane = ActivityPane()
+    window.activity_pane = ActivityPane(
+        activity_state=window._activity_state,
+        approval_controller=window._approval_controller,
+        approval_context_provider=window._approval_context,
+    )
     window.splitter = QSplitter(Qt.Orientation.Horizontal)
     window.splitter.addWidget(window.thread_pane)
     window.splitter.addWidget(conversation_pane)

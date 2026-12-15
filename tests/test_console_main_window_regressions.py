@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QTimer
 
+from codex_bridge.console import main_window as main_window_module
 from codex_bridge.console import main_window_layout as main_window_layout_module
 from codex_bridge.console.config import ConsoleConfig
 from codex_bridge.console.main_window import MainWindow
@@ -21,7 +22,34 @@ def _window(
     *,
     client: FakeClient | None = None,
 ) -> MainWindow:
-    return MainWindow(config or _config(), api_client=client or FakeClient(), tray_available=False)
+    return MainWindow(
+        config or _config(),
+        api_client=client if client is not None else FakeClient(),
+        tray_available=False,
+    )
+
+
+def test_main_window_preserves_falsey_injected_api_client(monkeypatch) -> None:
+    _application()
+
+    class FalseyFakeClient(FakeClient):
+        def __bool__(self) -> bool:
+            return False
+
+    client = FalseyFakeClient()
+
+    def create_unexpected_client(*_args, **_kwargs):
+        raise AssertionError("injected client must be reused")
+
+    monkeypatch.setattr(main_window_module, "ApiClient", create_unexpected_client)
+
+    window = MainWindow(_config(), api_client=client, tray_available=False)
+    try:
+        assert window._client is client
+    finally:
+        window.close()
+
+    assert client.aborted_all
 
 
 def test_repeated_main_window_construction_does_not_reset_application_style(monkeypatch) -> None:

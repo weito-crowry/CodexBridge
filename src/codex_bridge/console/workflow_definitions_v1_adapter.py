@@ -1,0 +1,572 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtWidgets import QMessageBox, QWidget
+
+from .i18n import tr
+from .workflow_definition_controller import (
+    WorkflowDefinitionController,
+    WorkflowDefinitionViewPort,
+    WorkflowSavedRunSession,
+    WorkflowSavedRunSessionFactory,
+)
+from .workflow_definition_session import DefinitionEditingSession, SavedWorkflowRevision
+from .workflow_definitions_dialog import (
+    WorkflowDefinitionEditorWidget,
+    WorkflowDefinitionListWidget,
+    WorkflowDefinitionsDialog,
+)
+from .workflow_saved_run_dialog import SavedWorkflowRunDialog
+
+
+class _WorkflowDefinitionsViewBinding(WorkflowDefinitionViewPort):
+    """Binds one controller to an editor and a separately placed definition list."""
+
+    def __init__(
+        self,
+        editor: WorkflowDefinitionEditorWidget,
+        definition_list: WorkflowDefinitionListWidget,
+        surface: QWidget | None,
+    ) -> None:
+        self.editor = editor
+        self.definition_list = definition_list
+        self.surface = surface
+
+    def show(self) -> None:
+        if self.surface is not None:
+            self.surface.show()
+
+    def raise_(self) -> None:
+        if self.surface is not None:
+            self.surface.raise_()
+
+    def activateWindow(self) -> None:
+        if self.surface is not None:
+            self.surface.activateWindow()
+
+    def prepare_open(self) -> None:
+        if isinstance(self.surface, WorkflowDefinitionsDialog):
+            self.surface.prepare_open()
+        else:
+            self.editor.prepare_open()
+
+    def set_status(self, message: str) -> None:
+        self.editor.set_status(message)
+
+    def set_definition_rows(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        next_cursor: str | None,
+        *,
+        append: bool,
+    ) -> None:
+        self.definition_list.set_definition_rows(rows, next_cursor, append=append)
+
+    def select_list_definition(self, definition_id: str | None) -> None:
+        self.definition_list.select_list_definition(definition_id)
+
+    def set_latest_revision(self, revision: int) -> None:
+        self.editor.render_latest_revision(revision)
+
+    def set_latest_available(self, available: bool) -> None:
+        self.editor.render_latest_available(available)
+
+    def set_definition_busy(self, busy: bool) -> None:
+        self.editor.render_definition_busy(busy)
+
+    def set_saved_run_availability(self, *, bridge_ready: bool, busy: bool) -> None:
+        self.editor.render_saved_run_availability(bridge_ready=bridge_ready, busy=busy)
+
+    def restore_revision_selector(self) -> None:
+        self.editor.restore_revision_selector()
+
+    def begin_new_draft(self) -> None:
+        self.editor.render_new_draft()
+
+    def discard_draft(self) -> None:
+        self.editor.render_discarded_draft()
+
+    def render_new_draft(self) -> None:
+        self.editor.render_new_draft()
+
+    def render_discarded_draft(self) -> None:
+        self.editor.render_discarded_draft()
+
+    def clear_unapplied_graph_fragment(self) -> None:
+        self.editor.graph_widget.clear_unapplied_property_fragment()
+
+    def load_revision(
+        self,
+        payload: Mapping[str, object],
+        *,
+        definition_id: str,
+        latest_revision: int,
+        selected_revision: int,
+    ) -> bool:
+        return self.editor.load_revision(
+            payload,
+            definition_id=definition_id,
+            latest_revision=latest_revision,
+            selected_revision=selected_revision,
+        )
+
+    def render_revision(self, payload: Mapping[str, object]) -> None:
+        self.editor.render_revision(payload)
+
+    def set_validation_result(self, payload: object, *, fingerprint: str) -> bool:
+        return self.editor.set_validation_result(payload, fingerprint=fingerprint)
+
+    def render_validation_result(self, payload: object) -> None:
+        self.editor.render_validation_result(payload)
+
+    def set_validation_error(self, code: str) -> None:
+        self.editor.render_validation_error(code)
+
+    def set_mutation_state(
+        self,
+        *,
+        in_flight: bool = False,
+        unknown: bool = False,
+        retry_allowed: bool = False,
+    ) -> None:
+        self.editor.render_mutation_state(
+            in_flight=in_flight,
+            unknown=unknown,
+            retry_allowed=retry_allowed,
+        )
+
+    def clear_mutation_state(self) -> None:
+        self.editor.render_mutation_state()
+
+    def set_request_status(self, text: str) -> None:
+        self.editor.set_request_status(text)
+
+    def close(self, *, force: bool = False) -> bool:
+        if self.surface is None:
+            if force:
+                self.editor.stop_graph_refresh()
+            return True
+        if force and isinstance(self.surface, WorkflowDefinitionsDialog):
+            self.surface.force_close()
+            return True
+        return self.surface.close()
+
+
+class _SavedWorkflowRunSession(WorkflowSavedRunSession):
+    def __init__(self, dialog: SavedWorkflowRunDialog) -> None:
+        self._dialog = dialog
+
+    @property
+    def definition(self) -> SavedWorkflowRevision:
+        return self._dialog.definition
+
+    @property
+    def dialog(self) -> SavedWorkflowRunDialog:
+        return self._dialog
+
+    def raise_and_activate(self) -> None:
+        self._dialog.raise_()
+        self._dialog.activateWindow()
+
+    def show(self) -> None:
+        self._dialog.show()
+        self.raise_and_activate()
+
+    def hide(self) -> None:
+        self._dialog.hide()
+
+    def confirm_console_exit(self) -> bool:
+        return self._dialog.confirm_console_exit()
+
+    def set_available(self, available: bool) -> None:
+        self._dialog.set_available(available)
+
+    def set_retry_allowed(self, allowed: bool) -> None:
+        self._dialog.set_retry_allowed(allowed)
+
+    def set_submitting(self) -> None:
+        self._dialog.set_submitting()
+
+    def set_unknown(self, *, retry_allowed: bool, message: str) -> None:
+        self._dialog.set_unknown(retry_allowed=retry_allowed, message=message)
+
+    def set_failure(self, code: str) -> None:
+        self._dialog.set_failure(code)
+
+    def accept_run(self) -> None:
+        self._dialog.accept_run()
+
+    def close(self, *, force: bool = False) -> bool:
+        if force:
+            self._dialog.force_close()
+            return True
+        return self._dialog.close()
+
+
+class _SavedWorkflowRunSessionFactory(WorkflowSavedRunSessionFactory):
+    def __init__(self, parent: QWidget, *, modal: bool = True) -> None:
+        self._parent = parent
+        self._modal = modal
+
+    def open(
+        self,
+        definition: SavedWorkflowRevision,
+        allowed_roots: Sequence[str],
+        *,
+        on_submit: Callable[[object], None],
+        on_retry: Callable[[], None],
+        on_discard: Callable[[], None],
+        on_closed: Callable[[WorkflowSavedRunSession], None],
+    ) -> WorkflowSavedRunSession:
+        dialog = SavedWorkflowRunDialog(definition, allowed_roots, self._parent)
+        dialog.setModal(self._modal)
+        session = _SavedWorkflowRunSession(dialog)
+        dialog.submitted.connect(on_submit)
+        dialog.retry_requested.connect(on_retry)
+        dialog.unknown_discard_requested.connect(on_discard)
+
+        def finished() -> None:
+            on_closed(session)
+            dialog.deleteLater()
+
+        dialog.closed.connect(finished)
+        return session
+
+
+class WorkflowDefinitionsV1Adapter(QObject):
+    """Owns V1 definition widgets and connects them to the widget-free controller."""
+
+    opened = Signal()
+    closed = Signal()
+    saved_run_accepted = Signal(str)
+
+    def __init__(
+        self,
+        parent: QWidget,
+        client: object,
+        allowed_roots: Sequence[str],
+        readiness_provider: Callable[[], tuple[bool, str | None]],
+    ) -> None:
+        super().__init__(parent)
+        self._session = DefinitionEditingSession()
+        self._dialog = WorkflowDefinitionsDialog(parent, session=self._session)
+        self._view = _WorkflowDefinitionsViewBinding(
+            self._dialog.editor,
+            self._dialog.definition_list_widget,
+            self._dialog,
+        )
+        self._controller = WorkflowDefinitionController(
+            client=client,
+            allowed_roots=allowed_roots,
+            readiness_provider=readiness_provider,
+            view=self._view,
+            session=self._session,
+            confirm_discard=lambda action: self._dialog.confirm_discard(action),
+            confirm_pending_mutation_discard=self._confirm_pending_mutation_discard,
+            saved_run_sessions=_SavedWorkflowRunSessionFactory(self._dialog),
+            parent=self,
+        )
+        self._connect_dialog_actions()
+        self._controller.opened.connect(self.opened)
+        self._controller.closed.connect(self.closed)
+        self._controller.saved_run_accepted.connect(self.saved_run_accepted)
+
+    @property
+    def dialog(self) -> WorkflowDefinitionsDialog:
+        return self._dialog
+
+    @property
+    def controller(self) -> WorkflowDefinitionController:
+        return self._controller
+
+    @property
+    def is_open(self) -> bool:
+        return self._controller.is_open
+
+    @property
+    def has_inflight_mutation(self) -> bool:
+        return self._controller.has_inflight_mutation
+
+    @property
+    def has_pending_saved_run(self) -> bool:
+        return self._controller.has_pending_saved_run
+
+    @property
+    def _saved_run_dialog(self) -> SavedWorkflowRunDialog | None:
+        session = self._controller._saved_run_session
+        return session.dialog if isinstance(session, _SavedWorkflowRunSession) else None
+
+    def open(self) -> None:
+        self._controller.open()
+
+    def close(self, *, force: bool = False) -> None:
+        self._controller.close(force=force)
+
+    def notify_readiness_changed(self) -> None:
+        self._controller.notify_readiness_changed()
+
+    def shutdown(self) -> None:
+        self._controller.shutdown()
+
+    def activate_view(self) -> None:
+        self._controller.activate_view()
+
+    def deactivate_view(self) -> None:
+        self._controller.deactivate_view()
+
+    def _connect_dialog_actions(self) -> None:
+        dialog = self._dialog
+        controller = self._controller
+        dialog.refresh_requested.connect(controller.refresh)
+        dialog.load_more_requested.connect(controller.load_more)
+        dialog.new_definition_requested.connect(controller._new_definition)
+        dialog.definition_selected.connect(controller._select_definition)
+        dialog.revision_requested.connect(controller._select_revision)
+        dialog.latest_requested.connect(controller._select_latest)
+        dialog.reload_requested.connect(controller._reload_selected)
+        dialog.validate_requested.connect(controller._validate_draft)
+        dialog.save_requested.connect(controller._save_draft)
+        dialog.retry_requested.connect(controller._retry_pending_mutation)
+        dialog.discard_pending_requested.connect(controller._discard_pending_mutation)
+        dialog.close_requested.connect(controller.on_close_confirmed)
+        dialog.run_saved_revision_requested.connect(controller._open_saved_run_dialog)
+        dialog.finished.connect(lambda _result: controller.on_view_closed())
+
+    def _confirm_pending_mutation_discard(self) -> bool:
+        answer = QMessageBox.question(
+            self._dialog,
+            tr("Discard unresolved save"),
+            tr("Discard the unresolved save request? The server may already have applied it."),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+
+class WorkflowDefinitionsV2Adapter(QObject):
+    """Owns one V2 definition session and binds it to the shared editor widget."""
+
+    opened = Signal()
+    closed = Signal()
+    saved_run_accepted = Signal(str)
+
+    def __init__(
+        self,
+        parent: QWidget,
+        client: object,
+        allowed_roots: Sequence[str],
+        readiness_provider: Callable[[], tuple[bool, str | None]],
+        editor: WorkflowDefinitionEditorWidget,
+        definition_list: WorkflowDefinitionListWidget,
+        saved_run_start_allowed: Callable[[], bool] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._parent_widget = parent
+        self._editor = editor
+        self._definition_list = definition_list
+        self._session = editor._session
+        self._view = _WorkflowDefinitionsViewBinding(editor, definition_list, None)
+        self._view_active = False
+        self._shutdown = False
+        self._controller = WorkflowDefinitionController(
+            client=client,
+            allowed_roots=allowed_roots,
+            readiness_provider=readiness_provider,
+            view=self._view,
+            session=self._session,
+            confirm_discard=lambda action: self._editor.confirm_discard(action),
+            confirm_pending_mutation_discard=self._confirm_pending_mutation_discard,
+            saved_run_sessions=_SavedWorkflowRunSessionFactory(parent, modal=False),
+            saved_run_start_allowed=saved_run_start_allowed,
+            parent=self,
+        )
+        self._connect_actions()
+        self._controller.opened.connect(self.opened)
+        self._controller.closed.connect(self.closed)
+        self._controller.saved_run_accepted.connect(self.saved_run_accepted)
+
+    @property
+    def editor(self) -> WorkflowDefinitionEditorWidget:
+        return self._editor
+
+    @property
+    def session(self) -> DefinitionEditingSession:
+        return self._session
+
+    @property
+    def controller(self) -> WorkflowDefinitionController:
+        return self._controller
+
+    @property
+    def is_open(self) -> bool:
+        """Whether the V2 definitions page is visible, not whether its session lives."""
+        return self._view_active
+
+    @property
+    def session_alive(self) -> bool:
+        return self._controller.is_open
+
+    @property
+    def has_inflight_mutation(self) -> bool:
+        return self._controller.has_inflight_mutation
+
+    @property
+    def has_pending_saved_run(self) -> bool:
+        return self._controller.has_pending_saved_run
+
+    @property
+    def has_saved_run_session(self) -> bool:
+        return self._controller._saved_run_session is not None
+
+    def notify_start_availability_changed(self) -> None:
+        self._controller._update_saved_run_availability()
+
+    def open(self) -> None:
+        if self._shutdown or self._view_active:
+            return
+        self._view_active = True
+        if not self._controller.is_open:
+            self._controller.open()
+            return
+        has_pending_read = (
+            self._controller._pending_revision_sync is not None
+            or self._controller._interrupted_read is not None
+        )
+        self._controller.activate_view()
+        if (
+            not has_pending_read
+            and self._controller._inflight is None
+            and self._controller._pending_mutation is None
+        ):
+            self._controller.refresh()
+        self._editor.refresh_graph_if_visible()
+
+    def close(self, *, force: bool = False) -> None:
+        if force:
+            self.deactivate_view()
+            return
+        if self._editor.confirm_close():
+            self.deactivate_view()
+
+    def notify_readiness_changed(self) -> None:
+        self._controller.notify_readiness_changed()
+
+    def shutdown(self) -> None:
+        if self._shutdown:
+            return
+        self._shutdown = True
+        self._view_active = False
+        self._editor.stop_graph_refresh()
+        self._controller.shutdown()
+
+    def activate_view(self) -> None:
+        self.open()
+
+    def deactivate_view(self) -> None:
+        if not self._view_active:
+            return
+        self._view_active = False
+        self._controller.deactivate_view()
+        self._editor.stop_graph_refresh()
+
+    def refresh(self) -> None:
+        if self._view_active:
+            self._controller.refresh()
+
+    def load_more(self) -> None:
+        if self._view_active:
+            self._controller.load_more()
+
+    def new_definition(self) -> None:
+        if self._view_active:
+            self._controller._new_definition()
+
+    def confirm_exit(self) -> bool:
+        if not self._controller.is_open:
+            return True
+        controller = self._controller
+        pending_mutation = controller._pending_mutation
+        approved_mutation_id = (
+            pending_mutation.mutation_id if pending_mutation is not None else None
+        )
+        if pending_mutation is not None:
+            if not self._confirm_pending_mutation_discard():
+                return False
+
+        draft_generation = self._session.draft_generation
+        discard_draft = self._session.is_dirty
+        if discard_draft:
+            answer = QMessageBox.question(
+                self._editor,
+                tr("Discard unsaved definition"),
+                tr(
+                    "Discard the unsaved definition draft before {p0}?",
+                    p0=tr("closing the Console"),
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+            if self._session.draft_generation != draft_generation:
+                return False
+
+        current_pending = controller._pending_mutation
+        inflight = controller._inflight
+        inflight_mutation = (
+            inflight if inflight is not None and inflight.kind in {"create", "update"} else None
+        )
+        if approved_mutation_id is None:
+            if current_pending is not None or inflight_mutation is not None:
+                return False
+        elif (
+            current_pending is not None and current_pending.mutation_id != approved_mutation_id
+        ) or (
+            inflight_mutation is not None and inflight_mutation.mutation_id != approved_mutation_id
+        ):
+            return False
+
+        if approved_mutation_id is not None:
+            if inflight_mutation is not None:
+                controller._cancel_inflight()
+            current_pending = controller._pending_mutation
+            if current_pending is not None and current_pending.mutation_id == approved_mutation_id:
+                controller._pending_mutation = None
+                self._session.set_mutation_state("idle")
+                self._view.clear_mutation_state()
+
+        if (
+            discard_draft
+            and self._session.is_dirty
+            and self._session.draft_generation == draft_generation
+        ):
+            controller.on_close_confirmed()
+        return True
+
+    def _connect_actions(self) -> None:
+        controller = self._controller
+        self._definition_list.refresh_requested.connect(self.refresh)
+        self._definition_list.load_more_requested.connect(self.load_more)
+        self._definition_list.new_definition_requested.connect(self.new_definition)
+        self._definition_list.definition_selected.connect(controller._select_definition)
+        self._editor.revision_requested.connect(controller._select_revision)
+        self._editor.latest_requested.connect(controller._select_latest)
+        self._editor.reload_requested.connect(controller._reload_selected)
+        self._editor.validate_requested.connect(controller._validate_draft)
+        self._editor.save_requested.connect(controller._save_draft)
+        self._editor.run_saved_revision_requested.connect(controller._open_saved_run_dialog)
+        self._editor.retry_requested.connect(controller._retry_pending_mutation)
+        self._editor.discard_pending_requested.connect(controller._discard_pending_mutation)
+        self._editor.close_requested.connect(controller.on_close_confirmed)
+
+    def _confirm_pending_mutation_discard(self) -> bool:
+        answer = QMessageBox.question(
+            self._parent_widget,
+            tr("Discard unresolved save"),
+            tr("Discard the unresolved save request? The server may already have applied it."),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes

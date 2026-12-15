@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import os
 from collections.abc import Collection, Mapping, Sequence
+from typing import Literal, cast
 
-from PySide6.QtCore import QDir, QPoint, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QDir, QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -82,8 +83,21 @@ class ThreadListPane(QWidget):
     _RUNNING_MARKER_ROLE = Qt.ItemDataRole.UserRole + 6
     _OTHER_GROUP_KEY = "\x00other"
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        allow_thread_modification: bool = True,
+        notify_on_current_item: bool = False,
+        presentation_mode: Literal["v1", "v2"] = "v1",
+    ) -> None:
         super().__init__(parent)
+        if presentation_mode not in {"v1", "v2"}:
+            raise ValueError(f"Unsupported thread list presentation mode: {presentation_mode}")
+        self._presentation_mode = presentation_mode
+        if presentation_mode == "v2":
+            self.setObjectName("v2ThreadListPane")
+        self._allow_thread_modification = allow_thread_modification
         self._threads: list[dict[str, object]] = []
         self._server_threads: list[dict[str, object]] = []
         self._external_running_threads: dict[str, dict[str, object]] = {}
@@ -104,17 +118,29 @@ class ThreadListPane(QWidget):
         self._spinner_timer.setInterval(_SPINNER_INTERVAL_MS)
         self._spinner_timer.timeout.connect(self._advance_running_spinner)
         title = QLabel(tr("Threads"))
+        if presentation_mode == "v2":
+            title.setObjectName("v2ThreadListTitle")
         self.refresh_button = QPushButton(tr("Refresh"))
+        if presentation_mode == "v2":
+            self.refresh_button.setObjectName("v2ThreadListRefresh")
         self.filter_edit = QLineEdit()
+        if presentation_mode == "v2":
+            self.filter_edit.setObjectName("v2ThreadListFilter")
+            self.filter_edit.setMinimumHeight(38)
         self.filter_edit.setPlaceholderText(tr("Filter threads"))
         self.list_widget = QTreeWidget()
         self.list_widget.setObjectName("threadList")
         self.list_widget.setHeaderHidden(True)
+        if presentation_mode == "v2":
+            self.list_widget.setIconSize(QSize(16, 16))
+            self.list_widget.setIndentation(16)
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
         self.filter_edit.textChanged.connect(self._render)
         self.list_widget.itemActivated.connect(self._emit_selected)
         self.list_widget.itemClicked.connect(self._emit_selected)
         self.list_widget.currentItemChanged.connect(self._remember_selected_thread)
+        if notify_on_current_item:
+            self.list_widget.currentItemChanged.connect(self._emit_current_selected)
         self.list_widget.itemCollapsed.connect(self._group_collapsed)
         self.list_widget.itemExpanded.connect(self._group_expanded)
         self.list_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -122,7 +148,18 @@ class ThreadListPane(QWidget):
         header, self.name_untitled_button = build_thread_list_header(
             title, self.refresh_button, self.bulk_thread_naming_requested.emit
         )
+        if presentation_mode == "v2":
+            header.setContentsMargins(0, 0, 0, 0)
+            header.setSpacing(5)
+            self.name_untitled_button.setMinimumHeight(30)
+            self.refresh_button.setMinimumHeight(30)
+        if not allow_thread_modification:
+            self.name_untitled_button.setEnabled(False)
+            self.name_untitled_button.setToolTip(tr("Available in a later version."))
         layout = QVBoxLayout(self)
+        if presentation_mode == "v2":
+            layout.setContentsMargins(14, 10, 14, 12)
+            layout.setSpacing(10)
         layout.addLayout(header)
         layout.addWidget(self.filter_edit)
         layout.addWidget(self.list_widget, 1)
@@ -161,6 +198,49 @@ class ThreadListPane(QWidget):
         ):
             self._selected_thread_id = None
         self._render()
+
+    def restore_selected_thread(self, thread_id: str | None) -> bool:
+        selected_id = (
+            thread_id
+            if isinstance(thread_id, str) and self._thread_for_id(thread_id) is not None
+            else None
+        )
+        self._selected_thread_id = selected_id
+        item = self._tree_item_for_thread(selected_id) if selected_id is not None else None
+        if item is self.list_widget.currentItem():
+            return selected_id is not None
+
+        scroll = self.list_widget.verticalScrollBar().value()
+        was_rendering = self._rendering
+        self._rendering = True
+        try:
+            self.list_widget.setCurrentItem(cast(QTreeWidgetItem, item))
+            self.list_widget.verticalScrollBar().setValue(scroll)
+        finally:
+            self._rendering = was_rendering
+        return selected_id is not None
+
+    def _tree_item_for_thread(self, thread_id: str) -> QTreeWidgetItem | None:
+        def visit(item: QTreeWidgetItem) -> QTreeWidgetItem | None:
+            for index in range(item.childCount()):
+                child = item.child(index)
+                if child is None:
+                    continue
+                if child.data(0, Qt.ItemDataRole.UserRole) == thread_id:
+                    return child
+                nested = visit(child)
+                if nested is not None:
+                    return nested
+            return None
+
+        for index in range(self.list_widget.topLevelItemCount()):
+            top_level_item = self.list_widget.topLevelItem(index)
+            if top_level_item is None:
+                continue
+            found = visit(top_level_item)
+            if found is not None:
+                return found
+        return None
 
     def _rebuild_threads(self) -> None:
         combined: list[dict[str, object]] = []
@@ -386,6 +466,8 @@ class ThreadListPane(QWidget):
                 group_cwd = group_cwds[group_key]
                 state_key = group_key if group_key is not None else self._OTHER_GROUP_KEY
                 parent = QTreeWidgetItem([project_label(group_key, group_cwd)])
+                if self._presentation_mode == "v2":
+                    parent.setSizeHint(0, QSize(0, 36))
                 parent.setData(0, Qt.ItemDataRole.UserRole, None)
                 if running:
                     parent.setData(0, self._RUNNING_PROJECT_ROLE, True)
@@ -415,6 +497,8 @@ class ThreadListPane(QWidget):
                     )
                     status_marker = "" if marker_kind is not None else _thread_status_marker(status)
                     item = QTreeWidgetItem([f"{status_marker}{title}" if status_marker else title])
+                    if self._presentation_mode == "v2":
+                        item.setSizeHint(0, QSize(0, 44))
                     item.setData(0, Qt.ItemDataRole.UserRole, thread_id)
                     item.setToolTip(0, thread_id)
                     last = self._last_turns.get(thread_id)
@@ -493,6 +577,8 @@ class ThreadListPane(QWidget):
             ]
             if matching_running_groups:
                 running_section = QTreeWidgetItem([tr("Currently running")])
+                if self._presentation_mode == "v2":
+                    running_section.setSizeHint(0, QSize(0, 38))
                 running_section.setData(0, Qt.ItemDataRole.UserRole, None)
                 running_section.setData(0, self._RUNNING_SECTION_ROLE, True)
                 self.list_widget.addTopLevelItem(running_section)
@@ -566,6 +652,17 @@ class ThreadListPane(QWidget):
     def _emit_selected(self, item: QTreeWidgetItem, _column: int = 0) -> None:
         thread_id = item.data(0, Qt.ItemDataRole.UserRole)
         if isinstance(thread_id, str):
+            self._selected_thread_id = thread_id
+            self.thread_selected.emit(thread_id)
+
+    def _emit_current_selected(
+        self, current: QTreeWidgetItem | None, previous: QTreeWidgetItem | None
+    ) -> None:
+        if self._rendering or current is None:
+            return
+        thread_id = current.data(0, Qt.ItemDataRole.UserRole)
+        previous_id = previous.data(0, Qt.ItemDataRole.UserRole) if previous is not None else None
+        if isinstance(thread_id, str) and thread_id != previous_id:
             self._selected_thread_id = thread_id
             self.thread_selected.emit(thread_id)
 
@@ -653,6 +750,9 @@ class ThreadListPane(QWidget):
         rename_action.triggered.connect(
             lambda _checked=False, thread_id=thread_id: self.thread_rename_requested.emit(thread_id)
         )
+        if not self._allow_thread_modification:
+            rename_action.setEnabled(False)
+            rename_action.setToolTip(tr("Available in a later version."))
         open_codex_action = menu.addAction(tr("Open in Codex App"))
         open_codex_action.triggered.connect(
             lambda _checked=False, thread_id=thread_id: self.thread_open_requested.emit(thread_id)
@@ -671,6 +771,9 @@ class ThreadListPane(QWidget):
         copy_content_action.triggered.connect(
             lambda _checked=False, thread_id=thread_id: self.thread_copy_requested.emit(thread_id)
         )
+        if not self._allow_thread_modification:
+            copy_content_action.setEnabled(False)
+            copy_content_action.setToolTip(tr("Available in a later version."))
         menu.addSeparator()
         open_cwd_action = menu.addAction(tr("Open working folder"))
         thread = self._thread_for_id(thread_id)
@@ -696,7 +799,9 @@ class ThreadListPane(QWidget):
         openable = self._openable_cwd(cwd) is not None
 
         new_thread_action = menu.addAction(tr("Start a new thread…"))
-        new_thread_action.setEnabled(openable)
+        new_thread_action.setEnabled(openable and self._allow_thread_modification)
+        if not self._allow_thread_modification:
+            new_thread_action.setToolTip(tr("Available in a later version."))
         new_thread_action.triggered.connect(
             lambda _checked=False, cwd=cwd: self.new_thread_for_folder_requested.emit(cwd)
         )

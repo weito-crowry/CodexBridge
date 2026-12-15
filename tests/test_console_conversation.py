@@ -217,6 +217,93 @@ def test_conversation_keeps_all_timeline_kinds_ordered_and_separates_commentary(
     pane.close()
 
 
+def test_v2_conversation_uses_role_bubbles_plain_codex_body_and_collapsible_tool_rows(
+    fake_clipboard,
+) -> None:
+    application = QApplication.instance() or QApplication([])
+    assert application is not None
+    pane = HistoryPane(presentation_mode="v2", center_content_max_width=960)
+    entries = (
+        TimelineEntry("turn-1", "user-1", "User", "You", "Question for Codex", None, ()),
+        TimelineEntry("turn-1", "agent-1", "Agent", "Codex", "Answer from Codex", None, ()),
+        TimelineEntry(
+            "turn-1",
+            "tool-1",
+            "Command",
+            "Terminal",
+            "python -m compileall -q src",
+            "completed",
+            ("exit code: 0",),
+        ),
+    )
+    pane.set_timeline(entries)
+    pane.resize(1_280, 640)
+    pane.show()
+    _process_layout(application)
+
+    user_row = pane._timeline_row_widgets[("card", "turn-1", "user-1")]
+    agent_row = pane._timeline_row_widgets[("card", "turn-1", "agent-1")]
+    tool_row = pane._timeline_row_widgets[("card", "turn-1", "tool-1")]
+    user_bubble = user_row.findChild(QWidget, "conversationUserBubble")
+    user_body = user_row.findChild(QTextBrowser, "conversationTextBody")
+    disclosure = tool_row.findChild(QPushButton, "conversationDisclosure")
+
+    assert pane._presentation_mode == "v2"
+    assert pane._scroll.frameShape() == QFrame.Shape.NoFrame
+    assert pane._content.maximumWidth() == 960
+    assert user_row.property("presentationMode") == "v2"
+    assert agent_row.property("presentationMode") == "v2"
+    assert user_bubble is not None
+    assert user_body is not None and user_body.width() > 0 and user_body.height() > 0
+    assert user_bubble.width() < user_row.width()
+    assert user_row.findChild(QLabel, "conversationRoleMarker").accessibleName() == "You"
+    assert user_row.findChild(QLabel, "conversationMessageKind").text() == "You"
+    assert user_row.findChild(QPushButton, "conversationCopyMessageButton") is not None
+    assert agent_row.findChild(QWidget, "conversationUserBubble") is None
+    assert agent_row.findChild(QWidget, "conversationTextBody") is not None
+    assert tool_row.objectName() == "conversationEvent"
+    assert tool_row.property("presentationMode") == "v2"
+    assert disclosure is not None and not disclosure.isChecked()
+    assert pane.details_mode_button.isVisible()
+    assert pane.messages_mode_button.isVisible()
+
+    user_row.findChild(QPushButton, "conversationCopyMessageButton").click()
+    assert fake_clipboard.text() == "Question for Codex"
+    disclosure.click()
+    _process_layout(application)
+    assert disclosure.isChecked()
+    assert tool_row.findChild(QWidget, "conversationDisclosureContent").isVisible()
+    pane.close()
+
+
+def test_v2_history_keeps_visible_scroll_anchor_when_older_rows_are_prepended() -> None:
+    application = QApplication.instance() or QApplication([])
+    assert application is not None
+    pane = HistoryPane(presentation_mode="v2", center_content_max_width=960)
+    entries = tuple(
+        TimelineEntry(
+            "turn", f"item-{index}", "Agent", "Codex", f"response {index} " * 15, None, ()
+        )
+        for index in range(30)
+    )
+    pane.resize(1_000, 560)
+    pane.set_timeline(entries)
+    pane.show()
+    _process_layout(application)
+    scrollbar = pane._scroll.verticalScrollBar()
+    scrollbar.setValue(max(0, scrollbar.maximum() // 2))
+    anchor = pane._visible_scroll_anchor()
+    assert anchor is not None
+
+    older = TimelineEntry("older-turn", "older-item", "Agent", "Codex", "older response", None, ())
+    pane.set_timeline((older, *entries), has_older=True, prepend=True)
+    _process_layout(application)
+
+    anchor_widget = pane._timeline_row_widgets[anchor[0]]
+    assert abs(anchor_widget.geometry().top() - scrollbar.value() - anchor[1]) <= 2
+    pane.close()
+
+
 def test_conversation_styles_follow_light_and_dark_appearance_tokens() -> None:
     for theme in (theme_for_scheme("light"), theme_for_scheme("dark")):
         stylesheet = stylesheet_for_theme(theme)

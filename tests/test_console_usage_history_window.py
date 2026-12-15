@@ -561,7 +561,9 @@ def test_manual_refresh_keeps_custom_range(tmp_path: Path) -> None:
     assert window.start_edit.dateTime().toSecsSinceEpoch() == start
     assert window.end_edit.dateTime().toSecsSinceEpoch() == end
     assert window.five_hour_series.count() == 1
-    assert window.updated_label.text().startswith("Updated ")
+    assert window.updated_label.text() == (
+        "Updated " + datetime.fromtimestamp(now).astimezone().strftime("%H:%M")
+    )
     window.close()
 
 

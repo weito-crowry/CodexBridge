@@ -1,0 +1,724 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+
+from PySide6.QtCore import QModelIndex, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QResizeEvent
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QStackedWidget,
+    QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..i18n import tr
+from ..workflow_controller import (
+    WorkflowDetailSnapshot,
+    WorkflowGraphSnapshot,
+    WorkflowListUpdate,
+)
+from ..workflow_definitions_dialog import WorkflowDefinitionListWidget
+from ..workflow_execution_v2_widget import WorkflowExecutionV2Widget
+from ..workflow_graph_widget import WorkflowExecutionGraphWidget
+from ..workflow_messages import workflow_error_message
+from ..workflows_dialog import (
+    _codex_job_list_item,
+    _display_identifier,
+    _display_job_identifier,
+    _extract_final_text,
+    _format_workflow_row,
+    _redact_result,
+    _safe_state,
+    workflow_status_label,
+)
+
+DEFINITIONS_SUBPAGE = "definitions"
+RUN_HISTORY_SUBPAGE = "runs"
+
+
+class WorkflowNavigationPage(QWidget):
+    """V2's Workflow navigation and fetched run summary list."""
+
+    subpage_selected = Signal(str)
+    workflow_selected = Signal(str)
+    selection_cleared = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("v2WorkflowNavigation")
+        self._subpage = ""
+        self._rows: dict[str, dict[str, object]] = {}
+        self._selected_workflow_id: str | None = None
+        self._has_snapshot = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+        mode_layout = QHBoxLayout()
+        mode_layout.setSpacing(4)
+        self.definitions_button = QPushButton(tr("Definitions"), self)
+        self.run_history_button = QPushButton(tr("Run history"), self)
+        self.definitions_button.setCheckable(True)
+        self.run_history_button.setCheckable(True)
+        self.subpage_button_group = QButtonGroup(self)
+        self.subpage_button_group.setExclusive(True)
+        self.subpage_button_group.addButton(self.definitions_button)
+        self.subpage_button_group.addButton(self.run_history_button)
+        mode_layout.addWidget(self.definitions_button, 1)
+        mode_layout.addWidget(self.run_history_button, 1)
+        layout.addLayout(mode_layout)
+
+        self.subpage_stack = QStackedWidget(self)
+        self.definitions_navigation = QWidget(self.subpage_stack)
+        self.run_history_navigation = QWidget(self.subpage_stack)
+        self.subpage_stack.addWidget(self.definitions_navigation)
+        self.subpage_stack.addWidget(self.run_history_navigation)
+        layout.addWidget(self.subpage_stack, 1)
+
+        definitions_layout = QVBoxLayout(self.definitions_navigation)
+        definitions_layout.setContentsMargins(0, 0, 0, 0)
+        definitions_layout.setSpacing(6)
+        self.definition_list_widget = WorkflowDefinitionListWidget(
+            self.definitions_navigation,
+            filter_enabled=True,
+            show_list_status=True,
+        )
+        self.definitions_list = self.definition_list_widget.definition_list
+        self.definition_search_edit = self.definition_list_widget.search_edit
+        self.definitions_list_status_label = self.definition_list_widget.list_status_label
+        self.definitions_refresh_button = self.definition_list_widget.update_button
+        self.definitions_load_more_button = self.definition_list_widget.load_more_button
+        self.new_definition_button = self.definition_list_widget.new_button
+        definitions_layout.addWidget(self.definition_list_widget, 1)
+
+        run_layout = QVBoxLayout(self.run_history_navigation)
+        run_layout.setContentsMargins(0, 0, 0, 0)
+        run_layout.setSpacing(6)
+        self.search_edit = QLineEdit(self.run_history_navigation)
+        self.search_edit.setObjectName("v2WorkflowRunFilter")
+        self.search_edit.setPlaceholderText(tr("Filter loaded runs"))
+        self.search_edit.setAccessibleName(tr("Filter loaded runs"))
+        run_layout.addWidget(self.search_edit)
+        self.list_status_label = QLabel(
+            tr("Run history has not been loaded."), self.run_history_navigation
+        )
+        self.list_status_label.setObjectName("v2WorkflowRunListStatus")
+        self.list_status_label.setWordWrap(True)
+        run_layout.addWidget(self.list_status_label)
+        self.workflow_list = QTreeWidget(self.run_history_navigation)
+        self.workflow_list.setObjectName("v2WorkflowRunList")
+        self.workflow_list.setHeaderLabels([tr("Workflow"), tr("Status"), tr("Updated")])
+        self.workflow_list.setRootIsDecorated(False)
+        self.workflow_list.setItemsExpandable(False)
+        self.workflow_list.setUniformRowHeights(True)
+        self.workflow_list.setSelectionBehavior(QTreeWidget.SelectionBehavior.SelectRows)
+        self.workflow_list.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
+        self.workflow_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.workflow_list.header().setStretchLastSection(True)
+        self.workflow_list.setAccessibleName(tr("Workflow run history"))
+        run_layout.addWidget(self.workflow_list, 1)
+
+        self.definitions_button.clicked.connect(lambda: self.select_subpage(DEFINITIONS_SUBPAGE))
+        self.run_history_button.clicked.connect(lambda: self.select_subpage(RUN_HISTORY_SUBPAGE))
+        self.search_edit.textChanged.connect(self._apply_filter)
+        self.workflow_list.currentItemChanged.connect(self._on_current_item_changed)
+        self.select_subpage(DEFINITIONS_SUBPAGE, emit=False)
+        self.set_list_status("not_loaded")
+
+    @property
+    def subpage(self) -> str:
+        return self._subpage
+
+    @property
+    def selected_workflow_id(self) -> str | None:
+        return self._selected_workflow_id
+
+    def select_subpage(self, subpage: str, *, emit: bool = True) -> None:
+        resolved = RUN_HISTORY_SUBPAGE if subpage == RUN_HISTORY_SUBPAGE else DEFINITIONS_SUBPAGE
+        if resolved == self._subpage:
+            return
+        self._subpage = resolved
+        is_run_history = resolved == RUN_HISTORY_SUBPAGE
+        self.definitions_button.setChecked(not is_run_history)
+        self.run_history_button.setChecked(is_run_history)
+        self.subpage_stack.setCurrentIndex(1 if is_run_history else 0)
+        if emit:
+            self.subpage_selected.emit(resolved)
+
+    def set_bridge_ready(self, ready: bool) -> None:
+        if ready:
+            if self._has_snapshot:
+                self.set_list_status("stale")
+            return
+        self.set_list_status("stale" if self._has_snapshot else "unavailable")
+
+    def set_list_status(
+        self,
+        state: str,
+        *,
+        message: str | None = None,
+        count: int | None = None,
+        truncated: bool = False,
+    ) -> None:
+        if state == "loaded":
+            self._has_snapshot = True
+            displayed = tr("Showing {p0} loaded runs", p0=count or 0)
+            if truncated:
+                displayed = tr("Showing the newest 50 workflows")
+        elif state == "empty":
+            self._has_snapshot = True
+            displayed = tr("No runs found.")
+        elif state == "loading":
+            displayed = (
+                tr("Refreshing run history; previous results remain visible.")
+                if self._has_snapshot
+                else tr("Loading run history…")
+            )
+        elif state == "stale":
+            state = "stale" if self._has_snapshot else "not_loaded"
+            displayed = (
+                tr("Showing previously loaded run history.")
+                if self._has_snapshot
+                else tr("Run history has not been loaded.")
+            )
+        elif state == "unavailable":
+            displayed = (
+                tr("Showing previously loaded run history.")
+                if self._has_snapshot
+                else tr("Workflow connection is unavailable.")
+            )
+            if self._has_snapshot:
+                state = "stale"
+        elif state == "failed":
+            displayed = (
+                tr("Could not update run history; showing previous results.")
+                if self._has_snapshot
+                else tr("Could not load run history.")
+            )
+        else:
+            state = "not_loaded"
+            displayed = tr("Run history has not been loaded.")
+        if message:
+            displayed = f"{displayed}\n{message}"
+        self.list_status_label.setProperty("state", state)
+        self.list_status_label.setText(displayed)
+
+    def set_workflows(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        *,
+        selected_workflow_id: str | None,
+    ) -> WorkflowListUpdate:
+        previous_rows = self._rows
+        current = {
+            workflow_id: dict(row)
+            for row in rows
+            if isinstance((workflow_id := row.get("workflow_id")), str)
+        }
+        self._rows = current
+        if selected_workflow_id is not None:
+            self._selected_workflow_id = selected_workflow_id
+        selected = self._selected_workflow_id
+        previous_scroll = self.workflow_list.verticalScrollBar().value()
+        blocker = QSignalBlocker(self.workflow_list)
+        self.workflow_list.clear()
+        selected_item: QTreeWidgetItem | None = None
+        for _workflow_id, row in current.items():
+            formatted = _format_workflow_row(row)
+            if formatted is None:
+                continue
+            safe_id, _summary = formatted
+            item = QTreeWidgetItem(
+                [
+                    _short_id(safe_id),
+                    (
+                        tr("Status not verified")
+                        if row.get("status_verified") is False
+                        else workflow_status_label(row.get("status"))
+                    ),
+                    _display_identifier(row.get("updated_at")),
+                ]
+            )
+            item.setData(0, Qt.ItemDataRole.UserRole, safe_id)
+            item.setToolTip(0, safe_id)
+            item.setToolTip(1, item.text(1))
+            item.setToolTip(2, item.text(2))
+            self.workflow_list.addTopLevelItem(item)
+            item.setHidden(not self._matches_filter(row))
+            if selected == safe_id and not item.isHidden():
+                selected_item = item
+        if selected_item is not None:
+            self.workflow_list.setCurrentItem(selected_item)
+            selected_item.setSelected(True)
+        else:
+            self.workflow_list.setCurrentIndex(QModelIndex())
+            self.workflow_list.clearSelection()
+        self.workflow_list.verticalScrollBar().setValue(previous_scroll)
+        del blocker
+        selected_row_changed = (
+            selected is not None
+            and selected in current
+            and current.get(selected) != previous_rows.get(selected)
+        )
+        self._has_snapshot = True
+        return WorkflowListUpdate(selected, selected_row_changed)
+
+    def _matches_filter(self, row: Mapping[str, object]) -> bool:
+        query = self.search_edit.text().strip().casefold()
+        if not query:
+            return True
+        searchable = " ".join(
+            str(row.get(key, "")) for key in ("workflow_id", "status", "created_at", "updated_at")
+        )
+        return query in searchable.casefold()
+
+    def _apply_filter(self, _text: str) -> None:
+        scroll = self.workflow_list.verticalScrollBar().value()
+        blocker = QSignalBlocker(self.workflow_list)
+        selected_item: QTreeWidgetItem | None = None
+        for index in range(self.workflow_list.topLevelItemCount()):
+            item = self.workflow_list.topLevelItem(index)
+            if item is None:
+                continue
+            workflow_id = item.data(0, Qt.ItemDataRole.UserRole)
+            row = self._rows.get(workflow_id) if isinstance(workflow_id, str) else None
+            item.setHidden(row is None or not self._matches_filter(row))
+            if workflow_id == self._selected_workflow_id and not item.isHidden():
+                selected_item = item
+        if selected_item is not None:
+            self.workflow_list.setCurrentItem(selected_item)
+            selected_item.setSelected(True)
+        else:
+            self.workflow_list.setCurrentIndex(QModelIndex())
+            self.workflow_list.clearSelection()
+        self.workflow_list.verticalScrollBar().setValue(scroll)
+        del blocker
+
+    def _on_current_item_changed(
+        self, current: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None
+    ) -> None:
+        workflow_id = current.data(0, Qt.ItemDataRole.UserRole) if current is not None else None
+        if not isinstance(workflow_id, str):
+            self._selected_workflow_id = None
+            self.selection_cleared.emit()
+            return
+        if workflow_id == self._selected_workflow_id:
+            return
+        self._selected_workflow_id = workflow_id
+        self.workflow_selected.emit(workflow_id)
+
+
+class WorkflowWorkspacePage(QWidget):
+    """Central V2 Workflow workspace for definitions and read-only run monitoring."""
+
+    graph_visibility_changed = Signal(bool)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("v2WorkflowWorkspace")
+        self._subpage = DEFINITIONS_SUBPAGE
+        self._detail_snapshot_loaded = False
+        self._result_snapshot_loaded = False
+        self._read_errors: dict[str, str | None] = {"detail": None, "result": None}
+        self._selected_workflow_id: str | None = None
+        self._graph_tab_active = True
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(8)
+        self.message_label = QLabel(self)
+        self.message_label.setObjectName("v2WorkflowMessage")
+        self.message_label.setWordWrap(True)
+        self.message_label.hide()
+        layout.addWidget(self.message_label)
+        self.subpage_stack = QStackedWidget(self)
+        layout.addWidget(self.subpage_stack, 1)
+
+        self.definitions_page = QWidget(self.subpage_stack)
+        definitions_layout = QVBoxLayout(self.definitions_page)
+        self._definitions_layout = definitions_layout
+        self.definitions_placeholder_label = QLabel(
+            tr("Workflow definitions are under development."), self.definitions_page
+        )
+        self.definitions_placeholder_label.setObjectName("v2WorkflowDefinitionsPlaceholder")
+        self.definitions_placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.definitions_placeholder_label.setWordWrap(True)
+        definitions_layout.addStretch(1)
+        definitions_layout.addWidget(self.definitions_placeholder_label)
+        definitions_layout.addStretch(1)
+        self.subpage_stack.addWidget(self.definitions_page)
+
+        self.run_page = QWidget(self.subpage_stack)
+        run_layout = QVBoxLayout(self.run_page)
+        run_layout.setContentsMargins(0, 0, 0, 0)
+        run_layout.setSpacing(4)
+        header = QGridLayout()
+        header.setHorizontalSpacing(8)
+        header.setVerticalSpacing(3)
+        self.workflow_id_label = _selectable_label(self.run_page)
+        self.status_value_label = _selectable_label(self.run_page)
+        self.run_id_label = _selectable_label(self.run_page)
+        self.definition_identity_label = _selectable_label(self.run_page)
+        self.definition_identity_label.setText(tr("Pinned definition: not available"))
+        self._run_header_fields = (
+            (QLabel(tr("Workflow ID"), self.run_page), self.workflow_id_label),
+            (QLabel(tr("Status"), self.run_page), self.status_value_label),
+            (QLabel(tr("Run ID"), self.run_page), self.run_id_label),
+        )
+        self._definition_title = QLabel(tr("Definition"), self.run_page)
+        self._run_header_layout = header
+        self._run_header_compact: bool | None = None
+        self._layout_run_header(compact=self.width() < 520)
+        self.definition_identity_label.setToolTip(self.definition_identity_label.text())
+        run_layout.addLayout(header)
+
+        self.graph_tabs = QTabWidget(self.run_page)
+        self.graph_tabs.setObjectName("v2WorkflowRunViews")
+        self.graph_page = QWidget(self.graph_tabs)
+        graph_layout = QVBoxLayout(self.graph_page)
+        graph_layout.setContentsMargins(4, 4, 4, 4)
+        graph_layout.setSpacing(4)
+        self.graph_status_label = QLabel(
+            tr("Select a run to view its execution graph."), self.graph_page
+        )
+        self.graph_status_label.setObjectName("v2WorkflowGraphStatus")
+        self.graph_status_label.setWordWrap(True)
+        self.graph_status_label.setProperty("state", "empty")
+        graph_layout.addWidget(self.graph_status_label)
+        self.graph_stack = QStackedWidget(self.graph_page)
+        self.graph_widget = WorkflowExecutionGraphWidget(self.graph_stack)
+        self.graph_v2_widget = WorkflowExecutionV2Widget(
+            self.graph_stack,
+            presentation_mode="v2",
+        )
+        self.graph_v2_widget.set_compact_metadata(True)
+        self.graph_stack.addWidget(self.graph_widget)
+        self.graph_stack.addWidget(self.graph_v2_widget)
+        self.graph_stack.setCurrentWidget(self.graph_v2_widget)
+        graph_layout.addWidget(self.graph_stack, 1)
+        self.graph_tabs.addTab(self.graph_page, tr("Execution graph"))
+        self.graph_tabs.tabBar().hide()
+
+        self.details_page = QWidget()
+        details_layout = QVBoxLayout(self.details_page)
+        details_layout.setContentsMargins(4, 4, 4, 4)
+        self.detail_status_label = QLabel(tr("Details not loaded."), self.details_page)
+        self.detail_status_label.setObjectName("v2WorkflowDetailStatus")
+        self.detail_status_label.setWordWrap(True)
+        details_layout.addWidget(self.detail_status_label)
+        self.detail_text = QPlainTextEdit(self.details_page)
+        self.detail_text.setObjectName("v2WorkflowDetailFields")
+        self.detail_text.setReadOnly(True)
+        self.detail_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.detail_text.setPlaceholderText(tr("Select a run to see its details."))
+        self.detail_text.setAccessibleName(tr("Workflow run details"))
+        details_layout.addWidget(self.detail_text, 1)
+
+        self.result_page = QWidget()
+        result_layout = QVBoxLayout(self.result_page)
+        result_layout.setContentsMargins(4, 4, 4, 4)
+        self.result_status_label = QLabel(tr("Result not loaded."), self.result_page)
+        self.result_status_label.setObjectName("v2WorkflowResultStatus")
+        self.result_status_label.setWordWrap(True)
+        result_layout.addWidget(self.result_status_label)
+        self.result_view = QPlainTextEdit(self.result_page)
+        self.result_view.setObjectName("v2WorkflowResult")
+        self.result_view.setReadOnly(True)
+        self.result_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.result_view.setAccessibleName(tr("Workflow result"))
+        result_layout.addWidget(self.result_view, 1)
+        self.run_details_panel = QWidget(self.run_page)
+        self.run_details_panel.setObjectName("v2WorkflowRunDetails")
+        run_details_layout = QVBoxLayout(self.run_details_panel)
+        run_details_layout.setContentsMargins(0, 0, 0, 0)
+        self.run_details_tabs = QTabWidget(self.run_details_panel)
+        self.run_details_tabs.addTab(self.details_page, tr("Details"))
+        self.run_details_tabs.addTab(self.result_page, tr("Result"))
+        run_details_layout.addWidget(self.run_details_tabs)
+        self.run_details_panel.setMaximumHeight(280)
+        self.run_details_panel.hide()
+
+        run_graph_controls = QHBoxLayout()
+        self.run_details_toggle_button = QPushButton(tr("Show run details"), self.run_page)
+        self.run_details_toggle_button.setObjectName("v2WorkflowRunDetailsToggle")
+        self.run_details_toggle_button.setCheckable(True)
+        self.run_details_toggle_button.setAccessibleName(tr("Show run details"))
+        self.run_details_toggle_button.toggled.connect(self.set_run_details_expanded)
+        run_graph_controls.addStretch(1)
+        run_graph_controls.addWidget(self.run_details_toggle_button)
+        self.graph_tabs.currentChanged.connect(self._run_view_changed)
+        run_layout.addLayout(run_graph_controls)
+        run_layout.addWidget(self.graph_tabs, 1)
+        run_layout.addWidget(self.run_details_panel)
+        self.subpage_stack.addWidget(self.run_page)
+        self.set_subpage(DEFINITIONS_SUBPAGE)
+        self.clear_detail()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._layout_run_header(compact=self.width() < 520)
+
+    def _layout_run_header(self, *, compact: bool) -> None:
+        if compact == self._run_header_compact:
+            return
+        self._run_header_compact = compact
+        while self._run_header_layout.count():
+            self._run_header_layout.takeAt(0)
+        for column in range(6):
+            self._run_header_layout.setColumnStretch(column, 0)
+        if compact:
+            for row, (title, value) in enumerate(self._run_header_fields):
+                self._run_header_layout.addWidget(title, row, 0)
+                self._run_header_layout.addWidget(value, row, 1)
+            self._run_header_layout.addWidget(self._definition_title, 3, 0)
+            self._run_header_layout.addWidget(self.definition_identity_label, 3, 1)
+            self._run_header_layout.setColumnStretch(1, 1)
+            return
+        for column, (title, value) in enumerate(self._run_header_fields):
+            self._run_header_layout.addWidget(title, 0, column * 2)
+            self._run_header_layout.addWidget(value, 0, column * 2 + 1)
+            self._run_header_layout.setColumnStretch(column * 2 + 1, 1)
+        self._run_header_layout.addWidget(self._definition_title, 1, 0)
+        self._run_header_layout.addWidget(self.definition_identity_label, 1, 1, 1, 5)
+
+    def set_definitions_editor(self, editor: QWidget) -> None:
+        if getattr(self, "_definitions_editor", None) is editor:
+            return
+        self._definitions_editor = editor
+        while self._definitions_layout.count():
+            item = self._definitions_layout.takeAt(0)
+            if item is None:
+                break
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        editor.setParent(self.definitions_page)
+        self._definitions_layout.addWidget(editor, 1)
+
+    def set_subpage(self, subpage: str) -> None:
+        self._subpage = (
+            RUN_HISTORY_SUBPAGE if subpage == RUN_HISTORY_SUBPAGE else DEFINITIONS_SUBPAGE
+        )
+        self.subpage_stack.setCurrentIndex(1 if self._subpage == RUN_HISTORY_SUBPAGE else 0)
+
+    def set_run_details_expanded(self, expanded: bool) -> None:
+        self.run_details_panel.setVisible(expanded)
+        label = tr("Hide run details") if expanded else tr("Show run details")
+        self.run_details_toggle_button.setText(label)
+        self.run_details_toggle_button.setAccessibleName(label)
+
+    @property
+    def graph_tab_active(self) -> bool:
+        return self._graph_tab_active
+
+    def show_execution_schema(self, version: int) -> None:
+        self.graph_stack.setCurrentIndex(1 if version == 2 else 0)
+
+    def _run_view_changed(self, index: int) -> None:
+        active = index == 0
+        if active == self._graph_tab_active:
+            return
+        self._graph_tab_active = active
+        self.graph_visibility_changed.emit(active)
+
+    def set_selected_workflow_id(self, workflow_id: str | None) -> None:
+        if workflow_id == self._selected_workflow_id:
+            return
+        self._selected_workflow_id = workflow_id
+        self.workflow_id_label.setText(_display_identifier(workflow_id))
+        self.workflow_id_label.setToolTip(self.workflow_id_label.text())
+        if workflow_id is None:
+            self.status_value_label.setText(tr("Unknown"))
+            self.run_id_label.clear()
+            self.set_graph_status("empty")
+        else:
+            self.status_value_label.setText(tr("Unknown"))
+            self.run_id_label.clear()
+            self.definition_identity_label.setText(tr("Pinned definition: not available"))
+            self.set_graph_status("unloaded")
+
+    def set_graph_identity(self, snapshot: WorkflowGraphSnapshot | None) -> None:
+        if (
+            snapshot is None
+            or snapshot.definition_id is None
+            or snapshot.definition_revision is None
+        ):
+            self.definition_identity_label.setText(tr("Pinned definition: not available"))
+        else:
+            self.definition_identity_label.setText(
+                tr("Pinned definition: {definition_id} revision {revision}").format(
+                    definition_id=snapshot.definition_id,
+                    revision=snapshot.definition_revision,
+                )
+            )
+        self.definition_identity_label.setToolTip(self.definition_identity_label.text())
+
+    def set_graph_status(self, state: str, message: str | None = None) -> None:
+        if state == "loading":
+            displayed = tr("Loading execution graph…")
+        elif state == "refreshing":
+            displayed = tr("Refreshing execution graph; previous graph remains visible.")
+        elif state == "success":
+            displayed = tr("Execution graph loaded.")
+        elif state == "stale":
+            displayed = tr("Showing the previous execution graph; it may be stale.")
+        elif state == "failed":
+            displayed = message or tr("Could not load the execution graph.")
+        elif state == "unsupported":
+            displayed = tr("This execution graph schema is unsupported.")
+        elif state == "empty":
+            displayed = tr("Select a run to view its execution graph.")
+        else:
+            state = "not_loaded"
+            displayed = tr("Execution graph has not been loaded.")
+        if message and state not in {"failed", "unsupported"}:
+            displayed = f"{displayed}\n{message}"
+        self.graph_status_label.setProperty("state", state)
+        self.graph_status_label.setText(displayed)
+
+    def set_message(self, message: str) -> None:
+        self.message_label.setText(message)
+        self.message_label.setVisible(bool(message))
+
+    def set_error_classification(self, code: str) -> None:
+        self.set_message(workflow_error_message(code))
+
+    def clear_detail(self) -> None:
+        self._detail_snapshot_loaded = False
+        self._read_errors["detail"] = None
+        self._render_read_status("detail", "not_loaded")
+        self.workflow_id_label.setText(_display_identifier(self._selected_workflow_id))
+        self.workflow_id_label.setToolTip(self.workflow_id_label.text())
+        self.status_value_label.setText(tr("Unknown"))
+        self.run_id_label.clear()
+        self.detail_text.clear()
+        self.detail_text.setPlaceholderText(tr("Select a run to see its details."))
+
+    def set_detail(self, detail: WorkflowDetailSnapshot) -> None:
+        self._detail_snapshot_loaded = True
+        self._selected_workflow_id = detail.workflow_id
+        self.workflow_id_label.setText(_display_identifier(detail.workflow_id))
+        self.workflow_id_label.setToolTip(self.workflow_id_label.text())
+        self.status_value_label.setText(workflow_status_label(detail.status))
+        self.run_id_label.setText(_display_job_identifier(detail.run_id))
+        self.run_id_label.setToolTip(self.run_id_label.text())
+        self.detail_text.setPlainText("\n".join(_detail_lines(detail)))
+
+    def clear_result(self) -> None:
+        self._result_snapshot_loaded = False
+        self._read_errors["result"] = None
+        self._render_read_status("result", "not_loaded")
+        self.result_view.clear()
+
+    def set_result(self, payload: object) -> None:
+        self._result_snapshot_loaded = True
+        safe_payload = _redact_result(payload)
+        final_text = _extract_final_text(payload)
+        document = {"result": safe_payload}
+        if final_text is not None:
+            document["final_text"] = str(_redact_result(final_text))
+        self.result_view.setPlainText(json.dumps(document, ensure_ascii=False, indent=2))
+
+    def set_read_status(self, kind: str, state: str, *, message: str | None = None) -> None:
+        if kind not in self._read_errors:
+            return
+        if state == "failed":
+            self._read_errors[kind] = message or tr("Request failed.")
+        elif state == "success":
+            self._read_errors[kind] = None
+        self._render_read_status(kind, state, message=message)
+
+    def _render_read_status(self, kind: str, state: str, *, message: str | None = None) -> None:
+        has_snapshot = (
+            self._detail_snapshot_loaded if kind == "detail" else self._result_snapshot_loaded
+        )
+        label = self.detail_status_label if kind == "detail" else self.result_status_label
+        if state == "loading":
+            base = (
+                tr("Refreshing details; showing previous values.")
+                if kind == "detail" and has_snapshot
+                else tr("Loading details…")
+                if kind == "detail"
+                else tr("Refreshing result; showing previous value.")
+                if has_snapshot
+                else tr("Loading result…")
+            )
+        elif state == "success":
+            base = tr("Details loaded.") if kind == "detail" else tr("Result loaded.")
+        elif state == "failed":
+            base = (
+                tr("Could not refresh details; showing previous values.")
+                if kind == "detail" and has_snapshot
+                else tr("Could not load details.")
+                if kind == "detail"
+                else tr("Could not refresh result; showing previous value.")
+                if has_snapshot
+                else tr("Could not load result.")
+            )
+        elif state == "stale" and has_snapshot:
+            base = (
+                tr("Showing previous details; may be stale.")
+                if kind == "detail"
+                else tr("Showing previous result; may be stale.")
+            )
+        elif state == "not_loaded":
+            base = tr("Details not loaded.") if kind == "detail" else tr("Result not loaded.")
+        else:
+            base = tr("Details not loaded.") if kind == "detail" else tr("Result not loaded.")
+            state = "not_loaded"
+        details = [base]
+        error = self._read_errors[kind]
+        if error and state != "failed":
+            details.append(tr("Previous read error: {p0}", p0=error))
+        if message:
+            details.append(message)
+        label.setProperty("state", state)
+        label.setText("\n".join(details))
+
+
+def _short_id(value: str) -> str:
+    return value if len(value) <= 20 else f"{value[:10]}…{value[-8:]}"
+
+
+def _selectable_label(parent: QWidget) -> QLabel:
+    label = QLabel(parent)
+    label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    label.setWordWrap(True)
+    return label
+
+
+def _detail_lines(detail: WorkflowDetailSnapshot) -> list[str]:
+    lines = [
+        tr("Created: {p0}", p0=_display_identifier(detail.created_at)),
+        tr("Updated: {p0}", p0=_display_identifier(detail.updated_at)),
+        tr("Worker state: {p0}", p0=_safe_state(detail.worker_state)),
+        tr(
+            "Terminal: {p0}",
+            p0=(
+                tr("Yes")
+                if detail.terminal is True
+                else tr("No")
+                if detail.terminal is False
+                else tr("Unknown")
+            ),
+        ),
+        tr("Job ID: {p0}", p0=_display_job_identifier(detail.job_id)),
+        tr("Thread ID: {p0}", p0=_display_job_identifier(detail.thread_id)),
+    ]
+    if detail.max_live_codex_jobs is not None:
+        lines.append(tr("Maximum live Codex jobs: {p0}", p0=detail.max_live_codex_jobs))
+    lines.extend(
+        _codex_job_list_item(index, job.view_mapping())
+        for index, job in enumerate(detail.jobs, start=1)
+    )
+    return lines

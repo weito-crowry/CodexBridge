@@ -1,23 +1,41 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import Protocol
 
 from .usage import CodexUsage, CodexUsageSnapshot
-
-if TYPE_CHECKING:
-    from .main_window import MainWindow
-
 
 _USAGE_SNAPSHOT_DELAY_MS = 1_000
 _USAGE_SNAPSHOT_DEFER_MS = 500
 _USAGE_SNAPSHOT_MAX_ENTRIES = 500
 
 
+class UsageSnapshotTimerPort(Protocol):
+    def start(self, interval: int = ..., /) -> None: ...
+
+    def isActive(self) -> bool: ...
+
+
+@dataclass(frozen=True)
+class UsageSnapshotPorts:
+    snapshot_timer: Callable[[], UsageSnapshotTimerPort]
+    is_closing: Callable[[], bool]
+    usage_ready: Callable[[], bool]
+    request_in_flight: Callable[[], bool]
+    initial_request_pending: Callable[[], bool]
+    retry_pending: Callable[[], bool]
+    start_usage_request: Callable[[str], bool]
+    selected_thread_id: Callable[[], str | None]
+    has_timeline_entry_for_turns: Callable[[set[str]], bool]
+    render_timeline: Callable[[], None]
+
+
 class UsageSnapshotStore:
-    def __init__(self, window: MainWindow) -> None:
-        self._window = window
+    def __init__(self, ports: UsageSnapshotPorts) -> None:
+        self._ports = ports
         self.usage_snapshots: OrderedDict[tuple[str, str], CodexUsageSnapshot | None] = (
             OrderedDict()
         )
@@ -25,7 +43,7 @@ class UsageSnapshotStore:
         self.request_turns: set[tuple[str, str]] = set()
 
     def start_timer(self) -> None:
-        self._window.turn_usage_snapshot_timer.start(_USAGE_SNAPSHOT_DELAY_MS)
+        self._ports.snapshot_timer().start(_USAGE_SNAPSHOT_DELAY_MS)
 
     def schedule_turn(self, thread_id: str, turn_id: str) -> None:
         key = (thread_id, turn_id)
@@ -37,24 +55,20 @@ class UsageSnapshotStore:
             oldest, _snapshot = self.usage_snapshots.popitem(last=False)
             self.pending_turns.discard(oldest)
             self.request_turns.discard(oldest)
-        if self.pending_turns and not self._window.turn_usage_snapshot_timer.isActive():
+        if self.pending_turns and not self._ports.snapshot_timer().isActive():
             self.start_timer()
 
     def on_timeout(self) -> None:
-        window = self._window
-        if window._closing or not self.pending_turns:
+        ports = self._ports
+        if ports.is_closing() or not self.pending_turns:
             return
-        if (
-            window._usage_request_in_flight
-            or window.usage_initial_timer.isActive()
-            or window.usage_retry_timer.isActive()
-        ):
-            window.turn_usage_snapshot_timer.start(_USAGE_SNAPSHOT_DEFER_MS)
+        if ports.request_in_flight() or ports.initial_request_pending() or ports.retry_pending():
+            ports.snapshot_timer().start(_USAGE_SNAPSHOT_DEFER_MS)
             return
-        if not window._usage_ready:
+        if not ports.usage_ready():
             return
         candidates = set(self.pending_turns)
-        if not window._start_usage_request("turn_snapshot"):
+        if not ports.start_usage_request("turn_snapshot"):
             return
         self.request_turns = candidates
 
@@ -66,13 +80,11 @@ class UsageSnapshotStore:
                 self.usage_snapshots[key] = snapshot
             self.pending_turns.discard(key)
 
-        selected_thread_id = self._window._selected_thread_id
+        selected_thread_id = self._ports.selected_thread_id()
         snapshot_turn_ids = {
             turn_id
             for thread_id, turn_id in candidates
             if thread_id == selected_thread_id and snapshot is not None
         }
-        if snapshot_turn_ids and any(
-            entry.turn_id in snapshot_turn_ids for entry in self._window._timeline_entries
-        ):
-            self._window._render_timeline()
+        if snapshot_turn_ids and self._ports.has_timeline_entry_for_turns(snapshot_turn_ids):
+            self._ports.render_timeline()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -41,17 +42,66 @@ class FakeClient:
         self.global_stream_state_changed = Signal()
         self.control_succeeded = Signal()
         self.control_failed = Signal()
+        self.workflow_succeeded = Signal()
+        self.workflow_failed = Signal()
         self.requests: list[tuple[str, str, dict[str, object] | None]] = []
         self.streams: list[tuple[str, int]] = []
         self.global_streams: list[int] = []
+        self.stopped_global_streams = 0
         self.aborted_groups: list[str] = []
         self.stopped_streams = 0
         self.aborted_all = False
         self.control_requests: list[tuple[str, str]] = []
+        self.control_json_gets: list[tuple[str, str, str]] = []
         self.approval_requests: list[tuple[str, object, str, str]] = []
         self.json_posts: list[tuple[str, str, dict[str, object]]] = []
         self.control_json_posts: list[tuple[str, dict[str, object], str, str]] = []
         self._pending_control_json: set[str] = set()
+        self.workflow_definition_calls: list[tuple[str, str, str, object]] = []
+        self.aborted_workflow_requests: list[str] = []
+
+    def get_control_workflow_definitions(
+        self, token: str, *, key: str, cursor: str | None = None, limit: int = 50
+    ) -> bool:
+        self.workflow_definition_calls.append(
+            ("list", key, token, {"cursor": cursor, "limit": limit})
+        )
+        return True
+
+    def get_control_workflow_definition(
+        self, definition_id: str, token: str, *, key: str, revision: int | None = None
+    ) -> bool:
+        self.workflow_definition_calls.append(("detail", key, token, (definition_id, revision)))
+        return True
+
+    def validate_control_workflow_definition(
+        self, token: str, payload: Mapping[str, object], *, key: str
+    ) -> bool:
+        self.workflow_definition_calls.append(("validate", key, token, dict(payload)))
+        return True
+
+    def create_control_workflow_definition(
+        self, token: str, payload: Mapping[str, object], *, key: str
+    ) -> bool:
+        self.workflow_definition_calls.append(("create", key, token, dict(payload)))
+        return True
+
+    def update_control_workflow_definition(
+        self,
+        definition_id: str,
+        token: str,
+        payload: Mapping[str, object],
+        *,
+        etag: str,
+        key: str,
+    ) -> bool:
+        self.workflow_definition_calls.append(
+            ("update", key, token, (definition_id, dict(payload), etag))
+        )
+        return True
+
+    def abort_workflow_request(self, key: str) -> None:
+        self.aborted_workflow_requests.append(key)
 
     def get_json(self, path: str, *, key: str, query: dict[str, object] | None = None) -> bool:
         self.requests.append((key, path, query))
@@ -59,6 +109,13 @@ class FakeClient:
 
     def post_json(self, path: str, payload: dict[str, object], *, key: str) -> bool:
         self.json_posts.append((key, path, payload))
+        return True
+
+    def get_control_json(self, path: str, token: str, *, key: str) -> bool:
+        if not path.startswith("/ui-api/control/") or key in self._pending_control_json:
+            return False
+        self.control_json_gets.append((path, token, key))
+        self._pending_control_json.add(key)
         return True
 
     def post_control_json(
@@ -88,7 +145,7 @@ class FakeClient:
         self.global_streams.append(generation)
 
     def stop_global_stream(self) -> None:
-        pass
+        self.stopped_global_streams += 1
 
     def abort_all(self) -> None:
         self.aborted_all = True
@@ -157,7 +214,7 @@ class FakeClient:
 
 
 class FakeDiagnosticsReader:
-    def __init__(self, batches: list[list[str]] | None = None) -> None:
+    def __init__(self, batches: list[list[str] | Exception] | None = None) -> None:
         self.batches = list(batches or [])
         self.polls = 0
         self.resets = 0
@@ -167,7 +224,10 @@ class FakeDiagnosticsReader:
 
     def poll(self) -> list[str]:
         self.polls += 1
-        return self.batches.pop(0) if self.batches else []
+        result = self.batches.pop(0) if self.batches else []
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 class FakeCodexProbe:
@@ -200,17 +260,23 @@ class FakeCodexUpdateProbe:
         self.busy_changed = Signal()
         self.check_calls: list[CodexResolution] = []
         self.update_calls: list[CodexResolution] = []
+        self.check_exception: Exception | None = None
+        self.update_exception: Exception | None = None
         self.busy = False
         self.aborts = 0
 
     def check_for_updates(self, resolution: CodexResolution) -> bool:
         self.check_calls.append(resolution)
+        if self.check_exception is not None:
+            raise self.check_exception
         self.busy = True
         self.busy_changed.emit(True)
         return True
 
     def update(self, resolution: CodexResolution) -> bool:
         self.update_calls.append(resolution)
+        if self.update_exception is not None:
+            raise self.update_exception
         self.busy = True
         self.busy_changed.emit(True)
         return True

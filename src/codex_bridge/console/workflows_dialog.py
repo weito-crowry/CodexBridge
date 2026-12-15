@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 from .i18n import tr
 from .workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from .workflow_graph_widget import WorkflowExecutionGraphWidget
+from .workflow_messages import workflow_error_message
 
 _MAX_WORKFLOW_YAML_BYTES = 64 * 1024
 _KNOWN_WORKFLOW_STATUSES = frozenset(
@@ -612,37 +613,6 @@ class WorkflowManagementDialog(QDialog):
         super().closeEvent(event)
 
 
-def workflow_error_message(code: str) -> str:
-    key = {
-        "forbidden": "Workflow request was not authorized",
-        "workflow_not_found": "Workflow was not found",
-        "workflow_needs_reconciliation": "Workflow needs reconciliation",
-        "workflow_failed_to_start": "Workflow failed to start",
-        "workflow_failed": "Workflow failed",
-        "workflow_state_unknown": "Workflow state is unknown",
-        "workflow_capacity_reached": "Workflow capacity is reached",
-        "workflow_worker_not_ready": "Workflow worker is not ready",
-        "workflow_service_unavailable": "Workflow service is unavailable",
-        "bridge_not_ready": "Bridge is not ready",
-        "invalid_workflow_request": "Workflow request is invalid",
-        "request_id_conflict": "Request ID conflicts with an existing workflow",
-        "timeout": "Workflow request timed out",
-        "network_error": "Workflow connection failed",
-        "invalid_json": "Workflow response was invalid",
-        "invalid_response": "Workflow response was invalid",
-        "response_too_large": "Workflow response exceeded the size limit",
-        "request_too_large": "Workflow request exceeded the size limit",
-        "http_error": "Workflow request failed",
-        "invalid_request": "Workflow request is invalid",
-        "workflow_in_progress": "Workflow is still running",
-        "failed": "Workflow status: failed",
-        "failed_to_start": "Workflow status: failed to start",
-        "needs_reconciliation": "Workflow status: needs reconciliation",
-        "unknown": "Workflow status: unknown",
-    }.get(code, "Workflow request failed")
-    return tr(key)
-
-
 class StartWorkflowDialog(QDialog):
     """Collects a YAML file and workspace path for a single workflow request."""
 
@@ -663,6 +633,7 @@ class StartWorkflowDialog(QDialog):
         self._payload: dict[str, object] | None = None
         self._request_in_flight = False
         self._outcome_unknown = False
+        self._submission_allowed = True
         self._force_close = False
 
         layout = QVBoxLayout(self)
@@ -728,12 +699,25 @@ class StartWorkflowDialog(QDialog):
     def has_unknown_outcome(self) -> bool:
         return self._outcome_unknown and self._payload is not None
 
+    def present(self) -> None:
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
     def _update_job_count_notice(self, *_args: object) -> None:
         self.job_count_notice.setVisible(self.job_count_combo.currentData() == 2)
 
     def set_retry_allowed(self, allowed: bool) -> None:
         if self.has_unknown_outcome:
             self.retry_button.setVisible(allowed)
+            self.retry_button.setEnabled(allowed and self._submission_allowed)
+
+    def set_submission_enabled(self, allowed: bool) -> None:
+        self._submission_allowed = allowed
+        if self._payload is None:
+            self._update_preview()
+        elif self.has_unknown_outcome:
+            self.retry_button.setEnabled(allowed and self.retry_button.isVisible())
 
     def _choose_yaml_file(self) -> None:
         filename, _selected_filter = QFileDialog.getOpenFileName(
@@ -811,9 +795,11 @@ class StartWorkflowDialog(QDialog):
         self.preview_label.setText(
             tr("Workflow file: {p0}\nCodex workspace: {p1}", p0=Path(filename).name, p1=workspace)
         )
-        self.submit_button.setEnabled(True)
+        self.submit_button.setEnabled(self._submission_allowed)
 
     def submit(self) -> None:
+        if not self._submission_allowed or self._request_in_flight:
+            return
         if self._payload is not None:
             self.retry_same_request()
             return
@@ -855,7 +841,12 @@ class StartWorkflowDialog(QDialog):
             self.submitted.emit(self._request_id, dict(self._payload))
 
     def retry_same_request(self) -> None:
-        if self._request_id is None or self._payload is None:
+        if (
+            not self._submission_allowed
+            or self._request_in_flight
+            or self._request_id is None
+            or self._payload is None
+        ):
             return
         self._send_saved_request()
 
@@ -878,6 +869,7 @@ class StartWorkflowDialog(QDialog):
                     tr("Send result is unknown. Update the list and do not start a new run.")
                 )
         self.retry_button.setVisible(retry_allowed)
+        self.retry_button.setEnabled(retry_allowed and self._submission_allowed)
         self.cancel_button.setEnabled(not self._request_in_flight)
 
     def show_request_accepted(self) -> None:
@@ -908,6 +900,22 @@ class StartWorkflowDialog(QDialog):
                 "Closing this dialog does not cancel the request sent to the server. "
                 "Any job it started may continue. Check the workflow list before starting "
                 "another run."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def confirm_console_exit(self) -> bool:
+        if not self._request_in_flight and not self._outcome_unknown:
+            return True
+        answer = QMessageBox.question(
+            self,
+            tr("Unresolved workflow request"),
+            tr(
+                "The workflow request may already have started a server-side run. "
+                "Exiting does not cancel it, and the retry information will not be "
+                "preserved after Console exits. Exit now?"
             ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
