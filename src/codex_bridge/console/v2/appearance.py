@@ -131,7 +131,7 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
         }}
         QWidget#consoleV2Shell QPushButton#v2ThreadMode[compactHeader="true"],
         QWidget#consoleV2Shell QPushButton#v2WorkflowMode[compactHeader="true"] {{
-            padding: 2px 12px;
+            padding: 2px 5px;
         }}
         QWidget#consoleV2Shell QPushButton#v2NewAction {{
             background-color: {selection}; color: {selection_text};

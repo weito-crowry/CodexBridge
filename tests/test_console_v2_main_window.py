@@ -1349,6 +1349,148 @@ def test_v2_phase1_controls_follow_navigation_and_footer_roles(
     assert window._workflow_feature.navigation.new_definition_button.isHidden()
 
 
+@pytest.mark.parametrize(
+    ("size", "language", "theme", "collapsed"),
+    [
+        ((420, 540), "ja-JP", "Light", False),
+        ((420, 540), "en", "Dark", True),
+        ((560, 600), "en", "Light", False),
+        ((560, 600), "ja-JP", "Dark", True),
+        ((760, 640), "ja-JP", "Light", True),
+        ((760, 640), "en", "Dark", False),
+        ((900, 640), "en", "Light", False),
+        ((900, 640), "ja-JP", "Dark", True),
+        ((1_280, 800), "ja-JP", "Light", False),
+        ((1_280, 800), "en", "Dark", True),
+    ],
+)
+def test_v2_header_uses_one_accessible_row_at_supported_widths(
+    v2_shell_factory,
+    size: tuple[int, int],
+    language: str,
+    theme: str,
+    collapsed: bool,
+) -> None:
+    settings = FakeSettings()
+    settings.values.update({"language": language, "appearance/mode": theme})
+    window, _client, runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
+    application = _application()
+    window.resize(*size)
+    window.show()
+    if collapsed:
+        window.navigation_toggle_button.click()
+    _process_layout(application)
+
+    header = window._shell.header
+
+    def assert_one_row(expected_width: int) -> None:
+        _process_layout(application)
+        assert window.width() == expected_width
+        assert header.width() > 0
+        assert header.height() <= (80 if expected_width >= 960 else 64)
+        placements = [
+            header.layout_grid.getItemPosition(header.layout_grid.indexOf(widget))
+            for widget in (header.brand_group, header.mode_group_widget, header.right_header)
+        ]
+        assert [(row, column) for row, column, _row_span, _column_span in placements] == [
+            (0, 0),
+            (0, 1),
+            (0, 2),
+        ]
+
+        left = header.brand_group.geometry()
+        center = header.mode_group_widget.geometry()
+        right = header.right_header.geometry()
+        assert abs(left.y() + left.height() // 2 - center.y() - center.height() // 2) <= 1
+        assert abs(center.y() + center.height() // 2 - right.y() - right.height() // 2) <= 1
+        assert left.x() + left.width() <= center.x()
+        assert center.x() + center.width() <= right.x()
+        assert left.x() >= 0 and right.x() + right.width() <= header.width()
+        assert abs(center.x() + center.width() // 2 - header.width() // 2) <= 56
+
+        for control in (
+            header.navigation_toggle_button,
+            header.thread_button,
+            header.workflow_button,
+            header.settings_button,
+        ):
+            point = control.mapTo(header, QPoint(0, 0))
+            assert control.isVisible() and control.isEnabled()
+            assert point.x() >= 0 and point.y() >= 0
+            assert point.x() + control.width() <= header.width()
+            assert point.y() + control.height() <= header.height()
+            assert control.accessibleName()
+            assert control.toolTip()
+        assert header.brand_icon_label.isVisible()
+        assert header.brand_icon_label.accessibleName()
+        assert header.brand_label.isVisible() == (expected_width >= 800)
+        assert header.settings_button.text() == (
+            "⚙" if expected_width < 600 else header.settings_button.accessibleName()
+        )
+        assert header.new_action_button.isEnabled() == (
+            header._page_index != 1 or header._workflow_subpage != "runs"
+        )
+        assert header.thread_button.width() >= header.thread_button.sizeHint().width()
+        assert header.workflow_button.width() >= header.workflow_button.sizeHint().width()
+        if header.brand_label.isVisible():
+            assert header.brand_label.width() >= header.brand_label.sizeHint().width()
+        if window._shell._navigation_collapsed:
+            assert header.new_action_button.parentWidget() is header.brand_group
+            assert header.new_action_button.text() == "+"
+            assert header.new_action_button.isVisible()
+            assert header.new_action_button.toolTip()
+        else:
+            expected_navigation = (
+                window._workflow_feature.navigation
+                if window.page_stack.currentIndex() == 1
+                else window._shell.thread_navigation
+            )
+            assert header.new_action_button.parentWidget() is expected_navigation
+        print(
+            f"header geometry requested={expected_width} "
+            f"window={window.width()} header={header.width()}x{header.height()} "
+            f"left={left.width()} center={center.width()} right={right.width()}"
+        )
+
+    assert_one_row(size[0])
+    assert header.thread_button.isChecked()
+    assert header.thread_button.focusPolicy() != Qt.FocusPolicy.NoFocus
+    header.thread_button.setFocus(Qt.FocusReason.OtherFocusReason)
+    assert header.thread_button.hasFocus()
+
+    _make_v2_workflow_ready(runtime)
+    header.workflow_button.setFocus(Qt.FocusReason.OtherFocusReason)
+    QTest.keyClick(header.workflow_button, Qt.Key.Key_Space)
+    _process_layout(application)
+    assert header.workflow_button.isChecked()
+    assert window.page_stack.currentIndex() == 1
+    assert header.new_action_button.isEnabled()
+    if not window._shell._navigation_collapsed:
+        assert header.new_action_button.parentWidget() is window._workflow_feature.navigation
+    workflow_name = header.new_action_button.accessibleName().casefold()
+    assert any(token in workflow_name for token in ("workflow", "ワークフロー"))
+    window._shell.set_workflow_subpage("runs")
+    assert not header.new_action_button.isEnabled()
+    run_name = header.new_action_button.accessibleName().casefold()
+    assert any(token in run_name for token in ("run", "実行"))
+    assert_one_row(size[0])
+    window._shell.set_workflow_subpage("definitions")
+    assert header.new_action_button.isEnabled()
+
+    header.settings_button.setFocus(Qt.FocusReason.OtherFocusReason)
+    settings_menu_opened: list[bool] = []
+    window._settings_menu.aboutToShow.connect(lambda: settings_menu_opened.append(True))
+    QTimer.singleShot(0, window._settings_menu.hide)
+    QTest.keyClick(header.settings_button, Qt.Key.Key_Space)
+    _process_layout(application)
+    assert settings_menu_opened
+
+    window.resize(1_280, max(size[1], 800))
+    assert_one_row(1_280)
+    window.resize(*size)
+    assert_one_row(size[0])
+
+
 def test_v2_thread_heading_refresh_requests_only_selected_thread_reads(v2_shell_factory) -> None:
     window, client, _runtime, _probe, _settings = v2_shell_factory()
     _seed_v2_selected_history(window, client)
@@ -1498,8 +1640,13 @@ def test_v2_reference_layout_uses_valid_splitter_and_coherent_synthetic_preview(
     assert window.navigation_splitter.count() == 2
     assert window._shell.header.mode_group_widget.objectName() == "v2ModeGroup"
     assert window.thread_button.parentWidget() is window.workflow_button.parentWidget()
-    assert window.thread_button.parentWidget().minimumWidth() >= 320
-    assert window._shell.header.brand_label.minimumHeight() >= 28
+    mode_group = window.thread_button.parentWidget()
+    assert mode_group.minimumWidth() >= mode_group.layout().sizeHint().width()
+    if window._shell.header.brand_label.isVisible():
+        assert window._shell.header.brand_label.minimumHeight() >= 28
+    else:
+        assert not window._shell.header.brand_icon_label.isHidden()
+        assert window._shell.header.brand_icon_label.accessibleName()
     assert window.thread_pane._presentation_mode == "v2"
     assert window.history_pane._presentation_mode == "v2"
 
