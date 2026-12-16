@@ -684,6 +684,7 @@ def create_ui_app(
                     ui_port=config.ui_port,
                     authorize=_authorized_control_request,
                     ready=lambda: _app_server_ready(bridge),
+                    definition_repository=workflow_definitions,
                 )
             )
         routes.extend(

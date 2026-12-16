@@ -109,6 +109,14 @@ class FakeRuntime:
         self.shutdown_count += 1
 
 
+class FakeWorkflowService:
+    def __init__(self) -> None:
+        self.terminal_publisher = None
+
+    def set_terminal_publisher(self, publisher) -> None:
+        self.terminal_publisher = publisher
+
+
 class FakeRemoteProvider:
     def __init__(self, settings: GitHubMcpConfig) -> None:
         self.config = settings
@@ -866,6 +874,7 @@ async def test_mcp_events_lifecycle_initializes_database_and_stops_worker(tmp_pa
         mcp_events=McpEventsConfig(enabled=True, db_path=tmp_path / "events.sqlite3"),
     )
     runtime = FakeRuntime()
+    runtime.workflow_service = FakeWorkflowService()
     app = create_app(settings, runtime_factory=lambda _: runtime)
     native_tools = {tool.name for tool in app.state.mcp_server._tool_manager.list_tools()}
 
@@ -875,6 +884,25 @@ async def test_mcp_events_lifecycle_initializes_database_and_stops_worker(tmp_pa
         assert events is not None
         assert (tmp_path / "events.sqlite3").exists()
         assert events.worker._task is not None
+        assert callable(runtime.workflow_service.terminal_publisher)
+        published: list[tuple[str, str, str, str]] = []
+        events.publish_terminal = lambda target_id, thread_id, turn_id, status: published.append(
+            (target_id, thread_id, turn_id, status)
+        )
+        runtime.workflow_service.terminal_publisher(
+            "codexbridge-workflow-run:v1:workflow-id",
+            "codexbridge-workflow-turn:v1:run-id",
+            "failed",
+        )
+        local_target_id = next(target.id for target in settings.targets if target.kind == "local")
+        assert published == [
+            (
+                local_target_id,
+                "codexbridge-workflow-run:v1:workflow-id",
+                "codexbridge-workflow-turn:v1:run-id",
+                "failed",
+            )
+        ]
         result = await app.state.mcp_router.list_tools(None, None)
         assert {tool.name for tool in result.tools} == native_tools
         assert not {"events/list", "events/subscribe", "events/unsubscribe"} & native_tools
@@ -1184,7 +1212,7 @@ async def test_text_only_codex_setup_returns_target_ids_and_selection_guidance(
     )
 
     class FakeSetupRouter:
-        def __init__(self, *_args: Any) -> None:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
         async def start(self) -> None:

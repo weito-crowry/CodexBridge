@@ -960,6 +960,26 @@ async def test_running_only_is_forwarded_to_remote_without_target_id() -> None:
 
 
 @pytest.mark.asyncio
+async def test_running_only_remote_list_does_not_merge_local_virtual_threads() -> None:
+    class NativeTasks:
+        async def list_running(self, *, limit: int) -> list[dict[str, Any]]:
+            return [{"id": "codexbridge-native-task:v1:" + "a" * 32}]
+
+    remote = FakeRemote({"threads": [{"id": "active"}], "next_cursor": None})
+    runtime = type("Runtime", (), {"native_task_registry": NativeTasks()})()
+    router = ExecutionTargetRouter(
+        (LOCAL, NOTEBOOK),
+        lambda: FakeBridge(),
+        remote_clients={"notebook": remote},
+        runtime_lookup=lambda: runtime,
+    )
+
+    result = await router.codex_threads(target_id="notebook", running_only=True)
+
+    assert [thread["id"] for thread in result["threads"]] == ["notebook::active"]
+
+
+@pytest.mark.asyncio
 async def test_default_remote_thread_list_omits_running_only_for_old_remote_compatibility() -> None:
     remote = FakeRemote({"threads": [], "next_cursor": None})
     router = ExecutionTargetRouter(
@@ -1053,6 +1073,21 @@ async def test_approval_and_user_input_decode_target_request_handles() -> None:
         ("codex_approval", {"request_id": 1, "decision": "accept"}),
         ("codex_user_input", {"request_id": "1", "answers": {"q": ["answer"]}}),
     ]
+
+
+@pytest.mark.asyncio
+async def test_virtual_thread_ids_are_not_sent_as_approval_or_input_request_ids() -> None:
+    router, bridge, remotes = make_router(LOCAL, NOTEBOOK)
+    native_id = "codexbridge-native-task:v1:" + "a" * 32
+    workflow_id = "codexbridge-workflow-run:v1:workflow-id"
+
+    with pytest.raises(ExecutionTargetError, match="virtual threads"):
+        await router.codex_approval(native_id, "accept")
+    with pytest.raises(ExecutionTargetError, match="virtual threads"):
+        await router.codex_user_input(workflow_id, {"question": ["answer"]})
+
+    assert bridge.calls == []
+    assert all(not client.calls for client in remotes.values())
 
 
 @pytest.mark.asyncio

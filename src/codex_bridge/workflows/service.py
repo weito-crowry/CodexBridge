@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -235,6 +235,9 @@ class WorkflowSnapshot:
     thread_id: str | None = None
     max_live_codex_jobs: int = 1
     jobs: tuple[WorkflowJobSnapshot, ...] = ()
+    definition_id: str | None = None
+    definition_revision: int | None = None
+    business_status: str | None = field(default=None, repr=False, compare=False)
     _strict_metadata: _StrictRunMetadata | None = field(default=None, repr=False, compare=False)
 
 
@@ -385,9 +388,13 @@ class WorkflowService:
             and getattr(worker_manager, "enable_strict_child_workflows", False)
         )
         self._start_lock = asyncio.Lock()
+        self._terminal_publisher: Callable[[str, str, str], None] | None = None
         set_lifecycle_handler = getattr(worker_manager, "set_lifecycle_handler", None)
         if callable(set_lifecycle_handler):
             set_lifecycle_handler(self._on_worker_lifecycle)
+
+    def set_terminal_publisher(self, publisher: Callable[[str, str, str], None] | None) -> None:
+        self._terminal_publisher = publisher
 
     async def start_workflow(
         self,
@@ -1501,7 +1508,10 @@ class WorkflowService:
         if not callable(manager_sync):
             return
 
+        terminal_projection_promoted = False
+
         async def commit_terminal_projection() -> None:
+            nonlocal terminal_projection_promoted
             write_task = asyncio.create_task(
                 asyncio.to_thread(
                     _promote_inspected_terminal_state,
@@ -1511,9 +1521,28 @@ class WorkflowService:
                     expected_user_version=version,
                 )
             )
-            await self._await_lifecycle_write(write_task)
+            terminal_projection_promoted = await self._await_lifecycle_write(write_task)
 
-        await manager_sync(event, commit_terminal_projection)
+        promoted = await manager_sync(event, commit_terminal_projection)
+        if not promoted or not terminal_projection_promoted:
+            return
+        publisher = self._terminal_publisher
+        if publisher is None:
+            return
+        from .monitoring import _codex_state, workflow_thread_id, workflow_turn_id
+
+        snapshot = _snapshot_from_inspection(row, inspection)
+        event_status = _codex_state(snapshot.status, snapshot.business_status)
+        if event_status not in {"completed", "failed", "interrupted"}:
+            return
+        try:
+            publisher(
+                workflow_thread_id(snapshot.workflow_id),
+                workflow_turn_id(snapshot.run_id),
+                event_status,
+            )
+        except Exception:
+            return
 
     async def _transition_request_row(
         self,
@@ -1936,6 +1965,39 @@ class WorkflowService:
             raise
         except (OSError, sqlite3.Error, ValueError):
             raise WorkflowServiceUnavailable("workflow task projection is unavailable") from None
+
+    async def get_workflow_monitoring_snapshot(
+        self, workflow_id: str
+    ) -> tuple[WorkflowSnapshot, dict[str, Any]]:
+        """Build one current root snapshot and its bounded v2 observation projection."""
+        normalized = _normalize_workflow_id(workflow_id)
+        try:
+            row = await asyncio.to_thread(_find_workflow, self._state_root, normalized)
+            if row is None:
+                raise WorkflowNotFoundError("workflow was not found")
+            inspection = await asyncio.to_thread(
+                _inspect_run,
+                self._state_root,
+                row,
+                allowed_roots=self._allowed_roots,
+                worker_status=self._worker_status_for_run(row.run_id),
+                include_execution_evidence=True,
+            )
+            from .task_projection import project_workflow_tasks
+
+            tasks = await asyncio.to_thread(
+                project_workflow_tasks,
+                self._state_root,
+                row,
+                inspection,
+                allowed_roots=self._allowed_roots,
+                projection_version=2,
+            )
+            return _snapshot_from_inspection(row, inspection), tasks
+        except (WorkflowNotFoundError, WorkflowServiceUnavailable):
+            raise
+        except (OSError, sqlite3.Error, ValueError):
+            raise WorkflowServiceUnavailable("workflow monitor is unavailable") from None
 
     async def get_workflow_task_events(
         self,
@@ -6118,8 +6180,23 @@ def _snapshot_from_inspection(row: _RequestRow, inspection: _RunInspection) -> W
         thread_id=inspection.thread_id,
         max_live_codex_jobs=inspection.max_live_codex_jobs,
         jobs=inspection.jobs,
+        definition_id=(None if row.saved_reference is None else row.saved_reference.definition_id),
+        definition_revision=(None if row.saved_reference is None else row.saved_reference.revision),
+        business_status=_inspection_business_status(inspection.result),
         _strict_metadata=inspection._strict_metadata,
     )
+
+
+def _inspection_business_status(result: object) -> str | None:
+    if not isinstance(result, Mapping):
+        return None
+    for key in ("business_status", "verdict", "status", "outcome"):
+        value = result.get(key)
+        if isinstance(value, str):
+            normalized = value.strip().upper()
+            if normalized:
+                return normalized[:64]
+    return None
 
 
 def strict_run_metadata_json(

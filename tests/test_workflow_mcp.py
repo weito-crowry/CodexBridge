@@ -9,11 +9,14 @@ from typing import Any
 from uuid import UUID
 
 import anyio
+import httpx2 as httpx
 import pytest
 from mcp import ClientSession
 
+from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
 from codex_bridge.server import create_app
+from codex_bridge.ui_api import create_ui_app
 from codex_bridge.workflows.service import (
     WorkflowJobSnapshot,
     WorkflowNotFoundError,
@@ -28,10 +31,12 @@ from tests.test_workflows_api import FakeWorkerManager, _workflow_yaml
 _WORKFLOW_TOOLS = {
     "workflow_runs_list",
     "workflow_run_get",
+    "workflow_run_status",
     "workflow_run_result",
 }
 _WORKFLOW_ID = "03cdbf21-70e2-49f6-8894-161f326297f1"
 _OTHER_WORKFLOW_ID = "c260f751-2e4a-4d01-92a5-3d7ff7dd41ba"
+_TOKEN = "workflow-monitor-test-token"
 
 
 def _config(tmp_path, permissions: tuple[str, ...] = ()) -> BridgeConfig:
@@ -42,6 +47,8 @@ def _config(tmp_path, permissions: tuple[str, ...] = ()) -> BridgeConfig:
             config_data={},
         ),
         workflow_mcp_permissions=permissions,
+        ui_port=18001,
+        control_token=_TOKEN,
     )
 
 
@@ -119,6 +126,26 @@ class FakeWorkflowService:
             snapshot = replace(snapshot, status="succeeded", terminal=True)
         return WorkflowResultSnapshot(snapshot, result)
 
+    async def get_workflow_tasks(
+        self, workflow_id: str, *, projection_version: int = 1
+    ) -> dict[str, Any]:
+        assert workflow_id in self.snapshots
+        assert projection_version == 2
+        return {
+            "workflow_id": workflow_id,
+            "run_id": self.snapshots[workflow_id].run_id,
+            "coverage": "complete",
+            "execution_coverage": "complete",
+            "counts": {"nodes": 0},
+            "record_counts": {"node_executions": {"total": 0, "truncated": False}},
+            "truncated": False,
+            "nodes": [],
+            "node_executions": [],
+            "agent_invocations": [],
+            "execution_scopes": [],
+            "diagnostics": [],
+        }
+
 
 def _valid_workflow_id(value: object) -> bool:
     if not isinstance(value, str):
@@ -132,7 +159,24 @@ def _valid_workflow_id(value: object) -> bool:
 
 class FakeRuntime:
     def __init__(self, service: FakeWorkflowService | None = None) -> None:
-        self.bridge = SimpleNamespace()
+        async def threads(
+            _thread_id=None,
+            *,
+            include_history=False,
+            limit=20,
+            cursor=None,
+            running_only=False,
+        ):
+            assert running_only is True
+            return {
+                "threads": [],
+                "external_threads": [],
+                "limit": limit,
+                "next_cursor": None,
+                "backwards_cursor": None,
+            }
+
+        self.bridge = SimpleNamespace(threads=threads)
         if service is not None:
             self.workflow_service = service
         self.start_count = 0
@@ -189,7 +233,11 @@ def test_workflow_tools_are_cataloged_only_with_read_permission(tmp_path, permis
 @pytest.mark.asyncio
 async def test_native_workflow_calls_use_shared_service_and_existing_public_shapes(
     tmp_path,
+    monkeypatch,
 ) -> None:
+    from codex_bridge.workflows import monitoring
+
+    monkeypatch.setattr(monitoring, "_utc_now", lambda: "2026-11-15T00:02:00.000Z")
     single = _snapshot(_WORKFLOW_ID)
     multi = _snapshot(_OTHER_WORKFLOW_ID, max_live_codex_jobs=2)
     verified_result = {
@@ -202,14 +250,46 @@ async def test_native_workflow_calls_use_shared_service_and_existing_public_shap
     runtime = FakeRuntime(service)
     settings = _config(tmp_path, ("read",))
     app = create_app(settings, runtime_factory=lambda _: runtime)
+    ui_app = create_ui_app(
+        SimpleNamespace(app_server_ready=True),
+        ActivityStore(),
+        settings,
+        workflow_service=service,
+    )
 
     async with _mcp_client(app) as client:
         listed = await client.list_tools()
         assert _WORKFLOW_TOOLS <= {tool.name for tool in listed.tools}
         listing = await client.call_tool("workflow_runs_list", {"limit": 50})
         one = await client.call_tool("workflow_run_get", {"workflow_id": _WORKFLOW_ID})
+        monitored = await client.call_tool("workflow_run_status", {"workflow_id": _WORKFLOW_ID})
+        listed_running = await client.call_tool("codex_threads", {"running_only": True})
+        codex_status = await client.call_tool(
+            "codex_status",
+            {
+                "thread_id": monitored.structured_content["thread_id"],
+                "turn_id": monitored.structured_content["turn_id"],
+            },
+        )
+        codex_wait = await client.call_tool(
+            "codex_wait",
+            {
+                "thread_id": monitored.structured_content["thread_id"],
+                "turn_id": monitored.structured_content["turn_id"],
+                "timeout_seconds": 0,
+            },
+        )
         two = await client.call_tool("workflow_run_get", {"workflow_id": _OTHER_WORKFLOW_ID})
         result = await client.call_tool("workflow_run_result", {"workflow_id": _WORKFLOW_ID})
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=ui_app, client=("127.0.0.1", 1234)),
+        base_url="http://localhost",
+    ) as client:
+        http_status = await client.get(
+            f"/ui-api/control/workflows/{_WORKFLOW_ID}/status",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+        )
 
     assert listing.structured_content == {
         "workflows": [
@@ -262,12 +342,42 @@ async def test_native_workflow_calls_use_shared_service_and_existing_public_shap
         },
     ]
     assert result.structured_content == verified_result
+    assert http_status.status_code == 200
+    assert monitored.structured_content == http_status.json()
+    assert monitored.structured_content["thread_id"].startswith("codexbridge-workflow-run:v1:")
+    assert monitored.structured_content["turn_id"].startswith("codexbridge-workflow-turn:v1:")
+    assert monitored.structured_content["thread_id"] in {
+        thread["id"] for thread in listed_running.structured_content["threads"]
+    }
+    root_thread = next(
+        thread
+        for thread in listed_running.structured_content["threads"]
+        if thread["id"] == monitored.structured_content["thread_id"]
+    )
+    assert root_thread["active_agents"] == []
+    multi_root_thread = next(
+        thread
+        for thread in listed_running.structured_content["threads"]
+        if thread["id"] == "codexbridge-workflow-run:v1:" + _OTHER_WORKFLOW_ID
+    )
+    assert multi_root_thread["active_agents"] == [
+        {"thread_id": "thread-two", "turn_id": None, "state": "RUNNING"}
+    ]
+    assert codex_status.structured_content["current_execution"]["task_kind"] == "workflow_root"
+    assert codex_wait.structured_content["current_execution"]["status"] == "running"
     assert "explicit private result" not in str(listing.structured_content)
     assert "prompt" not in str(listing.structured_content).casefold()
     assert "control_token" not in str(one.structured_content)
     assert "mcp_token" not in str(two.structured_content)
-    assert service.list_limits == [50]
-    assert service.get_ids == [_WORKFLOW_ID, _OTHER_WORKFLOW_ID]
+    assert service.list_limits == [50, 100]
+    assert service.get_ids == [
+        _WORKFLOW_ID,
+        _WORKFLOW_ID,
+        _WORKFLOW_ID,
+        _WORKFLOW_ID,
+        _OTHER_WORKFLOW_ID,
+        _WORKFLOW_ID,
+    ]
     assert service.result_ids == [_WORKFLOW_ID]
     assert runtime.start_count == 1
     assert runtime.shutdown_count == 1
@@ -297,12 +407,24 @@ async def test_native_workflow_tools_read_temp_service_without_http_or_extra_wor
     async with _mcp_client(app) as client:
         listing = await client.call_tool("workflow_runs_list", {})
         detail = await client.call_tool("workflow_run_get", {"workflow_id": started.workflow_id})
+        monitor = await client.call_tool(
+            "workflow_run_status", {"workflow_id": started.workflow_id}
+        )
         result = await client.call_tool("workflow_run_result", {"workflow_id": started.workflow_id})
 
     assert [item["workflow_id"] for item in listing.structured_content["workflows"]] == [
         started.workflow_id
     ]
     assert detail.structured_content["status"] == "running"
+    assert monitor.structured_content["workflow_id"] == started.workflow_id
+    assert monitor.structured_content["run_id"] == started.run_id
+    assert monitor.structured_content["thread_id"] == (
+        "codexbridge-workflow-run:v1:" + started.workflow_id
+    )
+    assert monitor.structured_content["turn_id"] == (
+        "codexbridge-workflow-turn:v1:" + started.run_id
+    )
+    assert monitor.structured_content["coverage"] in {"complete", "partial", "unavailable"}
     assert result.structured_content == {
         "error": "workflow_not_completed",
         "workflow_id": started.workflow_id,

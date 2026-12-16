@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, NoReturn, Protocol, cast
@@ -34,6 +34,8 @@ from .event_store import (
     utc_now,
 )
 from .logging_utils import log_event
+from .native_tasks import is_native_task_thread_id
+from .workflows.monitoring import is_workflow_thread_id
 
 EVENT_NAME = "codex.turn.finished"
 EVENT_DESCRIPTION = (
@@ -130,6 +132,7 @@ class EventBridgePort(Protocol):
 
 PrincipalResolver = Callable[[object], str | None]
 BridgeGetter = Callable[[], EventBridgePort | None]
+VirtualTargetValidator = Callable[[str, str | None], Awaitable[bool]]
 
 
 class McpEventsAdapter:
@@ -142,12 +145,14 @@ class McpEventsAdapter:
         principal_resolver: PrincipalResolver = principal_from_request_context,
         webhook_client: WebhookClient | None = None,
         clock: Callable[[], datetime] = utc_now,
+        virtual_target_validator: VirtualTargetValidator | None = None,
     ) -> None:
         self.config = config
         self._bridge_getter = bridge_getter
         self.target_id = target_id
         self._principal_resolver = principal_resolver
         self._clock = clock
+        self._virtual_target_validator = virtual_target_validator
         self._webhook_client = webhook_client or WebhookClient()
         database_path = config.db_path or _fallback_events_path()
         self.store = EventStore(database_path)
@@ -442,6 +447,22 @@ class McpEventsAdapter:
     async def _validate_local_target(self, thread_id: str, turn_id: str | None) -> None:
         if "::" in thread_id:
             self._forbidden("remote_target")
+        if is_native_task_thread_id(thread_id) or is_workflow_thread_id(thread_id):
+            validator = self._virtual_target_validator
+            if validator is None:
+                self._forbidden("thread_unavailable")
+            try:
+                is_valid = await validator(thread_id, turn_id)
+            except Exception as exc:
+                log_event(
+                    "mcp_events.target_rejected",
+                    error_category="thread_unavailable",
+                    error_type=exc.__class__.__name__,
+                )
+                self._forbidden("thread_unavailable")
+            if not is_valid:
+                self._forbidden("turn_unavailable" if turn_id is not None else "thread_unavailable")
+            return
         bridge = self._bridge_getter()
         if bridge is None:
             raise MCPError(code=types.INTERNAL_ERROR, message="CodexBridge is not running")

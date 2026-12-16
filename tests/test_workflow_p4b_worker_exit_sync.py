@@ -545,6 +545,10 @@ async def test_worker_exit_sync_uses_projection_not_exit_code(
         state=worker_state,
     )
     service = WorkflowService(manager, codex_bridge_port=18001)
+    published: list[tuple[str, str, str]] = []
+    service.set_terminal_publisher(
+        lambda thread_id, turn_id, status: published.append((thread_id, turn_id, status))
+    )
     monkeypatch.setattr(
         service_module,
         "_inspect_run",
@@ -565,6 +569,19 @@ async def test_worker_exit_sync_uses_projection_not_exit_code(
             "SELECT state FROM workflow_requests WHERE run_id = ?", (row.run_id,)
         ).fetchone()[0]
     assert state == expected_state
+    event_status = {
+        "succeeded": "completed",
+        "failed": "failed",
+        "failed_to_start": "failed",
+    }.get(projected_state)
+    if event_status is None:
+        assert published == []
+    else:
+        from codex_bridge.workflows.monitoring import workflow_thread_id, workflow_turn_id
+
+        assert published == [
+            (workflow_thread_id(row.workflow_id), workflow_turn_id(row.run_id), event_status)
+        ]
 
 
 @pytest.mark.asyncio
@@ -604,6 +621,48 @@ async def test_old_launch_exit_cannot_promote_request_after_recovery_generation_
             "SELECT state FROM workflow_requests WHERE run_id = ?", (row.run_id,)
         ).fetchone()[0]
     assert state == "running"
+
+
+@pytest.mark.asyncio
+async def test_worker_exit_event_maps_blocked_business_status_to_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+    from codex_bridge.workflows.monitoring import workflow_thread_id, workflow_turn_id
+
+    state_root = tmp_path / "state"
+    row = _legacy_request_row(state_root)
+    manager, event = _managed_exit_event(
+        state_root,
+        row,
+        launch_id="7" * 32,
+        returncode=0,
+        state="completed",
+    )
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    published: list[tuple[str, str, str]] = []
+    service.set_terminal_publisher(
+        lambda thread_id, turn_id, status: published.append((thread_id, turn_id, status))
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_inspect_run",
+        lambda _root, candidate, **_kwargs: _RunInspection(
+            "succeeded",
+            "completed",
+            None,
+            None,
+            {"business_status": "BLOCKED"},
+            candidate.updated_at,
+        ),
+    )
+
+    await service._on_worker_lifecycle(event)
+
+    assert published == [
+        (workflow_thread_id(row.workflow_id), workflow_turn_id(row.run_id), "failed")
+    ]
 
 
 @pytest.mark.asyncio

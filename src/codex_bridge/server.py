@@ -43,6 +43,7 @@ from .mcp_events_auth import LocalMcpEventsAuthenticationBackend
 from .mcp_remote import RemoteMcpProvider
 from .mcp_router import ToolRouter
 from .models import ApprovalDecision, ApprovalsReviewer, SandboxMode
+from .native_tasks import NativeTaskRegistry
 from .observability import MCPObservabilityMiddleware, ObservabilityLogger
 from .paths import AllowedPathPolicy, PathPolicyError
 from .server_instructions import MCP_SERVER_INSTRUCTIONS
@@ -126,9 +127,12 @@ class BridgeRuntime:
     workflow_manager: WorkflowWorkerManager | None = None
     workflow_service: WorkflowService | None = None
     workflow_definitions: WorkflowDefinitionRepository | None = None
+    native_task_registry: NativeTaskRegistry | None = None
     _startup_rollback: set[str] = field(default_factory=set, init=False, repr=False)
 
     async def start(self) -> None:
+        if self.native_task_registry is not None:
+            self.native_task_registry.initialize()
         await self.app_server.start()
         try:
             await self.ui_server.start()
@@ -159,6 +163,13 @@ class BridgeRuntime:
     async def shutdown(self) -> None:
         shutdown_error: BaseException | None = None
         with anyio.CancelScope(shield=True):
+            if self.native_task_registry is not None:
+                _, error = await _run_cleanup_stage(
+                    "runtime.native_task_registry",
+                    self.native_task_registry.close,
+                    self.config.shutdown_grace_seconds,
+                )
+                shutdown_error = shutdown_error or error
 
             async def close_subscriptions() -> None:
                 self.activity_store.close_subscriptions()
@@ -418,6 +429,7 @@ def build_runtime(
         enable_strict_agent=config.workflow_strict_agent_enabled,
         enable_strict_child_workflows=config.workflow_strict_child_workflows_enabled,
     )
+    native_task_registry = NativeTaskRegistry(workflow_manager.state_root / "native-tasks.sqlite")
     ui_server = LocalUiServer(
         create_ui_app(
             bridge,
@@ -441,6 +453,7 @@ def build_runtime(
         workflow_manager=workflow_manager,
         workflow_service=workflow_service,
         workflow_definitions=workflow_definitions,
+        native_task_registry=native_task_registry,
     )
 
 
@@ -576,7 +589,11 @@ def create_app(
             raise RuntimeError("CodexBridge runtime is not started")
         return runtime.bridge
 
-    execution_router = ExecutionTargetRouter(config.targets, bridge)
+    execution_router = ExecutionTargetRouter(
+        config.targets,
+        bridge,
+        runtime_lookup=lambda: runtime_holder["runtime"],
+    )
 
     def report_lifespan_failure(app: Starlette, phase: str, error: BaseException) -> None:
         if app.state.lifespan_failure is not None:
@@ -1120,8 +1137,19 @@ def create_app(
             runtime = runtime_holder["runtime"]
             return runtime.bridge if runtime is not None else None
 
-        mcp_events = McpEventsAdapter(config.mcp_events, event_bridge, local_target_id)
+        mcp_events = McpEventsAdapter(
+            config.mcp_events,
+            event_bridge,
+            local_target_id,
+            virtual_target_validator=execution_router.validate_virtual_target,
+        )
         mcp_events.register(wire_server)
+
+        def publish_virtual_terminal(thread_id: str, turn_id: str, status: str) -> None:
+            if mcp_events is not None:
+                mcp_events.publish_terminal(local_target_id, thread_id, turn_id, status)
+
+        execution_router.set_terminal_publisher(publish_virtual_terminal)
 
     security = _transport_security(config)
     transport_app = wire_server.streamable_http_app(
@@ -1165,6 +1193,18 @@ def create_app(
                     if mcp_events is not None:
                         mcp_events_start_attempted = True
                         await mcp_events.start()
+                        native_tasks = getattr(runtime, "native_task_registry", None)
+                        set_terminal_publisher = getattr(
+                            native_tasks, "set_terminal_publisher", None
+                        )
+                        if callable(set_terminal_publisher):
+                            set_terminal_publisher(publish_virtual_terminal)
+                        workflow_service = getattr(runtime, "workflow_service", None)
+                        set_workflow_terminal_publisher = getattr(
+                            workflow_service, "set_terminal_publisher", None
+                        )
+                        if callable(set_workflow_terminal_publisher):
+                            set_workflow_terminal_publisher(publish_virtual_terminal)
                         set_event_publisher = getattr(runtime.bridge, "set_event_publisher", None)
                         if callable(set_event_publisher):
                             set_event_publisher(

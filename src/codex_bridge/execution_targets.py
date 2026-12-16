@@ -4,7 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from typing import Any, Protocol, cast
@@ -30,6 +30,7 @@ from .models import (
     validate_approvals_reviewer,
     validate_sandbox_mode,
 )
+from .native_tasks import is_native_task_thread_id
 from .setup_capabilities import project_public_capabilities
 
 _REQUIRED_TARGET_TOOLS = frozenset(
@@ -137,6 +138,19 @@ def _extract_dict_result(result: object) -> dict[str, Any]:
         if isinstance(parsed, dict):
             return parsed
     raise ExecutionTargetError("execution target returned a malformed result")
+
+
+def _bounded_wait_seconds(bridge: object, requested: float | None) -> float:
+    default = getattr(bridge, "_wait_default_seconds", 30.0)
+    maximum = getattr(bridge, "_wait_max_seconds", 300.0)
+    if not isinstance(default, (int, float)):
+        default = 30.0
+    if not isinstance(maximum, (int, float)):
+        maximum = 300.0
+    timeout = default if requested is None else requested
+    if timeout < 0:
+        raise ExecutionTargetError("timeout_seconds must not be negative")
+    return float(min(timeout, maximum))
 
 
 class ExecutionTargetClient:
@@ -380,6 +394,7 @@ class ExecutionTargetRouter:
         local_bridge: Any,
         *,
         remote_clients: Mapping[str, Any] | None = None,
+        runtime_lookup: Callable[[], object | None] | None = None,
     ) -> None:
         self.targets = targets
         self._local_bridge = local_bridge
@@ -391,6 +406,96 @@ class ExecutionTargetRouter:
         }
         self._by_id = {target.id: target for target in targets}
         self._local = next(target for target in targets if target.kind == "local")
+        self._runtime_lookup = runtime_lookup
+        self._terminal_publisher: Callable[[str, str, str], None] | None = None
+
+    def set_terminal_publisher(self, publisher: Callable[[str, str, str], None] | None) -> None:
+        self._terminal_publisher = publisher
+
+    def _runtime(self) -> object | None:
+        if self._runtime_lookup is None:
+            return None
+        try:
+            return self._runtime_lookup()
+        except Exception:
+            return None
+
+    def _virtual_target(
+        self, thread_id: str, target_id: str | None
+    ) -> ExecutionTargetConfig | None:
+        from .workflows.monitoring import is_workflow_thread_id
+
+        if not is_native_task_thread_id(thread_id) and not is_workflow_thread_id(thread_id):
+            return None
+        if target_id is not None and target_id != self._local.id:
+            raise ExecutionTargetError("virtual thread does not match target_id")
+        return self._local
+
+    async def _virtual_status(self, thread_id: str, turn_id: str | None = None) -> dict[str, Any]:
+        if is_native_task_thread_id(thread_id):
+            runtime = self._runtime()
+            registry = getattr(runtime, "native_task_registry", None)
+            if registry is None:
+                raise ExecutionTargetError("native task service is unavailable")
+            try:
+                return cast(dict[str, Any], await registry.status(thread_id, turn_id))
+            except (RuntimeError, ValueError):
+                raise ExecutionTargetError("native task status is unavailable") from None
+
+        from .workflows.monitoring import (
+            build_workflow_status,
+            is_workflow_thread_id,
+            workflow_status_to_codex,
+        )
+
+        if not is_workflow_thread_id(thread_id):
+            raise ExecutionTargetError("virtual thread id is invalid")
+        runtime = self._runtime()
+        service = getattr(runtime, "workflow_service", None)
+        if service is None:
+            raise ExecutionTargetError("workflow monitor is unavailable")
+        workflow_id = thread_id.removeprefix("codexbridge-workflow-run:v1:")
+        try:
+            status = await build_workflow_status(
+                service,
+                workflow_id,
+                definition_repository=getattr(runtime, "workflow_definitions", None),
+            )
+        except Exception:
+            raise ExecutionTargetError("workflow monitor is unavailable") from None
+        if turn_id is not None and status["turn_id"] != turn_id:
+            raise ExecutionTargetError("workflow turn id does not match")
+        result = workflow_status_to_codex(status)
+        self._publish_workflow_terminal(status)
+        return result
+
+    async def validate_virtual_target(self, thread_id: str, turn_id: str | None) -> bool:
+        try:
+            if self._virtual_target(thread_id, None) is None:
+                return False
+            await self._virtual_status(thread_id, turn_id)
+        except (ExecutionTargetError, ValueError):
+            return False
+        return True
+
+    def _publish_workflow_terminal(self, status: Mapping[str, Any]) -> None:
+        publisher = self._terminal_publisher
+        if publisher is None:
+            return
+        status_value = status.get("status")
+        if not isinstance(status_value, str):
+            return
+        event_status = {
+            "completed": "completed",
+            "failed": "failed",
+            "interrupted": "interrupted",
+        }.get(status_value)
+        if event_status is None:
+            return
+        try:
+            publisher(str(status["thread_id"]), str(status["turn_id"]), event_status)
+        except Exception:
+            return
 
     async def start(self) -> None:
         await asyncio.gather(
@@ -720,6 +825,8 @@ class ExecutionTargetRouter:
         local_call: Any,
         target_id: str | None = None,
     ) -> dict[str, Any]:
+        if self._virtual_target(thread_id, target_id) is not None:
+            raise ExecutionTargetError("operation is not supported for virtual threads")
         target, native_id = self._thread_target(thread_id, target_id)
         args = dict(arguments)
         args["thread_id"] = native_id
@@ -742,6 +849,22 @@ class ExecutionTargetRouter:
         turn_id: str,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
+        if self._virtual_target(thread_id, None) is not None:
+            target = self._local
+            bridge = self._bridge()
+            timeout = _bounded_wait_seconds(bridge, timeout_seconds)
+            if is_native_task_thread_id(thread_id):
+                registry = getattr(self._runtime(), "native_task_registry", None)
+                if registry is None:
+                    raise ExecutionTargetError("native task service is unavailable")
+                try:
+                    result = await registry.wait(thread_id, turn_id, timeout)
+                except (RuntimeError, ValueError):
+                    raise ExecutionTargetError("native task status is unavailable") from None
+                return self._rewrite_result(target, result)
+            return self._rewrite_result(
+                target, await self._wait_workflow(thread_id, turn_id, timeout)
+            )
         args: dict[str, Any] = {"turn_id": turn_id}
         if timeout_seconds is not None:
             args["timeout_seconds"] = timeout_seconds
@@ -771,12 +894,59 @@ class ExecutionTargetRouter:
     async def codex_status(
         self, thread_id: str, turn_id: str | None = None, activity_limit: int = 20
     ) -> dict[str, Any]:
+        if self._virtual_target(thread_id, None) is not None:
+            if (
+                isinstance(activity_limit, bool)
+                or not isinstance(activity_limit, int)
+                or not 1 <= activity_limit <= 100
+            ):
+                raise ExecutionTargetError("activity_limit must be between 1 and 100")
+            return self._rewrite_result(self._local, await self._virtual_status(thread_id, turn_id))
         return await self._thread_call(
             "codex_status",
             thread_id,
             {"turn_id": turn_id, "activity_limit": activity_limit},
             lambda native: lambda: self._bridge().status(native, turn_id, activity_limit),
         )
+
+    async def _wait_workflow(
+        self, thread_id: str, turn_id: str, timeout_seconds: float
+    ) -> dict[str, Any]:
+        from .workflows.monitoring import (
+            build_workflow_status,
+            is_workflow_thread_id,
+            workflow_status_to_codex,
+        )
+
+        if not is_workflow_thread_id(thread_id):
+            raise ExecutionTargetError("virtual thread id is invalid")
+        runtime = self._runtime()
+        service = getattr(runtime, "workflow_service", None)
+        if service is None:
+            raise ExecutionTargetError("workflow monitor is unavailable")
+        workflow_id = thread_id.removeprefix("codexbridge-workflow-run:v1:")
+        deadline = asyncio.get_running_loop().time() + timeout_seconds
+        while True:
+            try:
+                snapshot = await service.get_workflow(workflow_id)
+            except Exception:
+                raise ExecutionTargetError("workflow monitor is unavailable") from None
+            remaining = deadline - asyncio.get_running_loop().time()
+            if snapshot.status not in {"queued", "starting", "running"} or remaining <= 0:
+                try:
+                    status = await build_workflow_status(
+                        service,
+                        workflow_id,
+                        definition_repository=getattr(runtime, "workflow_definitions", None),
+                        snapshot=snapshot,
+                    )
+                except Exception:
+                    raise ExecutionTargetError("workflow monitor is unavailable") from None
+                if status["turn_id"] != turn_id:
+                    raise ExecutionTargetError("workflow turn id does not match")
+                self._publish_workflow_terminal(status)
+                return workflow_status_to_codex(status)
+            await asyncio.sleep(min(0.1, remaining))
 
     @staticmethod
     def _final_answer_result(
@@ -850,6 +1020,10 @@ class ExecutionTargetRouter:
         turn_id: str,
         target_id: str | None = None,
     ) -> dict[str, Any]:
+        if self._virtual_target(thread_id, target_id) is not None:
+            raise ExecutionTargetError(
+                "final-answer retrieval is not supported for virtual threads"
+            )
         if target_id is not None and not is_valid_final_answer_identifier(target_id):
             raise ExecutionTargetError("target_id is malformed")
         if not is_valid_final_answer_identifier(thread_id) or not is_valid_final_answer_identifier(
@@ -959,6 +1133,26 @@ class ExecutionTargetRouter:
                 raise ExecutionTargetError("running_only cannot be combined with include_history")
             if cursor is not None:
                 raise ExecutionTargetError("running_only cannot be combined with cursor")
+        virtual_target = None if thread_id is None else self._virtual_target(thread_id, target_id)
+        if virtual_target is not None:
+            assert thread_id is not None
+            if include_history:
+                raise ExecutionTargetError("history is not supported for virtual threads")
+            status = await self._virtual_status(thread_id)
+            row = {
+                "id": thread_id,
+                "name": "Workflow definition validation"
+                if is_native_task_thread_id(thread_id)
+                else "Workflow run",
+                "state": status["state"],
+                "current_execution": status["current_execution"],
+                "last_turn": status["last_turn"],
+                "needs_attention": status["last_turn"].get("needs_attention", False),
+                "task_kind": "native_task"
+                if is_native_task_thread_id(thread_id)
+                else "workflow_root",
+            }
+            return self._rewrite_result(virtual_target, {"thread": row})
         if thread_id is None:
             target = self._select_target(target_id)
             native_id = None
@@ -984,6 +1178,9 @@ class ExecutionTargetRouter:
                 cursor=cursor,
                 running_only=True,
             )
+            runtime = self._runtime()
+            if runtime is not None:
+                result = await self._merge_virtual_running_threads(result, runtime, limit)
         else:
             result = await bridge.threads(
                 native_id,
@@ -993,11 +1190,58 @@ class ExecutionTargetRouter:
             )
         return self._rewrite_result(target, result)
 
+    async def _merge_virtual_running_threads(
+        self, result: dict[str, Any], runtime: object, limit: int
+    ) -> dict[str, Any]:
+        from .workflows.monitoring import workflow_thread_summary
+
+        rows = result.get("threads")
+        threads = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        registry = getattr(runtime, "native_task_registry", None)
+        if registry is not None:
+            try:
+                threads.extend(await registry.list_running(limit=min(100, limit)))
+            except (RuntimeError, ValueError):
+                pass
+        service = getattr(runtime, "workflow_service", None)
+        if service is not None:
+            try:
+                workflows = await service.list_workflows(limit=100)
+            except Exception:
+                workflows = []
+            for snapshot in workflows:
+                if snapshot.status in {
+                    "queued",
+                    "starting",
+                    "running",
+                    "needs_reconciliation",
+                    "unknown",
+                }:
+                    threads.append(workflow_thread_summary(snapshot))
+        threads.sort(
+            key=lambda row: str(row.get("updatedAt") or row.get("createdAt") or ""),
+            reverse=True,
+        )
+        result["threads"] = threads[:limit]
+        returned_ids = {
+            row.get("id") for row in result["threads"] if isinstance(row.get("id"), str)
+        }
+        external = result.get("external_threads")
+        if isinstance(external, list):
+            result["external_threads"] = [
+                row for row in external if isinstance(row, dict) and row.get("id") in returned_ids
+            ]
+        result["next_cursor"] = None
+        result["backwards_cursor"] = None
+        return result
+
     async def _request_call(
         self, name: str, request_id: RequestId, values: dict[str, Any]
     ) -> dict[str, Any]:
         if not isinstance(request_id, (int, str)) or isinstance(request_id, bool):
             raise ExecutionTargetError("request id is malformed")
+        if isinstance(request_id, str) and self._virtual_target(request_id, None) is not None:
+            raise ExecutionTargetError("operation is not supported for virtual threads")
         bridge = self._bridge()
         if bridge.has_pending_request(request_id):
             target = self._local

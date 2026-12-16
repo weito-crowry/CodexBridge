@@ -162,6 +162,7 @@ def _valid_payload(workspace: Path) -> dict[str, Any]:
         ("POST", _PATH),
         ("GET", _PATH),
         ("GET", _PATH + "/00000000-0000-4000-8000-000000000001"),
+        ("GET", _PATH + "/00000000-0000-4000-8000-000000000001/status"),
         ("GET", _PATH + "/00000000-0000-4000-8000-000000000001/result"),
     ],
 )
@@ -255,11 +256,22 @@ async def test_workflow_post_returns_durable_run_and_status_is_redacted(tmp_path
             _PATH + "/" + started["workflow_id"],
             headers={"authorization": f"Bearer {_TOKEN}"},
         )
+        monitor = await client.get(
+            _PATH + "/" + started["workflow_id"] + "/status",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+        )
         listing = await client.get(_PATH, headers={"authorization": f"Bearer {_TOKEN}"})
 
     assert started["status"] == "running"
+    assert started["monitor_thread_id"] == ("codexbridge-workflow-run:v1:" + started["workflow_id"])
+    assert started["monitor_turn_id"] == "codexbridge-workflow-turn:v1:" + started["run_id"]
+    assert started["task_kind"] == "workflow_root"
     assert detail.status_code == 200
     assert detail.json()["status"] == "running"
+    assert monitor.status_code == 200
+    assert monitor.json()["thread_id"] == started["monitor_thread_id"]
+    assert monitor.json()["turn_id"] == started["monitor_turn_id"]
+    assert monitor.json()["lifecycle_status"] == "running"
     assert listing.status_code == 200
     assert len(listing.json()["workflows"]) == 1
     assert set(listing.json()["workflows"][0]) == {
@@ -269,7 +281,7 @@ async def test_workflow_post_returns_durable_run_and_status_is_redacted(tmp_path
         "updated_at",
     }
     assert len(manager.start_calls) == 1
-    for response in (accepted, detail, listing):
+    for response in (accepted, detail, monitor, listing):
         assert _TOKEN not in response.text
         assert str(workspace) not in response.text
         assert _workflow_yaml() not in response.text

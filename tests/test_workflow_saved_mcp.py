@@ -142,6 +142,13 @@ async def test_saved_run_tool_uses_shared_service_fixed_revision_and_safe_respon
     assert accepted.structured_content["definition_id"] == first.definition_id
     assert accepted.structured_content["revision"] == 1
     assert {"workflow_id", "run_id", "status"} <= set(accepted.structured_content)
+    assert accepted.structured_content["monitor_thread_id"] == (
+        "codexbridge-workflow-run:v1:" + accepted.structured_content["workflow_id"]
+    )
+    assert accepted.structured_content["monitor_turn_id"] == (
+        "codexbridge-workflow-turn:v1:" + accepted.structured_content["run_id"]
+    )
+    assert accepted.structured_content["task_kind"] == "workflow_root"
     assert accepted.structured_content == replayed.structured_content
     assert "private prompt must not return" not in str(accepted.structured_content)
     assert "newer private prompt" not in str(accepted.structured_content)

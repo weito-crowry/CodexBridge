@@ -8,6 +8,7 @@ from mcp.server import MCPServer
 
 from ..config import BridgeConfig
 from .api import _list_item_json, _snapshot_json
+from .monitoring import build_workflow_status
 from .service import (
     WorkflowNotFoundError,
     WorkflowRequestError,
@@ -25,6 +26,10 @@ class WorkflowServiceLike(Protocol):
     async def list_workflows(self, *, limit: int = 50) -> list[WorkflowSnapshot]: ...
 
     async def get_workflow(self, workflow_id: str) -> WorkflowSnapshot: ...
+
+    async def get_workflow_tasks(
+        self, workflow_id: str, *, projection_version: int = 1
+    ) -> dict[str, Any]: ...
 
     async def get_result(self, workflow_id: str) -> WorkflowResultSnapshot: ...
 
@@ -88,6 +93,32 @@ def register_workflow_tools(
         try:
             snapshot = await service.get_workflow(workflow_id)
             return _bounded_response(_snapshot_json(snapshot))
+        except ValueError:
+            return {"error": "invalid_workflow_id"}
+        except WorkflowNotFoundError:
+            return {"error": "workflow_not_found"}
+        except WorkflowServiceUnavailable:
+            return {"error": "workflow_service_unavailable"}
+        except Exception:
+            return {"error": "internal_error"}
+
+    @mcp.tool()
+    async def workflow_run_status(workflow_id: str) -> dict[str, Any]:
+        """Read a bounded root Workflow monitor snapshot using Codex-compatible IDs."""
+        service, error = authorized_service()
+        if error is not None:
+            return error
+        if not isinstance(workflow_id, str):
+            return {"error": "invalid_workflow_id"}
+        assert service is not None
+        try:
+            runtime = runtime_lookup()
+            status = await build_workflow_status(
+                service,
+                workflow_id,
+                definition_repository=getattr(runtime, "workflow_definitions", None),
+            )
+            return _bounded_response(status)
         except ValueError:
             return {"error": "invalid_workflow_id"}
         except WorkflowNotFoundError:
