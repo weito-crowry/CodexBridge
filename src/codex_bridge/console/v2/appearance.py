@@ -30,8 +30,11 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
     selection = _hex(tokens.selection)
     selection_text = _hex(tokens.selection_text)
     user_surface = _hex(_blend(tokens.link, tokens.surface, 0.10))
-    selected_surface = _hex(
+    hover_surface = _hex(
         _blend(tokens.link, tokens.surface, 0.12 if theme.scheme == "light" else 0.22)
+    )
+    selected_surface = _hex(
+        _blend(tokens.link, tokens.surface, 0.20 if theme.scheme == "light" else 0.34)
     )
     return f"""
         QWidget#consoleV2Shell {{ background-color: {window}; color: {text}; }}
@@ -181,15 +184,19 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
         }}
         QWidget#consoleV2Shell QTreeWidget#threadList {{
             background-color: {alternate}; border: 0; padding: 0;
+            show-decoration-selected: 0;
         }}
         QWidget#consoleV2Shell QTreeWidget#threadList::item {{
-            padding: 7px 9px; border-radius: 9px;
+            padding: 7px 9px;
         }}
         QWidget#consoleV2Shell QTreeWidget#threadList::item:selected {{
             background-color: {selected_surface}; color: {text};
         }}
         QWidget#consoleV2Shell QTreeWidget#threadList::item:hover {{
-            background-color: {selected_surface};
+            background-color: {hover_surface};
+        }}
+        QWidget#consoleV2Shell QTreeWidget#threadList::item:selected:hover {{
+            background-color: {selected_surface}; color: {text};
         }}
         QWidget#consoleV2Shell QLabel#v2ThreadTitle {{
             color: {text}; font-size: 22px; font-weight: 700;
