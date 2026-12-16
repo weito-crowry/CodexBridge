@@ -264,17 +264,17 @@ def project_workflow_tasks(
 
             v2_verification = cast(Any, strict_verification)
             strict_v2_evidence = _strict_v2_execution_evidence(run_dir, v2_verification, d5_plan)
+            diagnostics = read_workflow_diagnostics(
+                run_dir,
+                strict_v2_execution_identity(v2_verification.manifest),
+            )
             projected = project_d6_tasks_v2(
                 static_projection,
                 manifest=v2_verification.manifest,
                 evidence=strict_v2_evidence,
+                diagnostics=diagnostics,
             )
-            _attach_execution_diagnostics(
-                projected,
-                run_dir,
-                strict_v2_execution_identity(v2_verification.manifest),
-            )
-            return _attach_snapshot_version(_fit_task_response(projected), snapshot, None, ())
+            return _attach_snapshot_version(projected, snapshot, None, ())
         static_projection = _project_strict_static_tasks(
             base,
             snapshot,
@@ -297,17 +297,16 @@ def project_workflow_tasks(
                 )
                 return _attach_snapshot_version(unavailable, snapshot, None, ())
 
+            diagnostics = read_workflow_diagnostics(
+                run_dir,
+                d6_workflow_diagnostic_identity(d6_source.manifest),
+            )
             projected = project_d6_tasks_v2(
                 static_projection,
                 manifest=d6_source.manifest,
                 evidence=evidence,
+                diagnostics=diagnostics,
             )
-            _attach_execution_diagnostics(
-                projected,
-                run_dir,
-                d6_workflow_diagnostic_identity(d6_source.manifest),
-            )
-            _fit_task_response(projected)
             return _attach_snapshot_version(projected, snapshot, None, ())
         return static_projection
 
@@ -1157,6 +1156,39 @@ def _strict_v2_agent_invocations(
                     if record.result_json is None
                     else AgentResult.from_json(record.result_json).status
                 )
+                agent_thread_id: str | None = None
+                agent_turn_id: str | None = None
+                agent_state = "unknown"
+                if record.operation == "invoke" and record.dispatch_state == "ACCEPTED":
+                    try:
+                        owned = ledger.get_owned_handle(record.invocation_id)
+                    except Exception:
+                        owned = None
+                    expected_target_digest = hashlib.sha256(
+                        _canonical_json(record.request.target_identity).encode("utf-8")
+                    ).hexdigest()
+                    if (
+                        owned is not None
+                        and owned.invocation_id == record.invocation_id
+                        and owned.provider == "codex"
+                        and owned.target_identity_sha256 == expected_target_digest
+                        and set(owned.handle) == {"thread_id", "turn_id"}
+                        and type(owned.handle.get("thread_id")) is str
+                        and type(owned.handle.get("turn_id")) is str
+                    ):
+                        agent_thread_id = owned.handle["thread_id"]
+                        agent_turn_id = owned.handle["turn_id"]
+                        if owned.remote_state in {
+                            "in_progress",
+                            "needs_approval",
+                            "needs_input",
+                            "completed",
+                            "failed",
+                            "interrupted",
+                            "timed_out",
+                            "unknown",
+                        }:
+                            agent_state = owned.remote_state
                 records.append(
                     D6AgentInvocationEvidenceV1(
                         node_identity=D6NodeExecutionIdentityV1(
@@ -1173,6 +1205,9 @@ def _strict_v2_agent_invocations(
                         dispatch_state=record.dispatch_state,
                         result_status=result_status,
                         created_ms=record.created_ms,
+                        agent_thread_id=agent_thread_id,
+                        agent_turn_id=agent_turn_id,
+                        agent_state=agent_state,
                     )
                 )
                 cursor = (record.created_ms, record.invocation_id)
@@ -1193,7 +1228,7 @@ def _attach_execution_diagnostics(
     projection = read_workflow_diagnostics(run_dir, identity)
     result["diagnostic_coverage"] = projection["coverage"]
     result["diagnostic_coverage_reason"] = projection["coverage_reason"]
-    result["diagnostics"] = projection["diagnostics"]
+    result["diagnostics"] = list(projection["diagnostics"])
     result["diagnostics_truncated"] = projection["truncated"]
 
 

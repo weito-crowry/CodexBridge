@@ -1219,6 +1219,13 @@ def _verified_scope_records(
 ) -> tuple[Any, ...]:
     calls, plan = _scope_agent_plan(scope)
     records = _all_invocations(scope.ledger)
+    try:
+        owned_by_invocation = {
+            item.invocation_id: item for item in _all_owned_handles(scope.ledger)
+        }
+    except Exception:
+        owned_by_invocation = {}
+    expected_target_digest = sha256_json(scope.context.to_dict())
     for record in records:
         request, _call = _verify_scope_record_identity(scope, record, calls, plan)
         result_status = _verify_scope_record_outcome(
@@ -1230,6 +1237,32 @@ def _verified_scope_records(
             try:
                 if type(root_run_id) is not str:
                     raise D6AgentRuntimeError()
+                agent_thread_id: str | None = None
+                agent_turn_id: str | None = None
+                agent_state = "unknown"
+                owned = owned_by_invocation.get(record.invocation_id)
+                if record.operation == "invoke" and record.dispatch_state == "ACCEPTED":
+                    if (
+                        owned is not None
+                        and owned.provider == "codex"
+                        and owned.target_identity_sha256 == expected_target_digest
+                        and set(owned.handle) == {"thread_id", "turn_id"}
+                        and type(owned.handle.get("thread_id")) is str
+                        and type(owned.handle.get("turn_id")) is str
+                    ):
+                        agent_thread_id = owned.handle["thread_id"]
+                        agent_turn_id = owned.handle["turn_id"]
+                        if owned.remote_state in {
+                            "in_progress",
+                            "needs_approval",
+                            "needs_input",
+                            "completed",
+                            "failed",
+                            "interrupted",
+                            "timed_out",
+                            "unknown",
+                        }:
+                            agent_state = owned.remote_state
                 evidence_collector.append(
                     execution_id=scope.execution_id,
                     workflow_id=scope.workflow_id,
@@ -1242,6 +1275,9 @@ def _verified_scope_records(
                     dispatch_state=record.dispatch_state,
                     result_status=result_status,
                     created_ms=record.created_ms,
+                    agent_thread_id=agent_thread_id,
+                    agent_turn_id=agent_turn_id,
+                    agent_state=agent_state,
                 )
             except Exception:
                 evidence_collector.invalidate()

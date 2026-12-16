@@ -1610,6 +1610,14 @@ def test_native_d6_graph_executes_root_and_child_agent_calls_with_fake_provider(
         and item.target_context["workspace"] == manifest_value["workspace_root"]
         for item in owned
     )
+    owned_by_invocation = {item.invocation_id: item.handle for item in owned}
+    assert len(owned_by_invocation) == 2
+    assert all(
+        item.agent_thread_id == owned_by_invocation[item.invocation_id]["thread_id"]
+        and item.agent_turn_id == owned_by_invocation[item.invocation_id]["turn_id"]
+        and item.agent_state in {"completed", "failed", "interrupted", "timed_out"}
+        for item in invocations
+    )
 
 
 def _d6_agent_task(name: str) -> dict[str, Any]:
@@ -1950,9 +1958,22 @@ def test_live_d6_agent_poll_projects_running_after_accepted_dispatch(tmp_path: P
             root / "dbos.sqlite",
             D6RootWorkerObservationV1(ownership_verified=True, alive=True),
             agent_authority_json=authority_json,
+            include_execution_evidence=True,
         )
         assert projection.status == "running"
         assert projection.result is None
+        assert projection._execution_evidence is not None
+        active_invocations = projection._execution_evidence.agent_invocations
+        assert len(active_invocations) == 1
+        active = active_invocations[0]
+        assert active.dispatch_state == "ACCEPTED"
+        assert active.agent_thread_id is not None
+        assert active.agent_turn_id is not None
+        assert active.agent_state == "in_progress"
+        active_owned = list_d6_owned_agent_handles_v1(snapshot, child_ledger, authority_json)
+        assert len(active_owned) == 1
+        assert active.agent_thread_id == active_owned[0].handle["thread_id"]
+        assert active.agent_turn_id == active_owned[0].handle["turn_id"]
         with sqlite3.connect(root / "agent_invocations.sqlite") as connection:
             assert connection.execute(
                 "SELECT operation, dispatch_state, result_json FROM invocations"

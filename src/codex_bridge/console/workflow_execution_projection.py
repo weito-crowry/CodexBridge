@@ -294,6 +294,9 @@ class AgentInvocation:
     dispatch_state: str
     result_status: str | None
     created_ms: int | None
+    agent_thread_id: str | None = None
+    agent_turn_id: str | None = None
+    agent_state: str = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -513,13 +516,18 @@ def normalize_execution_snapshot(
     if "contract_version" in strict_metadata and cast(int, strict_metadata["contract_version"]) < 1:
         return None
     diagnostic_coverage = payload.get("diagnostic_coverage", "unavailable")
-    diagnostic_reason = _optional_reason(payload.get("diagnostic_coverage_reason"))
+    diagnostic_reason_value = payload.get("diagnostic_coverage_reason")
+    diagnostic_reason = (
+        "truncated"
+        if diagnostic_reason_value == "truncated"
+        else _optional_reason(diagnostic_reason_value)
+    )
     diagnostics_truncated = payload.get("diagnostics_truncated", False)
     diagnostics_value = payload.get("diagnostics", [])
     diagnostics = _workflow_diagnostics(diagnostics_value)
     if (
         type(diagnostic_coverage) is not str
-        or diagnostic_coverage not in {"available", "unavailable"}
+        or diagnostic_coverage not in {"available", "partial", "unavailable"}
         or diagnostic_reason is False
         or type(diagnostics_truncated) is not bool
         or diagnostics is None
@@ -1094,6 +1102,9 @@ def _agent_invocations(
         dispatch = raw.get("dispatch_state")
         result_status = raw.get("result_status")
         created_ms = raw.get("created_ms")
+        agent_thread_id = raw.get("agent_thread_id")
+        agent_turn_id = raw.get("agent_turn_id")
+        agent_state = raw.get("agent_state", "unknown")
         if (
             identity is None
             or not _valid_pointer(pointer)
@@ -1108,6 +1119,21 @@ def _agent_invocations(
                 and (not isinstance(result_status, str) or result_status not in _AGENT_RESULTS)
             )
             or (created_ms is not None and (type(created_ms) is not int or created_ms < 0))
+            or ((agent_thread_id is None) != (agent_turn_id is None))
+            or (agent_thread_id is not None and not _valid_id(agent_thread_id))
+            or (agent_turn_id is not None and not _valid_id(agent_turn_id))
+            or not isinstance(agent_state, str)
+            or agent_state
+            not in {
+                "in_progress",
+                "needs_approval",
+                "needs_input",
+                "completed",
+                "failed",
+                "interrupted",
+                "timed_out",
+                "unknown",
+            }
         ):
             return None
         scope = scopes.get(identity.execution_id)
@@ -1123,6 +1149,9 @@ def _agent_invocations(
                 dispatch,
                 result_status,
                 created_ms,
+                agent_thread_id,
+                agent_turn_id,
+                agent_state,
             )
         )
     return tuple(result)

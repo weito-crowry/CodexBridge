@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from .contracts import canonical_json
 from .d6_child_snapshot import D6VerifiedPinnedSnapshotV1
-from .d6_execution_evidence import D6NodeObservationJournalEvidenceV1
+from .d6_execution_evidence import D6NodeObservationJournalEvidenceV1, NodeObservationReason
 from .d6_node_observation import (
     _EXPECTED_OBJECTS,
     _SCHEMA,
@@ -154,17 +154,20 @@ class StrictV2NodeObservationAttempt(D6NodeObservationAttempt):
                 None,
             )
             if was_present:
-                _validate_existing_journal(connection, identity_json)
-                self._start_attempt(attempt_fields, created_at)
+                self._start_attempt(attempt_fields, created_at, identity_json)
             else:
                 self._initialize_journal(identity, identity_json, attempt_fields, created_at)
         except _JournalError as error:
+            self.attempt_id = None
             self._disable(error.reason)
         except sqlite3.OperationalError as error:
+            self.attempt_id = None
             self._disable(_sqlite_reason(error))
         except sqlite3.Error:
+            self.attempt_id = None
             self._disable("database_invalid")
         except Exception:
+            self.attempt_id = None
             self._disable("write_failed")
 
     def _initialize_journal(
@@ -201,10 +204,13 @@ class StrictV2NodeObservationAttempt(D6NodeObservationAttempt):
         self,
         attempt_fields: tuple[str, str, str, int, str, None],
         created_at: str,
+        identity_json: str,
     ) -> None:
         connection = self._require_connection()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            if not _validate_existing_journal(connection, identity_json):
+                raise _JournalError("schema_invalid")
             meta = connection.execute(
                 "SELECT event_count FROM journal_meta WHERE singleton=1"
             ).fetchone()
@@ -289,6 +295,7 @@ def read_strict_v2_node_observation_journal(
             connection.execute("PRAGMA query_only=ON")
             if tuple(connection.execute("PRAGMA query_only").fetchone() or ()) != (1,):
                 return _empty_evidence("unavailable", ("schema_invalid",))
+            connection.execute("BEGIN")
             if not _validate_existing_journal(connection, identity_json):
                 return _empty_evidence("unavailable", ("root_binding_mismatch",))
             version = tuple(connection.execute("PRAGMA user_version").fetchone() or ())
@@ -341,7 +348,13 @@ def read_strict_v2_node_observation_journal(
                 latest_event_id,
                 orphan_rowids,
             )
+            connection.execute("COMMIT")
         finally:
+            if connection.in_transaction:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
             connection.close()
 
         identity = dict(execution_identity)
@@ -362,15 +375,14 @@ def read_strict_v2_node_observation_journal(
             {identity["run_id"]: scope},
         )
     except sqlite3.OperationalError as error:
-        reason = _sqlite_reason(error)
-        if reason == "journal_busy":
-            return _empty_evidence("unavailable", ("journal_busy",), schema_version=schema_version)
-        if reason == "journal_corrupt":
-            return _empty_evidence(
-                "unavailable", ("journal_corrupt",), schema_version=schema_version
-            )
-        return _empty_evidence("unavailable", ("schema_invalid",), schema_version=schema_version)
-    except (OSError, RuntimeError, sqlite3.Error, TypeError, ValueError):
+        return _empty_evidence(
+            "unavailable", (_reader_sqlite_reason(error),), schema_version=schema_version
+        )
+    except sqlite3.DatabaseError:
+        return _empty_evidence("unavailable", ("journal_corrupt",), schema_version=schema_version)
+    except (OSError, RuntimeError):
+        return _empty_evidence("unavailable", ("scope_unavailable",), schema_version=schema_version)
+    except (sqlite3.Error, TypeError, ValueError):
         return _empty_evidence("unavailable", ("journal_corrupt",), schema_version=schema_version)
     except Exception:
         return _empty_evidence("unavailable", ("journal_corrupt",), schema_version=schema_version)
@@ -408,6 +420,20 @@ def _validate_existing_journal(
         return len(identity_rows) == 1 and tuple(identity_rows[0]) == (1, expected_identity_json)
     except sqlite3.Error:
         return False
+
+
+def _reader_sqlite_reason(error: sqlite3.OperationalError) -> NodeObservationReason:
+    message = str(error).lower()
+    if "busy" in message or "locked" in message:
+        return "journal_busy"
+    if "not a database" in message or "malformed" in message:
+        return "journal_corrupt"
+    if any(
+        marker in message
+        for marker in ("unable to open", "disk i/o", "readonly", "interrupted", "i/o error")
+    ):
+        return "scope_unavailable"
+    return "schema_invalid"
 
 
 def _validated_identity_json(identity: Mapping[str, Any]) -> str | None:

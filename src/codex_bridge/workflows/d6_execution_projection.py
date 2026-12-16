@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from .d6_execution_evidence import (
@@ -21,6 +22,19 @@ MAX_SCOPES = 256
 MAX_ATTEMPTS = 256
 MAX_AGENT_INVOCATIONS = 256
 MAX_CHECKPOINT_OPERATIONS = 256
+_AGENT_HANDLE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{7,99}\Z", re.ASCII)
+_AGENT_STATES = frozenset(
+    {
+        "in_progress",
+        "needs_approval",
+        "needs_input",
+        "completed",
+        "failed",
+        "interrupted",
+        "timed_out",
+        "unknown",
+    }
+)
 
 _SAFE_REASONS = frozenset(
     {
@@ -81,6 +95,7 @@ def project_d6_tasks_v2(
     *,
     manifest: Any,
     evidence: D6ExecutionEvidenceV1 | None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Add bounded, value-only execution evidence to the existing static graph."""
     result = dict(schema1)
@@ -88,6 +103,15 @@ def project_d6_tasks_v2(
     result.pop("snapshot_version", None)
     result["root_definition_id"] = manifest.definition_id
     result["root_definition_revision"] = manifest.definition_revision
+    if diagnostics is not None:
+        result.update(
+            {
+                "diagnostic_coverage": diagnostics["coverage"],
+                "diagnostic_coverage_reason": diagnostics["coverage_reason"],
+                "diagnostics": list(diagnostics["diagnostics"]),
+                "diagnostics_truncated": diagnostics["truncated"],
+            }
+        )
 
     root_identity = D6ExecutionIdentityV1(
         root_run_id=manifest.run_id,
@@ -205,6 +229,14 @@ def project_d6_tasks_v2(
     if journal_evidence is not None:
         latest = journal_evidence.summary.latest_event_id
         result["latest_event_id"] = 0 if latest is None else latest
+    if result.get("diagnostics_truncated") is True:
+        result["diagnostic_coverage"] = "partial"
+        result["diagnostic_coverage_reason"] = "truncated"
+        result["truncated"] = True
+        result["coverage"] = "partial"
+        result["coverage_reason"] = "truncated"
+        result["execution_coverage"] = "partial"
+        result["execution_coverage_reason"] = "truncated"
     result["execution_scopes"] = scopes[:MAX_SCOPES]
     result["attempts"] = attempts[:MAX_ATTEMPTS]
     result["node_executions"] = node_executions[:MAX_NODE_EXECUTIONS]
@@ -484,6 +516,11 @@ def _node_executions_json(
 
 def _agent_json(item: Any) -> dict[str, Any]:
     identity = item.node_identity
+    thread_id = _safe_agent_handle_id(item.agent_thread_id)
+    turn_id = _safe_agent_handle_id(item.agent_turn_id)
+    if thread_id is None or turn_id is None:
+        thread_id = None
+        turn_id = None
     return {
         "root_run_id": identity.root_run_id,
         "execution_id": identity.execution_id,
@@ -512,6 +549,13 @@ def _agent_json(item: Any) -> dict[str, Any]:
             },
         ),
         "created_ms": item.created_ms if type(item.created_ms) is int else None,
+        "agent_thread_id": thread_id,
+        "agent_turn_id": turn_id,
+        "agent_state": (
+            _safe_value(item.agent_state, _AGENT_STATES) or "unknown"
+            if thread_id is not None and turn_id is not None
+            else "unknown"
+        ),
     }
 
 
@@ -643,6 +687,10 @@ def _safe_value(value: Any, allowed: set[str] | frozenset[str]) -> Any:
     return value if type(value) is str and value in allowed else None
 
 
+def _safe_agent_handle_id(value: Any) -> str | None:
+    return value if type(value) is str and _AGENT_HANDLE_ID_RE.fullmatch(value) else None
+
+
 def _record_count(total: int, returned: int) -> dict[str, Any]:
     return {"total": total, "returned": returned, "truncated": returned < total}
 
@@ -665,6 +713,7 @@ def _set_record_counts(result: dict[str, Any], totals: dict[str, int]) -> None:
 def _fit_tasks(result: dict[str, Any], totals: dict[str, int]) -> None:
     budget = MAX_TASK_RESPONSE_BYTES - _TASK_SNAPSHOT_VERSION_RESERVE
     arrays = (
+        "diagnostics",
         "node_executions",
         "checkpoint_operations",
         "agent_invocations",
@@ -673,9 +722,13 @@ def _fit_tasks(result: dict[str, Any], totals: dict[str, int]) -> None:
     while _json_size(result) > budget:
         removed = False
         for name in arrays:
-            if result[name]:
+            if result.get(name):
                 result[name].pop()
                 removed = True
+                if name == "diagnostics":
+                    result["diagnostics_truncated"] = True
+                    result["diagnostic_coverage"] = "partial"
+                    result["diagnostic_coverage_reason"] = "truncated"
                 break
         if not removed and len(result["execution_scopes"]) > 1:
             result["execution_scopes"].pop()
@@ -710,10 +763,26 @@ def _fit_tasks(result: dict[str, Any], totals: dict[str, int]) -> None:
 
 def _fit_events(result: dict[str, Any], after_id: int) -> dict[str, Any]:
     removed = False
-    while _json_size(result) > MAX_EVENT_RESPONSE_BYTES and result["events"]:
-        result["events"].pop()
+    if result.get("diagnostics_truncated") is True:
+        result["diagnostic_coverage"] = "partial"
+        result["diagnostic_coverage_reason"] = "truncated"
         result["truncated"] = True
-        removed = True
+        result["coverage"] = "partial"
+        result["coverage_reason"] = "truncated"
+    while _json_size(result) > MAX_EVENT_RESPONSE_BYTES:
+        diagnostics = result.get("diagnostics")
+        if diagnostics:
+            diagnostics.pop()
+            result["diagnostics_truncated"] = True
+            result["diagnostic_coverage"] = "partial"
+            result["diagnostic_coverage_reason"] = "truncated"
+            result["truncated"] = True
+        elif result["events"]:
+            result["events"].pop()
+            result["truncated"] = True
+            removed = True
+        else:
+            break
     if result["events"]:
         result["next_after_id"] = result["events"][-1]["event_id"]
     elif removed:
