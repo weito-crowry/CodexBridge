@@ -14,7 +14,7 @@ from .api import (
     WorkflowPayloadTooLarge,
     _authorization_error,
     _json_payload,
-    _snapshot_json,
+    _workflow_start_json,
 )
 from .definition_contract import (
     CONTRACT_MISSING,
@@ -249,7 +249,7 @@ def create_workflow_definition_routes(
             )
             return JSONResponse(
                 {
-                    **_snapshot_json(snapshot),
+                    **_workflow_start_json(snapshot),
                     "definition_id": request.path_params["definition_id"],
                     "revision": revision,
                 },
@@ -271,7 +271,7 @@ def create_workflow_definition_routes(
             return JSONResponse(
                 {
                     "error": "workflow_worker_not_ready",
-                    **_snapshot_json(error.snapshot),
+                    **_workflow_start_json(error.snapshot),
                     "definition_id": request.path_params["definition_id"],
                     "revision": revision,
                 },
@@ -281,7 +281,7 @@ def create_workflow_definition_routes(
             return JSONResponse(
                 {
                     "error": "workflow_needs_reconciliation",
-                    **_snapshot_json(error.snapshot),
+                    **_workflow_start_json(error.snapshot),
                     "definition_id": request.path_params["definition_id"],
                     "revision": revision,
                 },

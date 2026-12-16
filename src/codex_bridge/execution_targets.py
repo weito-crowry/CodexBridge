@@ -7,6 +7,7 @@ import json
 from collections.abc import Callable, Mapping
 from contextlib import AsyncExitStack
 from copy import deepcopy
+from datetime import UTC, datetime
 from typing import Any, Protocol, cast
 
 from mcp import Client, MCPError, types
@@ -58,6 +59,10 @@ _WRITE_TOOLS = frozenset(
     }
 )
 _CONNECT_TIMEOUT_SECONDS = 3.0
+_MAX_RUNNING_NATIVE_THREADS = 100
+_MAX_RUNNING_VIRTUAL_THREADS = 200
+_MAX_RUNNING_THREAD_ROWS = _MAX_RUNNING_NATIVE_THREADS + _MAX_RUNNING_VIRTUAL_THREADS
+_WORKFLOW_WAIT_POLL_SECONDS = 0.5
 
 
 class ExecutionTargetError(ValueError):
@@ -358,6 +363,33 @@ def _request_handle(target_id: str, request_id: object) -> str:
     return f"{target_id}::request::{encoded}"
 
 
+def _running_thread_timestamp(row: Mapping[str, Any]) -> float:
+    value = (
+        row.get("updatedAt")
+        or row.get("updated_at")
+        or row.get("createdAt")
+        or row.get("created_at")
+    )
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        timestamp = float(value)
+        return timestamp / 1000 if timestamp > 100_000_000_000 else timestamp
+    if not isinstance(value, str) or not value:
+        return 0.0
+    try:
+        timestamp = float(value)
+    except ValueError:
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return 0.0
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp()
+    return timestamp / 1000 if timestamp > 100_000_000_000 else timestamp
+
+
 def _parse_request_handle(value: RequestId) -> tuple[str, RequestId] | None:
     if not isinstance(value, str) or "::request::" not in value:
         return None
@@ -443,7 +475,7 @@ class ExecutionTargetRouter:
                 raise ExecutionTargetError("native task status is unavailable") from None
 
         from .workflows.monitoring import (
-            build_workflow_status,
+            build_workflow_lifecycle_status,
             is_workflow_thread_id,
             workflow_status_to_codex,
         )
@@ -456,11 +488,7 @@ class ExecutionTargetRouter:
             raise ExecutionTargetError("workflow monitor is unavailable")
         workflow_id = thread_id.removeprefix("codexbridge-workflow-run:v1:")
         try:
-            status = await build_workflow_status(
-                service,
-                workflow_id,
-                definition_repository=getattr(runtime, "workflow_definitions", None),
-            )
+            status = await build_workflow_lifecycle_status(service, workflow_id)
         except Exception:
             raise ExecutionTargetError("workflow monitor is unavailable") from None
         if turn_id is not None and status["turn_id"] != turn_id:
@@ -913,7 +941,7 @@ class ExecutionTargetRouter:
         self, thread_id: str, turn_id: str, timeout_seconds: float
     ) -> dict[str, Any]:
         from .workflows.monitoring import (
-            build_workflow_status,
+            build_workflow_lifecycle_status,
             is_workflow_thread_id,
             workflow_status_to_codex,
         )
@@ -934,11 +962,8 @@ class ExecutionTargetRouter:
             remaining = deadline - asyncio.get_running_loop().time()
             if snapshot.status not in {"queued", "starting", "running"} or remaining <= 0:
                 try:
-                    status = await build_workflow_status(
-                        service,
-                        workflow_id,
-                        definition_repository=getattr(runtime, "workflow_definitions", None),
-                        snapshot=snapshot,
+                    status = await build_workflow_lifecycle_status(
+                        service, workflow_id, snapshot=snapshot
                     )
                 except Exception:
                     raise ExecutionTargetError("workflow monitor is unavailable") from None
@@ -946,7 +971,7 @@ class ExecutionTargetRouter:
                     raise ExecutionTargetError("workflow turn id does not match")
                 self._publish_workflow_terminal(status)
                 return workflow_status_to_codex(status)
-            await asyncio.sleep(min(0.1, remaining))
+            await asyncio.sleep(min(_WORKFLOW_WAIT_POLL_SECONDS, remaining))
 
     @staticmethod
     def _final_answer_result(
@@ -1174,13 +1199,25 @@ class ExecutionTargetRouter:
             result = await bridge.threads(
                 native_id,
                 include_history=include_history,
-                limit=limit,
+                limit=_MAX_RUNNING_NATIVE_THREADS,
                 cursor=cursor,
                 running_only=True,
             )
             runtime = self._runtime()
             if runtime is not None:
                 result = await self._merge_virtual_running_threads(result, runtime, limit)
+            else:
+                native_rows = result.get("threads")
+                native_count = len(native_rows) if isinstance(native_rows, list) else 0
+                overflow = (
+                    result.get("next_cursor") is not None
+                    or native_count >= _MAX_RUNNING_NATIVE_THREADS
+                )
+                result["truncated"] = overflow
+                result["overflow"] = overflow
+                result["overflow_reason"] = "running_threads_limit_reached" if overflow else None
+                result["next_cursor"] = "running_only_overflow" if overflow else None
+                result["backwards_cursor"] = None
         else:
             result = await bridge.threads(
                 native_id,
@@ -1196,20 +1233,34 @@ class ExecutionTargetRouter:
         from .workflows.monitoring import workflow_thread_summary
 
         rows = result.get("threads")
-        threads = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        native_threads = (
+            [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        )
+        virtual_threads: list[dict[str, Any]] = []
+        overflow = (
+            result.get("next_cursor") is not None
+            or len(native_threads) >= _MAX_RUNNING_NATIVE_THREADS
+        )
         registry = getattr(runtime, "native_task_registry", None)
         if registry is not None:
             try:
-                threads.extend(await registry.list_running(limit=min(100, limit)))
+                native_tasks = await registry.list_running(limit=_MAX_RUNNING_NATIVE_THREADS + 1)
+                overflow = overflow or len(native_tasks) > _MAX_RUNNING_NATIVE_THREADS
+                virtual_threads.extend(native_tasks[:_MAX_RUNNING_NATIVE_THREADS])
             except (RuntimeError, ValueError):
                 pass
         service = getattr(runtime, "workflow_service", None)
         if service is not None:
             try:
-                workflows = await service.list_workflows(limit=100)
+                list_running = getattr(service, "list_running_workflows", None)
+                if callable(list_running):
+                    workflows = await list_running(limit=_MAX_RUNNING_NATIVE_THREADS + 1)
+                else:
+                    workflows = await service.list_workflows(limit=_MAX_RUNNING_NATIVE_THREADS)
             except Exception:
                 workflows = []
-            for snapshot in workflows:
+            overflow = overflow or len(workflows) > _MAX_RUNNING_NATIVE_THREADS
+            for snapshot in workflows[:_MAX_RUNNING_NATIVE_THREADS]:
                 if snapshot.status in {
                     "queued",
                     "starting",
@@ -1217,12 +1268,17 @@ class ExecutionTargetRouter:
                     "needs_reconciliation",
                     "unknown",
                 }:
-                    threads.append(workflow_thread_summary(snapshot))
-        threads.sort(
-            key=lambda row: str(row.get("updatedAt") or row.get("createdAt") or ""),
-            reverse=True,
-        )
-        result["threads"] = threads[:limit]
+                    virtual_threads.append(workflow_thread_summary(snapshot))
+        virtual_threads.sort(key=_running_thread_timestamp, reverse=True)
+        if len(native_threads) >= _MAX_RUNNING_THREAD_ROWS:
+            threads = native_threads
+            overflow = True
+        else:
+            virtual_limit = max(0, _MAX_RUNNING_THREAD_ROWS - len(native_threads))
+            overflow = overflow or len(virtual_threads) > virtual_limit
+            threads = [*native_threads, *virtual_threads[:virtual_limit]]
+            threads.sort(key=_running_thread_timestamp, reverse=True)
+        result["threads"] = threads
         returned_ids = {
             row.get("id") for row in result["threads"] if isinstance(row.get("id"), str)
         }
@@ -1231,7 +1287,10 @@ class ExecutionTargetRouter:
             result["external_threads"] = [
                 row for row in external if isinstance(row, dict) and row.get("id") in returned_ids
             ]
-        result["next_cursor"] = None
+        result["truncated"] = overflow
+        result["overflow"] = overflow
+        result["overflow_reason"] = "running_threads_limit_reached" if overflow else None
+        result["next_cursor"] = "running_only_overflow" if overflow else None
         result["backwards_cursor"] = None
         return result
 

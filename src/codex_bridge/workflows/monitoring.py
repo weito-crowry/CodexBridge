@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from .service import WorkflowResultSnapshot, WorkflowSnapshot
 
@@ -23,13 +23,13 @@ _BUSINESS_STATUSES = frozenset(
         "NOT_PROMISING",
         "PASS",
         "REJECTED",
+        "READY_FOR_REVIEW",
         "SUCCEEDED",
         "TIMED_OUT",
         "UNKNOWN",
     }
 )
 _BUSINESS_FAILURES = frozenset({"BLOCKED", "FAILED", "FAIL", "INTERRUPTED", "REJECTED", "UNKNOWN"})
-_ACTIVE_STATES = frozenset({"ACCEPTED", "IN_PROGRESS", "MAYBE_SENT", "RUNNING", "UNKNOWN"})
 _TERMINAL_STATES = frozenset({"completed", "failed", "interrupted", "succeeded", "timed_out"})
 
 
@@ -41,6 +41,44 @@ class WorkflowMonitoringService(Protocol):
     ) -> dict[str, Any]: ...
 
     async def get_result(self, workflow_id: str) -> WorkflowResultSnapshot: ...
+
+
+async def build_workflow_lifecycle_status(
+    service: WorkflowMonitoringService,
+    workflow_id: str,
+    *,
+    snapshot: WorkflowSnapshot | None = None,
+) -> dict[str, Any]:
+    """Build the lightweight Codex-compatible observation used by short polls."""
+    current = snapshot or await service.get_workflow(workflow_id)
+    if current.workflow_id != workflow_id:
+        raise ValueError("workflow status identity does not match")
+    lifecycle = current.status
+    business_status = _business_status({"business_status": current.business_status})
+    state = _codex_state(lifecycle, business_status)
+    needs_attention = (
+        lifecycle
+        in {
+            "failed",
+            "failed_to_start",
+            "needs_reconciliation",
+            "unknown",
+        }
+        or business_status in _BUSINESS_FAILURES
+    )
+    return {
+        "workflow_id": current.workflow_id,
+        "run_id": current.run_id,
+        "thread_id": workflow_thread_id(current.workflow_id),
+        "turn_id": workflow_turn_id(current.run_id),
+        "task_kind": "workflow_root",
+        "lifecycle_status": lifecycle,
+        "business_status": business_status,
+        "status": state,
+        "observed_at": current.updated_at if current.terminal else _utc_now(),
+        "needs_attention": needs_attention,
+        "include_workflow_run": False,
+    }
 
 
 def workflow_thread_id(workflow_id: str) -> str:
@@ -116,7 +154,7 @@ async def build_workflow_status(
             business_status = None
 
     active_nodes = _active_nodes(tasks)
-    active_agents = _active_agents(current, tasks)
+    active_agents, uncertain_agents = _active_agents(current, tasks)
     child_runs = _child_runs(current, tasks)
     recent_failures = _recent_failures(tasks)
     coverage = tasks.get("execution_coverage", tasks.get("coverage"))
@@ -129,6 +167,16 @@ async def build_workflow_status(
     coverage_reason = _safe_code(
         tasks.get("execution_coverage_reason") or tasks.get("coverage_reason")
     )
+    if uncertain_agents:
+        coverage = "partial"
+        coverage_reason = coverage_reason or "agent_state_unconfirmed"
+    terminal_active_evidence = current.terminal and bool(active_nodes or active_agents)
+    if current.terminal:
+        if terminal_active_evidence:
+            coverage = "partial"
+            coverage_reason = "terminal_root_has_active_evidence"
+        active_nodes = []
+        active_agents = []
     if task_error and coverage == "unavailable" and coverage_reason is None:
         coverage_reason = "execution_projection_unavailable"
 
@@ -147,13 +195,20 @@ async def build_workflow_status(
 
     lifecycle = current.status
     state = _codex_state(lifecycle, business_status)
-    needs_attention = lifecycle in {
-        "failed",
-        "failed_to_start",
-        "needs_reconciliation",
-        "unknown",
-    } or (business_status in _BUSINESS_FAILURES)
+    needs_attention = (
+        lifecycle
+        in {
+            "failed",
+            "failed_to_start",
+            "needs_reconciliation",
+            "unknown",
+        }
+        or (business_status in _BUSINESS_FAILURES)
+        or uncertain_agents
+        or terminal_active_evidence
+    )
     observed_at = _utc_now()
+    elapsed_at = current.updated_at if current.terminal else observed_at
     active_node_count: int | None = len(active_nodes)
     node_record_truncated = (
         isinstance(node_record_counts, Mapping)
@@ -164,9 +219,10 @@ async def build_workflow_status(
         tasks.get("truncated") is True
         or node_record_truncated
         or len(active_nodes) >= _MAX_PROJECTED_ROWS
+        or coverage != "complete"
     ):
         active_node_count = None
-    return {
+    result: dict[str, Any] = {
         "workflow_id": current.workflow_id,
         "run_id": current.run_id,
         "thread_id": workflow_thread_id(current.workflow_id),
@@ -179,7 +235,7 @@ async def build_workflow_status(
         "business_status": business_status,
         "status": state,
         "started_at": current.created_at,
-        "elapsed_ms": _elapsed_ms(current.created_at, observed_at),
+        "elapsed_ms": _elapsed_ms(current.created_at, elapsed_at),
         "active_nodes": active_nodes,
         "active_node_count": active_node_count if coverage != "unavailable" else None,
         "total_node_count": total_nodes,
@@ -192,6 +248,7 @@ async def build_workflow_status(
         "coverage_reason": coverage_reason,
         "needs_attention": needs_attention,
     }
+    return result
 
 
 def workflow_status_to_codex(status: Mapping[str, Any]) -> dict[str, Any]:
@@ -205,7 +262,8 @@ def workflow_status_to_codex(status: Mapping[str, Any]) -> dict[str, Any]:
     elif lifecycle == "needs_reconciliation":
         reason = "needs_reconciliation"
     needs_attention = status.get("needs_attention") is True
-    return {
+    evidence = _observation_evidence(lifecycle)
+    result: dict[str, Any] = {
         "thread_id": thread_id,
         "turn_id": turn_id,
         "thread_metadata": {
@@ -226,6 +284,9 @@ def workflow_status_to_codex(status: Mapping[str, Any]) -> dict[str, Any]:
             "thread_id": thread_id,
             "turn_id": turn_id,
             "status": lifecycle,
+            "state": state,
+            "evidence": evidence,
+            "observed_at": status["observed_at"],
             "task_kind": "workflow_root",
             "workflow_id": status["workflow_id"],
             "run_id": status["run_id"],
@@ -238,28 +299,50 @@ def workflow_status_to_codex(status: Mapping[str, Any]) -> dict[str, Any]:
             "observed_at": status["observed_at"],
             "reason": reason,
             "category": "workflow_root",
-            "evidence": "persisted",
+            "evidence": evidence,
             "needs_attention": needs_attention,
         },
         "latest_activity": None,
         "recent_activities": [],
-        "workflow_run": dict(status),
+        "needs_attention": needs_attention,
     }
+    if status.get("include_workflow_run") is not False:
+        result["workflow_run"] = dict(status)
+    return result
 
 
 def workflow_thread_summary(snapshot: WorkflowSnapshot) -> dict[str, Any]:
-    state = _codex_state(snapshot.status, None)
+    business_status = _business_status({"business_status": snapshot.business_status})
+    state = _codex_state(snapshot.status, business_status)
     thread_id = workflow_thread_id(snapshot.workflow_id)
     turn_id = workflow_turn_id(snapshot.run_id)
-    needs_attention = snapshot.status in {"needs_reconciliation", "unknown"}
+    job_states = [_safe_code(item.state) or "unknown" for item in snapshot.jobs]
+    uncertain_jobs = any(item in {"unknown", "maybe_sent"} for item in job_states)
+    needs_attention = (
+        snapshot.status in {"failed", "failed_to_start", "needs_reconciliation", "unknown"}
+        or business_status in _BUSINESS_FAILURES
+        or uncertain_jobs
+    )
+    evidence = _observation_evidence(snapshot.status)
+    reason = (
+        "business_status_" + business_status.lower()
+        if business_status in _BUSINESS_FAILURES
+        else snapshot.status
+        if snapshot.status in {"failed", "failed_to_start", "needs_reconciliation", "unknown"}
+        else "agent_state_unconfirmed"
+        if uncertain_jobs
+        else None
+    )
     active_agents = [
         {
             "thread_id": item.thread_id,
             "turn_id": item.turn_id,
             "state": item.state,
         }
-        for item in snapshot.jobs[:_MAX_PROJECTED_ROWS]
-        if item.state.lower() not in _TERMINAL_STATES
+        for item, job_state in zip(
+            snapshot.jobs[:_MAX_PROJECTED_ROWS], job_states[:_MAX_PROJECTED_ROWS], strict=False
+        )
+        if job_state in {"accepted", "in_progress", "running"}
     ]
     return {
         "id": thread_id,
@@ -271,18 +354,22 @@ def workflow_thread_summary(snapshot: WorkflowSnapshot) -> dict[str, Any]:
             "thread_id": thread_id,
             "turn_id": turn_id,
             "status": snapshot.status,
+            "state": state,
+            "evidence": evidence,
+            "observed_at": snapshot.updated_at,
             "task_kind": "workflow_root",
             "workflow_id": snapshot.workflow_id,
             "run_id": snapshot.run_id,
+            "business_status": business_status,
             "needs_attention": needs_attention,
         },
         "last_turn": {
             "turn_id": turn_id,
             "status": state,
             "observed_at": snapshot.updated_at,
-            "reason": "needs_reconciliation" if needs_attention else None,
+            "reason": reason,
             "category": "workflow_root",
-            "evidence": "persisted",
+            "evidence": evidence,
             "needs_attention": needs_attention,
         },
         "needs_attention": needs_attention,
@@ -329,90 +416,172 @@ async def _definition_name(
 
 
 def _active_nodes(tasks: Mapping[str, Any]) -> list[dict[str, Any]]:
+    schema_v2 = tasks.get("schema_version") == 2
     candidates: list[object] = []
     node_executions = tasks.get("node_executions")
     if isinstance(node_executions, list):
         candidates.extend(node_executions)
     nodes = tasks.get("nodes")
-    if isinstance(nodes, list):
+    if not schema_v2 and isinstance(nodes, list):
         candidates.extend(nodes)
-    projected: list[dict[str, Any]] = []
-    seen: set[tuple[str, tuple[int, ...]]] = set()
+    attempts = tasks.get("attempts")
+    attempt_states = (
+        {
+            _safe_identifier(item.get("attempt_id")): _safe_code(item.get("state"))
+            for item in attempts
+            if isinstance(item, Mapping) and _safe_identifier(item.get("attempt_id")) is not None
+        }
+        if isinstance(attempts, list)
+        else None
+    )
+    latest: dict[
+        tuple[str | None, str | None, str, tuple[int, ...]], tuple[int, dict[str, Any]]
+    ] = {}
     for item in candidates:
         if not isinstance(item, Mapping):
             continue
+        if schema_v2 and attempt_states is not None:
+            attempt_id = _safe_identifier(item.get("attempt_id"))
+            if attempt_id is None or attempt_states.get(attempt_id) != "open":
+                continue
         state = _safe_code(item.get("observed_state") or item.get("status") or item.get("state"))
-        if state is None or state.lower() not in {
-            "active",
-            "in_progress",
-            "observed_started",
-            "running",
-        }:
+        if state is None:
+            continue
+        if not schema_v2 and state not in {"active", "in_progress", "observed_started", "running"}:
             continue
         pointer = _safe_text(item.get("node_pointer") or item.get("node_id"), 512)
         if pointer is None:
             continue
         vector = _iteration_vector(item.get("iteration_vector"))
-        identity = (pointer, vector)
-        if identity in seen:
-            continue
-        seen.add(identity)
+        execution_id = _safe_identifier(item.get("execution_id"))
+        workflow_id = _safe_identifier(item.get("workflow_id"))
+        identity = (execution_id, workflow_id, pointer, vector)
         display = _safe_text(
             item.get("display_name") or item.get("node_name") or item.get("task_name"), 128
         )
         if display is None:
             display = pointer.rsplit("/", 1)[-1][:128]
-        projected.append(
-            {
-                "node_pointer": pointer,
-                "display_name": display,
-                "iteration_vector": list(vector),
-                "state": state,
-            }
-        )
-        if len(projected) >= _MAX_PROJECTED_ROWS:
-            break
-    return projected
+        projected = {
+            "node_pointer": pointer,
+            "display_name": display,
+            "iteration_vector": list(vector),
+            "state": state,
+        }
+        if execution_id is not None:
+            projected["execution_id"] = execution_id
+        if workflow_id is not None:
+            projected["workflow_id"] = workflow_id
+        event_id = _positive_or_zero(item.get("started_event_id"))
+        previous = latest.get(identity)
+        if previous is None or event_id is None or event_id >= previous[0]:
+            latest[identity] = (-1 if event_id is None else event_id, projected)
+    return [
+        item
+        for _event_id, item in list(latest.values())
+        if item["state"] in {"active", "in_progress", "observed_started", "running"}
+    ][:_MAX_PROJECTED_ROWS]
 
 
-def _active_agents(snapshot: WorkflowSnapshot, tasks: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _active_agents(
+    snapshot: WorkflowSnapshot, tasks: Mapping[str, Any]
+) -> tuple[list[dict[str, Any]], bool]:
     projected: list[dict[str, Any]] = []
-    seen: set[tuple[str | None, str | None, str | None]] = set()
+    seen: set[tuple[str | None, str | None, str | None, tuple[int, ...], str | None]] = set()
+    uncertain = False
     for job in snapshot.jobs:
-        if job.state.lower() in _TERMINAL_STATES:
+        job_state = _safe_code(job.state) or "unknown"
+        if job_state in _TERMINAL_STATES:
             continue
-        item = {
+        if job_state in {"unknown", "maybe_sent"}:
+            uncertain = True
+            continue
+        if job_state not in {"accepted", "in_progress", "running"}:
+            continue
+        job_entry: dict[str, Any] = {
             "thread_id": _safe_identifier(job.thread_id),
             "turn_id": _safe_identifier(job.turn_id),
-            "state": _safe_code(job.state) or "unknown",
+            "state": job_state,
             "node_pointer": _safe_text(job.task_identity, 512),
+            "execution_id": snapshot.run_id,
+            "workflow_id": snapshot.workflow_id,
+            "iteration_vector": [],
         }
-        key = (item["thread_id"], item["turn_id"], item["node_pointer"])
-        if key not in seen:
-            seen.add(key)
-            projected.append(item)
+        job_key: tuple[str | None, str | None, str | None, tuple[int, ...], str | None] = (
+            snapshot.run_id,
+            snapshot.workflow_id,
+            cast(str | None, job_entry["node_pointer"]),
+            (),
+            cast(str | None, job_entry["thread_id"]),
+        )
+        if job_key not in seen:
+            seen.add(job_key)
+            projected.append(job_entry)
     records = tasks.get("agent_invocations")
     if isinstance(records, list):
-        for item in records:
-            if not isinstance(item, Mapping):
+        for record in records:
+            if not isinstance(record, Mapping):
                 continue
-            result_status = _safe_code(item.get("result_status"))
-            dispatch_state = _safe_code(item.get("dispatch_state"))
-            if result_status not in _ACTIVE_STATES and dispatch_state not in _ACTIVE_STATES:
-                continue
-            entry = {
-                "thread_id": _safe_identifier(item.get("agent_thread_id") or item.get("thread_id")),
-                "turn_id": _safe_identifier(item.get("agent_turn_id") or item.get("turn_id")),
-                "state": result_status or dispatch_state or "UNKNOWN",
-                "node_pointer": _safe_text(item.get("node_pointer"), 512),
+            result_status = _safe_code(record.get("result_status"))
+            dispatch_state = _safe_code(record.get("dispatch_state"))
+            agent_state = _safe_code(record.get("agent_state")) or "unknown"
+            terminal_result = result_status in {
+                "succeeded",
+                "completed",
+                "failed",
+                "timed_out",
+                "blocked",
+                "interrupted",
+                "rejected",
             }
-            key = (entry["thread_id"], entry["turn_id"], entry["node_pointer"])
-            if key not in seen:
-                seen.add(key)
+            terminal_remote = agent_state in {"completed", "failed", "interrupted", "timed_out"}
+            if terminal_result or terminal_remote:
+                continue
+            if (
+                dispatch_state in {"unknown", "maybe_sent"}
+                or result_status
+                in {
+                    "unknown",
+                    "maybe_sent",
+                }
+                or agent_state == "unknown"
+            ):
+                uncertain = True
+            if dispatch_state != "accepted":
+                continue
+            thread_id = _safe_identifier(record.get("agent_thread_id"))
+            turn_id = _safe_identifier(record.get("agent_turn_id"))
+            if thread_id is None or turn_id is None:
+                uncertain = True
+                continue
+            if agent_state not in {"in_progress", "running", "needs_approval", "needs_input"}:
+                continue
+            execution_id = _safe_identifier(record.get("execution_id")) or snapshot.run_id
+            workflow_id = _safe_identifier(record.get("workflow_id")) or snapshot.workflow_id
+            vector = _iteration_vector(record.get("iteration_vector"))
+            invocation_id = _safe_identifier(record.get("invocation_id"))
+            entry: dict[str, Any] = {
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+                "state": agent_state,
+                "node_pointer": _safe_text(record.get("node_pointer"), 512),
+                "execution_id": execution_id,
+                "workflow_id": workflow_id,
+                "iteration_vector": list(vector),
+                "invocation_id": invocation_id,
+            }
+            agent_key: tuple[str | None, str | None, str | None, tuple[int, ...], str | None] = (
+                execution_id,
+                workflow_id,
+                cast(str | None, entry["node_pointer"]),
+                vector,
+                invocation_id,
+            )
+            if agent_key not in seen:
+                seen.add(agent_key)
                 projected.append(entry)
             if len(projected) >= _MAX_PROJECTED_ROWS:
                 break
-    return projected[:_MAX_PROJECTED_ROWS]
+    return projected[:_MAX_PROJECTED_ROWS], uncertain
 
 
 def _child_runs(snapshot: WorkflowSnapshot, tasks: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -435,8 +604,8 @@ def _child_runs(snapshot: WorkflowSnapshot, tasks: Mapping[str, Any]) -> list[di
                 "run_id": run_id,
                 "definition_id": _safe_identifier(item.get("definition_id")),
                 "definition_revision": _positive_integer(item.get("definition_revision")),
-                "status": _safe_code(item.get("status")) or "unknown",
-                "coverage": _safe_code(item.get("scope_state")) or "unknown",
+                "status": _safe_code(item.get("native_status") or item.get("state")) or "unknown",
+                "coverage": _safe_code(item.get("state")) or "unknown",
             }
         )
         if len(projected) >= _MAX_PROJECTED_ROWS:
@@ -503,6 +672,10 @@ def _codex_state(lifecycle: str, business_status: str | None) -> str:
     if lifecycle in {"interrupted", "stopped"}:
         return "interrupted"
     return "unknown"
+
+
+def _observation_evidence(lifecycle: str) -> str:
+    return "live" if lifecycle in {"queued", "starting", "running"} else "persisted"
 
 
 def _safe_text(value: object, limit: int) -> str | None:

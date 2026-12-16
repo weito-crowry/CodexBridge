@@ -17,6 +17,10 @@ from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
 from codex_bridge.server import create_app
 from codex_bridge.ui_api import create_ui_app
+from codex_bridge.workflows.monitoring import (
+    build_workflow_lifecycle_status,
+    workflow_status_to_codex,
+)
 from codex_bridge.workflows.service import (
     WorkflowJobSnapshot,
     WorkflowNotFoundError,
@@ -92,6 +96,7 @@ class FakeWorkflowService:
         self.list_limits: list[int] = []
         self.get_ids: list[str] = []
         self.result_ids: list[str] = []
+        self.task_calls: list[str] = []
         self.failure: Exception | None = None
 
     async def list_workflows(self, *, limit: int = 50) -> list[WorkflowSnapshot]:
@@ -129,6 +134,7 @@ class FakeWorkflowService:
     async def get_workflow_tasks(
         self, workflow_id: str, *, projection_version: int = 1
     ) -> dict[str, Any]:
+        self.task_calls.append(workflow_id)
         assert workflow_id in self.snapshots
         assert projection_version == 2
         return {
@@ -364,7 +370,18 @@ async def test_native_workflow_calls_use_shared_service_and_existing_public_shap
         {"thread_id": "thread-two", "turn_id": None, "state": "RUNNING"}
     ]
     assert codex_status.structured_content["current_execution"]["task_kind"] == "workflow_root"
+    assert codex_status.structured_content["current_execution"]["state"] == "in_progress"
+    assert codex_status.structured_content["current_execution"]["evidence"] == "live"
+    assert codex_status.structured_content["current_execution"]["observed_at"]
+    assert (
+        codex_status.structured_content["current_execution"]["turn_id"]
+        == monitored.structured_content["turn_id"]
+    )
+    assert codex_status.structured_content["last_turn"]["evidence"] == "live"
+    assert codex_status.structured_content["needs_attention"] is False
+    assert "workflow_run" not in codex_status.structured_content
     assert codex_wait.structured_content["current_execution"]["status"] == "running"
+    assert "workflow_run" not in codex_wait.structured_content
     assert "explicit private result" not in str(listing.structured_content)
     assert "prompt" not in str(listing.structured_content).casefold()
     assert "control_token" not in str(one.structured_content)
@@ -379,8 +396,44 @@ async def test_native_workflow_calls_use_shared_service_and_existing_public_shap
         _WORKFLOW_ID,
     ]
     assert service.result_ids == [_WORKFLOW_ID]
+    assert service.task_calls == [_WORKFLOW_ID, _WORKFLOW_ID]
     assert runtime.start_count == 1
     assert runtime.shutdown_count == 1
+
+
+@pytest.mark.parametrize(
+    ("lifecycle", "expected_state"),
+    [
+        ("unknown", "unknown"),
+        ("needs_reconciliation", "unknown"),
+        ("failed", "failed"),
+        ("succeeded", "completed"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_terminal_or_uncertain_workflow_observation_is_not_cpp_live_candidate(
+    lifecycle: str, expected_state: str
+) -> None:
+    snapshot = _snapshot(_WORKFLOW_ID, lifecycle)
+    service = FakeWorkflowService((snapshot,))
+
+    status = await build_workflow_lifecycle_status(service, _WORKFLOW_ID, snapshot=snapshot)
+    observation = workflow_status_to_codex(status)
+    current = observation["current_execution"]
+    is_live_candidate = (
+        current["state"] in {"in_progress", "running"} and current["evidence"] == "live"
+    )
+
+    assert current["state"] == expected_state
+    assert current["turn_id"] == observation["turn_id"]
+    assert current["observed_at"]
+    assert current["needs_attention"] is (
+        lifecycle in {"unknown", "needs_reconciliation", "failed"}
+    )
+    assert observation["last_turn"]["evidence"] == "persisted"
+    assert observation["needs_attention"] is current["needs_attention"]
+    assert is_live_candidate is False
+    assert "workflow_run" not in observation
 
 
 @pytest.mark.asyncio

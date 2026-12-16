@@ -77,6 +77,7 @@ class NativeTaskRegistry:
         self.database_path = Path(database_path)
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._conditions: dict[str, asyncio.Condition] = {}
+        self._condition_waiters: dict[str, int] = {}
         self._terminal_publisher: TerminalPublisher | None = None
         self._initialized = False
         self._closing = False
@@ -183,36 +184,44 @@ class NativeTaskRegistry:
         expected_turn = self.turn_id(task_id)
         if turn_id != expected_turn:
             raise ValueError("native task turn id does not match")
+        initial = self._get(task_id)
+        if initial is None:
+            raise ValueError("native task was not found")
+        if initial.state in _TERMINAL_STATES or timeout == 0:
+            return self._status_json(initial, expected_turn)
         deadline = asyncio.get_running_loop().time() + timeout
         condition = self._condition(task_id)
-        while True:
-            row = self._get(task_id)
-            if row is None:
-                raise ValueError("native task was not found")
-            result = self._status_json(row, expected_turn)
-            if row.state in _TERMINAL_STATES:
-                return result
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                return result
-            try:
-                async with condition:
-                    row = self._get(task_id)
-                    if row is None:
-                        raise ValueError("native task was not found")
-                    if row.state in _TERMINAL_STATES:
-                        return self._status_json(row, expected_turn)
-                    await asyncio.wait_for(condition.wait(), timeout=remaining)
-            except TimeoutError:
+        try:
+            while True:
                 row = self._get(task_id)
                 if row is None:
-                    raise ValueError("native task was not found") from None
-                return self._status_json(row, expected_turn)
+                    raise ValueError("native task was not found")
+                result = self._status_json(row, expected_turn)
+                if row.state in _TERMINAL_STATES:
+                    return result
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    return result
+                try:
+                    async with condition:
+                        row = self._get(task_id)
+                        if row is None:
+                            raise ValueError("native task was not found")
+                        if row.state in _TERMINAL_STATES:
+                            return self._status_json(row, expected_turn)
+                        await asyncio.wait_for(condition.wait(), timeout=remaining)
+                except TimeoutError:
+                    row = self._get(task_id)
+                    if row is None:
+                        raise ValueError("native task was not found") from None
+                    return self._status_json(row, expected_turn)
+        finally:
+            self._release_condition(task_id, condition)
 
     async def list_running(self, *, limit: int = 100) -> list[dict[str, Any]]:
         self._require_initialized()
-        if type(limit) is not int or not 1 <= limit <= 100:
-            raise ValueError("native task limit must be between 1 and 100")
+        if type(limit) is not int or not 1 <= limit <= 101:
+            raise ValueError("native task limit must be between 1 and 101")
         with self._connect() as connection:
             rows = connection.execute(
                 "SELECT task_id, task_kind, state, created_at, started_at, finished_at, "
@@ -245,7 +254,7 @@ class NativeTaskRegistry:
             )
         for value in rows:
             row = _task_row(value)
-            if row.state == "in_progress":
+            if row.state in {"queued", "in_progress"}:
                 self._publish_terminal(row.task_id, "interrupted")
             await self._notify(row.task_id)
         self._closing = False
@@ -273,7 +282,22 @@ class NativeTaskRegistry:
         return task_id if re.fullmatch(r"[0-9a-f]{32}", task_id) else None
 
     def _condition(self, task_id: str) -> asyncio.Condition:
-        return self._conditions.setdefault(task_id, asyncio.Condition())
+        condition = self._conditions.get(task_id)
+        if condition is None:
+            condition = asyncio.Condition()
+            self._conditions[task_id] = condition
+            self._condition_waiters[task_id] = 0
+        self._condition_waiters[task_id] += 1
+        return condition
+
+    def _release_condition(self, task_id: str, condition: asyncio.Condition) -> None:
+        waiters = self._condition_waiters.get(task_id, 0) - 1
+        if waiters <= 0:
+            self._condition_waiters.pop(task_id, None)
+            if self._conditions.get(task_id) is condition:
+                self._conditions.pop(task_id, None)
+            return
+        self._condition_waiters[task_id] = waiters
 
     def _remove_task(self, task_id: str, _completed: asyncio.Task[None]) -> None:
         self._tasks.pop(task_id, None)
@@ -338,7 +362,9 @@ class NativeTaskRegistry:
         return None if row is None else _task_row(row)
 
     async def _notify(self, task_id: str) -> None:
-        condition = self._condition(task_id)
+        condition = self._conditions.get(task_id)
+        if condition is None:
+            return
         async with condition:
             condition.notify_all()
 
@@ -353,6 +379,8 @@ class NativeTaskRegistry:
     @staticmethod
     def _status_json(row: _TaskRow, turn_id: str) -> dict[str, Any]:
         state = _codex_state(row.state)
+        observed_at = row.finished_at or _utc_now()
+        live = row.state in {"queued", "in_progress"}
         native_task: dict[str, Any] = {
             "task_id": row.task_id,
             "task_kind": row.task_kind,
@@ -361,7 +389,7 @@ class NativeTaskRegistry:
             "created_at": row.created_at,
             "started_at": row.started_at,
             "completed_at": row.finished_at,
-            "elapsed_ms": _elapsed_ms(row.created_at, row.finished_at),
+            "elapsed_ms": _elapsed_ms(row.created_at, row.finished_at or observed_at),
             "error_code": row.error_code,
         }
         needs_attention = row.state in {"failed", "interrupted", "unknown"} or (
@@ -393,15 +421,19 @@ class NativeTaskRegistry:
                 "thread_id": NativeTaskRegistry.thread_id(row.task_id),
                 "turn_id": turn_id,
                 "status": row.state,
+                "state": state,
+                "evidence": "live" if live else "persisted",
+                "observed_at": observed_at,
+                "needs_attention": needs_attention,
                 "task_kind": row.task_kind,
             },
             "last_turn": {
                 "turn_id": turn_id,
                 "status": state,
-                "observed_at": row.finished_at or row.started_at or row.created_at,
+                "observed_at": observed_at,
                 "reason": reason,
                 "category": "native_task",
-                "evidence": "live" if row.state in {"queued", "in_progress"} else "persisted",
+                "evidence": "live" if live else "persisted",
                 "needs_attention": needs_attention,
             },
             "latest_activity": None,

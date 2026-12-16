@@ -111,6 +111,9 @@ _MAX_WORKFLOW_YAML_BYTES = 64 * 1024
 _MAX_RESULT_BYTES = 64 * 1024
 _MAX_RUN_FILE_BYTES = 2 * 1024 * 1024
 _MAX_ACTIVE_CHECKS = 100
+_MAX_RUNNING_WORKFLOW_CANDIDATES = 100
+_WORKFLOW_MONITORING_CACHE_TTL_SECONDS = 0.25
+_MAX_WORKFLOW_MONITORING_CACHE_ENTRIES = 32
 _WORKER_START_TIMEOUT_SECONDS = 10.0
 _SQLITE_INITIALIZATION_TIMEOUT_SECONDS = 5.0
 _SQLITE_INITIALIZATION_RETRY_INTERVAL_SECONDS = 0.025
@@ -254,6 +257,16 @@ class WorkflowListSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class _WorkflowMonitoringCacheEntry:
+    run_id: str
+    updated_at: str
+    evidence_signature: tuple[object, ...]
+    expires_at: float
+    snapshot: WorkflowSnapshot
+    tasks: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class _StrictRunMetadata:
     run_format_version: int | None = None
     contract_version: int | None = None
@@ -389,6 +402,7 @@ class WorkflowService:
         )
         self._start_lock = asyncio.Lock()
         self._terminal_publisher: Callable[[str, str, str], None] | None = None
+        self._workflow_monitoring_cache: dict[str, _WorkflowMonitoringCacheEntry] = {}
         set_lifecycle_handler = getattr(worker_manager, "set_lifecycle_handler", None)
         if callable(set_lifecycle_handler):
             set_lifecycle_handler(self._on_worker_lifecycle)
@@ -1878,6 +1892,25 @@ class WorkflowService:
         except (OSError, sqlite3.Error, ValueError):
             raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
 
+    async def list_running_workflows(
+        self, *, limit: int = _MAX_RUNNING_WORKFLOW_CANDIDATES + 1
+    ) -> list[WorkflowSnapshot]:
+        """Verify active and unresolved candidates directly from the request ledger."""
+        if type(limit) is not int or not 1 <= limit <= _MAX_RUNNING_WORKFLOW_CANDIDATES + 1:
+            raise WorkflowRequestError("running workflow limit is invalid")
+        try:
+            return await asyncio.to_thread(
+                _list_running_workflows,
+                self._state_root,
+                limit,
+                allowed_roots=self._allowed_roots,
+                worker_manager=self._worker_manager,
+            )
+        except WorkflowServiceUnavailable:
+            raise
+        except (OSError, sqlite3.Error, ValueError):
+            raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
+
     async def list_workflow_summaries(self, *, limit: int = 50) -> list[WorkflowListSummary]:
         """Read compact GUI list headers without treating ledger status as authority."""
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -1975,6 +2008,22 @@ class WorkflowService:
             row = await asyncio.to_thread(_find_workflow, self._state_root, normalized)
             if row is None:
                 raise WorkflowNotFoundError("workflow was not found")
+            run_directory = self._run_directory(row.run_id)
+            signature = await asyncio.to_thread(
+                _workflow_monitoring_evidence_signature, run_directory
+            )
+            now = time.monotonic()
+            cached = self._workflow_monitoring_cache.get(normalized)
+            if (
+                signature is not None
+                and cached is not None
+                and cached.run_id == row.run_id
+                and cached.updated_at == row.updated_at
+                and cached.evidence_signature == signature
+                and now < cached.expires_at
+                and cached.snapshot.status not in {"needs_reconciliation", "unknown"}
+            ):
+                return cached.snapshot, cached.tasks
             inspection = await asyncio.to_thread(
                 _inspect_run,
                 self._state_root,
@@ -1993,7 +2042,28 @@ class WorkflowService:
                 allowed_roots=self._allowed_roots,
                 projection_version=2,
             )
-            return _snapshot_from_inspection(row, inspection), tasks
+            snapshot = _snapshot_from_inspection(row, inspection)
+            if signature is not None and snapshot.status not in {"needs_reconciliation", "unknown"}:
+                after_signature = await asyncio.to_thread(
+                    _workflow_monitoring_evidence_signature, run_directory
+                )
+                if after_signature == signature:
+                    if (
+                        len(self._workflow_monitoring_cache)
+                        >= _MAX_WORKFLOW_MONITORING_CACHE_ENTRIES
+                    ):
+                        self._workflow_monitoring_cache.pop(
+                            next(iter(self._workflow_monitoring_cache))
+                        )
+                    self._workflow_monitoring_cache[normalized] = _WorkflowMonitoringCacheEntry(
+                        run_id=row.run_id,
+                        updated_at=row.updated_at,
+                        evidence_signature=signature,
+                        expires_at=time.monotonic() + _WORKFLOW_MONITORING_CACHE_TTL_SECONDS,
+                        snapshot=snapshot,
+                        tasks=tasks,
+                    )
+            return snapshot, tasks
         except (WorkflowNotFoundError, WorkflowServiceUnavailable):
             raise
         except (OSError, sqlite3.Error, ValueError):
@@ -3141,6 +3211,46 @@ def _list_workflows(
     return snapshots
 
 
+def _list_running_workflows(
+    state_root: Path,
+    limit: int,
+    *,
+    allowed_roots: tuple[str, ...] = (),
+    worker_manager: WorkflowWorkerStarter | None = None,
+) -> list[WorkflowSnapshot]:
+    root = _ensure_state_root(state_root, create=False)
+    if root is None:
+        return []
+    database = root / "requests.sqlite"
+    if database.is_symlink():
+        raise WorkflowServiceUnavailable("workflow request ledger is invalid")
+    if not database.exists():
+        return []
+    connection = _connect_read(database)
+    try:
+        rows = connection.execute(
+            "SELECT client_request_id, workflow_id, run_id, request_digest, state, "
+            "created_at, updated_at FROM workflow_requests "
+            "WHERE state IN ('queued','starting','running','needs_reconciliation','unknown') "
+            "ORDER BY updated_at DESC, created_at DESC, workflow_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    finally:
+        connection.close()
+    snapshots: list[WorkflowSnapshot] = []
+    for raw in rows:
+        row = _row_from_sql(raw)
+        snapshot = _snapshot(
+            state_root,
+            row,
+            allowed_roots=allowed_roots,
+            worker_status=_manager_worker_status(worker_manager, row.run_id),
+        )
+        if snapshot.status in _ACTIVE_STATES:
+            snapshots.append(snapshot)
+    return snapshots
+
+
 def _list_workflow_summaries(
     state_root: Path,
     limit: int,
@@ -3509,6 +3619,94 @@ def _validated_run_directory(state_root: Path, run_id: str) -> Path:
     if not resolved.is_dir() or resolved.parent != root or resolved.name != run_id:
         raise WorkflowServiceUnavailable("workflow run directory is invalid")
     return resolved
+
+
+def _workflow_monitoring_evidence_signature(run_directory: Path) -> tuple[object, ...] | None:
+    """Return a cheap file-stat generation for the bounded monitor projection cache."""
+    evidence_names = (
+        "node_events.sqlite",
+        "node_events.sqlite-wal",
+        "node_events.sqlite-shm",
+        "node_events.sqlite-journal",
+        "strict-v2-node-observations.sqlite",
+        "strict-v2-node-observations.sqlite-wal",
+        "strict-v2-node-observations.sqlite-shm",
+        "d6-node-observations.sqlite",
+        "d6-node-observations.sqlite-wal",
+        "d6-node-observations.sqlite-shm",
+        "agent_invocations.sqlite",
+        "agent_invocations.sqlite-wal",
+        "agent_invocations.sqlite-shm",
+        "child-invocations.sqlite",
+        "child-invocations.sqlite-wal",
+        "child-invocations.sqlite-shm",
+        "codex_jobs.sqlite",
+        "codex_jobs.sqlite-wal",
+        "codex_jobs.sqlite-shm",
+        "dbos.sqlite",
+        "dbos.sqlite-wal",
+        "dbos.sqlite-shm",
+        "task-events.jsonl",
+        "worker-lifecycle.jsonl",
+        "initial-worker-heartbeat.jsonl",
+        "worker-entry-status.json",
+        "result.json",
+        "strict-terminal.json",
+        "child-workflow-graph.json",
+    )
+    try:
+        if _is_symlink_or_junction(run_directory):
+            return None
+        root = run_directory.resolve(strict=True)
+        root_info = root.lstat()
+        if not stat.S_ISDIR(root_info.st_mode):
+            return None
+        directories = [root]
+        index = 0
+        while index < len(directories):
+            directory = directories[index]
+            index += 1
+            children = directory / "children"
+            try:
+                if _is_symlink_or_junction(children):
+                    return None
+                children_info = children.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(children_info.st_mode):
+                return None
+            with os.scandir(children) as entries:
+                for entry in entries:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    child_directory = Path(entry.path)
+                    if _is_symlink_or_junction(child_directory):
+                        return None
+                    directories.append(child_directory)
+                    if len(directories) > 128:
+                        return None
+        signature: list[object] = []
+        for directory in directories:
+            directory_info = directory.lstat()
+            signature.append(
+                (
+                    directory.relative_to(root).as_posix(),
+                    directory_info.st_mtime_ns,
+                )
+            )
+            for name in evidence_names:
+                path = directory / name
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    signature.append((name, None))
+                    continue
+                if _is_symlink_or_junction(path):
+                    return None
+                signature.append((name, info.st_size, info.st_mtime_ns, info.st_ino, info.st_mode))
+        return tuple(signature)
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _read_regular_file(path: Path, *, limit: int) -> bytes:

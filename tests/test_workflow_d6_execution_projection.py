@@ -4,6 +4,8 @@ import json
 from dataclasses import replace
 from types import SimpleNamespace
 
+import pytest
+
 from codex_bridge.workflows import d6_execution_projection
 from codex_bridge.workflows.d6_execution_evidence import (
     D6AgentInvocationEvidenceV1,
@@ -21,6 +23,8 @@ from codex_bridge.workflows.d6_execution_projection import (
     project_d6_events_v2,
     project_d6_tasks_v2,
 )
+from codex_bridge.workflows.monitoring import build_workflow_status
+from codex_bridge.workflows.service import WorkflowSnapshot
 from codex_bridge.workflows.task_projection import _attach_snapshot_version
 
 
@@ -684,3 +688,80 @@ def test_d6_events_v2_budgets_diagnostics_before_events_and_keeps_cursor() -> No
     assert fitted["next_after_id"] == cursor_before
     assert fitted["has_more"] is True
     assert fitted["truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_monitoring_consumes_real_schema2_d6_agent_projection() -> None:
+    manifest = SimpleNamespace(
+        run_id="run-root",
+        workflow_id="workflow-root",
+        definition_id="definition-root",
+        definition_revision=3,
+    )
+    schema1 = {
+        "schema_version": 1,
+        "workflow_id": "workflow-root",
+        "run_id": "run-root",
+        "workflow_status": "running",
+        "coverage": "partial",
+        "coverage_reason": "workflow_not_confirmed",
+        "nodes": [],
+        "edges": [],
+        "counts": {"nodes": 0, "edges": 0},
+        "truncated": False,
+    }
+    evidence = replace(
+        _evidence(),
+        agent_invocations=(
+            D6AgentInvocationEvidenceV1(
+                node_identity=D6NodeExecutionIdentityV1(
+                    root_run_id="run-root",
+                    execution_id="run-root",
+                    workflow_id="workflow-root",
+                    definition_id="definition-root",
+                    definition_revision=3,
+                    node_pointer="/do/0/agent",
+                    iteration_vector=(2, 1),
+                ),
+                invocation_id="invoke-active-01",
+                operation="invoke",
+                dispatch_state="ACCEPTED",
+                result_status="RUNNING",
+                created_ms=99,
+                agent_thread_id="thread-confirmed-active",
+                agent_turn_id="turn-confirmed-active",
+                agent_state="in_progress",
+            ),
+        ),
+    )
+    tasks = project_d6_tasks_v2(schema1, manifest=manifest, evidence=evidence)
+    snapshot = WorkflowSnapshot(
+        workflow_id="workflow-root",
+        run_id="run-root",
+        status="running",
+        created_at="2026-12-09T00:00:00Z",
+        updated_at="2026-12-09T00:00:02Z",
+        worker_state="running",
+        terminal=False,
+    )
+
+    status = await build_workflow_status(
+        SimpleNamespace(), "workflow-root", snapshot=snapshot, tasks=tasks
+    )
+
+    assert tasks["schema_version"] == 2
+    assert tasks["agent_invocations"][0]["agent_thread_id"] == "thread-confirmed-active"
+    assert status["active_agents"] == [
+        {
+            "thread_id": "thread-confirmed-active",
+            "turn_id": "turn-confirmed-active",
+            "state": "in_progress",
+            "node_pointer": "/do/0/agent",
+            "execution_id": "run-root",
+            "workflow_id": "workflow-root",
+            "iteration_vector": [2, 1],
+            "invocation_id": "invoke-active-01",
+        }
+    ]
+    assert status["coverage"] == "partial"
+    assert status["active_node_count"] is None

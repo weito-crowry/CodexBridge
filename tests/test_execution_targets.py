@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -977,6 +979,97 @@ async def test_running_only_remote_list_does_not_merge_local_virtual_threads() -
     result = await router.codex_threads(target_id="notebook", running_only=True)
 
     assert [thread["id"] for thread in result["threads"]] == ["notebook::active"]
+
+
+@pytest.mark.asyncio
+async def test_running_only_preserves_native_rows_and_merges_old_virtual_roots() -> None:
+    class LargeBridge(FakeBridge):
+        async def threads(self, thread_id=None, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(("threads", (thread_id,), kwargs))
+            iso_rows = [
+                {"id": f"native-{index}", "updatedAt": "2026-12-16T00:00:00.000Z"}
+                for index in range(24)
+            ]
+            iso_rows.extend(
+                [
+                    {"id": "native-iso", "updatedAt": "2026-12-17T05:00:00.000Z"},
+                    {
+                        "id": "native-unix",
+                        "updatedAt": int(datetime(2026, 12, 17, 6, tzinfo=UTC).timestamp()),
+                    },
+                ]
+            )
+            return {
+                "threads": iso_rows,
+                "external_threads": [{"id": "native-0", "target_id": "remote"}],
+                "next_cursor": None,
+            }
+
+    class NativeTasks:
+        async def list_running(self, *, limit: int) -> list[dict[str, Any]]:
+            assert limit == 101
+            return [{"id": "codexbridge-native-task:v1:" + "a" * 32, "updatedAt": 1_797_474_000}]
+
+    class Workflows:
+        def __init__(self) -> None:
+            self.limits: list[int] = []
+
+        async def list_running_workflows(self, *, limit: int):
+            self.limits.append(limit)
+            return [
+                SimpleNamespace(
+                    status="running",
+                    workflow_id="00000000-0000-4000-8000-000000000264",
+                    run_id="run-" + "b" * 32,
+                    created_at="2026-12-01T00:00:00.000Z",
+                    updated_at="2026-12-17T04:00:00.000Z",
+                    business_status=None,
+                    jobs=(),
+                )
+            ]
+
+    bridge = LargeBridge()
+    workflows = Workflows()
+    runtime = SimpleNamespace(native_task_registry=NativeTasks(), workflow_service=workflows)
+    router = ExecutionTargetRouter((LOCAL,), lambda: bridge, runtime_lookup=lambda: runtime)
+
+    result = await router.codex_threads(running_only=True)
+
+    ids = [row["id"] for row in result["threads"]]
+    assert len([row_id for row_id in ids if row_id.startswith("native-")]) == 26
+    assert result["external_threads"] == [
+        {"id": "native-0", "target_id": "main-pc", "native_thread_id": "native-0"}
+    ]
+    assert "codexbridge-workflow-run:v1:00000000-0000-4000-8000-000000000264" in ids
+    assert ids.index("native-unix") < ids.index("native-iso")
+    assert result["next_cursor"] is None
+    assert result["truncated"] is False
+    assert workflows.limits == [101]
+    assert bridge.calls[0][2]["limit"] == 100
+
+
+@pytest.mark.asyncio
+async def test_running_only_marks_overflow_when_native_limit_is_reached() -> None:
+    class FullBridge(FakeBridge):
+        async def threads(self, thread_id=None, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(("threads", (thread_id,), kwargs))
+            return {
+                "threads": [
+                    {"id": f"active-{index}", "updatedAt": 1_797_474_000} for index in range(100)
+                ],
+                "next_cursor": None,
+            }
+
+    bridge = FullBridge()
+    router = ExecutionTargetRouter((LOCAL,), lambda: bridge)
+
+    result = await router.codex_threads(running_only=True)
+
+    assert len(result["threads"]) == 100
+    assert result["truncated"] is True
+    assert result["overflow"] is True
+    assert result["overflow_reason"] == "running_threads_limit_reached"
+    assert result["next_cursor"] == "running_only_overflow"
 
 
 @pytest.mark.asyncio
