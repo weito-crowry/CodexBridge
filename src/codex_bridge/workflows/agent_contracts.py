@@ -7,10 +7,12 @@ It does not register runtime operations, perform transport, or persist data.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, NoReturn, Protocol, cast, runtime_checkable
+
+from jsonschema import Draft202012Validator
 
 from .agent_prompt import (
     AgentPromptError,
@@ -30,6 +32,7 @@ from .contracts import (
 
 _VERSION = 1
 _PROVIDER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z", re.ASCII)
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}\Z", re.ASCII)
 _OPERATIONS = frozenset({"invoke", "observe", "wait", "interrupt"})
 _SESSIONS = frozenset({"new", "continue"})
 _STATUSES = frozenset(
@@ -75,13 +78,135 @@ _SAFE_MESSAGES = {
 class AgentContractError(ValueError):
     """Safe, stable error raised for invalid Agent contract values."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, diagnostic: Mapping[str, Any] | None = None) -> None:
         self.code = code if type(code) is str and code in _SAFE_MESSAGES else "invalid_request"
+        safe_diagnostic: dict[str, Any] | None = None
+        if isinstance(diagnostic, Mapping):
+            stage = diagnostic.get("stage")
+            reason = diagnostic.get("reason_code")
+            binding_name = diagnostic.get("binding_name")
+            if (
+                stage == "request_preparation"
+                and type(reason) is str
+                and reason
+                in {"binding_evaluation_failed", "text_binding_type", "json_binding_type"}
+            ):
+                safe_diagnostic = {"stage": stage, "reason_code": reason}
+                if type(binding_name) is str and _IDENTIFIER.fullmatch(binding_name):
+                    safe_diagnostic["binding_name"] = binding_name
+        self.diagnostic = None if safe_diagnostic is None else MappingProxyType(safe_diagnostic)
         super().__init__(_SAFE_MESSAGES[self.code])
 
 
-def _fail(code: str = "invalid_request") -> NoReturn:
-    raise AgentContractError(code) from None
+def _fail(
+    code: str = "invalid_request",
+    *,
+    diagnostic: Mapping[str, Any] | None = None,
+) -> NoReturn:
+    raise AgentContractError(code, diagnostic=diagnostic) from None
+
+
+def diagnose_agent_response(
+    final_text: str,
+    response: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Return value-free JSON response diagnostics without changing validation."""
+    if type(final_text) is not str or not isinstance(response, Mapping):
+        return None
+    if response.get("format") != "json":
+        return None
+    try:
+        parsed = parse_strict_json(final_text)
+    except Exception:
+        return {"stage": "agent_response_validation", "reason_code": "invalid_json"}
+    if "schema" not in response:
+        return None
+    try:
+        schema = validate_schema_definition(response["schema"])
+        validate_json_value_schema(schema, parsed)
+    except ContractResourceLimit:
+        return {"stage": "agent_response_validation", "reason_code": "output_too_large"}
+    except ContractOutputInvalid:
+        return _json_schema_diagnostic(schema, parsed)
+    except Exception:
+        return {"stage": "agent_response_validation", "reason_code": "schema_mismatch"}
+    return None
+
+
+def _json_schema_diagnostic(schema: dict[str, Any], value: Any) -> dict[str, Any]:
+    try:
+        errors = list(Draft202012Validator(schema).iter_errors(value))
+    except Exception:
+        errors = []
+    result: dict[str, Any] = {
+        "stage": "agent_response_validation",
+        "reason_code": "schema_mismatch",
+    }
+    if not errors:
+        return result
+    error = min(
+        errors,
+        key=lambda item: (
+            tuple(str(part) for part in item.absolute_path),
+            tuple(str(part) for part in item.absolute_schema_path),
+            "" if item.validator is None else str(item.validator),
+        ),
+    )
+    if type(error.validator) is str and re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,63}", error.validator):
+        result["validator_keyword"] = error.validator
+    instance_path = _safe_schema_path(error.absolute_path)
+    schema_path = _safe_schema_path(error.absolute_schema_path)
+    if instance_path is not None:
+        result["instance_path"] = instance_path
+    if schema_path is not None:
+        result["schema_path"] = schema_path
+    if error.validator == "required" and type(error.instance) is dict:
+        required = error.validator_value
+        if type(required) is list:
+            missing = _safe_attribute_names(set(required) - set(error.instance))
+            if missing:
+                result["missing_attributes"] = missing
+    elif error.validator == "additionalProperties" and type(error.instance) is dict:
+        properties = error.schema.get("properties")
+        known = set(properties) if type(properties) is dict else set()
+        extra = _safe_attribute_names(set(error.instance) - known)
+        if extra:
+            result["extra_attributes"] = extra
+    elif error.validator == "type":
+        expected = error.validator_value
+        if type(expected) is str and expected in _JSON_TYPES:
+            result["expected_type"] = expected
+        elif type(expected) is list:
+            allowed = [item for item in expected if type(item) is str and item in _JSON_TYPES]
+            if allowed and len(allowed) == len(expected):
+                result["expected_type"] = "|".join(allowed)
+        actual = _json_type(error.instance)
+        if actual in _JSON_TYPES:
+            result["actual_type"] = actual
+    return result
+
+
+def _safe_schema_path(parts: object) -> str | None:
+    if not isinstance(parts, Iterable) or isinstance(parts, (str, bytes)):
+        return None
+    values = list(parts)
+    segments: list[str] = []
+    for part in values[:32]:
+        if type(part) is int and part >= 0:
+            text = str(part)
+        elif type(part) is str and _IDENTIFIER.fullmatch(part):
+            text = part
+        else:
+            text = "_"
+        segments.append(text.replace("~", "~0").replace("/", "~1"))
+    path = "" if not segments else "/" + "/".join(segments)
+    return path if len(path) <= 512 else path[:512]
+
+
+def _safe_attribute_names(values: set[Any]) -> list[str]:
+    return sorted(
+        value for value in values if type(value) is str and _IDENTIFIER.fullmatch(value) is not None
+    )[:32]
 
 
 def _json_copy(value: Any) -> Any:
@@ -820,10 +945,18 @@ def evaluate_agent_request(
                 wire["prompt"], wire["bindings"], evaluate_single_result
             )
         except AgentPromptError as error:
+            diagnostic = None
+            if error.binding_name is not None:
+                diagnostic = {
+                    "stage": "request_preparation",
+                    "reason_code": error.code,
+                    "binding_name": error.binding_name,
+                }
             _fail(
                 "preflight_failed"
                 if error.code == "binding_evaluation_failed"
-                else "invalid_request"
+                else "invalid_request",
+                diagnostic=diagnostic,
             )
 
         options = _evaluated_options(
@@ -1944,6 +2077,7 @@ __all__ = [
     "TargetContext",
     "codex_agent_capabilities",
     "codex_agent_i4b_registry",
+    "diagnose_agent_response",
     "evaluate_agent_request",
     "result_from_dispatch_receipt",
     "result_from_observation",

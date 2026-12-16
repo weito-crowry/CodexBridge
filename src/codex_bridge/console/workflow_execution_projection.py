@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 MAX_SCOPES = 256
 MAX_ATTEMPTS = 256
@@ -92,6 +92,68 @@ _BRANCH_CLASSES = frozenset({"exit", "continue", "jump"})
 _LOOP_MODES = frozenset({"for", "while", "repeat-until"})
 _CONTROL_KINDS = frozenset({"break", "continue"})
 _TERMINATIONS = frozenset({"exhausted", "break", "condition", "limit", "control_propagated"})
+_DIAGNOSTIC_STAGES = frozenset(
+    {
+        "request_preparation",
+        "provider_preparation",
+        "http_preflight",
+        "agent_response_validation",
+        "workflow_task",
+        "workflow_output",
+    }
+)
+_DIAGNOSTIC_REASONS = frozenset(
+    {
+        "binding_evaluation_failed",
+        "text_binding_type",
+        "json_binding_type",
+        "preflight_failed",
+        "unauthorized",
+        "invalid_request",
+        "unsupported_operation",
+        "unsupported_option",
+        "unsupported_target",
+        "request_too_large",
+        "invalid_json",
+        "schema_mismatch",
+        "output_too_large",
+        "strict_operation_invalid",
+        "strict_variable_invalid",
+        "strict_variable_missing",
+        "strict_execution_uncertain",
+        "workflow_output_invalid",
+        "workflow_task_failed",
+        "observation_unavailable",
+    }
+)
+_DIAGNOSTIC_SOURCES = frozenset(
+    {"interpreter", "agent_request", "agent_preflight", "agent_response", "workflow_output"}
+)
+_VALIDATOR_KEYWORDS = frozenset(
+    {
+        "additionalProperties",
+        "const",
+        "enum",
+        "exclusiveMaximum",
+        "exclusiveMinimum",
+        "format",
+        "maxItems",
+        "maxLength",
+        "maxProperties",
+        "maximum",
+        "minItems",
+        "minLength",
+        "minProperties",
+        "minimum",
+        "multipleOf",
+        "pattern",
+        "propertyNames",
+        "required",
+        "type",
+        "uniqueItems",
+    }
+)
+_JSON_TYPES = frozenset({"null", "boolean", "integer", "number", "string", "array", "object"})
 _EDGE_KINDS = frozenset(
     {
         "sequence",
@@ -283,6 +345,31 @@ class CheckpointSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkflowDiagnostic:
+    stage: str
+    reason_code: str
+    node_pointer: str | None
+    task_name: str | None
+    binding_name: str | None
+    failure_phase: str | None
+    iteration_vector: tuple[int, ...] | None
+    attempt_id: str | None
+    execution_id: str | None
+    workflow_id: str | None
+    source: str | None
+    agent_thread_id: str | None
+    agent_turn_id: str | None
+    validator_keyword: str | None
+    instance_path: str | None
+    schema_path: str | None
+    missing_attributes: tuple[str, ...]
+    extra_attributes: tuple[str, ...]
+    expected_type: str | None
+    actual_type: str | None
+    occurred_at: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class WorkflowExecutionSnapshot:
     workflow_id: str
     run_id: str
@@ -306,6 +393,10 @@ class WorkflowExecutionSnapshot:
     checkpoint_operations: tuple[CheckpointOperation, ...]
     journal_summary: JournalSummary
     checkpoint_summary: CheckpointSummary | None
+    diagnostic_coverage: str
+    diagnostic_coverage_reason: str | None
+    diagnostics: tuple[WorkflowDiagnostic, ...]
+    diagnostics_truncated: bool
     record_counts: tuple[tuple[str, RecordCount], ...]
     orphaned_scope_count: int
     orphaned_attempt_count: int
@@ -420,6 +511,20 @@ def normalize_execution_snapshot(
     if "run_format_version" in strict_metadata and strict_metadata["run_format_version"] != 3:
         return None
     if "contract_version" in strict_metadata and cast(int, strict_metadata["contract_version"]) < 1:
+        return None
+    diagnostic_coverage = payload.get("diagnostic_coverage", "unavailable")
+    diagnostic_reason = _optional_reason(payload.get("diagnostic_coverage_reason"))
+    diagnostics_truncated = payload.get("diagnostics_truncated", False)
+    diagnostics_value = payload.get("diagnostics", [])
+    diagnostics = _workflow_diagnostics(diagnostics_value)
+    if (
+        type(diagnostic_coverage) is not str
+        or diagnostic_coverage not in {"available", "unavailable"}
+        or diagnostic_reason is False
+        or type(diagnostics_truncated) is not bool
+        or diagnostics is None
+        or (diagnostic_coverage == "unavailable" and diagnostics)
+    ):
         return None
 
     reason_only = version is None and coverage == "unavailable"
@@ -598,6 +703,10 @@ def normalize_execution_snapshot(
         checkpoint_operations=checkpoints,
         journal_summary=journal_summary,
         checkpoint_summary=checkpoint_summary,
+        diagnostic_coverage=diagnostic_coverage,
+        diagnostic_coverage_reason=cast(str | None, diagnostic_reason),
+        diagnostics=diagnostics,
+        diagnostics_truncated=diagnostics_truncated,
         record_counts=record_counts,
         orphaned_scope_count=orphaned_scope_count,
         orphaned_attempt_count=orphaned_attempt_count,
@@ -812,8 +921,8 @@ def _execution_scopes(
                 identity,
                 kind,
                 state,
-                cast(str | None, created_at),
-                cast(str | None, receipt_at),
+                created_at,
+                receipt_at,
                 cast(ParentLink | None, parent),
                 native_status,
             )
@@ -1437,6 +1546,160 @@ def _strict_metadata(value: Mapping[str, Any]) -> dict[str, str | int] | None:
     return result
 
 
+def _workflow_diagnostics(value: object) -> tuple[WorkflowDiagnostic, ...] | None:
+    if not isinstance(value, list) or len(value) > 20:
+        return None
+    allowed = {
+        "stage",
+        "reason_code",
+        "node_pointer",
+        "execution_id",
+        "workflow_id",
+        "task_name",
+        "binding_name",
+        "failure_phase",
+        "iteration_vector",
+        "attempt_id",
+        "source",
+        "cause_id",
+        "agent_thread_id",
+        "agent_turn_id",
+        "validator_keyword",
+        "instance_path",
+        "schema_path",
+        "missing_attributes",
+        "extra_attributes",
+        "expected_type",
+        "actual_type",
+        "occurred_at",
+    }
+    name_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$", re.ASCII)
+
+    def optional_identifier(item: Mapping[str, Any], key: str) -> str | None | bool:
+        if key not in item or item[key] is None:
+            return None
+        return cast(str, item[key]) if _valid_id(item[key]) else False
+
+    def optional_name(item: Mapping[str, Any], key: str) -> str | None | bool:
+        if key not in item or item[key] is None:
+            return None
+        if type(item[key]) is not str or name_re.fullmatch(item[key]) is None:
+            return False
+        return cast(str, item[key])
+
+    def optional_path(item: Mapping[str, Any], key: str) -> str | None | bool:
+        if key not in item or item[key] is None:
+            return None
+        path = item[key]
+        if type(path) is not str or len(path) > 512:
+            return False
+        return path if path == "" or _bounded_text(path, 512) else False
+
+    def attributes(item: Mapping[str, Any], key: str) -> tuple[str, ...] | None | bool:
+        if key not in item or item[key] is None:
+            return ()
+        values = item[key]
+        if (
+            not isinstance(values, list)
+            or len(values) > 32
+            or any(type(name) is not str or name_re.fullmatch(name) is None for name in values)
+        ):
+            return False
+        normalized = tuple(sorted(set(values)))
+        return normalized if list(normalized) == values else False
+
+    result: list[WorkflowDiagnostic] = []
+    for raw in value:
+        if not isinstance(raw, Mapping) or set(raw) - allowed:
+            return None
+        stage = raw.get("stage")
+        reason = raw.get("reason_code")
+        if (
+            type(stage) is not str
+            or stage not in _DIAGNOSTIC_STAGES
+            or type(reason) is not str
+            or reason not in _DIAGNOSTIC_REASONS
+        ):
+            return None
+        node = _optional_pointer(raw.get("node_pointer"))
+        execution_id = optional_identifier(raw, "execution_id")
+        workflow_id = optional_identifier(raw, "workflow_id")
+        task_name = optional_name(raw, "task_name")
+        binding_name = optional_name(raw, "binding_name")
+        failure_phase = _optional_enum(raw.get("failure_phase"), _FAILURE_PHASES)
+        vector_value = raw.get("iteration_vector")
+        vector = None if vector_value is None else _iteration_vector(vector_value)
+        attempt_id = optional_identifier(raw, "attempt_id")
+        source = _optional_enum(raw.get("source"), _DIAGNOSTIC_SOURCES)
+        thread_id = optional_identifier(raw, "agent_thread_id")
+        turn_id = optional_identifier(raw, "agent_turn_id")
+        keyword = _optional_enum(raw.get("validator_keyword"), _VALIDATOR_KEYWORDS)
+        instance_path = optional_path(raw, "instance_path")
+        schema_path = optional_path(raw, "schema_path")
+        missing = attributes(raw, "missing_attributes")
+        extra = attributes(raw, "extra_attributes")
+        expected = raw.get("expected_type")
+        actual = raw.get("actual_type")
+        occurred = _optional_timestamp(raw.get("occurred_at"))
+        cause_id = raw.get("cause_id")
+        if (
+            ("node_pointer" in raw and node is False)
+            or execution_id is False
+            or workflow_id is False
+            or task_name is False
+            or binding_name is False
+            or failure_phase is False
+            or (vector_value is not None and vector is None)
+            or attempt_id is False
+            or source is False
+            or thread_id is False
+            or turn_id is False
+            or keyword is False
+            or instance_path is False
+            or schema_path is False
+            or missing is False
+            or extra is False
+            or (
+                expected is not None
+                and (
+                    type(expected) is not str
+                    or any(part not in _JSON_TYPES for part in expected.split("|"))
+                    or len(expected.split("|")) > len(_JSON_TYPES)
+                )
+            )
+            or (actual is not None and (type(actual) is not str or actual not in _JSON_TYPES))
+            or occurred is False
+            or (cause_id is not None and (type(cause_id) is not int or cause_id < 1))
+        ):
+            return None
+        result.append(
+            WorkflowDiagnostic(
+                stage=stage,
+                reason_code=reason,
+                node_pointer=cast(str | None, node),
+                task_name=cast(str | None, task_name),
+                binding_name=cast(str | None, binding_name),
+                failure_phase=cast(str | None, failure_phase),
+                iteration_vector=vector,
+                attempt_id=cast(str | None, attempt_id),
+                execution_id=cast(str | None, execution_id),
+                workflow_id=cast(str | None, workflow_id),
+                source=cast(str | None, source),
+                agent_thread_id=cast(str | None, thread_id),
+                agent_turn_id=cast(str | None, turn_id),
+                validator_keyword=cast(str | None, keyword),
+                instance_path=cast(str | None, instance_path),
+                schema_path=cast(str | None, schema_path),
+                missing_attributes=cast(tuple[str, ...], missing),
+                extra_attributes=cast(tuple[str, ...], extra),
+                expected_type=expected,
+                actual_type=actual,
+                occurred_at=occurred,
+            )
+        )
+    return tuple(result)
+
+
 def _timestamp(value: object) -> str | None:
     if (
         not isinstance(value, str)
@@ -1454,7 +1717,7 @@ def _timestamp(value: object) -> str | None:
     return value
 
 
-def _optional_timestamp(value: object) -> str | None | bool:
+def _optional_timestamp(value: object) -> str | None | Literal[False]:
     if value is None:
         return None
     parsed = _timestamp(value)

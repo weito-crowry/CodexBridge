@@ -60,6 +60,10 @@ from .interpreter import (
     evaluate_jq_single_result,
     validate_workflow,
 )
+from .strict_v2_observation import (
+    open_strict_v2_node_observation_attempt,
+    strict_v2_execution_identity,
+)
 from .strict_variable_runtime import (
     PreparedStrictVariableMutation,
     StrictVariableRuntimeError,
@@ -70,6 +74,7 @@ from .task_tree import (
     TaskTreeClassificationError,
     classify_task_tree,
 )
+from .workflow_diagnostics import workflow_diagnostic_sink
 
 _STEP_DOMAIN = "codexbridge.workflow.strict.dbos-checkpoint.v1"
 
@@ -1106,6 +1111,7 @@ def _prepare_agent_request_payload(
     strict_contract: CompiledContract,
     *,
     rewrite_wire: Callable[[object], dict[str, Any]] | None = None,
+    diagnostic_sink: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> tuple[str | None, str | None]:
     try:
         if rewrite_wire is not None:
@@ -1125,6 +1131,29 @@ def _prepare_agent_request_payload(
         provider.prepare(request, context)
         return request.to_json(), None
     except (AgentContractError, OwsError) as error:
+        if diagnostic_sink is not None:
+            details = getattr(error, "diagnostic", None)
+            if isinstance(details, Mapping):
+                diagnostic = dict(details)
+            else:
+                code = getattr(error, "code", None)
+                safe_codes = {
+                    "invalid_request",
+                    "unsupported_operation",
+                    "unsupported_option",
+                    "unsupported_target",
+                    "request_too_large",
+                    "unauthorized",
+                    "preflight_failed",
+                }
+                diagnostic = {
+                    "stage": "request_preparation",
+                    "reason_code": code
+                    if type(code) is str and code in safe_codes
+                    else "invalid_request",
+                }
+            diagnostic["source"] = "agent_request"
+            diagnostic_sink(diagnostic)
         code = getattr(error, "code", None)
         return None, code if type(code) is str else "preflight_failed"
 
@@ -1162,6 +1191,7 @@ def _execute_prepared_agent_invocation(
     definition_sha256: str,
     input_data: Any,
     variables: dict[str, Any],
+    diagnostic_sink: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     if type(request_json) is not str:
         raise StrictWorkflowExecutionError("strict_execution_uncertain")
@@ -1174,7 +1204,11 @@ def _execute_prepared_agent_invocation(
         and PreparedProviderRequest(request, context).to_json() != existing.request_json
     ):
         raise StrictWorkflowExecutionError("strict_execution_uncertain")
-    result = AgentInvocationExecutor(ledger, provider).execute(
+    result = AgentInvocationExecutor(
+        ledger,
+        provider,
+        diagnostic_sink=diagnostic_sink,
+    ).execute(
         lambda: AgentRequest.from_json(request_json),
         node_pointer=node_id,
         iteration_vector=iteration_vector,
@@ -1183,6 +1217,32 @@ def _execute_prepared_agent_invocation(
         variables=variables,
     )
     return result.to_dict()
+
+
+def _agent_node_diagnostic_sink(
+    run_directory: Path,
+    execution_identity: Mapping[str, Any],
+    *,
+    node_id: str,
+    task_name: str,
+    iteration_vector: list[int] | tuple[int, ...],
+    execution_id: str | None = None,
+    workflow_id: str | None = None,
+) -> Callable[[Mapping[str, Any]], None]:
+    context: dict[str, Any] = {
+        "node_pointer": node_id,
+        "task_name": task_name,
+        "iteration_vector": list(iteration_vector),
+    }
+    if execution_id is not None:
+        context["execution_id"] = execution_id
+    if workflow_id is not None:
+        context["workflow_id"] = workflow_id
+    return workflow_diagnostic_sink(
+        run_directory,
+        execution_identity,
+        context=context,
+    )
 
 
 def _prepare_agent_request_checkpoint_body(
@@ -1242,6 +1302,13 @@ def _prepare_agent_request_checkpoint_body(
             input_data,
             variables,
             adapter.compiled_contract,
+            diagnostic_sink=_agent_node_diagnostic_sink(
+                run_directory,
+                strict_v2_execution_identity(manifest),
+                node_id=node_id,
+                task_name=task_name,
+                iteration_vector=iteration_vector,
+            ),
         )
         return {
             "checkpoint_version": 1,
@@ -1381,6 +1448,13 @@ def _prepare_d5_agent_request_checkpoint_body(
                 node_id,
                 wire,
             ),
+            diagnostic_sink=_agent_node_diagnostic_sink(
+                run_directory,
+                strict_v2_execution_identity(manifest),
+                node_id=node_id,
+                task_name=task_name,
+                iteration_vector=vector,
+            ),
         )
         if error_code is not None and ledger.get_invocation_for_node(node_id, list(vector)):
             raise StrictWorkflowExecutionError("strict_execution_uncertain") from None
@@ -1517,6 +1591,13 @@ def _execute_d5_agent_action(
         definition_sha256=manifest.source_sha256,
         input_data=input_data,
         variables=variables,
+        diagnostic_sink=_agent_node_diagnostic_sink(
+            run_directory,
+            strict_v2_execution_identity(manifest),
+            node_id=node_id,
+            task_name=task_name,
+            iteration_vector=list(vector),
+        ),
     )
 
 
@@ -1886,6 +1967,13 @@ def _execute_verified_run(
                         definition_sha256=manifest.source_sha256,
                         input_data=input_data,
                         variables=variables,
+                        diagnostic_sink=_agent_node_diagnostic_sink(
+                            Path(state_root) / run_id,
+                            strict_v2_execution_identity(manifest),
+                            node_id=node_id,
+                            task_name=_task_name,
+                            iteration_vector=list(iteration_vector),
+                        ),
                     )
                 if _operation == "call" and _task_spec.get("call") == "codex-job":
                     if execution_mode != "authorized_codex":
@@ -2186,23 +2274,104 @@ def _execute_verified_d5_run(
             )
 
         adapter.configure_d5_checkpoint_provider(checkpoint_provider)
-        result = Interpreter(
-            definition,
-            max_tasks=adapter.max_tasks,
-            max_live_codex_jobs=adapter.max_live_codex_jobs,
-            strict_variable_runtime=adapter,
-            _structured_loop_plan=plan,
-        ).run(adapter.normalized_input())
-        validated = _validated_output(adapter.compiled_contract, result)
-        return {
-            "format_version": 1,
-            "status": "succeeded",
-            "reason_code": None,
-            "run_id": run_id,
-            "workflow_id": identity["workflow_id"],
-            "binding": identity,
-            "result": validated,
-        }
+        observation = None
+        diagnostic_sink = None
+        try:
+            manifest = adapter._verified_manifest
+            if manifest is not None:
+                diagnostic_identity = strict_v2_execution_identity(manifest)
+                observation = open_strict_v2_node_observation_attempt(
+                    Path(state_root) / run_id,
+                    execution_identity=diagnostic_identity,
+                    max_tasks=adapter.max_tasks,
+                )
+                diagnostic_sink = workflow_diagnostic_sink(
+                    Path(state_root) / run_id,
+                    diagnostic_identity,
+                )
+        except Exception:
+            observation = None
+        diagnostic_observer = None
+        if observation is not None:
+            try:
+                task_map = _pinned_task_map(definition)
+
+                def observe(event: Any) -> None:
+                    observation.observe(event)
+                    if getattr(event, "event_type", None) != "task_failed":
+                        return
+                    try:
+                        node_pointer = event.node_id
+                        pinned = task_map.get(node_pointer) if type(node_pointer) is str else None
+                        diagnostic: dict[str, Any] = {
+                            "stage": "workflow_task",
+                            "reason_code": "workflow_task_failed",
+                            "source": "interpreter",
+                        }
+                        if type(node_pointer) is str:
+                            diagnostic["node_pointer"] = node_pointer
+                        if pinned is not None:
+                            diagnostic["task_name"] = pinned[0]
+                        vector = getattr(event, "iteration_vector", None)
+                        if type(vector) is tuple:
+                            diagnostic["iteration_vector"] = list(vector)
+                        phase = getattr(event, "failure_phase", None)
+                        if type(phase) is str:
+                            diagnostic["failure_phase"] = phase
+                        if diagnostic_sink is not None:
+                            diagnostic_sink(diagnostic)
+                    except Exception:
+                        return
+
+                diagnostic_observer = observe
+            except Exception:
+                diagnostic_observer = None
+        try:
+            result = Interpreter(
+                definition,
+                max_tasks=adapter.max_tasks,
+                max_live_codex_jobs=adapter.max_live_codex_jobs,
+                strict_variable_runtime=adapter,
+                _structured_loop_plan=plan,
+                _d6_observation_enabled=observation is not None,
+                observer=(
+                    None
+                    if observation is None
+                    else observation.observe
+                    if diagnostic_observer is None
+                    else diagnostic_observer
+                ),
+            ).run(adapter.normalized_input())
+            try:
+                validated = _validated_output(adapter.compiled_contract, result)
+            except Exception:
+                if diagnostic_sink is not None:
+                    diagnostic_sink(
+                        {
+                            "stage": "workflow_output",
+                            "reason_code": "workflow_output_invalid",
+                            "source": "workflow_output",
+                        }
+                    )
+                raise
+            if observation is not None:
+                observation.attempt_returned()
+            return {
+                "format_version": 1,
+                "status": "succeeded",
+                "reason_code": None,
+                "run_id": run_id,
+                "workflow_id": identity["workflow_id"],
+                "binding": identity,
+                "result": validated,
+            }
+        except BaseException:
+            if observation is not None:
+                observation.attempt_raised()
+            raise
+        finally:
+            if observation is not None:
+                observation.close()
     except Exception as error:
         raise _safe_execution_error(error) from None
 

@@ -7,12 +7,19 @@ import sqlite3
 import stat
 import unicodedata
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
 from .codex_job_adapter import CodexJobAdapter
+from .d6_execution_evidence import (
+    D6AgentInvocationEvidenceV1,
+    D6ExecutionEvidenceV1,
+    D6ExecutionIdentityV1,
+    D6NodeExecutionIdentityV1,
+)
 from .graph import project_workflow_graph
 from .service import (
     _MAX_RUN_FILE_BYTES,
@@ -29,6 +36,14 @@ from .service import (
     strict_verification_metadata_json,
 )
 from .strict_reader_gate import verify_strict_reserved_readonly
+from .strict_v2_observation import (
+    read_strict_v2_node_observation_journal,
+    strict_v2_execution_identity,
+)
+from .workflow_diagnostics import (
+    d6_workflow_diagnostic_identity,
+    read_workflow_diagnostics,
+)
 
 _JOURNAL_NAME = "node_events.sqlite"
 _JOURNAL_SCHEMA_VERSION = 1
@@ -239,7 +254,27 @@ def project_workflow_tasks(
 
     if strict_v2 or strict_v3:
         if strict_v2:
-            return _project_strict_static_tasks(base, snapshot, static_nodes, static_edges)
+            static_projection = _project_strict_static_tasks(
+                base, snapshot, static_nodes, static_edges
+            )
+            d5_plan = _verified_d5_loop_plan(strict_verification)
+            if projection_version == 1 or d5_plan is None:
+                return static_projection
+            from .d6_execution_projection import project_d6_tasks_v2
+
+            v2_verification = cast(Any, strict_verification)
+            strict_v2_evidence = _strict_v2_execution_evidence(run_dir, v2_verification, d5_plan)
+            projected = project_d6_tasks_v2(
+                static_projection,
+                manifest=v2_verification.manifest,
+                evidence=strict_v2_evidence,
+            )
+            _attach_execution_diagnostics(
+                projected,
+                run_dir,
+                strict_v2_execution_identity(v2_verification.manifest),
+            )
+            return _attach_snapshot_version(_fit_task_response(projected), snapshot, None, ())
         static_projection = _project_strict_static_tasks(
             base,
             snapshot,
@@ -267,6 +302,12 @@ def project_workflow_tasks(
                 manifest=d6_source.manifest,
                 evidence=evidence,
             )
+            _attach_execution_diagnostics(
+                projected,
+                run_dir,
+                d6_workflow_diagnostic_identity(d6_source.manifest),
+            )
+            _fit_task_response(projected)
             return _attach_snapshot_version(projected, snapshot, None, ())
         return static_projection
 
@@ -692,6 +733,26 @@ def project_workflow_task_events(
         if strict_v2 or strict_v3:
             base["coverage"] = "partial"
             base["coverage_reason"] = "workflow_not_confirmed" if strict_v2 else projection_reason
+            d5_plan = _verified_d5_loop_plan(strict_verification) if strict_v2 else None
+            if strict_v2 and projection_version == 2 and d5_plan is not None:
+                from .d6_execution_projection import project_d6_events_v2
+
+                v2_verification = cast(Any, strict_verification)
+                strict_v2_evidence = _strict_v2_execution_evidence(
+                    run_dir, v2_verification, d5_plan
+                )
+                projected = project_d6_events_v2(
+                    base,
+                    strict_v2_evidence,
+                    after_id=after_id,
+                    limit=limit,
+                )
+                _attach_execution_diagnostics(
+                    projected,
+                    run_dir,
+                    strict_v2_execution_identity(v2_verification.manifest),
+                )
+                return _fit_execution_event_response(projected, after_id)
             if strict_v3 and projection_version == 2:
                 from .d6_execution_projection import project_d6_events_v2
 
@@ -706,12 +767,18 @@ def project_workflow_task_events(
                         base, "run_integrity_invalid", after_id=after_id
                     )
 
-                return project_d6_events_v2(
+                projected = project_d6_events_v2(
                     base,
                     evidence,
                     after_id=after_id,
                     limit=limit,
                 )
+                _attach_execution_diagnostics(
+                    projected,
+                    run_dir,
+                    d6_workflow_diagnostic_identity(d6_source.manifest),
+                )
+                return _fit_execution_event_response(projected, after_id)
             return base
         events, latest = _read_journal(run_dir, row, {node["node_id"] for node in nodes})
     except _ProjectionIssue as issue:
@@ -1002,6 +1069,138 @@ def _is_d6_projection_verification(value: Any | None) -> bool:
         getattr(manifest, "run_format_version", None) == 3
         and type(getattr(value, "reason_code", None)) is str
     )
+
+
+def _verified_d5_loop_plan(verification: Any) -> Any | None:
+    pinned = getattr(verification, "_definition", None)
+    definition = getattr(pinned, "definition", None)
+    contract = getattr(pinned, "contract", None)
+    if not isinstance(definition, dict) or contract is None:
+        return None
+    try:
+        from .structured_loops import compile_structured_loop_plan
+
+        plan = compile_structured_loop_plan(definition, strict_contract=contract)
+    except Exception:
+        return None
+    return plan if plan.is_d5_revision else None
+
+
+def _strict_v2_execution_evidence(
+    run_dir: Path,
+    verification: Any,
+    loop_plan: Any,
+) -> D6ExecutionEvidenceV1:
+    manifest = verification.manifest
+    pinned = verification._definition
+    if pinned is None:
+        raise _ProjectionIssue("run_integrity_invalid")
+    from .strict_executor import _pinned_task_map
+
+    identity = strict_v2_execution_identity(manifest)
+    journal = read_strict_v2_node_observation_journal(
+        run_dir,
+        execution_identity=identity,
+        task_map=_pinned_task_map(pinned.definition),
+        loop_plan=loop_plan,
+        max_tasks=manifest.max_tasks,
+    )
+    reason: str = (
+        journal.summary.reason_codes[0]
+        if journal.summary.reason_codes
+        else "workflow_not_confirmed"
+    )
+    agent_invocations = _strict_v2_agent_invocations(run_dir, manifest)
+    if agent_invocations is None:
+        reason = "evidence_unavailable"
+    return D6ExecutionEvidenceV1(
+        root=D6ExecutionIdentityV1(
+            root_run_id=manifest.run_id,
+            workflow_id=manifest.workflow_id,
+            execution_id=manifest.run_id,
+            definition_id=manifest.definition_id,
+            definition_revision=manifest.definition_revision,
+        ),
+        native_root_status=None,
+        children=(),
+        agent_invocations=() if agent_invocations is None else agent_invocations,
+        coverage="partial",
+        coverage_reason=reason,
+        node_observations=journal,
+    )
+
+
+def _strict_v2_agent_invocations(
+    run_dir: Path,
+    manifest: Any,
+) -> tuple[D6AgentInvocationEvidenceV1, ...] | None:
+    database = run_dir / "agent_invocations.sqlite"
+    if not database.exists() and not database.is_symlink():
+        return ()
+    try:
+        from .agent_contracts import AgentResult
+        from .agent_runtime import open_agent_ledger_for_manifest
+        from .d6_execution_projection import MAX_AGENT_INVOCATIONS
+
+        ledger = open_agent_ledger_for_manifest(run_dir, manifest)
+        records: list[D6AgentInvocationEvidenceV1] = []
+        cursor: tuple[int, str] | None = None
+        maximum = MAX_AGENT_INVOCATIONS + 1
+        while len(records) < maximum:
+            page_size = min(100, maximum - len(records))
+            page = ledger.list_invocations(limit=page_size, after=cursor)
+            if not page:
+                break
+            for record in page:
+                result_status = (
+                    None
+                    if record.result_json is None
+                    else AgentResult.from_json(record.result_json).status
+                )
+                records.append(
+                    D6AgentInvocationEvidenceV1(
+                        node_identity=D6NodeExecutionIdentityV1(
+                            root_run_id=manifest.run_id,
+                            execution_id=manifest.run_id,
+                            workflow_id=manifest.workflow_id,
+                            definition_id=manifest.definition_id,
+                            definition_revision=manifest.definition_revision,
+                            node_pointer=record.node_pointer,
+                            iteration_vector=tuple(record.iteration_vector),
+                        ),
+                        invocation_id=record.invocation_id,
+                        operation=record.operation,
+                        dispatch_state=record.dispatch_state,
+                        result_status=result_status,
+                        created_ms=record.created_ms,
+                    )
+                )
+                cursor = (record.created_ms, record.invocation_id)
+                if len(records) >= maximum:
+                    break
+            if len(page) < page_size or len(records) >= maximum:
+                break
+        return tuple(records)
+    except Exception:
+        return None
+
+
+def _attach_execution_diagnostics(
+    result: dict[str, Any],
+    run_dir: Path,
+    identity: Mapping[str, Any],
+) -> None:
+    projection = read_workflow_diagnostics(run_dir, identity)
+    result["diagnostic_coverage"] = projection["coverage"]
+    result["diagnostic_coverage_reason"] = projection["coverage_reason"]
+    result["diagnostics"] = projection["diagnostics"]
+    result["diagnostics_truncated"] = projection["truncated"]
+
+
+def _fit_execution_event_response(result: dict[str, Any], after_id: int) -> dict[str, Any]:
+    from .d6_execution_projection import _fit_events
+
+    return _fit_events(result, after_id)
 
 
 def _validate_static_graph(nodes: Any, edges: Any) -> None:

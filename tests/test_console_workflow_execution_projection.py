@@ -262,6 +262,48 @@ def test_schema2_snapshot_keeps_scope_attempt_and_iteration_identities_separate(
     assert "never display this" not in repr(snapshot)
 
 
+def test_schema2_diagnostics_are_allowlisted_and_select_the_failed_node() -> None:
+    app = QApplication.instance() or QApplication([])
+    payload = _snapshot_payload()
+    payload.update(
+        {
+            "diagnostic_coverage": "available",
+            "diagnostic_coverage_reason": None,
+            "diagnostics_truncated": False,
+            "diagnostics": [
+                {
+                    "stage": "agent_response_validation",
+                    "reason_code": "schema_mismatch",
+                    "node_pointer": "/do/0/work",
+                    "execution_id": "run-01",
+                    "workflow_id": "workflow-root",
+                    "task_name": "work",
+                    "iteration_vector": [0],
+                    "source": "agent_response",
+                    "validator_keyword": "additionalProperties",
+                    "extra_attributes": ["memory_citation"],
+                    "occurred_at": "2026-12-01T00:00:00.000Z",
+                }
+            ],
+        }
+    )
+    widget = WorkflowExecutionV2Widget(presentation_mode="v2")
+
+    assert widget.set_snapshot("workflow-root", payload)
+    assert widget.snapshot is not None
+    assert widget.snapshot.diagnostics[0].extra_attributes == ("memory_citation",)
+    assert "schema_mismatch" in widget.diagnostics_list.item(0).text()
+    widget._diagnostic_selected(widget.diagnostics_list.item(0))
+    assert widget.graph_widget.selected_node_id == "/do/0/work"
+
+    unsafe = deepcopy(payload)
+    unsafe["diagnostics"][0]["final_text"] = "PRIVATE-ANSWER"  # type: ignore[index]
+    assert normalize_execution_snapshot("workflow-root", unsafe) is None
+
+    widget.deleteLater()
+    app.processEvents()
+
+
 def test_schema2_snapshot_allows_orphaned_records_when_the_wire_is_truncated() -> None:
     payload = _snapshot_payload()
     payload["execution_scopes"] = payload["execution_scopes"][:1]  # type: ignore[index]

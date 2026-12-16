@@ -33,8 +33,13 @@ _SAFE_MESSAGES = {
 class AgentPromptError(ValueError):
     """Safe, classified errors raised while parsing or rendering Agent prompts."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, binding_name: str | None = None) -> None:
         self.code = code if code in _SAFE_MESSAGES else "invalid_prompt"
+        self.binding_name = (
+            binding_name
+            if type(binding_name) is str and _BINDING_NAME.fullmatch(binding_name) is not None
+            else None
+        )
         super().__init__(_SAFE_MESSAGES[self.code])
 
 
@@ -159,16 +164,19 @@ def render_prompt_template(
             try:
                 value = evaluate_single_result(binding.from_expression)
             except Exception:
-                raise AgentPromptError("binding_evaluation_failed") from None
+                raise AgentPromptError(
+                    "binding_evaluation_failed",
+                    binding_name=segment.name,
+                ) from None
             if binding.format == "text":
                 if type(value) is not str:
-                    raise AgentPromptError("text_binding_type")
+                    raise AgentPromptError("text_binding_type", binding_name=segment.name)
                 evaluated[segment.name] = value
             else:
                 try:
                     evaluated[segment.name] = canonical_json(value)
                 except Exception:
-                    raise AgentPromptError("json_binding_type") from None
+                    raise AgentPromptError("json_binding_type", binding_name=segment.name) from None
         rendered.append(evaluated[segment.name])
 
     result = "".join(rendered)

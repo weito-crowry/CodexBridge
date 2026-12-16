@@ -63,6 +63,10 @@ from .structured_loops import (
     compile_structured_loop_plan,
 )
 from .task_tree import TaskTreeClassificationError, classify_task_tree
+from .workflow_diagnostics import (
+    d6_workflow_diagnostic_identity,
+    workflow_diagnostic_sink,
+)
 
 
 class D6NativeExecutionError(RuntimeError):
@@ -70,6 +74,45 @@ class D6NativeExecutionError(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__("D6 native child execution is invalid or unavailable")
+
+
+def _workflow_diagnostic_observer(
+    observation: Any,
+    diagnostic_sink: Any,
+    task_map: dict[str, tuple[str, str, dict[str, Any]]],
+    *,
+    execution_id: str,
+    workflow_id: str,
+) -> Any:
+    def observe(event: Any) -> None:
+        observation.observe(event)
+        if getattr(event, "event_type", None) != "task_failed":
+            return
+        try:
+            node_pointer = event.node_id
+            pinned = task_map.get(node_pointer) if type(node_pointer) is str else None
+            diagnostic: dict[str, Any] = {
+                "stage": "workflow_task",
+                "reason_code": "workflow_task_failed",
+                "source": "interpreter",
+                "execution_id": execution_id,
+                "workflow_id": workflow_id,
+            }
+            if type(node_pointer) is str:
+                diagnostic["node_pointer"] = node_pointer
+            if pinned is not None:
+                diagnostic["task_name"] = pinned[0]
+            vector = getattr(event, "iteration_vector", None)
+            if type(vector) is tuple:
+                diagnostic["iteration_vector"] = list(vector)
+            phase = getattr(event, "failure_phase", None)
+            if type(phase) is str:
+                diagnostic["failure_phase"] = phase
+            diagnostic_sink(diagnostic)
+        except Exception:
+            return
+
+    return observe
 
 
 def _dbos_parent_and_status(root_directory: Path, workflow_id: str) -> tuple[str | None, str]:
@@ -963,6 +1006,26 @@ def _execute_d6_native_root_body(
             invocation_sha256=None,
             max_tasks=manifest.max_tasks,
         )
+        diagnostic_sink = None
+        try:
+            diagnostic_sink = workflow_diagnostic_sink(
+                root,
+                d6_workflow_diagnostic_identity(manifest),
+            )
+        except Exception:
+            diagnostic_sink = None
+        try:
+            from .strict_executor import _pinned_task_map
+
+            diagnostic_observer = _workflow_diagnostic_observer(
+                observation,
+                diagnostic_sink,
+                _pinned_task_map(revision.definition),
+                execution_id=manifest.run_id,
+                workflow_id=manifest.workflow_id,
+            )
+        except Exception:
+            diagnostic_observer = observation.observe
         try:
             interpreter = Interpreter(
                 revision.definition,
@@ -977,10 +1040,21 @@ def _execute_d6_native_root_body(
                 _d6_git_action_handler=handlers[3],
                 _allow_d6_calls=True,
                 _d6_observation_enabled=True,
-                observer=observation.observe,
+                observer=diagnostic_observer,
             )
             raw_result = interpreter.run(snapshot.root_input)
-            result = validate_output(contract, raw_result)
+            try:
+                result = validate_output(contract, raw_result)
+            except Exception:
+                if diagnostic_sink is not None:
+                    diagnostic_sink(
+                        {
+                            "stage": "workflow_output",
+                            "reason_code": "workflow_output_invalid",
+                            "source": "workflow_output",
+                        }
+                    )
+                raise
             from .d6_tree_projection import require_d6_children_complete_for_root
 
             require_d6_children_complete_for_root(
@@ -1102,6 +1176,26 @@ def execute_d6_native_child_workflow(
             invocation_sha256=binding.invocation_sha256,
             max_tasks=manifest.max_tasks,
         )
+        diagnostic_sink = None
+        try:
+            diagnostic_sink = workflow_diagnostic_sink(
+                root,
+                d6_workflow_diagnostic_identity(manifest),
+            )
+        except Exception:
+            diagnostic_sink = None
+        try:
+            from .strict_executor import _pinned_task_map
+
+            diagnostic_observer = _workflow_diagnostic_observer(
+                observation,
+                diagnostic_sink,
+                _pinned_task_map(revision.definition),
+                execution_id=binding.child_execution_id,
+                workflow_id=binding.child_workflow_id,
+            )
+        except Exception:
+            diagnostic_observer = observation.observe
         try:
             interpreter = Interpreter(
                 revision.definition,
@@ -1115,10 +1209,21 @@ def execute_d6_native_child_workflow(
                 _d6_git_action_handler=handlers[3],
                 _allow_d6_calls=True,
                 _d6_observation_enabled=True,
-                observer=observation.observe,
+                observer=diagnostic_observer,
             )
             raw_result = interpreter.run(durable_input.normalized_input)
-            validated = validate_output(contract, raw_result)
+            try:
+                validated = validate_output(contract, raw_result)
+            except Exception:
+                if diagnostic_sink is not None:
+                    diagnostic_sink(
+                        {
+                            "stage": "workflow_output",
+                            "reason_code": "workflow_output_invalid",
+                            "source": "workflow_output",
+                        }
+                    )
+                raise
             result_json = canonical_json(validated)
             result_envelope = canonical_json(
                 {
