@@ -28,9 +28,11 @@ def test_v2_shell_uses_scoped_theme_styles_and_keeps_header_controls() -> None:
         assert window._shell.objectName() == "consoleV2Shell"
         header = window._shell.header
         assert header.objectName() == "v2Header"
-        assert header.navigation_toggle_button.parentWidget() is header.right_header
+        assert header.navigation_toggle_button.parentWidget() is header.brand_group
         assert header.settings_button.parentWidget() is header.right_header
-        assert header.new_action_button.parentWidget() is header.right_header
+        assert header.new_action_button.parentWidget() is window._shell.thread_navigation
+        assert window.connection_status_label.parentWidget() is window._shell.status_footer
+        assert header.usage_status_label.parentWidget() is window._shell.status_footer
         assert "QWidget#consoleV2Shell QWidget#v2Header" in window.styleSheet()
         assert "#f6f7f9" in window.styleSheet()
 

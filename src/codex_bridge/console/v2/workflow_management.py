@@ -327,6 +327,7 @@ class WorkflowV2Feature(QObject):
         self._window_visible = False
         self._graph_visible = False
         self.navigation = WorkflowNavigationPage()
+        self.navigation.new_definition_button.hide()
         self.workspace = WorkflowWorkspacePage()
         self.definition_session = DefinitionEditingSession()
         self.definition_editor = WorkflowDefinitionEditorWidget(

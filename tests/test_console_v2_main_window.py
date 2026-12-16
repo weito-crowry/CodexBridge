@@ -263,6 +263,14 @@ def _make_v2_workflow_ready(runtime: RuntimeController, token: str = "v2-workflo
     runtime._view_callbacks.notify_workflow_readiness()
 
 
+def _trigger_v2_refresh_all(window: Any) -> None:
+    menu = window._settings_menu
+    assert menu is not None
+    actions = [action for action in menu.actions() if action.data() == "refresh-all"]
+    assert len(actions) == 1
+    actions[0].trigger()
+
+
 def _make_v2_exit_immediate(runtime: RuntimeController) -> None:
     runtime._detached_launch_started = False
     runtime._control_token = None
@@ -704,13 +712,13 @@ def test_v2_usage_initial_periodic_manual_and_auth_refresh_use_shared_api(
     assert samples[0].weekly_remaining == 85
 
 
-def test_v2_header_refresh_preserves_thread_and_workflow_mode_contracts(
+def test_v2_refresh_all_menu_preserves_thread_and_workflow_mode_contracts(
     v2_shell_factory,
 ) -> None:
     window, client, runtime, _probe, _settings = v2_shell_factory()
     _set_v2_usage_ready(window, runtime)
 
-    window._shell.header.refresh_button.click()
+    _trigger_v2_refresh_all(window)
     assert window._usage_feature.request_mode == "manual"
     assert sum(key == "usage" for key, _path, _query in client.requests) == 1
     client.result("usage", _v2_usage_payload())
@@ -719,7 +727,7 @@ def test_v2_header_refresh_preserves_thread_and_workflow_mode_contracts(
     usage_requests_before_workflow_refresh = sum(
         key == "usage" for key, _path, _query in client.requests
     )
-    window._shell.header.refresh_button.click()
+    _trigger_v2_refresh_all(window)
 
     assert sum(key == "usage" for key, _path, _query in client.requests) == (
         usage_requests_before_workflow_refresh
@@ -1273,6 +1281,203 @@ def test_v2_navigation_header_splitter_and_mode_specific_actions(
     assert window.thread_button.hasFocus()
 
 
+@pytest.mark.parametrize("size", [(1_280, 800), (900, 600), (560, 620), (420, 540)])
+def test_v2_phase1_controls_follow_navigation_and_footer_roles(
+    v2_shell_factory, size: tuple[int, int]
+) -> None:
+    window, _client, _runtime, _probe, _settings = v2_shell_factory()
+    application = _application()
+    window.resize(*size)
+    window.show()
+    application.processEvents()
+
+    shell = window._shell
+    header = shell.header
+    footer_layout = shell.status_footer.layout()
+    assert footer_layout is not None
+    assert header.navigation_toggle_button.parentWidget() is header.brand_group
+    assert header.settings_button.parentWidget() is header.right_header
+    assert header.right_header_layout.count() == 1
+    assert header.refresh_button.isHidden()
+    assert header.new_action_button.parentWidget() is shell.thread_navigation
+    assert shell.thread_navigation.layout().itemAt(0).widget() is header.new_action_button
+    assert shell.connection_status_label.parentWidget() is shell.status_footer
+    assert header.usage_status_label.parentWidget() is shell.status_footer
+    assert footer_layout.indexOf(shell.connection_status_label) < footer_layout.indexOf(
+        shell.bottom_status_label
+    )
+    assert footer_layout.indexOf(shell.bottom_status_label) < footer_layout.indexOf(
+        shell.thread_load_status_label
+    )
+    assert footer_layout.indexOf(shell.thread_load_status_label) < footer_layout.indexOf(
+        header.usage_status_label
+    )
+    assert window._settings_menu is not None
+    refresh_all_actions = [
+        action for action in window._settings_menu.actions() if action.data() == "refresh-all"
+    ]
+    assert len(refresh_all_actions) == 1
+    assert header.settings_button.menu() is window._settings_menu
+    assert refresh_all_actions[0].isVisible()
+    window._settings_menu.popup(
+        header.settings_button.mapToGlobal(QPoint(0, header.settings_button.height()))
+    )
+    application.processEvents()
+    assert window._settings_menu.isVisible()
+    assert refresh_all_actions[0].isVisible()
+    window._settings_menu.hide()
+
+    window.navigation_toggle_button.click()
+    assert header.new_action_button.parentWidget() is header.brand_group
+    assert header.new_action_button.text() == "+"
+    assert "thread" in header.new_action_button.accessibleName().casefold()
+
+    window.workflow_button.click()
+    assert "workflow" in header.new_action_button.accessibleName().casefold()
+    shell.set_workflow_subpage("runs")
+    assert not header.new_action_button.isEnabled()
+    assert "run" in header.new_action_button.accessibleName().casefold()
+    shell.set_workflow_subpage("definitions")
+    assert header.new_action_button.isEnabled()
+    assert "definition" in header.new_action_button.accessibleName().casefold()
+
+    window.navigation_toggle_button.click()
+    assert header.new_action_button.parentWidget() is window._workflow_feature.navigation
+    assert (
+        window._workflow_feature.navigation.layout().itemAt(0).widget() is header.new_action_button
+    )
+    assert window._workflow_feature.navigation.new_definition_button.isHidden()
+
+
+def test_v2_thread_heading_refresh_requests_only_selected_thread_reads(v2_shell_factory) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+    _seed_v2_selected_history(window, client)
+
+    refresh_button = window._thread_page.history_refresh_button
+    assert refresh_button.isEnabled()
+    request_count = len(client.requests)
+    refresh_button.click()
+
+    requests = client.requests[request_count:]
+    keys = {key for key, _path, _query in requests}
+    assert "selection:1:detail" in keys
+    assert "selection:1:status" in keys
+    assert "selection:1:history:turns" in keys
+    assert "selection:1:history:items" in keys
+    assert not keys.intersection({"health:0", "threads", "usage"})
+
+
+@pytest.mark.parametrize(
+    ("name", "page", "size", "theme", "language", "collapsed", "status"),
+    [
+        ("thread-wide-normal-light-en", "thread", (1_280, 800), "Light", "en", False, "normal"),
+        ("thread-narrow-updating-dark-en", "thread", (560, 620), "Dark", "en", True, "updating"),
+        ("thread-narrow-error-light-ja", "thread", (420, 540), "Light", "ja-JP", True, "error"),
+        ("workflow-wide-normal-dark-en", "workflow", (900, 650), "Dark", "en", False, "normal"),
+        ("workflow-mid-error-light-ja", "workflow", (760, 640), "Light", "ja-JP", False, "error"),
+        (
+            "workflow-narrow-updating-dark-ja",
+            "workflow",
+            (420, 540),
+            "Dark",
+            "ja-JP",
+            True,
+            "updating",
+        ),
+    ],
+)
+def test_v2_phase1_fake_client_visual_preview(
+    v2_shell_factory,
+    tmp_path: Path,
+    name: str,
+    page: str,
+    size: tuple[int, int],
+    theme: str,
+    language: str,
+    collapsed: bool,
+    status: str,
+) -> None:
+    settings = FakeSettings()
+    settings.values.update({"language": language, "appearance/mode": theme})
+    window, client, runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
+    application = _application()
+    window.resize(*size)
+    window.show()
+    window._appearance_actions[theme].trigger()
+    if page == "thread":
+        _seed_v2_selected_history(window, client)
+        window.thread_pane.set_threads(
+            [
+                {"id": "thread-a", "name": "Phase 1 preview", "cwd": "C:/preview"},
+                {"id": "thread-running", "name": "Running request", "cwd": "C:/preview"},
+            ],
+            active_thread_ids={"thread-running"},
+            thread_statuses={"thread-a": "completed", "thread-running": "in_progress"},
+            project_names={"C:/preview": "Preview"},
+        )
+        window._thread_page.thread_title_label.setText("Phase 1 preview")
+        window._thread_page.thread_status_label.setText("Completed")
+    else:
+        _make_v2_workflow_ready(runtime)
+        workflow_id = "00000000-0000-4000-8000-000000000101"
+        _load_v2_saved_revision(
+            window,
+            client,
+            definition_id=workflow_id,
+            latest_revision=3,
+            selected_revision=3,
+        )
+        navigation = window._workflow_feature.navigation
+        assert navigation.definitions_list.count() == 1
+    if collapsed:
+        window.navigation_toggle_button.click()
+
+    connection_status = window.connection_status_label
+    if status == "normal":
+        connection_status.setText("● Ready")
+        connection_status.setProperty("runtimeStatus", "ready")
+        window._bottom_status_label.setText("Thread and workflow data are current.")
+        window.thread_load_status_label.hide()
+    elif status == "updating":
+        connection_status.setText("● Starting")
+        connection_status.setProperty("runtimeStatus", "starting")
+        window._bottom_status_label.setText("Refreshing selected workspace data…")
+        window.thread_load_status_label.setText("Refreshing thread list…")
+        window.thread_load_status_label.show()
+        if page == "workflow":
+            window._workflow_feature.navigation.definition_list_widget.set_status(
+                "Refreshing definitions. Previous results remain visible."
+            )
+    else:
+        connection_status.setText("● Needs attention")
+        connection_status.setProperty("runtimeStatus", "degraded")
+        window._bottom_status_label.setText(
+            "Could not refresh. Showing the last successful result."
+        )
+        window.thread_load_status_label.setText(
+            "Could not refresh thread list. Showing the last successful list."
+        )
+        window.thread_load_status_label.show()
+        if page == "workflow":
+            window._workflow_feature.navigation.definition_list_widget.set_status(
+                "Could not refresh definitions. Showing the last successful list."
+            )
+    connection_status.setToolTip(f"{connection_status.text()}\nHealth: {status}")
+    connection_status.style().unpolish(connection_status)
+    connection_status.style().polish(connection_status)
+    usage_status = window._shell.header.usage_status_label
+    usage_status.setText("Codex Usage 5h 62% · week 84%")
+    usage_status.setToolTip("Codex Usage: 5 hour remaining 62%; week remaining 84%.")
+    _process_layout(application)
+
+    output = tmp_path / f"{name}.png"
+    pixmap = window.grab()
+    assert not pixmap.isNull()
+    assert pixmap.save(str(output), "PNG")
+    assert output.is_file() and output.stat().st_size > 0
+    print(f"Qt preview {name}: {output}")
+
+
 def test_v2_reference_layout_uses_valid_splitter_and_coherent_synthetic_preview(
     monkeypatch,
     v2_shell_factory,
@@ -1305,9 +1510,6 @@ def test_v2_reference_layout_uses_valid_splitter_and_coherent_synthetic_preview(
         header = window._shell.header
         for control in (
             header.mode_group_widget,
-            window.new_action_button,
-            window.connection_status_label,
-            window._refresh_button,
             window._settings_button,
             window.navigation_toggle_button,
         ):
@@ -1318,6 +1520,23 @@ def test_v2_reference_layout_uses_valid_splitter_and_coherent_synthetic_preview(
             assert bottom_right.x() <= header.width()
             assert bottom_right.y() <= header.height()
             assert control.width() > 0
+        assert window.new_action_button.isVisible()
+        assert window.new_action_button.parentWidget() is window._shell.thread_navigation
+        assert header.refresh_button.isHidden()
+        footer = window._shell.status_footer
+        for control in (
+            window.connection_status_label,
+            window._bottom_status_label,
+            window._shell.thread_load_status_label,
+            header.usage_status_label,
+        ):
+            top_left = control.mapTo(footer, control.rect().topLeft())
+            bottom_right = control.mapTo(footer, control.rect().bottomRight())
+            assert top_left.x() >= 0
+            assert top_left.y() >= 0
+            assert bottom_right.x() <= footer.width()
+            assert bottom_right.y() <= footer.height()
+            assert control.width() > 0 or control is window._shell.thread_load_status_label
 
     window.thread_pane.set_threads(
         [
@@ -1444,10 +1663,11 @@ def test_v2_narrow_header_keeps_primary_controls_available_in_english_and_japane
             window.new_action_button,
             window.connection_status_label,
             window._shell.header.usage_status_label,
-            window._refresh_button,
             window._settings_button,
         )
         assert all(control.isVisible() and control.width() > 0 for control in controls)
+        assert window._shell.header.refresh_button.isHidden()
+        assert any(action.data() == "refresh-all" for action in window._settings_menu.actions())
         assert window._shell.header.usage_status_label.text()
         assert window.new_action_button.isEnabled()
         assert window.connection_status_label.text() == (
@@ -3298,7 +3518,7 @@ def test_v2_definition_filter_and_load_more_keep_selection_local(v2_shell_factor
     refresh = client.workflow_definition_calls[-1]
     assert refresh[0] == "list"
     assert refresh[3] == {"cursor": None, "limit": 50}
-    window._refresh_button.click()
+    _trigger_v2_refresh_all(window)
     header_refresh = client.workflow_definition_calls[-1]
     assert header_refresh[0] == "list"
     assert header_refresh[3] == {"cursor": None, "limit": 50}
@@ -4042,7 +4262,7 @@ def test_v2_workflow_filter_and_temporary_list_omission_preserve_selection_gener
     assert controller.snapshot.selection_generation == generation
     assert len(calls) == request_count
 
-    window._refresh_button.click()
+    _trigger_v2_refresh_all(window)
     refresh_call = calls[-1]
     assert refresh_call["kind"] == "list"
     _succeed_v2_workflow_call(client, refresh_call, {"workflows": []})
@@ -4380,13 +4600,13 @@ def test_v2_workflow_readiness_epochs_auth_block_and_empty_failure_states(
     assert navigation.workflow_list.topLevelItemCount() == 0
     assert navigation.list_status_label.property("state") == "empty"
 
-    window._refresh_button.click()
+    _trigger_v2_refresh_all(window)
     forbidden_call = calls[-1]
     client.workflow_failed.emit(forbidden_call["key"], 403, "forbidden")
     assert controller.snapshot.authentication_blocked
     assert not controller.timer.isActive()
 
-    window._refresh_button.click()
+    _trigger_v2_refresh_all(window)
     retry_call = calls[-1]
     assert retry_call["kind"] == "list"
     _succeed_v2_workflow_call(
@@ -4403,7 +4623,7 @@ def test_v2_workflow_readiness_epochs_auth_block_and_empty_failure_states(
     assert not controller.timer.isActive()
     assert navigation.list_status_label.property("state") == "stale"
     request_count = len(calls)
-    window._refresh_button.click()
+    _trigger_v2_refresh_all(window)
     assert len(calls) == request_count
 
     _make_v2_workflow_ready(runtime, "token-three")
@@ -4661,7 +4881,7 @@ def test_v2_saved_run_inflight_survives_definition_actions_tray_hide_and_hidden_
     selection_generation = controller._selection_generation
     definition_calls_before = len(client.workflow_definition_calls)
 
-    window._refresh_button.click()
+    _trigger_v2_refresh_all(window)
     navigation.definitions_refresh_button.click()
     navigation.definition_list_widget.refresh_requested.emit()
     navigation.definition_list_widget.new_definition_requested.emit()
@@ -4693,7 +4913,7 @@ def test_v2_saved_run_inflight_survives_definition_actions_tray_hide_and_hidden_
     run_list = calls[-1]
     assert run_list["kind"] == "list"
     _succeed_v2_workflow_call(client, run_list, {"workflows": []})
-    window._refresh_button.click()
+    _trigger_v2_refresh_all(window)
     run_refresh = calls[-1]
     assert run_refresh["kind"] == "list"
     assert len(client.workflow_definition_calls) == definition_calls_before
@@ -4966,7 +5186,7 @@ def test_v2_saved_run_unknown_retry_keeps_frozen_request_and_requires_discard(
     generation = controller._selection_generation
     definition_calls_before = len(client.workflow_definition_calls)
     pending_request = controller._pending_saved_run
-    window._refresh_button.click()
+    _trigger_v2_refresh_all(window)
     navigation.definition_list_widget.refresh_requested.emit()
     navigation.definition_list_widget.new_definition_requested.emit()
     navigation.definition_list_widget.definition_selected.emit(definition_id)

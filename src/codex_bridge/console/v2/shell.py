@@ -6,6 +6,7 @@ from typing import Any
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPainter, QPaintEvent, QPalette, QResizeEvent
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QButtonGroup,
     QGridLayout,
     QHBoxLayout,
@@ -44,6 +45,11 @@ class _OneLineElidedLabel(QLabel):
         self.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.setToolTip(text)
+        self.setAccessibleDescription(text)
+
     def paintEvent(self, event: QPaintEvent) -> None:
         del event
         text = self.text()
@@ -70,6 +76,34 @@ class _OneLineElidedLabel(QLabel):
         )
 
 
+class _V2UsageShortcutLabel(UsageShortcutLabel):
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        text = self.text()
+        if self.width() < 240:
+            prefix = tr("Codex Usage")
+            if text.startswith(prefix):
+                text = text[len(prefix) :].strip()
+        rect = self.contentsRect()
+        displayed_text = self.fontMetrics().elidedText(
+            text,
+            Qt.TextElideMode.ElideRight,
+            max(0, rect.width()),
+            Qt.TextFlag.TextSingleLine,
+        )
+        painter = QPainter(self)
+        painter.setFont(self.font())
+        self.style().drawItemText(
+            painter,
+            rect,
+            int(self.alignment()) | int(Qt.TextFlag.TextSingleLine),
+            self.palette(),
+            self.isEnabled(),
+            displayed_text,
+            QPalette.ColorRole.WindowText,
+        )
+
+
 class V2Header(QWidget):
     mode_selected = Signal(int)
     navigation_toggled = Signal(bool)
@@ -88,8 +122,20 @@ class V2Header(QWidget):
 
         self.brand_group = QWidget(self)
         brand_layout = QHBoxLayout(self.brand_group)
+        self.brand_layout = brand_layout
         brand_layout.setContentsMargins(0, 0, 0, 0)
         brand_layout.setSpacing(10)
+        self.navigation_toggle_button = QToolButton(self.brand_group)
+        self.navigation_toggle_button.setText("◧")
+        self.navigation_toggle_button.setCheckable(True)
+        self.navigation_toggle_button.setChecked(True)
+        self.navigation_toggle_button.setObjectName("v2NavigationToggle")
+        self.navigation_toggle_button.setAccessibleName(tr("Toggle navigation"))
+        self.navigation_toggle_button.setToolTip(tr("Toggle navigation"))
+        self.navigation_toggle_button.clicked.connect(
+            lambda opened: self.navigation_toggled.emit(opened)
+        )
+        brand_layout.addWidget(self.navigation_toggle_button)
         brand_icon_label = QLabel(self.brand_group)
         brand_icon_label.setObjectName("v2BrandIcon")
         brand_icon_label.setAccessibleName("CodexBridge")
@@ -142,53 +188,51 @@ class V2Header(QWidget):
         self.right_header_layout.setContentsMargins(0, 0, 0, 0)
         self.right_header_layout.setHorizontalSpacing(6)
         self.right_header_layout.setVerticalSpacing(4)
-        self.new_action_button = QPushButton(self.right_header)
+        self.new_action_button = QPushButton(self.brand_group)
         self.new_action_button.setObjectName("v2NewAction")
         self.new_action_button.setEnabled(False)
-        self.connection_status_label = QToolButton(self.right_header)
+        self._context_action_text = tr("New thread")
+        self._context_action_collapsed = False
+        self.brand_layout.insertWidget(1, self.new_action_button)
+        self.connection_status_label = QToolButton(self)
         self.connection_status_label.setText(tr("Connection checking"))
         self.connection_status_label.setAutoRaise(True)
         self.connection_status_label.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.connection_status_label.setObjectName("v2ConnectionStatus")
         self.connection_status_label.setAccessibleName(tr("Connection status and runtime controls"))
         self.connection_status_label.setMinimumWidth(70)
+        self.connection_status_label.setMaximumWidth(170)
         self.connection_status_label.setToolTip(tr("Open runtime status details"))
-        self.usage_status_label = UsageShortcutLabel(
-            tr("Codex Usage  unavailable"), self.right_header
+        self.connection_status_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
         )
+        self.usage_status_label = _V2UsageShortcutLabel(tr("Codex Usage  unavailable"), self)
         self.usage_status_label.setObjectName("v2UsageStatus")
+        self.usage_status_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.usage_status_label.setMinimumWidth(0)
+        self.usage_status_label.setMaximumWidth(250)
+        self.usage_status_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
         self.usage_detail_label = QLabel(self)
         self.usage_detail_label.setObjectName("v2UsageDetail")
         self.usage_detail_label.hide()
-        self.refresh_button = QPushButton(tr("Refresh"), self.right_header)
+        self.refresh_button = QPushButton(tr("Refresh"), self)
         self.refresh_button.setAccessibleName(tr("Refresh"))
         self.refresh_button.setToolTip(tr("Refresh"))
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
-        self.navigation_toggle_button = QToolButton(self.right_header)
-        self.navigation_toggle_button.setText("◧")
-        self.navigation_toggle_button.setCheckable(True)
-        self.navigation_toggle_button.setChecked(True)
-        self.navigation_toggle_button.setObjectName("v2NavigationToggle")
-        self.navigation_toggle_button.setAccessibleName(tr("Toggle navigation"))
-        self.navigation_toggle_button.setToolTip(tr("Toggle navigation"))
-        self.navigation_toggle_button.clicked.connect(
-            lambda opened: self.navigation_toggled.emit(opened)
-        )
+        self.refresh_button.hide()
         self.settings_button = QToolButton(self.right_header)
         self.settings_button.setObjectName("v2SettingsButton")
         self.settings_button.setText(tr("Settings"))
         self.settings_button.setAccessibleName(tr("Settings"))
         self.settings_button.setToolTip(tr("Settings"))
         self.settings_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.right_header_layout.addWidget(self.settings_button, 0, 0)
         self.new_action_button.clicked.connect(self.new_action_requested.emit)
-        self._right_controls = (
-            self.new_action_button,
-            self.connection_status_label,
-            self.usage_status_label,
-            self.refresh_button,
-            self.settings_button,
-            self.navigation_toggle_button,
-        )
+        self._right_controls = (self.settings_button,)
         self.layout_for_width(self.width())
 
     def set_page(self, index: int) -> None:
@@ -215,8 +259,19 @@ class V2Header(QWidget):
             mode = tr("New workflow definition")
             self.new_action_button.setEnabled(True)
             self.refresh_button.setEnabled(True)
-        self.new_action_button.setText(mode)
+        self._context_action_text = mode
         self.new_action_button.setAccessibleName(mode)
+        self.new_action_button.setToolTip(mode)
+        self._apply_context_action_text()
+
+    def set_context_action_collapsed(self, collapsed: bool) -> None:
+        self._context_action_collapsed = collapsed
+        self._apply_context_action_text()
+
+    def _apply_context_action_text(self) -> None:
+        self.new_action_button.setText(
+            "+" if self._context_action_collapsed else self._context_action_text
+        )
 
     def layout_for_width(self, width: int) -> None:
         compact_header = width < 1_120
@@ -246,7 +301,7 @@ class V2Header(QWidget):
                 button.setFixedHeight(24)
             else:
                 button.setMinimumHeight(30 if compact_header else 34)
-        for control in self._right_controls:
+        for control in (*self._right_controls, self.navigation_toggle_button):
             control.setMaximumHeight(16_777_215)
             control.setProperty("compactHeader", narrow_header)
             control.style().unpolish(control)
@@ -255,6 +310,15 @@ class V2Header(QWidget):
                 control.setFixedHeight(24 if narrow_header else 28)
             else:
                 control.setMinimumHeight(30)
+        if self.new_action_button.parentWidget() is self.brand_group:
+            self.new_action_button.setProperty("compactHeader", narrow_header)
+            self.new_action_button.style().unpolish(self.new_action_button)
+            self.new_action_button.style().polish(self.new_action_button)
+            if self._context_action_collapsed:
+                self.new_action_button.setFixedSize(28, 24 if narrow_header else 28)
+            else:
+                self.new_action_button.setMinimumSize(0, 30 if not compact_header else 24)
+                self.new_action_button.setMaximumSize(16_777_215, 16_777_215)
         if width < 560:
             self.layout_grid.setContentsMargins(12, 0, 12, 0)
             self.layout_grid.setVerticalSpacing(0)
@@ -280,8 +344,7 @@ class V2Header(QWidget):
             self.layout_grid.addWidget(self.brand_group, 0, 0, Qt.AlignmentFlag.AlignVCenter)
             self.layout_grid.addWidget(self.mode_group_widget, 0, 1, Qt.AlignmentFlag.AlignHCenter)
             self.layout_grid.addWidget(self.right_header, 0, 2, Qt.AlignmentFlag.AlignRight)
-            for column, widget in enumerate(self._right_controls):
-                self.right_header_layout.addWidget(widget, 0, column)
+            self.right_header_layout.addWidget(self.settings_button, 0, 0)
         elif width >= 760:
             self.layout_grid.setVerticalSpacing(5)
             self.layout_grid.addWidget(self.brand_group, 0, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -301,23 +364,15 @@ class V2Header(QWidget):
                 3,
                 Qt.AlignmentFlag.AlignRight,
             )
-            for column, widget in enumerate(self._right_controls):
-                self.right_header_layout.addWidget(widget, 0, column)
+            self.right_header_layout.addWidget(self.settings_button, 0, 0)
         else:
             self.layout_grid.setVerticalSpacing(4)
             self.layout_grid.addWidget(self.brand_group, 0, 0, 1, 3, Qt.AlignmentFlag.AlignLeft)
             self.layout_grid.addWidget(
                 self.mode_group_widget, 1, 0, 1, 3, Qt.AlignmentFlag.AlignHCenter
             )
-            self.layout_grid.addWidget(self.right_header, 2, 0, 1, 3, Qt.AlignmentFlag.AlignHCenter)
-            self.right_header_layout.addWidget(self.new_action_button, 0, 0)
-            self.right_header_layout.addWidget(self.connection_status_label, 0, 1)
-            self.right_header_layout.addWidget(self.settings_button, 0, 2)
-            self.right_header_layout.addWidget(
-                self.usage_status_label, 1, 0, 1, 2, Qt.AlignmentFlag.AlignLeft
-            )
-            self.right_header_layout.addWidget(self.refresh_button, 1, 2)
-            self.right_header_layout.addWidget(self.navigation_toggle_button, 1, 3)
+            self.layout_grid.addWidget(self.right_header, 2, 0, 1, 3, Qt.AlignmentFlag.AlignRight)
+            self.right_header_layout.addWidget(self.settings_button, 0, 0)
         self.layout_grid.setColumnStretch(0, 0)
         self.layout_grid.setColumnStretch(1, 1)
         self.layout_grid.setColumnStretch(2, 0)
@@ -330,6 +385,7 @@ class ThreadWorkspacePage(QWidget):
     execution_details_requested = Signal()
     older_requested = Signal()
     new_thread_requested = Signal()
+    refresh_requested = Signal()
 
     def __init__(
         self,
@@ -364,6 +420,15 @@ class ThreadWorkspacePage(QWidget):
         self.thread_presence_label.hide()
         self.history_stream_status_label = QLabel(tr("Stream: idle"), self)
         self.history_stream_status_label.setObjectName("v2HistoryStreamStatus")
+        self.history_refresh_button = QToolButton(self)
+        self.history_refresh_button.setObjectName("v2ThreadHistoryRefresh")
+        self.history_refresh_button.setText("↻")
+        self.history_refresh_button.setAccessibleName(tr("Refresh selected thread"))
+        self.history_refresh_button.setToolTip(tr("Refresh selected thread"))
+        self.history_refresh_button.setAutoRaise(True)
+        self.history_refresh_button.setFixedSize(34, 30)
+        self.history_refresh_button.setEnabled(False)
+        self.history_refresh_button.clicked.connect(self.refresh_requested.emit)
         self.execution_details_button = QPushButton(tr("Execution details"), self)
         self.execution_details_button.setObjectName("v2ExecutionDetailsButton")
         self.execution_details_button.setText("⋯")
@@ -450,6 +515,7 @@ class ThreadWorkspacePage(QWidget):
             self.thread_presence_label,
             self.history_stream_status_label,
             self.thread_status_label,
+            self.history_refresh_button,
             self.execution_details_button,
         )
         for widget in widgets:
@@ -459,13 +525,15 @@ class ThreadWorkspacePage(QWidget):
             self._thread_heading_layout.addWidget(self.thread_status_label, 1, 0)
             self._thread_heading_layout.addWidget(self.thread_presence_label, 1, 1)
             self._thread_heading_layout.addWidget(self.history_stream_status_label, 2, 0)
+            self._thread_heading_layout.addWidget(self.history_refresh_button, 2, 1)
             self._thread_heading_layout.addWidget(self.execution_details_button, 2, 2)
         else:
             self._thread_heading_layout.addWidget(self.thread_title_label, 0, 0)
             self._thread_heading_layout.addWidget(self.thread_presence_label, 0, 1)
             self._thread_heading_layout.addWidget(self.history_stream_status_label, 0, 2)
             self._thread_heading_layout.addWidget(self.thread_status_label, 0, 3)
-            self._thread_heading_layout.addWidget(self.execution_details_button, 0, 4)
+            self._thread_heading_layout.addWidget(self.history_refresh_button, 0, 4)
+            self._thread_heading_layout.addWidget(self.execution_details_button, 0, 5)
         self._thread_heading_layout.setColumnStretch(0, 1)
 
 
@@ -533,6 +601,8 @@ class ConsoleV2Shell(QWidget):
         self.header = V2Header(self)
         self.header.layout_grid.setContentsMargins(18, 12, 18, 12)
         layout.addWidget(self.header)
+        self.connection_status_label = self.header.connection_status_label
+        self.usage_status_label = self.header.usage_status_label
 
         self.page_stack = QStackedWidget(self)
         self.thread_workspace = ThreadWorkspacePage(
@@ -574,8 +644,10 @@ class ConsoleV2Shell(QWidget):
         footer_layout = QHBoxLayout(self.status_footer)
         footer_layout.setContentsMargins(0, 0, 0, 0)
         footer_layout.setSpacing(8)
+        self.connection_status_label.setParent(self.status_footer)
+        self.usage_status_label.setParent(self.status_footer)
 
-        self.bottom_status_label = QLabel("", self.status_footer)
+        self.bottom_status_label = _OneLineElidedLabel(self.status_footer)
         self.bottom_status_label.setObjectName("v2RuntimeDetail")
         self.bottom_status_label.setMargin(0)
         self.bottom_status_label.setMinimumHeight(0)
@@ -593,8 +665,10 @@ class ConsoleV2Shell(QWidget):
         self.thread_load_status_label.setSizePolicy(status_size_policy)
         self.thread_load_status_label.hide()
 
-        footer_layout.addWidget(self.bottom_status_label, 2)
+        footer_layout.addWidget(self.connection_status_label, 0)
+        footer_layout.addWidget(self.bottom_status_label, 1)
         footer_layout.addWidget(self.thread_load_status_label, 1)
+        footer_layout.addWidget(self.usage_status_label, 0)
         layout.addWidget(self.status_footer)
 
         self.header.mode_selected.connect(self.select_page)
@@ -624,6 +698,7 @@ class ConsoleV2Shell(QWidget):
             self.header.set_workflow_subpage(self._workflow_subpage)
         if index == 1:
             self.thread_workspace.execution_details_dialog.hide()
+        self._sync_new_action_placement()
 
     def select_page(self, page_index: int) -> None:
         index = 1 if page_index == 1 else 0
@@ -641,10 +716,41 @@ class ConsoleV2Shell(QWidget):
         if self._current_page_index == 1:
             self.page_stack.setCurrentIndex(1)
             self.navigation_stack.setCurrentIndex(1)
+        self._sync_new_action_placement()
 
     def set_workflow_subpage(self, subpage: str) -> None:
         self._workflow_subpage = "runs" if subpage == "runs" else "definitions"
         self.header.set_workflow_subpage(self._workflow_subpage)
+        self._sync_new_action_placement()
+
+    def _sync_new_action_placement(self) -> None:
+        button = self.header.new_action_button
+        collapsed = self._navigation_collapsed
+        self.header.set_context_action_collapsed(collapsed)
+        target = (
+            self.header.brand_group
+            if collapsed
+            else self.thread_navigation
+            if self._current_page_index == 0
+            else self.workflow_navigation
+        )
+        target_layout = target.layout()
+        if not isinstance(target_layout, QBoxLayout):
+            return
+        current_parent = button.parentWidget()
+        current_layout = current_parent.layout() if current_parent is not None else None
+        if current_layout is not None:
+            current_layout.removeWidget(button)
+        button.setParent(target)
+        if collapsed:
+            self.header.brand_layout.insertWidget(1, button)
+            button.setFixedSize(28, 24 if self.header.width() < 560 else 28)
+        else:
+            target_layout.insertWidget(0, button)
+            button.setMinimumSize(0, 24 if self.header.width() < 760 else 30)
+            button.setMaximumSize(16_777_215, 16_777_215)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        button.show()
 
     def _replace_page(self, stack: QStackedWidget, index: int, page: QWidget) -> QWidget:
         old_page = stack.widget(index)
@@ -682,6 +788,7 @@ class ConsoleV2Shell(QWidget):
             self.navigation_stack.show()
             self.apply_navigation_width()
         self.header.navigation_toggle_button.setChecked(opened)
+        self._sync_new_action_placement()
         if persist:
             self.navigation_state_changed.emit()
 

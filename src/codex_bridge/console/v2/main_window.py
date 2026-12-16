@@ -532,6 +532,7 @@ class MainWindow(QMainWindow):
         self._bottom_status_label = self._shell.bottom_status_label
 
         self._thread_page.older_requested.connect(self._request_older_history)
+        self._thread_page.refresh_requested.connect(self._refresh_selected_thread)
         self._thread_page.approval_decision_requested.connect(self._resolve_approval)
         self._thread_page.execution_details_requested.connect(self._show_execution_details)
         self._shell.thread_navigation.thread_selected.connect(self._on_thread_selected)
@@ -609,6 +610,14 @@ class MainWindow(QMainWindow):
                 self._thread_session.selection_generation,
                 self._request_selected_history,
             )
+
+    def _refresh_selected_thread(self) -> None:
+        if self._runtime_controller._closing:
+            return
+        self._selection_read_binding.request_refresh(
+            self._thread_session.selection_generation,
+            self._request_selected_history,
+        )
 
     def _request_threads(self) -> None:
         if self._thread_list_activity.request_threads():
@@ -824,6 +833,7 @@ class MainWindow(QMainWindow):
 
     def _sync_composer_workspace(self, state: ComposerState) -> None:
         if state.is_new_draft:
+            self._thread_page.history_refresh_button.setEnabled(False)
             self._thread_title_label.setText(state.target)
             self._thread_status_label.clear()
             self._thread_presence_label.clear()
@@ -1159,6 +1169,7 @@ class MainWindow(QMainWindow):
             return
         thread_id = self._thread_session.selected_thread_id
         if thread_id is None:
+            self._thread_page.history_refresh_button.setEnabled(False)
             self._thread_title_label.setText(tr("No thread selected."))
             self._thread_status_label.setText(tr("Unknown"))
             self._thread_presence_label.clear()
@@ -1166,6 +1177,7 @@ class MainWindow(QMainWindow):
             self._thread_context_label.clear()
             self._thread_context_label.hide()
             return
+        self._thread_page.history_refresh_button.setEnabled(not self._runtime_controller._closing)
         self._remember_selected_thread_name(thread_id)
         name = (
             self._selected_detail_name

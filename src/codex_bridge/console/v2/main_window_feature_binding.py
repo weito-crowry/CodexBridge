@@ -46,6 +46,7 @@ def install_v2_settings_menu(
         open_diagnostics=lambda: window._diagnostics_feature.open(),
         open_codex_update=lambda: window._codex_update_feature.open(),
         populate_settings_menu=window._settings_view_binding.populate_v2_settings_menu,
+        refresh_all=window._shell.refresh_requested.emit,
     )
     window.screen_version_menu = window._runtime_feature.screen_version_menu
     window._settings_menu = window._runtime_feature.settings_menu

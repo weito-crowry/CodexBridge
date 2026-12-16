@@ -322,9 +322,13 @@ class V2RuntimeFeature:
         open_diagnostics: Callable[[], None],
         open_codex_update: Callable[[], None],
         populate_settings_menu: Callable[[QMenu], None],
+        refresh_all: Callable[[], None] | None = None,
     ) -> None:
         menu = QMenu(self._parent)
         menu.setObjectName("v2CommonMenu")
+        if refresh_all is not None:
+            self._add_menu_action(menu, "refresh-all", "Refresh all", True, refresh_all)
+            menu.addSeparator()
         self._add_menu_action(menu, "runtime", "Status and runtime management", True)
         self._add_menu_action(menu, "account", "Codex account", True, open_account)
         self._add_menu_action(menu, "usage", "Usage and history", True, open_usage)
