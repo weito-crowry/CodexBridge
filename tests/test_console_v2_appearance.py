@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QPalette
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QToolButton
 
 from codex_bridge.console.main_window import MainWindow
@@ -15,7 +16,7 @@ from tests.console_main_window_test_support import (
     _config,
 )
 from tests.test_console_composer_v2_layout import _close_fake_v2_window
-from tests.test_console_v2_main_window import FakeSettings, _application, _window
+from tests.test_console_v2_main_window import FakeSettings, _application, _thread_item, _window
 
 
 def test_v2_shell_uses_scoped_theme_styles_and_keeps_header_controls() -> None:
@@ -155,5 +156,72 @@ def test_v2_newest_button_styles_the_actual_toolbutton_and_tracks_theme() -> Non
         assert palette.color(QPalette.ColorRole.Base).name() == "#292a2d"
         assert palette.color(QPalette.ColorRole.Link).name() == "#8ab4f8"
         assert button.styleSheet() == button_stylesheet
+    finally:
+        _close_fake_v2_window(window, runtime, app)
+
+
+@pytest.mark.parametrize(
+    ("mode", "selected_color", "hover_color"),
+    (("Light", "#d1def2", "#e3ebf7"), ("Dark", "#4a5972", "#3e485a")),
+)
+@pytest.mark.parametrize("selected_row", ("root", "selected", "running"))
+def test_v2_thread_selection_render_uses_continuous_selected_surface(
+    mode: str, selected_color: str, hover_color: str, selected_row: str
+) -> None:
+    app = _application()
+    settings = FakeSettings()
+    settings.values.update({"language": "en", "appearance/mode": mode})
+    window, _client, runtime, _probe, _settings = _window("v2", appearance_settings=settings)
+    try:
+        window.resize(640, 560)
+        window.thread_pane.set_threads(
+            [
+                {"id": "selected", "name": "Selected thread", "cwd": "D:/workspace/sample"},
+                {"id": "hovered", "name": "Hovered thread", "cwd": "D:/workspace/sample"},
+                {"id": "running", "name": "Running thread", "cwd": "D:/workspace/sample"},
+            ],
+            thread_statuses={"running": "in_progress"},
+        )
+        window.show()
+        app.processEvents()
+
+        tree = window.thread_pane.list_widget
+        selected = (
+            tree.topLevelItem(tree.topLevelItemCount() - 1)
+            if selected_row == "root"
+            else _thread_item(window, selected_row)
+        )
+        assert selected is not None
+        tree.setCurrentItem(selected)
+        tree.setFocus()
+        app.processEvents()
+
+        stylesheet = window.styleSheet()
+        assert "QTreeWidget#threadList::item:hover" in stylesheet
+        assert "QTreeWidget#threadList::item:selected:hover" in stylesheet
+        assert hover_color in stylesheet
+
+        viewport = tree.viewport()
+        selected_rect = tree.visualItemRect(selected)
+        assert tree.currentItem() is selected
+        assert selected.isSelected()
+        selected_image = viewport.grab().toImage()
+        selected_samples = (
+            (0, selected_rect.top() + 1),
+            (0, selected_rect.center().y()),
+            (selected_rect.x() + 1, selected_rect.top() + 1),
+            (viewport.width() - 2, selected_rect.center().y()),
+        )
+        assert all(
+            selected_image.pixelColor(x, y) == QColor(selected_color) for x, y in selected_samples
+        )
+        assert tree.hasFocus()
+
+        window.thread_pane.filter_edit.setFocus()
+        app.processEvents()
+        assert not tree.hasFocus()
+        assert tree.currentItem() is selected
+        nonactive_image = viewport.grab().toImage()
+        assert nonactive_image.pixelColor(0, selected_rect.center().y()) == QColor(selected_color)
     finally:
         _close_fake_v2_window(window, runtime, app)
