@@ -133,6 +133,104 @@ def test_strict_v2_projection_keeps_legacy_coverage_reason(
         assert result["latest_event_id"] == 0
 
 
+@pytest.mark.parametrize("run_format_version", [2, 3])
+def test_schema2_task_projection_uses_shared_budget_with_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_format_version: int,
+) -> None:
+    definition = _definition()
+    graph = project_workflow_graph(definition, codex_job_live=True)
+    manifest = SimpleNamespace(
+        run_format_version=run_format_version,
+        run_id="strict-projection-run",
+        workflow_id="strict-projection-workflow",
+        definition_id="strict-projection-definition",
+        definition_revision=1,
+        contract_version=1,
+        contract_sha256="a" * 64,
+        binding_digest="b" * 64,
+    )
+    verification = SimpleNamespace(
+        manifest=manifest,
+        reason_code="workflow_not_confirmed" if run_format_version == 3 else None,
+        contract=object(),
+        _definition=SimpleNamespace(definition=definition, contract=object()),
+    )
+    row = _RequestRow(
+        client_request_id="schema2-diagnostics",
+        workflow_id=manifest.workflow_id,
+        run_id=manifest.run_id,
+        request_digest="c" * 64,
+        state="running",
+        created_at="2026-12-01T00:00:00Z",
+        updated_at="2026-12-01T00:00:00Z",
+    )
+    inspection = _RunInspection(
+        status="running",
+        worker_state="running",
+        job_id=None,
+        thread_id=None,
+        result=None,
+        updated_at="2026-12-01T00:00:00Z",
+        _strict_metadata=_StrictRunMetadata(
+            run_format_version=run_format_version,
+            contract_version=1,
+            contract_sha256="a" * 64,
+            binding_digest="b" * 64,
+            reason_code="workflow_not_confirmed",
+        ),
+    )
+    diagnostics = {
+        "coverage": "available",
+        "coverage_reason": None,
+        "diagnostics": [{"stage": "workflow_task", "reason_code": "workflow_task_failed"}],
+        "truncated": False,
+    }
+    legacy_fits: list[int] = []
+
+    def fit_legacy_projection(result: dict[str, Any]) -> dict[str, Any]:
+        legacy_fits.append(result["schema_version"])
+        return result
+
+    monkeypatch.setattr(
+        task_projection,
+        "_verified_run_source",
+        lambda *args, **kwargs: (tmp_path, definition, 1, verification),
+    )
+    monkeypatch.setattr(task_projection, "_project_static_graph", lambda *args: graph)
+    monkeypatch.setattr(
+        task_projection,
+        "strict_verification_metadata_json",
+        lambda *args, **kwargs: {},
+    )
+    monkeypatch.setattr(task_projection, "read_workflow_diagnostics", lambda *_args: diagnostics)
+    monkeypatch.setattr(task_projection, "strict_v2_execution_identity", lambda *_args: {})
+    monkeypatch.setattr(task_projection, "d6_workflow_diagnostic_identity", lambda *_args: {})
+    monkeypatch.setattr(task_projection, "_verified_d5_loop_plan", lambda *_args: object())
+    monkeypatch.setattr(task_projection, "_strict_v2_execution_evidence", lambda *_args: None)
+    monkeypatch.setattr(
+        task_projection,
+        "_fit_task_response",
+        fit_legacy_projection,
+    )
+
+    result = task_projection.project_workflow_tasks(
+        tmp_path,
+        row,
+        inspection,
+        projection_version=2,
+    )
+
+    assert result["schema_version"] == 2
+    assert result["diagnostics"] == diagnostics["diagnostics"]
+    assert result["diagnostic_coverage"] == "available"
+    assert result["record_counts"]["nodes"]["returned"] == len(result["nodes"])
+    assert result["record_counts"]["edges"]["returned"] == len(result["edges"])
+    assert result["snapshot_version"].startswith("sha256:")
+    assert legacy_fits == [1]
+
+
 class FakeWorkerManager:
     def __init__(self, state_root: Path, allowed_root: Path) -> None:
         self.state_root = state_root

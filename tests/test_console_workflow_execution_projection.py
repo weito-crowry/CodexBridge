@@ -164,6 +164,9 @@ def _snapshot_payload() -> dict[str, object]:
                 "dispatch_state": "ACCEPTED",
                 "result_status": "SUCCEEDED",
                 "created_ms": 100,
+                "agent_thread_id": "thread-00000001",
+                "agent_turn_id": "turn-00000001",
+                "agent_state": "completed",
                 "prompt": "never display this",
             }
         ],
@@ -258,6 +261,9 @@ def test_schema2_snapshot_keeps_scope_attempt_and_iteration_identities_separate(
     ]
     assert snapshot.occurrences[0].node_pointer == snapshot.occurrences[1].node_pointer
     assert snapshot.occurrences[0].iteration_vector == snapshot.occurrences[1].iteration_vector
+    assert snapshot.agent_invocations[0].agent_thread_id == "thread-00000001"
+    assert snapshot.agent_invocations[0].agent_turn_id == "turn-00000001"
+    assert snapshot.agent_invocations[0].agent_state == "completed"
     assert "prompt" not in repr(snapshot)
     assert "never display this" not in repr(snapshot)
 
@@ -302,6 +308,39 @@ def test_schema2_diagnostics_are_allowlisted_and_select_the_failed_node() -> Non
 
     widget.deleteLater()
     app.processEvents()
+
+
+def test_schema2_snapshot_keeps_partial_diagnostics_and_legacy_agent_defaults() -> None:
+    payload = _snapshot_payload()
+    payload["agent_invocations"][0].pop("agent_thread_id")  # type: ignore[index]
+    payload["agent_invocations"][0].pop("agent_turn_id")  # type: ignore[index]
+    payload["agent_invocations"][0].pop("agent_state")  # type: ignore[index]
+    payload.update(
+        {
+            "diagnostic_coverage": "partial",
+            "diagnostic_coverage_reason": "truncated",
+            "diagnostics_truncated": True,
+            "diagnostics": [
+                {
+                    "stage": "agent_response_validation",
+                    "reason_code": "schema_mismatch",
+                    "node_pointer": "/do/0/work",
+                    "execution_id": "run-01",
+                    "workflow_id": "workflow-root",
+                }
+            ],
+        }
+    )
+
+    snapshot = normalize_execution_snapshot("workflow-root", payload)
+
+    assert snapshot is not None
+    assert snapshot.diagnostic_coverage == "partial"
+    assert snapshot.diagnostic_coverage_reason == "truncated"
+    assert snapshot.diagnostics_truncated is True
+    assert snapshot.agent_invocations[0].agent_thread_id is None
+    assert snapshot.agent_invocations[0].agent_turn_id is None
+    assert snapshot.agent_invocations[0].agent_state == "unknown"
 
 
 def test_schema2_snapshot_allows_orphaned_records_when_the_wire_is_truncated() -> None:

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from codex_bridge.workflows import d6_execution_projection
 from codex_bridge.workflows.d6_execution_evidence import (
+    D6AgentInvocationEvidenceV1,
     D6ExecutionEvidenceV1,
     D6ExecutionIdentityV1,
     D6NodeExecutionIdentityV1,
@@ -20,6 +21,7 @@ from codex_bridge.workflows.d6_execution_projection import (
     project_d6_events_v2,
     project_d6_tasks_v2,
 )
+from codex_bridge.workflows.task_projection import _attach_snapshot_version
 
 
 def _identity() -> D6ExecutionIdentityV1:
@@ -405,6 +407,146 @@ def test_d6_tasks_v2_fits_payload_and_keeps_graph_edges_dangling_free() -> None:
     )
 
 
+def test_d6_tasks_v2_budgets_japanese_diagnostics_with_schema2_counts() -> None:
+    node_ids = [f"/do/{index}/" + ("ノード" * 52) for index in range(128)]
+    schema1 = {
+        "schema_version": 1,
+        "workflow_id": "workflow-root",
+        "run_id": "run-root",
+        "workflow_status": "succeeded",
+        "coverage": "complete",
+        "coverage_reason": "observed",
+        "nodes": [
+            {
+                "node_id": node_id,
+                "operation": "set",
+                "state": "unknown",
+                "completion_observed": False,
+                "executions": [],
+            }
+            for node_id in node_ids
+        ],
+        "edges": [
+            {"source": node_ids[index], "target": node_ids[index + 1], "kind": "next"}
+            for index in range(len(node_ids) - 1)
+        ],
+        "counts": {"nodes": len(node_ids), "edges": len(node_ids) - 1, "executions": 0},
+        "truncated": False,
+        "latest_event_id": 0,
+    }
+    manifest = SimpleNamespace(
+        run_id="run-root",
+        workflow_id="workflow-root",
+        definition_id="definition-root",
+        definition_revision=3,
+    )
+    extra_attributes = [f"x{index:02d}" + ("a" * 61) for index in range(32)]
+    diagnostics = {
+        "coverage": "complete",
+        "coverage_reason": "observed",
+        "diagnostics": [
+            {
+                "stage": "agent_response_validation",
+                "reason_code": "schema_mismatch",
+                "node_pointer": "/" + ("n" * 511),
+                "task_name": "task" + ("t" * 196),
+                "binding_name": "binding_" + ("b" * 56),
+                "instance_path": "/" + ("i" * 399),
+                "schema_path": "/" + ("s" * 399),
+                "extra_attributes": extra_attributes,
+            }
+            for _ in range(20)
+        ],
+        "truncated": False,
+    }
+    assert all(
+        len(json.dumps(item, separators=(",", ":")).encode("utf-8")) <= 4_096
+        for item in diagnostics["diagnostics"]
+    )
+    evidence = replace(
+        _evidence(),
+        agent_invocations=(
+            D6AgentInvocationEvidenceV1(
+                node_identity=D6NodeExecutionIdentityV1(
+                    root_run_id="run-root",
+                    execution_id="run-root",
+                    workflow_id="workflow-root",
+                    definition_id="definition-root",
+                    definition_revision=3,
+                    node_pointer="/do/0/agent",
+                    iteration_vector=(0,),
+                ),
+                invocation_id="invoke-00000001",
+                operation="invoke",
+                dispatch_state="ACCEPTED",
+                result_status="FAILED",
+                created_ms=100,
+                agent_thread_id="thread-00000001",
+                agent_turn_id="turn-00000001",
+                agent_state="failed",
+            ),
+        ),
+    )
+
+    result = project_d6_tasks_v2(
+        schema1,
+        manifest=manifest,
+        evidence=evidence,
+        diagnostics=diagnostics,
+    )
+    _attach_snapshot_version(
+        result,
+        SimpleNamespace(status="succeeded", worker_state="running"),
+        None,
+        (),
+    )
+    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    assert len(encoded) <= MAX_TASK_RESPONSE_BYTES
+    assert result["schema_version"] == 2
+    assert result["diagnostics_truncated"] is True
+    assert len(result["diagnostics"]) < len(diagnostics["diagnostics"])
+    assert len(diagnostics["diagnostics"]) == 20
+    assert result["diagnostic_coverage"] == "partial"
+    assert result["coverage"] == "partial"
+    assert result["truncated"] is True
+    assert result["agent_invocations"][0]["agent_thread_id"] == "thread-00000001"
+    assert result["agent_invocations"][0]["agent_turn_id"] == "turn-00000001"
+    assert result["agent_invocations"][0]["agent_state"] == "failed"
+    assert result["record_counts"]["agent_invocations"] == {
+        "total": 1,
+        "returned": 1,
+        "truncated": False,
+    }
+    assert (
+        result["record_counts"]["node_executions"]["returned"]
+        == result["record_counts"]["node_executions"]["total"]
+    )
+    assert (
+        result["record_counts"]["attempts"]["returned"]
+        == result["record_counts"]["attempts"]["total"]
+    )
+    assert result["record_counts"]["nodes"] == {
+        "total": len(node_ids),
+        "returned": len(node_ids),
+        "truncated": False,
+    }
+    assert result["record_counts"]["edges"] == {
+        "total": len(node_ids) - 1,
+        "returned": len(node_ids) - 1,
+        "truncated": False,
+    }
+    visible_ids = {item["node_id"] for item in result["nodes"]}
+    assert all(
+        edge["source"] in visible_ids or edge["source"].startswith("@scope:")
+        for edge in result["edges"]
+    )
+    assert all(
+        edge["target"] in visible_ids or edge["target"].startswith("@scope:")
+        for edge in result["edges"]
+    )
+
+
 def test_d6_events_v2_fits_byte_cap_and_keeps_a_resumable_cursor() -> None:
     evidence = _evidence()
     journal = evidence.node_observations
@@ -461,3 +603,84 @@ def test_d6_events_v2_fits_byte_cap_and_keeps_a_resumable_cursor() -> None:
     assert page["events"]
     assert page["next_after_id"] == page["events"][-1]["event_id"]
     assert page["has_more"] is True
+
+
+def test_d6_events_v2_budgets_diagnostics_before_events_and_keeps_cursor() -> None:
+    evidence = _evidence()
+    journal = evidence.node_observations
+    assert journal is not None
+    attempt = journal.attempts[0]
+    task_event = journal.events[1]
+    assert task_event.node_identity is not None
+    long_node = replace(task_event.node_identity, node_pointer="/" + ("p" * 1_200))
+    events = [journal.events[0]]
+    events.extend(
+        replace(
+            task_event,
+            event_id=index + 2,
+            sequence=index + 2,
+            node_identity=long_node,
+            task_ordinal=index + 1,
+        )
+        for index in range(100)
+    )
+    open_attempt = replace(attempt, state="open", last_sequence=101, event_count=101)
+    summary = replace(
+        journal.summary,
+        reason_codes=("marker_missing",),
+        observed_event_count=101,
+        accepted_event_count=101,
+        latest_event_id=101,
+        open_attempt_count=1,
+    )
+    evidence = replace(
+        evidence,
+        node_observations=replace(
+            journal,
+            summary=summary,
+            attempts=(open_attempt,),
+            events=tuple(events),
+        ),
+    )
+    page = project_d6_events_v2(
+        {"workflow_id": "workflow-root", "run_id": "run-root"},
+        evidence,
+        after_id=0,
+        limit=50,
+    )
+    diagnostics = [
+        {
+            "stage": "agent_response_validation",
+            "reason_code": "schema_mismatch",
+            "node_pointer": "/" + ("n" * 511),
+            "task_name": "task" + ("t" * 196),
+            "binding_name": "binding_" + ("b" * 56),
+            "instance_path": "/" + ("i" * 399),
+            "schema_path": "/" + ("s" * 399),
+            "extra_attributes": [f"x{index:02d}" + ("a" * 61) for index in range(32)],
+        }
+        for _ in range(20)
+    ]
+    cursor_before = page["next_after_id"]
+    event_count_before = len(page["events"])
+    page.update(
+        {
+            "diagnostic_coverage": "available",
+            "diagnostic_coverage_reason": None,
+            "diagnostics": list(diagnostics),
+            "diagnostics_truncated": False,
+        }
+    )
+
+    fitted = d6_execution_projection._fit_events(page, 0)
+    encoded = json.dumps(fitted, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    assert len(encoded) <= MAX_EVENT_RESPONSE_BYTES
+    assert fitted["diagnostics_truncated"] is True
+    assert fitted["diagnostic_coverage"] == "partial"
+    assert len(fitted["diagnostics"]) < len(diagnostics)
+    assert len(diagnostics) == 20
+    assert len(fitted["events"]) == event_count_before
+    assert fitted["next_after_id"] == cursor_before
+    assert fitted["has_more"] is True
+    assert fitted["truncated"] is True

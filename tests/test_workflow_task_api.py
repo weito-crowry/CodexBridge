@@ -80,6 +80,61 @@ def _transport(app):
     return httpx.ASGITransport(app=app, client=("127.0.0.1", 1234))
 
 
+def _near_cap_schema2_task_response(workflow_id: str) -> dict[str, object]:
+    nodes = [
+        {
+            "node_id": f"/do/{index}/" + ("x" * 860) + f"/{index}",
+            "operation": "set",
+            "parent_scope": "/do",
+            "order": index,
+            "state": "unknown",
+            "completion_observed": False,
+            "executions": [],
+        }
+        for index in range(250)
+    ]
+    return {
+        "schema_version": 2,
+        "workflow_id": workflow_id,
+        "run_id": "run-near-cap",
+        "snapshot_version": "sha256:" + ("a" * 64),
+        "workflow_status": "running",
+        "coverage": "partial",
+        "coverage_reason": "truncated",
+        "execution_coverage": "partial",
+        "execution_coverage_reason": "truncated",
+        "latest_event_id": 0,
+        "truncated": False,
+        "nodes": nodes,
+        "edges": [],
+        "counts": {"nodes": len(nodes), "edges": 0, "executions": 0},
+        "execution_scopes": [],
+        "attempts": [],
+        "node_executions": [],
+        "agent_invocations": [],
+        "checkpoint_operations": [],
+        "diagnostic_coverage": "available",
+        "diagnostic_coverage_reason": "observed",
+        "diagnostics": [
+            {
+                "stage": "binding_evaluation",
+                "reason_code": "binding_evaluation_failed",
+                "node_pointer": "/do/0/失敗",
+            }
+        ],
+        "diagnostics_truncated": False,
+        "record_counts": {
+            "execution_scopes": {"total": 0, "returned": 0, "truncated": False},
+            "attempts": {"total": 0, "returned": 0, "truncated": False},
+            "node_executions": {"total": 0, "returned": 0, "truncated": False},
+            "agent_invocations": {"total": 0, "returned": 0, "truncated": False},
+            "checkpoint_operations": {"total": 0, "returned": 0, "truncated": False},
+            "nodes": {"total": len(nodes), "returned": len(nodes), "truncated": False},
+            "edges": {"total": 0, "returned": 0, "truncated": False},
+        },
+    }
+
+
 @pytest.mark.asyncio
 async def test_task_http_routes_read_projection_and_events_with_control_auth(
     tmp_path: Path,
@@ -141,6 +196,35 @@ async def test_task_http_routes_read_projection_and_events_with_control_auth(
     assert bad_host.status_code == 400
     assert invalid_id.status_code == 400
     assert missing_id.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_task_http_schema2_near_byte_cap_preserves_utf8_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, service = _app(tmp_path)
+    workflow_id = "00000000-0000-4000-8000-000000000276"
+    payload = _near_cap_schema2_task_response(workflow_id)
+    expected_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    async def get_tasks(requested_workflow_id: str, *, projection_version: int = 1):
+        assert requested_workflow_id == workflow_id
+        assert projection_version == 2
+        return payload
+
+    monkeypatch.setattr(service, "get_workflow_tasks", get_tasks)
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        response = await client.get(
+            f"{_PATH}/{workflow_id}/tasks?projection_version=2",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == payload
+    assert 240 * 1024 < len(expected_bytes) <= 256 * 1024
+    assert len(response.content) == len(expected_bytes)
+    assert len(response.content) <= 256 * 1024
 
 
 @pytest.mark.asyncio
