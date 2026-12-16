@@ -4,7 +4,7 @@ from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QResizeEvent
+from PySide6.QtGui import QPainter, QPaintEvent, QPalette, QResizeEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QGridLayout,
@@ -34,6 +34,40 @@ DEFAULT_NAVIGATION_WIDTH = 330
 MIN_NAVIGATION_WIDTH = 180
 MIN_WORKSPACE_WIDTH = 220
 MAX_NAVIGATION_WIDTH = 560
+
+
+class _OneLineElidedLabel(QLabel):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWordWrap(False)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        text = self.text()
+        if not text:
+            return
+        rect = self.contentsRect()
+        flags = int(self.alignment()) | int(Qt.TextFlag.TextSingleLine)
+        displayed_text = self.fontMetrics().elidedText(
+            text,
+            Qt.TextElideMode.ElideRight,
+            max(0, rect.width()),
+            Qt.TextFlag.TextSingleLine,
+        )
+        painter = QPainter(self)
+        painter.setFont(self.font())
+        self.style().drawItemText(
+            painter,
+            rect,
+            flags,
+            self.palette(),
+            self.isEnabled(),
+            displayed_text,
+            QPalette.ColorRole.WindowText,
+        )
 
 
 class V2Header(QWidget):
@@ -457,10 +491,6 @@ class ThreadNavigationPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
-        self.load_status_label = QLabel(self)
-        self.load_status_label.setWordWrap(True)
-        self.load_status_label.hide()
-        layout.addWidget(self.load_status_label)
         self.thread_pane = ThreadListPane(
             self,
             allow_thread_modification=True,
@@ -539,11 +569,33 @@ class ConsoleV2Shell(QWidget):
         self.navigation_splitter.splitterMoved.connect(self.remember_navigation_width)
         layout.addWidget(self.navigation_splitter, 1)
 
-        self.bottom_status_label = QLabel("", self)
+        self.status_footer = QWidget(self)
+        self.status_footer.setObjectName("v2StatusFooter")
+        footer_layout = QHBoxLayout(self.status_footer)
+        footer_layout.setContentsMargins(0, 0, 0, 0)
+        footer_layout.setSpacing(8)
+
+        self.bottom_status_label = QLabel("", self.status_footer)
         self.bottom_status_label.setObjectName("v2RuntimeDetail")
         self.bottom_status_label.setMargin(0)
         self.bottom_status_label.setMinimumHeight(0)
-        layout.addWidget(self.bottom_status_label)
+        self.bottom_status_label.setWordWrap(False)
+        self.bottom_status_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Fixed,
+        )
+
+        self.thread_load_status_label = _OneLineElidedLabel(self.status_footer)
+        self.thread_load_status_label.setObjectName("v2ThreadListLoadStatus")
+        self.thread_load_status_label.setAccessibleName(tr("Threads"))
+        status_size_policy = self.thread_load_status_label.sizePolicy()
+        status_size_policy.setRetainSizeWhenHidden(True)
+        self.thread_load_status_label.setSizePolicy(status_size_policy)
+        self.thread_load_status_label.hide()
+
+        footer_layout.addWidget(self.bottom_status_label, 2)
+        footer_layout.addWidget(self.thread_load_status_label, 1)
+        layout.addWidget(self.status_footer)
 
         self.header.mode_selected.connect(self.select_page)
         self.header.navigation_toggled.connect(self.set_navigation_open)
