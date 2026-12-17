@@ -33,8 +33,8 @@ _BRIDGE_STATES = frozenset(
 )
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,99}$")
 MAX_JOBS_PER_WORKFLOW = 16
-_OBSERVATION_RECHECK_LIMIT = 2
-_OBSERVATION_RECHECK_DELAY_SECONDS = 0.2
+_OBSERVATION_RECHECK_TIMEOUT_SECONDS = 2.0
+_OBSERVATION_RECHECK_INTERVAL_SECONDS = 0.1
 _JOB_COLUMNS = (
     "job_id",
     "request_key",
@@ -997,8 +997,10 @@ class CodexJobAdapter:
                 job_id, "accepted job has no complete thread and turn identity"
             )
             return self.get_job_status(job_id=job_id)
-        rechecks = 0
+        recheck_deadline: float | None = None
         while True:
+            if recheck_deadline is not None and time.monotonic() >= recheck_deadline:
+                break
             try:
                 observation = client.observe_thread(job["thread_id"], job["turn_id"])
             except CodexHTTPError:
@@ -1016,15 +1018,30 @@ class CodexJobAdapter:
                 ("in_progress", "completed"),
                 ("completed", "in_progress"),
             }
-            if not transient_mismatch or rechecks >= _OBSERVATION_RECHECK_LIMIT:
+            if not transient_mismatch:
                 break
-            rechecks += 1
-            time.sleep(_OBSERVATION_RECHECK_DELAY_SECONDS)
+            if recheck_deadline is None:
+                recheck_deadline = time.monotonic() + _OBSERVATION_RECHECK_TIMEOUT_SECONDS
+            remaining = recheck_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(_OBSERVATION_RECHECK_INTERVAL_SECONDS, remaining))
 
         if status_state in {"not_loaded", "unknown"}:
             remote_state = turn_state if turn_state in _BRIDGE_STATES else status_state
-        elif turn_state in _BRIDGE_STATES and turn_state != status_state:
-            self.mark_reconciliation(job_id, "status and exact turn history disagree")
+        elif (
+            isinstance(turn_state, str)
+            and turn_state in _BRIDGE_STATES
+            and turn_state != status_state
+        ):
+            details = {"turn_state": turn_state}
+            if isinstance(status_state, str) and status_state in _BRIDGE_STATES:
+                details["status_state"] = status_state
+            self.mark_reconciliation(
+                job_id,
+                "status and exact turn history disagree",
+                details=details,
+            )
             return self.get_job_status(job_id=job_id)
         else:
             remote_state = status_state
