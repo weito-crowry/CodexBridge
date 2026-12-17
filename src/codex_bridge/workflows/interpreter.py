@@ -2353,6 +2353,7 @@ class Interpreter:
         _d6_agent_action_handler: D6AgentActionHandler | None = None,
         _d6_git_action_handler: D6GitActionHandler | None = None,
         _allow_d6_calls: bool = False,
+        _persisted_operation_failure_observation_enabled: bool = False,
         _d6_observation_enabled: bool = False,
     ) -> None:
         strict_contract = (
@@ -2504,6 +2505,9 @@ class Interpreter:
         self._d6_pure_action_handler = _d6_pure_action_handler
         self._d6_agent_action_handler = _d6_agent_action_handler
         self._d6_git_action_handler = _d6_git_action_handler
+        self._persisted_operation_failure_observation_enabled = (
+            _persisted_operation_failure_observation_enabled is True
+        )
         self._d6_observation_enabled = _d6_observation_enabled is True
         self._d5_loops = (
             {loop.node_pointer: loop for loop in _structured_loop_plan.loops}
@@ -2701,7 +2705,13 @@ class Interpreter:
                 failed_ordinal: int = task_ordinal,
             ) -> None:
                 nonlocal task_failure_emitted
-                if task_failure_emitted or not (self._d6_observation_enabled or legacy):
+                persisted_operation_failure = (
+                    self._persisted_operation_failure_observation_enabled
+                    and failure_phase == "operation"
+                )
+                if task_failure_emitted or not (
+                    self._d6_observation_enabled or legacy or persisted_operation_failure
+                ):
                     return
                 self._observe(
                     _InterpreterEvent(

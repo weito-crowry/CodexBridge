@@ -515,6 +515,10 @@ def project_workflow_tasks(
             "evidence_sources": sorted(set(evidence_sources)),
             "evidence_conflict": bool(conflict),
         }
+        if len(failures) == 1:
+            failure_phase = failures[0].metadata.get("failure_phase")
+            if failure_phase in _FAILURE_PHASES:
+                public_execution["failure_phase"] = failure_phase
         if matched_job is not None:
             public_execution["job_id"] = matched_job.job_id
             if matched_job.thread_id is not None:

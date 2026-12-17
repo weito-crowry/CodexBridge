@@ -1082,6 +1082,7 @@ def execute_ows_workflow(
             codex_job_live=codex_job_live,
             max_live_codex_jobs=max_live_codex_jobs,
             observer=None if node_event_writer is None else node_event_writer.observe,
+            _persisted_operation_failure_observation_enabled=node_event_writer is not None,
         )
         result = interpreter.run(input_data)
         if node_event_writer is not None:

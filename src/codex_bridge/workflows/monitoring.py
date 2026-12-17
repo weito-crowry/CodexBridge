@@ -11,6 +11,7 @@ WORKFLOW_THREAD_PREFIX = "codexbridge-workflow-run:v1:"
 WORKFLOW_TURN_PREFIX = "codexbridge-workflow-turn:v1:"
 _MAX_PROJECTED_ROWS = 20
 _MAX_FAILURE_ROWS = 5
+_FAILURE_PHASES = frozenset({"input", "operation", "output", "export"})
 _BUSINESS_STATUSES = frozenset(
     {
         "ACCEPTED",
@@ -615,6 +616,30 @@ def _child_runs(snapshot: WorkflowSnapshot, tasks: Mapping[str, Any]) -> list[di
 
 def _recent_failures(tasks: Mapping[str, Any]) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
+    seen: set[tuple[str, ...]] = set()
+
+    def add_candidate(candidate: dict[str, Any], identity: object) -> None:
+        keys: list[tuple[str, ...]] = []
+        execution_id = _safe_identifier(identity)
+        if execution_id is not None:
+            keys.append(("execution", execution_id))
+        node_pointer = _safe_text(candidate.get("node_pointer"), 512)
+        occurred_at = _safe_text(candidate.get("occurred_at"), 128)
+        phase = candidate.get("failure_phase")
+        if node_pointer is not None:
+            keys.append(
+                (
+                    "observation",
+                    node_pointer,
+                    phase if isinstance(phase, str) else "",
+                    occurred_at or "",
+                )
+            )
+        if any(key in seen for key in keys):
+            return
+        seen.update(keys)
+        candidates.append(candidate)
+
     diagnostics = tasks.get("diagnostics")
     if isinstance(diagnostics, list):
         for item in diagnostics:
@@ -631,7 +656,10 @@ def _recent_failures(tasks: Mapping[str, Any]) -> list[dict[str, Any]]:
                 value = _safe_text(item.get(field), 512 if field == "node_pointer" else 128)
                 if value is not None:
                     candidate[field] = value
-            candidates.append(candidate)
+            phase = item.get("failure_phase")
+            if isinstance(phase, str) and phase in _FAILURE_PHASES:
+                candidate["failure_phase"] = phase
+            add_candidate(candidate, item.get("execution_id"))
     node_executions = tasks.get("node_executions")
     if isinstance(node_executions, list):
         for item in node_executions:
@@ -644,7 +672,33 @@ def _recent_failures(tasks: Mapping[str, Any]) -> list[dict[str, Any]]:
                 candidate["node_pointer"] = pointer
             if occurred_at is not None:
                 candidate["occurred_at"] = occurred_at
-            candidates.append(candidate)
+            phase = item.get("failure_phase")
+            if isinstance(phase, str) and phase in _FAILURE_PHASES:
+                candidate["failure_phase"] = phase
+            add_candidate(candidate, item.get("execution_id"))
+    nodes = tasks.get("nodes")
+    if tasks.get("schema_version") != 2 and isinstance(nodes, list):
+        for node in nodes:
+            if not isinstance(node, Mapping):
+                continue
+            node_pointer = _safe_text(node.get("node_id"), 512)
+            executions = node.get("executions")
+            if node_pointer is None or not isinstance(executions, list):
+                continue
+            for item in executions:
+                if not isinstance(item, Mapping) or item.get("state") != "failed":
+                    continue
+                candidate = {"reason_code": "node_failed"}
+                pointer = _safe_text(item.get("node_pointer") or node_pointer, 512)
+                occurred_at = _safe_text(item.get("completed_at"), 128)
+                if pointer is not None:
+                    candidate["node_pointer"] = pointer
+                if occurred_at is not None:
+                    candidate["occurred_at"] = occurred_at
+                phase = item.get("failure_phase")
+                if isinstance(phase, str) and phase in _FAILURE_PHASES:
+                    candidate["failure_phase"] = phase
+                add_candidate(candidate, item.get("execution_id"))
     candidates.sort(key=lambda item: str(item.get("occurred_at") or ""), reverse=True)
     return candidates[:_MAX_FAILURE_ROWS]
 
