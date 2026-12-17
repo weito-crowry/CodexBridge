@@ -428,7 +428,7 @@ def _install_observation_clock(
 
     def sleep(delay: float) -> None:
         waits.append(delay)
-        elapsed[0] += delay
+        elapsed[0] = round(elapsed[0] + delay, 10)
 
     monkeypatch.setattr(time, "monotonic", lambda: elapsed[0])
     monkeypatch.setattr(time, "sleep", sleep)
@@ -436,14 +436,32 @@ def _install_observation_clock(
 
 
 @pytest.mark.parametrize(
-    ("first_status", "first_turn"),
-    [("in_progress", "completed"), ("completed", "in_progress")],
+    (
+        "first_status",
+        "first_turn",
+        "settled_status",
+        "settled_turn",
+        "expected_status",
+        "expected_remote_state",
+    ),
+    [
+        ("in_progress", "interrupted", "in_progress", "in_progress", "RUNNING", "in_progress"),
+        ("interrupted", "in_progress", "in_progress", "in_progress", "RUNNING", "in_progress"),
+        ("in_progress", "interrupted", "completed", "completed", "SUCCEEDED", "completed"),
+        ("interrupted", "in_progress", "completed", "completed", "SUCCEEDED", "completed"),
+        ("in_progress", "failed", "failed", "failed", "FAILED", "failed"),
+        ("failed", "in_progress", "failed", "failed", "FAILED", "failed"),
+    ],
 )
-def test_observe_job_rechecks_only_transient_status_turn_mismatches(
+def test_observe_job_rechecks_known_active_terminal_mismatches_until_state_agrees(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     first_status: str,
     first_turn: str,
+    settled_status: str,
+    settled_turn: str,
+    expected_status: str,
+    expected_remote_state: str,
 ) -> None:
     adapter, job_id = _accepted_job_for_observation(tmp_path)
     mismatch = _thread_observation(first_status, first_turn)
@@ -451,21 +469,20 @@ def test_observe_job_rechecks_only_transient_status_turn_mismatches(
         mismatch,
         mismatch,
         mismatch,
-        mismatch,
-        mismatch,
-        _thread_observation("completed", "completed"),
+        _thread_observation(settled_status, settled_turn),
     ]
     client = _ObservationClient(observations)
     elapsed, waits = _install_observation_clock(monkeypatch)
 
     observed = adapter.observe_job(job_id, client)  # type: ignore[arg-type]
 
-    assert observed["status"] == "SUCCEEDED"
-    assert observed["state"] == "SUCCEEDED"
-    assert observed["receipt"] == {"result": {"final_text": "settled result"}}
-    assert client.observe_calls == [(_OBSERVED_THREAD_ID, _OBSERVED_TURN_ID)] * 6
-    assert waits == [0.1] * 5
-    assert elapsed == [0.5]
+    assert observed["status"] == expected_status
+    assert observed["remote_state"] == expected_remote_state
+    assert client.observe_calls == [(_OBSERVED_THREAD_ID, _OBSERVED_TURN_ID)] * 4
+    assert waits == [0.1] * 3
+    assert elapsed == pytest.approx([0.3])
+    if expected_status == "SUCCEEDED":
+        assert observed["receipt"] == {"result": {"final_text": "settled result"}}
     assert client.post_calls == 0
 
 
@@ -475,7 +492,7 @@ def test_observe_job_keeps_reconciliation_when_transient_mismatch_persists(
 ) -> None:
     adapter, job_id = _accepted_job_for_observation(tmp_path)
     mismatch = _thread_observation("in_progress", "completed")
-    client = _ObservationClient([mismatch] * 20)
+    client = _ObservationClient([mismatch] * 50)
     elapsed, waits = _install_observation_clock(monkeypatch)
 
     observed = adapter.observe_job(job_id, client)  # type: ignore[arg-type]
@@ -487,9 +504,37 @@ def test_observe_job_keeps_reconciliation_when_transient_mismatch_persists(
         "status_state": "in_progress",
         "turn_state": "completed",
     }
-    assert client.observe_calls == [(_OBSERVED_THREAD_ID, _OBSERVED_TURN_ID)] * 20
-    assert waits == pytest.approx([0.1] * 20)
-    assert elapsed == pytest.approx([2.0])
+    assert client.observe_calls == [(_OBSERVED_THREAD_ID, _OBSERVED_TURN_ID)] * 50
+    assert waits == pytest.approx([0.1] * 50)
+    assert elapsed == pytest.approx([5.0])
+    assert client.post_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("status_state", "turn_state", "expected_status"),
+    [
+        ("in_progress", "unknown", "NEEDS_RECONCILIATION"),
+        ("unknown", "in_progress", "RUNNING"),
+        ("completed", "failed", "NEEDS_RECONCILIATION"),
+    ],
+)
+def test_observe_job_does_not_recheck_unknown_or_terminal_terminal_disagreements(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_state: str,
+    turn_state: str,
+    expected_status: str,
+) -> None:
+    adapter, job_id = _accepted_job_for_observation(tmp_path)
+    client = _ObservationClient([_thread_observation(status_state, turn_state)])
+    waits: list[float] = []
+    monkeypatch.setattr(time, "sleep", waits.append)
+
+    observed = adapter.observe_job(job_id, client)  # type: ignore[arg-type]
+
+    assert observed["status"] == expected_status
+    assert len(client.observe_calls) == 1
+    assert waits == []
     assert client.post_calls == 0
 
 
