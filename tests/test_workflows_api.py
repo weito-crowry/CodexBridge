@@ -13,6 +13,7 @@ import pytest
 from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
 from codex_bridge.ui_api import create_ui_app
+from codex_bridge.workflows.api import _snapshot_json
 from codex_bridge.workflows.interpreter import SAFE_CODEX_JOB_PROMPT
 from codex_bridge.workflows.service import (
     WorkflowResultSnapshot,
@@ -23,6 +24,21 @@ from codex_bridge.workflows.service import (
 
 _TOKEN = "phase5c-test-bearer-token"
 _PATH = "/ui-api/control/workflows"
+
+
+def test_workflow_detail_projection_includes_validated_business_status() -> None:
+    snapshot = WorkflowSnapshot(
+        workflow_id=str(uuid.uuid4()),
+        run_id=f"run-{uuid.uuid4().hex}",
+        status="succeeded",
+        created_at="created",
+        updated_at="updated",
+        worker_state="completed",
+        terminal=True,
+        business_status="BLOCKED",
+    )
+
+    assert _snapshot_json(snapshot).get("business_status") == "BLOCKED"
 
 
 class FakeBridge:

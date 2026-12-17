@@ -660,6 +660,7 @@ def _snapshot_json(snapshot: WorkflowSnapshot) -> dict[str, object]:
         "workflow_id": snapshot.workflow_id,
         "run_id": snapshot.run_id,
         "status": snapshot.status,
+        "business_status": snapshot.business_status,
         "created_at": snapshot.created_at,
         "updated_at": snapshot.updated_at,
         "worker_state": snapshot.worker_state,

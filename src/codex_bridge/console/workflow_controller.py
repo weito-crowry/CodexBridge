@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol
 
 from PySide6.QtCore import QObject, QTimer
@@ -16,8 +16,10 @@ WorkflowScalar = str | int | float | bool | None
 @dataclass(frozen=True, slots=True)
 class WorkflowRunSummary:
     workflow_id: str
+    run_id: WorkflowScalar = None
     status: WorkflowScalar = None
-    status_verified: WorkflowScalar = None
+    business_status: WorkflowScalar = None
+    status_verified: bool = False
     created_at: WorkflowScalar = None
     updated_at: WorkflowScalar = None
 
@@ -28,8 +30,10 @@ class WorkflowRunSummary:
             raise ValueError("workflow summary is missing its identity")
         return cls(
             workflow_id=workflow_id,
+            run_id=_snapshot_scalar(payload.get("run_id")),
             status=_snapshot_scalar(payload.get("status")),
-            status_verified=_snapshot_scalar(payload.get("status_verified")),
+            business_status=_snapshot_scalar(payload.get("business_status")),
+            status_verified=payload.get("status_verified") is not False,
             created_at=_snapshot_scalar(payload.get("created_at")),
             updated_at=_snapshot_scalar(payload.get("updated_at")),
         )
@@ -37,7 +41,9 @@ class WorkflowRunSummary:
     def view_mapping(self) -> Mapping[str, object]:
         return {
             "workflow_id": self.workflow_id,
+            "run_id": self.run_id,
             "status": self.status,
+            "business_status": self.business_status,
             "status_verified": self.status_verified,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -77,6 +83,7 @@ class WorkflowDetailSnapshot:
     workflow_id: str
     run_id: WorkflowScalar = None
     status: WorkflowScalar = None
+    business_status: WorkflowScalar = None
     created_at: WorkflowScalar = None
     updated_at: WorkflowScalar = None
     job_id: WorkflowScalar = None
@@ -106,6 +113,7 @@ class WorkflowDetailSnapshot:
             workflow_id=workflow_id,
             run_id=_snapshot_scalar(payload.get("run_id")),
             status=_snapshot_scalar(payload.get("status")),
+            business_status=_snapshot_scalar(payload.get("business_status")),
             created_at=_snapshot_scalar(payload.get("created_at")),
             updated_at=_snapshot_scalar(payload.get("updated_at")),
             job_id=_snapshot_scalar(payload.get("job_id")),
@@ -121,6 +129,7 @@ class WorkflowDetailSnapshot:
             "workflow_id": self.workflow_id,
             "run_id": self.run_id,
             "status": self.status,
+            "business_status": self.business_status,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "job_id": self.job_id,
@@ -1133,6 +1142,7 @@ class WorkflowManagementController(QObject):
             self._set_list_status("failed", message=message)
             self._set_message(message)
             return
+        previous_rows = {row.workflow_id: row for row in self._workflows}
         rows: list[WorkflowRunSummary] = []
         seen_ids: set[str] = set()
         for row in rows_value[:50]:
@@ -1142,7 +1152,26 @@ class WorkflowManagementController(QObject):
             if not isinstance(workflow_id, str) or workflow_id in seen_ids:
                 continue
             seen_ids.add(workflow_id)
-            rows.append(WorkflowRunSummary.from_payload(row))
+            summary = WorkflowRunSummary.from_payload(row)
+            previous = previous_rows.get(summary.workflow_id)
+            if (
+                summary.status_verified is False
+                and previous is not None
+                and previous.status_verified
+                and isinstance(summary.run_id, str)
+                and summary.run_id == previous.run_id
+                and isinstance(summary.created_at, str)
+                and summary.created_at == previous.created_at
+                and isinstance(summary.updated_at, str)
+                and summary.updated_at == previous.updated_at
+            ):
+                summary = replace(
+                    summary,
+                    status=previous.status,
+                    business_status=previous.business_status,
+                    status_verified=True,
+                )
+            rows.append(summary)
         frozen_rows = tuple(rows)
         self._workflows = frozen_rows
         self._list_loaded = True
@@ -1208,6 +1237,7 @@ class WorkflowManagementController(QObject):
         ):
             self._reset_graph_state(clear_widget=True)
         self._detail = detail
+        self._share_detail_status_with_list(detail)
         self._view.set_detail(detail)
         self._set_read_feedback("detail", "success")
         status = detail.status
@@ -1219,6 +1249,29 @@ class WorkflowManagementController(QObject):
             self._request_result(request.workflow_id or "")
         if self._inflight is None and request.workflow_id is not None:
             self._request_graph_tasks()
+
+    def _share_detail_status_with_list(self, detail: WorkflowDetailSnapshot) -> None:
+        if not isinstance(detail.run_id, str):
+            return
+        for index, row in enumerate(self._workflows):
+            if row.workflow_id != detail.workflow_id or row.run_id != detail.run_id:
+                continue
+            updated = replace(
+                row,
+                status=detail.status,
+                business_status=detail.business_status,
+                status_verified=True,
+            )
+            if updated == row:
+                return
+            workflows = list(self._workflows)
+            workflows[index] = updated
+            self._workflows = tuple(workflows)
+            self._view.set_workflows(
+                tuple(summary.view_mapping() for summary in self._workflows),
+                selected_workflow_id=self._selected_workflow_id,
+            )
+            return
 
     def _apply_workflow_result(
         self,
