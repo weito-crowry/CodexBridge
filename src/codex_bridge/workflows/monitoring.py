@@ -149,8 +149,15 @@ async def build_workflow_status(
     ):
         try:
             result_snapshot = await service.get_result(workflow_id)
-            if result_snapshot.workflow.run_id == current.run_id:
-                business_status = _business_status(result_snapshot.result)
+            if (
+                result_snapshot.workflow.workflow_id == current.workflow_id
+                and result_snapshot.workflow.run_id == current.run_id
+            ):
+                business_status = _business_status(
+                    result_snapshot.result,
+                    workflow_id=current.workflow_id,
+                    run_id=current.run_id,
+                )
         except Exception:
             business_status = None
 
@@ -703,7 +710,20 @@ def _recent_failures(tasks: Mapping[str, Any]) -> list[dict[str, Any]]:
     return candidates[:_MAX_FAILURE_ROWS]
 
 
-def _business_status(result: object) -> str | None:
+def _business_status(
+    result: object,
+    *,
+    workflow_id: str | None = None,
+    run_id: str | None = None,
+) -> str | None:
+    if not isinstance(result, Mapping):
+        return None
+    if "result" in result:
+        if workflow_id is None or result.get("workflow_id") != workflow_id:
+            return None
+        if "run_id" in result and result.get("run_id") != run_id:
+            return None
+        result = result.get("result")
     if not isinstance(result, Mapping):
         return None
     for key in ("business_status", "verdict", "status", "outcome"):

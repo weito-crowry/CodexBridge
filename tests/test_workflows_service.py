@@ -12,6 +12,7 @@ import pytest
 
 from codex_bridge.workflows.codex_job_adapter import CodexJobAdapter
 from codex_bridge.workflows.interpreter import SAFE_CODEX_JOB_PROMPT
+from codex_bridge.workflows.monitoring import build_workflow_status, workflow_status_to_codex
 from codex_bridge.workflows.service import (
     WorkflowConcurrencyConflict,
     WorkflowReconciliationRequired,
@@ -1077,6 +1078,87 @@ async def test_status_and_result_use_read_only_sqlite_and_verify_saved_result(
     assert status.terminal is True
     assert saved.result == result_body
     assert listed[0].workflow_id == accepted.workflow_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "inner_business_status",
+        "identity_case",
+        "expected_lifecycle_status",
+        "expected_business_status",
+        "expected_state",
+    ),
+    [
+        ("BLOCKED", "valid", "succeeded", "BLOCKED", "failed"),
+        ("READY_FOR_REVIEW", "valid", "succeeded", "READY_FOR_REVIEW", "completed"),
+        ("BLOCKED", "missing_workflow_id", "unknown", None, "unknown"),
+        ("BLOCKED", "mismatched_workflow_id", "unknown", None, "unknown"),
+        ("BLOCKED", "mismatched_run_id", "succeeded", None, "completed"),
+        ("BLOCKED", "missing_run_id_value", "succeeded", None, "completed"),
+        ("UNRECOGNIZED_VALUE", "valid", "succeeded", None, "completed"),
+    ],
+)
+async def test_combined_monitoring_uses_only_verified_inner_business_status(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+    inner_business_status: str,
+    identity_case: str,
+    expected_lifecycle_status: str,
+    expected_business_status: str | None,
+    expected_state: str,
+) -> None:
+    service, manager, workspace = service_fixture
+    accepted = await service.start_workflow(
+        client_request_id=f"issue283-{inner_business_status.lower()}-{identity_case}",
+        workflow_yaml=_workflow_yaml(),
+        input_data={},
+        workspace_root=str(workspace),
+    )
+    run_dir = manager.start_calls[0][0]
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    (run_dir / "worker-entry-status.json").write_text(
+        json.dumps({"state": "completed", "exit_code": 0, "error_code": None}),
+        encoding="utf-8",
+    )
+    with sqlite3.connect(run_dir / "dbos.sqlite") as connection:
+        connection.execute(
+            "CREATE TABLE workflow_status (workflow_uuid TEXT PRIMARY KEY, status TEXT NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO workflow_status VALUES (?, 'SUCCESS')", (accepted.workflow_id,)
+        )
+    result_envelope = {
+        "workflow_id": accepted.workflow_id,
+        "status": "succeeded",
+        "result": {"business_status": inner_business_status},
+        "definition_sha256": manifest["definition_sha256"],
+        "input_sha256": manifest["input_sha256"],
+    }
+    if identity_case == "missing_workflow_id":
+        result_envelope.pop("workflow_id")
+    elif identity_case == "mismatched_workflow_id":
+        result_envelope["workflow_id"] = "00000000-0000-0000-0000-000000000000"
+    elif identity_case == "mismatched_run_id":
+        result_envelope["run_id"] = "run-from-another-execution"
+    elif identity_case == "missing_run_id_value":
+        result_envelope["run_id"] = None
+    (run_dir / "result.json").write_text(json.dumps(result_envelope), encoding="utf-8")
+
+    snapshot, tasks = await service.get_workflow_monitoring_snapshot(accepted.workflow_id)
+    status = await build_workflow_status(
+        service,
+        accepted.workflow_id,
+        snapshot=snapshot,
+        tasks=tasks,
+    )
+    codex_status = workflow_status_to_codex(status)
+
+    assert snapshot.status == expected_lifecycle_status
+    assert status["lifecycle_status"] == snapshot.status
+    assert status["business_status"] == expected_business_status
+    assert status["status"] == expected_state
+    assert codex_status["state"] == expected_state
+    assert codex_status["current_execution"]["state"] == expected_state
 
 
 @pytest.mark.asyncio
