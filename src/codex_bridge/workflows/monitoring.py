@@ -693,7 +693,13 @@ def _recent_failures(tasks: Mapping[str, Any]) -> list[dict[str, Any]]:
             if node_pointer is None or not isinstance(executions, list):
                 continue
             for item in executions:
-                if not isinstance(item, Mapping) or item.get("state") != "failed":
+                if not isinstance(item, Mapping):
+                    continue
+                phase = item.get("failure_phase")
+                explicit_failure = isinstance(phase, str) and phase in _FAILURE_PHASES
+                if item.get("state") != "failed" and not (
+                    item.get("state") == "needs_reconciliation" and explicit_failure
+                ):
                     continue
                 candidate = {"reason_code": "node_failed"}
                 pointer = _safe_text(item.get("node_pointer") or node_pointer, 512)
@@ -702,7 +708,6 @@ def _recent_failures(tasks: Mapping[str, Any]) -> list[dict[str, Any]]:
                     candidate["node_pointer"] = pointer
                 if occurred_at is not None:
                     candidate["occurred_at"] = occurred_at
-                phase = item.get("failure_phase")
                 if isinstance(phase, str) and phase in _FAILURE_PHASES:
                     candidate["failure_phase"] = phase
                 add_candidate(candidate, item.get("execution_id"))
