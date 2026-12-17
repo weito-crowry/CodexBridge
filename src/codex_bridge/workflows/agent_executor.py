@@ -6,7 +6,7 @@ import hashlib
 import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 from dbos import DBOS
@@ -21,6 +21,7 @@ from .agent_contracts import (
     PreparedProviderRequest,
     ProviderProtocol,
     TargetContext,
+    diagnose_agent_response,
     result_from_dispatch_receipt,
     result_from_observation,
 )
@@ -74,6 +75,7 @@ class AgentInvocationExecutor:
         durable_sleep: Callable[[float], None] | None = None,
         poll_interval_seconds: float = 5.0,
         fault_injector: Callable[[str], None] | None = None,
+        diagnostic_sink: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> None:
         if type(ledger) is not AgentInvocationLedger:
             raise AgentLedgerIntegrityError("Agent invocation ledger is invalid")
@@ -92,6 +94,7 @@ class AgentInvocationExecutor:
         self._durable_sleep = durable_sleep
         self._poll_interval_seconds = float(poll_interval_seconds)
         self._fault_injector = fault_injector
+        self._diagnostic_sink = diagnostic_sink
 
     def execute(
         self,
@@ -265,6 +268,14 @@ class AgentInvocationExecutor:
                         "request_too_large",
                     }:
                         code = "preflight_failed"
+                    self._notify_diagnostic(
+                        {
+                            "stage": "http_preflight",
+                            "reason_code": code,
+                            "source": "agent_preflight",
+                            "attempt_id": current.invocation_id,
+                        }
+                    )
                     self._save_preflight_failure(current, code)
                     return self._dispatch_metadata(self._ledger.get_invocation(invocation_id))
 
@@ -395,6 +406,12 @@ class AgentInvocationExecutor:
                     result = result_from_observation(invocation_id, request_model, observation)
                     if result.status not in _RESULT_TERMINAL:
                         result = _unknown_result(invocation_id, request_model, latest_owned.handle)
+                    self._record_response_diagnostic(
+                        request_model,
+                        observation,
+                        result,
+                        invocation_id,
+                    )
                     saved = self._ledger.save_result(invocation_id, result)
                     self._inject_fault("after_result_before_poll_checkpoint")
                     latest = saved
@@ -549,6 +566,12 @@ class AgentInvocationExecutor:
                         latest.operation == "observe" and result.status == "RUNNING"
                     ):
                         result = _unknown_result(record.invocation_id, request, handle)
+                    self._record_response_diagnostic(
+                        request,
+                        observation,
+                        result,
+                        record.invocation_id,
+                    )
                     latest = self._ledger.save_result(record.invocation_id, result)
                     self._inject_fault("after_result_before_poll_checkpoint")
 
@@ -809,6 +832,49 @@ class AgentInvocationExecutor:
             error=AgentError(code),
         )
         self._ledger.save_result(record.invocation_id, result)
+
+    def _record_response_diagnostic(
+        self,
+        request: AgentRequest,
+        observation: Observation,
+        result: AgentResult,
+        invocation_id: str,
+    ) -> None:
+        if (
+            self._diagnostic_sink is None
+            or result.error is None
+            or result.error.get("code") not in {"output_invalid", "output_too_large"}
+            or observation.final_text is None
+        ):
+            return
+        diagnostic = diagnose_agent_response(
+            observation.final_text,
+            request.response,
+        )
+        if diagnostic is None:
+            return
+        diagnostic.update(
+            {
+                "source": "agent_response",
+                "attempt_id": invocation_id,
+            }
+        )
+        handle = observation.handle
+        if isinstance(handle, Mapping):
+            for source, target in (("thread_id", "agent_thread_id"), ("turn_id", "agent_turn_id")):
+                identifier = handle.get(source)
+                if type(identifier) is str:
+                    diagnostic[target] = identifier
+        self._notify_diagnostic(diagnostic)
+
+    def _notify_diagnostic(self, diagnostic: Mapping[str, Any]) -> None:
+        sink = self._diagnostic_sink
+        if sink is None:
+            return
+        try:
+            sink(diagnostic)
+        except Exception:
+            return
 
     def _save_timeout(
         self,

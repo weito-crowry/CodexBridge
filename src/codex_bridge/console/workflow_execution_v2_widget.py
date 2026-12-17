@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QListWidget,
+    QListWidgetItem,
     QPushButton,
     QSplitter,
     QTableWidget,
@@ -35,6 +36,7 @@ from .workflow_execution_projection import (
     ExecutionIdentity,
     ExecutionScope,
     NodeOccurrence,
+    WorkflowDiagnostic,
     WorkflowExecutionSnapshot,
     normalize_definition_graph,
     normalize_execution_events_page,
@@ -255,6 +257,12 @@ class WorkflowExecutionV2Widget(QWidget):
         self.evidence_list.setWordWrap(True)
         self.detail_tabs.addTab(self.evidence_list, tr("Agent and checkpoint evidence"))
 
+        self.diagnostics_list = QListWidget(self.detail_tabs)
+        self.diagnostics_list.setWordWrap(True)
+        self.diagnostics_list.itemClicked.connect(self._diagnostic_selected)
+        if self._v2_presentation:
+            self.detail_tabs.addTab(self.diagnostics_list, tr("Failure diagnostics"))
+
         events_page = QWidget(self.detail_tabs)
         events_layout = QVBoxLayout(events_page)
         event_controls = QHBoxLayout()
@@ -397,6 +405,7 @@ class WorkflowExecutionV2Widget(QWidget):
         self._render_occurrences()
         self._render_event_list()
         self._render_evidence()
+        self._render_diagnostics()
         return True
 
     def set_events(self, after_id: int, payload: object) -> ExecutionEventPage | None:
@@ -515,6 +524,7 @@ class WorkflowExecutionV2Widget(QWidget):
         self.scope_tree.clear()
         self.occurrence_table.setRowCount(0)
         self.evidence_list.clear()
+        self.diagnostics_list.clear()
         self.event_list.clear()
         self.graph_widget.clear_data()
         self.status_label.set_full_text(tr("Authoritative run status: unknown"))
@@ -649,6 +659,16 @@ class WorkflowExecutionV2Widget(QWidget):
         if self._older_event_count:
             flags.append(
                 tr("older events not cached: {count}").format(count=self._older_event_count)
+            )
+        if snapshot.diagnostic_coverage == "unavailable":
+            flags.append(
+                tr("Failure diagnostics unavailable: {reason}").format(
+                    reason=tr(snapshot.diagnostic_coverage_reason or "unknown")
+                )
+            )
+        elif snapshot.diagnostics:
+            flags.append(
+                tr("Failure diagnostics recorded: {count}").format(count=len(snapshot.diagnostics))
             )
         if self._event_cursor < self._event_latest:
             flags.append(
@@ -959,6 +979,11 @@ class WorkflowExecutionV2Widget(QWidget):
             self.set_error(tr("The pinned static graph could not be displayed."))
             return
         self._current_graph_identity = identity_key
+        if (
+            self._selected_node_pointer is not None
+            and self._selected_node_pointer in self.graph_widget.node_items
+        ):
+            self.graph_widget.select_node(self._selected_node_pointer)
         self.graph_widget.set_observation_states(self._observation_state_map())
         self.graph_widget.metadata_label.setText(graph_label)
         self.graph_widget.metadata_label.setVisible(not self.graph_widget._compact_view)
@@ -1043,6 +1068,11 @@ class WorkflowExecutionV2Widget(QWidget):
             "counts": {"nodes": len(nodes_by_pointer), "edges": 0, "executions": 0},
         }
         self.graph_widget.set_snapshot(self._workflow_id, adapter)
+        if (
+            self._selected_node_pointer is not None
+            and self._selected_node_pointer in self.graph_widget.node_items
+        ):
+            self.graph_widget.select_node(self._selected_node_pointer)
         self.graph_widget.set_observation_states(self._observation_state_map())
         self._current_graph_identity = (
             (definition_id, revision) if definition_id and revision else None
@@ -1230,6 +1260,110 @@ class WorkflowExecutionV2Widget(QWidget):
             self.evidence_list.addItem(
                 tr("No Agent or checkpoint evidence is recorded for this selection.")
             )
+
+    def _render_diagnostics(self) -> None:
+        self.diagnostics_list.clear()
+        snapshot = self._snapshot
+        if snapshot is None:
+            return
+        if snapshot.diagnostic_coverage == "unavailable":
+            self.diagnostics_list.addItem(
+                tr("Failure diagnostics unavailable: {reason}").format(
+                    reason=tr(snapshot.diagnostic_coverage_reason or "unknown")
+                )
+            )
+            return
+        for diagnostic in snapshot.diagnostics:
+            line = self._diagnostic_text(diagnostic)
+            self.diagnostics_list.addItem(line)
+            list_item = self.diagnostics_list.item(self.diagnostics_list.count() - 1)
+            list_item.setData(
+                Qt.ItemDataRole.UserRole,
+                (diagnostic.execution_id, diagnostic.node_pointer),
+            )
+            list_item.setToolTip(line)
+        if snapshot.diagnostics_truncated:
+            self.diagnostics_list.addItem(tr("Additional diagnostics were omitted."))
+        if self.diagnostics_list.count() == 0:
+            self.diagnostics_list.addItem(tr("No failure diagnostics are recorded."))
+
+    @staticmethod
+    def _diagnostic_text(diagnostic: WorkflowDiagnostic) -> str:
+        parts = [tr(diagnostic.stage), tr(diagnostic.reason_code)]
+        if diagnostic.task_name is not None:
+            parts.append(tr("task {name}").format(name=diagnostic.task_name))
+        if diagnostic.node_pointer is not None:
+            parts.append(diagnostic.node_pointer)
+        if diagnostic.iteration_vector is not None:
+            parts.append("[" + ", ".join(str(item) for item in diagnostic.iteration_vector) + "]")
+        if diagnostic.failure_phase is not None:
+            parts.append(tr("failure phase: {phase}").format(phase=tr(diagnostic.failure_phase)))
+        if diagnostic.binding_name is not None:
+            parts.append(tr("binding {name}").format(name=diagnostic.binding_name))
+        if diagnostic.validator_keyword is not None:
+            parts.append(tr("schema {keyword}").format(keyword=diagnostic.validator_keyword))
+        if diagnostic.schema_path:
+            parts.append(tr("schema path {path}").format(path=diagnostic.schema_path))
+        if diagnostic.missing_attributes:
+            parts.append(
+                tr("missing {names}").format(names=", ".join(diagnostic.missing_attributes))
+            )
+        if diagnostic.extra_attributes:
+            parts.append(tr("extra {names}").format(names=", ".join(diagnostic.extra_attributes)))
+        if diagnostic.expected_type is not None or diagnostic.actual_type is not None:
+            parts.append(
+                tr("expected {expected}; got {actual}").format(
+                    expected=tr(diagnostic.expected_type or "unknown"),
+                    actual=tr(diagnostic.actual_type or "unknown"),
+                )
+            )
+        if diagnostic.agent_thread_id is not None:
+            parts.append(tr("Agent thread {id}").format(id=diagnostic.agent_thread_id))
+        if diagnostic.agent_turn_id is not None:
+            parts.append(tr("turn {id}").format(id=diagnostic.agent_turn_id))
+        if diagnostic.occurred_at is not None:
+            parts.append(diagnostic.occurred_at)
+        return " · ".join(parts)
+
+    def _diagnostic_selected(self, item: QListWidgetItem) -> None:
+        if not isinstance(item, QListWidgetItem):
+            return
+        identity = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(identity, tuple) or len(identity) != 2:
+            return
+        execution_id, node_pointer = identity
+        if not isinstance(node_pointer, str):
+            return
+        if isinstance(execution_id, str):
+            scope_item = self._scope_item_for_execution(execution_id)
+            if scope_item is not None and scope_item is not self.scope_tree.currentItem():
+                self.scope_tree.setCurrentItem(scope_item)
+        self._selected_node_pointer = node_pointer
+        self._selected_occurrence_identity = None
+        if node_pointer not in self.graph_widget.node_items:
+            self._render_selected_graph(force_pointer_fallback=True)
+        if node_pointer in self.graph_widget.node_items:
+            self.graph_widget.select_node(node_pointer)
+        self._render_occurrences()
+        self._render_evidence()
+        self._render_event_list()
+        self.detail_tabs.setCurrentWidget(self.diagnostics_list)
+
+    def _scope_item_for_execution(self, execution_id: str) -> QTreeWidgetItem | None:
+        pending: list[QTreeWidgetItem] = []
+        for index in range(self.scope_tree.topLevelItemCount()):
+            item = self.scope_tree.topLevelItem(index)
+            if item is not None:
+                pending.append(item)
+        while pending:
+            item = pending.pop()
+            if item.data(0, Qt.ItemDataRole.UserRole) == execution_id:
+                return item
+            for index in range(item.childCount()):
+                child = item.child(index)
+                if child is not None:
+                    pending.append(child)
+        return None
 
     def _render_event_list(self) -> None:
         self.event_list.clear()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from functools import cache
 from pathlib import Path
@@ -28,7 +29,11 @@ from .agent_runtime import (
     canonical_workspace,
 )
 from .contracts import canonical_json, parse_strict_json, sha256_json
-from .d6_child_bindings import ChildInvocationBindingV1, D6RootManifestV3
+from .d6_child_bindings import (
+    ChildInvocationBindingV1,
+    D6RootManifestV3,
+    parse_d6_root_manifest_v3,
+)
 from .d6_child_ledger import ChildInvocationLedgerV1, ChildInvocationTreeSnapshotV1
 from .d6_child_snapshot import D6VerifiedPinnedSnapshotV1
 from .d6_execution_evidence import _D6AgentEvidenceCollector
@@ -125,6 +130,45 @@ class _AgentScope:
 
     def __repr__(self) -> str:
         return "_AgentScope(<verified>)"
+
+
+def _root_manifest_from_json(value: str) -> D6RootManifestV3 | None:
+    try:
+        return parse_d6_root_manifest_v3(value.encode("utf-8"))
+    except Exception:
+        return None
+
+
+def _d6_agent_diagnostic_sink(
+    scope: _AgentScope,
+    manifest: D6RootManifestV3 | None,
+    *,
+    run_directory: Path,
+    node_pointer: str,
+    task_name: str,
+    iteration_vector: list[int] | tuple[int, ...],
+) -> Callable[[Mapping[str, Any]], None] | None:
+    if type(manifest) is not D6RootManifestV3:
+        return None
+    try:
+        from .workflow_diagnostics import (
+            d6_workflow_diagnostic_identity,
+            workflow_diagnostic_sink,
+        )
+
+        return workflow_diagnostic_sink(
+            run_directory,
+            d6_workflow_diagnostic_identity(manifest),
+            context={
+                "node_pointer": node_pointer,
+                "task_name": task_name,
+                "iteration_vector": list(iteration_vector),
+                "execution_id": scope.execution_id,
+                "workflow_id": scope.workflow_id,
+            },
+        )
+    except Exception:
+        return None
 
 
 def create_d6_agent_authority_v1(
@@ -579,6 +623,14 @@ def run_d6_agent_action_v1(
             definition_sha256=scope.revision.source_sha256,
             input_data=input_data,
             variables=variables,
+            diagnostic_sink=_d6_agent_diagnostic_sink(
+                scope,
+                _root_manifest_from_json(manifest_json),
+                run_directory=Path(root_directory),
+                node_pointer=node_pointer,
+                task_name=task_name,
+                iteration_vector=vector,
+            ),
         )
     except D6AgentRuntimeError:
         raise
@@ -1037,6 +1089,14 @@ def _prepare_request_step_body(
             variables,
             contract,
             rewrite_wire=rewrite,
+            diagnostic_sink=_d6_agent_diagnostic_sink(
+                scope,
+                snapshot.context.manifest,
+                run_directory=snapshot.directory.parent,
+                node_pointer=node_pointer,
+                task_name=task_name,
+                iteration_vector=iteration_vector,
+            ),
         )
         return canonical_json(
             {
@@ -1159,6 +1219,13 @@ def _verified_scope_records(
 ) -> tuple[Any, ...]:
     calls, plan = _scope_agent_plan(scope)
     records = _all_invocations(scope.ledger)
+    try:
+        owned_by_invocation = {
+            item.invocation_id: item for item in _all_owned_handles(scope.ledger)
+        }
+    except Exception:
+        owned_by_invocation = {}
+    expected_target_digest = sha256_json(scope.context.to_dict())
     for record in records:
         request, _call = _verify_scope_record_identity(scope, record, calls, plan)
         result_status = _verify_scope_record_outcome(
@@ -1170,6 +1237,32 @@ def _verified_scope_records(
             try:
                 if type(root_run_id) is not str:
                     raise D6AgentRuntimeError()
+                agent_thread_id: str | None = None
+                agent_turn_id: str | None = None
+                agent_state = "unknown"
+                owned = owned_by_invocation.get(record.invocation_id)
+                if record.operation == "invoke" and record.dispatch_state == "ACCEPTED":
+                    if (
+                        owned is not None
+                        and owned.provider == "codex"
+                        and owned.target_identity_sha256 == expected_target_digest
+                        and set(owned.handle) == {"thread_id", "turn_id"}
+                        and type(owned.handle.get("thread_id")) is str
+                        and type(owned.handle.get("turn_id")) is str
+                    ):
+                        agent_thread_id = owned.handle["thread_id"]
+                        agent_turn_id = owned.handle["turn_id"]
+                        if owned.remote_state in {
+                            "in_progress",
+                            "needs_approval",
+                            "needs_input",
+                            "completed",
+                            "failed",
+                            "interrupted",
+                            "timed_out",
+                            "unknown",
+                        }:
+                            agent_state = owned.remote_state
                 evidence_collector.append(
                     execution_id=scope.execution_id,
                     workflow_id=scope.workflow_id,
@@ -1182,6 +1275,9 @@ def _verified_scope_records(
                     dispatch_state=record.dispatch_state,
                     result_status=result_status,
                     created_ms=record.created_ms,
+                    agent_thread_id=agent_thread_id,
+                    agent_turn_id=agent_turn_id,
+                    agent_state=agent_state,
                 )
             except Exception:
                 evidence_collector.invalidate()

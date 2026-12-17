@@ -831,6 +831,28 @@ def test_pure_d5_run_uses_real_dbos_sqlite_checkpoints_and_can_be_retrieved(
         assert len(execution_keys) == len(set(execution_keys))
         assert database_path.is_file()
         assert DBOS.retrieve_workflow(workflow_id).get_result() == result
+
+        from codex_bridge.workflows.strict_executor import _pinned_task_map
+        from codex_bridge.workflows.strict_v2_observation import (
+            read_strict_v2_node_observation_journal,
+            strict_v2_execution_identity,
+        )
+
+        assert adapter._verified_manifest is not None
+        assert adapter.pinned_definition is not None
+        assert adapter._scope_plan is not None
+        observation_path = state_root / run_id / "strict-v2-node-observations.sqlite"
+        assert observation_path.is_file()
+        observations = read_strict_v2_node_observation_journal(
+            state_root / run_id,
+            execution_identity=strict_v2_execution_identity(adapter._verified_manifest),
+            task_map=_pinned_task_map(adapter.pinned_definition),
+            loop_plan=adapter._scope_plan,
+            max_tasks=adapter.max_tasks,
+        )
+        assert observations.summary.accepted_attempt_count == 1
+        assert observations.summary.accepted_event_count > 0
+        assert any(event.kind == "task_completed" for event in observations.events)
     finally:
         DBOS.destroy(workflow_completion_timeout_sec=5)
 

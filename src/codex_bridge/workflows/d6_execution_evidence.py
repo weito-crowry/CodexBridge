@@ -211,6 +211,9 @@ class D6AgentInvocationEvidenceV1:
     dispatch_state: str = field(repr=False)
     result_status: str | None = field(repr=False)
     created_ms: int = field(repr=False)
+    agent_thread_id: str | None = field(default=None, repr=False)
+    agent_turn_id: str | None = field(default=None, repr=False)
+    agent_state: str = field(default="unknown", repr=False)
 
     def __repr__(self) -> str:
         return "D6AgentInvocationEvidenceV1(<verified>)"
@@ -262,6 +265,9 @@ class _D6AgentEvidenceCollector:
         dispatch_state: str,
         result_status: str | None,
         created_ms: int,
+        agent_thread_id: str | None = None,
+        agent_turn_id: str | None = None,
+        agent_state: str = "unknown",
     ) -> None:
         if not self.available:
             return
@@ -282,6 +288,9 @@ class _D6AgentEvidenceCollector:
                     dispatch_state=dispatch_state,
                     result_status=result_status,
                     created_ms=created_ms,
+                    agent_thread_id=agent_thread_id,
+                    agent_turn_id=agent_turn_id,
+                    agent_state=agent_state,
                 )
             )
         except Exception:

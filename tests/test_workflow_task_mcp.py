@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -14,6 +15,61 @@ from codex_bridge.config import BridgeConfig
 from codex_bridge.server import create_app
 
 _TASK_TOOLS = {"workflow_run_tasks", "workflow_run_events"}
+
+
+def _near_cap_schema2_task_response(workflow_id: str) -> dict[str, Any]:
+    nodes = [
+        {
+            "node_id": f"/do/{index}/" + ("x" * 860) + f"/{index}",
+            "operation": "set",
+            "parent_scope": "/do",
+            "order": index,
+            "state": "unknown",
+            "completion_observed": False,
+            "executions": [],
+        }
+        for index in range(250)
+    ]
+    return {
+        "schema_version": 2,
+        "workflow_id": workflow_id,
+        "run_id": "run-near-cap",
+        "snapshot_version": "sha256:" + ("a" * 64),
+        "workflow_status": "running",
+        "coverage": "partial",
+        "coverage_reason": "truncated",
+        "execution_coverage": "partial",
+        "execution_coverage_reason": "truncated",
+        "latest_event_id": 0,
+        "truncated": False,
+        "nodes": nodes,
+        "edges": [],
+        "counts": {"nodes": len(nodes), "edges": 0, "executions": 0},
+        "execution_scopes": [],
+        "attempts": [],
+        "node_executions": [],
+        "agent_invocations": [],
+        "checkpoint_operations": [],
+        "diagnostic_coverage": "available",
+        "diagnostic_coverage_reason": "observed",
+        "diagnostics": [
+            {
+                "stage": "binding_evaluation",
+                "reason_code": "binding_evaluation_failed",
+                "node_pointer": "/do/0/失敗",
+            }
+        ],
+        "diagnostics_truncated": False,
+        "record_counts": {
+            "execution_scopes": {"total": 0, "returned": 0, "truncated": False},
+            "attempts": {"total": 0, "returned": 0, "truncated": False},
+            "node_executions": {"total": 0, "returned": 0, "truncated": False},
+            "agent_invocations": {"total": 0, "returned": 0, "truncated": False},
+            "checkpoint_operations": {"total": 0, "returned": 0, "truncated": False},
+            "nodes": {"total": len(nodes), "returned": len(nodes), "truncated": False},
+            "edges": {"total": 0, "returned": 0, "truncated": False},
+        },
+    }
 
 
 def _config(tmp_path, permissions: tuple[str, ...] = ()) -> BridgeConfig:
@@ -196,3 +252,29 @@ async def test_task_mcp_negotiates_projection_version_two(tmp_path) -> None:
     assert tasks.structured_content["workflow_id"] == "wf-fixture"
     assert events.structured_content["next_after_id"] == 7
     assert service.projection_versions == [("tasks", 2), ("events", 2)]
+
+
+@pytest.mark.asyncio
+async def test_task_mcp_returns_near_cap_schema2_utf8_payload(tmp_path) -> None:
+    workflow_id = "wf-fixture"
+    service = VersionedTaskService()
+    service.task_response = _near_cap_schema2_task_response(workflow_id)
+    app = create_app(
+        _config(tmp_path, ("read",)),
+        runtime_factory=lambda _: FakeRuntime(service),
+    )
+
+    async with _mcp_client(app) as client:
+        result = await client.call_tool(
+            "workflow_run_tasks",
+            {"workflow_id": workflow_id, "projection_version": 2},
+        )
+
+    assert result.structured_content == service.task_response
+    encoded = json.dumps(
+        result.structured_content,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    assert 240 * 1024 < len(encoded) <= 256 * 1024

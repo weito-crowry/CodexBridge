@@ -171,6 +171,7 @@ def _executor(
     sleeper: Callable[[float], None] | None = None,
     fault: Callable[[str], None] | None = None,
     harness: _StepHarness | None = None,
+    diagnostics: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, AgentInvocationLedger, _StepHarness]:
     from codex_bridge.workflows.agent_executor import AgentInvocationExecutor
 
@@ -192,6 +193,7 @@ def _executor(
         clock_ms=clock or advancing_clock,
         durable_sleep=sleeper or (lambda _seconds: None),
         fault_injector=fault,
+        diagnostic_sink=None if diagnostics is None else diagnostics.append,
     )
     return executor, ledger, steps
 
@@ -1275,7 +1277,8 @@ def test_terminal_agent_statuses_preserve_exact_handle_and_ownership(
 
 def test_preflight_failure_is_terminal_without_claim_or_post(tmp_path: Path) -> None:
     provider = _Provider(preflight_error="private token must not be persisted")
-    executor, ledger, _harness = _executor(tmp_path, provider)
+    diagnostics: list[dict[str, Any]] = []
+    executor, ledger, _harness = _executor(tmp_path, provider, diagnostics=diagnostics)
 
     result = _execute(executor)
 
@@ -1287,6 +1290,43 @@ def test_preflight_failure_is_terminal_without_claim_or_post(tmp_path: Path) -> 
     assert provider.dispatch_count == 0
     assert ledger.get_invocation(result.invocation_id).dispatch_state == "PREPARED"
     assert "private token" not in result.to_json()
+    assert diagnostics == [
+        {
+            "stage": "http_preflight",
+            "reason_code": "preflight_failed",
+            "source": "agent_preflight",
+            "attempt_id": result.invocation_id,
+        }
+    ]
+
+
+def test_invalid_agent_json_response_records_value_free_diagnostic(tmp_path: Path) -> None:
+    provider = _Provider(
+        observations=[
+            Observation(
+                "COMPLETED",
+                handle=_HANDLE,
+                remote_state="completed",
+                final_text="PRIVATE-ANSWER is not JSON",
+            )
+        ]
+    )
+    diagnostics: list[dict[str, Any]] = []
+    executor, _ledger, _harness = _executor(tmp_path, provider, diagnostics=diagnostics)
+
+    result = _execute(
+        executor,
+        _read_only_request("observe", response={"format": "json"}),
+    )
+
+    assert result.status == "FAILED"
+    assert result.error is not None and result.error["code"] == "output_invalid"
+    assert len(diagnostics) == 1
+    assert diagnostics[0]["stage"] == "agent_response_validation"
+    assert diagnostics[0]["reason_code"] == "invalid_json"
+    assert diagnostics[0]["agent_thread_id"] == _HANDLE["thread_id"]
+    assert diagnostics[0]["agent_turn_id"] == _HANDLE["turn_id"]
+    assert "PRIVATE-ANSWER" not in str(diagnostics)
 
 
 def test_observation_with_state_or_handle_mismatch_is_unknown_not_success(
