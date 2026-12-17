@@ -33,7 +33,7 @@ _BRIDGE_STATES = frozenset(
 )
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,99}$")
 MAX_JOBS_PER_WORKFLOW = 16
-_OBSERVATION_RECHECK_TIMEOUT_SECONDS = 2.0
+_OBSERVATION_RECHECK_TIMEOUT_SECONDS = 5.0
 _OBSERVATION_RECHECK_INTERVAL_SECONDS = 0.1
 _JOB_COLUMNS = (
     "job_id",
@@ -88,6 +88,22 @@ _RECONCILIATION_COLUMN_SIGNATURE = (
     ("details_json", "TEXT", 1, 0),
 )
 _EVENT_STATES = CODEX_JOB_STATES | frozenset({"NEEDS_RECONCILIATION"})
+_TERMINAL_BRIDGE_STATES = _BRIDGE_STATES - frozenset(
+    {"in_progress", "needs_approval", "needs_input", "not_loaded", "unknown"}
+)
+
+
+def _is_known_active_terminal_mismatch(status_state: Any, turn_state: Any) -> bool:
+    if (
+        not isinstance(status_state, str)
+        or not isinstance(turn_state, str)
+        or status_state not in _BRIDGE_STATES
+        or turn_state not in _BRIDGE_STATES
+    ):
+        return False
+    return (status_state == "in_progress" and turn_state in _TERMINAL_BRIDGE_STATES) or (
+        turn_state == "in_progress" and status_state in _TERMINAL_BRIDGE_STATES
+    )
 
 
 class CodexJobError(RuntimeError):
@@ -1014,11 +1030,7 @@ class CodexJobAdapter:
                 if isinstance(turn, dict) and turn.get("id") == job["turn_id"]
             ]
             turn_state = matching_turns[0].get("status") if matching_turns else None
-            transient_mismatch = (status_state, turn_state) in {
-                ("in_progress", "completed"),
-                ("completed", "in_progress"),
-            }
-            if not transient_mismatch:
+            if not _is_known_active_terminal_mismatch(status_state, turn_state):
                 break
             if recheck_deadline is None:
                 recheck_deadline = time.monotonic() + _OBSERVATION_RECHECK_TIMEOUT_SECONDS
