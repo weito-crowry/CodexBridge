@@ -471,18 +471,26 @@ use `state=estimated_running`, `evidence=inferred`, `source=rollout_unmatched_st
 `unknown`, including initial scan, stale/unavailable observation, and `not_loaded`. The unresolved
 #111 restart-detection report remains unresolved; this API exposes the existing heuristic.
 
-`codex_threads(running_only=true)` returns the `threads` rows for IDs that the Bridge currently
-recognizes as running: managed turns with live `in_progress`, `needs_approval`, or `needs_input`
-observations, plus external `estimated_running` observations. It does not infer running state from
-`last_turn` alone. The Bridge reads metadata only for those known IDs, applies the same cwd
-allowlist and output sanitization, and returns `next_cursor: null`; `limit` does not cap this list
-(it still must be within the accepted 1–100 range). `thread_id`, `include_history=true`, and a
-non-null `cursor` cannot be combined with `running_only=true`. No App Server-wide scan or exact
-total is provided, so this view can omit a thread that is running but not present in Bridge's
-current observations. With the default `running_only=false`, the existing 20-row page, cursor
-pagination, and single-thread/history behavior remain in effect. For remote targets, the false
-default is omitted from forwarded arguments for older Bridge compatibility; a remote that does not
-support `running_only=true` returns its normal safe upstream tool error.
+`codex_threads(running_only=true)` is a bounded all-running view for the local target. It returns
+the `threads` rows for IDs the Bridge currently recognizes as running: managed turns with live
+`in_progress`, `needs_approval`, or `needs_input` observations, plus external `estimated_running`
+observations and active Native Task / Workflow root rows. It does not infer running state from
+`last_turn` alone. The Bridge reads metadata only for known native IDs, applies the same cwd
+allowlist and output sanitization, and preserves the separate native, Native Task, and Workflow
+root categories, each capped at 100 rows (300 total). The `limit` input is still accepted only in
+the range 1–100, but it is not a page size and does not cap `running_only` results; this lets callers
+use the same request regardless of their normal thread-list page size. When the native backend
+returns 100 rows, or a virtual category has more than 100 candidates, the response returns known
+rows with `overflow: true`, `truncated: true`, and
+`overflow_reason: "running_threads_limit_reached"`. `next_cursor` remains null because this view
+does not support paging; overflow means additional rows may exist. `thread_id`,
+`include_history=true`, and a non-null `cursor` cannot be combined with local `running_only=true`.
+No App Server-wide scan or exact total is provided, so this view can omit a thread that is running
+but not present in Bridge's current observations. With the default `running_only=false`, the
+existing user-selected `limit`, cursor pagination, and single-thread/history behavior remain in
+effect. Remote targets continue to receive the caller's existing `limit` and cursor arguments and
+retain their upstream pagination behavior; a remote that does not support `running_only=true`
+returns its normal safe upstream tool error.
 
 `codex_status(thread_id)` returns the same separate `current_execution` plus #124 `last_turn`
 and attention fields. An external estimate can coexist with an older persisted terminal result.

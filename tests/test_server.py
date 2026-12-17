@@ -1116,6 +1116,14 @@ async def test_execution_target_tool_schemas_are_explicit_and_optional(tmp_path)
     assert "target_id" not in tools["codex_threads"].input_schema.get("required", [])
     assert tools["codex_threads"].input_schema["properties"]["running_only"]["type"] == "boolean"
     assert "running_only" not in tools["codex_threads"].input_schema.get("required", [])
+    limit_schema = tools["codex_threads"].input_schema["properties"]["limit"]
+    assert "minimum" not in limit_schema
+    assert "maximum" not in limit_schema
+    assert "running_only" in limit_schema["description"]
+    assert "1-100" in limit_schema["description"]
+    assert "does not cap" in limit_schema["description"]
+    assert tools["codex_threads"].description is not None
+    assert "overflow" in tools["codex_threads"].description.casefold()
 
 
 @pytest.mark.asyncio
@@ -1135,7 +1143,7 @@ async def test_codex_threads_forwards_running_only_to_local_bridge(tmp_path) -> 
     assert runtime.bridge.thread_options == {
         "thread_id": None,
         "include_history": False,
-        "limit": 20,
+        "limit": 100,
         "cursor": None,
         "running_only": True,
     }

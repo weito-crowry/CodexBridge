@@ -60,7 +60,9 @@ _WRITE_TOOLS = frozenset(
 )
 _CONNECT_TIMEOUT_SECONDS = 3.0
 _MAX_RUNNING_NATIVE_THREADS = 100
-_MAX_RUNNING_VIRTUAL_THREADS = 200
+_MAX_RUNNING_NATIVE_TASKS = 100
+_MAX_RUNNING_WORKFLOW_ROOTS = 100
+_MAX_RUNNING_VIRTUAL_THREADS = _MAX_RUNNING_NATIVE_TASKS + _MAX_RUNNING_WORKFLOW_ROOTS
 _MAX_RUNNING_THREAD_ROWS = _MAX_RUNNING_NATIVE_THREADS + _MAX_RUNNING_VIRTUAL_THREADS
 _WORKFLOW_WAIT_POLL_SECONDS = 0.5
 
@@ -1196,6 +1198,8 @@ class ExecutionTargetRouter:
             return self._rewrite_result(target, result)
         bridge = self._bridge()
         if running_only:
+            if type(limit) is not int or not 1 <= limit <= 100:
+                raise ExecutionTargetError("limit must be between 1 and 100")
             result = await bridge.threads(
                 native_id,
                 include_history=include_history,
@@ -1205,18 +1209,34 @@ class ExecutionTargetRouter:
             )
             runtime = self._runtime()
             if runtime is not None:
-                result = await self._merge_virtual_running_threads(result, runtime, limit)
+                result = await self._merge_virtual_running_threads(result, runtime)
             else:
-                native_rows = result.get("threads")
-                native_count = len(native_rows) if isinstance(native_rows, list) else 0
+                rows = result.get("threads")
+                native_count = len(rows) if isinstance(rows, list) else 0
+                native_threads = (
+                    [row for row in rows if isinstance(row, dict)][:_MAX_RUNNING_NATIVE_THREADS]
+                    if isinstance(rows, list)
+                    else []
+                )
                 overflow = (
                     result.get("next_cursor") is not None
                     or native_count >= _MAX_RUNNING_NATIVE_THREADS
                 )
+                result["threads"] = native_threads
+                returned_ids = {
+                    row.get("id") for row in native_threads if isinstance(row.get("id"), str)
+                }
+                external = result.get("external_threads")
+                if isinstance(external, list):
+                    result["external_threads"] = [
+                        row
+                        for row in external
+                        if isinstance(row, dict) and row.get("id") in returned_ids
+                    ]
                 result["truncated"] = overflow
                 result["overflow"] = overflow
                 result["overflow_reason"] = "running_threads_limit_reached" if overflow else None
-                result["next_cursor"] = "running_only_overflow" if overflow else None
+                result["next_cursor"] = None
                 result["backwards_cursor"] = None
         else:
             result = await bridge.threads(
@@ -1228,25 +1248,27 @@ class ExecutionTargetRouter:
         return self._rewrite_result(target, result)
 
     async def _merge_virtual_running_threads(
-        self, result: dict[str, Any], runtime: object, limit: int
+        self, result: dict[str, Any], runtime: object
     ) -> dict[str, Any]:
         from .workflows.monitoring import workflow_thread_summary
 
         rows = result.get("threads")
+        native_count = len(rows) if isinstance(rows, list) else 0
         native_threads = (
-            [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+            [row for row in rows if isinstance(row, dict)][:_MAX_RUNNING_NATIVE_THREADS]
+            if isinstance(rows, list)
+            else []
         )
         virtual_threads: list[dict[str, Any]] = []
         overflow = (
-            result.get("next_cursor") is not None
-            or len(native_threads) >= _MAX_RUNNING_NATIVE_THREADS
+            result.get("next_cursor") is not None or native_count >= _MAX_RUNNING_NATIVE_THREADS
         )
         registry = getattr(runtime, "native_task_registry", None)
         if registry is not None:
             try:
-                native_tasks = await registry.list_running(limit=_MAX_RUNNING_NATIVE_THREADS + 1)
-                overflow = overflow or len(native_tasks) > _MAX_RUNNING_NATIVE_THREADS
-                virtual_threads.extend(native_tasks[:_MAX_RUNNING_NATIVE_THREADS])
+                native_tasks = await registry.list_running(limit=_MAX_RUNNING_NATIVE_TASKS + 1)
+                overflow = overflow or len(native_tasks) > _MAX_RUNNING_NATIVE_TASKS
+                virtual_threads.extend(native_tasks[:_MAX_RUNNING_NATIVE_TASKS])
             except (RuntimeError, ValueError):
                 pass
         service = getattr(runtime, "workflow_service", None)
@@ -1254,13 +1276,16 @@ class ExecutionTargetRouter:
             try:
                 list_running = getattr(service, "list_running_workflows", None)
                 if callable(list_running):
-                    workflows = await list_running(limit=_MAX_RUNNING_NATIVE_THREADS + 1)
+                    workflows = await list_running(limit=_MAX_RUNNING_WORKFLOW_ROOTS + 1)
+                    workflow_overflow = len(workflows) > _MAX_RUNNING_WORKFLOW_ROOTS
                 else:
-                    workflows = await service.list_workflows(limit=_MAX_RUNNING_NATIVE_THREADS)
+                    workflows = await service.list_workflows(limit=_MAX_RUNNING_WORKFLOW_ROOTS)
+                    workflow_overflow = len(workflows) >= _MAX_RUNNING_WORKFLOW_ROOTS
             except Exception:
                 workflows = []
-            overflow = overflow or len(workflows) > _MAX_RUNNING_NATIVE_THREADS
-            for snapshot in workflows[:_MAX_RUNNING_NATIVE_THREADS]:
+                workflow_overflow = False
+            overflow = overflow or workflow_overflow
+            for snapshot in workflows[:_MAX_RUNNING_WORKFLOW_ROOTS]:
                 if snapshot.status in {
                     "queued",
                     "starting",
@@ -1270,14 +1295,13 @@ class ExecutionTargetRouter:
                 }:
                     virtual_threads.append(workflow_thread_summary(snapshot))
         virtual_threads.sort(key=_running_thread_timestamp, reverse=True)
-        if len(native_threads) >= _MAX_RUNNING_THREAD_ROWS:
-            threads = native_threads
-            overflow = True
-        else:
-            virtual_limit = max(0, _MAX_RUNNING_THREAD_ROWS - len(native_threads))
-            overflow = overflow or len(virtual_threads) > virtual_limit
-            threads = [*native_threads, *virtual_threads[:virtual_limit]]
-            threads.sort(key=_running_thread_timestamp, reverse=True)
+        virtual_limit = min(
+            _MAX_RUNNING_VIRTUAL_THREADS,
+            max(0, _MAX_RUNNING_THREAD_ROWS - len(native_threads)),
+        )
+        overflow = overflow or len(virtual_threads) > virtual_limit
+        threads = [*native_threads, *virtual_threads[:virtual_limit]]
+        threads.sort(key=_running_thread_timestamp, reverse=True)
         result["threads"] = threads
         returned_ids = {
             row.get("id") for row in result["threads"] if isinstance(row.get("id"), str)
@@ -1290,7 +1314,7 @@ class ExecutionTargetRouter:
         result["truncated"] = overflow
         result["overflow"] = overflow
         result["overflow_reason"] = "running_threads_limit_reached" if overflow else None
-        result["next_cursor"] = "running_only_overflow" if overflow else None
+        result["next_cursor"] = None
         result["backwards_cursor"] = None
         return result
 

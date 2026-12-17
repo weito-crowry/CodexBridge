@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from importlib.resources import files as package_files
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import Annotated, Any, Literal, Protocol, cast
 
 import anyio
 from mcp.server import MCPServer
@@ -17,6 +17,7 @@ from mcp.server.lowlevel import Server as LowLevelServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import Field
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.authentication import AuthenticationMiddleware
@@ -1077,11 +1078,25 @@ def create_app(
         thread_id: str | None = None,
         target_id: str | None = None,
         include_history: bool = False,
-        limit: int = 20,
+        limit: Annotated[
+            int,
+            Field(
+                description=(
+                    "For local running_only=true, this accepted 1-100 value does not cap rows; "
+                    "up to 100 native, 100 Native Task, and 100 Workflow roots may be returned. "
+                    "Potential overflow is reported without pagination."
+                ),
+            ),
+        ] = 20,
         cursor: str | None = None,
         running_only: bool = False,
     ) -> dict[str, Any]:
-        """List native Codex threads, optionally limited to threads observed running by Bridge."""
+        """List native Codex threads, optionally returning all locally observed running rows.
+
+        For the local target, running_only ignores limit as a page size, returns up to 100 rows
+        per category (300 total), and reports possible overflow without a next cursor. Remote
+        targets retain their upstream pagination behavior.
+        """
         return await _run_tool(
             lambda: execution_router.codex_threads(
                 thread_id,
