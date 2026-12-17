@@ -308,6 +308,79 @@ async def test_workflow_status_is_bounded_and_keeps_lifecycle_separate_from_busi
 
 
 @pytest.mark.asyncio
+async def test_workflow_status_deduplicates_and_bounds_node_failure_diagnostics() -> None:
+    service = _WorkflowStatusService()
+    service.snapshot = WorkflowSnapshot(
+        workflow_id="workflow-123",
+        run_id="run-456",
+        status="failed",
+        created_at="2026-12-17T00:00:00.000Z",
+        updated_at="2026-12-17T00:00:08.000Z",
+        worker_state="failed",
+        terminal=True,
+        jobs=(),
+    )
+    failed_executions = [
+        {
+            "execution_id": f"execution-{index}",
+            "node_pointer": f"/do/0/failing-{index}",
+            "observed_state": "observed_failed",
+            "failure_phase": "operation",
+            "terminal_observed_at": f"2026-12-17T00:00:0{index}.000Z",
+        }
+        for index in range(7)
+    ]
+    latest = failed_executions[-1]
+    tasks: dict[str, object] = {
+        "schema_version": 2,
+        "workflow_id": service.snapshot.workflow_id,
+        "run_id": service.snapshot.run_id,
+        "coverage": "partial",
+        "coverage_reason": "workflow_not_confirmed",
+        "execution_coverage": "partial",
+        "execution_coverage_reason": "workflow_not_confirmed",
+        "counts": {"nodes": 7},
+        "record_counts": {"node_executions": {"total": 7, "truncated": False}},
+        "truncated": False,
+        "nodes": [],
+        "node_executions": failed_executions,
+        "diagnostics": [
+            {
+                "execution_id": latest["execution_id"],
+                "stage": "workflow_task",
+                "reason_code": "workflow_task_failed",
+                "node_pointer": latest["node_pointer"],
+                "failure_phase": "operation",
+                "occurred_at": latest["terminal_observed_at"],
+            }
+        ],
+    }
+
+    status = await build_workflow_status(
+        service,
+        service.snapshot.workflow_id,
+        snapshot=service.snapshot,
+        tasks=tasks,
+    )
+
+    failures = status["recent_failures"]
+    pointers = [item["node_pointer"] for item in failures]
+    assert len(failures) == 5
+    assert len(set(pointers)) == 5
+    assert pointers == [
+        "/do/0/failing-6",
+        "/do/0/failing-5",
+        "/do/0/failing-4",
+        "/do/0/failing-3",
+        "/do/0/failing-2",
+    ]
+    assert all(item["failure_phase"] == "operation" for item in failures)
+    assert all(item["reason_code"] in {"node_failed", "workflow_task_failed"} for item in failures)
+    assert status["coverage"] == "partial"
+    assert status["coverage_reason"] == "workflow_not_confirmed"
+
+
+@pytest.mark.asyncio
 async def test_schema2_monitoring_uses_scope_attempt_and_remote_agent_state() -> None:
     service = _WorkflowStatusService()
     snapshot = service.snapshot

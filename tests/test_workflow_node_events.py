@@ -276,6 +276,40 @@ def test_d6_observer_records_one_task_failure_for_operation_exception() -> None:
     assert "PRIVATE-FAILURE-TEXT" not in repr(failures)
 
 
+def test_persisted_non_d6_observer_records_safe_operation_failure_once() -> None:
+    definition = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "test",
+            "name": "persisted-non-d6-failure-observation",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [{"failing-step": {"set": {"value": "${ .value }"}}}],
+    }
+    events: list[Any] = []
+
+    def failing_step(*_arguments: Any) -> Any:
+        raise RuntimeError("PRIVATE-FAILURE-TEXT")
+
+    with pytest.raises(RuntimeError, match="PRIVATE-FAILURE-TEXT"):
+        Interpreter(
+            definition,
+            step_runner=failing_step,
+            observer=events.append,
+            _persisted_operation_failure_observation_enabled=True,
+        ).run({"value": "PRIVATE-INPUT"})
+
+    failures = [event for event in events if event.event_type == "task_failed"]
+    assert len(failures) == 1
+    assert failures[0].node_id == "/do/0/failing-step"
+    assert failures[0].task_identity == "do[0].failing-step"
+    assert failures[0].operation == "set"
+    assert failures[0].failure_phase == "operation"
+    assert "PRIVATE-FAILURE-TEXT" not in repr(events)
+    assert "PRIVATE-INPUT" not in repr(events)
+
+
 def test_d6_switch_with_duplicate_directive_records_unknown_case_index() -> None:
     definition = _workflow([2])
     loop = definition["do"][0]["outer~/do"]["do"][0]["items"]
@@ -822,7 +856,9 @@ def test_local_operation_failure_is_recorded_without_exception_text() -> None:
     with pytest.raises(OwsError, match="for.in must produce an array") as failure:
         Interpreter(definition, observer=events.append).run({"items": {"private": True}})
 
-    failed = next(event for event in events if event.event_type == "task_failed")
+    failures = [event for event in events if event.event_type == "task_failed"]
+    assert len(failures) == 1
+    failed = failures[0]
     assert failed.task_identity == "do[0].loop"
     assert failed.operation == "for"
     assert failed.failure_phase == "operation"
@@ -963,3 +999,63 @@ def test_fake_worker_records_node_completion_after_step_checkpoint_and_workflow_
         10,
     )
     assert not (legacy_run_dir / "node_events.sqlite").exists()
+
+
+def test_fake_worker_persists_non_d6_operation_failure_without_completion_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import worker
+
+    class FakeDBOS:
+        workflow_id = "workflow-node-failure-12345678"
+
+    run_dir = tmp_path / "run-worker-failure"
+    run_dir.mkdir()
+    definition = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "test",
+            "name": "worker-node-failure",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [{"failing-step": {"set": {"value": "${ .value }"}}}],
+    }
+    definition_text = yaml.safe_dump(definition, allow_unicode=True, sort_keys=False)
+    input_data = {"value": "PRIVATE-WORKER-INPUT"}
+    monkeypatch.setattr(worker, "DBOS", FakeDBOS)
+
+    def named_step(_identity: str) -> Any:
+        def fail_operation(*_arguments: Any) -> Any:
+            raise RuntimeError("PRIVATE-WORKER-FAILURE")
+
+        return fail_operation
+
+    monkeypatch.setattr(worker, "_named_step", named_step)
+    with pytest.raises(RuntimeError, match="PRIVATE-WORKER-FAILURE"):
+        worker.execute_ows_workflow.__wrapped__(
+            definition_text,
+            worker.sha256_text(definition_text),
+            input_data,
+            worker.sha256_json(input_data),
+            str(run_dir / "task-events.jsonl"),
+            {},
+            10,
+            True,
+        )
+
+    with sqlite3.connect(run_dir / "node_events.sqlite") as connection:
+        rows = connection.execute(
+            "SELECT event_type, node_id, task_identity, metadata_json "
+            "FROM node_events ORDER BY event_id"
+        ).fetchall()
+    failures = [row for row in rows if row[0] == "task_failed"]
+    assert len(failures) == 1
+    assert failures[0][1:3] == ("/do/0/failing-step", "do[0].failing-step")
+    assert '"failure_phase":"operation"' in failures[0][3]
+    assert not any(row[0] == "workflow_completed" for row in rows)
+    journal_bytes = (run_dir / "node_events.sqlite").read_bytes()
+    assert b"PRIVATE-WORKER-FAILURE" not in journal_bytes
+    assert b"PRIVATE-WORKER-INPUT" not in journal_bytes
+    assert not (run_dir / "task-events.jsonl").exists()

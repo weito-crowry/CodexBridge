@@ -25,6 +25,7 @@ from codex_bridge.workflows.interpreter import (
     compute_task_action,
     parse_workflow_text,
 )
+from codex_bridge.workflows.monitoring import build_workflow_status
 from codex_bridge.workflows.node_events import NodeEventWriter
 from codex_bridge.workflows.service import (
     WorkflowService,
@@ -315,6 +316,59 @@ async def test_task_projection_exposes_safe_graph_and_observed_execution_only(
     assert execution["state"] == "unknown"
     assert "private_secret" not in payload
     assert "attributes" not in payload
+
+
+@pytest.mark.asyncio
+async def test_persisted_non_d6_failure_projects_phase_without_claiming_workflow_completion(
+    tmp_path: Path,
+) -> None:
+    definition = _definition()
+    definition["do"][0] = {"failing_step": {"set": {"value": "${ .private_secret }"}}}
+    service, snapshot, run_dir = await _running_service(
+        tmp_path,
+        definition,
+        input_data={"private_secret": "PRIVATE-INPUT"},
+    )
+    writer = NodeEventWriter(run_dir, workflow_id=snapshot.workflow_id, run_id=snapshot.run_id)
+
+    def failing_step(*_arguments: Any) -> Any:
+        raise RuntimeError("PRIVATE-FAILURE-TEXT")
+
+    try:
+        with pytest.raises(RuntimeError, match="PRIVATE-FAILURE-TEXT"):
+            Interpreter(
+                definition,
+                step_runner=failing_step,
+                codex_job_live=True,
+                observer=writer.observe,
+                _persisted_operation_failure_observation_enabled=True,
+            ).run({"private_secret": "PRIVATE-INPUT"})
+    finally:
+        writer.close()
+
+    projection = await service.get_workflow_tasks(snapshot.workflow_id)
+    status = await build_workflow_status(
+        service,
+        snapshot.workflow_id,
+        snapshot=snapshot,
+        tasks=projection,
+    )
+    node = next(item for item in projection["nodes"] if item["node_id"] == "/do/0/failing_step")
+    execution = node["executions"][0]
+    failure = status["recent_failures"][0]
+
+    assert node["state"] == "failed"
+    assert execution["state"] == "failed"
+    assert execution["failure_phase"] == "operation"
+    assert failure["reason_code"] == "node_failed"
+    assert failure["node_pointer"] == "/do/0/failing_step"
+    assert failure["failure_phase"] == "operation"
+    assert projection["coverage"] == status["coverage"] == "partial"
+    assert projection["coverage_reason"] == status["coverage_reason"] == "workflow_not_confirmed"
+    assert "PRIVATE-FAILURE-TEXT" not in repr(projection)
+    assert "PRIVATE-INPUT" not in repr(projection)
+    assert "PRIVATE-FAILURE-TEXT" not in repr(status)
+    assert "PRIVATE-INPUT" not in repr(status)
 
 
 @pytest.mark.asyncio
