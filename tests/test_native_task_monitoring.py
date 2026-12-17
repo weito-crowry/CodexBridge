@@ -307,6 +307,83 @@ async def test_workflow_status_is_bounded_and_keeps_lifecycle_separate_from_busi
     assert "DO-NOT-RETURN" not in repr(status)
 
 
+@pytest.mark.parametrize(
+    (
+        "result_workflow_id",
+        "envelope_workflow_id",
+        "envelope_run_id",
+        "result_shape",
+        "expected_business_status",
+        "expected_state",
+    ),
+    [
+        ("workflow-123", "workflow-123", None, "envelope", "BLOCKED", "failed"),
+        ("workflow-123", None, None, "flat", "BLOCKED", "failed"),
+        ("workflow-123", "workflow-123", "run-456", "envelope", "BLOCKED", "failed"),
+        ("different-workflow", "workflow-123", None, "envelope", None, "completed"),
+        ("workflow-123", None, None, "envelope", None, "completed"),
+        ("workflow-123", "different-workflow", None, "envelope", None, "completed"),
+        ("workflow-123", "workflow-123", "different-run", "envelope", None, "completed"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_workflow_status_result_fallback_requires_identity_and_unwraps_status(
+    result_workflow_id: str,
+    envelope_workflow_id: str | None,
+    envelope_run_id: str | None,
+    result_shape: str,
+    expected_business_status: str | None,
+    expected_state: str,
+) -> None:
+    class ResultEnvelopeService(_WorkflowStatusService):
+        def __init__(self) -> None:
+            super().__init__()
+            self.snapshot = WorkflowSnapshot(
+                workflow_id="workflow-123",
+                run_id="run-456",
+                status="succeeded",
+                created_at="2026-12-17T00:00:00.000Z",
+                updated_at="2026-12-17T00:00:02.000Z",
+                worker_state="completed",
+                terminal=True,
+                jobs=(),
+            )
+
+        async def get_result(self, workflow_id: str) -> WorkflowResultSnapshot:
+            assert workflow_id == self.snapshot.workflow_id
+            result_workflow = WorkflowSnapshot(
+                workflow_id=result_workflow_id,
+                run_id=self.snapshot.run_id,
+                status="succeeded",
+                created_at=self.snapshot.created_at,
+                updated_at=self.snapshot.updated_at,
+                worker_state="completed",
+                terminal=True,
+                jobs=(),
+            )
+            result_envelope: dict[str, object]
+            if result_shape == "flat":
+                result_envelope = {"business_status": "BLOCKED"}
+            else:
+                result_envelope = {
+                    "status": "succeeded",
+                    "result": {"business_status": "BLOCKED"},
+                }
+                if envelope_workflow_id is not None:
+                    result_envelope["workflow_id"] = envelope_workflow_id
+                if envelope_run_id is not None:
+                    result_envelope["run_id"] = envelope_run_id
+            return WorkflowResultSnapshot(result_workflow, result_envelope)
+
+    service = ResultEnvelopeService()
+
+    status = await build_workflow_status(service, "workflow-123")
+
+    assert status["lifecycle_status"] == "succeeded"
+    assert status["business_status"] == expected_business_status
+    assert status["status"] == expected_state
+
+
 @pytest.mark.asyncio
 async def test_workflow_status_deduplicates_and_bounds_node_failure_diagnostics() -> None:
     service = _WorkflowStatusService()

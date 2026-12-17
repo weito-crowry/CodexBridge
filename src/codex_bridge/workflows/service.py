@@ -6380,12 +6380,29 @@ def _snapshot_from_inspection(row: _RequestRow, inspection: _RunInspection) -> W
         jobs=inspection.jobs,
         definition_id=(None if row.saved_reference is None else row.saved_reference.definition_id),
         definition_revision=(None if row.saved_reference is None else row.saved_reference.revision),
-        business_status=_inspection_business_status(inspection.result),
+        business_status=_inspection_business_status(
+            inspection.result,
+            workflow_id=row.workflow_id,
+            run_id=row.run_id,
+        ),
         _strict_metadata=inspection._strict_metadata,
     )
 
 
-def _inspection_business_status(result: object) -> str | None:
+def _inspection_business_status(
+    result: object,
+    *,
+    workflow_id: str,
+    run_id: str,
+) -> str | None:
+    if not isinstance(result, Mapping):
+        return None
+    if "result" in result:
+        if result.get("workflow_id") != workflow_id:
+            return None
+        if "run_id" in result and result.get("run_id") != run_id:
+            return None
+        result = result.get("result")
     if not isinstance(result, Mapping):
         return None
     for key in ("business_status", "verdict", "status", "outcome"):
