@@ -3543,6 +3543,7 @@ def test_v2_workflow_run_list_connects_shared_controller_and_requests_graph_afte
                     "run_id": "run-2026-12-13-a",
                     "status": "unknown",
                     "status_verified": False,
+                    "status_version": "evidence-ledger-v1",
                     "created_at": "2026-12-13T12:00:00Z",
                     "updated_at": "2026-12-13T12:01:00Z",
                 }
@@ -3567,6 +3568,7 @@ def test_v2_workflow_run_list_connects_shared_controller_and_requests_graph_afte
             "run_id": "run-2026-12-13-a",
             "status": "succeeded",
             "business_status": "SUCCEEDED",
+            "status_version": "evidence-ledger-v1",
             "created_at": "2026-12-13T12:00:00Z",
             "updated_at": "2026-12-13T12:01:00Z",
             "worker_state": "completed",

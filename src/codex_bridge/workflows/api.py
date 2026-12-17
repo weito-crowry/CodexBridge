@@ -11,7 +11,12 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from ..ui_control import _valid_origin
-from .monitoring import build_workflow_status, workflow_thread_id, workflow_turn_id
+from .monitoring import (
+    _business_status,
+    build_workflow_status,
+    workflow_thread_id,
+    workflow_turn_id,
+)
 from .service import (
     WorkflowConcurrencyConflict,
     WorkflowNotFoundError,
@@ -149,7 +154,7 @@ def create_workflow_routes(
             return JSONResponse({"error": "internal_error"}, status_code=500)
 
     async def list_workflow_summaries(request: Request) -> Response:
-        """Fast GUI-only header list; status remains explicitly unverified."""
+        """Fast GUI-only header list with only current cached status observations."""
         forbidden = _authorization_error(request, token, ui_port, authorize)
         if forbidden is not None:
             return forbidden
@@ -162,16 +167,22 @@ def create_workflow_routes(
                         {
                             "workflow_id": summary.workflow_id,
                             "run_id": summary.run_id,
-                            "status": "unknown",
+                            "status": summary.status,
+                            "business_status": _public_business_status(summary.business_status),
                             "created_at": summary.created_at,
                             "updated_at": summary.updated_at,
-                            "status_verified": False,
+                            "status_verified": summary.status_verified,
+                            **(
+                                {"status_version": summary.status_version}
+                                if summary.status_version is not None
+                                else {}
+                            ),
                         }
                         for summary in summaries
                     ],
                     "limit": limit,
                     "truncated": len(summaries) == limit,
-                    "projection": "unverified_summary",
+                    "projection": "workflow_summary",
                 }
             )
         except WorkflowRequestError:
@@ -186,7 +197,9 @@ def create_workflow_routes(
         if forbidden is not None:
             return forbidden
         try:
-            snapshot = await service.get_workflow(request.path_params["workflow_id"])
+            snapshot = await service.get_workflow_detail_snapshot(
+                request.path_params["workflow_id"]
+            )
             return JSONResponse(_snapshot_json(snapshot))
         except ValueError:
             return JSONResponse({"error": "invalid_workflow_id"}, status_code=400)
@@ -660,12 +673,14 @@ def _snapshot_json(snapshot: WorkflowSnapshot) -> dict[str, object]:
         "workflow_id": snapshot.workflow_id,
         "run_id": snapshot.run_id,
         "status": snapshot.status,
-        "business_status": snapshot.business_status,
+        "business_status": _public_business_status(snapshot.business_status),
         "created_at": snapshot.created_at,
         "updated_at": snapshot.updated_at,
         "worker_state": snapshot.worker_state,
         "terminal": snapshot.terminal,
     }
+    if snapshot.status_version is not None:
+        result["status_version"] = snapshot.status_version
     if snapshot.job_id is not None:
         result["job_id"] = snapshot.job_id
     if snapshot.thread_id is not None:
@@ -684,6 +699,10 @@ def _snapshot_json(snapshot: WorkflowSnapshot) -> dict[str, object]:
         ]
     result.update(strict_run_metadata_json(snapshot))
     return result
+
+
+def _public_business_status(value: object) -> str | None:
+    return _business_status({"business_status": value})
 
 
 def _workflow_start_json(snapshot: WorkflowSnapshot) -> dict[str, object]:

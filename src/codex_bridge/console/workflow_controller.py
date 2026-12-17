@@ -19,7 +19,8 @@ class WorkflowRunSummary:
     run_id: WorkflowScalar = None
     status: WorkflowScalar = None
     business_status: WorkflowScalar = None
-    status_verified: bool = False
+    status_verified: bool | None = None
+    status_version: WorkflowScalar = None
     created_at: WorkflowScalar = None
     updated_at: WorkflowScalar = None
 
@@ -28,12 +29,14 @@ class WorkflowRunSummary:
         workflow_id = payload.get("workflow_id")
         if not isinstance(workflow_id, str):
             raise ValueError("workflow summary is missing its identity")
+        verified_value = payload.get("status_verified")
         return cls(
             workflow_id=workflow_id,
             run_id=_snapshot_scalar(payload.get("run_id")),
             status=_snapshot_scalar(payload.get("status")),
             business_status=_snapshot_scalar(payload.get("business_status")),
-            status_verified=payload.get("status_verified") is not False,
+            status_verified=verified_value if type(verified_value) is bool else None,
+            status_version=_snapshot_scalar(payload.get("status_version")),
             created_at=_snapshot_scalar(payload.get("created_at")),
             updated_at=_snapshot_scalar(payload.get("updated_at")),
         )
@@ -45,6 +48,7 @@ class WorkflowRunSummary:
             "status": self.status,
             "business_status": self.business_status,
             "status_verified": self.status_verified,
+            "status_version": self.status_version,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -84,6 +88,7 @@ class WorkflowDetailSnapshot:
     run_id: WorkflowScalar = None
     status: WorkflowScalar = None
     business_status: WorkflowScalar = None
+    status_version: WorkflowScalar = None
     created_at: WorkflowScalar = None
     updated_at: WorkflowScalar = None
     job_id: WorkflowScalar = None
@@ -114,6 +119,7 @@ class WorkflowDetailSnapshot:
             run_id=_snapshot_scalar(payload.get("run_id")),
             status=_snapshot_scalar(payload.get("status")),
             business_status=_snapshot_scalar(payload.get("business_status")),
+            status_version=_snapshot_scalar(payload.get("status_version")),
             created_at=_snapshot_scalar(payload.get("created_at")),
             updated_at=_snapshot_scalar(payload.get("updated_at")),
             job_id=_snapshot_scalar(payload.get("job_id")),
@@ -130,6 +136,7 @@ class WorkflowDetailSnapshot:
             "run_id": self.run_id,
             "status": self.status,
             "business_status": self.business_status,
+            "status_version": self.status_version,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "job_id": self.job_id,
@@ -1142,7 +1149,6 @@ class WorkflowManagementController(QObject):
             self._set_list_status("failed", message=message)
             self._set_message(message)
             return
-        previous_rows = {row.workflow_id: row for row in self._workflows}
         rows: list[WorkflowRunSummary] = []
         seen_ids: set[str] = set()
         for row in rows_value[:50]:
@@ -1153,24 +1159,6 @@ class WorkflowManagementController(QObject):
                 continue
             seen_ids.add(workflow_id)
             summary = WorkflowRunSummary.from_payload(row)
-            previous = previous_rows.get(summary.workflow_id)
-            if (
-                summary.status_verified is False
-                and previous is not None
-                and previous.status_verified
-                and isinstance(summary.run_id, str)
-                and summary.run_id == previous.run_id
-                and isinstance(summary.created_at, str)
-                and summary.created_at == previous.created_at
-                and isinstance(summary.updated_at, str)
-                and summary.updated_at == previous.updated_at
-            ):
-                summary = replace(
-                    summary,
-                    status=previous.status,
-                    business_status=previous.business_status,
-                    status_verified=True,
-                )
             rows.append(summary)
         frozen_rows = tuple(rows)
         self._workflows = frozen_rows
@@ -1229,6 +1217,17 @@ class WorkflowManagementController(QObject):
                 self._pending_detail_workflow_id = request.workflow_id
             self._set_read_failure("detail", message)
             return
+        summary = next(
+            (row for row in self._workflows if row.workflow_id == detail.workflow_id),
+            None,
+        )
+        if (
+            summary is not None
+            and isinstance(summary.status_version, str)
+            and summary.status_version != detail.status_version
+        ):
+            self._pending_detail_workflow_id = detail.workflow_id
+            return
         run_id = payload.get("run_id")
         if (
             isinstance(run_id, str)
@@ -1251,10 +1250,18 @@ class WorkflowManagementController(QObject):
             self._request_graph_tasks()
 
     def _share_detail_status_with_list(self, detail: WorkflowDetailSnapshot) -> None:
-        if not isinstance(detail.run_id, str):
+        if (
+            not isinstance(detail.run_id, str)
+            or not isinstance(detail.status_version, str)
+            or not detail.status_version
+        ):
             return
         for index, row in enumerate(self._workflows):
-            if row.workflow_id != detail.workflow_id or row.run_id != detail.run_id:
+            if (
+                row.workflow_id != detail.workflow_id
+                or row.run_id != detail.run_id
+                or row.status_version != detail.status_version
+            ):
                 continue
             updated = replace(
                 row,

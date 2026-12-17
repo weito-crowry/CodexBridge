@@ -426,7 +426,7 @@ def _complete_list(client: FakeClient, workflow_id: str = "run-one") -> Call:
     return call
 
 
-def test_detail_status_is_shared_with_list_and_invalidated_when_summary_changes() -> None:
+def test_detail_status_is_not_shared_without_matching_summary_version() -> None:
     controller, client, view, _graph, _starts, _definitions, _readiness = _controller()
     controller.activate()
     first_list = client.calls[-1]
@@ -467,18 +467,18 @@ def test_detail_status_is_shared_with_list_and_invalidated_when_summary_changes(
     )
 
     first_run = controller.snapshot.workflows[0]
-    assert first_run.status == "succeeded"
-    assert first_run.status_verified is True
-    assert first_run.business_status == "BLOCKED"
-    assert view.rows[0]["business_status"] == "BLOCKED"
+    assert first_run.status == "unknown"
+    assert first_run.status_verified is False
+    assert first_run.business_status is None
+    assert view.rows[0]["status"] == "unknown"
     assert len([call for call in client.calls if call.kind == "detail"]) == 1
 
     controller._request_list()
     unchanged_list = client.calls[-1]
     client.succeed(unchanged_list, summary)
     first_run = controller.snapshot.workflows[0]
-    assert first_run.status == "succeeded"
-    assert first_run.status_verified is True
+    assert first_run.status == "unknown"
+    assert first_run.status_verified is False
     assert len([call for call in client.calls if call.kind == "detail"]) == 1
 
     controller._request_list()

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 import uuid
 from pathlib import Path
 
@@ -15,10 +16,12 @@ from codex_bridge.workflows.interpreter import SAFE_CODEX_JOB_PROMPT
 from codex_bridge.workflows.monitoring import build_workflow_status, workflow_status_to_codex
 from codex_bridge.workflows.service import (
     WorkflowConcurrencyConflict,
+    WorkflowListSummary,
     WorkflowReconciliationRequired,
     WorkflowRequestConflict,
     WorkflowRequestError,
     WorkflowService,
+    WorkflowSnapshot,
     WorkflowStartFailed,
 )
 
@@ -1159,6 +1162,389 @@ async def test_combined_monitoring_uses_only_verified_inner_business_status(
     assert status["status"] == expected_state
     assert codex_status["state"] == expected_state
     assert codex_status["current_execution"]["state"] == expected_state
+
+
+@pytest.mark.asyncio
+async def test_workflow_summary_enrichment_is_nonblocking_bounded_and_fair(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    service, _manager, _workspace = service_fixture
+    summaries = [
+        WorkflowListSummary(
+            workflow_id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"summary-{index}")),
+            run_id=f"run-{index:032x}",
+            status="unknown",
+            created_at=f"created-{index}",
+            updated_at=f"ledger-{index}",
+            ledger_identity=f"request-{index}",
+        )
+        for index in range(8)
+    ]
+    by_id = {summary.workflow_id: summary for summary in summaries}
+    calls: list[str] = []
+    monkeypatch.setattr(
+        service_module,
+        "_list_workflow_summaries",
+        lambda _root, limit: summaries[:limit],
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_workflow_summary_evidence_signatures",
+        lambda _root, rows: {workflow_id: ("evidence-v1",) for workflow_id, _run_id in rows},
+    )
+
+    async def enrich(workflow_id: str) -> tuple[WorkflowSnapshot, dict[str, object]]:
+        calls.append(workflow_id)
+        row = by_id[workflow_id]
+        snapshot = WorkflowSnapshot(
+            workflow_id=workflow_id,
+            run_id=row.run_id,
+            status="succeeded",
+            created_at=row.created_at,
+            updated_at="detail-time",
+            worker_state="completed",
+            terminal=True,
+            business_status="READY_FOR_REVIEW",
+        )
+        now = time.monotonic()
+        service._workflow_monitoring_cache[workflow_id] = (
+            service_module._WorkflowMonitoringCacheEntry(
+                run_id=row.run_id,
+                updated_at=row.updated_at,
+                ledger_identity=row.ledger_identity or "",
+                evidence_signature=("evidence-v1",),
+                expires_at=now + 1,
+                summary_retry_after=0,
+                snapshot=snapshot,
+                tasks={},
+            )
+        )
+        return snapshot, {}
+
+    monkeypatch.setattr(service._workflow_summary_status_projection, "_inspect", enrich)
+
+    with pytest.raises(WorkflowRequestError):
+        await service.list_workflow_summaries(limit=51)
+
+    first = await service.list_workflow_summaries(limit=8)
+    assert all(row.status_verified is False for row in first)
+    first_task = service._workflow_summary_status_projection.task
+    assert first_task is not None
+    await first_task
+    assert calls == [row.workflow_id for row in summaries[:3]]
+
+    second = await service.list_workflow_summaries(limit=8)
+    assert [row.status_verified for row in second] == [
+        True,
+        True,
+        True,
+        False,
+        False,
+        False,
+        False,
+        False,
+    ]
+    second_task = service._workflow_summary_status_projection.task
+    assert second_task is not None
+    await second_task
+    assert calls == [row.workflow_id for row in summaries[:6]]
+
+    third = await service.list_workflow_summaries(limit=8)
+    assert [row.status_verified for row in third] == [
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+        False,
+        False,
+    ]
+    third_task = service._workflow_summary_status_projection.task
+    assert third_task is not None
+    await third_task
+    assert calls == [row.workflow_id for row in summaries]
+
+    fourth = await service.list_workflow_summaries(limit=8)
+    assert all(row.status_verified for row in fourth)
+    assert calls == [row.workflow_id for row in summaries]
+    assert all(row.status_version for row in fourth)
+
+
+@pytest.mark.asyncio
+async def test_workflow_summary_invalidates_on_ledger_or_evidence_change(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    service, _manager, _workspace = service_fixture
+    workflow_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "summary-invalidation"))
+    summary = WorkflowListSummary(
+        workflow_id=workflow_id,
+        run_id="run-summary-invalidation",
+        status="unknown",
+        created_at="created",
+        updated_at="ledger-v1",
+        ledger_identity="request-v1",
+    )
+    signature = [
+        ("evidence-v1",),
+    ]
+    monkeypatch.setattr(
+        service_module,
+        "_list_workflow_summaries",
+        lambda _root, _limit: [summary],
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_workflow_summary_evidence_signatures",
+        lambda _root, rows: {candidate_id: signature[0] for candidate_id, _run_id in rows},
+    )
+    snapshot = WorkflowSnapshot(
+        workflow_id=workflow_id,
+        run_id=summary.run_id,
+        status="failed",
+        created_at="created",
+        updated_at="detail-time",
+        worker_state="failed",
+        terminal=True,
+    )
+    now = time.monotonic()
+    service._workflow_monitoring_cache[workflow_id] = service_module._WorkflowMonitoringCacheEntry(
+        run_id=summary.run_id,
+        updated_at=summary.updated_at,
+        ledger_identity=summary.ledger_identity or "",
+        evidence_signature=signature[0],
+        expires_at=now + 1,
+        summary_retry_after=0,
+        snapshot=snapshot,
+        tasks={},
+    )
+    monkeypatch.setattr(service, "_run_directory", lambda _run_id: Path("unused"))
+
+    current = await service.list_workflow_summaries(limit=1)
+    assert current[0].status == "failed"
+    assert current[0].status_verified is True
+    first_version = current[0].status_version
+    assert first_version is not None
+
+    signature[0] = ("evidence-v2",)
+    changed_evidence = await service.list_workflow_summaries(limit=1)
+    assert changed_evidence[0].status == "unknown"
+    assert changed_evidence[0].status_verified is False
+    assert changed_evidence[0].status_version != first_version
+    evidence_version = changed_evidence[0].status_version
+    task = service._workflow_summary_status_projection.task
+    if task is not None:
+        await task
+    summary = WorkflowListSummary(
+        workflow_id=workflow_id,
+        run_id="run-summary-invalidation",
+        status="unknown",
+        created_at="created",
+        updated_at="ledger-v2",
+        ledger_identity="request-v2",
+    )
+    changed_ledger = await service.list_workflow_summaries(limit=1)
+    assert changed_ledger[0].status == "unknown"
+    assert changed_ledger[0].status_verified is False
+    assert changed_ledger[0].status_version != evidence_version
+    task = service._workflow_summary_status_projection.task
+    if task is not None:
+        await task
+
+
+@pytest.mark.asyncio
+async def test_workflow_summary_keeps_unknown_unverified_without_reinspection(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    service, _manager, _workspace = service_fixture
+    workflow_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "summary-unknown"))
+    summary = WorkflowListSummary(
+        workflow_id=workflow_id,
+        run_id="run-summary-unknown",
+        status="unknown",
+        created_at="created",
+        updated_at="ledger-v1",
+        ledger_identity="request-v1",
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(
+        service_module,
+        "_list_workflow_summaries",
+        lambda _root, _limit: [summary],
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_workflow_summary_evidence_signatures",
+        lambda _root, rows: {candidate_id: ("evidence-v1",) for candidate_id, _run_id in rows},
+    )
+
+    async def inspect_unknown(candidate_id: str) -> tuple[WorkflowSnapshot, dict[str, object]]:
+        calls.append(candidate_id)
+        snapshot = WorkflowSnapshot(
+            workflow_id=candidate_id,
+            run_id=summary.run_id,
+            status="unknown",
+            created_at="created",
+            updated_at="detail-time",
+            worker_state="unknown",
+            terminal=False,
+        )
+        now = time.monotonic()
+        service._workflow_monitoring_cache[candidate_id] = (
+            service_module._WorkflowMonitoringCacheEntry(
+                run_id=summary.run_id,
+                updated_at=summary.updated_at,
+                ledger_identity=summary.ledger_identity or "",
+                evidence_signature=("evidence-v1",),
+                expires_at=now + 1,
+                summary_retry_after=now + 10,
+                snapshot=snapshot,
+                tasks={},
+            )
+        )
+        return snapshot, {}
+
+    monkeypatch.setattr(
+        service._workflow_summary_status_projection,
+        "_inspect",
+        inspect_unknown,
+    )
+    initial = await service.list_workflow_summaries(limit=1)
+    assert initial[0].status_verified is False
+    assert initial[0].status == "unknown"
+    task = service._workflow_summary_status_projection.task
+    assert task is not None
+    await task
+
+    repeated = await service.list_workflow_summaries(limit=1)
+    assert repeated[0].status_verified is False
+    assert repeated[0].status_version == initial[0].status_version
+    assert calls == [workflow_id]
+
+
+@pytest.mark.asyncio
+async def test_workflow_summary_rechecks_ledger_after_evidence_signature_read(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    service, _manager, _workspace = service_fixture
+    workflow_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "summary-ledger-race"))
+    first = WorkflowListSummary(
+        workflow_id=workflow_id,
+        run_id="run-ledger-race",
+        status="unknown",
+        created_at="created",
+        updated_at="ledger-v1",
+        ledger_identity="request-v1",
+    )
+    changed = service_module.replace(first, updated_at="ledger-v2", ledger_identity="request-v2")
+    rows = iter(([first], [changed]))
+    monkeypatch.setattr(
+        service_module,
+        "_list_workflow_summaries",
+        lambda _root, _limit: next(rows),
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_workflow_summary_evidence_signatures",
+        lambda _root, signatures: {
+            candidate_id: ("evidence-v1",) for candidate_id, _run_id in signatures
+        },
+    )
+    snapshot = WorkflowSnapshot(
+        workflow_id=workflow_id,
+        run_id=first.run_id,
+        status="failed",
+        created_at="created",
+        updated_at="detail-time",
+        worker_state="failed",
+        terminal=True,
+    )
+    now = time.monotonic()
+    service._workflow_monitoring_cache[workflow_id] = service_module._WorkflowMonitoringCacheEntry(
+        run_id=first.run_id,
+        updated_at=first.updated_at,
+        ledger_identity=first.ledger_identity or "",
+        evidence_signature=("evidence-v1",),
+        expires_at=now + 1,
+        summary_retry_after=0,
+        snapshot=snapshot,
+        tasks={},
+    )
+
+    result = await service.list_workflow_summaries(limit=1)
+    assert result[0].updated_at == "ledger-v2"
+    assert result[0].status == "unknown"
+    assert result[0].status_verified is False
+    assert result[0].status_version is None
+    task = service._workflow_summary_status_projection.task
+    if task is not None:
+        await task
+
+
+@pytest.mark.asyncio
+async def test_workflow_detail_and_summary_share_only_same_ledger_evidence_version(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    service, _manager, _workspace = service_fixture
+    workflow_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "detail-status-version"))
+    row = service_module._RequestRow(
+        client_request_id="detail-status-version",
+        workflow_id=workflow_id,
+        run_id="run-detail-status-version",
+        request_digest="request-digest-v1",
+        state="completed",
+        created_at="created",
+        updated_at="ledger-v1",
+    )
+    signature = ("evidence-v1",)
+    stable_snapshot = WorkflowSnapshot(
+        workflow_id=workflow_id,
+        run_id=row.run_id,
+        status="failed",
+        created_at="created",
+        updated_at="detail-time-differs-from-ledger",
+        worker_state="failed",
+        terminal=True,
+    )
+    monkeypatch.setattr(service_module, "_find_workflow", lambda _root, _id: row)
+    monkeypatch.setattr(
+        service_module,
+        "_workflow_summary_evidence_signature",
+        lambda _root, _run_id: signature,
+    )
+    monkeypatch.setattr(service_module, "_snapshot", lambda *_args, **_kwargs: stable_snapshot)
+
+    detail = await service.get_workflow_detail_snapshot(workflow_id)
+    expected_version = service_module._workflow_status_version(
+        row.workflow_id,
+        row.run_id,
+        row.updated_at,
+        row.request_digest,
+        signature,
+    )
+    assert detail.updated_at == "detail-time-differs-from-ledger"
+    assert detail.status_version == expected_version
+
+    newer_row = service_module.replace(row, updated_at="ledger-v2")
+    row_reads = iter((row, newer_row))
+    monkeypatch.setattr(service_module, "_find_workflow", lambda _root, _id: next(row_reads))
+    stale = await service.get_workflow_detail_snapshot(workflow_id)
+    assert stale.status_version is None
 
 
 @pytest.mark.asyncio
