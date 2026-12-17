@@ -10,6 +10,7 @@ from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from ..config import BridgeConfig
+from ..native_tasks import NativeTaskError
 from .definition_api import (
     _create_definition_revision,
     _get_definition_revision,
@@ -232,6 +233,75 @@ def register_workflow_definition_tools(
                 return _bounded_definition_response(result)
             except DefinitionError as definition_error:
                 return _definition_error(definition_error)
+            except Exception:
+                return {"error": "internal_error"}
+
+        @mcp.tool()
+        async def workflow_definition_validate_start(
+            ctx: Context,
+            source_yaml: str,
+            max_live_codex_jobs: int = 1,
+            contract: dict[str, Any] | None = _CONTRACT_ARGUMENT_FIELD,
+        ) -> dict[str, Any]:
+            """Start an asynchronous machine validation without creating an App Server turn."""
+            repository, permission_error = repository_for_request("write")
+            if permission_error is not None:
+                return permission_error
+            if _has_unexpected_arguments(ctx, {"source_yaml", "max_live_codex_jobs", "contract"}):
+                return {"error": "workflow_definition_invalid"}
+            if not isinstance(source_yaml, str):
+                return {"error": "invalid_workflow_definition"}
+            if type(max_live_codex_jobs) is not int or max_live_codex_jobs not in {1, 2, 3}:
+                return {"error": "invalid_workflow_definition"}
+            assert repository is not None
+            try:
+                runtime = runtime_lookup()
+                registry = getattr(runtime, "native_task_registry", None)
+            except Exception:
+                registry = None
+            if registry is None:
+                return {"error": "workflow_service_unavailable"}
+            submit = getattr(registry, "submit", None)
+            if not callable(submit):
+                return {"error": "workflow_service_unavailable"}
+            enable_d6 = (
+                config.workflow_strict_child_workflows_enabled
+                and config.workflow_strict_runtime_enabled
+            )
+
+            async def validate() -> dict[str, Any]:
+                try:
+                    validation = await asyncio.to_thread(
+                        _validate_definition_revision,
+                        repository,
+                        source_yaml,
+                        max_live_codex_jobs,
+                        contract=contract,
+                        enable_d6=enable_d6,
+                    )
+                except DefinitionInvalid as error:
+                    return {
+                        "valid": False,
+                        "validation_error": _definition_error(error)["error"],
+                    }
+                except DefinitionError as error:
+                    raise NativeTaskError(_definition_error(error)["error"]) from None
+                result: dict[str, Any] = {
+                    "valid": True,
+                    "source_sha256": validation.source_sha256,
+                    "canonical_sha256": validation.canonical_sha256,
+                    "max_live_codex_jobs": validation.max_live_codex_jobs,
+                }
+                if validation.contract_version is not None:
+                    result["contract_version"] = validation.contract_version
+                    result["contract_sha256"] = validation.contract_sha256
+                return result
+
+            try:
+                accepted = await submit("workflow_definition_validation", validate)
+                return _bounded_definition_response(accepted)
+            except (RuntimeError, ValueError):
+                return {"error": "workflow_service_unavailable"}
             except Exception:
                 return {"error": "internal_error"}
 

@@ -6,11 +6,18 @@ from dataclasses import replace
 
 import httpx2 as httpx
 import pytest
+from starlette.applications import Starlette
 
 from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
 from codex_bridge.ui_api import create_ui_app
+from codex_bridge.workflows.definition_api import create_workflow_definition_routes
 from codex_bridge.workflows.definitions import WorkflowDefinitionRepository
+from codex_bridge.workflows.service import (
+    WorkflowReconciliationRequired,
+    WorkflowSnapshot,
+    WorkflowStartFailed,
+)
 from codex_bridge.workflows.strict_definition_repository import StrictWorkflowDefinitionRepository
 from tests.test_workflows_api import _workflow_yaml
 
@@ -546,3 +553,66 @@ async def test_http_get_preserves_database_and_classifies_corruption_and_large_r
     assert unavailable.status_code == 503
     assert unavailable.json() == {"error": "repository_unavailable"}
     assert corrupt_db.read_bytes() == b"not sqlite"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_status", "expected_error"),
+    [
+        ("started", 202, None),
+        ("failed", 503, "workflow_worker_not_ready"),
+        ("reconcile", 409, "workflow_needs_reconciliation"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_saved_definition_run_responses_include_codex_monitor_ids(
+    tmp_path, outcome: str, expected_status: int, expected_error: str | None
+) -> None:
+    snapshot = WorkflowSnapshot(
+        workflow_id="00000000-0000-4000-8000-000000000264",
+        run_id="run-" + "a" * 32,
+        status="running" if outcome == "started" else "needs_reconciliation",
+        created_at="2026-12-17T00:00:00.000Z",
+        updated_at="2026-12-17T00:00:01.000Z",
+        worker_state="running",
+        terminal=False,
+    )
+
+    class FakeSavedRunService:
+        async def start_saved_workflow(self, **_kwargs):
+            if outcome == "failed":
+                raise WorkflowStartFailed(snapshot)
+            if outcome == "reconcile":
+                raise WorkflowReconciliationRequired(snapshot)
+            return snapshot
+
+    app = Starlette(
+        routes=create_workflow_definition_routes(
+            object(),
+            service=FakeSavedRunService(),
+            token=_TOKEN,
+            ui_port=18001,
+            authorize=lambda _request, token: token == _TOKEN,
+            ready=lambda: True,
+        )
+    )
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        response = await client.post(
+            f"{_BASE}/{_DEFINITION_ID}/runs",
+            headers=_auth(),
+            json={
+                "client_request_id": "saved-run-request-01",
+                "revision": 7,
+                "workspace_root": str(tmp_path),
+                "input": {},
+            },
+        )
+
+    payload = response.json()
+    assert response.status_code == expected_status
+    assert payload["definition_id"] == _DEFINITION_ID
+    assert payload["revision"] == 7
+    assert payload["monitor_thread_id"] == ("codexbridge-workflow-run:v1:" + snapshot.workflow_id)
+    assert payload["monitor_turn_id"] == "codexbridge-workflow-turn:v1:" + snapshot.run_id
+    assert payload["task_kind"] == "workflow_root"
+    if expected_error is not None:
+        assert payload["error"] == expected_error

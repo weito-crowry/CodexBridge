@@ -25,12 +25,14 @@ _DEFINITION_READ_TOOLS = {
 }
 _DEFINITION_WRITE_TOOLS = {
     "workflow_definition_validate",
+    "workflow_definition_validate_start",
     "workflow_definition_create",
     "workflow_definition_update",
 }
 _WORKFLOW_RUN_TOOLS = {
     "workflow_runs_list",
     "workflow_run_get",
+    "workflow_run_status",
     "workflow_run_result",
 }
 _HTTP_BASE = "/ui-api/control/workflow-definitions"
@@ -51,18 +53,30 @@ def _config(tmp_path, permissions: tuple[str, ...] = ()) -> BridgeConfig:
 
 
 class FakeRuntime:
-    def __init__(self, repository: WorkflowDefinitionRepository | None = None) -> None:
+    def __init__(
+        self,
+        repository: WorkflowDefinitionRepository | None = None,
+        native_task_registry=None,
+    ) -> None:
         self.bridge = SimpleNamespace()
         if repository is not None:
             self.workflow_definitions = repository
+        if native_task_registry is not None:
+            self.native_task_registry = native_task_registry
         self.start_count = 0
         self.shutdown_count = 0
 
     async def start(self) -> None:
         self.start_count += 1
+        native_tasks = getattr(self, "native_task_registry", None)
+        if native_tasks is not None:
+            native_tasks.initialize()
 
     async def shutdown(self) -> None:
         self.shutdown_count += 1
+        native_tasks = getattr(self, "native_task_registry", None)
+        if native_tasks is not None:
+            await native_tasks.close()
 
 
 @asynccontextmanager
@@ -92,6 +106,53 @@ def _source(name: str, prompt: str) -> str:
 
 def _http_transport(app):
     return httpx.ASGITransport(app=app, client=("127.0.0.1", 1234))
+
+
+@pytest.mark.asyncio
+async def test_async_validation_returns_codex_monitor_ids_and_invalid_result(
+    tmp_path, monkeypatch
+) -> None:
+    from codex_bridge.native_tasks import NativeTaskRegistry
+    from codex_bridge.workflows import definition_mcp
+    from codex_bridge.workflows.definitions import DefinitionInvalid
+
+    registry = NativeTaskRegistry(tmp_path / "state" / "native-tasks.sqlite")
+    runtime = FakeRuntime(WorkflowDefinitionRepository(tmp_path / "state"), registry)
+    app = create_app(_config(tmp_path, ("write",)), runtime_factory=lambda _: runtime)
+
+    def invalid_validation(*_args, **_kwargs):
+        raise DefinitionInvalid("PRIVATE-VALIDATION-DETAIL")
+
+    monkeypatch.setattr(definition_mcp, "_validate_definition_revision", invalid_validation)
+
+    async with _mcp_client(app) as client:
+        accepted = await client.call_tool(
+            "workflow_definition_validate_start",
+            {"source_yaml": _source("async-invalid", "private validation prompt")},
+        )
+        assert accepted.structured_content["status"] in {"queued", "in_progress"}
+        assert accepted.structured_content["task_kind"] == "workflow_definition_validation"
+        status = await client.call_tool(
+            "codex_status",
+            {"thread_id": accepted.structured_content["thread_id"]},
+        )
+        waited = await client.call_tool(
+            "codex_wait",
+            {
+                "thread_id": accepted.structured_content["thread_id"],
+                "turn_id": accepted.structured_content["turn_id"],
+                "timeout_seconds": 2,
+            },
+        )
+
+    assert status.structured_content["thread_id"] == accepted.structured_content["thread_id"]
+    assert waited.structured_content["state"] == "completed"
+    assert waited.structured_content["native_task"]["result"] == {
+        "valid": False,
+        "validation_error": "workflow_definition_invalid",
+    }
+    assert "PRIVATE-VALIDATION-DETAIL" not in str(waited.structured_content)
+    assert "private validation prompt" not in str(waited.structured_content)
 
 
 @pytest.mark.parametrize(

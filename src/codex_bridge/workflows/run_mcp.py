@@ -17,6 +17,7 @@ from .definitions import (
     DefinitionRepositoryUnavailable,
     WorkflowDefinitionRepository,
 )
+from .monitoring import workflow_thread_id, workflow_turn_id
 from .service import (
     _SAVED_RUN_INPUT_MISSING,
     WorkflowConcurrencyConflict,
@@ -153,6 +154,9 @@ def _run_response(
         "status": snapshot.status,
         "definition_id": definition_id,
         "revision": revision,
+        "monitor_thread_id": workflow_thread_id(snapshot.workflow_id),
+        "monitor_turn_id": workflow_turn_id(snapshot.run_id),
+        "task_kind": "workflow_root",
     }
     response.update(strict_run_metadata_json(snapshot))
     return response

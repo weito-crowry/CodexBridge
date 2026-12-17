@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -162,6 +163,7 @@ def _valid_payload(workspace: Path) -> dict[str, Any]:
         ("POST", _PATH),
         ("GET", _PATH),
         ("GET", _PATH + "/00000000-0000-4000-8000-000000000001"),
+        ("GET", _PATH + "/00000000-0000-4000-8000-000000000001/status"),
         ("GET", _PATH + "/00000000-0000-4000-8000-000000000001/result"),
     ],
 )
@@ -255,11 +257,22 @@ async def test_workflow_post_returns_durable_run_and_status_is_redacted(tmp_path
             _PATH + "/" + started["workflow_id"],
             headers={"authorization": f"Bearer {_TOKEN}"},
         )
+        monitor = await client.get(
+            _PATH + "/" + started["workflow_id"] + "/status",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+        )
         listing = await client.get(_PATH, headers={"authorization": f"Bearer {_TOKEN}"})
 
     assert started["status"] == "running"
+    assert started["monitor_thread_id"] == ("codexbridge-workflow-run:v1:" + started["workflow_id"])
+    assert started["monitor_turn_id"] == "codexbridge-workflow-turn:v1:" + started["run_id"]
+    assert started["task_kind"] == "workflow_root"
     assert detail.status_code == 200
     assert detail.json()["status"] == "running"
+    assert monitor.status_code == 200
+    assert monitor.json()["thread_id"] == started["monitor_thread_id"]
+    assert monitor.json()["turn_id"] == started["monitor_turn_id"]
+    assert monitor.json()["lifecycle_status"] == "running"
     assert listing.status_code == 200
     assert len(listing.json()["workflows"]) == 1
     assert set(listing.json()["workflows"][0]) == {
@@ -269,10 +282,163 @@ async def test_workflow_post_returns_durable_run_and_status_is_redacted(tmp_path
         "updated_at",
     }
     assert len(manager.start_calls) == 1
-    for response in (accepted, detail, listing):
+    for response in (accepted, detail, monitor, listing):
         assert _TOKEN not in response.text
         assert str(workspace) not in response.text
         assert _workflow_yaml() not in response.text
+
+
+@pytest.mark.asyncio
+async def test_running_workflow_candidates_include_old_active_run_beyond_terminal_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root = tmp_path / "state" / "workflows"
+    state_root.mkdir(parents=True)
+    database = state_root / "requests.sqlite"
+    rows: list[tuple[str, str, str, str, str, str, str]] = []
+    for index in range(105):
+        rows.append(
+            (
+                f"completed-history-{index:03d}",
+                str(uuid.uuid4()),
+                "run-" + f"{index:032x}",
+                "a" * 64,
+                "succeeded",
+                f"2026-12-17T00:{index // 60:02d}:{index % 60:02d}.000Z",
+                f"2026-12-17T00:{index // 60:02d}:{index % 60:02d}.000Z",
+            )
+        )
+    active_workflow_id = "00000000-0000-4000-8000-000000000264"
+    active_run_id = "run-" + "f" * 32
+    rows.append(
+        (
+            "old-active-request-264",
+            active_workflow_id,
+            active_run_id,
+            "b" * 64,
+            "running",
+            "2026-01-01T00:00:00.000Z",
+            "2026-01-01T00:00:00.000Z",
+        )
+    )
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE workflow_requests (client_request_id TEXT, workflow_id TEXT, "
+            "run_id TEXT, request_digest TEXT, state TEXT, created_at TEXT, updated_at TEXT)"
+        )
+        connection.executemany("INSERT INTO workflow_requests VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+
+    manager = FakeWorkerManager(state_root, tmp_path)
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    inspected: list[str] = []
+
+    def fake_snapshot(_root, row, **_kwargs):
+        inspected.append(row.run_id)
+        return WorkflowSnapshot(
+            workflow_id=row.workflow_id,
+            run_id=row.run_id,
+            status=row.state,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+            worker_state="running",
+            terminal=row.state in {"succeeded", "failed", "failed_to_start"},
+        )
+
+    monkeypatch.setattr("codex_bridge.workflows.service._snapshot", fake_snapshot)
+    active = await service.list_running_workflows(limit=101)
+
+    assert [item.workflow_id for item in active] == [active_workflow_id]
+    assert inspected == [active_run_id]
+
+
+@pytest.mark.parametrize("history_rows", [1, 10_000])
+@pytest.mark.asyncio
+async def test_monitoring_snapshot_cache_reuses_projection_until_evidence_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    history_rows: int,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+    from codex_bridge.workflows import task_projection
+
+    state_root = tmp_path / "state" / "workflows"
+    state_root.mkdir(parents=True)
+    run_id = "run-" + "c" * 32
+    workflow_id = "00000000-0000-4000-8000-000000000265"
+    run_directory = state_root / run_id
+    run_directory.mkdir()
+    evidence_database = run_directory / "d6-node-observations.sqlite"
+    with sqlite3.connect(evidence_database) as connection:
+        connection.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+        connection.executemany(
+            "INSERT INTO events(payload) VALUES (?)",
+            ((b"evidence-row" * 8,) for _ in range(history_rows)),
+        )
+    ledger = state_root / "requests.sqlite"
+    with sqlite3.connect(ledger) as connection:
+        connection.execute(
+            "CREATE TABLE workflow_requests (client_request_id TEXT, workflow_id TEXT, "
+            "run_id TEXT, request_digest TEXT, state TEXT, created_at TEXT, updated_at TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO workflow_requests VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "monitor-cache-request-01",
+                workflow_id,
+                run_id,
+                "c" * 64,
+                "running",
+                "2026-12-17T00:00:00.000Z",
+                "2026-12-17T00:00:00.000Z",
+            ),
+        )
+    manager = FakeWorkerManager(state_root, tmp_path)
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    inspection_calls: list[str] = []
+    projection_calls: list[str] = []
+
+    def fake_inspect(_root, row, **_kwargs):
+        inspection_calls.append(row.run_id)
+        return object()
+
+    def fake_snapshot(row, _inspection):
+        return WorkflowSnapshot(
+            workflow_id=row.workflow_id,
+            run_id=row.run_id,
+            status="running",
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+            worker_state="running",
+            terminal=False,
+        )
+
+    def fake_project(_root, row, _inspection, **_kwargs):
+        projection_calls.append(row.run_id)
+        return {"schema_version": 2, "workflow_id": row.workflow_id, "run_id": row.run_id}
+
+    monkeypatch.setattr(service_module, "_inspect_run", fake_inspect)
+    monkeypatch.setattr(service_module, "_snapshot_from_inspection", fake_snapshot)
+    monkeypatch.setattr(task_projection, "project_workflow_tasks", fake_project)
+
+    started = time.perf_counter()
+    await service.get_workflow_monitoring_snapshot(workflow_id)
+    cold_ms = (time.perf_counter() - started) * 1000
+    started = time.perf_counter()
+    await service.get_workflow_monitoring_snapshot(workflow_id)
+    warm_ms = (time.perf_counter() - started) * 1000
+    assert inspection_calls == [run_id]
+    assert projection_calls == [run_id]
+
+    evidence_database.touch()
+    await service.get_workflow_monitoring_snapshot(workflow_id)
+
+    assert inspection_calls == [run_id, run_id]
+    assert projection_calls == [run_id, run_id]
+    print(
+        "MONITORING_CACHE_PERF "
+        f"history_rows={history_rows} cold_ms={cold_ms:.3f} warm_ms={warm_ms:.3f} "
+        "three_polls=2_inspections/2_projections"
+    )
 
 
 @pytest.mark.asyncio

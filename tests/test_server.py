@@ -109,6 +109,14 @@ class FakeRuntime:
         self.shutdown_count += 1
 
 
+class FakeWorkflowService:
+    def __init__(self) -> None:
+        self.terminal_publisher = None
+
+    def set_terminal_publisher(self, publisher) -> None:
+        self.terminal_publisher = publisher
+
+
 class FakeRemoteProvider:
     def __init__(self, settings: GitHubMcpConfig) -> None:
         self.config = settings
@@ -866,6 +874,7 @@ async def test_mcp_events_lifecycle_initializes_database_and_stops_worker(tmp_pa
         mcp_events=McpEventsConfig(enabled=True, db_path=tmp_path / "events.sqlite3"),
     )
     runtime = FakeRuntime()
+    runtime.workflow_service = FakeWorkflowService()
     app = create_app(settings, runtime_factory=lambda _: runtime)
     native_tools = {tool.name for tool in app.state.mcp_server._tool_manager.list_tools()}
 
@@ -875,6 +884,25 @@ async def test_mcp_events_lifecycle_initializes_database_and_stops_worker(tmp_pa
         assert events is not None
         assert (tmp_path / "events.sqlite3").exists()
         assert events.worker._task is not None
+        assert callable(runtime.workflow_service.terminal_publisher)
+        published: list[tuple[str, str, str, str]] = []
+        events.publish_terminal = lambda target_id, thread_id, turn_id, status: published.append(
+            (target_id, thread_id, turn_id, status)
+        )
+        runtime.workflow_service.terminal_publisher(
+            "codexbridge-workflow-run:v1:workflow-id",
+            "codexbridge-workflow-turn:v1:run-id",
+            "failed",
+        )
+        local_target_id = next(target.id for target in settings.targets if target.kind == "local")
+        assert published == [
+            (
+                local_target_id,
+                "codexbridge-workflow-run:v1:workflow-id",
+                "codexbridge-workflow-turn:v1:run-id",
+                "failed",
+            )
+        ]
         result = await app.state.mcp_router.list_tools(None, None)
         assert {tool.name for tool in result.tools} == native_tools
         assert not {"events/list", "events/subscribe", "events/unsubscribe"} & native_tools
@@ -1088,6 +1116,14 @@ async def test_execution_target_tool_schemas_are_explicit_and_optional(tmp_path)
     assert "target_id" not in tools["codex_threads"].input_schema.get("required", [])
     assert tools["codex_threads"].input_schema["properties"]["running_only"]["type"] == "boolean"
     assert "running_only" not in tools["codex_threads"].input_schema.get("required", [])
+    limit_schema = tools["codex_threads"].input_schema["properties"]["limit"]
+    assert "minimum" not in limit_schema
+    assert "maximum" not in limit_schema
+    assert "running_only" in limit_schema["description"]
+    assert "1-100" in limit_schema["description"]
+    assert "does not cap" in limit_schema["description"]
+    assert tools["codex_threads"].description is not None
+    assert "overflow" in tools["codex_threads"].description.casefold()
 
 
 @pytest.mark.asyncio
@@ -1107,7 +1143,7 @@ async def test_codex_threads_forwards_running_only_to_local_bridge(tmp_path) -> 
     assert runtime.bridge.thread_options == {
         "thread_id": None,
         "include_history": False,
-        "limit": 20,
+        "limit": 100,
         "cursor": None,
         "running_only": True,
     }
@@ -1184,7 +1220,7 @@ async def test_text_only_codex_setup_returns_target_ids_and_selection_guidance(
     )
 
     class FakeSetupRouter:
-        def __init__(self, *_args: Any) -> None:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
         async def start(self) -> None:

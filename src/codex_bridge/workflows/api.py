@@ -11,6 +11,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from ..ui_control import _valid_origin
+from .monitoring import build_workflow_status, workflow_thread_id, workflow_turn_id
 from .service import (
     WorkflowConcurrencyConflict,
     WorkflowNotFoundError,
@@ -27,6 +28,7 @@ from .service import (
 _MAX_BODY_BYTES = 128 * 1024
 _MAX_WORKFLOW_YAML_BYTES = 64 * 1024
 _MAX_TASK_EVENT_QUERY_LIMIT = 100
+_MAX_STATUS_RESPONSE_BYTES = 64 * 1024
 
 
 class WorkflowPayloadTooLarge(WorkflowRequestError):
@@ -52,6 +54,7 @@ def create_workflow_routes(
     ui_port: int,
     authorize: Callable[[Request, str | None], bool],
     ready: Callable[[], bool],
+    definition_repository: object | None = None,
 ) -> list[Route]:
     async def start(request: Request) -> Response:
         forbidden = _authorization_error(request, token, ui_port, authorize)
@@ -96,7 +99,7 @@ def create_workflow_routes(
                 workspace_root=workspace_root,
                 max_live_codex_jobs=max_live_codex_jobs,
             )
-            return JSONResponse(_snapshot_json(snapshot), status_code=202)
+            return JSONResponse(_workflow_start_json(snapshot), status_code=202)
         except WorkflowRequestError:
             return JSONResponse({"error": "invalid_workflow_request"}, status_code=400)
         except WorkflowRequestConflict:
@@ -107,7 +110,7 @@ def create_workflow_routes(
             return JSONResponse(
                 {
                     "error": "workflow_worker_not_ready",
-                    **_snapshot_json(error.snapshot),
+                    **_workflow_start_json(error.snapshot),
                 },
                 status_code=503,
             )
@@ -115,7 +118,7 @@ def create_workflow_routes(
             return JSONResponse(
                 {
                     "error": "workflow_needs_reconciliation",
-                    **_snapshot_json(error.snapshot),
+                    **_workflow_start_json(error.snapshot),
                 },
                 status_code=409,
             )
@@ -185,6 +188,34 @@ def create_workflow_routes(
         try:
             snapshot = await service.get_workflow(request.path_params["workflow_id"])
             return JSONResponse(_snapshot_json(snapshot))
+        except ValueError:
+            return JSONResponse({"error": "invalid_workflow_id"}, status_code=400)
+        except WorkflowNotFoundError:
+            return JSONResponse({"error": "workflow_not_found"}, status_code=404)
+        except WorkflowServiceUnavailable:
+            return JSONResponse({"error": "workflow_service_unavailable"}, status_code=503)
+        except Exception:
+            return JSONResponse({"error": "internal_error"}, status_code=500)
+
+    async def workflow_status(request: Request) -> Response:
+        forbidden = _authorization_error(request, token, ui_port, authorize)
+        if forbidden is not None:
+            return forbidden
+        try:
+            status = await build_workflow_status(
+                service,
+                request.path_params["workflow_id"],
+                definition_repository=definition_repository,
+            )
+            encoded = json.dumps(
+                status,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            if len(encoded) > _MAX_STATUS_RESPONSE_BYTES:
+                return JSONResponse({"error": "response_too_large"}, status_code=413)
+            return JSONResponse(status)
         except ValueError:
             return JSONResponse({"error": "invalid_workflow_id"}, status_code=400)
         except WorkflowNotFoundError:
@@ -419,6 +450,11 @@ def create_workflow_routes(
             methods=["GET"],
         ),
         Route(
+            "/ui-api/control/workflows/{workflow_id}/status",
+            workflow_status,
+            methods=["GET"],
+        ),
+        Route(
             "/ui-api/control/workflows/{workflow_id}/task-events",
             workflow_task_events,
             methods=["GET"],
@@ -647,6 +683,15 @@ def _snapshot_json(snapshot: WorkflowSnapshot) -> dict[str, object]:
         ]
     result.update(strict_run_metadata_json(snapshot))
     return result
+
+
+def _workflow_start_json(snapshot: WorkflowSnapshot) -> dict[str, object]:
+    return {
+        **_snapshot_json(snapshot),
+        "monitor_thread_id": workflow_thread_id(snapshot.workflow_id),
+        "monitor_turn_id": workflow_turn_id(snapshot.run_id),
+        "task_kind": "workflow_root",
+    }
 
 
 def _list_item_json(snapshot: WorkflowSnapshot) -> dict[str, object]:
