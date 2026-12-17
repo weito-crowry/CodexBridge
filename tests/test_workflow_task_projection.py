@@ -25,7 +25,7 @@ from codex_bridge.workflows.interpreter import (
     compute_task_action,
     parse_workflow_text,
 )
-from codex_bridge.workflows.monitoring import build_workflow_status
+from codex_bridge.workflows.monitoring import _recent_failures, build_workflow_status
 from codex_bridge.workflows.node_events import NodeEventWriter
 from codex_bridge.workflows.service import (
     WorkflowService,
@@ -319,8 +319,10 @@ async def test_task_projection_exposes_safe_graph_and_observed_execution_only(
 
 
 @pytest.mark.asyncio
-async def test_persisted_non_d6_failure_projects_phase_without_claiming_workflow_completion(
+@pytest.mark.parametrize("reconciliation_marker", [False, True])
+async def test_persisted_non_d6_failure_projects_safe_diagnostics_without_workflow_completion(
     tmp_path: Path,
+    reconciliation_marker: bool,
 ) -> None:
     definition = _definition()
     definition["do"][0] = {"failing_step": {"set": {"value": "${ .private_secret }"}}}
@@ -346,6 +348,23 @@ async def test_persisted_non_d6_failure_projects_phase_without_claiming_workflow
     finally:
         writer.close()
 
+    if reconciliation_marker:
+        adapter = CodexJobAdapter(run_dir / "codex_jobs.sqlite")
+        job = adapter.prepare_job(
+            snapshot.workflow_id,
+            "do[0].failing_step",
+            SAFE_CODEX_JOB_PROMPT,
+            run_dir,
+            port=18001,
+            workspace_root=tmp_path / "workspace",
+            allowed_roots=(str(tmp_path),),
+        )
+        adapter.mark_reconciliation(
+            job["job_id"],
+            "PRIVATE-RECONCILIATION-REASON",
+            details={"private": "PRIVATE-RECONCILIATION-DETAILS"},
+        )
+
     projection = await service.get_workflow_tasks(snapshot.workflow_id)
     status = await build_workflow_status(
         service,
@@ -357,18 +376,123 @@ async def test_persisted_non_d6_failure_projects_phase_without_claiming_workflow
     execution = node["executions"][0]
     failure = status["recent_failures"][0]
 
-    assert node["state"] == "failed"
-    assert execution["state"] == "failed"
+    expected_state = "needs_reconciliation" if reconciliation_marker else "failed"
+    assert node["state"] == expected_state
+    assert execution["state"] == expected_state
     assert execution["failure_phase"] == "operation"
     assert failure["reason_code"] == "node_failed"
     assert failure["node_pointer"] == "/do/0/failing_step"
     assert failure["failure_phase"] == "operation"
     assert projection["coverage"] == status["coverage"] == "partial"
-    assert projection["coverage_reason"] == status["coverage_reason"] == "workflow_not_confirmed"
+    expected_coverage_reason = (
+        "evidence_conflict" if reconciliation_marker else "workflow_not_confirmed"
+    )
+    assert projection["coverage_reason"] == status["coverage_reason"] == expected_coverage_reason
     assert "PRIVATE-FAILURE-TEXT" not in repr(projection)
     assert "PRIVATE-INPUT" not in repr(projection)
     assert "PRIVATE-FAILURE-TEXT" not in repr(status)
     assert "PRIVATE-INPUT" not in repr(status)
+    assert "PRIVATE-RECONCILIATION-REASON" not in repr(status)
+    assert "PRIVATE-RECONCILIATION-DETAILS" not in repr(status)
+
+
+def test_recent_failures_includes_reconciliation_with_projected_task_failed_phase() -> None:
+    failures = _recent_failures(
+        {
+            "schema_version": 1,
+            "nodes": [
+                {
+                    "node_id": "/do/0/failing_step",
+                    "executions": [
+                        {
+                            "execution_id": "exec-reconcile-0001",
+                            "state": "needs_reconciliation",
+                            "completed_at": "2026-12-17T00:00:00Z",
+                            "failure_phase": "operation",
+                            "private_exception": "PRIVATE-EXCEPTION",
+                            "private_input": "PRIVATE-INPUT",
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+
+    assert failures == [
+        {
+            "reason_code": "node_failed",
+            "node_pointer": "/do/0/failing_step",
+            "occurred_at": "2026-12-17T00:00:00Z",
+            "failure_phase": "operation",
+        }
+    ]
+
+
+def test_recent_failures_omits_reconciliation_without_task_failed_evidence() -> None:
+    failures = _recent_failures(
+        {
+            "schema_version": 1,
+            "nodes": [
+                {
+                    "node_id": "/do/0/unconfirmed_step",
+                    "executions": [
+                        {
+                            "execution_id": "exec-reconcile-0002",
+                            "state": "needs_reconciliation",
+                            "completed_at": "2026-12-17T00:00:00Z",
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+
+    assert failures == []
+
+
+def test_recent_failures_deduplicates_bounds_and_returns_only_safe_fields() -> None:
+    nodes = [
+        {
+            "node_id": f"/do/{index}/failing_step",
+            "executions": [
+                {
+                    "execution_id": f"exec-failed-{index:04d}",
+                    "state": "needs_reconciliation",
+                    "completed_at": f"2026-12-17T00:00:{index:02d}Z",
+                    "failure_phase": "operation",
+                    "private_exception": "PRIVATE-EXCEPTION",
+                    "private_input": "PRIVATE-INPUT",
+                }
+            ],
+        }
+        for index in range(7)
+    ]
+    nodes.append(
+        {
+            "node_id": "/do/6/duplicate",
+            "executions": [
+                {
+                    "execution_id": "exec-failed-0006",
+                    "state": "needs_reconciliation",
+                    "completed_at": "2026-12-17T00:00:06Z",
+                    "failure_phase": "operation",
+                }
+            ],
+        }
+    )
+
+    failures = _recent_failures({"schema_version": 1, "nodes": nodes})
+    encoded = json.dumps(failures, ensure_ascii=False)
+
+    assert len(failures) == 5
+    assert len({item["node_pointer"] for item in failures}) == 5
+    assert failures[0]["node_pointer"] == "/do/6/failing_step"
+    assert all(
+        set(item) <= {"reason_code", "node_pointer", "occurred_at", "failure_phase"}
+        for item in failures
+    )
+    assert "PRIVATE-EXCEPTION" not in encoded
+    assert "PRIVATE-INPUT" not in encoded
 
 
 @pytest.mark.asyncio
