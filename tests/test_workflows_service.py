@@ -27,8 +27,10 @@ from codex_bridge.workflows.service import (
     WorkflowService,
     WorkflowStartFailed,
     _mark_terminal_evidence_verified,
+    _RequestRow,
     _RunInspection,
     _StrictRunMetadata,
+    _verified_terminal_evidence_identity,
 )
 
 
@@ -131,7 +133,7 @@ def service_fixture(tmp_path: Path) -> tuple[WorkflowService, FakeWorkerManager,
 def test_terminal_evidence_verification_rejects_active_jobs_and_agents() -> None:
     active_job = _RunInspection(
         "failed",
-        "failed",
+        "completed",
         None,
         None,
         None,
@@ -140,7 +142,7 @@ def test_terminal_evidence_verification_rejects_active_jobs_and_agents() -> None
     )
     active_agent = _RunInspection(
         "failed",
-        "failed",
+        "completed",
         None,
         None,
         None,
@@ -159,6 +161,41 @@ def test_terminal_evidence_verification_rejects_active_jobs_and_agents() -> None
 
     assert _mark_terminal_evidence_verified(active_job)._terminal_evidence_verified is False
     assert _mark_terminal_evidence_verified(active_agent)._terminal_evidence_verified is False
+
+
+@pytest.mark.parametrize("worker_state", ["not_started", "unknown", None, "running"])
+def test_terminal_evidence_requires_explicit_worker_exit(worker_state: str | None) -> None:
+    workflow_id = "03cdbf21-70e2-49f6-8894-161f326297f1"
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    row = _RequestRow(
+        client_request_id="issue295-worker-proof",
+        workflow_id=workflow_id,
+        run_id=run_id,
+        request_digest="a" * 64,
+        state="failed",
+        created_at="2026-12-18T00:00:00Z",
+        updated_at="2026-12-18T00:00:01Z",
+    )
+    inspection = _RunInspection(
+        "failed",
+        worker_state,
+        None,
+        None,
+        None,
+        "2026-12-18T00:00:01Z",
+    )
+    already_marked = _RunInspection(
+        "failed",
+        worker_state,
+        None,
+        None,
+        None,
+        "2026-12-18T00:00:01Z",
+        _terminal_evidence_verified=True,
+    )
+
+    assert _mark_terminal_evidence_verified(inspection)._terminal_evidence_verified is False
+    assert _verified_terminal_evidence_identity(row, already_marked) is None
 
 
 @pytest.mark.asyncio
@@ -1256,14 +1293,25 @@ async def test_success_projects_running_until_worker_entry_completes(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("worker_state", "dbos_status", "job_state", "expected"),
+    ("worker_state", "dbos_status", "job_state", "expected", "expected_verified"),
     [
-        ("running", "SUCCESS", "FAILED", "failed"),
-        ("running", "ERROR", None, "failed"),
-        ("failed", "SUCCESS", None, "failed_to_start"),
-        ("failed", "FAILED", None, "failed"),
+        ("running", "SUCCESS", "FAILED", "failed", False),
+        ("running", "ERROR", None, "failed", False),
+        ("not_started", "SUCCESS", "FAILED", "failed", False),
+        ("not_started", "ERROR", None, "failed", False),
+        ("failed", "SUCCESS", None, "failed_to_start", False),
+        ("failed", "FAILED", None, "failed", True),
+        ("completed", "FAILED", None, "failed", True),
     ],
-    ids=["failed_job", "dbos_error", "worker_failed", "persisted_terminal_failure"],
+    ids=[
+        "failed_job_running_worker",
+        "dbos_error_running_worker",
+        "failed_job_without_worker_exit",
+        "dbos_error_without_worker_exit",
+        "failed_to_start",
+        "persisted_worker_failure",
+        "completed_worker_failure",
+    ],
 )
 async def test_explicit_failure_states_are_not_overridden_by_saved_result(
     service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
@@ -1271,6 +1319,7 @@ async def test_explicit_failure_states_are_not_overridden_by_saved_result(
     dbos_status: str,
     job_state: str | None,
     expected: str,
+    expected_verified: bool,
 ) -> None:
     service, manager, workspace = service_fixture
     accepted = await service.start_workflow(
@@ -1298,11 +1347,19 @@ async def test_explicit_failure_states_are_not_overridden_by_saved_result(
                 "INSERT INTO jobs VALUES ('job-1', ?, ?, NULL, NULL)",
                 (accepted.workflow_id, job_state),
             )
-    if worker_state == "failed":
+    if worker_state in {"failed", "completed"}:
         (run_dir / "worker-entry-status.json").write_text(
-            json.dumps({"state": "failed", "exit_code": 1, "error_code": "worker_failed"}),
+            json.dumps(
+                {
+                    "state": worker_state,
+                    "exit_code": 1 if worker_state == "failed" else 0,
+                    "error_code": "worker_failed" if worker_state == "failed" else None,
+                }
+            ),
             encoding="utf-8",
         )
+    elif worker_state == "not_started":
+        (run_dir / "worker-entry-status.json").unlink()
     (run_dir / "result.json").write_text(
         json.dumps(
             {
@@ -1324,9 +1381,7 @@ async def test_explicit_failure_states_are_not_overridden_by_saved_result(
     observation = workflow_status_to_codex(lifecycle)
 
     assert snapshot.status == expected
-    assert observation["terminal_verified"] is (
-        worker_state == "failed" and dbos_status == "FAILED" and job_state is None
-    )
+    assert observation["terminal_verified"] is expected_verified
     assert observation["current_execution"]["evidence"] == "persisted"
 
 

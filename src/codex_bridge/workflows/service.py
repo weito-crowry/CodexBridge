@@ -6418,7 +6418,7 @@ def _verified_terminal_evidence_identity(
     if (
         not inspection._terminal_evidence_verified
         or inspection.status not in {"succeeded", "failed", "interrupted", "timed_out"}
-        or inspection.worker_state == "running"
+        or inspection.worker_state not in {"completed", "failed"}
         or (inspection._strict_candidate and not inspection._strict_verified)
     ):
         return None
@@ -6511,7 +6511,7 @@ def _mark_terminal_evidence_verified(
 ) -> _RunInspection:
     if (
         inspection.status not in {"succeeded", "failed", "interrupted", "timed_out"}
-        or inspection.worker_state == "running"
+        or inspection.worker_state not in {"completed", "failed"}
         or active_job_evidence
         or active_agent_evidence
         or any(job.state.upper() not in {"SUCCEEDED", "FAILED"} for job in inspection.jobs)
