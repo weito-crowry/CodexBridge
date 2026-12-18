@@ -1261,11 +1261,15 @@ def test_worker_completes_three_sorted_jobs_and_replays_without_new_posts(
     assert steps.cache_hits >= 6
 
 
-def test_worker_completes_one_fake_codex_job_and_replays_without_duplicate_journal_rows(
+@pytest.mark.asyncio
+async def test_worker_completes_one_fake_codex_job_and_replays_without_duplicate_journal_rows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from types import SimpleNamespace
+
     from codex_bridge.workflows import worker
+    from codex_bridge.workflows.service import WorkflowService
 
     run_dir = tmp_path / "state-single"
     workspace_root = tmp_path / "workspace-single"
@@ -1288,6 +1292,14 @@ def test_worker_completes_one_fake_codex_job_and_replays_without_duplicate_journ
     )
     adapter = worker.CodexJobAdapter(run_dir / "codex_jobs.sqlite")
     first_jobs = adapter.get_jobs_for_workflow(_FakeDBOS.workflow_id)
+    job = first_jobs[0]
+    recreated_service = WorkflowService(
+        SimpleNamespace(state_root=run_dir.parent, allowed_roots=()),
+        codex_bridge_port=18001,
+    )
+    origins_without_monitoring = await recreated_service.lookup_workflow_child_origins(
+        ((job["thread_id"], job["turn_id"]),),
+    )
     first_journal = _node_event_snapshot(run_dir)
     replayed = _run_fake_worker(
         run_dir,
@@ -1303,6 +1315,9 @@ def test_worker_completes_one_fake_codex_job_and_replays_without_duplicate_journ
     assert first_result["status"] == "SUCCEEDED"
     assert first_result["result"]["final_text"] == "PRIVATE-FAKE-RESPONSE"
     assert [job["task_identity"] for job in first_jobs] == ["do[0].first"]
+    assert origins_without_monitoring == {
+        (job["thread_id"], job["turn_id"]): (_FakeDBOS.workflow_id, run_dir.name)
+    }
     assert [row[6] for row in first_journal if row[8] == "task_completed"] == ["do[0].first"]
     assert replayed == first_result
     assert _node_event_snapshot(run_dir) == first_journal

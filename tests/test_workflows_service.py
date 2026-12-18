@@ -399,6 +399,34 @@ async def test_workflow_child_origin_lookup_ignores_missing_and_corrupt_indexes(
     assert await service.lookup_workflow_child_origins(pair) == {}
 
 
+def test_child_origin_write_failure_is_not_cached_as_saved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "workflow-state"
+    candidate = ("thread-retry", "turn-retry", "workflow", "run", "codex_job", "job-retry")
+    connect_write = workflow_child_origins._connect_write
+
+    def unavailable(_database: Path) -> sqlite3.Connection:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(workflow_child_origins, "_connect_write", unavailable)
+    assert not workflow_child_origins.try_record_verified_workflow_child_origin(
+        state_root,
+        candidate,
+    )
+
+    monkeypatch.setattr(workflow_child_origins, "_connect_write", connect_write)
+    assert workflow_child_origins.try_record_verified_workflow_child_origin(
+        state_root,
+        candidate,
+    )
+    assert workflow_child_origins.lookup_workflow_child_origins(
+        state_root,
+        ((candidate[0], candidate[1]),),
+    ) == {(candidate[0], candidate[1]): (candidate[2], candidate[3])}
+
+
 @pytest.mark.asyncio
 async def test_workflow_child_origin_index_initializes_under_concurrent_first_writes(
     tmp_path: Path,

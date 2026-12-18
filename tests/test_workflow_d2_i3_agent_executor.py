@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -172,6 +173,7 @@ def _executor(
     fault: Callable[[str], None] | None = None,
     harness: _StepHarness | None = None,
     diagnostics: list[dict[str, Any]] | None = None,
+    workflow_state_root: Path | None = None,
 ) -> tuple[Any, AgentInvocationLedger, _StepHarness]:
     from codex_bridge.workflows.agent_executor import AgentInvocationExecutor
 
@@ -194,6 +196,7 @@ def _executor(
         durable_sleep=sleeper or (lambda _seconds: None),
         fault_injector=fault,
         diagnostic_sink=None if diagnostics is None else diagnostics.append,
+        workflow_state_root=workflow_state_root,
     )
     return executor, ledger, steps
 
@@ -326,6 +329,41 @@ def test_executor_polls_without_a_fixed_count_and_persists_only_small_checkpoint
     assert ledger.get_invocation(result.invocation_id).result_json == result.to_json()
     assert len(harness.checkpoints) >= 9
     assert all("final_text" not in canonical_json(value) for value in harness.checkpoints.values())
+
+
+@pytest.mark.asyncio
+async def test_completed_agent_receipt_is_indexed_without_monitoring_snapshot(
+    tmp_path: Path,
+) -> None:
+    from codex_bridge.workflows.service import WorkflowService
+
+    provider = _Provider(
+        observations=[
+            Observation("COMPLETED", handle=_HANDLE, remote_state="completed", final_text="done")
+        ]
+    )
+    executor, ledger, _harness = _executor(
+        tmp_path,
+        provider,
+        workflow_state_root=tmp_path,
+    )
+    result = _execute(executor)
+
+    assert result.status == "SUCCEEDED"
+    assert ledger.get_invocation(result.invocation_id).dispatch_state == "ACCEPTED"
+    recreated_service = WorkflowService(
+        SimpleNamespace(state_root=tmp_path, allowed_roots=()),
+        codex_bridge_port=18001,
+    )
+    origins = await recreated_service.lookup_workflow_child_origins(
+        ((_HANDLE["thread_id"], _HANDLE["turn_id"]),)
+    )
+    assert origins == {
+        (_HANDLE["thread_id"], _HANDLE["turn_id"]): (
+            str(_binding()["workflow_id"]),
+            str(_binding()["run_id"]),
+        )
+    }
 
 
 def test_wait_false_returns_accepted_receipt_without_remote_observation(tmp_path: Path) -> None:

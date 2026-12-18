@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections import OrderedDict
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 
 WorkflowChildOrigin = tuple[str, str]
 WorkflowChildOriginCandidate = tuple[str, str, str, str, str, str]
@@ -19,7 +21,11 @@ _SQLITE_WRITE_BATCH = 100
 _SQLITE_BUSY_TIMEOUT_MS = 200
 _SQLITE_INITIALIZATION_TIMEOUT_SECONDS = 3.0
 _SQLITE_RETRY_INTERVAL_SECONDS = 0.025
+_MAX_SAVED_EVIDENCE_FINGERPRINTS = 4096
 _SOURCES = frozenset({"codex_job", "agent_invocation"})
+_SavedEvidenceFingerprint = tuple[str, str, str, str | None, str | None, str, str, str]
+_saved_evidence_fingerprints: OrderedDict[_SavedEvidenceFingerprint, None] = OrderedDict()
+_saved_evidence_lock = Lock()
 
 
 def record_workflow_child_origins(
@@ -32,60 +38,99 @@ def record_workflow_child_origins(
         return 0
 
     database = _write_database_path(state_root)
-    connection = _connect_write(database)
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        row = connection.execute("SELECT COUNT(*) FROM workflow_child_origins").fetchone()
-        existing_count = int(row[0]) if row is not None else 0
-        existing = _fetch_origins(connection, tuple(grouped))
-        available = max(0, _MAX_INDEXED_ORIGINS - existing_count)
-        records: list[tuple[str, str, str | None, str | None, str, str, str, str]] = []
-        observed_at = datetime.now(UTC).isoformat()
+    database_key = str(database)
+    with _saved_evidence_lock:
+        pending: dict[tuple[str, str], tuple[str, str, str | None, str | None, str, str, str]] = {}
+        pending_fingerprints: list[_SavedEvidenceFingerprint] = []
         for key, candidate in grouped.items():
-            if key not in existing:
-                if available <= 0:
-                    continue
-                available -= 1
-            records.append((key[0], key[1], *candidate[2:], observed_at))
-
-        persisted = 0
-        for start in range(0, len(records), _SQLITE_WRITE_BATCH):
-            batch = records[start : start + _SQLITE_WRITE_BATCH]
-            values_sql = ",".join("(?, ?, ?, ?, ?, ?, ?, ?)" for _ in batch)
-            values: list[str | None] = []
-            for record in batch:
-                values.extend(record)
-            connection.execute(
-                f"""
-                INSERT INTO workflow_child_origins (
-                    thread_id, turn_id, parent_workflow_id, parent_run_id,
-                    evidence_source, evidence_id, state, observed_at
-                ) VALUES {values_sql}
-                ON CONFLICT(thread_id, turn_id) DO UPDATE SET
-                    state = 'ambiguous',
-                    parent_workflow_id = NULL,
-                    parent_run_id = NULL,
-                    observed_at = excluded.observed_at
-                WHERE workflow_child_origins.state = 'resolved'
-                  AND (
-                    excluded.state = 'ambiguous'
-                    OR workflow_child_origins.parent_workflow_id
-                       IS NOT excluded.parent_workflow_id
-                    OR workflow_child_origins.parent_run_id
-                       IS NOT excluded.parent_run_id
-                  )
-                """,
-                values,
+            fingerprint: _SavedEvidenceFingerprint = (
+                database_key,
+                key[0],
+                key[1],
+                candidate[2],
+                candidate[3],
+                candidate[4],
+                candidate[5],
+                candidate[6],
             )
-            persisted += len(batch)
-        connection.commit()
+            if fingerprint not in _saved_evidence_fingerprints:
+                pending[key] = candidate
+                pending_fingerprints.append(fingerprint)
+        if not pending:
+            return 0
+
+        connection = _connect_write(database)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT COUNT(*) FROM workflow_child_origins").fetchone()
+            existing_count = int(row[0]) if row is not None else 0
+            existing = _fetch_origins(connection, tuple(pending))
+            available = max(0, _MAX_INDEXED_ORIGINS - existing_count)
+            records: list[tuple[str, str, str | None, str | None, str, str, str, str]] = []
+            observed_at = datetime.now(UTC).isoformat()
+            for key, candidate in pending.items():
+                if key not in existing:
+                    if available <= 0:
+                        continue
+                    available -= 1
+                records.append((key[0], key[1], *candidate[2:], observed_at))
+
+            persisted = 0
+            for start in range(0, len(records), _SQLITE_WRITE_BATCH):
+                batch = records[start : start + _SQLITE_WRITE_BATCH]
+                values_sql = ",".join("(?, ?, ?, ?, ?, ?, ?, ?)" for _ in batch)
+                values: list[str | None] = []
+                for record in batch:
+                    values.extend(record)
+                connection.execute(
+                    f"""
+                    INSERT INTO workflow_child_origins (
+                        thread_id, turn_id, parent_workflow_id, parent_run_id,
+                        evidence_source, evidence_id, state, observed_at
+                    ) VALUES {values_sql}
+                    ON CONFLICT(thread_id, turn_id) DO UPDATE SET
+                        state = 'ambiguous',
+                        parent_workflow_id = NULL,
+                        parent_run_id = NULL,
+                        observed_at = excluded.observed_at
+                    WHERE workflow_child_origins.state = 'resolved'
+                      AND (
+                        excluded.state = 'ambiguous'
+                        OR workflow_child_origins.parent_workflow_id
+                           IS NOT excluded.parent_workflow_id
+                        OR workflow_child_origins.parent_run_id
+                           IS NOT excluded.parent_run_id
+                      )
+                    """,
+                    values,
+                )
+                persisted += len(batch)
+            connection.commit()
+        except sqlite3.Error:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+        for fingerprint in pending_fingerprints:
+            _saved_evidence_fingerprints[fingerprint] = None
+            _saved_evidence_fingerprints.move_to_end(fingerprint)
+        while len(_saved_evidence_fingerprints) > _MAX_SAVED_EVIDENCE_FINGERPRINTS:
+            _saved_evidence_fingerprints.popitem(last=False)
         return persisted
-    except sqlite3.Error:
-        if connection.in_transaction:
-            connection.rollback()
-        raise
-    finally:
-        connection.close()
+
+
+def try_record_verified_workflow_child_origin(
+    state_root: Path,
+    candidate: WorkflowChildOriginCandidate,
+) -> bool:
+    """Record an already verified receipt without disrupting its normal status path."""
+    try:
+        record_workflow_child_origins(state_root, (candidate,))
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+    return True
 
 
 def lookup_workflow_child_origins(

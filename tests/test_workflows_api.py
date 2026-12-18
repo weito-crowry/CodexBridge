@@ -359,7 +359,7 @@ async def test_monitoring_snapshot_cache_reuses_projection_until_evidence_change
     history_rows: int,
 ) -> None:
     from codex_bridge.workflows import service as service_module
-    from codex_bridge.workflows import task_projection
+    from codex_bridge.workflows import task_projection, workflow_child_origins
 
     state_root = tmp_path / "state" / "workflows"
     state_root.mkdir(parents=True)
@@ -396,6 +396,23 @@ async def test_monitoring_snapshot_cache_reuses_projection_until_evidence_change
     service = WorkflowService(manager, codex_bridge_port=18001)
     inspection_calls: list[str] = []
     projection_calls: list[str] = []
+    writer_transactions: list[str] = []
+    child_turn_id = "child-turn-first"
+
+    connect_write = workflow_child_origins._connect_write
+
+    def tracked_connect_write(database: Path) -> sqlite3.Connection:
+        connection = connect_write(database)
+        connection.set_trace_callback(
+            lambda statement: (
+                writer_transactions.append(statement)
+                if statement.strip().upper() == "BEGIN IMMEDIATE"
+                else None
+            )
+        )
+        return connection
+
+    monkeypatch.setattr(workflow_child_origins, "_connect_write", tracked_connect_write)
 
     def fake_inspect(_root, row, **_kwargs):
         inspection_calls.append(row.run_id)
@@ -410,6 +427,15 @@ async def test_monitoring_snapshot_cache_reuses_projection_until_evidence_change
             updated_at=row.updated_at,
             worker_state="running",
             terminal=False,
+            jobs=(
+                service_module.WorkflowJobSnapshot(
+                    job_id="job-monitor-cache",
+                    task_identity="do[0].child",
+                    state="SUCCEEDED",
+                    thread_id="child-thread-monitor-cache",
+                    turn_id=child_turn_id,
+                ),
+            ),
         )
 
     def fake_project(_root, row, _inspection, **_kwargs):
@@ -432,12 +458,28 @@ async def test_monitoring_snapshot_cache_reuses_projection_until_evidence_change
     evidence_database.touch()
     await service.get_workflow_monitoring_snapshot(workflow_id)
 
-    assert inspection_calls == [run_id, run_id]
-    assert projection_calls == [run_id, run_id]
+    child_turn_id = "child-turn-changed"
+    evidence_database.touch()
+    await service.get_workflow_monitoring_snapshot(workflow_id)
+
+    assert inspection_calls == [run_id, run_id, run_id]
+    assert projection_calls == [run_id, run_id, run_id]
+    assert writer_transactions == ["BEGIN IMMEDIATE", "BEGIN IMMEDIATE"]
+    origins = workflow_child_origins.lookup_workflow_child_origins(
+        state_root,
+        (
+            ("child-thread-monitor-cache", "child-turn-first"),
+            ("child-thread-monitor-cache", "child-turn-changed"),
+        ),
+    )
+    assert origins == {
+        ("child-thread-monitor-cache", "child-turn-first"): (workflow_id, run_id),
+        ("child-thread-monitor-cache", "child-turn-changed"): (workflow_id, run_id),
+    }
     print(
         "MONITORING_CACHE_PERF "
         f"history_rows={history_rows} cold_ms={cold_ms:.3f} warm_ms={warm_ms:.3f} "
-        "three_polls=2_inspections/2_projections"
+        "four_polls=3_inspections/3_projections index_writes=2"
     )
 
 

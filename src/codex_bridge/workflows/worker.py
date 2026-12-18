@@ -75,6 +75,7 @@ from .worker_startup_diagnostics import (
     record_worker_startup_failure,
     worker_startup_stage,
 )
+from .workflow_child_origins import try_record_verified_workflow_child_origin
 
 APPLICATION_NAME = "codexbridge-ows-phase3-poc"
 APPLICATION_VERSION = "1.0.3-subset"
@@ -569,6 +570,27 @@ def _durable_codex_job_start_step(
         allowed_roots=allowed_roots,
         max_jobs_per_workflow=max_jobs_per_workflow,
     )
+    thread_id = started.get("thread_id")
+    turn_id = started.get("turn_id")
+    job_id = started.get("job_id")
+    run_id = Path(run_dir).name
+    if (
+        started.get("state") in {"ACCEPTED", "RUNNING", "SUCCEEDED", "FAILED"}
+        and type(workflow_id) is str
+        and workflow_id
+        and type(run_id) is str
+        and run_id
+        and type(thread_id) is str
+        and thread_id
+        and type(turn_id) is str
+        and turn_id
+        and type(job_id) is str
+        and job_id
+    ):
+        try_record_verified_workflow_child_origin(
+            Path(run_dir).parent,
+            (thread_id, turn_id, workflow_id, run_id, "codex_job", job_id),
+        )
     result = {
         key: started[key]
         for key in (

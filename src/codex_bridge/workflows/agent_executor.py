@@ -7,6 +7,7 @@ import math
 import re
 import time
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any, cast
 
 from dbos import DBOS
@@ -33,6 +34,7 @@ from .agent_ledger import (
     AgentOwnedHandle,
 )
 from .contracts import canonical_json, sha256_json
+from .workflow_child_origins import try_record_verified_workflow_child_origin
 
 _STEP_DOMAIN = "codexbridge.workflow.agent.i3.dbos-checkpoint.v1"
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
@@ -62,6 +64,48 @@ _CODEX_REMOTE_STATES = frozenset(
 _CODEX_TERMINAL_REMOTE_STATES = frozenset({"completed", "failed", "interrupted", "timed_out"})
 
 
+def _record_verified_child_origin(
+    record: AgentInvocationRecord,
+    receipt: DispatchReceipt,
+    binding_identity: object,
+    state_root: Path | None,
+) -> None:
+    if (
+        record.operation != "invoke"
+        or record.dispatch_state != "ACCEPTED"
+        or record.request.provider != "codex"
+        or receipt.disposition != "ACCEPTED"
+        or type(binding_identity) is not dict
+        or type(receipt.handle) is not dict
+        or state_root is None
+    ):
+        return
+    workflow_id = binding_identity.get("workflow_id")
+    run_id = binding_identity.get("run_id")
+    thread_id = receipt.handle.get("thread_id")
+    turn_id = receipt.handle.get("turn_id")
+    if any(
+        type(value) is not str or not value
+        for value in (workflow_id, run_id, thread_id, turn_id, record.invocation_id)
+    ):
+        return
+    assert isinstance(workflow_id, str)
+    assert isinstance(run_id, str)
+    assert isinstance(thread_id, str)
+    assert isinstance(turn_id, str)
+    try_record_verified_workflow_child_origin(
+        state_root,
+        (
+            thread_id,
+            turn_id,
+            workflow_id,
+            run_id,
+            "agent_invocation",
+            record.invocation_id,
+        ),
+    )
+
+
 class AgentInvocationExecutor:
     """Run one invoke/wait=true call using ledger claims and named DBOS steps."""
 
@@ -76,6 +120,7 @@ class AgentInvocationExecutor:
         poll_interval_seconds: float = 5.0,
         fault_injector: Callable[[str], None] | None = None,
         diagnostic_sink: Callable[[Mapping[str, Any]], None] | None = None,
+        workflow_state_root: Path | None = None,
     ) -> None:
         if type(ledger) is not AgentInvocationLedger:
             raise AgentLedgerIntegrityError("Agent invocation ledger is invalid")
@@ -95,6 +140,7 @@ class AgentInvocationExecutor:
         self._poll_interval_seconds = float(poll_interval_seconds)
         self._fault_injector = fault_injector
         self._diagnostic_sink = diagnostic_sink
+        self._workflow_state_root = workflow_state_root
 
     def execute(
         self,
@@ -326,6 +372,13 @@ class AgentInvocationExecutor:
                     raise
                 self._save_dispatch_uncertain(current)
                 return self._dispatch_metadata(self._ledger.get_invocation(invocation_id))
+            if receipt.disposition == "ACCEPTED":
+                _record_verified_child_origin(
+                    current,
+                    receipt,
+                    binding_identity,
+                    self._workflow_state_root,
+                )
             if receipt.disposition == "REJECTED":
                 self._save_rejected_result(current)
                 current = self._ledger.get_invocation(invocation_id)
