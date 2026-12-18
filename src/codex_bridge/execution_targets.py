@@ -48,6 +48,14 @@ _REQUIRED_TARGET_TOOLS = frozenset(
         "codex_status",
     }
 )
+
+_WORKFLOW_CHILD_JOB_STATES = frozenset({"ACCEPTED", "RUNNING", "SUCCEEDED", "FAILED"})
+
+
+def _mapping_value(value: object, key: str) -> object:
+    return value.get(key) if isinstance(value, Mapping) else None
+
+
 _WRITE_TOOLS = frozenset(
     {
         "codex_start",
@@ -442,6 +450,9 @@ class ExecutionTargetRouter:
         self._local = next(target for target in targets if target.kind == "local")
         self._runtime_lookup = runtime_lookup
         self._terminal_publisher: Callable[[str, str, str], None] | None = None
+        self._workflow_child_origins: dict[
+            tuple[str, str], tuple[tuple[str, ...], tuple[str, str]] | None
+        ] = {}
 
     def set_terminal_publisher(self, publisher: Callable[[str, str, str], None] | None) -> None:
         self._terminal_publisher = publisher
@@ -453,6 +464,232 @@ class ExecutionTargetRouter:
             return self._runtime_lookup()
         except Exception:
             return None
+
+    def _remember_workflow_child_origin(
+        self,
+        thread_id: object,
+        turn_id: object,
+        parent_workflow_id: object,
+        parent_run_id: object,
+        *,
+        source: str,
+        candidate_id: object,
+    ) -> None:
+        values = (thread_id, turn_id, parent_workflow_id, parent_run_id, candidate_id)
+        if any(type(value) is not str or not value for value in values):
+            return
+        assert isinstance(thread_id, str)
+        assert isinstance(turn_id, str)
+        assert isinstance(parent_workflow_id, str)
+        assert isinstance(parent_run_id, str)
+        assert isinstance(candidate_id, str)
+        key = (thread_id, turn_id)
+        candidate = (
+            (source, parent_workflow_id, parent_run_id, candidate_id),
+            (parent_workflow_id, parent_run_id),
+        )
+        existing = self._workflow_child_origins.get(key)
+        if key not in self._workflow_child_origins:
+            self._workflow_child_origins[key] = candidate
+        elif existing is not None and existing != candidate:
+            self._workflow_child_origins[key] = None
+
+    def _remember_workflow_snapshot_child_origins(self, snapshot: object) -> None:
+        workflow_id = getattr(snapshot, "workflow_id", None)
+        run_id = getattr(snapshot, "run_id", None)
+        jobs = getattr(snapshot, "jobs", None)
+        if (
+            type(workflow_id) is not str
+            or not workflow_id
+            or type(run_id) is not str
+            or not run_id
+            or not isinstance(jobs, (tuple, list))
+        ):
+            return
+        for job in jobs:
+            state = getattr(job, "state", None)
+            if state not in _WORKFLOW_CHILD_JOB_STATES:
+                continue
+            self._remember_workflow_child_origin(
+                getattr(job, "thread_id", None),
+                getattr(job, "turn_id", None),
+                workflow_id,
+                run_id,
+                source="codex_job",
+                candidate_id=getattr(job, "job_id", None),
+            )
+
+    def _refresh_cached_workflow_child_origins(self, service: object | None = None) -> None:
+        if service is None:
+            runtime = self._runtime()
+            service = getattr(runtime, "workflow_service", None)
+        read_candidates = getattr(service, "cached_workflow_child_turns", None)
+        if not callable(read_candidates):
+            return
+        try:
+            candidates = read_candidates()
+        except Exception:
+            return
+        if not isinstance(candidates, (tuple, list)):
+            return
+        for candidate in candidates:
+            if not isinstance(candidate, (tuple, list)) or len(candidate) != 6:
+                continue
+            thread_id, turn_id, workflow_id, run_id, source, candidate_id = candidate
+            if source not in {"codex_job", "agent_invocation"}:
+                continue
+            self._remember_workflow_child_origin(
+                thread_id,
+                turn_id,
+                workflow_id,
+                run_id,
+                source=source,
+                candidate_id=candidate_id,
+            )
+
+    def _workflow_child_origin(self, thread_id: str, turn_id: str) -> tuple[str, str] | None:
+        candidate = self._workflow_child_origins.get((thread_id, turn_id))
+        return None if candidate is None else candidate[1]
+
+    def _annotate_workflow_child_row(self, row: object) -> None:
+        if not isinstance(row, dict) or row.get("task_kind") is not None:
+            return
+        if row.get("category") not in (None, "workflow_child"):
+            return
+        for field in ("current_execution", "last_turn"):
+            metadata = row.get(field)
+            if not isinstance(metadata, Mapping):
+                continue
+            task_kind = metadata.get("task_kind")
+            category = metadata.get("category")
+            if task_kind not in (None, "workflow_child") or category not in (
+                None,
+                "workflow_child",
+            ):
+                return
+        thread_id = row.get("id", row.get("thread_id"))
+        if type(thread_id) is not str or not thread_id:
+            return
+        alternate_thread_id = row.get("thread_id")
+        if alternate_thread_id is not None and alternate_thread_id != thread_id:
+            return
+        turn_ids = {
+            value
+            for value in (
+                row.get("turn_id"),
+                _mapping_value(row.get("current_execution"), "turn_id"),
+                _mapping_value(row.get("last_turn"), "turn_id"),
+            )
+            if type(value) is str and value
+        }
+        if len(turn_ids) != 1:
+            return
+        origin = self._workflow_child_origin(thread_id, next(iter(turn_ids)))
+        if origin is None:
+            return
+        parent_workflow_id, parent_run_id = origin
+        if row.get("parent_workflow_id") not in (None, parent_workflow_id) or row.get(
+            "parent_run_id"
+        ) not in (None, parent_run_id):
+            return
+        row["task_kind"] = "workflow_child"
+        row["parent_workflow_id"] = parent_workflow_id
+        row["parent_run_id"] = parent_run_id
+
+    def _annotate_workflow_child_threads(
+        self, result: dict[str, Any], *, service: object | None = None
+    ) -> None:
+        self._refresh_cached_workflow_child_origins(service)
+        rows = result.get("threads")
+        if isinstance(rows, list):
+            for row in rows:
+                self._annotate_workflow_child_row(row)
+        self._annotate_workflow_child_row(result.get("thread"))
+
+    def _annotate_workflow_child_status(
+        self,
+        result: dict[str, Any],
+        thread_id: str,
+        turn_id: str | None,
+        *,
+        create_missing: bool = False,
+    ) -> None:
+        result_thread_id = result.get("thread_id")
+        if result_thread_id is not None and result_thread_id != thread_id:
+            return
+        resolved_turn_id = result.get("turn_id")
+        if turn_id is not None and (
+            type(resolved_turn_id) is not str or turn_id != resolved_turn_id
+        ):
+            return
+        resolved_origin = (
+            self._workflow_child_origin(thread_id, resolved_turn_id)
+            if type(resolved_turn_id) is str and resolved_turn_id
+            else None
+        )
+
+        last_turn = result.get("last_turn")
+        if not isinstance(last_turn, dict) and create_missing and resolved_origin is not None:
+            last_turn = {"turn_id": resolved_turn_id}
+            result["last_turn"] = last_turn
+
+        current = result.get("current_execution")
+        if not isinstance(current, dict) and create_missing and resolved_origin is not None:
+            current = {"thread_id": thread_id, "turn_id": resolved_turn_id}
+            result["current_execution"] = current
+
+        if isinstance(last_turn, dict):
+            last_turn_id = last_turn.get("turn_id")
+            last_turn_origin = (
+                self._workflow_child_origin(thread_id, last_turn_id)
+                if type(last_turn_id) is str and last_turn_id
+                else None
+            )
+            if (
+                last_turn_origin is not None
+                and last_turn.get("thread_id") in (None, thread_id)
+                and last_turn.get("task_kind") in (None, "workflow_child")
+                and last_turn.get("category") in (None, "workflow_child")
+                and last_turn.get("parent_workflow_id") in (None, last_turn_origin[0])
+                and last_turn.get("parent_run_id") in (None, last_turn_origin[1])
+            ):
+                parent_workflow_id, parent_run_id = last_turn_origin
+                last_turn.update(
+                    {
+                        "task_kind": "workflow_child",
+                        "category": "workflow_child",
+                        "parent_workflow_id": parent_workflow_id,
+                        "parent_run_id": parent_run_id,
+                    }
+                )
+
+        if isinstance(current, dict):
+            current_turn_id = current.get("turn_id")
+            if current_turn_id is None and create_missing and resolved_origin is not None:
+                current_turn_id = resolved_turn_id
+            current_origin = (
+                self._workflow_child_origin(thread_id, current_turn_id)
+                if type(current_turn_id) is str and current_turn_id
+                else None
+            )
+            if (
+                current_origin is not None
+                and current.get("thread_id") in (None, thread_id)
+                and current.get("task_kind") in (None, "workflow_child")
+                and current.get("category") in (None, "workflow_child")
+                and current.get("parent_workflow_id") in (None, current_origin[0])
+                and current.get("parent_run_id") in (None, current_origin[1])
+            ):
+                parent_workflow_id, parent_run_id = current_origin
+                current.update(
+                    {
+                        "thread_id": thread_id,
+                        "turn_id": current_turn_id,
+                        "task_kind": "workflow_child",
+                        "parent_workflow_id": parent_workflow_id,
+                        "parent_run_id": parent_run_id,
+                    }
+                )
 
     def _virtual_target(
         self, thread_id: str, target_id: str | None
@@ -898,12 +1135,18 @@ class ExecutionTargetRouter:
         args: dict[str, Any] = {"turn_id": turn_id}
         if timeout_seconds is not None:
             args["timeout_seconds"] = timeout_seconds
-        return await self._thread_call(
+        target, native_id = self._thread_target(thread_id)
+        if target.kind == "local":
+            self._refresh_cached_workflow_child_origins()
+        result = await self._thread_call(
             "codex_wait",
             thread_id,
             args,
             lambda native: lambda: self._bridge().wait(native, turn_id, timeout_seconds),
         )
+        if target.kind == "local":
+            self._annotate_workflow_child_status(result, native_id, turn_id, create_missing=True)
+        return result
 
     async def codex_steer(self, thread_id: str, turn_id: str, prompt: str) -> dict[str, Any]:
         return await self._thread_call(
@@ -932,12 +1175,18 @@ class ExecutionTargetRouter:
             ):
                 raise ExecutionTargetError("activity_limit must be between 1 and 100")
             return self._rewrite_result(self._local, await self._virtual_status(thread_id, turn_id))
-        return await self._thread_call(
+        target, native_id = self._thread_target(thread_id)
+        if target.kind == "local":
+            self._refresh_cached_workflow_child_origins()
+        result = await self._thread_call(
             "codex_status",
             thread_id,
             {"turn_id": turn_id, "activity_limit": activity_limit},
             lambda native: lambda: self._bridge().status(native, turn_id, activity_limit),
         )
+        if target.kind == "local":
+            self._annotate_workflow_child_status(result, native_id, turn_id)
+        return result
 
     async def _wait_workflow(
         self, thread_id: str, turn_id: str, timeout_seconds: float
@@ -1245,6 +1494,7 @@ class ExecutionTargetRouter:
                 limit=limit,
                 cursor=cursor,
             )
+        self._annotate_workflow_child_threads(result)
         return self._rewrite_result(target, result)
 
     async def _merge_virtual_running_threads(
@@ -1286,6 +1536,7 @@ class ExecutionTargetRouter:
                 workflow_overflow = False
             overflow = overflow or workflow_overflow
             for snapshot in workflows[:_MAX_RUNNING_WORKFLOW_ROOTS]:
+                self._remember_workflow_snapshot_child_origins(snapshot)
                 if snapshot.status in {
                     "queued",
                     "starting",

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 import uuid
 from pathlib import Path
 
@@ -15,11 +16,14 @@ from codex_bridge.workflows.interpreter import SAFE_CODEX_JOB_PROMPT
 from codex_bridge.workflows.monitoring import build_workflow_status, workflow_status_to_codex
 from codex_bridge.workflows.service import (
     WorkflowConcurrencyConflict,
+    WorkflowJobSnapshot,
     WorkflowReconciliationRequired,
     WorkflowRequestConflict,
     WorkflowRequestError,
     WorkflowService,
+    WorkflowSnapshot,
     WorkflowStartFailed,
+    _WorkflowMonitoringCacheEntry,
 )
 
 
@@ -117,6 +121,76 @@ def service_fixture(tmp_path: Path) -> tuple[WorkflowService, FakeWorkerManager,
     workspace.mkdir()
     manager = FakeWorkerManager(tmp_path / "workflow-state", workspace)
     return WorkflowService(manager, codex_bridge_port=18001), manager, workspace
+
+
+def test_cached_workflow_child_turns_use_complete_exact_projection_pairs(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+) -> None:
+    service, _manager, _workspace = service_fixture
+    snapshot = WorkflowSnapshot(
+        workflow_id="parent-workflow",
+        run_id="parent-run",
+        status="running",
+        created_at="2026-12-01T00:00:00.000Z",
+        updated_at="2026-12-18T00:00:00.000Z",
+        worker_state="running",
+        terminal=False,
+        jobs=(
+            WorkflowJobSnapshot(
+                job_id="job-one",
+                task_identity="nodes.job",
+                state="RUNNING",
+                thread_id="job-thread",
+                turn_id="job-turn",
+            ),
+        ),
+    )
+    cache_entry = _WorkflowMonitoringCacheEntry(
+        run_id="parent-run",
+        updated_at=snapshot.updated_at,
+        evidence_signature=(),
+        expires_at=time.monotonic() + 30,
+        snapshot=snapshot,
+        tasks={
+            "agent_invocations": [
+                {
+                    "operation": "invoke",
+                    "dispatch_state": "ACCEPTED",
+                    "agent_thread_id": "agent-thread",
+                    "agent_turn_id": "agent-turn",
+                    "workflow_id": "nested-workflow",
+                    "execution_id": "nested-run",
+                    "invocation_id": "invocation-one",
+                },
+                {
+                    "operation": "invoke",
+                    "dispatch_state": "ACCEPTED",
+                    "agent_thread_id": "missing-thread",
+                    "agent_turn_id": None,
+                    "workflow_id": "nested-workflow",
+                    "execution_id": "nested-run",
+                    "invocation_id": "invocation-missing",
+                },
+            ],
+            "record_counts": {"agent_invocations": {"truncated": False}},
+        },
+    )
+    service._workflow_monitoring_cache["parent-workflow"] = cache_entry
+
+    assert service.cached_workflow_child_turns() == (
+        ("job-thread", "job-turn", "parent-workflow", "parent-run", "codex_job", "job-one"),
+        (
+            "agent-thread",
+            "agent-turn",
+            "nested-workflow",
+            "nested-run",
+            "agent_invocation",
+            "invocation-one",
+        ),
+    )
+    service._workflow_monitoring_cache.clear()
+    service._workflow_monitoring_cache["different-workflow"] = cache_entry
+    assert service.cached_workflow_child_turns() == ()
 
 
 @pytest.mark.asyncio
