@@ -401,7 +401,13 @@ async def test_monitoring_snapshot_cache_reuses_projection_until_evidence_change
         inspection_calls.append(row.run_id)
         return object()
 
-    def fake_snapshot(row, _inspection):
+    def fake_snapshot(
+        row,
+        _inspection,
+        *,
+        state_root: Path | None = None,
+    ):
+        assert state_root == service._state_root
         return WorkflowSnapshot(
             workflow_id=row.workflow_id,
             run_id=row.run_id,

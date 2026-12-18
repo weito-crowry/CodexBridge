@@ -592,7 +592,23 @@ def test_worker_does_not_compete_with_an_active_terminal_message_render(tmp_path
     assert not (run_directory / "terminal-message.json").exists()
 
 
-def test_service_reloads_the_identity_matched_sidecar_from_the_run_directory(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("inspection_status", "manifest_matches", "expected_message"),
+    [
+        ("succeeded", True, "Persisted message across a service restart."),
+        ("running", True, None),
+        ("needs_reconciliation", True, None),
+        ("failed", True, None),
+        ("unknown", True, None),
+        ("succeeded", False, None),
+    ],
+)
+def test_service_reloads_only_the_succeeded_identity_matched_sidecar(
+    tmp_path,
+    inspection_status: str,
+    manifest_matches: bool,
+    expected_message: str | None,
+) -> None:
     import hashlib
 
     from codex_bridge.workflows.service import (
@@ -611,7 +627,7 @@ def test_service_reloads_the_identity_matched_sidecar_from_the_run_directory(tmp
     (run_directory / "manifest.json").write_text(
         json.dumps(
             {
-                "workflow_id": workflow_id,
+                "workflow_id": workflow_id if manifest_matches else "workflow-mismatch",
                 "definition_id": "00000000-0000-4000-8000-000000000456",
                 "definition_revision": 7,
                 "definition_sha256": definition_digest,
@@ -648,7 +664,7 @@ def test_service_reloads_the_identity_matched_sidecar_from_the_run_directory(tmp
         ),
     )
     inspection = _RunInspection(
-        status="succeeded",
+        status=inspection_status,
         worker_state="completed",
         job_id=None,
         thread_id=None,
@@ -662,5 +678,5 @@ def test_service_reloads_the_identity_matched_sidecar_from_the_run_directory(tmp
 
     snapshot = _snapshot_from_inspection(row, inspection, state_root=tmp_path)
 
-    assert snapshot.terminal_message == "Persisted message across a service restart."
+    assert snapshot.terminal_message == expected_message
     assert snapshot.business_status == "READY_FOR_REVIEW"

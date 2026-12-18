@@ -104,6 +104,9 @@ def test_root_exit_terminal_message_editor_applies_discards_and_removes_setting(
         'status:\n  from: "${ $business_status }"\n  format: text\n'
     )
     assert widget.has_unapplied_property_fragment
+    assert not widget.select_node("/do/0/sample")
+    assert widget._selected_pointer == exit_pointer
+    assert widget.terminal_message_template_editor.toPlainText() == "Reviewed {{status}}"
     assert dialog.yaml_editor.toPlainText() == source
     widget.apply_terminal_message_button.click()
     applied = dialog.yaml_editor.toPlainText()
@@ -117,6 +120,9 @@ def test_root_exit_terminal_message_editor_applies_discards_and_removes_setting(
     widget.discard_terminal_message_button.click()
     assert not widget.has_unapplied_property_fragment
     assert widget.terminal_message_template_editor.toPlainText() == "Reviewed {{status}}"
+    assert widget.select_node("/do/0/sample")
+    assert widget._selected_pointer == "/do/0/sample"
+    assert widget.select_node(exit_pointer)
 
     widget.remove_terminal_message_button.click()
     removed = dialog.yaml_editor.toPlainText()
