@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from datetime import UTC, datetime
+from inspect import isawaitable
 from typing import Any, Protocol, cast
 
 from mcp import Client, MCPError, types
@@ -550,8 +551,81 @@ class ExecutionTargetRouter:
                 run_id,
             )
 
-    def _workflow_child_origin(self, thread_id: str, turn_id: str) -> tuple[str, str] | None:
-        return self._workflow_child_origins.get((thread_id, turn_id))
+    def _workflow_child_origin(
+        self,
+        thread_id: str,
+        turn_id: str,
+        origins: Mapping[tuple[str, str], tuple[str, str] | None] | None = None,
+    ) -> tuple[str, str] | None:
+        key = (thread_id, turn_id)
+        if origins is not None and key in origins:
+            return origins[key]
+        return self._workflow_child_origins.get(key)
+
+    def _remember_persisted_workflow_child_origin(
+        self,
+        key: tuple[str, str],
+        origin: tuple[str, str] | None,
+    ) -> None:
+        if key not in self._workflow_child_origins:
+            if len(self._workflow_child_origins) >= _MAX_WORKFLOW_CHILD_ORIGINS:
+                return
+            self._workflow_child_origins[key] = origin
+        elif origin is None or self._workflow_child_origins[key] not in (None, origin):
+            self._workflow_child_origins[key] = None
+
+    async def _load_persisted_workflow_child_origins(
+        self,
+        pairs: tuple[tuple[str, str], ...] | list[tuple[str, str]],
+        service: object | None = None,
+    ) -> dict[tuple[str, str], tuple[str, str] | None]:
+        if service is None:
+            runtime = self._runtime()
+            service = getattr(runtime, "workflow_service", None)
+        lookup = getattr(service, "lookup_workflow_child_origins", None)
+        if not callable(lookup) or not pairs:
+            return {}
+        try:
+            origins = lookup(tuple(pairs))
+            if isawaitable(origins):
+                origins = await origins
+        except Exception:
+            return {}
+        if not isinstance(origins, Mapping):
+            return {}
+        loaded: dict[tuple[str, str], tuple[str, str] | None] = {}
+        for key, origin in origins.items():
+            if (
+                not isinstance(key, (tuple, list))
+                or len(key) != 2
+                or type(key[0]) is not str
+                or not key[0]
+                or type(key[1]) is not str
+                or not key[1]
+            ):
+                continue
+            normalized_key = (key[0], key[1])
+            if origin is None:
+                loaded[normalized_key] = None
+                self._remember_persisted_workflow_child_origin(normalized_key, None)
+                continue
+            if (
+                isinstance(origin, (tuple, list))
+                and len(origin) == 2
+                and type(origin[0]) is str
+                and origin[0]
+                and type(origin[1]) is str
+                and origin[1]
+            ):
+                normalized_origin = (origin[0], origin[1])
+                loaded[normalized_key] = normalized_origin
+                self._remember_workflow_child_origin(
+                    normalized_key[0],
+                    normalized_key[1],
+                    normalized_origin[0],
+                    normalized_origin[1],
+                )
+        return loaded
 
     def _annotate_workflow_child_turn_metadata(
         self,
@@ -559,6 +633,7 @@ class ExecutionTargetRouter:
         thread_id: str,
         *,
         include_category: bool,
+        origins: Mapping[tuple[str, str], tuple[str, str] | None] | None = None,
     ) -> tuple[str, str] | None:
         if not isinstance(metadata, dict):
             return None
@@ -566,7 +641,7 @@ class ExecutionTargetRouter:
         turn_id = metadata.get("turn_id")
         if nested_thread_id not in (None, thread_id) or type(turn_id) is not str or not turn_id:
             return None
-        origin = self._workflow_child_origin(thread_id, turn_id)
+        origin = self._workflow_child_origin(thread_id, turn_id, origins)
         if (
             origin is None
             or metadata.get("task_kind") not in (None, "workflow_child")
@@ -581,7 +656,11 @@ class ExecutionTargetRouter:
             metadata["category"] = "workflow_child"
         return origin
 
-    def _annotate_workflow_child_row(self, row: object) -> None:
+    def _annotate_workflow_child_row(
+        self,
+        row: object,
+        origins: Mapping[tuple[str, str], tuple[str, str] | None] | None = None,
+    ) -> None:
         if not isinstance(row, dict) or row.get("task_kind") is not None:
             return
         if row.get("category") not in (None, "workflow_child"):
@@ -605,7 +684,9 @@ class ExecutionTargetRouter:
             return
 
         last_turn = row.get("last_turn")
-        self._annotate_workflow_child_turn_metadata(last_turn, thread_id, include_category=True)
+        self._annotate_workflow_child_turn_metadata(
+            last_turn, thread_id, include_category=True, origins=origins
+        )
 
         current = row.get("current_execution")
         row_turn_id = row.get("turn_id")
@@ -644,7 +725,7 @@ class ExecutionTargetRouter:
                 return
             selected_turn_id = last_turn_id
 
-        origin = self._workflow_child_origin(thread_id, selected_turn_id)
+        origin = self._workflow_child_origin(thread_id, selected_turn_id, origins)
         if origin is None:
             return
         parent_workflow_id, parent_run_id = origin
@@ -663,17 +744,48 @@ class ExecutionTargetRouter:
         row["parent_workflow_id"] = parent_workflow_id
         row["parent_run_id"] = parent_run_id
 
-    def _annotate_workflow_child_threads(
+    async def _annotate_workflow_child_threads(
         self, result: dict[str, Any], *, service: object | None = None
     ) -> None:
+        if service is None:
+            runtime = self._runtime()
+            service = getattr(runtime, "workflow_service", None)
         self._refresh_cached_workflow_child_origins(service)
         rows = result.get("threads")
+        pairs: list[tuple[str, str]] = []
+        if isinstance(rows, list):
+            candidate_rows = rows
+        else:
+            candidate_rows = []
+        thread_row = result.get("thread")
+        if thread_row is not None:
+            candidate_rows = [*candidate_rows, thread_row]
+        for row in candidate_rows:
+            if not isinstance(row, Mapping):
+                continue
+            thread_id = row.get("id", row.get("thread_id"))
+            alternate_thread_id = row.get("thread_id")
+            if (
+                type(thread_id) is not str
+                or not thread_id
+                or (alternate_thread_id is not None and alternate_thread_id != thread_id)
+            ):
+                continue
+            turn_ids = [row.get("turn_id")]
+            turn_ids.extend(
+                _mapping_value(row.get(field), "turn_id")
+                for field in ("current_execution", "last_turn")
+            )
+            pairs.extend(
+                (thread_id, turn_id) for turn_id in turn_ids if type(turn_id) is str and turn_id
+            )
+        origins = await self._load_persisted_workflow_child_origins(pairs, service)
         if isinstance(rows, list):
             for row in rows:
-                self._annotate_workflow_child_row(row)
-        self._annotate_workflow_child_row(result.get("thread"))
+                self._annotate_workflow_child_row(row, origins)
+        self._annotate_workflow_child_row(result.get("thread"), origins)
 
-    def _annotate_workflow_child_status(
+    async def _annotate_workflow_child_status(
         self,
         result: dict[str, Any],
         thread_id: str,
@@ -687,12 +799,22 @@ class ExecutionTargetRouter:
             type(resolved_turn_id) is not str or turn_id != resolved_turn_id
         ):
             return
+        pairs = [(thread_id, resolved_turn_id)] if type(resolved_turn_id) is str else []
+        for metadata in (result.get("current_execution"), result.get("last_turn")):
+            metadata_turn_id = _mapping_value(metadata, "turn_id")
+            if type(metadata_turn_id) is str and metadata_turn_id:
+                pairs.append((thread_id, metadata_turn_id))
+        origins = await self._load_persisted_workflow_child_origins(pairs)
         last_turn = result.get("last_turn")
         current = result.get("current_execution")
-        self._annotate_workflow_child_turn_metadata(last_turn, thread_id, include_category=True)
-        self._annotate_workflow_child_turn_metadata(current, thread_id, include_category=False)
+        self._annotate_workflow_child_turn_metadata(
+            last_turn, thread_id, include_category=True, origins=origins
+        )
+        self._annotate_workflow_child_turn_metadata(
+            current, thread_id, include_category=False, origins=origins
+        )
 
-    def _annotate_workflow_child_wait(
+    async def _annotate_workflow_child_wait(
         self, result: dict[str, Any], thread_id: str, turn_id: str
     ) -> None:
         result_thread_id = result.get("thread_id")
@@ -700,7 +822,8 @@ class ExecutionTargetRouter:
             return
         if type(result.get("turn_id")) is not str or result.get("turn_id") != turn_id:
             return
-        origin = self._workflow_child_origin(thread_id, turn_id)
+        origins = await self._load_persisted_workflow_child_origins([(thread_id, turn_id)])
+        origin = self._workflow_child_origin(thread_id, turn_id, origins)
         if (
             origin is None
             or result.get("task_kind") not in (None, "workflow_child")
@@ -1165,7 +1288,7 @@ class ExecutionTargetRouter:
             lambda native: lambda: self._bridge().wait(native, turn_id, timeout_seconds),
         )
         if target.kind == "local":
-            self._annotate_workflow_child_wait(result, native_id, turn_id)
+            await self._annotate_workflow_child_wait(result, native_id, turn_id)
         return result
 
     async def codex_steer(self, thread_id: str, turn_id: str, prompt: str) -> dict[str, Any]:
@@ -1205,7 +1328,7 @@ class ExecutionTargetRouter:
             lambda native: lambda: self._bridge().status(native, turn_id, activity_limit),
         )
         if target.kind == "local":
-            self._annotate_workflow_child_status(result, native_id, turn_id)
+            await self._annotate_workflow_child_status(result, native_id, turn_id)
         return result
 
     async def _wait_workflow(
@@ -1514,7 +1637,7 @@ class ExecutionTargetRouter:
                 limit=limit,
                 cursor=cursor,
             )
-        self._annotate_workflow_child_threads(result)
+        await self._annotate_workflow_child_threads(result)
         return self._rewrite_result(target, result)
 
     async def _merge_virtual_running_threads(

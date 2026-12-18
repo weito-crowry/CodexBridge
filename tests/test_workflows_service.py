@@ -8,9 +8,13 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from codex_bridge.workflows import service as workflow_service_module
+from codex_bridge.workflows import task_projection as task_projection_module
+from codex_bridge.workflows import workflow_child_origins
 from codex_bridge.workflows.codex_job_adapter import CodexJobAdapter
 from codex_bridge.workflows.interpreter import SAFE_CODEX_JOB_PROMPT
 from codex_bridge.workflows.monitoring import build_workflow_status, workflow_status_to_codex
@@ -194,6 +198,297 @@ def test_cached_workflow_child_turns_use_complete_exact_projection_pairs(
     service._workflow_monitoring_cache.clear()
     service._workflow_monitoring_cache["different-workflow"] = cache_entry
     assert service.cached_workflow_child_turns() == ()
+
+
+@pytest.mark.asyncio
+async def test_old_verified_monitor_snapshots_lazily_backfill_child_origins_and_conflicts(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, manager, _workspace = service_fixture
+    manager.state_root.mkdir(parents=True, exist_ok=True)
+    workflow_a = str(uuid.uuid4())
+    workflow_b = str(uuid.uuid4())
+    run_a = f"run-{uuid.uuid4().hex}"
+    run_b = f"run-{uuid.uuid4().hex}"
+
+    def snapshot(workflow_id: str, run_id: str, job_id: str) -> WorkflowSnapshot:
+        return WorkflowSnapshot(
+            workflow_id=workflow_id,
+            run_id=run_id,
+            status="succeeded",
+            created_at="2026-12-01T00:00:00.000Z",
+            updated_at="2026-12-18T00:00:00.000Z",
+            worker_state="completed",
+            terminal=True,
+            jobs=(
+                WorkflowJobSnapshot(
+                    job_id=job_id,
+                    task_identity="nodes.job",
+                    state="SUCCEEDED",
+                    thread_id="shared-thread",
+                    turn_id="shared-turn",
+                ),
+            ),
+        )
+
+    snapshots = {
+        workflow_a: snapshot(workflow_a, run_a, "job-a"),
+        workflow_b: snapshot(workflow_b, run_b, "job-b"),
+    }
+    rows = {
+        workflow_a: SimpleNamespace(
+            workflow_id=workflow_a,
+            run_id=run_a,
+            request_digest="a" * 64,
+            updated_at="2026-12-18T00:00:00.000Z",
+        ),
+        workflow_b: SimpleNamespace(
+            workflow_id=workflow_b,
+            run_id=run_b,
+            request_digest="b" * 64,
+            updated_at="2026-12-18T00:00:00.000Z",
+        ),
+    }
+    task_data = {
+        workflow_a: {
+            "agent_invocations": [
+                {
+                    "operation": "invoke",
+                    "dispatch_state": "ACCEPTED",
+                    "agent_thread_id": "shared-thread",
+                    "agent_turn_id": "shared-turn",
+                    "workflow_id": workflow_a,
+                    "execution_id": run_a,
+                    "invocation_id": "invocation-duplicate",
+                },
+                {
+                    "operation": "invoke",
+                    "dispatch_state": "ACCEPTED",
+                    "agent_thread_id": "agent-thread",
+                    "agent_turn_id": "agent-turn",
+                    "workflow_id": workflow_a,
+                    "execution_id": run_a,
+                    "invocation_id": "invocation-agent",
+                },
+            ],
+            "record_counts": {"agent_invocations": {"truncated": False}},
+        },
+        workflow_b: {
+            "agent_invocations": [],
+            "record_counts": {"agent_invocations": {"truncated": False}},
+        },
+    }
+
+    monkeypatch.setattr(
+        workflow_service_module,
+        "_find_workflow",
+        lambda _state_root, workflow_id: rows.get(workflow_id),
+    )
+    monkeypatch.setattr(
+        workflow_service_module,
+        "_workflow_monitoring_evidence_signature",
+        lambda _run_directory: ("verified-evidence",),
+    )
+    monkeypatch.setattr(
+        workflow_service_module,
+        "_inspect_run",
+        lambda *_args, **_kwargs: object(),
+    )
+    monkeypatch.setattr(
+        workflow_service_module,
+        "_snapshot_from_inspection",
+        lambda row, _inspection: snapshots[row.workflow_id],
+    )
+    monkeypatch.setattr(
+        task_projection_module,
+        "project_workflow_tasks",
+        lambda _root, row, _inspection, **_kwargs: task_data[row.workflow_id],
+    )
+
+    await service.get_workflow_monitoring_snapshot(workflow_a)
+    database = manager.state_root / "workflow_child_origins.sqlite"
+    with sqlite3.connect(database) as connection:
+        shared = connection.execute(
+            "SELECT evidence_source, evidence_id, state FROM workflow_child_origins "
+            "WHERE thread_id = ? AND turn_id = ?",
+            ("shared-thread", "shared-turn"),
+        ).fetchone()
+        assert shared == ("codex_job", "job-a", "resolved")
+        assert connection.execute(
+            "SELECT COUNT(*) FROM workflow_child_origins WHERE thread_id = ? AND turn_id = ?",
+            ("shared-thread", "shared-turn"),
+        ).fetchone() == (1,)
+
+    await service.get_workflow_monitoring_snapshot(workflow_b)
+    for key, entry in tuple(service._workflow_monitoring_cache.items()):
+        service._workflow_monitoring_cache[key] = _WorkflowMonitoringCacheEntry(
+            run_id=entry.run_id,
+            updated_at=entry.updated_at,
+            ledger_identity=entry.ledger_identity,
+            evidence_signature=entry.evidence_signature,
+            expires_at=time.monotonic() - 1,
+            summary_retry_after=entry.summary_retry_after,
+            snapshot=entry.snapshot,
+            tasks=entry.tasks,
+        )
+    assert service.cached_workflow_child_turns() == ()
+
+    recreated = WorkflowService(manager, codex_bridge_port=18001)
+    origins = await recreated.lookup_workflow_child_origins(
+        (("shared-thread", "shared-turn"), ("agent-thread", "agent-turn"))
+    )
+    assert origins == {
+        ("shared-thread", "shared-turn"): None,
+        ("agent-thread", "agent-turn"): (workflow_a, run_a),
+    }
+    with sqlite3.connect(database) as connection:
+        agent = connection.execute(
+            "SELECT evidence_source, evidence_id, observed_at FROM workflow_child_origins "
+            "WHERE thread_id = ? AND turn_id = ?",
+            ("agent-thread", "agent-turn"),
+        ).fetchone()
+    assert agent[0:2] == ("agent_invocation", "invocation-agent")
+    assert isinstance(agent[2], str) and agent[2]
+
+
+@pytest.mark.asyncio
+async def test_workflow_child_origin_lookup_batches_one_hundred_pairs(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, manager, _workspace = service_fixture
+    candidates = tuple(
+        (
+            f"thread-{index}",
+            f"turn-{index}",
+            "parent-workflow",
+            "parent-run",
+            "codex_job",
+            f"job-{index}",
+        )
+        for index in range(100)
+    )
+    await asyncio.to_thread(
+        workflow_child_origins.record_workflow_child_origins,
+        manager.state_root,
+        candidates,
+    )
+
+    statements: list[str] = []
+    connect_read = workflow_child_origins._connect_read
+
+    def traced_connect(database: Path) -> sqlite3.Connection:
+        connection = connect_read(database)
+        connection.set_trace_callback(
+            lambda statement: (
+                statements.append(statement)
+                if "FROM workflow_child_origins AS origins" in statement
+                else None
+            )
+        )
+        return connection
+
+    monkeypatch.setattr(workflow_child_origins, "_connect_read", traced_connect)
+    pairs = tuple((candidate[0], candidate[1]) for candidate in candidates)
+    origins = await service.lookup_workflow_child_origins(pairs)
+
+    assert len(origins) == 100
+    assert len(statements) == 1
+
+
+@pytest.mark.asyncio
+async def test_workflow_child_origin_lookup_ignores_missing_and_corrupt_indexes(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+) -> None:
+    service, manager, _workspace = service_fixture
+    pair = (("thread", "turn"),)
+    assert await service.lookup_workflow_child_origins(pair) == {}
+
+    manager.state_root.mkdir(parents=True, exist_ok=True)
+    (manager.state_root / "workflow_child_origins.sqlite").write_bytes(b"not a sqlite database")
+    assert await service.lookup_workflow_child_origins(pair) == {}
+
+
+def test_child_origin_write_failure_is_not_cached_as_saved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "workflow-state"
+    candidate = ("thread-retry", "turn-retry", "workflow", "run", "codex_job", "job-retry")
+    connect_write = workflow_child_origins._connect_write
+
+    def unavailable(_database: Path) -> sqlite3.Connection:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(workflow_child_origins, "_connect_write", unavailable)
+    assert not workflow_child_origins.try_record_verified_workflow_child_origin(
+        state_root,
+        candidate,
+    )
+
+    monkeypatch.setattr(workflow_child_origins, "_connect_write", connect_write)
+    assert workflow_child_origins.try_record_verified_workflow_child_origin(
+        state_root,
+        candidate,
+    )
+    assert workflow_child_origins.lookup_workflow_child_origins(
+        state_root,
+        ((candidate[0], candidate[1]),),
+    ) == {(candidate[0], candidate[1]): (candidate[2], candidate[3])}
+
+
+@pytest.mark.asyncio
+async def test_workflow_child_origin_index_initializes_under_concurrent_first_writes(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "workflow-state"
+    writes = tuple(
+        asyncio.to_thread(
+            workflow_child_origins.record_workflow_child_origins,
+            state_root,
+            ((f"thread-{index}", f"turn-{index}", "workflow", "run", "codex_job", f"job-{index}"),),
+        )
+        for index in range(8)
+    )
+    await asyncio.gather(*writes)
+
+    origins = workflow_child_origins.lookup_workflow_child_origins(
+        state_root,
+        tuple((f"thread-{index}", f"turn-{index}") for index in range(8)),
+    )
+    assert len(origins) == 8
+
+
+def test_workflow_child_origin_index_capacity_keeps_conflict_updates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_root = tmp_path / "workflow-state"
+    monkeypatch.setattr(workflow_child_origins, "_MAX_INDEXED_ORIGINS", 2)
+    workflow_child_origins.record_workflow_child_origins(
+        state_root,
+        (
+            ("thread-0", "turn-0", "workflow-a", "run-a", "codex_job", "job-a"),
+            ("thread-1", "turn-1", "workflow-a", "run-a", "codex_job", "job-b"),
+        ),
+    )
+    workflow_child_origins.record_workflow_child_origins(
+        state_root,
+        (
+            ("thread-0", "turn-0", "workflow-b", "run-b", "codex_job", "job-c"),
+            ("thread-2", "turn-2", "workflow-c", "run-c", "codex_job", "job-d"),
+        ),
+    )
+
+    origins = workflow_child_origins.lookup_workflow_child_origins(
+        state_root,
+        (("thread-0", "turn-0"), ("thread-1", "turn-1"), ("thread-2", "turn-2")),
+    )
+    assert origins == {
+        ("thread-0", "turn-0"): None,
+        ("thread-1", "turn-1"): ("workflow-a", "run-a"),
+    }
 
 
 @pytest.mark.asyncio

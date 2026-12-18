@@ -623,6 +623,7 @@ def run_d6_agent_action_v1(
             definition_sha256=scope.revision.source_sha256,
             input_data=input_data,
             variables=variables,
+            workflow_state_root=Path(root_directory).parent,
             diagnostic_sink=_d6_agent_diagnostic_sink(
                 scope,
                 _root_manifest_from_json(manifest_json),

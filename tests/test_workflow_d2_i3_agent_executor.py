@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -139,10 +140,12 @@ class _Provider:
 class _StepHarness:
     def __init__(self) -> None:
         self.checkpoints: dict[str, Any] = {}
+        self.executed: list[str] = []
 
     def __call__(self, name: str, function: Callable[..., Any], *args: Any) -> Any:
         if name not in self.checkpoints:
             self.checkpoints[name] = function(*args)
+            self.executed.append(name)
         return self.checkpoints[name]
 
 
@@ -172,6 +175,7 @@ def _executor(
     fault: Callable[[str], None] | None = None,
     harness: _StepHarness | None = None,
     diagnostics: list[dict[str, Any]] | None = None,
+    workflow_state_root: Path | None = None,
 ) -> tuple[Any, AgentInvocationLedger, _StepHarness]:
     from codex_bridge.workflows.agent_executor import AgentInvocationExecutor
 
@@ -194,6 +198,7 @@ def _executor(
         durable_sleep=sleeper or (lambda _seconds: None),
         fault_injector=fault,
         diagnostic_sink=None if diagnostics is None else diagnostics.append,
+        workflow_state_root=workflow_state_root,
     )
     return executor, ledger, steps
 
@@ -326,6 +331,74 @@ def test_executor_polls_without_a_fixed_count_and_persists_only_small_checkpoint
     assert ledger.get_invocation(result.invocation_id).result_json == result.to_json()
     assert len(harness.checkpoints) >= 9
     assert all("final_text" not in canonical_json(value) for value in harness.checkpoints.values())
+
+
+@pytest.mark.asyncio
+async def test_completed_agent_receipt_is_indexed_without_monitoring_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import workflow_child_origins
+    from codex_bridge.workflows.agent_executor import AgentInvocationExecutor
+    from codex_bridge.workflows.service import WorkflowService
+
+    provider = _Provider(
+        observations=[
+            Observation("COMPLETED", handle=_HANDLE, remote_state="completed", final_text="done")
+        ]
+    )
+    executor, ledger, harness = _executor(
+        tmp_path,
+        provider,
+        workflow_state_root=tmp_path,
+    )
+    original_connect = workflow_child_origins._connect_write
+    writer_attempts: list[Path] = []
+
+    def fail_once(database: Path) -> sqlite3.Connection:
+        writer_attempts.append(database)
+        if len(writer_attempts) == 1:
+            raise sqlite3.OperationalError("simulated initial child-index write failure")
+        return original_connect(database)
+
+    monkeypatch.setattr(workflow_child_origins, "_connect_write", fail_once)
+    result = _execute(executor)
+
+    assert result.status == "SUCCEEDED"
+    assert ledger.get_invocation(result.invocation_id).dispatch_state == "ACCEPTED"
+    assert provider.dispatch_count == 1
+    assert len(writer_attempts) == 1
+    first_service = WorkflowService(
+        SimpleNamespace(state_root=tmp_path, allowed_roots=()),
+        codex_bridge_port=18001,
+    )
+    pair = (_HANDLE["thread_id"], _HANDLE["turn_id"])
+    assert await first_service.lookup_workflow_child_origins((pair,)) == {}
+
+    executed_before_replay = list(harness.executed)
+    recovered_ledger = AgentInvocationLedger.open_existing(
+        tmp_path / "isolated-run",
+        _binding(),
+        _CONTEXT,
+    )
+    recovered_executor = AgentInvocationExecutor(
+        recovered_ledger,
+        provider,
+        step_runner=harness,
+        workflow_state_root=tmp_path,
+    )
+    replayed = _execute(recovered_executor)
+    assert replayed.status == "SUCCEEDED"
+    assert harness.executed == executed_before_replay
+    assert provider.dispatch_count == 1
+    assert len(writer_attempts) == 2
+
+    recreated_service = WorkflowService(
+        SimpleNamespace(state_root=tmp_path, allowed_roots=()),
+        codex_bridge_port=18001,
+    )
+    origins = await recreated_service.lookup_workflow_child_origins((pair,))
+    assert origins == {pair: (str(_binding()["workflow_id"]), str(_binding()["run_id"]))}
 
 
 def test_wait_false_returns_accepted_receipt_without_remote_observation(tmp_path: Path) -> None:
