@@ -23,6 +23,8 @@ from codex_bridge.final_answers import (
     MAX_FINAL_ANSWER_UTF16_CODE_UNITS,
     MAX_IDENTIFIER_UTF16_CODE_UNITS,
 )
+from codex_bridge.workflows.service import WorkflowService
+from codex_bridge.workflows.workflow_child_origins import record_workflow_child_origins
 
 LOCAL = ExecutionTargetConfig("main-pc", "Main PC", "local")
 NOTEBOOK = ExecutionTargetConfig(
@@ -1726,6 +1728,157 @@ async def test_workflow_child_metadata_is_omitted_for_ambiguous_or_missing_ident
     assert "task_kind" not in ambiguous
     assert "parent_workflow_id" not in ambiguous
     assert "task_kind" not in missing
+
+
+@pytest.mark.asyncio
+async def test_persistent_child_index_restores_terminal_list_running_status_and_wait(
+    tmp_path: Any,
+) -> None:
+    state_root = tmp_path / "workflow-state"
+    candidates = (
+        (
+            "durable-child",
+            "finished-turn",
+            "workflow-parent",
+            "run-parent",
+            "codex_job",
+            "job-terminal",
+        ),
+        (
+            "reused-thread",
+            "old-child-turn",
+            "workflow-parent",
+            "run-parent",
+            "agent_invocation",
+            "invocation-old",
+        ),
+    )
+    await asyncio.to_thread(record_workflow_child_origins, state_root, candidates)
+    service = WorkflowService(
+        SimpleNamespace(state_root=state_root, allowed_roots=()),
+        codex_bridge_port=18001,
+    )
+
+    class PersistentBridge(FakeBridge):
+        async def threads(self, thread_id=None, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(("threads", (thread_id,), kwargs))
+            rows = [
+                {
+                    "id": "durable-child",
+                    "current_execution": {"state": "completed", "turn_id": "finished-turn"},
+                    "last_turn": {"turn_id": "finished-turn", "status": "completed"},
+                },
+                {
+                    "id": "reused-thread",
+                    "current_execution": {"state": "running"},
+                    "last_turn": {"turn_id": "old-child-turn", "status": "completed"},
+                },
+                {"id": "ordinary-thread", "last_turn": {"turn_id": "ordinary-turn"}},
+            ]
+            if thread_id is not None:
+                return {"thread": next(row for row in rows if row["id"] == thread_id)}
+            return {"threads": rows, "next_cursor": None}
+
+        async def status(
+            self, thread_id: str, turn_id: str | None = None, activity_limit: int = 20
+        ) -> dict[str, Any]:
+            self.calls.append(("status", (thread_id, turn_id), {"activity_limit": activity_limit}))
+            if thread_id == "reused-thread":
+                return {
+                    "thread_id": thread_id,
+                    "state": "running",
+                    "current_execution": {"state": "running"},
+                    "last_turn": {"turn_id": "old-child-turn", "status": "completed"},
+                }
+            return {
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+                "state": "completed",
+                "current_execution": {"state": "completed", "turn_id": turn_id},
+                "last_turn": {"turn_id": turn_id, "status": "completed"},
+            }
+
+        async def wait(self, thread_id: str, turn_id: str, timeout_seconds=None) -> dict[str, Any]:
+            return {
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+                "state": "completed",
+                "latest_agent_message": "finished",
+            }
+
+    class NativeTasks:
+        async def list_running(self, *, limit: int) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "native-task",
+                    "task_kind": "native_task",
+                    "last_turn": {"turn_id": "finished-turn"},
+                }
+            ]
+
+    async def no_running_workflows(*, limit: int) -> list[Any]:
+        return []
+
+    service.list_running_workflows = no_running_workflows  # type: ignore[attr-defined]
+    lookup_calls = 0
+    original_lookup = service.lookup_workflow_child_origins
+
+    async def tracked_lookup(pairs: Any) -> Any:
+        nonlocal lookup_calls
+        lookup_calls += 1
+        return await original_lookup(pairs)
+
+    service.lookup_workflow_child_origins = tracked_lookup  # type: ignore[method-assign]
+    runtime = SimpleNamespace(native_task_registry=NativeTasks(), workflow_service=service)
+    bridge = PersistentBridge()
+    router = ExecutionTargetRouter((LOCAL,), lambda: bridge, runtime_lookup=lambda: runtime)
+    router._workflow_child_origins.update(
+        {
+            (f"cached-thread-{index}", f"cached-turn-{index}"): ("cached-workflow", "cached-run")
+            for index in range(_MAX_WORKFLOW_CHILD_ORIGINS)
+        }
+    )
+
+    normal = await router.codex_threads()
+    rows = {row["id"]: row for row in normal["threads"]}
+    assert rows["durable-child"]["task_kind"] == "workflow_child"
+    assert rows["durable-child"]["parent_workflow_id"] == "workflow-parent"
+    assert rows["durable-child"]["last_turn"]["parent_run_id"] == "run-parent"
+    assert "task_kind" not in rows["reused-thread"]
+    assert rows["reused-thread"]["last_turn"]["task_kind"] == "workflow_child"
+    assert "task_kind" not in rows["ordinary-thread"]
+
+    running = await router.codex_threads(running_only=True)
+    running_rows = {row["id"]: row for row in running["threads"]}
+    assert running_rows["durable-child"]["task_kind"] == "workflow_child"
+    assert running_rows["native-task"]["task_kind"] == "native_task"
+    assert "task_kind" not in running_rows["reused-thread"]
+
+    status = await router.codex_status("durable-child", "finished-turn")
+    assert status["current_execution"]["task_kind"] == "workflow_child"
+    assert status["last_turn"]["parent_workflow_id"] == "workflow-parent"
+    reused_status = await router.codex_status("reused-thread")
+    assert "task_kind" not in reused_status
+    assert reused_status["last_turn"]["parent_run_id"] == "run-parent"
+
+    waited = await router.codex_wait("durable-child", "finished-turn", timeout_seconds=0)
+    assert waited["task_kind"] == "workflow_child"
+    assert waited["parent_run_id"] == "run-parent"
+    assert "current_execution" not in waited
+    assert "last_turn" not in waited
+
+    remote = FakeRemote({"threads": [], "next_cursor": None})
+    remote_router = ExecutionTargetRouter(
+        (LOCAL, NOTEBOOK),
+        lambda: bridge,
+        remote_clients={"notebook": remote},
+        runtime_lookup=lambda: runtime,
+    )
+    lookups_before_remote = lookup_calls
+    await remote_router.codex_threads(target_id="notebook")
+    assert remote.calls[0][0] == "codex_threads"
+    assert lookup_calls == lookups_before_remote
+    assert len(router._workflow_child_origins) == _MAX_WORKFLOW_CHILD_ORIGINS
 
 
 @pytest.mark.asyncio

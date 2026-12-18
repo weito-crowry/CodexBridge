@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -87,6 +87,16 @@ from .task_tree import (
     classify_task_tree,
     definition_has_call_target,
     definition_has_d6_runtime_call,
+)
+from .workflow_child_origins import (
+    WorkflowChildOrigin,
+    WorkflowChildOriginCandidate,
+)
+from .workflow_child_origins import (
+    lookup_workflow_child_origins as _lookup_workflow_child_origins,
+)
+from .workflow_child_origins import (
+    record_workflow_child_origins as _record_workflow_child_origins,
 )
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{7,99}\Z", re.ASCII)
@@ -2048,6 +2058,16 @@ class WorkflowService:
                     _workflow_monitoring_evidence_signature, run_directory
                 )
                 if after_signature == signature:
+                    candidates = _workflow_child_turns_from_projection(snapshot, tasks)
+                    if candidates:
+                        try:
+                            await asyncio.to_thread(
+                                _record_workflow_child_origins,
+                                self._state_root,
+                                candidates,
+                            )
+                        except (OSError, sqlite3.Error, ValueError):
+                            pass
                     if (
                         len(self._workflow_monitoring_cache)
                         >= _MAX_WORKFLOW_MONITORING_CACHE_ENTRIES
@@ -2073,7 +2093,6 @@ class WorkflowService:
         """Return exact child turn identities from already verified, unexpired projections."""
         now = time.monotonic()
         candidates: list[tuple[str, str, str, str, str, str]] = []
-        valid_job_states = {"ACCEPTED", "RUNNING", "SUCCEEDED", "FAILED"}
         for cache_workflow_id, cached in self._workflow_monitoring_cache.items():
             snapshot = cached.snapshot
             workflow_id = snapshot.workflow_id
@@ -2088,79 +2107,21 @@ class WorkflowService:
                 or not run_id
             ):
                 continue
-            for job in snapshot.jobs:
-                if job.state not in valid_job_states:
-                    continue
-                job_thread_id = job.thread_id
-                job_turn_id = job.turn_id
-                job_id = job.job_id
-                if (
-                    type(job_thread_id) is not str
-                    or not job_thread_id
-                    or type(job_turn_id) is not str
-                    or not job_turn_id
-                    or type(job_id) is not str
-                    or not job_id
-                ):
-                    continue
-                candidates.append(
-                    (job_thread_id, job_turn_id, workflow_id, run_id, "codex_job", job_id)
-                )
-
-            records = cached.tasks.get("agent_invocations")
-            record_counts = cached.tasks.get("record_counts")
-            agent_counts = (
-                record_counts.get("agent_invocations")
-                if isinstance(record_counts, Mapping)
-                else None
-            )
-            if (
-                not isinstance(records, list)
-                or not isinstance(agent_counts, Mapping)
-                or agent_counts.get("truncated") is not False
-            ):
-                continue
-            for record in records:
-                if not isinstance(record, Mapping):
-                    continue
-                operation = record.get("operation")
-                dispatch_state = record.get("dispatch_state")
-                if (
-                    type(operation) is not str
-                    or operation.casefold() != "invoke"
-                    or type(dispatch_state) is not str
-                    or dispatch_state.casefold() != "accepted"
-                ):
-                    continue
-                agent_thread_id = record.get("agent_thread_id")
-                agent_turn_id = record.get("agent_turn_id")
-                parent_workflow_id = record.get("workflow_id")
-                parent_run_id = record.get("execution_id")
-                invocation_id = record.get("invocation_id")
-                if (
-                    type(agent_thread_id) is not str
-                    or not agent_thread_id
-                    or type(agent_turn_id) is not str
-                    or not agent_turn_id
-                    or type(parent_workflow_id) is not str
-                    or not parent_workflow_id
-                    or type(parent_run_id) is not str
-                    or not parent_run_id
-                    or type(invocation_id) is not str
-                    or not invocation_id
-                ):
-                    continue
-                candidates.append(
-                    (
-                        agent_thread_id,
-                        agent_turn_id,
-                        parent_workflow_id,
-                        parent_run_id,
-                        "agent_invocation",
-                        invocation_id,
-                    )
-                )
+            candidates.extend(_workflow_child_turns_from_projection(snapshot, cached.tasks))
         return tuple(candidates)
+
+    async def lookup_workflow_child_origins(
+        self, pairs: Iterable[tuple[str, str]]
+    ) -> dict[tuple[str, str], WorkflowChildOrigin | None]:
+        """Batch read exact child origins from the bounded central index."""
+        try:
+            return await asyncio.to_thread(
+                _lookup_workflow_child_origins,
+                self._state_root,
+                pairs,
+            )
+        except (OSError, sqlite3.Error, ValueError):
+            return {}
 
     async def get_workflow_task_events(
         self,
@@ -2722,6 +2683,88 @@ class WorkflowService:
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _workflow_child_turns_from_projection(
+    snapshot: WorkflowSnapshot,
+    tasks: Mapping[str, Any],
+) -> tuple[WorkflowChildOriginCandidate, ...]:
+    workflow_id = snapshot.workflow_id
+    run_id = snapshot.run_id
+    if type(workflow_id) is not str or not workflow_id or type(run_id) is not str or not run_id:
+        return ()
+    candidates: list[WorkflowChildOriginCandidate] = []
+    valid_job_states = {"ACCEPTED", "RUNNING", "SUCCEEDED", "FAILED"}
+    for job in snapshot.jobs:
+        if job.state not in valid_job_states:
+            continue
+        thread_id = job.thread_id
+        turn_id = job.turn_id
+        job_id = job.job_id
+        if (
+            type(thread_id) is str
+            and thread_id
+            and type(turn_id) is str
+            and turn_id
+            and type(job_id) is str
+            and job_id
+        ):
+            candidates.append((thread_id, turn_id, workflow_id, run_id, "codex_job", job_id))
+
+    records = tasks.get("agent_invocations")
+    record_counts = tasks.get("record_counts")
+    agent_counts = (
+        record_counts.get("agent_invocations") if isinstance(record_counts, Mapping) else None
+    )
+    if (
+        not isinstance(records, list)
+        or not isinstance(agent_counts, Mapping)
+        or agent_counts.get("truncated") is not False
+    ):
+        return tuple(candidates)
+    for record in records:
+        if not isinstance(record, Mapping):
+            continue
+        operation = record.get("operation")
+        dispatch_state = record.get("dispatch_state")
+        if (
+            type(operation) is not str
+            or operation.casefold() != "invoke"
+            or type(dispatch_state) is not str
+            or dispatch_state.casefold() != "accepted"
+        ):
+            continue
+        thread_id = record.get("agent_thread_id")
+        turn_id = record.get("agent_turn_id")
+        parent_workflow_id = record.get("workflow_id")
+        parent_run_id = record.get("execution_id")
+        invocation_id = record.get("invocation_id")
+        if all(
+            type(value) is str and value
+            for value in (
+                thread_id,
+                turn_id,
+                parent_workflow_id,
+                parent_run_id,
+                invocation_id,
+            )
+        ):
+            assert isinstance(thread_id, str)
+            assert isinstance(turn_id, str)
+            assert isinstance(parent_workflow_id, str)
+            assert isinstance(parent_run_id, str)
+            assert isinstance(invocation_id, str)
+            candidates.append(
+                (
+                    thread_id,
+                    turn_id,
+                    parent_workflow_id,
+                    parent_run_id,
+                    "agent_invocation",
+                    invocation_id,
+                )
+            )
+    return tuple(candidates)
 
 
 def _canonical_json(value: Any) -> str:
