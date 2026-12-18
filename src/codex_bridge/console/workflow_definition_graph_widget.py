@@ -47,6 +47,7 @@ from .workflow_definition_graph_edit import (
     graph_scope_is_complete,
     list_switch_cases,
     scope_has_d5_loop_control,
+    terminal_message_editor_source,
 )
 from .workflow_definition_graph_model import (
     WorkflowDefinitionGraph,
@@ -164,6 +165,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_pointer: str | None = None
         self._selected_property: WorkflowGraphProperty | None = None
         self._property_fragment_baseline: str | None = None
+        self._terminal_message_baseline: tuple[str, str] | None = None
+        self._terminal_message_configured = False
         self._selected_property_row = -1
         self._selected_case_index: int | None = None
         self._restoring_selection = False
@@ -296,12 +299,54 @@ class WorkflowDefinitionGraphWidget(QWidget):
         property_buttons.addWidget(self.discard_fragment_button)
         property_buttons.addWidget(self.yaml_fallback_button)
         property_layout.addLayout(property_buttons)
+
+        self.terminal_message_panel = QWidget(properties)
+        terminal_layout = QVBoxLayout(self.terminal_message_panel)
+        terminal_layout.setContentsMargins(0, 0, 0, 0)
+        terminal_layout.addWidget(
+            QLabel(tr("Terminal message · Markdown"), self.terminal_message_panel)
+        )
+        self.terminal_message_template_editor = QPlainTextEdit(self.terminal_message_panel)
+        self.terminal_message_template_editor.setLineWrapMode(
+            QPlainTextEdit.LineWrapMode.WidgetWidth
+        )
+        terminal_layout.addWidget(self.terminal_message_template_editor, 2)
+        terminal_layout.addWidget(
+            QLabel(tr("Bindings · YAML or JSON"), self.terminal_message_panel)
+        )
+        self.terminal_message_bindings_editor = QPlainTextEdit(self.terminal_message_panel)
+        self.terminal_message_bindings_editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.terminal_message_bindings_editor.setFont(
+            QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        )
+        terminal_layout.addWidget(self.terminal_message_bindings_editor, 2)
+        terminal_buttons = QHBoxLayout()
+        self.apply_terminal_message_button = QPushButton(tr("Apply terminal message"), self)
+        self.apply_terminal_message_button.clicked.connect(self._apply_terminal_message)
+        self.discard_terminal_message_button = QPushButton(
+            tr("Discard terminal message edits"), self
+        )
+        self.discard_terminal_message_button.clicked.connect(self._discard_terminal_message)
+        self.remove_terminal_message_button = QPushButton(tr("Remove terminal message"), self)
+        self.remove_terminal_message_button.clicked.connect(self._remove_terminal_message)
+        terminal_buttons.addWidget(self.apply_terminal_message_button)
+        terminal_buttons.addWidget(self.discard_terminal_message_button)
+        terminal_buttons.addWidget(self.remove_terminal_message_button)
+        terminal_layout.addLayout(terminal_buttons)
+        self.terminal_message_panel.setVisible(False)
+        property_layout.addWidget(self.terminal_message_panel, 1)
         self.properties_panel = properties
         self.splitter.addWidget(properties)
         self.splitter.setStretchFactor(0, 3)
         self.splitter.setStretchFactor(1, 2)
         root.addWidget(self.splitter, 1)
         self.property_editor.textChanged.connect(self._property_editor_changed)
+        self.terminal_message_template_editor.textChanged.connect(
+            self._terminal_message_editor_changed
+        )
+        self.terminal_message_bindings_editor.textChanged.connect(
+            self._terminal_message_editor_changed
+        )
         self._update_property_controls()
 
     def set_v2_presentation(self, enabled: bool) -> None:
@@ -350,6 +395,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_pointer = None
         self._selected_property = None
         self._property_fragment_baseline = None
+        self._terminal_message_baseline = None
         self._selected_property_row = -1
         self._selected_case_index = None
         self._rebuild()
@@ -392,11 +438,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._update_property_controls()
 
     @property
-    def node_items(self) -> dict[str, QGraphicsRectItem]:
+    def node_items(self) -> dict[str, QGraphicsItem]:
         return {
             item.data(0): item
             for item in self.graph_scene.items()
-            if isinstance(item, QGraphicsRectItem) and isinstance(item.data(0), str)
+            if isinstance(item, QGraphicsItem) and isinstance(item.data(0), str)
         }
 
     def _rebuild(self) -> None:
@@ -407,6 +453,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.property_editor.clear()
         self._selected_pointer = None
         self._selected_property = None
+        self._terminal_message_baseline = None
+        self._terminal_message_configured = False
+        self._show_terminal_message_editor(False)
         self._selected_case_index = None
         model = self.model
         if model is None or model.error is not None:
@@ -494,6 +543,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 exit_marker = QGraphicsEllipseItem(0.0, 0.0, 16.0, 16.0)
                 exit_marker.setPen(marker_pen)
                 exit_marker.setBrush(marker_brush)
+                if scope.pointer == "/do":
+                    exit_marker.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
+                    exit_marker.setData(0, exit_id)
                 rightmost = max(item.sceneBoundingRect().right() for item in items.values())
                 exit_marker.setPos(
                     rightmost + 36,
@@ -558,7 +610,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             ),
             None,
         )
-        if self._property_fragment_dirty and selected != self._selected_pointer:
+        if self.has_unapplied_property_fragment and selected != self._selected_pointer:
             self._restoring_selection = True
             self.graph_scene.clearSelection()
             prior = self.node_items.get(self._selected_pointer or "")
@@ -570,6 +622,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_pointer = selected
         self._selected_property = None
         self._property_fragment_baseline = None
+        self._terminal_message_baseline = None
         self._selected_property_row = -1
         self.property_list.clear()
         self.property_editor.clear()
@@ -577,8 +630,31 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if selected is None or model is None:
             self.node_identity_label.setText(tr("Select a node"))
             self.open_child_scope_button.setEnabled(False)
+            self._show_terminal_message_editor(False)
             self._update_property_controls()
             return
+        if selected == "@scope:/do:exit" and self.current_scope_pointer == "/do":
+            self.node_identity_label.setText(tr("Workflow root exit"))
+            self.open_child_scope_button.setEnabled(False)
+            self._show_terminal_message_editor(True)
+            values = terminal_message_editor_source(model, current_source=model.source_yaml)
+            if isinstance(values, tuple):
+                template, bindings, configured = values
+                self._terminal_message_configured = configured
+                self.terminal_message_template_editor.setPlainText(template)
+                self.terminal_message_bindings_editor.setPlainText(bindings)
+                self._terminal_message_baseline = (template, bindings)
+            else:
+                self.status_label.setText(
+                    tr(
+                        "Terminal message cannot be edited · {p0}",
+                        p0=values.error or "invalid source",
+                    )
+                )
+                self._terminal_message_baseline = ("", "{}\n")
+            self._update_property_controls()
+            return
+        self._show_terminal_message_editor(False)
         node = model.node(selected)
         identity = f"{node.name} · {node.pointer}\n{node.operation}"
         if node.loop_mode is not None:
@@ -636,6 +712,10 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.draft_changed.emit()
         self._update_property_controls()
 
+    def _terminal_message_editor_changed(self) -> None:
+        self.draft_changed.emit()
+        self._update_property_controls()
+
     @property
     def _property_fragment_dirty(self) -> bool:
         return (
@@ -644,8 +724,19 @@ class WorkflowDefinitionGraphWidget(QWidget):
         )
 
     @property
+    def _terminal_message_dirty(self) -> bool:
+        return (
+            self._terminal_message_baseline is not None
+            and (
+                self.terminal_message_template_editor.toPlainText(),
+                self.terminal_message_bindings_editor.toPlainText(),
+            )
+            != self._terminal_message_baseline
+        )
+
+    @property
     def has_unapplied_property_fragment(self) -> bool:
-        return self._property_fragment_dirty
+        return self._property_fragment_dirty or self._terminal_message_dirty
 
     def _discard_property_fragment(self) -> None:
         if self._selected_property is not None:
@@ -653,6 +744,75 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._property_fragment_baseline = self._selected_property.fragment
         self.status_label.setText(tr("Property fragment discarded"))
         self._update_property_controls()
+
+    def clear_unapplied_terminal_message(self) -> None:
+        self._terminal_message_baseline = None
+        self._update_property_controls()
+
+    def _discard_terminal_message(self) -> None:
+        if self._terminal_message_baseline is not None:
+            template, bindings = self._terminal_message_baseline
+            self.terminal_message_template_editor.setPlainText(template)
+            self.terminal_message_bindings_editor.setPlainText(bindings)
+        self.status_label.setText(tr("Terminal message edits discarded"))
+        self._update_property_controls()
+
+    def _apply_terminal_message(self) -> None:
+        model = self.model
+        if (
+            model is None
+            or self._selected_pointer != "@scope:/do:exit"
+            or self._read_only
+            or self._stale
+            or not self._terminal_message_dirty
+        ):
+            return
+        try:
+            bindings = yaml.safe_load(self.terminal_message_bindings_editor.toPlainText())
+        except (yaml.YAMLError, ValueError, TypeError):
+            self.status_label.setText(tr("Bindings must be valid YAML or JSON"))
+            return
+        if type(bindings) is not dict:
+            self.status_label.setText(tr("Bindings must be a YAML or JSON mapping"))
+            return
+        settings = {
+            "version": 1,
+            "template": self.terminal_message_template_editor.toPlainText(),
+            "bindings": bindings,
+        }
+        self.structure_edit_requested.emit(
+            "set_terminal_message",
+            {"settings": settings},
+            model.source_yaml,
+        )
+
+    def _remove_terminal_message(self) -> None:
+        model = self.model
+        if (
+            model is None
+            or self._selected_pointer != "@scope:/do:exit"
+            or self._read_only
+            or self._stale
+            or not self._terminal_message_configured
+            or self._terminal_message_dirty
+        ):
+            return
+        self.structure_edit_requested.emit(
+            "set_terminal_message",
+            {"settings": None},
+            model.source_yaml,
+        )
+
+    def _show_terminal_message_editor(self, visible: bool) -> None:
+        for widget in (
+            self.property_list,
+            self.property_editor,
+            self.apply_button,
+            self.discard_fragment_button,
+            self.yaml_fallback_button,
+        ):
+            widget.setVisible(not visible)
+        self.terminal_message_panel.setVisible(visible)
 
     def _apply_selected_property(self) -> None:
         model = self.model
@@ -1146,6 +1306,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
 
     def _update_property_controls(self) -> None:
         prop = self._selected_property
+        is_terminal_message = (
+            self._selected_pointer == "@scope:/do:exit" and self.current_scope_pointer == "/do"
+        )
         editable = (
             prop is not None
             and prop.editable
@@ -1161,3 +1324,19 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.model is not None and not self._property_fragment_dirty
         )
         self._update_structure_controls()
+        terminal_editable = bool(is_terminal_message and not self._read_only and not self._stale)
+        self.terminal_message_template_editor.setReadOnly(not terminal_editable)
+        self.terminal_message_bindings_editor.setReadOnly(not terminal_editable)
+        self.apply_terminal_message_button.setEnabled(
+            bool(terminal_editable and self._terminal_message_dirty)
+        )
+        self.discard_terminal_message_button.setEnabled(
+            bool(is_terminal_message and self._terminal_message_dirty)
+        )
+        self.remove_terminal_message_button.setEnabled(
+            bool(
+                terminal_editable
+                and self._terminal_message_configured
+                and not self._terminal_message_dirty
+            )
+        )

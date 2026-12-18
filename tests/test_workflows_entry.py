@@ -107,6 +107,25 @@ def test_console_entry_routes_frozen_worker_flag_before_gui(monkeypatch) -> None
 @pytest.mark.asyncio
 async def test_source_worker_entry_runs_an_offline_fixed_workflow(tmp_path: Path) -> None:
     run_dir, config_path = _make_run(tmp_path)
+    definition_path = run_dir / "workflow.yaml"
+    definition_text = definition_path.read_text(encoding="utf-8")
+    metadata = """  metadata:
+    codexbridge-terminal-message:
+      version: 1
+      template: "Total result: {{total}}"
+      bindings:
+        total:
+          from: "${ $result.total }"
+          format: json
+"""
+    definition_text = definition_text.replace(
+        "  version: '1.0.0'\n", "  version: '1.0.0'\n" + metadata, 1
+    )
+    definition_path.write_text(definition_text, encoding="utf-8")
+    manifest_path = run_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["definition_sha256"] = sha256_text(definition_text)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     completed = subprocess.run(
         [
             sys.executable,
@@ -129,6 +148,8 @@ async def test_source_worker_entry_runs_an_offline_fixed_workflow(tmp_path: Path
     assert completed.returncode == 0, completed.stderr
     status = json.loads((run_dir / "worker-entry-status.json").read_text(encoding="utf-8"))
     result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
+    terminal_message = json.loads((run_dir / "terminal-message.json").read_text(encoding="utf-8"))
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
     assert status["state"] == "completed"
     assert status["exit_code"] == 0
     assert result["result"] == {
@@ -137,6 +158,13 @@ async def test_source_worker_entry_runs_an_offline_fixed_workflow(tmp_path: Path
         "items": [3, 5],
         "total": 7,
     }
+    assert terminal_message["workflow_id"] == result["workflow_id"]
+    assert terminal_message["run_id"] == run_dir.name
+    assert terminal_message["definition_revision"] is None
+    assert terminal_message["definition_digest"] == manifest["definition_sha256"]
+    assert terminal_message["input_digest"] == manifest["input_sha256"]
+    assert terminal_message["message"] == "Total result: 7"
+    assert not (run_dir / ".terminal-message-rendering").exists()
     lifecycle_events = [
         json.loads(line)
         for line in (run_dir / "worker-lifecycle.jsonl").read_text(encoding="utf-8").splitlines()

@@ -437,6 +437,50 @@ async def test_terminal_or_uncertain_workflow_observation_is_not_cpp_live_candid
 
 
 @pytest.mark.asyncio
+async def test_workflow_status_wait_and_result_keep_terminal_message_contract(tmp_path) -> None:
+    message = "Reviewed PR: READY_FOR_REVIEW"
+    snapshot = replace(
+        _snapshot(_WORKFLOW_ID, "succeeded"),
+        worker_state="succeeded",
+        business_status="READY_FOR_REVIEW",
+        terminal_message=message,
+    )
+    result_value = {
+        "workflow_id": _WORKFLOW_ID,
+        "run_id": snapshot.run_id,
+        "result": {"business_status": "READY_FOR_REVIEW", "summary": "reviewed"},
+    }
+    service = FakeWorkflowService((snapshot,), {_WORKFLOW_ID: result_value})
+    runtime = FakeRuntime(service)
+    app = create_app(_config(tmp_path, ("read",)), runtime_factory=lambda _: runtime)
+
+    async with _mcp_client(app) as client:
+        status = await client.call_tool("workflow_run_status", {"workflow_id": _WORKFLOW_ID})
+        codex_status = await client.call_tool(
+            "codex_status",
+            {"thread_id": status.structured_content["thread_id"]},
+        )
+        codex_wait = await client.call_tool(
+            "codex_wait",
+            {
+                "thread_id": status.structured_content["thread_id"],
+                "turn_id": status.structured_content["turn_id"],
+                "timeout_seconds": 0,
+            },
+        )
+        workflow_result = await client.call_tool(
+            "workflow_run_result", {"workflow_id": _WORKFLOW_ID}
+        )
+
+    assert status.structured_content["latest_agent_message"] == message
+    assert codex_status.structured_content["latest_agent_message"] == message
+    assert codex_wait.structured_content["latest_agent_message"] == message
+    assert codex_status.structured_content["last_turn"]["evidence"] == "persisted"
+    assert codex_wait.structured_content["last_turn"]["evidence"] == "persisted"
+    assert workflow_result.structured_content == result_value
+
+
+@pytest.mark.asyncio
 async def test_native_workflow_tools_read_temp_service_without_http_or_extra_worker_start(
     tmp_path,
 ) -> None:

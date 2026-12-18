@@ -32,6 +32,20 @@ _BUSINESS_STATUSES = frozenset(
 )
 _BUSINESS_FAILURES = frozenset({"BLOCKED", "FAILED", "FAIL", "INTERRUPTED", "REJECTED", "UNKNOWN"})
 _TERMINAL_STATES = frozenset({"completed", "failed", "interrupted", "succeeded", "timed_out"})
+_TERMINAL_MESSAGE_EVALUATION_REASONS = frozenset(
+    {
+        "invalid_context",
+        "invalid_definition",
+        "invalid_expression",
+        "invalid_format",
+        "invalid_prompt",
+        "invalid_unicode",
+        "message_too_large",
+        "text_binding_type",
+        "value_too_large",
+        "evaluation_failed",
+    }
+)
 
 
 class WorkflowMonitoringService(Protocol):
@@ -57,6 +71,9 @@ async def build_workflow_lifecycle_status(
     lifecycle = current.status
     business_status = _business_status({"business_status": current.business_status})
     state = _codex_state(lifecycle, business_status)
+    terminal_message = getattr(current, "terminal_message", None)
+    if not isinstance(terminal_message, str) or not terminal_message:
+        terminal_message = default_workflow_terminal_message(lifecycle, business_status)
     needs_attention = (
         lifecycle
         in {
@@ -76,6 +93,7 @@ async def build_workflow_lifecycle_status(
         "lifecycle_status": lifecycle,
         "business_status": business_status,
         "status": state,
+        "latest_agent_message": terminal_message,
         "observed_at": current.updated_at if current.terminal else _utc_now(),
         "needs_attention": needs_attention,
         "include_workflow_run": False,
@@ -161,6 +179,13 @@ async def build_workflow_status(
         except Exception:
             business_status = None
 
+    terminal_message = getattr(current, "terminal_message", None)
+    if not isinstance(terminal_message, str) or not terminal_message:
+        terminal_message = default_workflow_terminal_message(
+            current.status,
+            business_status,
+        )
+
     active_nodes = _active_nodes(tasks)
     active_agents, uncertain_agents = _active_agents(current, tasks)
     child_runs = _child_runs(current, tasks)
@@ -242,6 +267,7 @@ async def build_workflow_status(
         "lifecycle_status": lifecycle,
         "business_status": business_status,
         "status": state,
+        "latest_agent_message": terminal_message,
         "started_at": current.created_at,
         "elapsed_ms": _elapsed_ms(current.created_at, elapsed_at),
         "active_nodes": active_nodes,
@@ -271,6 +297,14 @@ def workflow_status_to_codex(status: Mapping[str, Any]) -> dict[str, Any]:
         reason = "needs_reconciliation"
     needs_attention = status.get("needs_attention") is True
     evidence = _observation_evidence(lifecycle)
+    latest_agent_message = status.get("latest_agent_message")
+    if not isinstance(latest_agent_message, str) or not latest_agent_message:
+        latest_agent_message = default_workflow_terminal_message(
+            lifecycle,
+            status.get("business_status")
+            if isinstance(status.get("business_status"), str)
+            else None,
+        )
     result: dict[str, Any] = {
         "thread_id": thread_id,
         "turn_id": turn_id,
@@ -284,7 +318,7 @@ def workflow_status_to_codex(status: Mapping[str, Any]) -> dict[str, Any]:
             "approvals_reviewer": None,
         },
         "state": state,
-        "latest_agent_message": "",
+        "latest_agent_message": latest_agent_message,
         "current_diff": "",
         "pending_request": None,
         "error": {"code": reason} if state == "failed" and reason is not None else None,
@@ -739,6 +773,53 @@ def _business_status(
         if normalized in _BUSINESS_STATUSES:
             return normalized
     return None
+
+
+def default_workflow_terminal_message(
+    lifecycle_status: str,
+    business_status: str | None,
+    *,
+    failure_reason: str | None = None,
+    evaluation_reason: str | None = None,
+) -> str:
+    """Return a concise, non-misleading message when no persisted template exists."""
+    if lifecycle_status == "succeeded":
+        if business_status not in _BUSINESS_STATUSES:
+            message = "Workflow completed."
+        else:
+            message = f"Workflow completed with business status {business_status}."
+        if evaluation_reason is not None:
+            reason = (
+                evaluation_reason
+                if evaluation_reason in _TERMINAL_MESSAGE_EVALUATION_REASONS
+                else "evaluation_failed"
+            )
+            message += f" (terminal_message_{reason})"
+        return message
+    if lifecycle_status in {"failed", "failed_to_start"}:
+        if lifecycle_status == "failed_to_start":
+            return "Workflow failed to start."
+        if failure_reason in {
+            "timed_out",
+            "timeout",
+            "worker_timeout",
+            "workflow_timed_out",
+            "codex_job_timed_out",
+        }:
+            return "Workflow timed out."
+        if failure_reason in {
+            "interrupted",
+            "workflow_interrupted",
+            "worker_interrupted",
+            "shutdown_requested",
+        }:
+            return "Workflow was interrupted."
+        return "Workflow failed."
+    if lifecycle_status in {"interrupted", "cancelled"}:
+        return "Workflow was interrupted."
+    if lifecycle_status in {"timed_out", "timeout"}:
+        return "Workflow timed out."
+    return ""
 
 
 def _codex_state(lifecycle: str, business_status: str | None) -> str:

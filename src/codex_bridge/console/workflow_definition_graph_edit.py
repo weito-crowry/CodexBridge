@@ -457,6 +457,226 @@ def set_graph_continuation(
     return _finish(graph, _apply_patch(current_source, patch), expected_root, node_pointer)
 
 
+def set_graph_terminal_message(
+    graph: WorkflowDefinitionGraph,
+    settings: dict[str, Any] | None,
+    *,
+    current_source: str,
+) -> WorkflowGraphStructureEdit:
+    """Set or remove the root terminal-message metadata with local YAML edits."""
+    context = _context(graph, current_source)
+    if isinstance(context, WorkflowGraphStructureEdit):
+        return context
+    selected_pointer = "@scope:/do:exit"
+    document = _mapping_value(context.root, "document")
+    if not isinstance(document, MappingNode):
+        return _error("document_metadata_unavailable")
+    document_matches = _mapping_pair_count(context.root, "document")
+    if document_matches != 1:
+        return _error("document_metadata_ambiguous")
+    if _mapping_pair_count(document, "metadata") > 1:
+        return _error("document_metadata_ambiguous")
+
+    metadata = _mapping_value(document, "metadata")
+    if metadata is not None and not isinstance(metadata, MappingNode):
+        return _error("document_metadata_unavailable")
+    if (
+        isinstance(metadata, MappingNode)
+        and _mapping_pair_count(metadata, "codexbridge-terminal-message") > 1
+    ):
+        return _error("terminal_message_ambiguous")
+    terminal_value = (
+        _mapping_value(metadata, "codexbridge-terminal-message")
+        if isinstance(metadata, MappingNode)
+        else None
+    )
+
+    if settings is None:
+        if terminal_value is None:
+            return WorkflowGraphStructureEdit(current_source, selected_pointer)
+        if not isinstance(metadata, MappingNode):
+            return _error("document_metadata_unavailable")
+        if len(metadata.value) > 1:
+            patch = _remove_mapping_pair_local(
+                current_source, metadata, "codexbridge-terminal-message"
+            )
+            if patch is None:
+                return _error("terminal_message_read_only")
+            expected = _semantic_map_remove(
+                context.semantic, ("document", "metadata"), "codexbridge-terminal-message"
+            )
+        else:
+            patch = _remove_mapping_pair_local(current_source, document, "metadata")
+            if patch is None:
+                return _error("terminal_message_read_only")
+            expected = _semantic_map_remove(context.semantic, ("document",), "metadata")
+        return _finish(
+            graph,
+            _apply_patch(current_source, patch),
+            expected,
+            selected_pointer,
+        )
+
+    try:
+        from ..workflows.terminal_message import validate_terminal_message_settings
+
+        validate_terminal_message_settings(settings)
+        encoded = json.dumps(settings, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except Exception as error:
+        code = getattr(error, "code", None)
+        return _error(code if isinstance(code, str) else "invalid_terminal_message")
+
+    desired_root = _compose(encoded)
+    if not isinstance(desired_root, MappingNode):
+        return _error("invalid_terminal_message")
+    if not isinstance(metadata, MappingNode):
+        if document.flow_style:
+            metadata_source = '{"codexbridge-terminal-message": ' + encoded + "}"
+        elif document.value:
+            metadata_source = (
+                "\n"
+                + " " * (document.value[0][0].start_mark.column + 2)
+                + "codexbridge-terminal-message: "
+                + encoded
+            )
+        else:
+            return _error("document_metadata_unavailable")
+        patch = _insert_mapping_value_source(
+            current_source,
+            document,
+            "metadata",
+            metadata_source,
+        )
+        if patch is None:
+            return _error("terminal_message_read_only")
+        expected = _semantic_map_append(
+            context.semantic,
+            ("document",),
+            "metadata",
+            (
+                "mapping",
+                ((_semantic_scalar("codexbridge-terminal-message"), _semantic(desired_root)),),
+            ),
+        )
+        candidate = _apply_patch(current_source, patch)
+        return _finish(graph, candidate, expected, selected_pointer)
+
+    if terminal_value is None:
+        patch = _insert_mapping_value_source(
+            current_source,
+            metadata,
+            "codexbridge-terminal-message",
+            encoded,
+        )
+        if patch is None:
+            return _error("terminal_message_read_only")
+        expected = _semantic_map_append(
+            context.semantic,
+            ("document", "metadata"),
+            "codexbridge-terminal-message",
+            _semantic(desired_root),
+        )
+        return _finish(
+            graph,
+            _apply_patch(current_source, patch),
+            expected,
+            selected_pointer,
+        )
+
+    if len(metadata.value) == 0:
+        return _error("terminal_message_unavailable")
+    current_config = terminal_value if isinstance(terminal_value, MappingNode) else None
+    desired_fields = {
+        cast(str, key.value): value
+        for key, value in desired_root.value
+        if isinstance(key, ScalarNode)
+    }
+    if current_config is not None:
+        existing_fields = {
+            cast(str, key.value): value
+            for key, value in current_config.value
+            if isinstance(key, ScalarNode)
+        }
+        if set(existing_fields) == {"version", "template", "bindings"} and len(
+            existing_fields
+        ) == len(current_config.value):
+            patches: list[tuple[int, int, str]] = []
+            expected = context.semantic
+            for key in ("version", "template", "bindings"):
+                existing_value = existing_fields[key]
+                desired_value = desired_fields[key]
+                if _semantic(existing_value) == _semantic(desired_value):
+                    continue
+                replacement = json.dumps(
+                    settings[key], ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                )
+                patches.append(
+                    (existing_value.start_mark.index, existing_value.end_mark.index, replacement)
+                )
+                expected = _semantic_set(
+                    expected,
+                    ("document", "metadata", "codexbridge-terminal-message", key),
+                    _semantic(desired_value),
+                )
+            if not patches:
+                return WorkflowGraphStructureEdit(current_source, selected_pointer)
+            return _finish(
+                graph,
+                _apply_patches(current_source, patches),
+                expected,
+                selected_pointer,
+            )
+
+    patch = (
+        terminal_value.start_mark.index,
+        terminal_value.end_mark.index,
+        encoded,
+    )
+    expected = _semantic_set(
+        context.semantic,
+        ("document", "metadata", "codexbridge-terminal-message"),
+        _semantic(desired_root),
+    )
+    return _finish(
+        graph,
+        _apply_patch(current_source, patch),
+        expected,
+        selected_pointer,
+    )
+
+
+def terminal_message_editor_source(
+    graph: WorkflowDefinitionGraph, *, current_source: str
+) -> tuple[str, str, bool] | WorkflowGraphStructureEdit:
+    """Read editable values while leaving the source YAML untouched."""
+    context = _context(graph, current_source)
+    if isinstance(context, WorkflowGraphStructureEdit):
+        return context
+    document = _mapping_value(context.root, "document")
+    metadata = _mapping_value(document, "metadata") if isinstance(document, MappingNode) else None
+    settings = (
+        _mapping_value(metadata, "codexbridge-terminal-message")
+        if isinstance(metadata, MappingNode)
+        else None
+    )
+    if settings is None:
+        return "", "{}\n", False
+    if not isinstance(settings, MappingNode):
+        return "", "{}\n", True
+    template_node = _mapping_value(settings, "template")
+    template = (
+        cast(str, template_node.value)
+        if isinstance(template_node, ScalarNode) and template_node.tag == "tag:yaml.org,2002:str"
+        else ""
+    )
+    bindings_node = _mapping_value(settings, "bindings")
+    if bindings_node is None:
+        bindings = "{}\n"
+    else:
+        bindings = current_source[bindings_node.start_mark.index : bindings_node.end_mark.index]
+    return template, bindings, True
+
+
 def list_switch_cases(
     graph: WorkflowDefinitionGraph,
     node_pointer: str,
@@ -1053,6 +1273,101 @@ def _remove_mapping_pair(
     if "#" in value_end_on_line or not line.lstrip().startswith(f"{key}:"):
         return None
     return line_start, line_end, ""
+
+
+def _mapping_pair_count(mapping: MappingNode, key: str) -> int:
+    return sum(
+        1
+        for key_node, _value_node in mapping.value
+        if isinstance(key_node, ScalarNode) and key_node.value == key
+    )
+
+
+def _insert_mapping_value_source(
+    source: str,
+    mapping: MappingNode,
+    key: str,
+    value_source: str,
+) -> tuple[int, int, str] | None:
+    if _mapping_pair_count(mapping, key) != 0:
+        return None
+    if mapping.flow_style:
+        if mapping.end_mark.index <= mapping.start_mark.index:
+            return None
+        closing = mapping.end_mark.index - 1
+        if source[closing : closing + 1] != "}":
+            return None
+        before = source[mapping.start_mark.index + 1 : closing]
+        stripped = before.rstrip()
+        separator = "" if not stripped else ("" if stripped.endswith(",") else ", ")
+        insertion = separator + _dump_scalar(key) + ": " + value_source
+        return closing, closing, insertion
+    if not mapping.value:
+        return None
+    semantic_end = _semantic_end(mapping)
+    position = _line_end(source, semantic_end)
+    if _ambiguous_gap(source[position : mapping.end_mark.index]):
+        return None
+    indent = mapping.value[0][0].start_mark.column
+    newline = _newline(source)
+    if value_source.startswith("\n"):
+        rendered = f"{' ' * indent}{key}:{value_source}{newline}"
+    else:
+        rendered = f"{' ' * indent}{key}: {value_source}{newline}"
+    return position, position, rendered
+
+
+def _remove_mapping_pair_local(
+    source: str, mapping: MappingNode, key: str
+) -> tuple[int, int, str] | None:
+    if not mapping.flow_style:
+        matches = [
+            (key_node, value_node)
+            for key_node, value_node in mapping.value
+            if isinstance(key_node, ScalarNode) and key_node.value == key
+        ]
+        if len(matches) != 1:
+            return None
+        key_node, value_node = matches[0]
+        start = _line_start(source, key_node.start_mark.index)
+        end = _line_end(source, _semantic_end(value_node))
+        line = source[start:end]
+        if not line.lstrip().startswith(f"{key}:"):
+            return None
+        return start, end, ""
+    flow_match_indices: list[int] = [
+        index
+        for index, (key_node, _value_node) in enumerate(mapping.value)
+        if isinstance(key_node, ScalarNode) and key_node.value == key
+    ]
+    if len(flow_match_indices) != 1:
+        return None
+    index = flow_match_indices[0]
+    key_node, value_node = mapping.value[index]
+    if not isinstance(key_node, ScalarNode):
+        return None
+    pair_start = key_node.start_mark.index
+    pair_end = value_node.end_mark.index
+    if "#" in source[pair_start:pair_end]:
+        return None
+    if len(mapping.value) == 1:
+        inner = source[mapping.start_mark.index + 1 : mapping.end_mark.index - 1]
+        if "#" in inner:
+            return None
+        return mapping.start_mark.index + 1, mapping.end_mark.index - 1, ""
+    if index + 1 < len(mapping.value):
+        next_key = mapping.value[index + 1][0]
+        next_key_start = next_key.start_mark.index
+        if "#" in source[pair_start:next_key_start]:
+            return None
+        return pair_start, next_key_start, ""
+    previous_value = mapping.value[index - 1][1]
+    comma = source.rfind(",", previous_value.end_mark.index, pair_start)
+    if comma < 0:
+        return None
+    if "#" in source[comma:pair_end]:
+        return None
+    return comma, pair_end, ""
 
 
 def _resolve_switch_sequence(scope: _ScopeRef, sequence: SequenceNode) -> _ScopeRef:

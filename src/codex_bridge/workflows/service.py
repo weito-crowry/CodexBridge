@@ -88,6 +88,11 @@ from .task_tree import (
     definition_has_call_target,
     definition_has_d6_runtime_call,
 )
+from .terminal_message import (
+    MAX_TERMINAL_MESSAGE_BYTES,
+    TERMINAL_MESSAGE_SIDECAR_FILENAME,
+    validate_terminal_message_sidecar,
+)
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{7,99}\Z", re.ASCII)
 _RUN_ID = re.compile(r"run-[0-9a-f]{32}\Z", re.ASCII)
@@ -110,6 +115,7 @@ _MAX_ACTIVE_WORKFLOWS = 2
 _MAX_WORKFLOW_YAML_BYTES = 64 * 1024
 _MAX_RESULT_BYTES = 64 * 1024
 _MAX_RUN_FILE_BYTES = 2 * 1024 * 1024
+_MAX_TERMINAL_MESSAGE_SIDECAR_BYTES = 2 * MAX_TERMINAL_MESSAGE_BYTES + 4 * 1024
 _MAX_ACTIVE_CHECKS = 100
 _MAX_RUNNING_WORKFLOW_CANDIDATES = 100
 _WORKFLOW_MONITORING_CACHE_TTL_SECONDS = 0.25
@@ -242,6 +248,7 @@ class WorkflowSnapshot:
     definition_revision: int | None = None
     business_status: str | None = field(default=None, repr=False, compare=False)
     _strict_metadata: _StrictRunMetadata | None = field(default=None, repr=False, compare=False)
+    terminal_message: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -662,7 +669,9 @@ class WorkflowService:
                         allowed_roots=self._allowed_roots,
                         worker_status=self._worker_status_for_run(existing.run_id),
                     )
-                    snapshot = _snapshot_from_inspection(existing, inspection)
+                    snapshot = _snapshot_from_inspection(
+                        existing, inspection, state_root=self._state_root
+                    )
                     if inspection.status == "needs_reconciliation":
                         raise WorkflowReconciliationRequired(snapshot) from None
                     return snapshot
@@ -945,7 +954,9 @@ class WorkflowService:
                     allowed_roots=self._allowed_roots,
                     worker_status=self._worker_status_for_run(existing.run_id),
                 )
-                snapshot = _snapshot_from_inspection(existing, inspection)
+                snapshot = _snapshot_from_inspection(
+                    existing, inspection, state_root=self._state_root
+                )
                 if inspection.status == "needs_reconciliation":
                     raise WorkflowReconciliationRequired(snapshot)
                 return snapshot
@@ -1309,7 +1320,9 @@ class WorkflowService:
                     allowed_roots=self._allowed_roots,
                     worker_status=self._worker_status_for_run(existing.run_id),
                 )
-                existing_snapshot = _snapshot_from_inspection(existing, existing_inspection)
+                existing_snapshot = _snapshot_from_inspection(
+                    existing, existing_inspection, state_root=self._state_root
+                )
                 if existing_snapshot.status == "needs_reconciliation":
                     raise WorkflowReconciliationRequired(existing_snapshot) from None
                 return existing_snapshot
@@ -1389,7 +1402,7 @@ class WorkflowService:
                 startup_state = inspection.status
                 if startup_state == "starting":
                     diagnostic.complete_if_active(WorkflowStartupStage.WORKER_READINESS_WAIT)
-                    return _snapshot_from_inspection(row, inspection)
+                    return _snapshot_from_inspection(row, inspection, state_root=self._state_root)
                 if startup_state in {"running", "succeeded", "failed", "failed_to_start"}:
                     if startup_state == "failed_to_start":
                         diagnostic.fail(None, reason=WorkflowStartupFailureReason.WORKER_FAILED)
@@ -1545,7 +1558,7 @@ class WorkflowService:
             return
         from .monitoring import _codex_state, workflow_thread_id, workflow_turn_id
 
-        snapshot = _snapshot_from_inspection(row, inspection)
+        snapshot = _snapshot_from_inspection(row, inspection, state_root=self._state_root)
         event_status = _codex_state(snapshot.status, snapshot.business_status)
         if event_status not in {"completed", "failed", "interrupted"}:
             return
@@ -1955,7 +1968,7 @@ class WorkflowService:
                 allowed_roots=self._allowed_roots,
                 worker_status=self._worker_status_for_run(row.run_id),
             )
-            snapshot = _snapshot_from_inspection(row, inspection)
+            snapshot = _snapshot_from_inspection(row, inspection, state_root=self._state_root)
             return WorkflowResultSnapshot(snapshot, inspection.result)
         except WorkflowNotFoundError:
             raise
@@ -2042,7 +2055,7 @@ class WorkflowService:
                 allowed_roots=self._allowed_roots,
                 projection_version=2,
             )
-            snapshot = _snapshot_from_inspection(row, inspection)
+            snapshot = _snapshot_from_inspection(row, inspection, state_root=self._state_root)
             if signature is not None and snapshot.status not in {"needs_reconciliation", "unknown"}:
                 after_signature = await asyncio.to_thread(
                     _workflow_monitoring_evidence_signature, run_directory
@@ -2138,7 +2151,7 @@ class WorkflowService:
                 normalized,
                 worker_status=self._worker_status_for_run(lookup.run_id),
             )
-            snapshot = _snapshot_from_inspection(row, inspection)
+            snapshot = _snapshot_from_inspection(row, inspection, state_root=self._state_root)
             if inspection.status == "needs_reconciliation":
                 raise WorkflowReconciliationRequired(snapshot)
             if ledger is None:
@@ -2179,7 +2192,7 @@ class WorkflowService:
                 normalized,
                 worker_status=self._worker_status_for_run(lookup.run_id),
             )
-            snapshot = _snapshot_from_inspection(row, inspection)
+            snapshot = _snapshot_from_inspection(row, inspection, state_root=self._state_root)
             if inspection.status == "needs_reconciliation":
                 raise WorkflowReconciliationRequired(snapshot)
             if ledger is None:
@@ -2465,7 +2478,7 @@ class WorkflowService:
                 inspection._strict_candidate,
                 inspection._strict_metadata,
             )
-        return _snapshot_from_inspection(row, inspection)
+        return _snapshot_from_inspection(row, inspection, state_root=self._state_root)
 
     def _worker_status_for_run(self, run_id: str) -> WorkflowWorkerStatus | None:
         getter = getattr(self._worker_manager, "get_status", None)
@@ -3382,6 +3395,9 @@ def _reserve_request(
             "control": control,
             "created_at": now,
         }
+        if prepared.saved_reference is not None:
+            manifest["definition_id"] = prepared.saved_reference.definition_id
+            manifest["definition_revision"] = prepared.saved_reference.revision
         _write_new_file(run_dir / "workflow.yaml", prepared.definition_text.encode("utf-8"))
         _write_new_file(run_dir / "input.json", prepared.input_text.encode("utf-8"))
         _write_new_file(run_dir / "manifest.json", _canonical_json(manifest).encode("utf-8"))
@@ -6361,10 +6377,16 @@ def _snapshot(
             allowed_roots=allowed_roots,
             worker_status=worker_status,
         ),
+        state_root=state_root,
     )
 
 
-def _snapshot_from_inspection(row: _RequestRow, inspection: _RunInspection) -> WorkflowSnapshot:
+def _snapshot_from_inspection(
+    row: _RequestRow,
+    inspection: _RunInspection,
+    *,
+    state_root: Path | None = None,
+) -> WorkflowSnapshot:
     status = inspection.status if inspection.status in _WORKFLOW_STATES else "unknown"
     return WorkflowSnapshot(
         workflow_id=row.workflow_id,
@@ -6386,7 +6408,68 @@ def _snapshot_from_inspection(row: _RequestRow, inspection: _RunInspection) -> W
             run_id=row.run_id,
         ),
         _strict_metadata=inspection._strict_metadata,
+        terminal_message=(
+            None
+            if state_root is None
+            else _read_persisted_terminal_message(state_root, row, inspection)
+        ),
     )
+
+
+def _read_persisted_terminal_message(
+    state_root: Path,
+    row: _RequestRow,
+    inspection: _RunInspection,
+) -> str | None:
+    if inspection.status != "succeeded":
+        return None
+    try:
+        run_directory = _validated_run_directory(state_root, row.run_id)
+        manifest = _strict_json(
+            _read_regular_file(run_directory / "manifest.json", limit=_MAX_RESULT_BYTES)
+        )
+        if (
+            type(manifest) is not dict
+            or manifest.get("workflow_id") != row.workflow_id
+            or (manifest.get("run_id") is not None and manifest.get("run_id") != row.run_id)
+        ):
+            return None
+
+        manifest_revision = manifest.get("definition_revision")
+        if manifest_revision is not None and (
+            type(manifest_revision) is not int or manifest_revision < 1
+        ):
+            return None
+        if row.saved_reference is None:
+            definition_revision = manifest_revision
+        else:
+            if manifest_revision is not None and manifest_revision != row.saved_reference.revision:
+                return None
+            manifest_definition_id = manifest.get("definition_id")
+            if (
+                manifest_definition_id is not None
+                and manifest_definition_id != row.saved_reference.definition_id
+            ):
+                return None
+            definition_revision = row.saved_reference.revision
+
+        identity = {
+            "workflow_id": row.workflow_id,
+            "run_id": row.run_id,
+            "definition_revision": definition_revision,
+            "definition_digest": manifest.get("definition_sha256") or manifest.get("source_sha256"),
+            "input_digest": manifest.get("input_sha256") or manifest.get("normalized_input_sha256"),
+        }
+        sidecar = _strict_json(
+            _read_regular_file(
+                run_directory / TERMINAL_MESSAGE_SIDECAR_FILENAME,
+                limit=_MAX_TERMINAL_MESSAGE_SIDECAR_BYTES,
+            )
+        )
+        return validate_terminal_message_sidecar(sidecar, identity)
+    except Exception:
+        # A missing or damaged optional sidecar must not change the workflow result.
+        return None
 
 
 def _inspection_business_status(

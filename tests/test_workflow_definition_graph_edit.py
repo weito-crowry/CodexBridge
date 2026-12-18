@@ -114,6 +114,84 @@ do:
     assert "${ true }" in result.source
 
 
+def test_terminal_message_edit_adds_to_flow_document_and_preserves_other_source(edit_api) -> None:
+    assert edit_api is not None, "workflow structure edit model is not implemented yet"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: x, version: 1.0.0} # keep\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "# keep this comment\n"
+        "do:\n  - sample: {set: '${ 1 }'}\n"
+    )
+    settings = {
+        "version": 1,
+        "template": "Reviewed {{url}}\\n",
+        "bindings": {"url": {"from": "${ $result.url }", "format": "text"}},
+    }
+
+    result = edit_api.set_graph_terminal_message(_graph(source), settings, current_source=source)
+
+    assert result.error is None
+    assert result.source is not None
+    assert '"metadata": {"codexbridge-terminal-message"' in result.source
+    assert "# keep this comment" in result.source
+    import yaml
+
+    parsed = yaml.safe_load(result.source)
+    assert parsed["document"]["metadata"]["codexbridge-terminal-message"] == settings
+
+
+def test_terminal_message_update_and_remove_keep_unrelated_metadata_source(edit_api) -> None:
+    assert edit_api is not None, "workflow structure edit model is not implemented yet"
+    source = """document:
+  dsl: 1.0.3
+  namespace: codexbridge
+  name: x
+  version: 1.0.0
+  metadata:
+    owner: team # retain metadata comment
+    codexbridge-terminal-message:
+      version: 1
+      template: old
+      bindings:
+        url:
+          from: "${ $result.url }"
+          format: text # retain binding comment
+evaluate: {language: jq, mode: strict}
+do:
+  - sample: {set: '${ 1 }'}
+"""
+    settings = {
+        "version": 1,
+        "template": "new {{url}}",
+        "bindings": {"url": {"from": "${ $result.url }", "format": "text"}},
+    }
+    update = edit_api.set_graph_terminal_message(_graph(source), settings, current_source=source)
+    assert update.source is not None
+    assert "owner: team # retain metadata comment" in update.source
+    assert "format: text # retain binding comment" in update.source
+    assert "template: old" not in update.source
+    assert 'template: "new {{url}}"' in update.source
+
+    remove = edit_api.set_graph_terminal_message(
+        _graph(update.source), None, current_source=update.source
+    )
+    assert remove.source is not None
+    assert "codexbridge-terminal-message" not in remove.source
+    assert "owner: team # retain metadata comment" in remove.source
+
+
+def test_terminal_message_edit_rejects_stale_source(edit_api) -> None:
+    assert edit_api is not None, "workflow structure edit model is not implemented yet"
+    source = "document: {dsl: 1.0.3, namespace: codexbridge, name: x, version: 1.0.0}\ndo: []\n"
+    result = edit_api.set_graph_terminal_message(
+        _graph(source),
+        {"version": 1, "template": "Done", "bindings": {}},
+        current_source=source + "# newer\n",
+    )
+    assert result.source is None
+    assert result.error == "stale_source"
+
+
 def test_delete_refuses_explicit_then_or_switch_references(edit_api) -> None:
     assert edit_api is not None, "workflow structure edit model is not implemented yet"
     source = """document: {dsl: 1.0.3, namespace: codexbridge, name: x, version: 1.0.0}
