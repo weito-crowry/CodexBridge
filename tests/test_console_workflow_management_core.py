@@ -426,6 +426,72 @@ def _complete_list(client: FakeClient, workflow_id: str = "run-one") -> Call:
     return call
 
 
+def test_detail_status_is_not_shared_without_matching_summary_version() -> None:
+    controller, client, view, _graph, _starts, _definitions, _readiness = _controller()
+    controller.activate()
+    first_list = client.calls[-1]
+    summary = {
+        "workflows": [
+            {
+                "workflow_id": "run-one",
+                "run_id": "run-1",
+                "status": "unknown",
+                "status_verified": False,
+                "created_at": "created-1",
+                "updated_at": "updated-1",
+            },
+            {
+                "workflow_id": "run-two",
+                "run_id": "run-2",
+                "status": "unknown",
+                "status_verified": False,
+                "created_at": "created-2",
+                "updated_at": "updated-2",
+            },
+        ],
+        "truncated": False,
+    }
+    client.succeed(first_list, summary)
+    detail_call = client.calls[-1]
+    assert detail_call.kind == "detail"
+    client.succeed(
+        detail_call,
+        {
+            "workflow_id": "run-one",
+            "run_id": "run-1",
+            "status": "succeeded",
+            "business_status": "BLOCKED",
+            "created_at": "created-1",
+            "updated_at": "detail-updated-1",
+        },
+    )
+
+    first_run = controller.snapshot.workflows[0]
+    assert first_run.status == "unknown"
+    assert first_run.status_verified is False
+    assert first_run.business_status is None
+    assert view.rows[0]["status"] == "unknown"
+    assert len([call for call in client.calls if call.kind == "detail"]) == 1
+
+    controller._request_list()
+    unchanged_list = client.calls[-1]
+    client.succeed(unchanged_list, summary)
+    first_run = controller.snapshot.workflows[0]
+    assert first_run.status == "unknown"
+    assert first_run.status_verified is False
+    assert len([call for call in client.calls if call.kind == "detail"]) == 1
+
+    controller._request_list()
+    changed_summary = {**summary, "workflows": [dict(row) for row in summary["workflows"]]}
+    changed_summary["workflows"][0]["updated_at"] = "updated-2"
+    client.succeed(client.calls[-1], changed_summary)
+    first_run = controller.snapshot.workflows[0]
+    assert first_run.status_verified is False
+    assert client.calls[-1].kind == "detail"
+    assert len([call for call in client.calls if call.kind == "detail"]) == 2
+    controller.shutdown()
+
+
 def test_common_controller_reactivation_rejects_old_reads_and_preserves_selection() -> None:
     controller, client, view, _graph, _starts, _definitions, _readiness = _controller()
     controller.activate()

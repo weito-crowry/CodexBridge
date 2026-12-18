@@ -4,7 +4,7 @@ import json
 from collections.abc import Mapping, Sequence
 
 from PySide6.QtCore import QModelIndex, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QResizeEvent
+from PySide6.QtGui import QBrush, QResizeEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QGridLayout,
@@ -31,6 +31,11 @@ from ..workflow_definitions_dialog import WorkflowDefinitionListWidget
 from ..workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from ..workflow_graph_widget import WorkflowExecutionGraphWidget
 from ..workflow_messages import workflow_error_message
+from ..workflow_status_presentation import (
+    apply_workflow_status_label,
+    workflow_run_status_presentation,
+    workflow_status_color,
+)
 from ..workflows_dialog import (
     _codex_job_list_item,
     _display_identifier,
@@ -39,7 +44,6 @@ from ..workflows_dialog import (
     _format_workflow_row,
     _redact_result,
     _safe_state,
-    workflow_status_label,
 )
 
 DEFINITIONS_SUBPAGE = "definitions"
@@ -238,20 +242,23 @@ class WorkflowNavigationPage(QWidget):
             if formatted is None:
                 continue
             safe_id, _summary = formatted
+            status = workflow_run_status_presentation(
+                row.get("status"),
+                row.get("business_status"),
+                verified=row.get("status_verified") is not False,
+            )
             item = QTreeWidgetItem(
                 [
                     _short_id(safe_id),
-                    (
-                        tr("Status not verified")
-                        if row.get("status_verified") is False
-                        else workflow_status_label(row.get("status"))
-                    ),
+                    status.label,
                     _display_identifier(row.get("updated_at")),
                 ]
             )
             item.setData(0, Qt.ItemDataRole.UserRole, safe_id)
+            item.setData(1, Qt.ItemDataRole.UserRole + 1, status.state)
+            item.setForeground(1, QBrush(workflow_status_color(status, self)))
             item.setToolTip(0, safe_id)
-            item.setToolTip(1, item.text(1))
+            item.setToolTip(1, status.tooltip)
             item.setToolTip(2, item.text(2))
             self.workflow_list.addTopLevelItem(item)
             item.setHidden(not self._matches_filter(row))
@@ -537,12 +544,14 @@ class WorkflowWorkspacePage(QWidget):
         self._selected_workflow_id = workflow_id
         self.workflow_id_label.setText(_display_identifier(workflow_id))
         self.workflow_id_label.setToolTip(self.workflow_id_label.text())
+        status = workflow_run_status_presentation(None)
+        self.status_value_label.setText(status.label)
+        self.status_value_label.setToolTip(status.tooltip)
+        apply_workflow_status_label(self.status_value_label, status)
         if workflow_id is None:
-            self.status_value_label.setText(tr("Unknown"))
             self.run_id_label.clear()
             self.set_graph_status("empty")
         else:
-            self.status_value_label.setText(tr("Unknown"))
             self.run_id_label.clear()
             self.definition_identity_label.setText(tr("Pinned definition: not available"))
             self.set_graph_status("unloaded")
@@ -600,6 +609,9 @@ class WorkflowWorkspacePage(QWidget):
         self.workflow_id_label.setText(_display_identifier(self._selected_workflow_id))
         self.workflow_id_label.setToolTip(self.workflow_id_label.text())
         self.status_value_label.setText(tr("Unknown"))
+        status = workflow_run_status_presentation(None)
+        self.status_value_label.setToolTip(status.tooltip)
+        apply_workflow_status_label(self.status_value_label, status)
         self.run_id_label.clear()
         self.detail_text.clear()
         self.detail_text.setPlaceholderText(tr("Select a run to see its details."))
@@ -609,7 +621,10 @@ class WorkflowWorkspacePage(QWidget):
         self._selected_workflow_id = detail.workflow_id
         self.workflow_id_label.setText(_display_identifier(detail.workflow_id))
         self.workflow_id_label.setToolTip(self.workflow_id_label.text())
-        self.status_value_label.setText(workflow_status_label(detail.status))
+        status = workflow_run_status_presentation(detail.status, detail.business_status)
+        self.status_value_label.setText(status.label)
+        self.status_value_label.setToolTip(status.tooltip)
+        apply_workflow_status_label(self.status_value_label, status)
         self.run_id_label.setText(_display_job_identifier(detail.run_id))
         self.run_id_label.setToolTip(self.run_id_label.text())
         self.detail_text.setPlainText("\n".join(_detail_lines(detail)))

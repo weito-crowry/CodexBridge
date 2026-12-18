@@ -8,6 +8,7 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
+from codex_bridge.console.workflow_controller import WorkflowRunSummary
 from codex_bridge.console.workflow_management_v1_adapter import (
     WorkflowManagementV1Adapter as WorkflowManagementController,
 )
@@ -214,6 +215,16 @@ def _detail(workflow_id: str, status: str = "running") -> dict[str, object]:
         "job_id": "job-1",
         "thread_id": "thread-1",
     }
+
+
+def test_workflow_summary_distinguishes_legacy_missing_verification_from_false() -> None:
+    legacy = WorkflowRunSummary.from_payload({"workflow_id": "workflow-one", "status": "running"})
+    unverified = WorkflowRunSummary.from_payload(
+        {"workflow_id": "workflow-two", "status": "unknown", "status_verified": False}
+    )
+
+    assert legacy.status_verified is None
+    assert unverified.status_verified is False
 
 
 def _graph_snapshot(
@@ -943,12 +954,16 @@ def test_workflow_controller_refreshes_only_changed_selected_row_and_keeps_visib
         {
             "workflow_id": "workflow-one",
             "status": "running",
+            "status_verified": True,
+            "status_version": "ledger-evidence-v1",
             "created_at": "created",
             "updated_at": "updated",
         },
         {
             "workflow_id": "workflow-two",
             "status": "queued",
+            "status_verified": True,
+            "status_version": "ledger-evidence-v1-two",
             "created_at": "created",
             "updated_at": "updated",
         },
@@ -958,6 +973,7 @@ def test_workflow_controller_refreshes_only_changed_selected_row_and_keeps_visib
     controller.dialog.workflow_selected.connect(selected.append)
     client.succeed(client.calls[-1], 200, payload)
     initial_detail = _detail("workflow-one")
+    initial_detail["status_version"] = "ledger-evidence-v1"
     initial_detail["max_live_codex_jobs"] = 2
     initial_detail["jobs"] = [
         {"job_id": "job-one", "task_identity": "do[0].first", "state": "RUNNING"}
@@ -969,6 +985,9 @@ def test_workflow_controller_refreshes_only_changed_selected_row_and_keeps_visib
 
     changed_rows = [dict(row) for row in rows]
     changed_rows[0]["status"] = "succeeded"
+    changed_rows[0]["business_status"] = "SUCCEEDED"
+    changed_rows[0]["status_verified"] = True
+    changed_rows[0]["status_version"] = "ledger-evidence-v2"
     changed_rows[0]["updated_at"] = "updated later"
     changed_payload = {"workflows": changed_rows, "truncated": False}
     controller._refresh_if_ready()
@@ -981,7 +1000,7 @@ def test_workflow_controller_refreshes_only_changed_selected_row_and_keeps_visib
     assert changed_detail_call[3] == "workflow-one"
     assert controller.dialog.workflow_list.item(0) is items[0]
     assert controller.dialog.workflow_list.item(1) is items[1]
-    assert "succeeded" in items[0].text()
+    assert "Success" in items[0].text()
     assert items[1].text() == unchanged_row_text
     assert controller.dialog.selected_workflow_id == "workflow-one"
     assert selected == ["workflow-one"]
@@ -989,7 +1008,10 @@ def test_workflow_controller_refreshes_only_changed_selected_row_and_keeps_visib
     assert controller.dialog.job_list.count() == 1
     assert controller.dialog.final_text_view.toPlainText() == "previous visible result"
 
-    client.succeed(changed_detail_call, 200, _detail("workflow-one", "succeeded"))
+    changed_detail = _detail("workflow-one", "succeeded")
+    changed_detail["business_status"] = "SUCCEEDED"
+    changed_detail["status_version"] = "ledger-evidence-v2"
+    client.succeed(changed_detail_call, 200, changed_detail)
     assert client.calls[-1][0] == "result"
     result_call = client.calls[-1]
     assert result_call[3] == "workflow-one"
@@ -1010,6 +1032,52 @@ def test_workflow_controller_refreshes_only_changed_selected_row_and_keeps_visib
     assert selected == ["workflow-one"]
     assert sum(call[0] == "detail" for call in client.calls) == 2
     assert sum(call[0] == "result" for call in client.calls) == 1
+    controller.shutdown()
+
+
+def test_workflow_controller_does_not_share_or_apply_stale_detail_version(
+    managed_controller: ControllerFactory,
+) -> None:
+    _window, client, controller = managed_controller()
+    rows = [
+        {
+            "workflow_id": "workflow-one",
+            "run_id": "run-1",
+            "status": "succeeded",
+            "business_status": "SUCCEEDED",
+            "status_verified": True,
+            "status_version": "ledger-evidence-v2",
+            "created_at": "created",
+            "updated_at": "ledger-v2",
+        }
+    ]
+    client.succeed(client.calls[-1], 200, {"workflows": rows, "truncated": False})
+    detail_call = client.calls[-1]
+    assert detail_call[0] == "detail"
+    stale_detail = _detail("workflow-one", "failed")
+    stale_detail["run_id"] = "run-1"
+    stale_detail["status_version"] = "ledger-evidence-v1"
+    client.succeed(detail_call, 200, stale_detail)
+
+    assert "Success" in controller.dialog.workflow_list.item(0).text()
+    assert "failed" not in controller.dialog.detail_labels["status"].text().lower()
+    assert controller._pending_detail_workflow_id == "workflow-one"
+
+    controller._refresh_if_ready()
+    list_call = client.calls[-1]
+    assert list_call[0] == "list"
+    client.succeed(list_call, 200, {"workflows": rows, "truncated": False})
+    missing_version_call = client.calls[-1]
+    assert missing_version_call[0] == "detail"
+    client.succeed(missing_version_call, 200, _detail("workflow-one", "failed"))
+    assert "failed" not in controller.dialog.detail_labels["status"].text().lower()
+    assert controller._pending_detail_workflow_id == "workflow-one"
+
+    controller._refresh_if_ready()
+    list_call = client.calls[-1]
+    assert list_call[0] == "list"
+    client.succeed(list_call, 200, {"workflows": rows, "truncated": False})
+    assert client.calls[-1][0] == "detail"
     controller.shutdown()
 
 

@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -81,6 +81,7 @@ from .strict_requests import (
 )
 from .strict_variable_runtime import checkpoint_identity_from_manifest
 from .strict_variables import StrictWorkflowRunBindingInput, StrictWorkflowVariableStore
+from .summary_status_projection import WorkflowSummaryStatusProjection, _WorkflowSummaryCandidate
 from .task_tree import (
     StrictTaskTreeKind,
     TaskTreeClassificationError,
@@ -123,7 +124,8 @@ _MAX_RUN_FILE_BYTES = 2 * 1024 * 1024
 _MAX_ACTIVE_CHECKS = 100
 _MAX_RUNNING_WORKFLOW_CANDIDATES = 100
 _WORKFLOW_MONITORING_CACHE_TTL_SECONDS = 0.25
-_MAX_WORKFLOW_MONITORING_CACHE_ENTRIES = 32
+_WORKFLOW_SUMMARY_UNVERIFIED_RETRY_SECONDS = 10.0
+_MAX_WORKFLOW_MONITORING_CACHE_ENTRIES = 50
 _WORKER_START_TIMEOUT_SECONDS = 10.0
 _SQLITE_INITIALIZATION_TIMEOUT_SECONDS = 5.0
 _SQLITE_INITIALIZATION_RETRY_INTERVAL_SECONDS = 0.025
@@ -250,13 +252,14 @@ class WorkflowSnapshot:
     jobs: tuple[WorkflowJobSnapshot, ...] = ()
     definition_id: str | None = None
     definition_revision: int | None = None
+    status_version: str | None = field(default=None, repr=False, compare=False)
     business_status: str | None = field(default=None, repr=False, compare=False)
     _strict_metadata: _StrictRunMetadata | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
 class WorkflowListSummary:
-    """GUI-only request-ledger identity with deliberately unverified status."""
+    """GUI-only request-ledger identity with an optional verified status."""
 
     workflow_id: str
     run_id: str
@@ -264,14 +267,19 @@ class WorkflowListSummary:
     created_at: str
     updated_at: str
     status_verified: bool = False
+    business_status: str | None = None
+    status_version: str | None = None
+    ledger_identity: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
 class _WorkflowMonitoringCacheEntry:
     run_id: str
     updated_at: str
-    evidence_signature: tuple[object, ...]
+    ledger_identity: str
+    evidence_signature: tuple[object, ...] | None
     expires_at: float
+    summary_retry_after: float
     snapshot: WorkflowSnapshot
     tasks: dict[str, Any]
 
@@ -413,6 +421,12 @@ class WorkflowService:
         self._start_lock = asyncio.Lock()
         self._terminal_publisher: Callable[[str, str, str], None] | None = None
         self._workflow_monitoring_cache: dict[str, _WorkflowMonitoringCacheEntry] = {}
+        self._workflow_summary_status_projection = WorkflowSummaryStatusProjection(
+            self._state_root,
+            self._workflow_monitoring_cache,
+            self.get_workflow_monitoring_snapshot,
+            self._cache_unverified_summary_candidate,
+        )
         set_lifecycle_handler = getattr(worker_manager, "set_lifecycle_handler", None)
         if callable(set_lifecycle_handler):
             set_lifecycle_handler(self._on_worker_lifecycle)
@@ -1922,11 +1936,16 @@ class WorkflowService:
             raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
 
     async def list_workflow_summaries(self, *, limit: int = 50) -> list[WorkflowListSummary]:
-        """Read compact GUI list headers without treating ledger status as authority."""
-        if type(limit) is not int or not 1 <= limit <= 100:
-            raise WorkflowRequestError("workflow list limit must be between 1 and 100")
+        """Return light list headers, reusing current status and scheduling bounded enrichment."""
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise WorkflowRequestError("workflow summary limit must be between 1 and 50")
         try:
-            return await asyncio.to_thread(_list_workflow_summaries, self._state_root, limit)
+            return await self._workflow_summary_status_projection.project(
+                limit=limit,
+                list_reader=_list_workflow_summaries,
+                signature_reader=_workflow_summary_evidence_signatures,
+                version_builder=_workflow_status_version,
+            )
         except WorkflowServiceUnavailable:
             raise
         except (OSError, sqlite3.Error, ValueError):
@@ -1951,6 +1970,147 @@ class WorkflowService:
             raise
         except (OSError, sqlite3.Error, ValueError):
             raise WorkflowServiceUnavailable("workflow state is unavailable") from None
+
+    async def get_workflow_detail_snapshot(self, workflow_id: str) -> WorkflowSnapshot:
+        """Read detail and attach a version only across a stable ledger/evidence read."""
+        normalized = _normalize_workflow_id(workflow_id)
+        try:
+            row = await asyncio.to_thread(_find_workflow, self._state_root, normalized)
+            if row is None:
+                raise WorkflowNotFoundError("workflow was not found")
+            signature = await asyncio.to_thread(
+                _workflow_summary_evidence_signature,
+                self._state_root,
+                row.run_id,
+            )
+            snapshot = await asyncio.to_thread(
+                _snapshot,
+                self._state_root,
+                row,
+                allowed_roots=self._allowed_roots,
+                worker_status=self._worker_status_for_run(row.run_id),
+            )
+            latest_row = await asyncio.to_thread(_find_workflow, self._state_root, normalized)
+            latest_signature = await asyncio.to_thread(
+                _workflow_summary_evidence_signature,
+                self._state_root,
+                row.run_id,
+            )
+            if (
+                signature is not None
+                and latest_signature == signature
+                and _same_workflow_ledger_version(row, latest_row)
+                and snapshot.status not in {"unknown", "needs_reconciliation"}
+            ):
+                snapshot = replace(
+                    snapshot,
+                    status_version=_workflow_status_version(
+                        row.workflow_id,
+                        row.run_id,
+                        row.updated_at,
+                        row.request_digest,
+                        signature,
+                    ),
+                )
+            return snapshot
+        except WorkflowNotFoundError:
+            raise
+        except WorkflowServiceUnavailable:
+            raise
+        except (OSError, sqlite3.Error, ValueError):
+            raise WorkflowServiceUnavailable("workflow state is unavailable") from None
+
+    async def _cache_unverified_summary_candidate(
+        self,
+        candidate: _WorkflowSummaryCandidate,
+        observed_snapshot: WorkflowSnapshot | None = None,
+    ) -> None:
+        row = await asyncio.to_thread(_find_workflow, self._state_root, candidate.workflow_id)
+        if row is None or not _candidate_matches_row(candidate, row):
+            return
+        signature = await asyncio.to_thread(
+            _workflow_summary_evidence_signature,
+            self._state_root,
+            candidate.run_id,
+        )
+        if signature != candidate.evidence_signature:
+            return
+        latest_row = await asyncio.to_thread(
+            _find_workflow, self._state_root, candidate.workflow_id
+        )
+        if latest_row is None or not _candidate_matches_row(candidate, latest_row):
+            return
+        latest_signature = await asyncio.to_thread(
+            _workflow_summary_evidence_signature,
+            self._state_root,
+            candidate.run_id,
+        )
+        if latest_signature != signature or latest_signature != candidate.evidence_signature:
+            return
+        cached = self._workflow_monitoring_cache.get(candidate.workflow_id)
+        cached_matches = bool(
+            signature is not None
+            and cached is not None
+            and cached.run_id == row.run_id
+            and cached.updated_at == row.updated_at
+            and cached.ledger_identity == row.request_digest
+            and cached.evidence_signature == signature
+        )
+        if cached_matches and cached is not None:
+            if cached.snapshot.status not in {"unknown", "needs_reconciliation"}:
+                return
+            snapshot = cached.snapshot
+            tasks = cached.tasks
+        else:
+            snapshot = (
+                observed_snapshot
+                if observed_snapshot is not None
+                and observed_snapshot.status in {"unknown", "needs_reconciliation"}
+                else WorkflowSnapshot(
+                    workflow_id=candidate.workflow_id,
+                    run_id=candidate.run_id,
+                    status="unknown",
+                    created_at=row.created_at,
+                    updated_at=row.updated_at,
+                    worker_state="unknown",
+                    terminal=False,
+                )
+            )
+            tasks = {}
+        self._store_workflow_monitoring_cache(
+            row,
+            signature,
+            snapshot,
+            tasks,
+        )
+
+    def _store_workflow_monitoring_cache(
+        self,
+        row: _RequestRow,
+        signature: tuple[object, ...] | None,
+        snapshot: WorkflowSnapshot,
+        tasks: dict[str, Any],
+    ) -> None:
+        if (
+            row.workflow_id not in self._workflow_monitoring_cache
+            and len(self._workflow_monitoring_cache) >= _MAX_WORKFLOW_MONITORING_CACHE_ENTRIES
+        ):
+            self._workflow_monitoring_cache.pop(next(iter(self._workflow_monitoring_cache)))
+        now = time.monotonic()
+        self._workflow_monitoring_cache[row.workflow_id] = _WorkflowMonitoringCacheEntry(
+            run_id=row.run_id,
+            updated_at=row.updated_at,
+            ledger_identity=row.request_digest,
+            evidence_signature=signature,
+            expires_at=now + _WORKFLOW_MONITORING_CACHE_TTL_SECONDS,
+            summary_retry_after=(
+                now + _WORKFLOW_SUMMARY_UNVERIFIED_RETRY_SECONDS
+                if (signature is None or snapshot.status in {"unknown", "needs_reconciliation"})
+                else 0.0
+            ),
+            snapshot=snapshot,
+            tasks=tasks,
+        )
 
     async def get_result(self, workflow_id: str) -> WorkflowResultSnapshot:
         normalized = _normalize_workflow_id(workflow_id)
@@ -2029,6 +2189,7 @@ class WorkflowService:
                 and cached is not None
                 and cached.run_id == row.run_id
                 and cached.updated_at == row.updated_at
+                and cached.ledger_identity == row.request_digest
                 and cached.evidence_signature == signature
                 and now < cached.expires_at
                 and cached.snapshot.status not in {"needs_reconciliation", "unknown"}
@@ -2053,36 +2214,24 @@ class WorkflowService:
                 projection_version=2,
             )
             snapshot = _snapshot_from_inspection(row, inspection)
-            if signature is not None and snapshot.status not in {"needs_reconciliation", "unknown"}:
+            if signature is not None:
                 after_signature = await asyncio.to_thread(
                     _workflow_monitoring_evidence_signature, run_directory
                 )
-                if after_signature == signature:
-                    candidates = _workflow_child_turns_from_projection(snapshot, tasks)
-                    if candidates:
-                        try:
-                            await asyncio.to_thread(
-                                _record_workflow_child_origins,
-                                self._state_root,
-                                candidates,
-                            )
-                        except (OSError, sqlite3.Error, ValueError):
-                            pass
-                    if (
-                        len(self._workflow_monitoring_cache)
-                        >= _MAX_WORKFLOW_MONITORING_CACHE_ENTRIES
-                    ):
-                        self._workflow_monitoring_cache.pop(
-                            next(iter(self._workflow_monitoring_cache))
-                        )
-                    self._workflow_monitoring_cache[normalized] = _WorkflowMonitoringCacheEntry(
-                        run_id=row.run_id,
-                        updated_at=row.updated_at,
-                        evidence_signature=signature,
-                        expires_at=time.monotonic() + _WORKFLOW_MONITORING_CACHE_TTL_SECONDS,
-                        snapshot=snapshot,
-                        tasks=tasks,
-                    )
+                latest_row = await asyncio.to_thread(_find_workflow, self._state_root, normalized)
+                if after_signature == signature and _same_workflow_ledger_version(row, latest_row):
+                    if snapshot.status not in {"needs_reconciliation", "unknown"}:
+                        candidates = _workflow_child_turns_from_projection(snapshot, tasks)
+                        if candidates:
+                            try:
+                                await asyncio.to_thread(
+                                    _record_workflow_child_origins,
+                                    self._state_root,
+                                    candidates,
+                                )
+                            except (OSError, sqlite3.Error, ValueError):
+                                pass
+                    self._store_workflow_monitoring_cache(row, signature, snapshot, tasks)
             return snapshot, tasks
         except (WorkflowNotFoundError, WorkflowServiceUnavailable):
             raise
@@ -3416,6 +3565,7 @@ def _list_workflow_summaries(
             status="unknown",
             created_at=row.created_at,
             updated_at=row.updated_at,
+            ledger_identity=row.request_digest,
         )
         for row in (_row_from_sql(raw) for raw in rows)
     ]
@@ -3843,6 +3993,66 @@ def _workflow_monitoring_evidence_signature(run_directory: Path) -> tuple[object
         return tuple(signature)
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+def _workflow_summary_evidence_signature(
+    state_root: Path,
+    run_id: str,
+) -> tuple[object, ...] | None:
+    try:
+        run_directory = _validated_run_directory(state_root, run_id)
+    except (OSError, RuntimeError, ValueError, WorkflowServiceUnavailable):
+        return None
+    return _workflow_monitoring_evidence_signature(run_directory)
+
+
+def _workflow_summary_evidence_signatures(
+    state_root: Path,
+    rows: Sequence[tuple[str, str]],
+) -> dict[str, tuple[object, ...] | None]:
+    return {
+        workflow_id: _workflow_summary_evidence_signature(state_root, run_id)
+        for workflow_id, run_id in rows
+    }
+
+
+def _candidate_matches_row(
+    candidate: _WorkflowSummaryCandidate,
+    row: _RequestRow | None,
+) -> bool:
+    return bool(
+        row is not None
+        and candidate.workflow_id == row.workflow_id
+        and candidate.run_id == row.run_id
+        and candidate.updated_at == row.updated_at
+        and candidate.ledger_identity == row.request_digest
+    )
+
+
+def _same_workflow_ledger_version(
+    first: _RequestRow,
+    second: _RequestRow | None,
+) -> bool:
+    return bool(
+        second is not None
+        and first.workflow_id == second.workflow_id
+        and first.run_id == second.run_id
+        and first.request_digest == second.request_digest
+        and first.updated_at == second.updated_at
+    )
+
+
+def _workflow_status_version(
+    workflow_id: str,
+    run_id: str,
+    ledger_updated_at: str,
+    ledger_identity: str,
+    evidence_signature: tuple[object, ...],
+) -> str:
+    material = repr(
+        (workflow_id, run_id, ledger_updated_at, ledger_identity, evidence_signature)
+    ).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
 
 
 def _read_regular_file(path: Path, *, limit: int) -> bytes:
