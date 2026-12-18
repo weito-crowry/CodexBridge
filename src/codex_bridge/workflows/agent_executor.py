@@ -372,13 +372,6 @@ class AgentInvocationExecutor:
                     raise
                 self._save_dispatch_uncertain(current)
                 return self._dispatch_metadata(self._ledger.get_invocation(invocation_id))
-            if receipt.disposition == "ACCEPTED":
-                _record_verified_child_origin(
-                    current,
-                    receipt,
-                    binding_identity,
-                    self._workflow_state_root,
-                )
             if receipt.disposition == "REJECTED":
                 self._save_rejected_result(current)
                 current = self._ledger.get_invocation(invocation_id)
@@ -395,6 +388,19 @@ class AgentInvocationExecutor:
         dispatch_checkpoint = self._run_step(_step_name("dispatch", invocation_id), dispatch_step)
         current = self._ledger.get_invocation(invocation_id)
         _assert_checkpoint(dispatch_checkpoint, self._dispatch_metadata(current))
+        if (
+            current.operation == "invoke"
+            and current.request.provider == "codex"
+            and current.dispatch_state == "ACCEPTED"
+            and current.dispatch_receipt_json is not None
+        ):
+            receipt = DispatchReceipt.from_json(current.dispatch_receipt_json)
+            _record_verified_child_origin(
+                current,
+                receipt,
+                binding_identity,
+                self._workflow_state_root,
+            )
         if current.result_json is not None and current.dispatch_state != "ACCEPTED":
             return self._result_from_record(current)
         if current.dispatch_state != "ACCEPTED":
