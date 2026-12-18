@@ -255,6 +255,9 @@ class WorkflowSnapshot:
     status_version: str | None = field(default=None, repr=False, compare=False)
     business_status: str | None = field(default=None, repr=False, compare=False)
     _strict_metadata: _StrictRunMetadata | None = field(default=None, repr=False, compare=False)
+    _terminal_evidence_identity: tuple[str, str] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,6 +385,7 @@ class _RunInspection:
         default=None, repr=False, compare=False
     )
     _d6_execution_evidence: Any | None = field(default=None, repr=False, compare=False)
+    _terminal_evidence_verified: bool = field(default=False, repr=False, compare=False)
 
 
 class WorkflowService:
@@ -470,7 +474,10 @@ class WorkflowService:
         async with self._start_lock:
             try:
                 existing = await asyncio.to_thread(
-                    _find_request, self._state_root, prepared.client_request_id
+                    _find_request_with_initialization_retry,
+                    _find_request,
+                    self._state_root,
+                    prepared.client_request_id,
                 )
             except (OSError, sqlite3.Error, ValueError):
                 raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
@@ -632,7 +639,10 @@ class WorkflowService:
             async with self._start_lock:
                 try:
                     existing = await asyncio.to_thread(
-                        _find_request_base, self._state_root, client_request_id
+                        _find_request_with_initialization_retry,
+                        _find_request_base,
+                        self._state_root,
+                        client_request_id,
                     )
                 except (OSError, sqlite3.Error, ValueError, WorkflowServiceUnavailable):
                     raise WorkflowServiceUnavailable(
@@ -3163,6 +3173,27 @@ def _find_request_base(state_root: Path, client_request_id: str) -> _RequestRow 
         connection.close()
 
 
+def _find_request_with_initialization_retry(
+    finder: Callable[[Path, str], _RequestRow | None],
+    state_root: Path,
+    client_request_id: str,
+) -> _RequestRow | None:
+    deadline = time.monotonic() + _SQLITE_INITIALIZATION_TIMEOUT_SECONDS
+    while True:
+        try:
+            return finder(state_root, client_request_id)
+        except sqlite3.OperationalError as error:
+            if str(error).casefold() not in {
+                "no such table: workflow_requests",
+                "no such table: workflow_request_sources",
+            }:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(_SQLITE_INITIALIZATION_RETRY_INTERVAL_SECONDS, remaining))
+
+
 def _find_request_lifecycle_by_run_id(
     state_root: Path,
     run_id: str,
@@ -4154,7 +4185,7 @@ def _inspect_run(
             inspect_kwargs: dict[str, Any] = {}
             if include_execution_evidence:
                 inspect_kwargs["include_execution_evidence"] = True
-            return _inspect_d6_reserved_run(
+            inspection = _inspect_d6_reserved_run(
                 state_root,
                 run_dir,
                 row,
@@ -4163,6 +4194,7 @@ def _inspect_run(
                 worker_status=worker_status,
                 **inspect_kwargs,
             )
+            return _mark_terminal_evidence_verified(inspection)
         strict_verification = verify_strict_reserved_readonly(
             state_root,
             row.run_id,
@@ -4419,7 +4451,7 @@ def _inspect_run(
             result_invalid = True
 
     if max_live_codex_jobs == 2:
-        return _project_two_job_run(
+        inspection = _project_two_job_run(
             row,
             worker_state=worker_state,
             dbos_status=dbos_status,
@@ -4431,9 +4463,10 @@ def _inspect_run(
             dbos_invalid=dbos_invalid,
             result_invalid=result_invalid,
         )
+        return _mark_terminal_evidence_verified(inspection)
 
     if max_live_codex_jobs == 3:
-        return _project_three_job_run(
+        inspection = _project_three_job_run(
             row,
             worker_state=worker_state,
             dbos_status=dbos_status,
@@ -4448,16 +4481,28 @@ def _inspect_run(
             dbos_invalid=dbos_invalid,
             result_invalid=result_invalid,
         )
+        return _mark_terminal_evidence_verified(inspection)
 
+    active_job_evidence = job_state in {"PREPARED", "MAYBE_SENT", "ACCEPTED", "RUNNING"}
     if job_state == "FAILED" or dbos_status in {"ERROR", "CANCELLED", "FAILED"}:
-        return _RunInspection("failed", worker_state, job_id, thread_id, None, base_updated)
+        return _mark_terminal_evidence_verified(
+            _RunInspection("failed", worker_state, job_id, thread_id, None, base_updated),
+            active_job_evidence=active_job_evidence,
+        )
     if worker_state == "failed":
         status = "failed" if job_state is not None else "failed_to_start"
-        return _RunInspection(status, worker_state, job_id, thread_id, None, base_updated)
+        inspection = _RunInspection(status, worker_state, job_id, thread_id, None, base_updated)
+        return _mark_terminal_evidence_verified(
+            inspection,
+            active_job_evidence=active_job_evidence,
+        )
     if result_value is not None:
         if worker_state == "completed" and dbos_status in {"SUCCESS", "SUCCEEDED"}:
-            return _RunInspection(
-                "succeeded", worker_state, job_id, thread_id, result_value, base_updated
+            return _mark_terminal_evidence_verified(
+                _RunInspection(
+                    "succeeded", worker_state, job_id, thread_id, result_value, base_updated
+                ),
+                active_job_evidence=active_job_evidence,
             )
         if worker_state == "running":
             return _RunInspection("running", worker_state, job_id, thread_id, None, base_updated)
@@ -5386,6 +5431,7 @@ def _inspect_strict_reserved_run(
                     _strict_verified=True,
                     _strict_candidate=True,
                     _strict_metadata=replace(metadata, reason_code="output_contract_violation"),
+                    _terminal_evidence_verified=_agent_records_have_terminal_results(agent_records),
                 )
             result_envelope: dict[str, Any] = {
                 "workflow_id": row.workflow_id,
@@ -5409,6 +5455,7 @@ def _inspect_strict_reserved_run(
                 _strict_verified=True,
                 _strict_candidate=True,
                 _strict_metadata=replace(metadata, reason_code=None),
+                _terminal_evidence_verified=_agent_records_have_terminal_results(agent_records),
             )
         reason_code = terminal["reason_code"]
         if terminal_status == "needs_reconciliation" or reason_code == "strict_execution_uncertain":
@@ -5437,6 +5484,7 @@ def _inspect_strict_reserved_run(
                 _strict_verified=True,
                 _strict_candidate=True,
                 _strict_metadata=replace(metadata, reason_code=reason_code),
+                _terminal_evidence_verified=_agent_records_have_terminal_results(agent_records),
             )
         return reconciliation(worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id)
 
@@ -6732,7 +6780,123 @@ def _snapshot_from_inspection(row: _RequestRow, inspection: _RunInspection) -> W
             run_id=row.run_id,
         ),
         _strict_metadata=inspection._strict_metadata,
+        _terminal_evidence_identity=_verified_terminal_evidence_identity(row, inspection),
     )
+
+
+def _verified_terminal_evidence_identity(
+    row: _RequestRow,
+    inspection: _RunInspection,
+) -> tuple[str, str] | None:
+    if (
+        not inspection._terminal_evidence_verified
+        or inspection.status not in {"succeeded", "failed", "interrupted", "timed_out"}
+        or inspection.worker_state not in {"completed", "failed"}
+        or (inspection._strict_candidate and not inspection._strict_verified)
+    ):
+        return None
+    try:
+        if _normalize_workflow_id(row.workflow_id) != row.workflow_id:
+            return None
+    except (ValueError, TypeError):
+        return None
+    if _RUN_ID.fullmatch(row.run_id) is None:
+        return None
+    if any(job.state.upper() not in {"SUCCEEDED", "FAILED"} for job in inspection.jobs):
+        return None
+    if (
+        inspection._strict_metadata is not None
+        and inspection._strict_metadata.run_format_version == 3
+        and not _d6_agent_evidence_is_terminal(inspection._d6_agent_invocations)
+    ):
+        return None
+    if inspection.status == "succeeded":
+        result = inspection.result
+        if (
+            not isinstance(result, Mapping)
+            or result.get("workflow_id") != row.workflow_id
+            or ("run_id" in result and result.get("run_id") != row.run_id)
+        ):
+            return None
+    return row.workflow_id, row.run_id
+
+
+def _d6_agent_evidence_is_terminal(records: tuple[Any, ...] | None) -> bool:
+    if records is None:
+        return False
+    terminal_results = {
+        "succeeded",
+        "completed",
+        "failed",
+        "timed_out",
+        "blocked",
+        "interrupted",
+        "rejected",
+    }
+    terminal_agents = {"completed", "failed", "interrupted", "timed_out"}
+    active_agents = {"accepted", "in_progress", "running", "needs_approval", "needs_input"}
+    for record in records:
+        dispatch_state = getattr(record, "dispatch_state", None)
+        result_status = getattr(record, "result_status", None)
+        agent_state = getattr(record, "agent_state", None)
+        if not isinstance(dispatch_state, str) or not isinstance(agent_state, str):
+            return False
+        dispatch_state = dispatch_state.casefold()
+        result_code = result_status.casefold() if isinstance(result_status, str) else None
+        agent_code = agent_state.casefold()
+        if dispatch_state == "rejected":
+            continue
+        if dispatch_state in {"unknown", "maybe_sent"}:
+            return False
+        terminal_result = result_code in terminal_results
+        terminal_agent = agent_code in terminal_agents
+        if not terminal_result and not terminal_agent:
+            return False
+        if terminal_result and agent_code in active_agents:
+            return False
+        if terminal_agent and result_code in {"unknown", "maybe_sent", "running", "accepted"}:
+            return False
+    return True
+
+
+def _agent_records_have_terminal_results(records: tuple[Any, ...]) -> bool:
+    terminal_statuses = {"SUCCEEDED", "FAILED", "TIMED_OUT", "BLOCKED", "INTERRUPTED"}
+    for record in records:
+        if getattr(record, "dispatch_state", None) == "REJECTED":
+            continue
+        result_json = getattr(record, "result_json", None)
+        if not isinstance(result_json, str):
+            return False
+        try:
+            result_status = AgentResult.from_json(result_json).status
+        except Exception:
+            return False
+        if result_status not in terminal_statuses:
+            return False
+    return True
+
+
+def _mark_terminal_evidence_verified(
+    inspection: _RunInspection,
+    *,
+    active_job_evidence: bool = False,
+    active_agent_evidence: bool = False,
+) -> _RunInspection:
+    if (
+        inspection.status not in {"succeeded", "failed", "interrupted", "timed_out"}
+        or inspection.worker_state not in {"completed", "failed"}
+        or active_job_evidence
+        or active_agent_evidence
+        or any(job.state.upper() not in {"SUCCEEDED", "FAILED"} for job in inspection.jobs)
+    ):
+        return inspection
+    if (
+        inspection._strict_metadata is not None
+        and inspection._strict_metadata.run_format_version == 3
+        and not _d6_agent_evidence_is_terminal(inspection._d6_agent_invocations)
+    ):
+        return inspection
+    return replace(inspection, _terminal_evidence_verified=True)
 
 
 def _inspection_business_status(

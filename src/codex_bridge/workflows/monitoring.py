@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast
+from uuid import UUID
 
 from .service import WorkflowResultSnapshot, WorkflowSnapshot
 
@@ -32,6 +34,9 @@ _BUSINESS_STATUSES = frozenset(
 )
 _BUSINESS_FAILURES = frozenset({"BLOCKED", "FAILED", "FAIL", "INTERRUPTED", "REJECTED", "UNKNOWN"})
 _TERMINAL_STATES = frozenset({"completed", "failed", "interrupted", "succeeded", "timed_out"})
+_VERIFIED_TERMINAL_LIFECYCLES = frozenset({"succeeded", "failed", "interrupted", "timed_out"})
+_VERIFIED_RUN_ID = re.compile(r"run-[0-9a-f]{32}\Z", re.ASCII)
+_TERMINAL_EVIDENCE_SOURCE = "persisted_workflow_run"
 
 
 class WorkflowMonitoringService(Protocol):
@@ -57,6 +62,18 @@ async def build_workflow_lifecycle_status(
     lifecycle = current.status
     business_status = _business_status({"business_status": current.business_status})
     state = _codex_state(lifecycle, business_status)
+    evidence_identity = getattr(current, "_terminal_evidence_identity", None)
+    terminal_evidence = _terminal_evidence_fields(
+        workflow_id=current.workflow_id,
+        run_id=current.run_id,
+        lifecycle=current.status,
+        terminal=current.terminal,
+        thread_id=workflow_thread_id(current.workflow_id),
+        turn_id=workflow_turn_id(current.run_id),
+        evidence_identity=evidence_identity,
+        evidence_source=(_TERMINAL_EVIDENCE_SOURCE if evidence_identity is not None else None),
+        jobs=current.jobs,
+    )
     needs_attention = (
         lifecycle
         in {
@@ -78,6 +95,7 @@ async def build_workflow_lifecycle_status(
         "status": state,
         "observed_at": current.updated_at if current.terminal else _utc_now(),
         "needs_attention": needs_attention,
+        **terminal_evidence,
         "include_workflow_run": False,
     }
 
@@ -271,6 +289,22 @@ def workflow_status_to_codex(status: Mapping[str, Any]) -> dict[str, Any]:
         reason = "needs_reconciliation"
     needs_attention = status.get("needs_attention") is True
     evidence = _observation_evidence(lifecycle)
+    terminal_verified = status.get("terminal_verified") is True
+    terminal_evidence = _terminal_evidence_fields(
+        workflow_id=status.get("workflow_id"),
+        run_id=status.get("run_id"),
+        lifecycle=status.get("lifecycle_status"),
+        terminal=terminal_verified,
+        thread_id=status.get("thread_id"),
+        turn_id=status.get("turn_id"),
+        evidence_identity=(
+            (status.get("workflow_id"), status.get("run_id"))
+            if terminal_verified
+            and status.get("terminal_evidence_source") == _TERMINAL_EVIDENCE_SOURCE
+            else None
+        ),
+        evidence_source=status.get("terminal_evidence_source"),
+    )
     result: dict[str, Any] = {
         "thread_id": thread_id,
         "turn_id": turn_id,
@@ -300,6 +334,7 @@ def workflow_status_to_codex(status: Mapping[str, Any]) -> dict[str, Any]:
             "run_id": status["run_id"],
             "business_status": status.get("business_status"),
             "needs_attention": needs_attention,
+            **terminal_evidence,
         },
         "last_turn": {
             "turn_id": turn_id,
@@ -309,10 +344,12 @@ def workflow_status_to_codex(status: Mapping[str, Any]) -> dict[str, Any]:
             "category": "workflow_root",
             "evidence": evidence,
             "needs_attention": needs_attention,
+            **terminal_evidence,
         },
         "latest_activity": None,
         "recent_activities": [],
         "needs_attention": needs_attention,
+        **terminal_evidence,
     }
     if status.get("include_workflow_run") is not False:
         result["workflow_run"] = dict(status)
@@ -332,6 +369,18 @@ def workflow_thread_summary(snapshot: WorkflowSnapshot) -> dict[str, Any]:
         or uncertain_jobs
     )
     evidence = _observation_evidence(snapshot.status)
+    evidence_identity = getattr(snapshot, "_terminal_evidence_identity", None)
+    terminal_evidence = _terminal_evidence_fields(
+        workflow_id=snapshot.workflow_id,
+        run_id=snapshot.run_id,
+        lifecycle=snapshot.status,
+        terminal=getattr(snapshot, "terminal", False),
+        thread_id=thread_id,
+        turn_id=turn_id,
+        evidence_identity=evidence_identity,
+        evidence_source=(_TERMINAL_EVIDENCE_SOURCE if evidence_identity is not None else None),
+        jobs=snapshot.jobs,
+    )
     reason = (
         "business_status_" + business_status.lower()
         if business_status in _BUSINESS_FAILURES
@@ -370,6 +419,7 @@ def workflow_thread_summary(snapshot: WorkflowSnapshot) -> dict[str, Any]:
             "run_id": snapshot.run_id,
             "business_status": business_status,
             "needs_attention": needs_attention,
+            **terminal_evidence,
         },
         "last_turn": {
             "turn_id": turn_id,
@@ -379,10 +429,51 @@ def workflow_thread_summary(snapshot: WorkflowSnapshot) -> dict[str, Any]:
             "category": "workflow_root",
             "evidence": evidence,
             "needs_attention": needs_attention,
+            **terminal_evidence,
         },
         "needs_attention": needs_attention,
+        **terminal_evidence,
         "active_agents": active_agents,
         "task_kind": "workflow_root",
+    }
+
+
+def _terminal_evidence_fields(
+    *,
+    workflow_id: object,
+    run_id: object,
+    lifecycle: object,
+    terminal: object,
+    thread_id: object,
+    turn_id: object,
+    evidence_identity: object,
+    evidence_source: object,
+    jobs: tuple[Any, ...] = (),
+) -> dict[str, Any]:
+    try:
+        normalized_workflow_id = str(UUID(workflow_id)) if isinstance(workflow_id, str) else ""
+    except (ValueError, TypeError, AttributeError):
+        normalized_workflow_id = ""
+    verified = (
+        terminal is True
+        and evidence_source == _TERMINAL_EVIDENCE_SOURCE
+        and lifecycle in _VERIFIED_TERMINAL_LIFECYCLES
+        and normalized_workflow_id == workflow_id
+        and isinstance(run_id, str)
+        and _VERIFIED_RUN_ID.fullmatch(run_id) is not None
+        and evidence_identity == (workflow_id, run_id)
+        and isinstance(workflow_id, str)
+        and thread_id == workflow_thread_id(workflow_id)
+        and turn_id == workflow_turn_id(run_id)
+        and all(
+            isinstance(getattr(job, "state", None), str)
+            and job.state.upper() in {"SUCCEEDED", "FAILED"}
+            for job in jobs
+        )
+    )
+    return {
+        "terminal_verified": verified,
+        "terminal_evidence_source": _TERMINAL_EVIDENCE_SOURCE if verified else None,
     }
 
 

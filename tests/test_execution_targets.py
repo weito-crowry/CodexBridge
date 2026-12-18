@@ -871,6 +871,19 @@ async def test_routed_thread_operations_keep_target_affinity() -> None:
 
 
 @pytest.mark.asyncio
+async def test_native_codex_status_does_not_add_workflow_terminal_evidence() -> None:
+    bridge = FakeBridge()
+    router = ExecutionTargetRouter((LOCAL,), lambda: bridge)
+
+    result = await router.codex_status("native-local", "turn-local")
+
+    assert result["thread_id"] == "native-local"
+    assert result["target_id"] == LOCAL.id
+    assert "terminal_verified" not in result
+    assert "terminal_evidence_source" not in result
+
+
+@pytest.mark.asyncio
 async def test_remote_failure_does_not_fallback_to_another_target() -> None:
     first = FakeRemote()
     second = FakeRemote()
