@@ -21,6 +21,7 @@ class _WorkflowSummaryCandidate:
     run_id: str
     updated_at: str
     ledger_identity: str
+    evidence_signature: tuple[object, ...] | None
 
 
 class WorkflowSummaryStatusProjection:
@@ -68,7 +69,7 @@ class WorkflowSummaryStatusProjection:
             for row in current
         }
         candidates = {
-            row.workflow_id: _candidate_from_summary(row)
+            row.workflow_id: _candidate_from_summary(row, signatures.get(row.workflow_id))
             for row in current
             if row.ledger_identity is not None
         }
@@ -176,13 +177,15 @@ class WorkflowSummaryStatusProjection:
                 try:
                     snapshot, _tasks = await self._inspect(candidate.workflow_id)
                     cached = self._cache.get(candidate.workflow_id)
-                    if (
-                        cached is None
-                        or cached.run_id != candidate.run_id
-                        or cached.updated_at != candidate.updated_at
-                        or cached.ledger_identity != candidate.ledger_identity
-                        or cached.evidence_signature is None
-                    ):
+                    cache_is_current = (
+                        cached is not None
+                        and _monitoring_cache_matches_candidate(candidate, cached)
+                        and cached.expires_at > time.monotonic()
+                    )
+                    if not cache_is_current and snapshot.status in {
+                        "unknown",
+                        "needs_reconciliation",
+                    }:
                         await self._cache_unverified(candidate, snapshot)
                 except Exception:
                     try:
@@ -197,12 +200,29 @@ class WorkflowSummaryStatusProjection:
                 self._task = None
 
 
-def _candidate_from_summary(summary: WorkflowListSummary) -> _WorkflowSummaryCandidate:
+def _candidate_from_summary(
+    summary: WorkflowListSummary,
+    evidence_signature: tuple[object, ...] | None,
+) -> _WorkflowSummaryCandidate:
     return _WorkflowSummaryCandidate(
         workflow_id=summary.workflow_id,
         run_id=summary.run_id,
         updated_at=summary.updated_at,
         ledger_identity=summary.ledger_identity or "",
+        evidence_signature=evidence_signature,
+    )
+
+
+def _monitoring_cache_matches_candidate(
+    candidate: _WorkflowSummaryCandidate,
+    cached: Any,
+) -> bool:
+    return bool(
+        cached is not None
+        and cached.run_id == candidate.run_id
+        and cached.updated_at == candidate.updated_at
+        and cached.ledger_identity == candidate.ledger_identity
+        and cached.evidence_signature == candidate.evidence_signature
     )
 
 

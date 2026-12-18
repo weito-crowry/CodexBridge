@@ -2023,6 +2023,8 @@ class WorkflowService:
             self._state_root,
             candidate.run_id,
         )
+        if signature != candidate.evidence_signature:
+            return
         latest_row = await asyncio.to_thread(
             _find_workflow, self._state_root, candidate.workflow_id
         )
@@ -2033,22 +2035,43 @@ class WorkflowService:
             self._state_root,
             candidate.run_id,
         )
-        if latest_signature != signature:
+        if latest_signature != signature or latest_signature != candidate.evidence_signature:
             return
-        snapshot = observed_snapshot or WorkflowSnapshot(
-            workflow_id=candidate.workflow_id,
-            run_id=candidate.run_id,
-            status="unknown",
-            created_at=row.created_at,
-            updated_at=row.updated_at,
-            worker_state="unknown",
-            terminal=False,
+        cached = self._workflow_monitoring_cache.get(candidate.workflow_id)
+        cached_matches = bool(
+            signature is not None
+            and cached is not None
+            and cached.run_id == row.run_id
+            and cached.updated_at == row.updated_at
+            and cached.ledger_identity == row.request_digest
+            and cached.evidence_signature == signature
         )
+        if cached_matches and cached is not None:
+            if cached.snapshot.status not in {"unknown", "needs_reconciliation"}:
+                return
+            snapshot = cached.snapshot
+            tasks = cached.tasks
+        else:
+            snapshot = (
+                observed_snapshot
+                if observed_snapshot is not None
+                and observed_snapshot.status in {"unknown", "needs_reconciliation"}
+                else WorkflowSnapshot(
+                    workflow_id=candidate.workflow_id,
+                    run_id=candidate.run_id,
+                    status="unknown",
+                    created_at=row.created_at,
+                    updated_at=row.updated_at,
+                    worker_state="unknown",
+                    terminal=False,
+                )
+            )
+            tasks = {}
         self._store_workflow_monitoring_cache(
             row,
             signature,
             snapshot,
-            {},
+            tasks,
         )
 
     def _store_workflow_monitoring_cache(

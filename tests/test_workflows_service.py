@@ -1209,6 +1209,12 @@ async def test_workflow_summary_enrichment_is_nonblocking_bounded_and_fair(
             terminal=True,
             business_status="READY_FOR_REVIEW",
         )
+        task_projection: dict[str, object] = {
+            "nodes": [{"node_id": workflow_id, "status": "succeeded"}],
+            "active_agents": [{"invocation_id": f"invoke-{workflow_id}"}],
+            "recent_failures": [],
+            "coverage": {"observed": 1, "total": 1},
+        }
         now = time.monotonic()
         service._workflow_monitoring_cache[workflow_id] = (
             service_module._WorkflowMonitoringCacheEntry(
@@ -1219,10 +1225,10 @@ async def test_workflow_summary_enrichment_is_nonblocking_bounded_and_fair(
                 expires_at=now + 1,
                 summary_retry_after=0,
                 snapshot=snapshot,
-                tasks={},
+                tasks=task_projection,
             )
         )
-        return snapshot, {}
+        return snapshot, task_projection
 
     monkeypatch.setattr(service._workflow_summary_status_projection, "_inspect", enrich)
 
@@ -1271,6 +1277,11 @@ async def test_workflow_summary_enrichment_is_nonblocking_bounded_and_fair(
     fourth = await service.list_workflow_summaries(limit=8)
     assert all(row.status_verified for row in fourth)
     assert calls == [row.workflow_id for row in summaries]
+    assert all(
+        service._workflow_monitoring_cache[row.workflow_id].tasks["nodes"]
+        == [{"node_id": row.workflow_id, "status": "succeeded"}]
+        for row in summaries
+    )
     assert all(row.status_version for row in fourth)
 
 
@@ -1428,6 +1439,239 @@ async def test_workflow_summary_keeps_unknown_unverified_without_reinspection(
     repeated = await service.list_workflow_summaries(limit=1)
     assert repeated[0].status_verified is False
     assert repeated[0].status_version == initial[0].status_version
+    assert calls == [workflow_id]
+
+
+@pytest.mark.asyncio
+async def test_summary_negative_cache_preserves_matching_monitoring_tasks(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    service, _manager, _workspace = service_fixture
+    workflow_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "summary-cache-task-preservation"))
+    row = service_module._RequestRow(
+        client_request_id="summary-cache-task-preservation",
+        workflow_id=workflow_id,
+        run_id="run-summary-cache-task-preservation",
+        request_digest="request-cache-generation",
+        state="completed",
+        created_at="created",
+        updated_at="ledger-generation",
+    )
+    signature = ("evidence-generation",)
+    monkeypatch.setattr(service_module, "_find_workflow", lambda _root, _id: row)
+    monkeypatch.setattr(
+        service_module,
+        "_workflow_summary_evidence_signature",
+        lambda _root, _run_id: signature,
+    )
+    monkeypatch.setattr(service, "_run_directory", lambda _run_id: Path("unused"))
+    monkeypatch.setattr(
+        service_module,
+        "_workflow_monitoring_evidence_signature",
+        lambda _run_directory: signature,
+    )
+    snapshot = WorkflowSnapshot(
+        workflow_id=workflow_id,
+        run_id=row.run_id,
+        status="failed",
+        created_at=row.created_at,
+        updated_at="monitoring-time",
+        worker_state="failed",
+        terminal=True,
+    )
+    tasks: dict[str, object] = {
+        "nodes": [{"node_id": "agent-1", "status": "failed"}],
+        "active_agents": [{"invocation_id": "invoke-1", "node_id": "agent-1"}],
+        "recent_failures": [{"node_id": "agent-1", "error_code": "OUTPUT_INVALID"}],
+        "coverage": {"observed": 1, "total": 1},
+    }
+    now = time.monotonic()
+    service._workflow_monitoring_cache[workflow_id] = service_module._WorkflowMonitoringCacheEntry(
+        run_id=row.run_id,
+        updated_at=row.updated_at,
+        ledger_identity=row.request_digest,
+        evidence_signature=signature,
+        expires_at=now + 1,
+        summary_retry_after=0,
+        snapshot=snapshot,
+        tasks=tasks,
+    )
+    candidate = service_module._WorkflowSummaryCandidate(
+        workflow_id=workflow_id,
+        run_id=row.run_id,
+        updated_at=row.updated_at,
+        ledger_identity=row.request_digest,
+        evidence_signature=signature,
+    )
+    unverified_snapshot = WorkflowSnapshot(
+        workflow_id=workflow_id,
+        run_id=row.run_id,
+        status="unknown",
+        created_at=row.created_at,
+        updated_at="summary-time",
+        worker_state="unknown",
+        terminal=False,
+    )
+
+    await service._cache_unverified_summary_candidate(candidate, unverified_snapshot)
+    projected_snapshot, projected_tasks = await service.get_workflow_monitoring_snapshot(
+        workflow_id
+    )
+
+    assert projected_snapshot is snapshot
+    assert projected_snapshot.status == "failed"
+    assert projected_tasks == tasks
+    assert service._workflow_monitoring_cache[workflow_id].tasks == tasks
+
+
+@pytest.mark.asyncio
+async def test_summary_does_not_cache_enrichment_after_evidence_changes(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    service, _manager, _workspace = service_fixture
+    workflow_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "summary-evidence-race"))
+    row = service_module._RequestRow(
+        client_request_id="summary-evidence-race",
+        workflow_id=workflow_id,
+        run_id="run-summary-evidence-race",
+        request_digest="request-evidence-race",
+        state="completed",
+        created_at="created",
+        updated_at="ledger-generation",
+    )
+    summary = WorkflowListSummary(
+        workflow_id=workflow_id,
+        run_id=row.run_id,
+        status="unknown",
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+        ledger_identity=row.request_digest,
+    )
+    signature = [("evidence-v1",)]
+    inspect_calls: list[str] = []
+    monkeypatch.setattr(service_module, "_find_workflow", lambda _root, _id: row)
+    monkeypatch.setattr(
+        service_module,
+        "_list_workflow_summaries",
+        lambda _root, _limit: [summary],
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_workflow_summary_evidence_signature",
+        lambda _root, _run_id: signature[0],
+    )
+
+    async def inspect_with_generation_change(
+        candidate_id: str,
+    ) -> tuple[WorkflowSnapshot, dict[str, object]]:
+        inspect_calls.append(candidate_id)
+        signature[0] = ("evidence-v2",)
+        return (
+            WorkflowSnapshot(
+                workflow_id=candidate_id,
+                run_id=row.run_id,
+                status="unknown",
+                created_at=row.created_at,
+                updated_at="monitoring-time",
+                worker_state="unknown",
+                terminal=False,
+            ),
+            {},
+        )
+
+    monkeypatch.setattr(
+        service._workflow_summary_status_projection,
+        "_inspect",
+        inspect_with_generation_change,
+    )
+
+    first = await service.list_workflow_summaries(limit=1)
+    first_task = service._workflow_summary_status_projection.task
+    assert first_task is not None
+    await first_task
+    assert first[0].status_verified is False
+    assert workflow_id not in service._workflow_monitoring_cache
+
+    second = await service.list_workflow_summaries(limit=1)
+    second_task = service._workflow_summary_status_projection.task
+    assert second_task is not None
+    await second_task
+    assert second[0].status_verified is False
+    assert inspect_calls == [workflow_id, workflow_id]
+    entry = service._workflow_monitoring_cache[workflow_id]
+    assert entry.evidence_signature == ("evidence-v2",)
+    assert entry.snapshot.status == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_workflow_summary_caches_unknown_after_inspection_exception(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    service, _manager, _workspace = service_fixture
+    workflow_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "summary-inspection-exception"))
+    row = service_module._RequestRow(
+        client_request_id="summary-inspection-exception",
+        workflow_id=workflow_id,
+        run_id="run-summary-inspection-exception",
+        request_digest="request-exception-generation",
+        state="completed",
+        created_at="created",
+        updated_at="ledger-generation",
+    )
+    summary = WorkflowListSummary(
+        workflow_id=workflow_id,
+        run_id=row.run_id,
+        status="unknown",
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+        ledger_identity=row.request_digest,
+    )
+    signature = ("evidence-generation",)
+    calls: list[str] = []
+    monkeypatch.setattr(service_module, "_find_workflow", lambda _root, _id: row)
+    monkeypatch.setattr(
+        service_module,
+        "_list_workflow_summaries",
+        lambda _root, _limit: [summary],
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_workflow_summary_evidence_signature",
+        lambda _root, _run_id: signature,
+    )
+
+    async def inspect_unavailable(candidate_id: str) -> tuple[WorkflowSnapshot, dict[str, object]]:
+        calls.append(candidate_id)
+        raise OSError("inspection unavailable")
+
+    monkeypatch.setattr(
+        service._workflow_summary_status_projection,
+        "_inspect",
+        inspect_unavailable,
+    )
+
+    first = await service.list_workflow_summaries(limit=1)
+    first_task = service._workflow_summary_status_projection.task
+    assert first_task is not None
+    await first_task
+    entry = service._workflow_monitoring_cache[workflow_id]
+    assert first[0].status_verified is False
+    assert entry.evidence_signature == signature
+    assert entry.snapshot.status == "unknown"
+    assert entry.summary_retry_after > time.monotonic()
+
+    repeated = await service.list_workflow_summaries(limit=1)
+    assert repeated[0].status_verified is False
+    assert service._workflow_summary_status_projection.task is None
     assert calls == [workflow_id]
 
 
