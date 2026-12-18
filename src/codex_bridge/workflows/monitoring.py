@@ -374,7 +374,7 @@ def workflow_thread_summary(snapshot: WorkflowSnapshot) -> dict[str, Any]:
         workflow_id=snapshot.workflow_id,
         run_id=snapshot.run_id,
         lifecycle=snapshot.status,
-        terminal=snapshot.terminal,
+        terminal=getattr(snapshot, "terminal", False),
         thread_id=thread_id,
         turn_id=turn_id,
         evidence_identity=evidence_identity,

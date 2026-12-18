@@ -21,6 +21,7 @@ from codex_bridge.ui_api import create_ui_app
 from codex_bridge.workflows.monitoring import (
     build_workflow_lifecycle_status,
     workflow_status_to_codex,
+    workflow_thread_summary,
 )
 from codex_bridge.workflows.service import (
     WorkflowJobSnapshot,
@@ -456,6 +457,27 @@ async def test_terminal_or_uncertain_workflow_observation_is_not_cpp_live_candid
     assert observation["needs_attention"] is current["needs_attention"]
     assert is_live_candidate is False
     assert "workflow_run" not in observation
+
+
+@pytest.mark.parametrize("lifecycle", ["interrupted", "timed_out"])
+def test_persisted_interrupted_workflow_terminal_is_verified(lifecycle: str) -> None:
+    snapshot = replace(
+        _snapshot(_WORKFLOW_ID),
+        status=lifecycle,
+        worker_state="failed",
+        terminal=True,
+        _terminal_evidence_identity=(
+            _WORKFLOW_ID,
+            "run-0123456789abcdef0123456789abcdef",
+        ),
+    )
+
+    thread = workflow_thread_summary(snapshot)
+
+    assert thread["terminal_verified"] is True
+    assert thread["terminal_evidence_source"] == "persisted_workflow_run"
+    assert thread["last_turn"]["evidence"] == "persisted"
+    assert thread["last_turn"]["terminal_verified"] is True
 
 
 @pytest.mark.asyncio
