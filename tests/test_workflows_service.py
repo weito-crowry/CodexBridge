@@ -7,19 +7,28 @@ import os
 import sqlite3
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from codex_bridge.workflows.codex_job_adapter import CodexJobAdapter
 from codex_bridge.workflows.interpreter import SAFE_CODEX_JOB_PROMPT
-from codex_bridge.workflows.monitoring import build_workflow_status, workflow_status_to_codex
+from codex_bridge.workflows.monitoring import (
+    build_workflow_lifecycle_status,
+    build_workflow_status,
+    workflow_status_to_codex,
+)
 from codex_bridge.workflows.service import (
     WorkflowConcurrencyConflict,
+    WorkflowJobSnapshot,
     WorkflowReconciliationRequired,
     WorkflowRequestConflict,
     WorkflowRequestError,
     WorkflowService,
     WorkflowStartFailed,
+    _mark_terminal_evidence_verified,
+    _RunInspection,
+    _StrictRunMetadata,
 )
 
 
@@ -117,6 +126,39 @@ def service_fixture(tmp_path: Path) -> tuple[WorkflowService, FakeWorkerManager,
     workspace.mkdir()
     manager = FakeWorkerManager(tmp_path / "workflow-state", workspace)
     return WorkflowService(manager, codex_bridge_port=18001), manager, workspace
+
+
+def test_terminal_evidence_verification_rejects_active_jobs_and_agents() -> None:
+    active_job = _RunInspection(
+        "failed",
+        "failed",
+        None,
+        None,
+        None,
+        "2026-12-18T00:00:00Z",
+        jobs=(WorkflowJobSnapshot("job-active", "nodes.first", "RUNNING", "thread", "turn"),),
+    )
+    active_agent = _RunInspection(
+        "failed",
+        "failed",
+        None,
+        None,
+        None,
+        "2026-12-18T00:00:00Z",
+        _strict_verified=True,
+        _strict_candidate=True,
+        _strict_metadata=_StrictRunMetadata(run_format_version=3),
+        _d6_agent_invocations=(
+            SimpleNamespace(
+                dispatch_state="ACCEPTED",
+                result_status="RUNNING",
+                agent_state="running",
+            ),
+        ),
+    )
+
+    assert _mark_terminal_evidence_verified(active_job)._terminal_evidence_verified is False
+    assert _mark_terminal_evidence_verified(active_agent)._terminal_evidence_verified is False
 
 
 @pytest.mark.asyncio
@@ -799,11 +841,19 @@ async def test_failed_to_start_is_terminal_and_does_not_consume_capacity(
     )
     assert accepted.status == "running"
     with sqlite3.connect(manager.state_root / "requests.sqlite") as connection:
-        failed_state = connection.execute(
-            "SELECT state FROM workflow_requests WHERE client_request_id = ?",
+        failed_workflow_id, failed_state = connection.execute(
+            "SELECT workflow_id, state FROM workflow_requests WHERE client_request_id = ?",
             ("phase5f4-failed-to-start-01",),
-        ).fetchone()[0]
+        ).fetchone()
     assert failed_state == "failed_to_start"
+    failed_snapshot = await service.get_workflow(failed_workflow_id)
+    failed_status = await build_workflow_lifecycle_status(
+        service,
+        failed_workflow_id,
+        snapshot=failed_snapshot,
+    )
+    assert failed_snapshot.terminal is True
+    assert workflow_status_to_codex(failed_status)["terminal_verified"] is False
 
 
 @pytest.mark.asyncio
@@ -1211,8 +1261,9 @@ async def test_success_projects_running_until_worker_entry_completes(
         ("running", "SUCCESS", "FAILED", "failed"),
         ("running", "ERROR", None, "failed"),
         ("failed", "SUCCESS", None, "failed_to_start"),
+        ("failed", "FAILED", None, "failed"),
     ],
-    ids=["failed_job", "dbos_error", "worker_failed"],
+    ids=["failed_job", "dbos_error", "worker_failed", "persisted_terminal_failure"],
 )
 async def test_explicit_failure_states_are_not_overridden_by_saved_result(
     service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
@@ -1265,8 +1316,18 @@ async def test_explicit_failure_states_are_not_overridden_by_saved_result(
     )
 
     snapshot = await service.get_workflow(accepted.workflow_id)
+    lifecycle = await build_workflow_lifecycle_status(
+        service,
+        accepted.workflow_id,
+        snapshot=snapshot,
+    )
+    observation = workflow_status_to_codex(lifecycle)
 
     assert snapshot.status == expected
+    assert observation["terminal_verified"] is (
+        worker_state == "failed" and dbos_status == "FAILED" and job_state is None
+    )
+    assert observation["current_execution"]["evidence"] == "persisted"
 
 
 @pytest.mark.asyncio
