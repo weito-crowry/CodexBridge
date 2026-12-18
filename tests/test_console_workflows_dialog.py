@@ -51,7 +51,7 @@ def test_workflow_management_dialog_lists_short_ids_and_emits_selected_full_id(
     assert first_id not in dialog.workflow_list.item(0).text()
     assert any(
         text in dialog.workflow_list.item(0).text().lower()
-        for text in ("needs reconciliation", "照合が必要")
+        for text in ("status check required", "要状態確認")
     )
     assert dialog.selected_workflow_id == first_id
     assert selected == [first_id]
@@ -79,6 +79,70 @@ def test_workflow_summary_labels_unverified_status_instead_of_claiming_authority
     row_text = dialog.workflow_list.item(0).text()
     assert "Status not verified" in row_text
     assert "Workflow status: unknown" not in row_text
+    dialog.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "business_status", "expected_labels"),
+    [
+        ("succeeded", "BLOCKED", ("Business failed", "業務失敗")),
+        ("succeeded", "SUCCEEDED", ("Success", "成功")),
+        ("succeeded", "READY_FOR_REVIEW", ("Success", "成功")),
+        ("succeeded", "UNKNOWN", ("Status not verified", "状態は未検証です")),
+        ("failed", "BLOCKED", ("Abnormal termination", "異常終了")),
+        ("failed", None, ("Abnormal termination", "異常終了")),
+        ("needs_reconciliation", None, ("Status check required", "要状態確認")),
+        ("interrupted", None, ("Interrupted", "中断")),
+        ("unknown", None, ("Unknown", "不明")),
+    ],
+)
+def test_workflow_status_projection_matches_between_list_and_detail(
+    status: str,
+    business_status: str | None,
+    expected_labels: tuple[str, str],
+) -> None:
+    _app()
+    dialog = WorkflowManagementDialog()
+    workflow_id = "workflow-status-projection"
+    row = {
+        "workflow_id": workflow_id,
+        "status": status,
+        "business_status": business_status,
+        "status_verified": True,
+        "created_at": "created",
+        "updated_at": "updated",
+    }
+    dialog.set_workflows([row])
+    dialog.set_detail(row)
+
+    list_item = dialog.workflow_list.item(0)
+    assert list_item is not None
+    assert any(label in list_item.text() for label in expected_labels)
+    assert any(label in dialog.detail_labels["status"].text() for label in expected_labels)
+    dialog.close()
+
+
+def test_success_lifecycle_without_explicit_business_success_is_unverified() -> None:
+    _app()
+    dialog = WorkflowManagementDialog()
+    workflow_id = "workflow-business-unverified"
+    row = {
+        "workflow_id": workflow_id,
+        "status": "succeeded",
+        "status_verified": True,
+        "created_at": "created",
+        "updated_at": "updated",
+    }
+    dialog.set_workflows([row])
+    dialog.set_detail(row)
+
+    list_item = dialog.workflow_list.item(0)
+    assert list_item is not None
+    assert any(label in list_item.text() for label in ("Status not verified", "状態は未検証です"))
+    assert any(
+        label in dialog.detail_labels["status"].text()
+        for label in ("Status not verified", "状態は未検証です")
+    )
     dialog.close()
 
 
@@ -129,7 +193,8 @@ def test_workflow_management_dialog_updates_rows_by_id_without_clearing_selectio
 
     assert dialog.workflow_list.item(0) is items[0]
     assert dialog.workflow_list.item(1) is items[1]
-    assert "succeeded" in items[0].text()
+    assert "Status not verified" in items[0].text()
+    assert "updated later" in items[0].text()
     assert items[1].text() == second_text
     assert dialog.selected_workflow_id == first_id
     assert selected == [first_id]
@@ -602,7 +667,7 @@ def test_workflow_status_and_error_messages_are_known_and_translatable() -> None
 
     assert any(
         text in workflow_status_label("needs_reconciliation").lower()
-        for text in ("needs reconciliation", "照合が必要")
+        for text in ("status check required", "要状態確認")
     )
     assert any(text in workflow_status_label("unexpected").lower() for text in ("unknown", "不明"))
     assert any(
@@ -618,8 +683,8 @@ def test_workflow_status_and_error_messages_are_known_and_translatable() -> None
 @pytest.mark.parametrize(
     ("language", "expected_title", "expected_reconciliation"),
     [
-        ("en", "Workflow management", "Workflow status: needs reconciliation"),
-        ("ja-JP", "ワークフロー管理", "ワークフロー状態: 照合が必要"),
+        ("en", "Workflow management", "Status check required"),
+        ("ja-JP", "ワークフロー管理", "要状態確認"),
     ],
 )
 def test_workflow_dialog_translations(

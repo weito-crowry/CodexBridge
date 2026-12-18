@@ -395,6 +395,61 @@ def _succeed_v2_workflow_call(
     client.workflow_succeeded.emit(call["key"], 200, payload)
 
 
+@pytest.mark.parametrize(("language", "expected_label"), [("en", "Success"), ("ja-JP", "成功")])
+@pytest.mark.parametrize("theme", ["Light", "Dark"])
+def test_v2_workflow_status_projection_uses_locale_and_theme(
+    v2_shell_factory,
+    language: str,
+    expected_label: str,
+    theme: str,
+) -> None:
+    from codex_bridge.console.workflow_controller import WorkflowDetailSnapshot
+
+    settings = FakeSettings()
+    settings.values["language"] = language
+    settings.values["appearance/mode"] = theme
+    window, _client, _runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
+    workflow_id = "workflow-locale-theme"
+    window._shell.workflow_navigation.set_workflows(
+        [
+            {
+                "workflow_id": workflow_id,
+                "run_id": "run-locale-theme",
+                "status": "succeeded",
+                "business_status": "READY_FOR_REVIEW",
+                "status_verified": True,
+                "created_at": "created",
+                "updated_at": "updated",
+            }
+        ],
+        selected_workflow_id=workflow_id,
+    )
+    window._shell.workflow_page.set_selected_workflow_id(workflow_id)
+    window._shell.workflow_page.set_detail(
+        WorkflowDetailSnapshot.from_payload(
+            {
+                "workflow_id": workflow_id,
+                "run_id": "run-locale-theme",
+                "status": "succeeded",
+                "business_status": "READY_FOR_REVIEW",
+            }
+        )
+    )
+
+    item = window._shell.workflow_navigation.workflow_list.topLevelItem(0)
+    assert item is not None
+    assert item.text(1) == expected_label
+    status_label = window._shell.workflow_page.status_value_label
+    assert status_label.text() == expected_label
+    assert status_label.property("workflowStatusState") == "success"
+    expected_color = window._appearance_controller.theme.tokens.link
+    list_color = item.foreground(1).color()
+    detail_color = status_label.palette().color(status_label.foregroundRole())
+    assert list_color == detail_color == expected_color
+    assert item.toolTip(1) == status_label.toolTip()
+    assert expected_label in status_label.toolTip()
+
+
 @pytest.fixture
 def v2_shell_factory():
     application = _application()
@@ -3485,7 +3540,10 @@ def test_v2_workflow_run_list_connects_shared_controller_and_requests_graph_afte
             "workflows": [
                 {
                     "workflow_id": workflow_id,
-                    "status": "succeeded",
+                    "run_id": "run-2026-12-13-a",
+                    "status": "unknown",
+                    "status_verified": False,
+                    "status_version": "evidence-ledger-v1",
                     "created_at": "2026-12-13T12:00:00Z",
                     "updated_at": "2026-12-13T12:01:00Z",
                 }
@@ -3497,6 +3555,7 @@ def test_v2_workflow_run_list_connects_shared_controller_and_requests_graph_afte
     item = navigation.workflow_list.topLevelItem(0)
     assert item.data(0, Qt.ItemDataRole.UserRole) == workflow_id
     assert "…" in item.text(0)
+    assert any(label in item.text(1) for label in ("Status not verified", "状態は未検証です"))
 
     navigation.workflow_list.setCurrentItem(item)
     detail_call = next(call for call in calls if call["kind"] == "detail")
@@ -3508,6 +3567,8 @@ def test_v2_workflow_run_list_connects_shared_controller_and_requests_graph_afte
             "workflow_id": workflow_id,
             "run_id": "run-2026-12-13-a",
             "status": "succeeded",
+            "business_status": "SUCCEEDED",
+            "status_version": "evidence-ledger-v1",
             "created_at": "2026-12-13T12:00:00Z",
             "updated_at": "2026-12-13T12:01:00Z",
             "worker_state": "completed",
@@ -3531,7 +3592,18 @@ def test_v2_workflow_run_list_connects_shared_controller_and_requests_graph_afte
     )
 
     assert window._shell.workflow_page.workflow_id_label.text() == workflow_id
-    assert window._shell.workflow_page.status_value_label.text().lower().endswith("succeeded")
+    item = navigation.workflow_list.topLevelItem(0)
+    assert item is not None
+    assert any(label in item.text(1) for label in ("Success", "成功"))
+    assert window._shell.workflow_page.status_value_label.text() == item.text(1)
+    assert item.data(1, Qt.ItemDataRole.UserRole + 1) == "success"
+    assert (
+        window._shell.workflow_page.status_value_label.property("workflowStatusState") == "success"
+    )
+    detail_status_label = window._shell.workflow_page.status_value_label
+    detail_color = detail_status_label.palette().color(detail_status_label.foregroundRole())
+    assert item.foreground(1).color() == detail_color
+    assert item.toolTip(1) == window._shell.workflow_page.status_value_label.toolTip()
     assert window._shell.workflow_page.run_id_label.text() == "run-2026-12-13-a"
     displayed_result = window._shell.workflow_page.result_view.toPlainText()
     assert "visible result" in displayed_result

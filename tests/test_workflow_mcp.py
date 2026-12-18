@@ -325,6 +325,7 @@ async def test_native_workflow_calls_use_shared_service_and_existing_public_shap
         "workflow_id",
         "run_id",
         "status",
+        "business_status",
         "created_at",
         "updated_at",
         "worker_state",
@@ -332,6 +333,7 @@ async def test_native_workflow_calls_use_shared_service_and_existing_public_shap
         "job_id",
         "thread_id",
     }
+    assert one.structured_content["business_status"] is None
     assert two.structured_content["max_live_codex_jobs"] == 2
     assert two.structured_content["jobs"] == [
         {

@@ -1191,6 +1191,7 @@ def _execute_prepared_agent_invocation(
     definition_sha256: str,
     input_data: Any,
     variables: dict[str, Any],
+    workflow_state_root: Path,
     diagnostic_sink: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     if type(request_json) is not str:
@@ -1207,6 +1208,7 @@ def _execute_prepared_agent_invocation(
     result = AgentInvocationExecutor(
         ledger,
         provider,
+        workflow_state_root=workflow_state_root,
         diagnostic_sink=diagnostic_sink,
     ).execute(
         lambda: AgentRequest.from_json(request_json),
@@ -1591,6 +1593,7 @@ def _execute_d5_agent_action(
         definition_sha256=manifest.source_sha256,
         input_data=input_data,
         variables=variables,
+        workflow_state_root=Path(state_root),
         diagnostic_sink=_agent_node_diagnostic_sink(
             run_directory,
             strict_v2_execution_identity(manifest),
@@ -1967,6 +1970,7 @@ def _execute_verified_run(
                         definition_sha256=manifest.source_sha256,
                         input_data=input_data,
                         variables=variables,
+                        workflow_state_root=Path(state_root),
                         diagnostic_sink=_agent_node_diagnostic_sink(
                             Path(state_root) / run_id,
                             strict_v2_execution_identity(manifest),

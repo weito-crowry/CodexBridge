@@ -1261,11 +1261,15 @@ def test_worker_completes_three_sorted_jobs_and_replays_without_new_posts(
     assert steps.cache_hits >= 6
 
 
-def test_worker_completes_one_fake_codex_job_and_replays_without_duplicate_journal_rows(
+@pytest.mark.asyncio
+async def test_worker_completes_one_fake_codex_job_and_replays_without_duplicate_journal_rows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from codex_bridge.workflows import worker
+    from types import SimpleNamespace
+
+    from codex_bridge.workflows import worker, workflow_child_origins
+    from codex_bridge.workflows.service import WorkflowService
 
     run_dir = tmp_path / "state-single"
     workspace_root = tmp_path / "workspace-single"
@@ -1276,6 +1280,16 @@ def test_worker_completes_one_fake_codex_job_and_replays_without_duplicate_journ
     definition["do"] = definition["do"][:1]
     _FakeCodexHTTPClient.outcomes = {"日本の首都を答えて": {"final_text": "PRIVATE-FAKE-RESPONSE"}}
     steps = _FakeDurableSteps()
+    original_connect = workflow_child_origins._connect_write
+    writer_attempts: list[Path] = []
+
+    def fail_once(database: Path) -> sqlite3.Connection:
+        writer_attempts.append(database)
+        if len(writer_attempts) == 1:
+            raise sqlite3.OperationalError("simulated initial child-index write failure")
+        return original_connect(database)
+
+    monkeypatch.setattr(workflow_child_origins, "_connect_write", fail_once)
 
     first_result = _run_fake_worker(
         run_dir,
@@ -1288,7 +1302,16 @@ def test_worker_completes_one_fake_codex_job_and_replays_without_duplicate_journ
     )
     adapter = worker.CodexJobAdapter(run_dir / "codex_jobs.sqlite")
     first_jobs = adapter.get_jobs_for_workflow(_FakeDBOS.workflow_id)
+    job = first_jobs[0]
+    pair = (job["thread_id"], job["turn_id"])
+    first_service = WorkflowService(
+        SimpleNamespace(state_root=run_dir.parent, allowed_roots=()),
+        codex_bridge_port=18001,
+    )
+    assert await first_service.lookup_workflow_child_origins((pair,)) == {}
+    assert len(writer_attempts) == 1
     first_journal = _node_event_snapshot(run_dir)
+    executed_before_replay = list(steps.executed)
     replayed = _run_fake_worker(
         run_dir,
         workspace_root,
@@ -1299,10 +1322,18 @@ def test_worker_completes_one_fake_codex_job_and_replays_without_duplicate_journ
         monkeypatch=monkeypatch,
         reset_http=False,
     )
+    recreated_service = WorkflowService(
+        SimpleNamespace(state_root=run_dir.parent, allowed_roots=()),
+        codex_bridge_port=18001,
+    )
+    origins_after_replay = await recreated_service.lookup_workflow_child_origins((pair,))
 
     assert first_result["status"] == "SUCCEEDED"
     assert first_result["result"]["final_text"] == "PRIVATE-FAKE-RESPONSE"
     assert [job["task_identity"] for job in first_jobs] == ["do[0].first"]
+    assert origins_after_replay == {pair: (_FakeDBOS.workflow_id, run_dir.name)}
+    assert steps.executed == executed_before_replay
+    assert len(writer_attempts) == 2
     assert [row[6] for row in first_journal if row[8] == "task_completed"] == ["do[0].first"]
     assert replayed == first_result
     assert _node_event_snapshot(run_dir) == first_journal
