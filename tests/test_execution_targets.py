@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -1418,6 +1419,277 @@ async def test_workflow_child_metadata_uses_exact_thread_turn_and_flows_to_statu
     assert "current_execution" not in waited
     assert "last_turn" not in waited
     assert workflows.list_calls == [101]
+
+
+@pytest.fixture(
+    params=(
+        ("normal", "thread-normal", "turn-normal", "workflow-normal", "run-normal"),
+        ("business", "thread-business", "turn-business", "workflow-business", "run-business"),
+        ("technical", "thread-technical", "turn-technical", "workflow-technical", "run-technical"),
+    ),
+    ids=("normal", "business", "technical"),
+)
+def issue_301_live_payload_case(request: Any) -> dict[str, Any]:
+    name, thread_id, turn_id, workflow_id, run_id = request.param
+    current_execution = {
+        "state": "unknown",
+        "evidence": "inferred",
+        "source": "rollout_unmatched_start",
+        "observed_at": "2026-12-18T12:30:37.363732+00:00",
+        "reason": "execution_unconfirmed",
+    }
+    last_turn = {
+        "turn_id": turn_id,
+        "status": "completed",
+        "observed_at": "2026-12-18T11:16:01.857Z",
+        "reason": "completed",
+        "category": "success",
+        "evidence": "live",
+        "needs_attention": False,
+    }
+    return {
+        "name": name,
+        "thread_id": thread_id,
+        "turn_id": turn_id,
+        "origin": (workflow_id, run_id),
+        "threads": {
+            "threads": [
+                {
+                    "id": thread_id,
+                    "current_execution": deepcopy(current_execution),
+                    "last_turn": deepcopy(last_turn),
+                    "needs_attention": False,
+                }
+            ],
+            "next_cursor": "next-page",
+            "external_execution": {
+                "state": "ready",
+                "observed_at": "2026-12-18T12:30:37.363732+00:00",
+                "source": "rollout_unmatched_start",
+            },
+            "external_threads": [],
+            "target_id": "local",
+        },
+        "status": {
+            "thread_id": thread_id,
+            "turn_id": turn_id,
+            "state": "completed",
+            "latest_agent_message": "Fixture completed",
+            "current_execution": deepcopy(current_execution),
+            "last_turn": deepcopy(last_turn),
+        },
+        "wait": {
+            "thread_id": thread_id,
+            "turn_id": turn_id,
+            "state": "completed",
+            "latest_agent_message": "Fixture completed",
+            "target_id": "local",
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_issue_301_live_payload_fixtures_project_exact_child_metadata(
+    issue_301_live_payload_case: dict[str, Any],
+) -> None:
+    payload = issue_301_live_payload_case
+    thread_id = payload["thread_id"]
+    turn_id = payload["turn_id"]
+    origin = payload["origin"]
+
+    class CapturedBridge(FakeBridge):
+        async def threads(self, thread_id=None, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(("threads", (thread_id,), kwargs))
+            if thread_id is None:
+                return deepcopy(payload["threads"])
+            row = deepcopy(payload["threads"]["threads"][0])
+            return {"thread": row}
+
+        async def status(
+            self, thread_id: str, turn_id: str | None = None, activity_limit: int = 20
+        ) -> dict[str, Any]:
+            self.calls.append(("status", (thread_id, turn_id), {"activity_limit": activity_limit}))
+            return deepcopy(payload["status"])
+
+        async def wait(
+            self, thread_id: str, turn_id: str, timeout_seconds: float | None = None
+        ) -> dict[str, Any]:
+            self.calls.append(("wait", (thread_id, turn_id), {"timeout_seconds": timeout_seconds}))
+            return deepcopy(payload["wait"])
+
+    class WorkflowOrigins:
+        def __init__(self) -> None:
+            self.lookup_calls: list[tuple[tuple[str, str], ...]] = []
+
+        def cached_workflow_child_turns(self) -> tuple[tuple[str, ...], ...]:
+            return ()
+
+        async def lookup_workflow_child_origins(
+            self, pairs: tuple[tuple[str, str], ...]
+        ) -> dict[tuple[str, str], tuple[str, str]]:
+            self.lookup_calls.append(pairs)
+            return {(thread_id, turn_id): origin}
+
+    service = WorkflowOrigins()
+    router = ExecutionTargetRouter(
+        (LOCAL,),
+        lambda: CapturedBridge(),
+        runtime_lookup=lambda: SimpleNamespace(workflow_service=service),
+    )
+
+    listed = await router.codex_threads(limit=100)
+    row = listed["threads"][0]
+    assert row["task_kind"] == "workflow_child"
+    assert (row["parent_workflow_id"], row["parent_run_id"]) == origin
+    assert row["current_execution"]["state"] == "unknown"
+    assert "task_kind" not in row["current_execution"]
+    assert row["last_turn"]["category"] == "success"
+    assert row["last_turn"]["turn_id"] == turn_id
+    assert listed["next_cursor"] == "next-page"
+    assert listed["external_execution"]["state"] == "ready"
+    assert listed["external_threads"] == []
+
+    status = await router.codex_status(thread_id, turn_id)
+    assert status["task_kind"] == "workflow_child"
+    assert (status["parent_workflow_id"], status["parent_run_id"]) == origin
+    assert status["state"] == "completed"
+    assert status["current_execution"]["state"] == "unknown"
+    assert "task_kind" not in status["current_execution"]
+    assert status["last_turn"]["parent_run_id"] == origin[1]
+
+    waited = await router.codex_wait(thread_id, turn_id, timeout_seconds=0)
+    assert waited["task_kind"] == "workflow_child"
+    assert (waited["parent_workflow_id"], waited["parent_run_id"]) == origin
+    assert "current_execution" not in waited
+    assert "last_turn" not in waited
+    assert len(service.lookup_calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_unknown_execution_uses_exact_turn_and_keeps_other_or_missing_turns_nested() -> None:
+    rows = [
+        {
+            "id": "same-turn-thread",
+            "current_execution": {
+                "state": "unknown",
+                "turn_id": "same-turn",
+                "source": "rollout_unmatched_start",
+            },
+            "last_turn": {"turn_id": "same-turn", "status": "completed"},
+        },
+        {
+            "id": "different-turn-thread",
+            "current_execution": {
+                "state": "unknown",
+                "turn_id": "current-turn",
+                "source": "rollout_unmatched_start",
+            },
+            "last_turn": {"turn_id": "last-turn", "status": "completed"},
+        },
+        {
+            "id": "missing-turn-thread",
+            "current_execution": {
+                "state": "unknown",
+                "source": "rollout_unmatched_start",
+            },
+            "last_turn": {"turn_id": "missing-turn-last", "status": "completed"},
+        },
+    ]
+
+    class UnknownBridge(FakeBridge):
+        async def threads(self, thread_id=None, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(("threads", (thread_id,), kwargs))
+            return {
+                "threads": deepcopy(rows),
+                "next_cursor": None,
+                "external_execution": {"state": "stale", "source": "rollout_unmatched_start"},
+                "external_threads": [],
+            }
+
+    class Origins:
+        async def lookup_workflow_child_origins(
+            self, pairs: tuple[tuple[str, str], ...]
+        ) -> dict[tuple[str, str], tuple[str, str]]:
+            candidates = {
+                ("same-turn-thread", "same-turn"): ("same-workflow", "same-run"),
+                ("different-turn-thread", "current-turn"): ("current-workflow", "current-run"),
+                ("different-turn-thread", "last-turn"): ("last-workflow", "last-run"),
+                ("missing-turn-thread", "missing-turn-last"): ("missing-workflow", "missing-run"),
+            }
+            return {pair: candidates[pair] for pair in pairs if pair in candidates}
+
+    router = ExecutionTargetRouter(
+        (LOCAL,),
+        lambda: UnknownBridge(),
+        runtime_lookup=lambda: SimpleNamespace(workflow_service=Origins()),
+    )
+
+    listed = await router.codex_threads()
+    by_id = {row["id"]: row for row in listed["threads"]}
+    assert by_id["same-turn-thread"]["task_kind"] == "workflow_child"
+    assert by_id["same-turn-thread"]["current_execution"]["parent_run_id"] == "same-run"
+    assert by_id["same-turn-thread"]["last_turn"]["parent_run_id"] == "same-run"
+    assert "task_kind" not in by_id["different-turn-thread"]
+    assert by_id["different-turn-thread"]["current_execution"]["parent_run_id"] == "current-run"
+    assert by_id["different-turn-thread"]["last_turn"]["parent_run_id"] == "last-run"
+    assert "task_kind" not in by_id["missing-turn-thread"]
+    assert "task_kind" not in by_id["missing-turn-thread"]["current_execution"]
+    assert by_id["missing-turn-thread"]["last_turn"]["parent_run_id"] == "missing-run"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_mismatch", ["thread", "turn"])
+async def test_exact_status_metadata_requires_matching_response_pair(
+    response_mismatch: str,
+) -> None:
+    class MismatchedBridge(FakeBridge):
+        async def status(
+            self, thread_id: str, turn_id: str | None = None, activity_limit: int = 20
+        ) -> dict[str, Any]:
+            return {
+                "thread_id": "other-thread" if response_mismatch == "thread" else thread_id,
+                "turn_id": "other-turn" if response_mismatch == "turn" else turn_id,
+                "state": "completed",
+                "current_execution": {"turn_id": "requested-turn", "state": "completed"},
+                "last_turn": {"turn_id": "requested-turn", "status": "completed"},
+            }
+
+    class Origins:
+        async def lookup_workflow_child_origins(
+            self, pairs: tuple[tuple[str, str], ...]
+        ) -> dict[tuple[str, str], tuple[str, str]]:
+            return {("status-thread", "requested-turn"): ("workflow", "run")}
+
+    router = ExecutionTargetRouter(
+        (LOCAL,),
+        lambda: MismatchedBridge(),
+        runtime_lookup=lambda: SimpleNamespace(workflow_service=Origins()),
+    )
+
+    status = await router.codex_status("status-thread", "requested-turn")
+    assert "task_kind" not in status
+    assert "parent_workflow_id" not in status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("volatile_origin", [("other-workflow", "other-run"), None])
+async def test_persisted_origin_does_not_override_volatile_ambiguity(
+    volatile_origin: tuple[str, str] | None,
+) -> None:
+    class PersistedOrigins:
+        async def lookup_workflow_child_origins(
+            self, pairs: tuple[tuple[str, str], ...]
+        ) -> dict[tuple[str, str], tuple[str, str]]:
+            return {("child-thread", "child-turn"): ("workflow", "run")}
+
+    router = ExecutionTargetRouter((LOCAL,), FakeBridge)
+    key = ("child-thread", "child-turn")
+    router._workflow_child_origins[key] = volatile_origin
+
+    loaded = await router._load_persisted_workflow_child_origins([key], PersistedOrigins())
+
+    assert loaded[key] is None
+    assert router._workflow_child_origin(*key, loaded) is None
 
 
 @pytest.mark.asyncio
