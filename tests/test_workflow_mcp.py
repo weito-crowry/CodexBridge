@@ -20,6 +20,7 @@ from codex_bridge.server import create_app
 from codex_bridge.ui_api import create_ui_app
 from codex_bridge.workflows.monitoring import (
     build_workflow_lifecycle_status,
+    build_workflow_status,
     workflow_status_to_codex,
     workflow_thread_summary,
 )
@@ -480,6 +481,268 @@ def test_persisted_interrupted_workflow_terminal_is_verified(lifecycle: str) -> 
     assert thread["terminal_evidence_source"] == "persisted_workflow_run"
     assert thread["last_turn"]["evidence"] == "persisted"
     assert thread["last_turn"]["terminal_verified"] is True
+
+
+@pytest.mark.parametrize(
+    (
+        "lifecycle",
+        "business_status",
+        "expected_state",
+        "expected_reason",
+        "expected_summary_reason",
+        "expected_attention",
+        "expected_message",
+        "expected_verified",
+    ),
+    [
+        ("succeeded", None, "completed", None, None, False, "Workflow completed.", True),
+        (
+            "succeeded",
+            "BLOCKED",
+            "failed",
+            "business_status_blocked",
+            "business_status_blocked",
+            True,
+            "Workflow completed with business status BLOCKED.",
+            True,
+        ),
+        ("failed", None, "failed", None, "failed", True, "Workflow failed.", True),
+        (
+            "interrupted",
+            None,
+            "interrupted",
+            None,
+            None,
+            False,
+            "Workflow was interrupted.",
+            True,
+        ),
+        (
+            "timed_out",
+            "BLOCKED",
+            "failed",
+            "timed_out",
+            "timed_out",
+            True,
+            "Workflow timed out.",
+            True,
+        ),
+        ("stopped", None, "interrupted", None, None, False, "", False),
+        (
+            "failed_to_start",
+            None,
+            "failed",
+            None,
+            "failed_to_start",
+            True,
+            "Workflow failed to start.",
+            False,
+        ),
+        ("running", None, "in_progress", None, None, False, "", False),
+        (
+            "needs_reconciliation",
+            None,
+            "unknown",
+            "needs_reconciliation",
+            "needs_reconciliation",
+            True,
+            "",
+            False,
+        ),
+        ("unknown", None, "unknown", None, "unknown", True, "", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_workflow_lifecycle_projection_matrix(
+    lifecycle: str,
+    business_status: str | None,
+    expected_state: str,
+    expected_reason: str | None,
+    expected_summary_reason: str | None,
+    expected_attention: bool,
+    expected_message: str,
+    expected_verified: bool,
+) -> None:
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    snapshot = replace(
+        _snapshot(_WORKFLOW_ID, lifecycle),
+        run_id=run_id,
+        worker_state=(
+            "running"
+            if lifecycle == "running"
+            else "completed"
+            if lifecycle == "succeeded"
+            else "failed"
+        ),
+        terminal=lifecycle != "running",
+        business_status=business_status,
+        _terminal_evidence_identity=(_WORKFLOW_ID, run_id),
+    )
+    service = FakeWorkflowService((snapshot,))
+    tasks = {
+        "execution_coverage": "complete",
+        "counts": {"nodes": 0},
+        "truncated": False,
+        "node_executions": [],
+        "agent_invocations": [],
+        "execution_scopes": [],
+    }
+
+    lightweight = await build_workflow_lifecycle_status(service, _WORKFLOW_ID, snapshot=snapshot)
+    full = await build_workflow_status(service, _WORKFLOW_ID, snapshot=snapshot, tasks=tasks)
+    summary = workflow_thread_summary(snapshot)
+    lightweight_codex = workflow_status_to_codex(lightweight)
+    full_codex = workflow_status_to_codex(full)
+
+    for projection in (lightweight, full):
+        assert projection["lifecycle_status"] == lifecycle
+        assert projection["status"] == expected_state
+        assert projection["needs_attention"] is expected_attention
+        assert projection["latest_agent_message"] == expected_message
+    for observation in (lightweight_codex, full_codex):
+        assert observation["state"] == expected_state
+        assert observation["current_execution"]["status"] == lifecycle
+        assert observation["last_turn"]["reason"] == expected_reason
+        assert observation["needs_attention"] is expected_attention
+        assert observation["latest_agent_message"] == expected_message
+        assert observation["terminal_verified"] is expected_verified
+    assert summary["state"] == expected_state
+    assert summary["current_execution"]["status"] == lifecycle
+    assert summary["last_turn"]["reason"] == expected_summary_reason
+    assert summary["needs_attention"] is expected_attention
+    assert summary["terminal_verified"] is expected_verified
+    assert full["terminal_verified"] is expected_verified
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("evidence_case", "expected_verified"),
+    [
+        ("valid", True),
+        ("run_id_mismatch", False),
+        ("active_job", False),
+        ("active_invocation", False),
+    ],
+)
+async def test_full_projection_reuses_snapshot_terminal_evidence_without_ignoring_active_state(
+    evidence_case: str, expected_verified: bool
+) -> None:
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    snapshot = replace(
+        _snapshot(_WORKFLOW_ID, "timed_out"),
+        run_id=run_id,
+        worker_state="failed",
+        terminal=True,
+        business_status="BLOCKED",
+        jobs=(WorkflowJobSnapshot("job-terminal", "nodes.first", "FAILED", "thread", "turn"),),
+        _terminal_evidence_identity=(_WORKFLOW_ID, run_id),
+    )
+    tasks: dict[str, Any] = {
+        "execution_coverage": "complete",
+        "coverage": "complete",
+        "counts": {"nodes": 0},
+        "truncated": False,
+        "node_executions": [],
+        "agent_invocations": [],
+        "execution_scopes": [],
+    }
+    if evidence_case == "run_id_mismatch":
+        snapshot = replace(snapshot, run_id="run-ffffffffffffffffffffffffffffffff")
+    elif evidence_case == "active_job":
+        snapshot = replace(
+            snapshot,
+            jobs=(WorkflowJobSnapshot("job-active", "nodes.first", "RUNNING", "thread", "turn"),),
+        )
+    elif evidence_case == "active_invocation":
+        tasks["agent_invocations"] = [
+            {
+                "dispatch_state": "accepted",
+                "agent_state": "running",
+                "agent_thread_id": "child-thread",
+                "agent_turn_id": "child-turn",
+                "execution_id": run_id,
+                "workflow_id": _WORKFLOW_ID,
+                "node_pointer": "nodes.first",
+                "invocation_id": "invocation-1",
+                "iteration_vector": [],
+            }
+        ]
+
+    class CombinedSnapshotService:
+        def __init__(self) -> None:
+            self.snapshot_reads = 0
+
+        async def get_workflow_monitoring_snapshot(
+            self, workflow_id: str
+        ) -> tuple[WorkflowSnapshot, dict[str, Any]]:
+            assert workflow_id == _WORKFLOW_ID
+            self.snapshot_reads += 1
+            return snapshot, tasks
+
+    service = CombinedSnapshotService()
+    full = await build_workflow_status(service, _WORKFLOW_ID)
+    projected = workflow_status_to_codex(full)
+
+    assert service.snapshot_reads == 1
+    assert full["lifecycle_status"] == "timed_out"
+    assert full["status"] == "failed"
+    assert full["needs_attention"] is True
+    assert full["latest_agent_message"] == "Workflow timed out."
+    assert full["terminal_verified"] is expected_verified
+    assert full["terminal_evidence_source"] == (
+        "persisted_workflow_run" if expected_verified else None
+    )
+    assert projected["terminal_verified"] is expected_verified
+    assert projected["last_turn"]["reason"] == "timed_out"
+
+
+@pytest.mark.asyncio
+async def test_timed_out_workflow_list_full_status_status_and_wait_are_consistent(tmp_path) -> None:
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    snapshot = replace(
+        _snapshot(_WORKFLOW_ID, "timed_out"),
+        run_id=run_id,
+        worker_state="failed",
+        terminal=True,
+        business_status="BLOCKED",
+        jobs=(WorkflowJobSnapshot("job-terminal", "nodes.first", "FAILED", "thread", "turn"),),
+        _terminal_evidence_identity=(_WORKFLOW_ID, run_id),
+    )
+    service = FakeWorkflowService((snapshot,))
+    app = create_app(_config(tmp_path, ("read",)), runtime_factory=lambda _: FakeRuntime(service))
+    thread_id = "codexbridge-workflow-run:v1:" + _WORKFLOW_ID
+    turn_id = "codexbridge-workflow-turn:v1:" + run_id
+
+    async with _mcp_client(app) as client:
+        listing = await client.call_tool("workflow_runs_list", {"limit": 50})
+        full = await client.call_tool("workflow_run_status", {"workflow_id": _WORKFLOW_ID})
+        status = await client.call_tool(
+            "codex_status", {"thread_id": thread_id, "turn_id": turn_id}
+        )
+        waited = await client.call_tool(
+            "codex_wait",
+            {"thread_id": thread_id, "turn_id": turn_id, "timeout_seconds": 0},
+        )
+
+    listed = next(
+        item
+        for item in listing.structured_content["workflows"]
+        if item["workflow_id"] == _WORKFLOW_ID
+    )
+    assert listed["status"] == "timed_out"
+    assert full.structured_content["lifecycle_status"] == "timed_out"
+    assert full.structured_content["status"] == "failed"
+    assert full.structured_content["needs_attention"] is True
+    assert full.structured_content["latest_agent_message"] == "Workflow timed out."
+    assert full.structured_content["terminal_verified"] is True
+    for observation in (status.structured_content, waited.structured_content):
+        assert observation["state"] == "failed"
+        assert observation["current_execution"]["status"] == "timed_out"
+        assert observation["last_turn"]["reason"] == "timed_out"
+        assert observation["needs_attention"] is True
+        assert observation["latest_agent_message"] == "Workflow timed out."
+        assert observation["terminal_verified"] is True
+        assert observation["terminal_evidence_source"] == "persisted_workflow_run"
 
 
 @pytest.mark.asyncio

@@ -98,6 +98,7 @@ async def build_workflow_lifecycle_status(
             "failed_to_start",
             "needs_reconciliation",
             "unknown",
+            "timed_out",
         }
         or business_status in _BUSINESS_FAILURES
     )
@@ -253,6 +254,7 @@ async def build_workflow_status(
             "failed_to_start",
             "needs_reconciliation",
             "unknown",
+            "timed_out",
         }
         or (business_status in _BUSINESS_FAILURES)
         or uncertain_agents
@@ -260,6 +262,18 @@ async def build_workflow_status(
     )
     observed_at = _utc_now()
     elapsed_at = current.updated_at if current.terminal else observed_at
+    evidence_identity = getattr(current, "_terminal_evidence_identity", None)
+    terminal_evidence = _terminal_evidence_fields(
+        workflow_id=current.workflow_id,
+        run_id=current.run_id,
+        lifecycle=current.status,
+        terminal=current.terminal and not terminal_active_evidence,
+        thread_id=workflow_thread_id(current.workflow_id),
+        turn_id=workflow_turn_id(current.run_id),
+        evidence_identity=evidence_identity,
+        evidence_source=(_TERMINAL_EVIDENCE_SOURCE if evidence_identity is not None else None),
+        jobs=current.jobs,
+    )
     active_node_count: int | None = len(active_nodes)
     node_record_truncated = (
         isinstance(node_record_counts, Mapping)
@@ -299,6 +313,7 @@ async def build_workflow_status(
         "coverage": coverage,
         "coverage_reason": coverage_reason,
         "needs_attention": needs_attention,
+        **terminal_evidence,
     }
     return result
 
@@ -309,7 +324,9 @@ def workflow_status_to_codex(status: Mapping[str, Any]) -> dict[str, Any]:
     state = str(status["status"])
     lifecycle = str(status["lifecycle_status"])
     reason = None
-    if status.get("business_status") in _BUSINESS_FAILURES:
+    if lifecycle == "timed_out":
+        reason = "timed_out"
+    elif status.get("business_status") in _BUSINESS_FAILURES:
         reason = "business_status_" + str(status["business_status"]).lower()
     elif lifecycle == "needs_reconciliation":
         reason = "needs_reconciliation"
@@ -398,7 +415,8 @@ def workflow_thread_summary(snapshot: WorkflowSnapshot) -> dict[str, Any]:
     job_states = [_safe_code(item.state) or "unknown" for item in snapshot.jobs]
     uncertain_jobs = any(item in {"unknown", "maybe_sent"} for item in job_states)
     needs_attention = (
-        snapshot.status in {"failed", "failed_to_start", "needs_reconciliation", "unknown"}
+        snapshot.status
+        in {"failed", "failed_to_start", "needs_reconciliation", "unknown", "timed_out"}
         or business_status in _BUSINESS_FAILURES
         or uncertain_jobs
     )
@@ -416,7 +434,9 @@ def workflow_thread_summary(snapshot: WorkflowSnapshot) -> dict[str, Any]:
         jobs=snapshot.jobs,
     )
     reason = (
-        "business_status_" + business_status.lower()
+        "timed_out"
+        if snapshot.status == "timed_out"
+        else "business_status_" + business_status.lower()
         if business_status in _BUSINESS_FAILURES
         else snapshot.status
         if snapshot.status in {"failed", "failed_to_start", "needs_reconciliation", "unknown"}
@@ -916,6 +936,8 @@ def default_workflow_terminal_message(
 def _codex_state(lifecycle: str, business_status: str | None) -> str:
     if lifecycle in {"queued", "starting", "running"}:
         return "in_progress"
+    if lifecycle == "timed_out":
+        return "failed"
     if lifecycle == "succeeded":
         return "failed" if business_status in _BUSINESS_FAILURES else "completed"
     if lifecycle in {"failed", "failed_to_start"}:
