@@ -72,6 +72,78 @@ def test_add_node_is_one_undoable_source_preserving_edit() -> None:
     dialog.force_close()
 
 
+def test_root_exit_terminal_message_editor_applies_discards_and_removes_setting() -> None:
+    _app()
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "# preserve this comment\n"
+        "do:\n  - sample: {set: {value: 1}}\n"
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    exit_pointer = "@scope:/do:exit"
+    assert exit_pointer in widget.node_items
+    assert widget.select_node(exit_pointer)
+    assert widget._selected_pointer == exit_pointer
+    assert widget.terminal_message_panel.isVisible()
+    assert dialog.yaml_editor.toPlainText() == source
+    widget.set_read_only(True)
+    assert widget.terminal_message_template_editor.isReadOnly()
+    assert not widget.apply_terminal_message_button.isEnabled()
+    widget.set_read_only(False)
+    widget.mark_source_stale()
+    assert widget.terminal_message_template_editor.isReadOnly()
+    assert not widget.apply_terminal_message_button.isEnabled()
+    assert widget.set_source(source)
+    widget.set_read_only(False)
+    assert widget.select_node(exit_pointer)
+
+    widget.terminal_message_template_editor.setPlainText("Reviewed {{status}}")
+    widget.terminal_message_bindings_editor.setPlainText(
+        'status:\n  from: "${ $business_status }"\n  format: text\n'
+    )
+    assert widget.has_unapplied_property_fragment
+    assert not widget.select_node("/do/0/sample")
+    assert widget._selected_pointer == exit_pointer
+    assert widget.terminal_message_template_editor.toPlainText() == "Reviewed {{status}}"
+    assert dialog.yaml_editor.toPlainText() == source
+    widget.apply_terminal_message_button.click()
+    applied = dialog.yaml_editor.toPlainText()
+    assert applied != source
+    assert "# preserve this comment" in applied
+    assert "codexbridge-terminal-message" in applied
+    assert "@scope:/do:exit" == widget._selected_pointer
+
+    widget.terminal_message_template_editor.setPlainText("Unapplied replacement")
+    assert widget.has_unapplied_property_fragment
+    widget.discard_terminal_message_button.click()
+    assert not widget.has_unapplied_property_fragment
+    assert widget.terminal_message_template_editor.toPlainText() == "Reviewed {{status}}"
+    assert widget.select_node("/do/0/sample")
+    assert widget._selected_pointer == "/do/0/sample"
+    assert widget.select_node(exit_pointer)
+
+    widget.remove_terminal_message_button.click()
+    removed = dialog.yaml_editor.toPlainText()
+    assert "codexbridge-terminal-message" not in removed
+    assert "# preserve this comment" in removed
+
+    nested_source = source.replace(
+        "  - sample: {set: {value: 1}}",
+        "  - group:\n      do:\n        - sample: {set: {value: 1}}",
+    )
+    dialog.force_close()
+    nested_dialog = _load_editable_graph(nested_source)
+    nested_widget = nested_dialog.graph_widget
+    assert nested_widget.select_node("/do/0/group")
+    nested_widget.open_child_scope_button.click()
+    assert nested_widget.current_scope_pointer == "/do/0/group/do"
+    assert "@scope:/do/0/group/do:exit" not in nested_widget.node_items
+    assert not nested_widget.select_node("@scope:/do/0/group/do:exit")
+    nested_dialog.force_close()
+
+
 def test_graph_node_label_is_retained_and_readable_in_light_and_dark_themes() -> None:
     app = _app()
     prior_palette = app.palette()

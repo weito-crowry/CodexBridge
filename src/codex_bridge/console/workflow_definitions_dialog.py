@@ -37,6 +37,7 @@ from .workflow_definition_graph_edit import (
     move_graph_task,
     rename_graph_task,
     set_graph_continuation,
+    set_graph_terminal_message,
     set_switch_case_target,
 )
 from .workflow_definition_graph_model import apply_node_property_fragment
@@ -941,12 +942,17 @@ class WorkflowDefinitionEditorWidget(QWidget):
     ) -> None:
         model = self.graph_widget.model
         current_source = self.yaml_editor.toPlainText()
+        terminal_edit_with_draft = (
+            action == "set_terminal_message"
+            and self.graph_widget._terminal_message_dirty
+            and not self.graph_widget._property_fragment_dirty
+        )
         if (
             model is None
             or not isinstance(raw_payload, Mapping)
             or model.source_yaml != expected_source
             or current_source != expected_source
-            or self.graph_widget.has_unapplied_property_fragment
+            or (self.graph_widget.has_unapplied_property_fragment and not terminal_edit_with_draft)
             or self._selected_revision_read_only
             or self.mutation_locked
             or self._definition_busy
@@ -1057,6 +1063,16 @@ class WorkflowDefinitionEditorWidget(QWidget):
                 target,
                 current_source=current_source,
             )
+        elif action == "set_terminal_message":
+            settings = payload.get("settings")
+            if settings is not None and not isinstance(settings, Mapping):
+                self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
+                return
+            result = set_graph_terminal_message(
+                model,
+                dict(settings) if isinstance(settings, Mapping) else None,
+                current_source=current_source,
+            )
         else:
             self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
             return
@@ -1066,8 +1082,12 @@ class WorkflowDefinitionEditorWidget(QWidget):
             )
             return
         if result.source == current_source:
+            if action == "set_terminal_message":
+                self.graph_widget.clear_unapplied_terminal_message()
             self.graph_widget.status_label.setText(tr("Graph edit made no changes"))
             return
+        if action == "set_terminal_message":
+            self.graph_widget.clear_unapplied_terminal_message()
         self._apply_source_candidate(current_source, result.source, result.selected_pointer)
 
     def _apply_source_candidate(

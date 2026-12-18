@@ -11,7 +11,7 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
@@ -41,6 +41,7 @@ from .interpreter import (
     compute_codex_job_request,
     compute_mock_job_request,
     compute_task_action,
+    evaluate_jq_single_result,
     parse_workflow_text,
     validate_workflow,
 )
@@ -98,6 +99,98 @@ def canonical_json(value: Any) -> str:
 
 def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _persist_success_terminal_message(
+    run_directory: Path,
+    manifest: dict[str, Any],
+    definition: dict[str, Any],
+    normalized_input: dict[str, Any],
+    result: dict[str, Any],
+) -> bool:
+    """Persist the fixed-revision root message once without affecting run success."""
+    lock_directory: Path | None = None
+    try:
+        from .monitoring import _business_status, default_workflow_terminal_message
+        from .terminal_message import (
+            TERMINAL_MESSAGE_SIDECAR_FILENAME,
+            TerminalMessageError,
+            build_terminal_message_sidecar,
+            render_terminal_message,
+            terminal_message_context,
+            terminal_message_settings_from_definition,
+            write_terminal_message_sidecar,
+        )
+
+        destination = run_directory / TERMINAL_MESSAGE_SIDECAR_FILENAME
+        if destination.exists() or destination.is_symlink():
+            return False
+        candidate_lock_directory = run_directory / ".terminal-message-rendering"
+        candidate_lock_directory.mkdir()
+        lock_directory = candidate_lock_directory
+        if destination.exists() or destination.is_symlink():
+            return False
+        workflow_id = manifest.get("workflow_id")
+        manifest_run_id = manifest.get("run_id")
+        run_id = run_directory.name if manifest_run_id is None else manifest_run_id
+        definition_revision = manifest.get("definition_revision")
+        definition_digest = manifest.get("definition_sha256") or manifest.get("source_sha256")
+        input_digest = manifest.get("input_sha256") or manifest.get("normalized_input_sha256")
+        identity = {
+            "workflow_id": workflow_id,
+            "run_id": run_id,
+            "definition_revision": definition_revision,
+            "definition_digest": definition_digest,
+            "input_digest": input_digest,
+        }
+        if type(workflow_id) is not str or type(run_id) is not str or run_id != run_directory.name:
+            return False
+        business_status = _business_status(result)
+        settings = terminal_message_settings_from_definition(definition)
+        reason_code: str | None = None
+        if settings is None:
+            message = default_workflow_terminal_message("succeeded", business_status)
+        else:
+            context = terminal_message_context(
+                normalized_input=normalized_input,
+                result=result,
+                business_status=business_status,
+                workflow_id=workflow_id,
+                run_id=run_id,
+            )
+
+            def evaluate(expression: str, values: Mapping[str, Any]) -> Any:
+                return evaluate_jq_single_result(
+                    expression,
+                    values["input"],
+                    dict(values),
+                    strict_error_boundary=True,
+                )
+
+            try:
+                message = render_terminal_message(
+                    definition["document"]["metadata"]["codexbridge-terminal-message"],
+                    context,
+                    evaluate,
+                )
+            except TerminalMessageError as error:
+                reason_code = error.code
+                message = default_workflow_terminal_message(
+                    "succeeded",
+                    business_status,
+                    evaluation_reason=reason_code,
+                )
+        payload = build_terminal_message_sidecar(identity, message, reason_code=reason_code)
+        return write_terminal_message_sidecar(run_directory, payload)
+    except Exception:
+        # This optional projection must never change the already verified Workflow result.
+        return False
+    finally:
+        if lock_directory is not None:
+            try:
+                lock_directory.rmdir()
+            except OSError:
+                pass
 
 
 def sha256_json(value: Any) -> str:
@@ -1494,6 +1587,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     strict_execution_mode = args.strict_runtime_mode
     manifest: dict[str, Any]
     definition_text: str
+    root_definition: dict[str, Any]
     input_data: Any
     if args.d6_runtime:
         if strict_execution_mode is not None:
@@ -1505,6 +1599,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             _verify_d6_worker_runtime(args, run_dir)
         )
         manifest = d6_reserved.context.manifest.to_dict()
+        root_revision = d6_reserved.snapshot.revision(
+            d6_reserved.context.manifest.definition_id,
+            d6_reserved.context.manifest.definition_revision,
+        )
+        root_definition = root_revision.definition
         if _snapshot_uses_git(d6_reserved.snapshot):
             d6_git_allowed_roots = list(args.allowed_root)
         definition_text = ""
@@ -1516,7 +1615,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         verified_manifest = strict_adapter._verified_manifest
         if verified_manifest is None:
             raise OwsError("strict workflow request binding is invalid")
+        verified_definition = strict_adapter.pinned_definition
+        if type(verified_definition) is not dict:
+            raise OwsError("strict workflow definition snapshot is invalid")
         manifest = verified_manifest.to_dict()
+        root_definition = verified_definition
         definition_text = ""
         input_data = strict_adapter.normalized_input()
     else:
@@ -1526,6 +1629,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if manifest.get("run_format_version") == 2:
             raise OwsError("strict workflow runtime is not supported")
+        root_definition = parse_workflow_text(definition_text)
     worker_startup_stage(WorkerStartupStage.MAIN_STARTUP_SHUTDOWN_PATH_VALIDATION)
     startup_override = args.startup_file.resolve() if args.startup_file is not None else None
     if startup_override is not None:
@@ -1827,6 +1931,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         status=terminal_status,
                         reason_code=failure_reason,
                     )
+                if terminal["status"] == "succeeded":
+                    _persist_success_terminal_message(
+                        run_dir,
+                        manifest,
+                        root_definition,
+                        input_data,
+                        terminal["result"],
+                    )
                 _write_d6_terminal(run_dir, terminal)
                 append_lifecycle_event(
                     run_dir,
@@ -1896,6 +2008,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         status=terminal_status,
                         reason_code=failure_reason,
                     )
+                if terminal["status"] == "succeeded":
+                    _persist_success_terminal_message(
+                        run_dir,
+                        manifest,
+                        root_definition,
+                        input_data,
+                        terminal["result"],
+                    )
                 _write_strict_terminal(run_dir, terminal)
                 append_lifecycle_event(
                     run_dir,
@@ -1928,6 +2048,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise
 
         stage = "result_persist"
+        _persist_success_terminal_message(
+            run_dir,
+            manifest,
+            root_definition,
+            input_data,
+            result,
+        )
         _write_json(
             run_dir / "result.json",
             {

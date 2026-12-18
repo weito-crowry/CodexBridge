@@ -27,6 +27,8 @@ _SAFE_MESSAGES = {
     "text_binding_type": "Text prompt bindings must evaluate to strings.",
     "json_binding_type": "JSON prompt binding is not a JSON value.",
     "empty_prompt": "Rendered prompt must not be empty or whitespace only.",
+    "binding_too_large": "Prompt binding value exceeds the configured size limit.",
+    "rendered_too_large": "Rendered prompt exceeds the configured size limit.",
 }
 
 
@@ -146,6 +148,9 @@ def render_prompt_template(
     prompt: str,
     bindings: object,
     evaluate_single_result: Callable[[str], Any],
+    *,
+    max_binding_bytes: int | None = None,
+    max_rendered_bytes: int | None = None,
 ) -> str:
     """Render with one typed result per binding using an injected jq evaluator."""
     if not callable(evaluate_single_result):
@@ -177,6 +182,8 @@ def render_prompt_template(
                     evaluated[segment.name] = canonical_json(value)
                 except Exception:
                     raise AgentPromptError("json_binding_type", binding_name=segment.name) from None
+            if max_binding_bytes is not None:
+                _require_utf8_limit(evaluated[segment.name], max_binding_bytes, "binding_too_large")
         rendered.append(evaluated[segment.name])
 
     result = "".join(rendered)
@@ -184,9 +191,20 @@ def render_prompt_template(
         result.encode("utf-8", errors="strict")
     except UnicodeEncodeError:
         raise AgentPromptError("invalid_unicode") from None
+    if max_rendered_bytes is not None:
+        _require_utf8_limit(result, max_rendered_bytes, "rendered_too_large")
     if not result.strip():
         raise AgentPromptError("empty_prompt")
     return result
+
+
+def _require_utf8_limit(value: str, limit: int, error_code: str) -> None:
+    try:
+        size = len(value.encode("utf-8", errors="strict"))
+    except UnicodeEncodeError:
+        raise AgentPromptError("invalid_unicode") from None
+    if size > limit:
+        raise AgentPromptError(error_code)
 
 
 def collect_agent_operation_expressions(operation: object) -> tuple[str, ...]:

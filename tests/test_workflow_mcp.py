@@ -587,7 +587,9 @@ async def test_cpp_observation_verifies_persisted_terminal_after_service_recreat
         assert observation["current_execution"]["status"] == "succeeded"
         assert observation["current_execution"]["business_status"] == business_status
         assert observation["needs_attention"] is (business_status == "BLOCKED")
-    assert status.structured_content["latest_agent_message"] == ""
+    expected_message = f"Workflow completed with business status {business_status}."
+    assert status.structured_content["latest_agent_message"] == expected_message
+    assert waited.structured_content["latest_agent_message"] == expected_message
     expected_state = "failed" if business_status == "BLOCKED" else "completed"
     assert status.structured_content["state"] == expected_state
     assert waited.structured_content["state"] == expected_state
@@ -619,6 +621,50 @@ async def test_cpp_observation_verifies_persisted_terminal_after_service_recreat
         snapshot=active_job_snapshot,
     )
     assert workflow_status_to_codex(active_job_status)["terminal_verified"] is False
+
+
+@pytest.mark.asyncio
+async def test_workflow_status_wait_and_result_keep_terminal_message_contract(tmp_path) -> None:
+    message = "Reviewed PR: READY_FOR_REVIEW"
+    snapshot = replace(
+        _snapshot(_WORKFLOW_ID, "succeeded"),
+        worker_state="succeeded",
+        business_status="READY_FOR_REVIEW",
+        terminal_message=message,
+    )
+    result_value = {
+        "workflow_id": _WORKFLOW_ID,
+        "run_id": snapshot.run_id,
+        "result": {"business_status": "READY_FOR_REVIEW", "summary": "reviewed"},
+    }
+    service = FakeWorkflowService((snapshot,), {_WORKFLOW_ID: result_value})
+    runtime = FakeRuntime(service)
+    app = create_app(_config(tmp_path, ("read",)), runtime_factory=lambda _: runtime)
+
+    async with _mcp_client(app) as client:
+        status = await client.call_tool("workflow_run_status", {"workflow_id": _WORKFLOW_ID})
+        codex_status = await client.call_tool(
+            "codex_status",
+            {"thread_id": status.structured_content["thread_id"]},
+        )
+        codex_wait = await client.call_tool(
+            "codex_wait",
+            {
+                "thread_id": status.structured_content["thread_id"],
+                "turn_id": status.structured_content["turn_id"],
+                "timeout_seconds": 0,
+            },
+        )
+        workflow_result = await client.call_tool(
+            "workflow_run_result", {"workflow_id": _WORKFLOW_ID}
+        )
+
+    assert status.structured_content["latest_agent_message"] == message
+    assert codex_status.structured_content["latest_agent_message"] == message
+    assert codex_wait.structured_content["latest_agent_message"] == message
+    assert codex_status.structured_content["last_turn"]["evidence"] == "persisted"
+    assert codex_wait.structured_content["last_turn"]["evidence"] == "persisted"
+    assert workflow_result.structured_content == result_value
 
 
 @pytest.mark.asyncio

@@ -29,6 +29,10 @@ from .strict_variable_logic import (
     calculate_variable_candidate,
 )
 from .task_tree import TaskTreeClassificationError, classify_task_tree
+from .terminal_message import (
+    TerminalMessageError,
+    terminal_message_settings_from_definition,
+)
 from .workflow_compile_cache import (
     compile_static_jq_expression,
     strict_json_value_cache_key,
@@ -249,6 +253,11 @@ def _validate_workflow(
     strict_contract: CompiledContract | None = None,
     _allow_d6_calls: bool,
 ) -> None:
+    try:
+        terminal_message_settings_from_definition(definition)
+    except TerminalMessageError as error:
+        raise OwsError(f"Workflow terminal message is invalid ({error.code})") from None
+
     if strict_contract is not None and type(definition) is dict:
         from .structured_loops import (
             StructuredLoopError,

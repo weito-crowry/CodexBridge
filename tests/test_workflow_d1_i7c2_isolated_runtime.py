@@ -726,6 +726,10 @@ async def test_opted_in_service_runs_reserved_v2_replays_and_worker_recovers(
             await asyncio.sleep(0.05)
         assert current.status == "succeeded"
         assert current.worker_state == "completed"
+        terminal_message_path = state_root / started.run_id / "terminal-message.json"
+        terminal_message_payload = json.loads(terminal_message_path.read_text(encoding="utf-8"))
+        assert terminal_message_payload["message"] == "Workflow completed."
+        assert current.terminal_message == terminal_message_payload["message"]
         tasks = await service.get_workflow_tasks(started.workflow_id)
         events = await service.get_workflow_task_events(started.workflow_id, after_id=7, limit=10)
         assert tasks["coverage"] == "partial"
@@ -752,6 +756,7 @@ async def test_opted_in_service_runs_reserved_v2_replays_and_worker_recovers(
         assert replayed.run_id == started.run_id
         assert replayed.workflow_id == started.workflow_id
         assert replayed.status == "succeeded"
+        assert replayed.terminal_message == current.terminal_message
         with pytest.raises(WorkflowRequestConflict):
             await service.start_saved_workflow(**{**arguments, "input_data": {"value": 2}})
         definitions.update(
@@ -786,6 +791,9 @@ async def test_opted_in_service_runs_reserved_v2_replays_and_worker_recovers(
         assert json.loads((run_dir / "strict-terminal.json").read_text())["status"] == "succeeded"
     finally:
         await recovery_manager.shutdown()
+    recovered_snapshot = await service.get_workflow(started.workflow_id)
+    assert recovered_snapshot.terminal_message == terminal_message_payload["message"]
+    assert json.loads((run_dir / "terminal-message.json").read_text()) == terminal_message_payload
 
 
 def test_strict_publication_windows_remain_pending_until_entry_completes(

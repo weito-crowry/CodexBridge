@@ -375,7 +375,7 @@ async def test_old_verified_monitor_snapshots_lazily_backfill_child_origins_and_
     monkeypatch.setattr(
         workflow_service_module,
         "_snapshot_from_inspection",
-        lambda row, _inspection: snapshots[row.workflow_id],
+        lambda row, _inspection, **_kwargs: snapshots[row.workflow_id],
     )
     monkeypatch.setattr(
         task_projection_module,
