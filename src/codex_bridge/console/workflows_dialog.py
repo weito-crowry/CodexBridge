@@ -35,20 +35,9 @@ from .i18n import tr
 from .workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from .workflow_graph_widget import WorkflowExecutionGraphWidget
 from .workflow_messages import workflow_error_message
+from .workflow_status_presentation import workflow_run_status_presentation
 
 _MAX_WORKFLOW_YAML_BYTES = 64 * 1024
-_KNOWN_WORKFLOW_STATUSES = frozenset(
-    {
-        "queued",
-        "starting",
-        "running",
-        "succeeded",
-        "failed",
-        "failed_to_start",
-        "needs_reconciliation",
-        "unknown",
-    }
-)
 _KNOWN_WORKER_STATES = frozenset({"unknown", "not_started", "running", "completed", "failed"})
 _SAFE_STATE = re.compile(r"^[a-zA-Z0-9_.-]{1,48}$")
 _KNOWN_CODEX_JOB_STATES = frozenset(
@@ -68,19 +57,17 @@ _AUTH_HEADER = re.compile(r"(?i)\bauthorization\s*:\s*[^\r\n,]+")
 _SECRET_ASSIGNMENT = re.compile(r"(?i)\b(?:token|api[_-]?key|password|secret)\s*[:=]\s*\S+")
 
 
-def workflow_status_label(status: object) -> str:
-    key = status if isinstance(status, str) and status in _KNOWN_WORKFLOW_STATUSES else "unknown"
-    labels = {
-        "queued": "Workflow status: queued",
-        "starting": "Workflow status: starting",
-        "running": "Workflow status: running",
-        "succeeded": "Workflow status: succeeded",
-        "failed": "Workflow status: failed",
-        "failed_to_start": "Workflow status: failed to start",
-        "needs_reconciliation": "Workflow status: needs reconciliation",
-        "unknown": "Workflow status: unknown",
-    }
-    return tr(labels[key])
+def workflow_status_label(
+    status: object,
+    business_status: object = None,
+    *,
+    verified: bool = True,
+) -> str:
+    return workflow_run_status_presentation(
+        status,
+        business_status,
+        verified=verified,
+    ).label
 
 
 def _display_identifier(value: object) -> str:
@@ -111,9 +98,11 @@ def _format_workflow_row(row: Mapping[str, object]) -> tuple[str, str] | None:
         "{p0} · {p1} · started {p2} · updated {p3}",
         p0=short_id,
         p1=(
-            tr("Status not verified")
-            if row.get("status_verified") is False
-            else workflow_status_label(row.get("status"))
+            workflow_status_label(
+                row.get("status"),
+                row.get("business_status"),
+                verified=row.get("status_verified") is not False,
+            )
         ),
         p2=_display_identifier(row.get("created_at")),
         p3=_display_identifier(row.get("updated_at")),
@@ -535,7 +524,7 @@ class WorkflowManagementDialog(QDialog):
         status = detail.get("status")
         values = {
             "workflow_id": _display_identifier(detail.get("workflow_id")),
-            "status": workflow_status_label(status),
+            "status": workflow_status_label(status, detail.get("business_status")),
             "created_at": _display_identifier(detail.get("created_at")),
             "updated_at": _display_identifier(detail.get("updated_at")),
             "job_id": _display_identifier(detail.get("job_id")),
