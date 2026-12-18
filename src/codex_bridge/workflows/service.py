@@ -2217,6 +2217,99 @@ class WorkflowService:
         except (OSError, sqlite3.Error, ValueError):
             raise WorkflowServiceUnavailable("workflow monitor is unavailable") from None
 
+    def cached_workflow_child_turns(self) -> tuple[tuple[str, str, str, str, str, str], ...]:
+        """Return exact child turn identities from already verified, unexpired projections."""
+        now = time.monotonic()
+        candidates: list[tuple[str, str, str, str, str, str]] = []
+        valid_job_states = {"ACCEPTED", "RUNNING", "SUCCEEDED", "FAILED"}
+        for cache_workflow_id, cached in self._workflow_monitoring_cache.items():
+            snapshot = cached.snapshot
+            workflow_id = snapshot.workflow_id
+            run_id = snapshot.run_id
+            if (
+                now >= cached.expires_at
+                or cache_workflow_id != workflow_id
+                or cached.run_id != run_id
+                or type(workflow_id) is not str
+                or not workflow_id
+                or type(run_id) is not str
+                or not run_id
+            ):
+                continue
+            for job in snapshot.jobs:
+                if job.state not in valid_job_states:
+                    continue
+                job_thread_id = job.thread_id
+                job_turn_id = job.turn_id
+                job_id = job.job_id
+                if (
+                    type(job_thread_id) is not str
+                    or not job_thread_id
+                    or type(job_turn_id) is not str
+                    or not job_turn_id
+                    or type(job_id) is not str
+                    or not job_id
+                ):
+                    continue
+                candidates.append(
+                    (job_thread_id, job_turn_id, workflow_id, run_id, "codex_job", job_id)
+                )
+
+            records = cached.tasks.get("agent_invocations")
+            record_counts = cached.tasks.get("record_counts")
+            agent_counts = (
+                record_counts.get("agent_invocations")
+                if isinstance(record_counts, Mapping)
+                else None
+            )
+            if (
+                not isinstance(records, list)
+                or not isinstance(agent_counts, Mapping)
+                or agent_counts.get("truncated") is not False
+            ):
+                continue
+            for record in records:
+                if not isinstance(record, Mapping):
+                    continue
+                operation = record.get("operation")
+                dispatch_state = record.get("dispatch_state")
+                if (
+                    type(operation) is not str
+                    or operation.casefold() != "invoke"
+                    or type(dispatch_state) is not str
+                    or dispatch_state.casefold() != "accepted"
+                ):
+                    continue
+                agent_thread_id = record.get("agent_thread_id")
+                agent_turn_id = record.get("agent_turn_id")
+                parent_workflow_id = record.get("workflow_id")
+                parent_run_id = record.get("execution_id")
+                invocation_id = record.get("invocation_id")
+                if (
+                    type(agent_thread_id) is not str
+                    or not agent_thread_id
+                    or type(agent_turn_id) is not str
+                    or not agent_turn_id
+                    or type(parent_workflow_id) is not str
+                    or not parent_workflow_id
+                    or type(parent_run_id) is not str
+                    or not parent_run_id
+                    or type(invocation_id) is not str
+                    or not invocation_id
+                ):
+                    continue
+                candidates.append(
+                    (
+                        agent_thread_id,
+                        agent_turn_id,
+                        parent_workflow_id,
+                        parent_run_id,
+                        "agent_invocation",
+                        invocation_id,
+                    )
+                )
+        return tuple(candidates)
+
     async def get_workflow_task_events(
         self,
         workflow_id: str,
