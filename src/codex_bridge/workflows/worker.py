@@ -801,17 +801,33 @@ def _run_durable_codex_job(
     request_key = started.get("request_key")
     request_digest = started.get("request_digest")
     request_sha256 = sha256_json(request)
+    expected_request_key = CodexJobAdapter.make_request_key(workflow_id, identity)
     if (
         not isinstance(job_id, str)
         or not job_id
         or not isinstance(request_key, str)
         or not request_key
+        or request_key != expected_request_key
         or not isinstance(request_digest, str)
         or started.get("status") == "NEEDS_RECONCILIATION"
         or start_checkpoint.get("request_sha256") != request_sha256
     ):
         raise CodexJobReconciliationRequiredError(
             f"NEEDS_RECONCILIATION: invalid codex-job start checkpoint for {identity}"
+        )
+
+    thread_id = started.get("thread_id")
+    turn_id = started.get("turn_id")
+    if (
+        started.get("state") in {"ACCEPTED", "RUNNING", "SUCCEEDED", "FAILED"}
+        and CodexJobAdapter._valid_id(thread_id)
+        and CodexJobAdapter._valid_id(turn_id)
+    ):
+        from .workflow_child_origins import try_record_verified_workflow_child_origin
+
+        try_record_verified_workflow_child_origin(
+            run_dir.parent,
+            (thread_id, turn_id, workflow_id, run_dir.name, "codex_job", job_id),
         )
 
     for poll_index in range(max_polls):

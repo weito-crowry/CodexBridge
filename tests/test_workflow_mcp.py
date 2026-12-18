@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -20,6 +21,7 @@ from codex_bridge.ui_api import create_ui_app
 from codex_bridge.workflows.monitoring import (
     build_workflow_lifecycle_status,
     workflow_status_to_codex,
+    workflow_thread_summary,
 )
 from codex_bridge.workflows.service import (
     WorkflowJobSnapshot,
@@ -323,6 +325,7 @@ async def test_native_workflow_calls_use_shared_service_and_existing_public_shap
         "workflow_id",
         "run_id",
         "status",
+        "business_status",
         "created_at",
         "updated_at",
         "worker_state",
@@ -330,6 +333,7 @@ async def test_native_workflow_calls_use_shared_service_and_existing_public_shap
         "job_id",
         "thread_id",
     }
+    assert one.structured_content["business_status"] is None
     assert two.structured_content["max_live_codex_jobs"] == 2
     assert two.structured_content["jobs"] == [
         {
@@ -361,6 +365,12 @@ async def test_native_workflow_calls_use_shared_service_and_existing_public_shap
         if thread["id"] == monitored.structured_content["thread_id"]
     )
     assert root_thread["active_agents"] == []
+    assert root_thread["terminal_verified"] is False
+    assert root_thread["terminal_evidence_source"] is None
+    assert root_thread["current_execution"]["terminal_verified"] is False
+    assert root_thread["current_execution"]["terminal_evidence_source"] is None
+    assert root_thread["last_turn"]["terminal_verified"] is False
+    assert root_thread["last_turn"]["terminal_evidence_source"] is None
     multi_root_thread = next(
         thread
         for thread in listed_running.structured_content["threads"]
@@ -378,9 +388,17 @@ async def test_native_workflow_calls_use_shared_service_and_existing_public_shap
         == monitored.structured_content["turn_id"]
     )
     assert codex_status.structured_content["last_turn"]["evidence"] == "live"
+    assert codex_status.structured_content["terminal_verified"] is False
+    assert codex_status.structured_content["terminal_evidence_source"] is None
+    assert codex_status.structured_content["current_execution"]["terminal_verified"] is False
+    assert codex_status.structured_content["current_execution"]["terminal_evidence_source"] is None
+    assert codex_status.structured_content["last_turn"]["terminal_verified"] is False
+    assert codex_status.structured_content["last_turn"]["terminal_evidence_source"] is None
     assert codex_status.structured_content["needs_attention"] is False
     assert "workflow_run" not in codex_status.structured_content
     assert codex_wait.structured_content["current_execution"]["status"] == "running"
+    assert codex_wait.structured_content["terminal_verified"] is False
+    assert codex_wait.structured_content["terminal_evidence_source"] is None
     assert "workflow_run" not in codex_wait.structured_content
     assert "explicit private result" not in str(listing.structured_content)
     assert "prompt" not in str(listing.structured_content).casefold()
@@ -407,6 +425,7 @@ async def test_native_workflow_calls_use_shared_service_and_existing_public_shap
         ("unknown", "unknown"),
         ("needs_reconciliation", "unknown"),
         ("failed", "failed"),
+        ("failed_to_start", "failed"),
         ("succeeded", "completed"),
     ],
 )
@@ -428,12 +447,180 @@ async def test_terminal_or_uncertain_workflow_observation_is_not_cpp_live_candid
     assert current["turn_id"] == observation["turn_id"]
     assert current["observed_at"]
     assert current["needs_attention"] is (
-        lifecycle in {"unknown", "needs_reconciliation", "failed"}
+        lifecycle in {"unknown", "needs_reconciliation", "failed", "failed_to_start"}
     )
     assert observation["last_turn"]["evidence"] == "persisted"
+    assert observation["terminal_verified"] is False
+    assert observation["terminal_evidence_source"] is None
+    assert current["terminal_verified"] is False
+    assert current["terminal_evidence_source"] is None
+    assert observation["last_turn"]["terminal_verified"] is False
+    assert observation["last_turn"]["terminal_evidence_source"] is None
     assert observation["needs_attention"] is current["needs_attention"]
     assert is_live_candidate is False
     assert "workflow_run" not in observation
+
+
+@pytest.mark.parametrize("lifecycle", ["interrupted", "timed_out"])
+def test_persisted_interrupted_workflow_terminal_is_verified(lifecycle: str) -> None:
+    snapshot = replace(
+        _snapshot(_WORKFLOW_ID),
+        status=lifecycle,
+        worker_state="failed",
+        terminal=True,
+        _terminal_evidence_identity=(
+            _WORKFLOW_ID,
+            "run-0123456789abcdef0123456789abcdef",
+        ),
+    )
+
+    thread = workflow_thread_summary(snapshot)
+
+    assert thread["terminal_verified"] is True
+    assert thread["terminal_evidence_source"] == "persisted_workflow_run"
+    assert thread["last_turn"]["evidence"] == "persisted"
+    assert thread["last_turn"]["terminal_verified"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("business_status", ["READY_FOR_REVIEW", "BLOCKED"])
+async def test_cpp_observation_verifies_persisted_terminal_after_service_recreation(
+    tmp_path, business_status: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    manager = FakeWorkerManager(tmp_path / "workflow-state", workspace)
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    accepted = await service.start_workflow(
+        client_request_id=f"issue295-persisted-{business_status.lower()}",
+        workflow_yaml=_workflow_yaml(),
+        input_data={"value": 4},
+        workspace_root=str(workspace),
+    )
+    thread_id = "codexbridge-workflow-run:v1:" + accepted.workflow_id
+    turn_id = "codexbridge-workflow-turn:v1:" + accepted.run_id
+
+    active_app = create_app(
+        _config(tmp_path, ("read",)),
+        runtime_factory=lambda _: FakeRuntime(service),
+    )
+    async with _mcp_client(active_app) as client:
+        active_listing = await client.call_tool("codex_threads", {"running_only": True})
+    active_thread = next(
+        item for item in active_listing.structured_content["threads"] if item["id"] == thread_id
+    )
+    assert active_thread["terminal_verified"] is False
+
+    run_dir = manager.start_calls[0]
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    (run_dir / "worker-entry-status.json").write_text(
+        json.dumps({"state": "completed", "exit_code": 0, "error_code": None}),
+        encoding="utf-8",
+    )
+    with sqlite3.connect(run_dir / "dbos.sqlite") as connection:
+        connection.execute(
+            "CREATE TABLE workflow_status (workflow_uuid TEXT PRIMARY KEY, status TEXT NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO workflow_status VALUES (?, 'SUCCESS')", (accepted.workflow_id,)
+        )
+    result = {
+        "workflow_id": accepted.workflow_id,
+        "run_id": accepted.run_id,
+        "status": "succeeded",
+        "result": {"business_status": business_status, "final_text": "4"},
+        "definition_sha256": manifest["definition_sha256"],
+        "input_sha256": manifest["input_sha256"],
+    }
+    (run_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
+
+    # A new service instance proves the projection reads durable run state, not a cache entry.
+    recreated = WorkflowService(
+        FakeWorkerManager(manager.state_root, workspace),
+        codex_bridge_port=18001,
+    )
+    app = create_app(
+        _config(tmp_path, ("read",)),
+        runtime_factory=lambda _: FakeRuntime(recreated),
+    )
+    async with _mcp_client(app) as client:
+        thread_view = await client.call_tool("codex_threads", {"thread_id": thread_id})
+        status = await client.call_tool(
+            "codex_status", {"thread_id": thread_id, "turn_id": turn_id}
+        )
+        waited = await client.call_tool(
+            "codex_wait",
+            {"thread_id": thread_id, "turn_id": turn_id, "timeout_seconds": 0},
+        )
+
+    thread = thread_view.structured_content["thread"]
+    assert thread["current_execution"]["terminal_verified"] is True
+    assert thread["current_execution"]["terminal_evidence_source"] == "persisted_workflow_run"
+    assert thread["last_turn"]["terminal_verified"] is True
+    assert thread["last_turn"]["terminal_evidence_source"] == "persisted_workflow_run"
+
+    terminal_snapshot, terminal_tasks = await recreated.get_workflow_monitoring_snapshot(
+        accepted.workflow_id
+    )
+    terminal_tasks["coverage"] = "partial"
+    terminal_tasks["execution_coverage"] = "partial"
+    partial_coverage_status = await build_workflow_lifecycle_status(
+        recreated,
+        accepted.workflow_id,
+        snapshot=terminal_snapshot,
+    )
+    assert terminal_tasks["coverage"] == "partial"
+    assert partial_coverage_status["terminal_verified"] is True
+    assert workflow_status_to_codex(partial_coverage_status)["terminal_verified"] is True
+
+    for observation in (status.structured_content, waited.structured_content):
+        assert observation["terminal_verified"] is True
+        assert observation["terminal_evidence_source"] == "persisted_workflow_run"
+        assert observation["current_execution"]["terminal_verified"] is True
+        assert (
+            observation["current_execution"]["terminal_evidence_source"] == "persisted_workflow_run"
+        )
+        assert observation["last_turn"]["terminal_verified"] is True
+        assert observation["last_turn"]["terminal_evidence_source"] == "persisted_workflow_run"
+        assert observation["current_execution"]["evidence"] == "persisted"
+        assert observation["last_turn"]["evidence"] == "persisted"
+        assert observation["current_execution"]["status"] == "succeeded"
+        assert observation["current_execution"]["business_status"] == business_status
+        assert observation["needs_attention"] is (business_status == "BLOCKED")
+    expected_message = f"Workflow completed with business status {business_status}."
+    assert status.structured_content["latest_agent_message"] == expected_message
+    assert waited.structured_content["latest_agent_message"] == expected_message
+    expected_state = "failed" if business_status == "BLOCKED" else "completed"
+    assert status.structured_content["state"] == expected_state
+    assert waited.structured_content["state"] == expected_state
+    assert (await recreated.get_result(accepted.workflow_id)).result == result
+
+    mismatched_run = replace(terminal_snapshot, run_id="run-" + "f" * 32)
+    mismatched_status = await build_workflow_lifecycle_status(
+        recreated,
+        accepted.workflow_id,
+        snapshot=mismatched_run,
+    )
+    assert workflow_status_to_codex(mismatched_status)["terminal_verified"] is False
+
+    stale_turn = await build_workflow_lifecycle_status(
+        recreated,
+        accepted.workflow_id,
+        snapshot=terminal_snapshot,
+    )
+    stale_turn["turn_id"] = "codexbridge-workflow-turn:v1:run-" + "f" * 32
+    assert workflow_status_to_codex(stale_turn)["terminal_verified"] is False
+
+    active_job_snapshot = replace(
+        terminal_snapshot,
+        jobs=(WorkflowJobSnapshot("job-active", "nodes.first", "RUNNING", "thread", "turn"),),
+    )
+    active_job_status = await build_workflow_lifecycle_status(
+        recreated,
+        accepted.workflow_id,
+        snapshot=active_job_snapshot,
+    )
+    assert workflow_status_to_codex(active_job_status)["terminal_verified"] is False
 
 
 @pytest.mark.asyncio

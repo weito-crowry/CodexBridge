@@ -517,11 +517,12 @@ def test_saved_i2_recipe_runs_fake_agent_and_review_in_isolated_dbos_with_replay
             fault_state["armed"] = False
             raise RuntimeError("test-only replay interruption")
 
-    def make_executor(ledger: Any, runtime_provider: Any) -> Any:
+    def make_executor(ledger: Any, runtime_provider: Any, **executor_options: Any) -> Any:
         return original_executor(
             ledger,
             runtime_provider,
             fault_injector=inject_once_after_saved_result,
+            **executor_options,
         )
 
     monkeypatch.setattr(strict_executor, "AgentInvocationExecutor", make_executor)

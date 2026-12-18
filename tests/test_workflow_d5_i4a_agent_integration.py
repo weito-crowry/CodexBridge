@@ -976,10 +976,11 @@ def test_isolated_dbos_agent_repeat_until_runs_vectors_and_recovers_without_repo
     monkeypatch.setattr(
         strict_executor,
         "AgentInvocationExecutor",
-        lambda ledger, injected_provider: original_executor(
+        lambda ledger, injected_provider, **executor_options: original_executor(
             ledger,
             injected_provider,
             fault_injector=fail_once_after_receipt,
+            **executor_options,
         ),
     )
     DBOS(config=_dbos_config(tmp_path / "dbos.sqlite"))

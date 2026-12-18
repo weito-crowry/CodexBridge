@@ -101,6 +101,9 @@ async def test_native_task_restart_marks_unfinished_work_unknown_or_interrupted(
     assert snapshot["state"] in {"interrupted", "unknown"}
     assert snapshot["last_turn"]["status"] in {"interrupted", "unknown"}
     assert snapshot["current_execution"]["evidence"] == "persisted"
+    assert "terminal_verified" not in snapshot
+    assert "terminal_evidence_source" not in snapshot
+    assert "terminal_verified" not in snapshot["current_execution"]
     assert snapshot["native_task"]["result"] is None
     release.set()
     await restarted.close()

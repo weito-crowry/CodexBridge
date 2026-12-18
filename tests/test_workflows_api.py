@@ -13,8 +13,10 @@ import pytest
 from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
 from codex_bridge.ui_api import create_ui_app
+from codex_bridge.workflows.api import _snapshot_json
 from codex_bridge.workflows.interpreter import SAFE_CODEX_JOB_PROMPT
 from codex_bridge.workflows.service import (
+    WorkflowListSummary,
     WorkflowResultSnapshot,
     WorkflowService,
     WorkflowSnapshot,
@@ -23,6 +25,36 @@ from codex_bridge.workflows.service import (
 
 _TOKEN = "phase5c-test-bearer-token"
 _PATH = "/ui-api/control/workflows"
+
+
+def test_workflow_detail_projection_includes_validated_business_status() -> None:
+    snapshot = WorkflowSnapshot(
+        workflow_id=str(uuid.uuid4()),
+        run_id=f"run-{uuid.uuid4().hex}",
+        status="succeeded",
+        created_at="created",
+        updated_at="updated",
+        worker_state="completed",
+        terminal=True,
+        business_status="BLOCKED",
+    )
+
+    assert _snapshot_json(snapshot).get("business_status") == "BLOCKED"
+
+
+def test_workflow_detail_projection_drops_unrecognized_business_status() -> None:
+    snapshot = WorkflowSnapshot(
+        workflow_id=str(uuid.uuid4()),
+        run_id=f"run-{uuid.uuid4().hex}",
+        status="succeeded",
+        created_at="created",
+        updated_at="updated",
+        worker_state="completed",
+        terminal=True,
+        business_status="INTERNAL_REASON: private provider payload",
+    )
+
+    assert _snapshot_json(snapshot).get("business_status") is None
 
 
 class FakeBridge:
@@ -359,7 +391,7 @@ async def test_monitoring_snapshot_cache_reuses_projection_until_evidence_change
     history_rows: int,
 ) -> None:
     from codex_bridge.workflows import service as service_module
-    from codex_bridge.workflows import task_projection
+    from codex_bridge.workflows import task_projection, workflow_child_origins
 
     state_root = tmp_path / "state" / "workflows"
     state_root.mkdir(parents=True)
@@ -396,6 +428,23 @@ async def test_monitoring_snapshot_cache_reuses_projection_until_evidence_change
     service = WorkflowService(manager, codex_bridge_port=18001)
     inspection_calls: list[str] = []
     projection_calls: list[str] = []
+    writer_transactions: list[str] = []
+    child_turn_id = "child-turn-first"
+
+    connect_write = workflow_child_origins._connect_write
+
+    def tracked_connect_write(database: Path) -> sqlite3.Connection:
+        connection = connect_write(database)
+        connection.set_trace_callback(
+            lambda statement: (
+                writer_transactions.append(statement)
+                if statement.strip().upper() == "BEGIN IMMEDIATE"
+                else None
+            )
+        )
+        return connection
+
+    monkeypatch.setattr(workflow_child_origins, "_connect_write", tracked_connect_write)
 
     def fake_inspect(_root, row, **_kwargs):
         inspection_calls.append(row.run_id)
@@ -416,6 +465,15 @@ async def test_monitoring_snapshot_cache_reuses_projection_until_evidence_change
             updated_at=row.updated_at,
             worker_state="running",
             terminal=False,
+            jobs=(
+                service_module.WorkflowJobSnapshot(
+                    job_id="job-monitor-cache",
+                    task_identity="do[0].child",
+                    state="SUCCEEDED",
+                    thread_id="child-thread-monitor-cache",
+                    turn_id=child_turn_id,
+                ),
+            ),
         )
 
     def fake_project(_root, row, _inspection, **_kwargs):
@@ -438,12 +496,28 @@ async def test_monitoring_snapshot_cache_reuses_projection_until_evidence_change
     evidence_database.touch()
     await service.get_workflow_monitoring_snapshot(workflow_id)
 
-    assert inspection_calls == [run_id, run_id]
-    assert projection_calls == [run_id, run_id]
+    child_turn_id = "child-turn-changed"
+    evidence_database.touch()
+    await service.get_workflow_monitoring_snapshot(workflow_id)
+
+    assert inspection_calls == [run_id, run_id, run_id]
+    assert projection_calls == [run_id, run_id, run_id]
+    assert writer_transactions == ["BEGIN IMMEDIATE", "BEGIN IMMEDIATE"]
+    origins = workflow_child_origins.lookup_workflow_child_origins(
+        state_root,
+        (
+            ("child-thread-monitor-cache", "child-turn-first"),
+            ("child-thread-monitor-cache", "child-turn-changed"),
+        ),
+    )
+    assert origins == {
+        ("child-thread-monitor-cache", "child-turn-first"): (workflow_id, run_id),
+        ("child-thread-monitor-cache", "child-turn-changed"): (workflow_id, run_id),
+    }
     print(
         "MONITORING_CACHE_PERF "
         f"history_rows={history_rows} cold_ms={cold_ms:.3f} warm_ms={warm_ms:.3f} "
-        "three_polls=2_inspections/2_projections"
+        "four_polls=3_inspections/3_projections index_writes=2"
     )
 
 
@@ -470,7 +544,7 @@ async def test_gui_workflow_summary_is_read_only_and_does_not_inspect_runs(
         unauthorized = await client.get(_PATH + "-summary?limit=1")
 
     assert summary.status_code == 200
-    assert summary.json()["projection"] == "unverified_summary"
+    assert summary.json()["projection"] == "workflow_summary"
     assert len(summary.json()["workflows"]) == 1
     row = summary.json()["workflows"][0]
     assert row["workflow_id"] == accepted.json()["workflow_id"]
@@ -482,6 +556,43 @@ async def test_gui_workflow_summary_is_read_only_and_does_not_inspect_runs(
         assert _TOKEN not in response.text
         assert str(workspace) not in response.text
         assert _workflow_yaml() not in response.text
+
+
+@pytest.mark.asyncio
+async def test_gui_workflow_summary_exposes_only_allowlisted_business_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workflow_id = str(uuid.uuid4())
+    summary_row = WorkflowListSummary(
+        workflow_id=workflow_id,
+        run_id="run-summary-api",
+        status="succeeded",
+        created_at="created",
+        updated_at="ledger-version",
+        status_verified=True,
+        business_status="PRIVATE_PROVIDER_RESULT",
+        status_version="evidence-ledger-version",
+    )
+
+    async def current_summary(_service: WorkflowService, *, limit: int = 50):
+        assert limit == 50
+        return [summary_row]
+
+    monkeypatch.setattr(WorkflowService, "list_workflow_summaries", current_summary)
+    app, _manager, _workspace = _app(tmp_path)
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        response = await client.get(
+            _PATH + "-summary?limit=50",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+        )
+
+    assert response.status_code == 200
+    row = response.json()["workflows"][0]
+    assert row["status"] == "succeeded"
+    assert row["status_verified"] is True
+    assert row["business_status"] is None
+    assert row["status_version"] == "evidence-ledger-version"
 
 
 @pytest.mark.asyncio
