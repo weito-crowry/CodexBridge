@@ -160,16 +160,87 @@ def test_temporary_addition_is_not_persisted_and_can_be_explicitly_persisted(
     assert path.read_bytes() == original
     assert registry.snapshot.entries[-1].source == "temporary"
 
-    manager.add(str(temporary), persistence="permanent")
+    before_promotion = registry.snapshot
+    promoted = manager.add(str(temporary), persistence="permanent")
     parsed = tomllib.loads(path.read_text(encoding="utf-8"))
     assert os.path.normcase(str(temporary.resolve())) in {
         os.path.normcase(root) for root in parsed["bridge"]["allowed_roots"]
     }
-    assert registry.snapshot.entries[-1].source == "managed_toml"
+    assert promoted is registry.snapshot
+    assert promoted is not before_promotion
+    assert promoted.generation == before_promotion.generation + 1
+    assert promoted.entries[-1].source == "managed_toml"
     reloaded = load_user_config(path=path)
     assert os.path.normcase(str(temporary.resolve())) in {
         os.path.normcase(root) for root in reloaded["bridge"]["allowed_roots"]
     }
+
+
+def test_duplicate_additions_preserve_existing_source_and_generation(tmp_path: Path) -> None:
+    persistent = tmp_path / "persistent"
+    temporary = tmp_path / "temporary"
+    persistent.mkdir()
+    temporary.mkdir()
+    path = tmp_path / "config.toml"
+    original = _managed_config_bytes(persistent)
+    path.write_bytes(original)
+    registry = AllowedRootsRegistry((str(persistent),), source="managed_toml")
+    manager = AllowedRootsManager(
+        registry,
+        persistent_writer=ManagedAllowedRootsToml(
+            path,
+            expected_digest=hashlib.sha256(original).hexdigest(),
+        ),
+    )
+    manager.add(str(temporary), persistence="temporary")
+    before_duplicates = registry.snapshot
+
+    manager.add(str(persistent), persistence="temporary")
+    assert registry.snapshot is before_duplicates
+    manager.add(str(temporary), persistence="temporary")
+    assert registry.snapshot is before_duplicates
+    manager.add(str(persistent), persistence="permanent")
+
+    assert registry.snapshot is before_duplicates
+    assert registry.snapshot.generation == before_duplicates.generation
+    assert registry.snapshot.entries[0].source == "managed_toml"
+    assert registry.snapshot.entries[1].source == "temporary"
+    assert path.read_bytes() == original
+
+
+def test_failed_temporary_root_promotion_preserves_snapshot_and_toml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    persistent = tmp_path / "persistent"
+    temporary = tmp_path / "temporary"
+    persistent.mkdir()
+    temporary.mkdir()
+    path = tmp_path / "config.toml"
+    original = _managed_config_bytes(persistent)
+    path.write_bytes(original)
+    registry = AllowedRootsRegistry((str(persistent),), source="managed_toml")
+    manager = AllowedRootsManager(
+        registry,
+        persistent_writer=ManagedAllowedRootsToml(
+            path,
+            expected_digest=hashlib.sha256(original).hexdigest(),
+        ),
+    )
+    manager.add(str(temporary), persistence="temporary")
+    before_promotion = registry.snapshot
+
+    def fail_replace(_source: str | os.PathLike[str], _target: str | os.PathLike[str]) -> None:
+        raise OSError("replace blocked")
+
+    monkeypatch.setattr("codex_bridge.allowed_roots.os.replace", fail_replace)
+    with pytest.raises(AllowedRootsOperationError, match="persist_failed"):
+        manager.add(str(temporary), persistence="permanent")
+
+    assert registry.snapshot is before_promotion
+    assert registry.snapshot.generation == before_promotion.generation
+    assert registry.snapshot.entries[-1].source == "temporary"
+    assert path.read_bytes() == original
+    assert list(tmp_path.glob(".config.toml.*.tmp")) == []
 
 
 def test_external_toml_change_rejects_persist_without_registry_publish(tmp_path: Path) -> None:

@@ -79,6 +79,8 @@ class AllowedRootsRegistry:
                 ),
                 None,
             )
+            if found_index is not None and source == "temporary":
+                return current
             if before_publish is not None:
                 before_publish(canonical)
             if found_index is None:
