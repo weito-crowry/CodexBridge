@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QMessageBox, QWidget
 
+from ..config import WorkflowProjectConfig
 from .i18n import tr
 from .workflow_definition_controller import (
     WorkflowDefinitionController,
@@ -12,6 +13,7 @@ from .workflow_definition_controller import (
     WorkflowSavedRunSession,
     WorkflowSavedRunSessionFactory,
 )
+from .workflow_definition_messages import workflow_definition_error_message
 from .workflow_definition_session import DefinitionEditingSession, SavedWorkflowRevision
 from .workflow_definitions_dialog import (
     WorkflowDefinitionEditorWidget,
@@ -206,9 +208,16 @@ class _SavedWorkflowRunSession(WorkflowSavedRunSession):
 
 
 class _SavedWorkflowRunSessionFactory(WorkflowSavedRunSessionFactory):
-    def __init__(self, parent: QWidget, *, modal: bool = True) -> None:
+    def __init__(
+        self,
+        parent: QWidget,
+        *,
+        modal: bool = True,
+        projects: Sequence[WorkflowProjectConfig] = (),
+    ) -> None:
         self._parent = parent
         self._modal = modal
+        self._projects = tuple(projects)
 
     def open(
         self,
@@ -220,7 +229,12 @@ class _SavedWorkflowRunSessionFactory(WorkflowSavedRunSessionFactory):
         on_discard: Callable[[], None],
         on_closed: Callable[[WorkflowSavedRunSession], None],
     ) -> WorkflowSavedRunSession:
-        dialog = SavedWorkflowRunDialog(definition, allowed_roots, self._parent)
+        dialog = SavedWorkflowRunDialog(
+            definition,
+            allowed_roots,
+            self._parent,
+            projects=self._projects,
+        )
         dialog.setModal(self._modal)
         session = _SavedWorkflowRunSession(dialog)
         dialog.submitted.connect(on_submit)
@@ -360,12 +374,20 @@ class WorkflowDefinitionsV2Adapter(QObject):
         readiness_provider: Callable[[], tuple[bool, str | None]],
         editor: WorkflowDefinitionEditorWidget,
         definition_list: WorkflowDefinitionListWidget,
+        *,
+        projects: Sequence[WorkflowProjectConfig] = (),
         saved_run_start_allowed: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(parent)
         self._parent_widget = parent
+        self._client = client
         self._editor = editor
         self._definition_list = definition_list
+        self._metadata_request_number = 0
+        self._metadata_generation = 0
+        self._metadata_request: tuple[str, str, int] | None = None
+        self._created_metadata: dict[str, dict[str, object]] = {}
+        self._metadata_signal_connections: list[tuple[object, object]] = []
         self._session = editor._session
         self._view = _WorkflowDefinitionsViewBinding(editor, definition_list, None)
         self._view_active = False
@@ -378,10 +400,27 @@ class WorkflowDefinitionsV2Adapter(QObject):
             session=self._session,
             confirm_discard=lambda action: self._editor.confirm_discard(action),
             confirm_pending_mutation_discard=self._confirm_pending_mutation_discard,
-            saved_run_sessions=_SavedWorkflowRunSessionFactory(parent, modal=False),
+            saved_run_sessions=_SavedWorkflowRunSessionFactory(
+                parent,
+                modal=False,
+                projects=projects,
+            ),
             saved_run_start_allowed=saved_run_start_allowed,
             parent=self,
         )
+        self._controller.definition_selected.connect(self._on_metadata_definition_selected)
+        self._controller.definition_cleared.connect(self._on_metadata_definition_cleared)
+        self._controller.definition_created.connect(self._on_metadata_definition_created)
+        self._editor.metadata_update_requested.connect(self._request_metadata_update)
+        for signal_name, handler in (
+            ("workflow_succeeded", self._metadata_succeeded),
+            ("workflow_failed", self._metadata_failed),
+        ):
+            signal = getattr(client, signal_name, None)
+            connect = getattr(signal, "connect", None)
+            if callable(connect):
+                connect(handler)
+                self._metadata_signal_connections.append((signal, handler))
         self._connect_actions()
         self._controller.opened.connect(self.opened)
         self._controller.closed.connect(self.closed)
@@ -460,6 +499,14 @@ class WorkflowDefinitionsV2Adapter(QObject):
         self._view_active = False
         self._editor.stop_graph_refresh()
         self._controller.shutdown()
+        for signal, handler in self._metadata_signal_connections:
+            disconnect = getattr(signal, "disconnect", None)
+            if callable(disconnect):
+                try:
+                    disconnect(handler)
+                except (RuntimeError, TypeError):
+                    pass
+        self._metadata_signal_connections.clear()
 
     def activate_view(self) -> None:
         self.open()
@@ -478,6 +525,179 @@ class WorkflowDefinitionsV2Adapter(QObject):
     def load_more(self) -> None:
         if self._view_active:
             self._controller.load_more()
+
+    def set_project_filter(self, project_id: str | None, *, unassigned: bool) -> bool:
+        if not self._controller.set_project_filter(project_id, unassigned=unassigned):
+            return False
+        self._editor.set_default_project(project_id)
+        self._editor.set_metadata_state(
+            definition_id=None,
+            project_id=project_id,
+            title=None,
+            version=0,
+        )
+        return True
+
+    def _on_metadata_definition_selected(self, definition_id: str) -> None:
+        if self._editor._metadata_definition_id == definition_id:
+            return
+        self._metadata_generation += 1
+        created = self._created_metadata.get(definition_id)
+        if created is not None:
+            created_project_id = created.get("project_id")
+            created_title = created.get("title")
+            self._editor.set_metadata_state(
+                definition_id=definition_id,
+                project_id=(created_project_id if isinstance(created_project_id, str) else None),
+                title=created_title if isinstance(created_title, str) else None,
+                version=0,
+            )
+            return
+        row = self._controller._definition_rows.get(definition_id)
+        if row is None:
+            return
+        project_id = row.get("project_id")
+        title = row.get("title")
+        version = row.get("metadata_version")
+        normalized_project_id = project_id if isinstance(project_id, str) else None
+        normalized_title = title if isinstance(title, str) else None
+        self._editor.set_metadata_state(
+            definition_id=definition_id,
+            project_id=normalized_project_id,
+            title=normalized_title,
+            version=version if type(version) is int else 0,
+        )
+
+    def _on_metadata_definition_cleared(self) -> None:
+        self._metadata_generation += 1
+        project_id = self._controller.project_filter[0]
+        self._editor.set_metadata_state(
+            definition_id=None,
+            project_id=project_id,
+            title=None,
+            version=0,
+        )
+
+    def _on_metadata_definition_created(self, definition_id: str) -> None:
+        values = self._editor.metadata_values()
+        values["definition_id"] = definition_id
+        self._created_metadata[definition_id] = values
+        project_id = values.get("project_id")
+        title = values.get("title")
+        self._editor.set_metadata_state(
+            definition_id=definition_id,
+            project_id=project_id if isinstance(project_id, str) else None,
+            title=title if isinstance(title, str) else None,
+            version=0,
+        )
+        if values.get("project_id") is not None or values.get("title") is not None:
+            self._request_metadata_update(values)
+
+    def _request_metadata_update(self, payload: object) -> None:
+        if not isinstance(payload, Mapping):
+            return
+        definition_id = payload.get("definition_id")
+        project_id = payload.get("project_id")
+        title = payload.get("title")
+        expected_version = payload.get("expected_version")
+        if (
+            not isinstance(definition_id, str)
+            or (project_id is not None and not isinstance(project_id, str))
+            or (title is not None and not isinstance(title, str))
+            or type(expected_version) is not int
+            or expected_version < 0
+            or self._metadata_request is not None
+        ):
+            return
+        ready, token = self._controller._readiness_snapshot()
+        sender = getattr(self._client, "update_control_workflow_definition_metadata", None)
+        if not ready or not isinstance(token, str) or not callable(sender):
+            self._editor.metadata_status_label.setText(
+                workflow_definition_error_message("bridge_not_ready")
+            )
+            return
+        self._metadata_request_number += 1
+        key = f"workflow_definition_metadata:{self._metadata_request_number}"
+        self._metadata_request = (key, definition_id, self._metadata_generation)
+        self._editor.metadata_save_button.setEnabled(False)
+        accepted = sender(
+            definition_id,
+            token,
+            {
+                "project_id": project_id,
+                "title": title,
+                "expected_version": expected_version,
+            },
+            key=key,
+        )
+        if not accepted and self._metadata_request is not None:
+            self._metadata_request = None
+            self._editor.metadata_save_button.setEnabled(
+                self._editor._metadata_definition_id is not None
+            )
+
+    def _metadata_succeeded(self, key: str, _status: int, payload: object) -> None:
+        pending = self._metadata_request
+        if pending is None or pending[0] != key or not isinstance(payload, Mapping):
+            return
+        _key, definition_id, generation = pending
+        if (
+            payload.get("definition_id") != definition_id
+            or type(payload.get("version")) is not int
+            or payload["version"] < 1
+        ):
+            self._metadata_failed(key, 0, "invalid_response")
+            return
+        self._metadata_request = None
+        row = self._controller._definition_rows.get(definition_id)
+        if row is not None:
+            row.update(
+                {
+                    "project_id": payload.get("project_id"),
+                    "title": payload.get("title"),
+                    "metadata_version": payload["version"],
+                    "metadata_updated_at": payload.get("updated_at"),
+                }
+            )
+            self._definition_list.set_definition_rows(
+                tuple(self._controller._definition_rows.values()),
+                self._controller._next_cursor,
+                append=False,
+            )
+        if (
+            generation == self._metadata_generation
+            and definition_id == self._controller._selected_definition_id
+        ):
+            project_id = payload.get("project_id")
+            title = payload.get("title")
+            self._editor.set_metadata_state(
+                definition_id=definition_id,
+                project_id=project_id if isinstance(project_id, str) else None,
+                title=title if isinstance(title, str) else None,
+                version=payload["version"],
+            )
+            self._editor.metadata_status_label.setText(tr("Title and project saved"))
+        self._created_metadata.pop(definition_id, None)
+        self._editor.metadata_save_button.setEnabled(
+            self._editor._metadata_definition_id is not None
+        )
+
+    def _metadata_failed(self, key: str, _status: int, code: str) -> None:
+        pending = self._metadata_request
+        if pending is None or pending[0] != key:
+            return
+        self._metadata_request = None
+        _key, definition_id, generation = pending
+        if (
+            generation == self._metadata_generation
+            and definition_id == self._controller._selected_definition_id
+        ):
+            self._editor.metadata_status_label.setText(workflow_definition_error_message(code))
+        self._editor.metadata_save_button.setEnabled(
+            self._editor._metadata_definition_id is not None
+        )
+        if code == "metadata_conflict":
+            self._controller.refresh()
 
     def new_definition(self) -> None:
         if self._view_active:

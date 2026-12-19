@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Callable
 from typing import Any, Protocol, cast
 
@@ -23,7 +24,14 @@ _MAX_WORKFLOW_LIST_LIMIT = 100
 
 
 class WorkflowServiceLike(Protocol):
-    async def list_workflows(self, *, limit: int = 50) -> list[WorkflowSnapshot]: ...
+    async def list_workflows(
+        self,
+        *,
+        limit: int = 50,
+        definition_id: str | None = None,
+        revision: int | None = None,
+        unassigned: bool = False,
+    ) -> list[WorkflowSnapshot]: ...
 
     async def get_workflow(self, workflow_id: str) -> WorkflowSnapshot: ...
 
@@ -58,16 +66,47 @@ def register_workflow_tools(
         return service, None
 
     @mcp.tool()
-    async def workflow_runs_list(limit: int = 50) -> dict[str, Any]:
+    async def workflow_runs_list(
+        limit: int = 50,
+        definition_id: str | None = None,
+        revision: int | None = None,
+        unassigned: bool = False,
+    ) -> dict[str, Any]:
         """List bounded public status fields for existing Workflow runs."""
         service, error = authorized_service()
         if error is not None:
             return error
         if type(limit) is not int or not 1 <= limit <= _MAX_WORKFLOW_LIST_LIMIT:
             return {"error": "invalid_limit"}
+        if type(unassigned) is not bool:
+            return {"error": "invalid_workflow_filter"}
+        if (definition_id is None) != (revision is None) or (
+            unassigned and definition_id is not None
+        ):
+            return {"error": "invalid_workflow_filter"}
+        if definition_id is not None and (
+            not isinstance(definition_id, str) or type(revision) is not int or revision < 1
+        ):
+            return {"error": "invalid_workflow_filter"}
+        if definition_id is not None:
+            try:
+                if str(uuid.UUID(definition_id)) != definition_id:
+                    return {"error": "invalid_workflow_filter"}
+            except (ValueError, AttributeError):
+                return {"error": "invalid_workflow_filter"}
         assert service is not None
         try:
-            workflows = await service.list_workflows(limit=limit)
+            workflows = (
+                await service.list_workflows(limit=limit)
+                if definition_id is None and not unassigned
+                else await service.list_workflows(limit=limit, unassigned=True)
+                if unassigned
+                else await service.list_workflows(
+                    limit=limit,
+                    definition_id=definition_id,
+                    revision=revision,
+                )
+            )
             response = {
                 "workflows": [_list_item_json(snapshot) for snapshot in workflows],
                 "limit": limit,

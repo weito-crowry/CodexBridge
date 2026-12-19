@@ -4,7 +4,7 @@ import copy
 import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol
 
 from PySide6.QtCore import QObject, Signal
@@ -182,6 +182,9 @@ class WorkflowDefinitionController(QObject):
     closed = Signal()
     saved_run_accepted = Signal(str)
     saved_run_session_changed = Signal()
+    definition_selected = Signal(str)
+    definition_cleared = Signal()
+    definition_created = Signal(str)
 
     def __init__(
         self,
@@ -215,6 +218,8 @@ class WorkflowDefinitionController(QObject):
         self._inflight: _DefinitionRequest | None = None
         self._definition_rows: dict[str, dict[str, object]] = {}
         self._selected_definition_id: str | None = None
+        self._project_filter_id: str | None = None
+        self._unassigned_filter = False
         self._next_cursor: str | None = None
         self._auth_blocked_token: str | None = None
         self._pending_mutation: _DefinitionRequest | None = None
@@ -364,6 +369,41 @@ class WorkflowDefinitionController(QObject):
             return
         self._request_list(append=True, cursor=self._next_cursor)
 
+    def set_project_filter(self, project_id: str | None, *, unassigned: bool = False) -> bool:
+        if (
+            (project_id is not None and (not isinstance(project_id, str) or not project_id))
+            or type(unassigned) is not bool
+            or (unassigned and project_id is not None)
+        ):
+            return False
+        if (project_id, unassigned) == (self._project_filter_id, self._unassigned_filter):
+            return True
+        if self._saved_run_start_active() or self._pending_mutation is not None:
+            return False
+        if self._session.is_dirty and not self._confirm_discard(tr("changing projects")):
+            return False
+        self._project_filter_id = project_id
+        self._unassigned_filter = unassigned
+        self._selection_generation += 1
+        self._abandon_pending_revision_sync()
+        self._session.discard_draft()
+        self._view.render_discarded_draft()
+        self._selected_definition_id = None
+        self._definition_rows.clear()
+        self._next_cursor = None
+        self._view.select_list_definition(None)
+        self._view.set_definition_rows((), None, append=False)
+        self.definition_cleared.emit()
+        if self._inflight is not None and self._inflight.kind in {"list", "detail", "validate"}:
+            self._cancel_inflight(preserve_read_intent=False)
+        if self._session_alive and self._view_active and self._availability[0]:
+            self._request_list(append=False, cursor=None)
+        return True
+
+    @property
+    def project_filter(self) -> tuple[str | None, bool]:
+        return self._project_filter_id, self._unassigned_filter
+
     def _readiness_snapshot(self) -> tuple[bool, str | None]:
         ready, token = self._readiness_provider()
         valid_token = isinstance(token, str) and bool(token.strip())
@@ -428,10 +468,15 @@ class WorkflowDefinitionController(QObject):
     def _request_list(self, *, append: bool, cursor: str | None) -> None:
         if self._saved_run_start_active():
             return
+        filter_kwargs: dict[str, object] = {}
+        if self._project_filter_id is not None:
+            filter_kwargs["project_id"] = self._project_filter_id
+        elif self._unassigned_filter:
+            filter_kwargs["unassigned"] = True
         self._send_request(
             "list",
             send=lambda key, token: self._client.get_control_workflow_definitions(
-                token, key=key, limit=50, cursor=cursor
+                token, key=key, limit=50, cursor=cursor, **filter_kwargs
             ),
             append=append,
         )
@@ -661,6 +706,7 @@ class WorkflowDefinitionController(QObject):
             return
         self._selection_generation += 1
         self._selected_definition_id = definition_id
+        self.definition_selected.emit(definition_id)
         self._request_detail(definition_id, revision=None, latest_revision=latest)
 
     def _select_revision(self, definition_id: str, revision: int) -> None:
@@ -722,6 +768,7 @@ class WorkflowDefinitionController(QObject):
         self._session.discard_draft()
         self._session.begin_new_draft()
         self._view.render_new_draft()
+        self.definition_cleared.emit()
 
     def _reload_selected(self) -> None:
         if self._saved_run_start_active():
@@ -800,6 +847,15 @@ class WorkflowDefinitionController(QObject):
                 tr("Load a saved revision with no draft changes before running it")
             )
             return
+        row = self._definition_rows.get(revision.definition_id)
+        if row is not None:
+            project_id = row.get("project_id")
+            title = row.get("title")
+            revision = replace(
+                revision,
+                project_id=project_id if isinstance(project_id, str) else None,
+                title=title if isinstance(title, str) else None,
+            )
         if not self._can_request():
             self._view.set_status(tr("Bridge unavailable"))
             return
@@ -838,8 +894,13 @@ class WorkflowDefinitionController(QObject):
                 run_dialog.set_failure("invalid_request")
                 return
         workspace = collected.get("workspace_root")
+        project_id = collected.get("project_id")
+        workspace_id = collected.get("workspace_id")
         input_value = collected.get("input")
-        if not isinstance(workspace, str) or type(input_value) is not dict:
+        has_project_workspace = isinstance(project_id, str) and isinstance(workspace_id, str)
+        if (not has_project_workspace and not isinstance(workspace, str)) or type(
+            input_value
+        ) is not dict:
             run_dialog.set_failure("invalid_request")
             return
         if not self._can_request() or not self._saved_run_start_allowed():
@@ -849,9 +910,12 @@ class WorkflowDefinitionController(QObject):
         payload: dict[str, object] = {
             "client_request_id": client_request_id,
             "revision": revision.revision,
-            "workspace_root": workspace,
             "input": copy.deepcopy(input_value),
         }
+        if has_project_workspace:
+            payload.update({"project_id": project_id, "workspace_id": workspace_id})
+        else:
+            payload["workspace_root"] = workspace
         frozen = _DefinitionRequest(
             key="",
             kind="saved_start",
@@ -1085,6 +1149,7 @@ class WorkflowDefinitionController(QObject):
             ):
                 self._session.set_definition_busy(False)
                 self._view.set_definition_busy(False)
+                self._update_saved_run_availability()
             return
         if request.kind == "list":
             self._apply_list_response(request, payload)
@@ -1093,6 +1158,7 @@ class WorkflowDefinitionController(QObject):
                 self._session.set_definition_busy(False)
                 self._view.set_definition_busy(False)
             self._apply_detail_response(request, payload)
+            self._update_saved_run_availability()
         elif request.kind == "validate":
             self._session.apply_validation_response(payload, fingerprint=request.fingerprint or "")
             self._view.render_validation_result(payload)
@@ -1252,6 +1318,9 @@ class WorkflowDefinitionController(QObject):
             return
         self._pending_mutation = None
         self._selected_definition_id = definition_id
+        if request.kind == "create":
+            self.definition_created.emit(definition_id)
+        self.definition_selected.emit(definition_id)
         self._selection_generation += 1
         self._session.acknowledge_saved_revision(
             definition_id=definition_id,
@@ -1396,6 +1465,7 @@ class WorkflowDefinitionController(QObject):
                     self._session.set_definition_busy(False)
                     self._view.set_definition_busy(False)
                     self._set_detail_response_failure(code, request)
+                self._update_saved_run_availability()
             else:
                 self._view.set_status(workflow_definition_error_message(code))
 

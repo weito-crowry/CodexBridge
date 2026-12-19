@@ -59,6 +59,12 @@ class DefinitionMutationConflict(DefinitionError):
     code = "mutation_conflict"
 
 
+class DefinitionMetadataConflict(DefinitionMutationConflict):
+    """The editable metadata was updated since it was read."""
+
+    code = "metadata_conflict"
+
+
 class DefinitionRepositoryUnavailable(DefinitionError):
     """The definition schema or persistent store is unavailable."""
 
@@ -125,6 +131,10 @@ class DefinitionSummary:
     contract_version: int | None = None
     contract_sha256: str | None = None
     binding_digest: str | None = None
+    project_id: str | None = None
+    title: str | None = None
+    metadata_version: int = 0
+    metadata_updated_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -471,7 +481,47 @@ class WorkflowDefinitionRepository:
                 raise DefinitionRepositoryUnavailable("workflow definition storage is unavailable")
             return next(iter(revisions))
 
-    def list(self, limit: int = 50, cursor: str | None = None) -> DefinitionPage:
+    def get_metadata(self, definition_id: str) -> Any:
+        canonical_id = _validate_definition_id(definition_id)
+        self.get(canonical_id)
+        from .definition_metadata import WorkflowDefinitionMetadataStore
+
+        root = self._resolve_state_root(create=False)
+        if root is None:
+            raise DefinitionNotFound("workflow definition was not found")
+        return WorkflowDefinitionMetadataStore(root).get(canonical_id)
+
+    def update_metadata(
+        self,
+        definition_id: str,
+        *,
+        project_id: str | None,
+        title: str | None,
+        expected_version: int,
+    ) -> Any:
+        canonical_id = _validate_definition_id(definition_id)
+        self.get(canonical_id)
+        from .definition_metadata import WorkflowDefinitionMetadataStore
+
+        root = self._resolve_state_root(create=True)
+        if root is None:
+            raise DefinitionRepositoryUnavailable("workflow definition metadata is unavailable")
+        return WorkflowDefinitionMetadataStore(root).update(
+            canonical_id,
+            project_id=project_id,
+            title=title,
+            expected_version=expected_version,
+        )
+
+    def list(
+        self,
+        limit: int = 50,
+        cursor: str | None = None,
+        *,
+        project_id: str | None = None,
+        unassigned: bool = False,
+        known_project_ids: tuple[str, ...] = (),
+    ) -> DefinitionPage:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise DefinitionInvalid("workflow definition list limit is invalid")
         after = _decode_cursor(cursor)
@@ -479,40 +529,63 @@ class WorkflowDefinitionRepository:
         with self._read_connection() as connection:
             if connection is None:
                 return DefinitionPage(items=(), next_cursor=None)
-            query = """
+            from .definition_metadata import attach_metadata_database, metadata_filter_clause
+
+            root = self._resolve_state_root(create=False)
+            metadata_attached = root is not None and attach_metadata_database(connection, root)
+            try:
+                metadata_filter, filter_params = metadata_filter_clause(
+                    attached=metadata_attached,
+                    project_id=project_id,
+                    unassigned=unassigned,
+                    known_project_ids=known_project_ids,
+                )
+            except ValueError as error:
+                raise DefinitionInvalid(str(error)) from None
+            metadata_projection = (
+                "metadata.project_id AS metadata_project_id, "
+                "metadata.title AS metadata_title, "
+                "metadata.metadata_version AS metadata_version, "
+                "metadata.updated_at AS metadata_updated_at"
+                if metadata_attached
+                else "NULL AS metadata_project_id, NULL AS metadata_title, "
+                "0 AS metadata_version, NULL AS metadata_updated_at"
+            )
+            metadata_join = (
+                "LEFT JOIN definition_metadata.workflow_definition_metadata AS metadata "
+                "ON metadata.definition_id = d.definition_id"
+                if metadata_attached
+                else ""
+            )
+            query = f"""
                 SELECT d.definition_id, d.latest_revision,
                        d.created_at AS definition_created_at,
                        d.updated_at AS definition_updated_at,
                        r.definition_id AS revision_definition_id,
                        r.revision, r.source_yaml, r.source_sha256,
-                       r.canonical_sha256, r.max_live_codex_jobs, r.created_at
+                       r.canonical_sha256, r.max_live_codex_jobs, r.created_at,
+                       {metadata_projection}
                 FROM workflow_definitions AS d
                 LEFT JOIN workflow_definition_revisions AS r
                   ON r.definition_id = d.definition_id
                  AND r.revision = d.latest_revision
+                {metadata_join}
             """
-            if after is None:
-                rows = connection.execute(
-                    query + " ORDER BY d.created_at DESC, d.definition_id DESC LIMIT ?",
-                    (limit + 1,),
-                ).fetchall()
-            else:
+            predicates: list[str] = []
+            parameters: list[object] = list(filter_params)
+            if metadata_filter is not None:
+                predicates.append(metadata_filter)
+            if after is not None:
                 last_created_at, last_definition_id = after
-                rows = connection.execute(
-                    query
-                    + """
-                    WHERE d.created_at < ?
-                       OR (d.created_at = ? AND d.definition_id < ?)
-                    ORDER BY d.created_at DESC, d.definition_id DESC
-                    LIMIT ?
-                    """,
-                    (
-                        last_created_at,
-                        last_created_at,
-                        last_definition_id,
-                        limit + 1,
-                    ),
-                ).fetchall()
+                predicates.append(
+                    "(d.created_at < ? OR (d.created_at = ? AND d.definition_id < ?))"
+                )
+                parameters.extend((last_created_at, last_created_at, last_definition_id))
+            where = f" WHERE {' AND '.join(predicates)}" if predicates else ""
+            rows = connection.execute(
+                query + where + " ORDER BY d.created_at DESC, d.definition_id DESC LIMIT ?",
+                (*parameters, limit + 1),
+            ).fetchall()
 
             has_more = len(rows) > limit
             page_rows = rows[:limit]
@@ -555,6 +628,12 @@ class WorkflowDefinitionRepository:
                         created_at=definition_created_at,
                         updated_at=definition_updated_at,
                         etag=revision.etag,
+                        project_id=row["metadata_project_id"],
+                        title=row["metadata_title"],
+                        metadata_version=(
+                            row["metadata_version"] if type(row["metadata_version"]) is int else 0
+                        ),
+                        metadata_updated_at=row["metadata_updated_at"],
                     )
                 )
             next_cursor = (

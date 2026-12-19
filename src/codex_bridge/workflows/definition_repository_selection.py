@@ -78,7 +78,15 @@ def _read_user_version(database: Path) -> int:
 class _UnavailableWorkflowDefinitionRepository(WorkflowDefinitionRepository):
     """A non-writing repository surface for unknown or invalid stored schemas."""
 
-    def list(self, limit: int = 50, cursor: str | None = None) -> DefinitionPage:
+    def list(
+        self,
+        limit: int = 50,
+        cursor: str | None = None,
+        *,
+        project_id: str | None = None,
+        unassigned: bool = False,
+        known_project_ids: tuple[str, ...] = (),
+    ) -> DefinitionPage:
         raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
 
     def get(self, definition_id: str, revision: int | None = None) -> DefinitionRevision:

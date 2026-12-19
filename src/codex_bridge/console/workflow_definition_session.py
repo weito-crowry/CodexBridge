@@ -39,6 +39,8 @@ class SavedWorkflowRevision:
     has_contract: bool
     max_live_codex_jobs: int
     input_schema_json: str | None
+    project_id: str | None = None
+    title: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -8,6 +8,7 @@ from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QFontDatabase, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QFormLayout,
     QGroupBox,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..config import WorkflowProjectConfig
 from .i18n import tr
 from .workflow_definition_graph_edit import (
     WorkflowGraphStructureEdit,
@@ -67,6 +69,7 @@ class WorkflowDefinitionListWidget(QWidget):
         *,
         filter_enabled: bool = False,
         show_list_status: bool = False,
+        title_only: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("workflowDefinitionList")
@@ -75,11 +78,14 @@ class WorkflowDefinitionListWidget(QWidget):
         self._mutation_locked = False
         self._selected_definition_id: str | None = None
         self._suppress_changes = False
+        self._title_only = title_only
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
         self.list_group = QGroupBox(tr("Saved definitions"), self)
+        if title_only:
+            self.list_group.setTitle("")
         group_layout = QVBoxLayout(self.list_group)
         self.search_edit = QLineEdit(self.list_group)
         self.search_edit.setObjectName("workflowDefinitionFilter")
@@ -112,6 +118,12 @@ class WorkflowDefinitionListWidget(QWidget):
         self.new_button = QPushButton(tr("New definition"), self.list_group)
         self.new_button.clicked.connect(self.new_definition_requested.emit)
         group_layout.addWidget(self.new_button)
+        if title_only:
+            self.search_edit.hide()
+            self.list_status_label.hide()
+            self.update_button.hide()
+            self.load_more_button.hide()
+            self.new_button.hide()
         layout.addWidget(self.list_group, 1)
 
     @property
@@ -151,23 +163,29 @@ class WorkflowDefinitionListWidget(QWidget):
                 continue
             saved = dict(row)
             self._rows[definition_id] = saved
-            name = row.get("document_name")
+            title = row.get("title")
+            document_name = row.get("document_name")
+            name = title if isinstance(title, str) and title.strip() else document_name
             latest = row.get("latest_revision")
             updated = row.get("updated_at")
             verification = row.get("verification_status", "verified")
-            item_text = tr(
-                "{p0} · revision {p1} · updated {p2}\n{p3} · {p4}",
-                p0=name if isinstance(name, str) else tr("Unnamed definition"),
-                p1=latest if type(latest) is int else "?",
-                p2=updated if isinstance(updated, str) else tr("Not available"),
-                p3=definition_id,
-                p4=(
-                    tr("Summary not freshly verified")
-                    if verification == "unverified"
-                    else tr("Latest revision verified")
-                    if verification == "revision_verified"
-                    else tr("Verified")
-                ),
+            item_text = (
+                name
+                if self._title_only and isinstance(name, str) and name.strip()
+                else tr(
+                    "{p0} · revision {p1} · updated {p2}\n{p3} · {p4}",
+                    p0=name if isinstance(name, str) else tr("Unnamed definition"),
+                    p1=latest if type(latest) is int else "?",
+                    p2=updated if isinstance(updated, str) else tr("Not available"),
+                    p3=definition_id,
+                    p4=(
+                        tr("Summary not freshly verified")
+                        if verification == "unverified"
+                        else tr("Latest revision verified")
+                        if verification == "revision_verified"
+                        else tr("Verified")
+                    ),
+                )
             )
             item = self._item_for_definition(definition_id)
             if item is None:
@@ -231,6 +249,7 @@ class WorkflowDefinitionListWidget(QWidget):
             str(row.get(key, ""))
             for key in (
                 "definition_id",
+                "title",
                 "document_name",
                 "latest_revision",
                 "updated_at",
@@ -280,6 +299,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
     discard_pending_requested = Signal()
     close_requested = Signal()
     run_saved_revision_requested = Signal()
+    metadata_update_requested = Signal(object)
 
     def __init__(
         self,
@@ -298,6 +318,11 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self._presentation_mode = presentation_mode
         self.v2_presentation: WorkflowDefinitionV2Presentation | None = None
         self._suppress_changes = False
+        self._metadata_projects: tuple[WorkflowProjectConfig, ...] = ()
+        self._default_project_id: str | None = None
+        self._metadata_definition_id: str | None = None
+        self._metadata_version = 0
+        self._metadata_project_id: str | None = None
         self.setObjectName("workflowDefinitionEditor")
 
         root = QVBoxLayout(self)
@@ -309,6 +334,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
         right_layout = QVBoxLayout(right)
         identity_group = QGroupBox(tr("Definition revision"), right)
         identity_form = QFormLayout(identity_group)
+        self._identity_form = identity_form
         self.definition_id_label = QLabel(tr("Not available"), identity_group)
         self.definition_id_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
@@ -321,6 +347,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self.latest_button = QPushButton(tr("Latest"), identity_group)
         self.latest_button.clicked.connect(self.latest_requested.emit)
         revision_row = QHBoxLayout()
+        self._revision_control_row = revision_row
         revision_row.addWidget(self.revision_spin)
         revision_row.addWidget(self.latest_button)
         identity_form.addRow(tr("Definition ID"), self.definition_id_label)
@@ -344,6 +371,31 @@ class WorkflowDefinitionEditorWidget(QWidget):
             self.metadata_labels[key] = value
             metadata_form.addRow(label, value)
         right_layout.addWidget(metadata_group)
+        self.metadata_title_edit = QLineEdit(metadata_group)
+        self.metadata_title_edit.setObjectName("workflowDefinitionTitle")
+        self.metadata_title_edit.setPlaceholderText(tr("Use document name"))
+        self.metadata_project_selector = QComboBox(metadata_group)
+        self.metadata_project_selector.setObjectName("workflowDefinitionProject")
+        self.metadata_save_button = QPushButton(tr("Save title and project"), metadata_group)
+        self.metadata_save_button.setObjectName("workflowDefinitionMetadataSave")
+        self.metadata_status_label = QLabel("", metadata_group)
+        self.metadata_status_label.setWordWrap(True)
+        metadata_form.addRow(tr("Title"), self.metadata_title_edit)
+        metadata_form.addRow(tr("Project"), self.metadata_project_selector)
+        metadata_form.addRow(self.metadata_save_button)
+        metadata_form.addRow(self.metadata_status_label)
+        if presentation_mode != "v2":
+            for field in (
+                self.metadata_title_edit,
+                self.metadata_project_selector,
+                self.metadata_save_button,
+                self.metadata_status_label,
+            ):
+                metadata_label = metadata_form.labelForField(field)
+                if metadata_label is not None:
+                    metadata_label.hide()
+                field.hide()
+        self.metadata_save_button.clicked.connect(self._request_metadata_update)
 
         edit_group = QGroupBox(tr("Draft"), right)
         edit_layout = QVBoxLayout(edit_group)
@@ -453,6 +505,82 @@ class WorkflowDefinitionEditorWidget(QWidget):
     @property
     def session(self) -> DefinitionEditingSession:
         return self._session
+
+    def set_metadata_projects(self, projects: Sequence[WorkflowProjectConfig]) -> None:
+        self._metadata_projects = tuple(projects)
+        blocker = QSignalBlocker(self.metadata_project_selector)
+        self.metadata_project_selector.clear()
+        self.metadata_project_selector.addItem(tr("Unassigned"), None)
+        for project in self._metadata_projects:
+            self.metadata_project_selector.addItem(project.name, project.id)
+            self.metadata_project_selector.setItemData(
+                self.metadata_project_selector.count() - 1,
+                project.id,
+                Qt.ItemDataRole.ToolTipRole,
+            )
+        del blocker
+
+    def set_default_project(self, project_id: str | None) -> None:
+        self._default_project_id = project_id
+        if self._metadata_definition_id is None:
+            self._select_metadata_project(project_id)
+
+    def set_metadata_state(
+        self,
+        *,
+        definition_id: str | None,
+        project_id: str | None,
+        title: str | None,
+        version: int,
+    ) -> None:
+        self._metadata_definition_id = definition_id
+        self._metadata_version = version if type(version) is int and version >= 0 else 0
+        self._metadata_project_id = project_id
+        blocker_title = QSignalBlocker(self.metadata_title_edit)
+        blocker_project = QSignalBlocker(self.metadata_project_selector)
+        self.metadata_title_edit.setText(title or "")
+        if project_id is not None and self._metadata_project_index(project_id) < 0:
+            self.metadata_project_selector.addItem(
+                tr("Unknown project: {p0}", p0=project_id),
+                project_id,
+            )
+        self._select_metadata_project(project_id)
+        del blocker_project
+        del blocker_title
+        self.metadata_status_label.clear()
+        self.metadata_save_button.setEnabled(definition_id is not None)
+
+    def metadata_values(self) -> dict[str, object]:
+        project_id = self.metadata_project_selector.currentData()
+        title = self.metadata_title_edit.text().strip() or None
+        return {
+            "project_id": project_id if isinstance(project_id, str) else None,
+            "title": title,
+            "expected_version": self._metadata_version,
+        }
+
+    def _metadata_project_index(self, project_id: str | None) -> int:
+        for index in range(self.metadata_project_selector.count()):
+            if self.metadata_project_selector.itemData(index) == project_id:
+                return index
+        return -1
+
+    def _select_metadata_project(self, project_id: str | None) -> None:
+        index = self._metadata_project_index(project_id)
+        if index < 0 and project_id is None:
+            index = self._metadata_project_index(self._default_project_id)
+        if index >= 0:
+            self.metadata_project_selector.setCurrentIndex(index)
+
+    def _request_metadata_update(self) -> None:
+        if self._metadata_definition_id is None:
+            return
+        self.metadata_update_requested.emit(
+            {
+                "definition_id": self._metadata_definition_id,
+                **self.metadata_values(),
+            }
+        )
 
     @property
     def definition_list(self) -> QListWidget:
@@ -602,6 +730,12 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self.latest_revision_label.setText(tr("Not saved"))
         self.revision_spin.setEnabled(False)
         self._set_metadata(None)
+        self.set_metadata_state(
+            definition_id=None,
+            project_id=self._default_project_id,
+            title=None,
+            version=0,
+        )
         self._definition_list_widget.select_list_definition(None)
         self._suppress_changes = False
         self.validation_label.setText(tr("Not validated"))

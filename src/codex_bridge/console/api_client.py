@@ -247,10 +247,38 @@ class ApiClient(QObject):
             raise ValueError("control API path is required")
         return self._url(path)
 
-    def get_control_workflows(self, token: str, *, key: str) -> bool:
+    def get_control_workflows(
+        self,
+        token: str,
+        *,
+        key: str,
+        definition_id: str | None = None,
+        revision: int | None = None,
+        unassigned: bool = False,
+    ) -> bool:
+        if (
+            (definition_id is None) != (revision is None)
+            or (
+                definition_id is not None
+                and (
+                    self._workflow_path_id(definition_id) is None
+                    or type(revision) is not int
+                    or revision < 1
+                )
+            )
+            or (type(unassigned) is not bool)
+            or (unassigned and definition_id is not None)
+        ):
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        query: dict[str, object] = {"limit": 50}
+        if definition_id is not None:
+            query.update({"definition_id": definition_id, "revision": revision})
+        elif unassigned:
+            query["unassigned"] = "true"
         return self._start_workflow_request(
             "GET",
-            self._url("/ui-api/control/workflows-summary", {"limit": 50}),
+            self._url("/ui-api/control/workflows-summary", query),
             token,
             key=key,
             response_limit=_MAX_WORKFLOW_LIST_RESPONSE_BYTES,
@@ -427,6 +455,8 @@ class ApiClient(QObject):
         key: str,
         cursor: str | None = None,
         limit: int = 50,
+        project_id: str | None = None,
+        unassigned: bool = False,
     ) -> bool:
         if (
             type(limit) is not int
@@ -435,6 +465,9 @@ class ApiClient(QObject):
                 cursor is not None
                 and (not cursor or len(cursor) > _MAX_WORKFLOW_DEFINITION_CURSOR_LENGTH)
             )
+            or (project_id is not None and (not isinstance(project_id, str) or not project_id))
+            or type(unassigned) is not bool
+            or (unassigned and project_id is not None)
         ):
             self.workflow_failed.emit(key, 0, "invalid_request")
             return False
@@ -442,7 +475,12 @@ class ApiClient(QObject):
             "GET",
             self._url(
                 "/ui-api/control/workflow-definitions-summary",
-                {"limit": limit, "cursor": cursor},
+                {
+                    "limit": limit,
+                    "cursor": cursor,
+                    **({"project_id": project_id} if project_id is not None else {}),
+                    **({"unassigned": "true"} if unassigned else {}),
+                },
             ),
             token,
             key=key,
@@ -469,6 +507,27 @@ class ApiClient(QObject):
             self._url(f"/ui-api/control/workflow-definitions/{safe_id}{suffix}"),
             token,
             key=key,
+            success_statuses=frozenset({200}),
+        )
+
+    def update_control_workflow_definition_metadata(
+        self,
+        definition_id: str,
+        token: str,
+        payload: Mapping[str, object],
+        *,
+        key: str,
+    ) -> bool:
+        safe_id = self._workflow_path_id(definition_id)
+        if safe_id is None:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "PATCH",
+            self._url(f"/ui-api/control/workflow-definitions/{safe_id}/metadata"),
+            token,
+            key=key,
+            payload=payload,
             success_statuses=frozenset({200}),
         )
 
@@ -599,6 +658,11 @@ class ApiClient(QObject):
                 if not callable(put):
                     raise ValueError("PUT is unavailable")
                 reply = put(request, body or b"")
+            elif method == "PATCH":
+                patch = getattr(self._manager, "sendCustomRequest", None)
+                if not callable(patch):
+                    raise ValueError("PATCH is unavailable")
+                reply = patch(request, b"PATCH", body or b"")
             else:
                 raise ValueError("unsupported workflow definition method")
         except (UnicodeEncodeError, TypeError, ValueError):

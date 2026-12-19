@@ -6,7 +6,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..config import ConfigurationError, validate_allowed_roots
+from ..config import (
+    ConfigurationError,
+    WorkflowProjectConfig,
+    _workflow_projects,
+    validate_allowed_roots,
+)
 from ..config_file import ConfigFileError, active_config_source, load_user_config
 
 
@@ -86,6 +91,7 @@ class ConsoleConfig:
     config_path: str | None = None
     config_mode: str = "legacy"
     explicit_overrides: Mapping[str, object] = field(default_factory=dict)
+    projects: tuple[WorkflowProjectConfig, ...] = ()
 
     def __post_init__(self) -> None:
         if self.host != "127.0.0.1":
@@ -162,6 +168,10 @@ class ConsoleConfig:
             for section in (bridge_config, console_config, tunnel_config)
         ):
             raise ConsoleConfigurationError("CodexBridge configuration sections are malformed")
+        try:
+            projects = _workflow_projects(file_config.get("projects", {}))
+        except ConfigurationError as exc:
+            raise ConsoleConfigurationError(str(exc)) from exc
         if explicit_port is not None:
             port = parse_ui_port(explicit_port, source="--ui-port")
         elif "CODEX_BRIDGE_UI_PORT" in values:
@@ -279,6 +289,7 @@ class ConsoleConfig:
             tunnel_profile_file=None if profile_file is None else str(profile_file),
             tunnel_profile_settings=profile_settings,
             allowed_roots=allowed_roots,
+            projects=projects,
             attachment_staging_directory=staging_directory,
             codex_executable=codex_executable,
             codex_executable_source=codex_source,

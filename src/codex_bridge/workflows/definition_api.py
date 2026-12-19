@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ntpath
+import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from ..config import WorkflowProjectConfig
 from .api import (
     WorkflowPayloadTooLarge,
     _authorization_error,
@@ -25,6 +28,7 @@ from .definition_contract import (
 from .definitions import (
     DefinitionError,
     DefinitionInvalid,
+    DefinitionMetadataConflict,
     DefinitionMutationConflict,
     DefinitionNotFound,
     DefinitionPage,
@@ -68,11 +72,24 @@ def create_workflow_definition_routes(
     authorize: Callable[[Request, str | None], bool],
     ready: Callable[[], bool] | None = None,
     enable_d6: bool = False,
+    projects: Sequence[WorkflowProjectConfig] = (),
 ) -> list[Route]:
     """Create authenticated, read-only/definition-mutation Control routes."""
 
     def authorize_request(request: Request) -> Response | None:
         return _authorization_error(request, token, ui_port, authorize)
+
+    async def list_projects(request: Request) -> Response:
+        forbidden = authorize_request(request)
+        if forbidden is not None:
+            return forbidden
+        try:
+            _strict_query(request, set())
+            return _bounded_json_response(
+                {"projects": [_project_json(project, include_paths=True) for project in projects]}
+            )
+        except Exception:
+            return _internal_error()
 
     async def list_definitions(request: Request) -> Response:
         forbidden = authorize_request(request)
@@ -81,15 +98,24 @@ def create_workflow_definition_routes(
         if repository is None:
             return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
         try:
-            query = _strict_query(request, {"limit", "cursor"})
+            query = _strict_query(request, {"limit", "cursor", "project_id", "unassigned"})
             limit = _parse_positive_query_integer(query.get("limit", "50"), maximum=100)
             cursor = query.get("cursor")
+            project_id = query.get("project_id")
+            unassigned = _parse_optional_boolean(query.get("unassigned", "false"))
+            if project_id is not None and not project_id:
+                raise DefinitionInvalid("workflow project ID is invalid")
+            if project_id is not None and unassigned:
+                raise DefinitionInvalid("workflow project filter is invalid")
             page = await asyncio.to_thread(
                 _list_definition_page,
                 repository,
                 limit,
                 cursor,
                 enable_d6=enable_d6,
+                project_id=project_id,
+                unassigned=unassigned,
+                known_project_ids=tuple(project.id for project in projects),
             )
             return _bounded_json_response(
                 {
@@ -112,18 +138,25 @@ def create_workflow_definition_routes(
         if repository is None:
             return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
         try:
-            query = _strict_query(request, {"limit", "cursor"})
+            query = _strict_query(request, {"limit", "cursor", "project_id", "unassigned"})
             limit = _parse_positive_query_integer(query.get("limit", "50"), maximum=100)
+            project_id = query.get("project_id")
+            unassigned = _parse_optional_boolean(query.get("unassigned", "false"))
+            if project_id is not None and (not project_id or unassigned):
+                raise DefinitionInvalid("workflow project filter is invalid")
             summaries, next_cursor = await asyncio.to_thread(
                 _list_definition_gui_summaries,
                 repository,
                 limit,
                 query.get("cursor"),
                 enable_d6=enable_d6,
+                project_id=project_id,
+                unassigned=unassigned,
+                known_project_ids=tuple(project.id for project in projects),
             )
             return _bounded_json_response(
                 {
-                    "definitions": list(summaries),
+                    "definitions": [_strict_summary_json(item) for item in summaries],
                     "limit": limit,
                     "next_cursor": next_cursor,
                     "projection": "unverified_summary",
@@ -224,19 +257,51 @@ def create_workflow_definition_routes(
             return JSONResponse({"error": "workflow_service_unavailable"}, status_code=503)
         try:
             payload = await _request_json(request)
-            if set(payload) - {"client_request_id", "revision", "workspace_root", "input"}:
+            if set(payload) - {
+                "client_request_id",
+                "revision",
+                "workspace_root",
+                "input",
+                "project_id",
+                "workspace_id",
+            }:
                 raise WorkflowRequestError("request contains unsupported fields")
-            if not {"client_request_id", "revision", "workspace_root"} <= set(payload):
+            if not {"client_request_id", "revision"} <= set(payload):
                 raise WorkflowRequestError("request is missing required fields")
             client_request_id = payload["client_request_id"]
             revision = payload["revision"]
-            workspace_root = payload["workspace_root"]
             if not isinstance(client_request_id, str):
                 raise WorkflowRequestError("client_request_id must be a string")
             if type(revision) is not int or revision < 1:
                 raise WorkflowRequestError("revision must be a positive integer")
-            if not isinstance(workspace_root, str):
+            workspace_root_value: object
+            has_project_selection = "project_id" in payload or "workspace_id" in payload
+            if has_project_selection:
+                project_id = payload.get("project_id")
+                workspace_id = payload.get("workspace_id")
+                if not isinstance(project_id, str) or not isinstance(workspace_id, str):
+                    raise WorkflowRequestError("project and workspace IDs are required")
+                resolved_workspace_root = _resolve_project_workspace(
+                    projects, project_id, workspace_id
+                )
+                workspace_root_value = resolved_workspace_root
+                supplied_root = payload.get("workspace_root")
+                if supplied_root is not None and (
+                    not isinstance(supplied_root, str)
+                    or _normalized_workspace_path(supplied_root)
+                    != _normalized_workspace_path(resolved_workspace_root)
+                ):
+                    raise WorkflowRequestError("workspace does not belong to the project")
+                metadata = repository.get_metadata(request.path_params["definition_id"])
+                if metadata.project_id != project_id:
+                    raise WorkflowRequestError("workflow definition does not belong to the project")
+            else:
+                workspace_root_value = payload.get("workspace_root")
+                if not isinstance(workspace_root_value, str):
+                    raise WorkflowRequestError("workspace_root must be a string")
+            if not isinstance(workspace_root_value, str):
                 raise WorkflowRequestError("workspace_root must be a string")
+            workspace_root = workspace_root_value
             if ready is None or not ready():
                 return JSONResponse({"error": "bridge_not_ready"}, status_code=503)
             snapshot = await service.start_saved_workflow(
@@ -315,6 +380,61 @@ def create_workflow_definition_routes(
             )
         except DefinitionError as error:
             return _definition_error(error)
+        except Exception:
+            return _internal_error()
+
+    async def get_definition_metadata(request: Request) -> Response:
+        forbidden = authorize_request(request)
+        if forbidden is not None:
+            return forbidden
+        if repository is None:
+            return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
+        try:
+            _strict_query(request, set())
+            metadata = await asyncio.to_thread(
+                repository.get_metadata,
+                request.path_params["definition_id"],
+            )
+            return _bounded_json_response(_metadata_json(metadata))
+        except DefinitionError as error:
+            return _definition_error(error)
+        except Exception:
+            return _internal_error()
+
+    async def update_definition_metadata(request: Request) -> Response:
+        forbidden = authorize_request(request)
+        if forbidden is not None:
+            return forbidden
+        if repository is None:
+            return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
+        try:
+            payload = await _request_json(request)
+            if set(payload) - {"project_id", "title", "expected_version"}:
+                raise DefinitionInvalid("workflow definition metadata request is invalid")
+            if "expected_version" not in payload or type(payload["expected_version"]) is not int:
+                raise DefinitionInvalid("workflow definition metadata version is invalid")
+            current = await asyncio.to_thread(
+                repository.get_metadata,
+                request.path_params["definition_id"],
+            )
+            project_id = payload.get("project_id", current.project_id)
+            title = payload.get("title", current.title)
+            if project_id is not None and not isinstance(project_id, str):
+                raise DefinitionInvalid("workflow project ID is invalid")
+            if title is not None and not isinstance(title, str):
+                raise DefinitionInvalid("workflow title is invalid")
+            metadata = await asyncio.to_thread(
+                repository.update_metadata,
+                request.path_params["definition_id"],
+                project_id=project_id,
+                title=title,
+                expected_version=payload["expected_version"],
+            )
+            return _bounded_json_response(_metadata_json(metadata))
+        except DefinitionError as error:
+            return _definition_error(error)
+        except ValueError:
+            return _invalid_error()
         except Exception:
             return _internal_error()
 
@@ -450,6 +570,7 @@ def create_workflow_definition_routes(
 
     # Keep the static validation path ahead of the dynamic definition ID route.
     return [
+        Route("/ui-api/control/workflow-projects", list_projects, methods=["GET"]),
         Route("/ui-api/control/workflow-definitions", list_definitions, methods=["GET"]),
         Route(
             "/ui-api/control/workflow-definitions-summary",
@@ -466,6 +587,16 @@ def create_workflow_definition_routes(
             "/ui-api/control/workflow-definitions/{definition_id}/runs",
             start_saved_run,
             methods=["POST"],
+        ),
+        Route(
+            "/ui-api/control/workflow-definitions/{definition_id}/metadata",
+            get_definition_metadata,
+            methods=["GET"],
+        ),
+        Route(
+            "/ui-api/control/workflow-definitions/{definition_id}/metadata",
+            update_definition_metadata,
+            methods=["PATCH"],
         ),
         Route(
             "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}",
@@ -517,11 +648,28 @@ def _list_definition_page(
     cursor: str | None,
     *,
     enable_d6: bool,
+    project_id: str | None = None,
+    unassigned: bool = False,
+    known_project_ids: tuple[str, ...] = (),
 ) -> DefinitionPage:
     list_d6 = getattr(repository, "list_d6", None)
     if enable_d6 and _supports_d6(repository) and callable(list_d6):
-        return cast(Callable[[int, str | None], DefinitionPage], list_d6)(limit, cursor)
-    return repository.list(limit, cursor)
+        return cast(Callable[..., DefinitionPage], list_d6)(
+            limit,
+            cursor,
+            project_id=project_id,
+            unassigned=unassigned,
+            known_project_ids=known_project_ids,
+        )
+    if project_id is None and not unassigned:
+        return repository.list(limit, cursor)
+    return repository.list(
+        limit,
+        cursor,
+        project_id=project_id,
+        unassigned=unassigned,
+        known_project_ids=known_project_ids,
+    )
 
 
 def _list_definition_gui_summaries(
@@ -530,18 +678,37 @@ def _list_definition_gui_summaries(
     cursor: str | None,
     *,
     enable_d6: bool,
+    project_id: str | None = None,
+    unassigned: bool = False,
+    known_project_ids: tuple[str, ...] = (),
 ) -> tuple[tuple[dict[str, object], ...], str | None]:
     summary_getter = getattr(repository, "list_gui_summaries", None)
     if enable_d6 and _supports_d6(repository) and callable(summary_getter):
         typed_summary_getter = cast(
             Callable[
-                [int, str | None],
+                ...,
                 tuple[tuple[dict[str, object], ...], str | None],
             ],
             summary_getter,
         )
-        return typed_summary_getter(limit, cursor)
-    page = _list_definition_page(repository, limit, cursor, enable_d6=enable_d6)
+        if project_id is None and not unassigned:
+            return typed_summary_getter(limit, cursor)
+        return typed_summary_getter(
+            limit,
+            cursor,
+            project_id=project_id,
+            unassigned=unassigned,
+            known_project_ids=known_project_ids,
+        )
+    page = _list_definition_page(
+        repository,
+        limit,
+        cursor,
+        enable_d6=enable_d6,
+        project_id=project_id,
+        unassigned=unassigned,
+        known_project_ids=known_project_ids,
+    )
     summaries = tuple(
         {
             **_summary_json(item),
@@ -784,6 +951,14 @@ def _parse_positive_query_integer(value: str, *, maximum: int | None = None) -> 
     return parsed
 
 
+def _parse_optional_boolean(value: str) -> bool:
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    raise DefinitionInvalid("workflow definition list filter is invalid")
+
+
 def _parse_path_revision(value: str) -> int:
     return _parse_positive_query_integer(value)
 
@@ -800,6 +975,15 @@ def _summary_json(summary: DefinitionSummary, *, include_contract: bool = False)
         "updated_at": summary.updated_at,
         "etag": summary.etag,
     }
+    if summary.metadata_version > 0 or summary.project_id is not None or summary.title is not None:
+        result.update(
+            {
+                "project_id": summary.project_id,
+                "title": summary.title,
+                "metadata_version": summary.metadata_version,
+                "metadata_updated_at": summary.metadata_updated_at,
+            }
+        )
     if include_contract and summary.contract_version is not None:
         result.update(
             {
@@ -809,6 +993,61 @@ def _summary_json(summary: DefinitionSummary, *, include_contract: bool = False)
             }
         )
     return result
+
+
+def _strict_summary_json(summary: Mapping[str, Any]) -> dict[str, Any]:
+    result = dict(summary)
+    if not (
+        result.get("metadata_version", 0) > 0
+        or result.get("project_id") is not None
+        or result.get("title") is not None
+    ):
+        for key in ("project_id", "title", "metadata_version", "metadata_updated_at"):
+            result.pop(key, None)
+    return result
+
+
+def _project_json(project: WorkflowProjectConfig, *, include_paths: bool) -> dict[str, Any]:
+    return {
+        "id": project.id,
+        "name": project.name,
+        "workspaces": [
+            {
+                "id": workspace.id,
+                "name": workspace.name,
+                **({"path": workspace.path} if include_paths else {}),
+            }
+            for workspace in project.workspaces
+        ],
+    }
+
+
+def _resolve_project_workspace(
+    projects: Sequence[WorkflowProjectConfig], project_id: str, workspace_id: str
+) -> str:
+    for project in projects:
+        if project.id != project_id:
+            continue
+        for workspace in project.workspaces:
+            if workspace.id == workspace_id:
+                return workspace.path
+    raise WorkflowRequestError("project workspace was not found")
+
+
+def _normalized_workspace_path(value: str) -> str:
+    if ntpath.isabs(value):
+        return ntpath.normcase(ntpath.normpath(value))
+    return os.path.normcase(os.path.normpath(value))
+
+
+def _metadata_json(metadata: Any) -> dict[str, Any]:
+    return {
+        "definition_id": metadata.definition_id,
+        "project_id": metadata.project_id,
+        "title": metadata.title,
+        "version": metadata.version,
+        "updated_at": metadata.updated_at,
+    }
 
 
 def _revision_metadata(
@@ -888,6 +1127,8 @@ def _definition_error(error: DefinitionError) -> JSONResponse:
         return JSONResponse({"error": "invalid"}, status_code=400)
     if isinstance(error, DefinitionNotFound):
         return JSONResponse({"error": "not_found"}, status_code=404)
+    if isinstance(error, DefinitionMetadataConflict):
+        return JSONResponse({"error": "metadata_conflict"}, status_code=409)
     if isinstance(error, DefinitionMutationConflict):
         return JSONResponse({"error": "mutation_conflict"}, status_code=409)
     if isinstance(error, DefinitionPreconditionFailed):

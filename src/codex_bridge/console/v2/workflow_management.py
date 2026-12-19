@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QWidget
 
+from ...config import WorkflowProjectConfig
 from ..common.runtime import RuntimeController
 from ..i18n import tr
 from ..workflow_controller import (
@@ -42,6 +43,7 @@ class _WorkflowV2ViewPort(WorkflowManagementViewPort):
         self._shell = shell
         self._start_enabled = False
         self._definitions_enabled = False
+        self.allow_parallel_definition_requests = True
         self.applying_workflows = False
 
     def set_bridge_ready(self, ready: bool) -> None:
@@ -60,7 +62,7 @@ class _WorkflowV2ViewPort(WorkflowManagementViewPort):
     ) -> WorkflowListUpdate:
         self.applying_workflows = True
         try:
-            result = self._navigation.set_workflows(
+            result = self._workspace.set_workflows(
                 rows,
                 selected_workflow_id=selected_workflow_id,
             )
@@ -80,6 +82,9 @@ class _WorkflowV2ViewPort(WorkflowManagementViewPort):
 
     def set_error_classification(self, code: str) -> None:
         self._workspace.set_error_classification(code)
+
+    def set_selected_workflow_id(self, workflow_id: str | None) -> None:
+        self._workspace.set_selected_workflow_id(workflow_id)
 
     def set_result(self, payload: object) -> None:
         self._workspace.set_result(payload)
@@ -123,7 +128,7 @@ class _WorkflowV2ViewPort(WorkflowManagementViewPort):
     def set_list_status(self, state: str, **details: object) -> None:
         message = details.get("message")
         count = details.get("count")
-        self._navigation.set_list_status(
+        self._workspace.set_list_status(
             state,
             message=message if isinstance(message, str) else None,
             count=count if isinstance(count, int) else None,
@@ -164,8 +169,6 @@ class WorkflowManagementV2Adapter(WorkflowManagementController):
             parent=parent,
             retain_graph_on_readiness_loss=True,
         )
-        self._navigation.workflow_selected.connect(self._on_workflow_selected)
-        self._navigation.selection_cleared.connect(self._on_selection_cleared)
         definitions.saved_run_accepted.connect(self.saved_run_accepted)
         definitions.controller.saved_run_session_changed.connect(self._update_buttons)
 
@@ -306,7 +309,6 @@ class WorkflowManagementV2Adapter(WorkflowManagementController):
             and token == self._availability[1]
             and self._auth_blocked_token != token
             and self._inflight is None
-            and not self._definitions.is_open
             and not self._shutdown
         )
 
@@ -321,12 +323,15 @@ class WorkflowV2Feature(QObject):
         client: WorkflowManagementClient,
         runtime: RuntimeController,
         allowed_roots: Sequence[str],
+        projects: Sequence[WorkflowProjectConfig],
     ) -> None:
         super().__init__(owner)
         self._shell = shell
+        self._projects = tuple(projects)
         self._window_visible = False
         self._graph_visible = False
         self.navigation = WorkflowNavigationPage()
+        self.navigation.set_projects(projects)
         self.navigation.new_definition_button.hide()
         self.workspace = WorkflowWorkspacePage()
         self.definition_session = DefinitionEditingSession()
@@ -338,6 +343,7 @@ class WorkflowV2Feature(QObject):
             saved_run_start_enabled=True,
             presentation_mode="v2",
         )
+        self.definition_editor.set_metadata_projects(projects)
         self.workspace.set_definitions_editor(self.definition_editor)
         self._shell.set_workflow_page(self.workspace, self.navigation)
         self.definition_adapter = WorkflowDefinitionsV2Adapter(
@@ -347,6 +353,7 @@ class WorkflowV2Feature(QObject):
             self._readiness_snapshot,
             self.definition_editor,
             self.navigation.definition_list_widget,
+            projects=projects,
             saved_run_start_allowed=self._saved_run_start_allowed,
         )
         self.graph_port = WorkflowGraphWidgetBinding(
@@ -372,8 +379,6 @@ class WorkflowV2Feature(QObject):
         self.controller.accepted_workflow.connect(self._on_ad_hoc_accepted)
         self.definition_adapter.saved_run_accepted.connect(self._on_saved_run_accepted)
         self.navigation.subpage_selected.connect(self._on_subpage_selected)
-        self.navigation.workflow_selected.connect(self._on_workflow_selected)
-        self.navigation.selection_cleared.connect(self._on_selection_cleared)
         self.workspace.graph_visibility_changed.connect(self._on_graph_visibility_changed)
         self.workspace.graph_v2_widget.child_graph_requested.connect(
             self.controller._request_child_graph
@@ -384,7 +389,34 @@ class WorkflowV2Feature(QObject):
         self.workspace.graph_v2_widget.scope_changed.connect(
             self.controller._on_execution_scope_changed
         )
+        self.workspace.back_to_definitions_button.clicked.connect(
+            lambda: self.navigation.select_subpage(DEFINITIONS_SUBPAGE)
+        )
         self._shell.mode_changed.connect(self._sync_activation)
+        self.navigation.project_filter_changed.connect(self._on_project_filter_changed)
+        self.workspace.history_scope_changed.connect(self._on_history_scope_changed)
+        self.workspace.subpage_changed.connect(self._on_workspace_subpage_changed)
+        self.workspace.workflow_selected.connect(self._on_workflow_selected)
+        self.workspace.selection_cleared.connect(self._on_selection_cleared)
+        self.definition_adapter.controller.definition_selected.connect(self._on_definition_selected)
+        self.definition_adapter.controller.definition_cleared.connect(self._on_definition_cleared)
+        self.definition_editor.revision_spin.valueChanged.connect(
+            self._on_definition_revision_changed
+        )
+        self.navigation.definition_list_widget.definition_list.verticalScrollBar().valueChanged.connect(
+            self._load_more_definitions_near_end
+        )
+        selected_filter = self.navigation.project_selector.currentData()
+        if isinstance(selected_filter, tuple) and len(selected_filter) == 2:
+            self.definition_adapter.set_project_filter(
+                selected_filter[0], unassigned=selected_filter[1]
+            )
+        self.workspace.set_history_scope(True)
+        self.controller.set_workflow_history_filter(
+            None,
+            None,
+            unassigned=True,
+        )
         self._sync_workflow_subpage(self.navigation.subpage)
 
     @property
@@ -433,19 +465,31 @@ class WorkflowV2Feature(QObject):
 
     def shutdown(self) -> None:
         self._window_visible = False
-        self.navigation.subpage_selected.disconnect(self._on_subpage_selected)
-        self.navigation.workflow_selected.disconnect(self._on_workflow_selected)
-        self.navigation.selection_cleared.disconnect(self._on_selection_cleared)
-        self.workspace.graph_visibility_changed.disconnect(self._on_graph_visibility_changed)
-        self.workspace.graph_v2_widget.child_graph_requested.disconnect(
-            self.controller._request_child_graph
-        )
-        self.workspace.graph_v2_widget.refresh_events_requested.disconnect(
-            self.controller._reload_graph_events
-        )
-        self.workspace.graph_v2_widget.scope_changed.disconnect(
-            self.controller._on_execution_scope_changed
-        )
+        for signal, handler in (
+            (self.navigation.subpage_selected, self._on_subpage_selected),
+            (self.workspace.workflow_selected, self._on_workflow_selected),
+            (self.workspace.selection_cleared, self._on_selection_cleared),
+            (self.workspace.subpage_changed, self._on_workspace_subpage_changed),
+            (self.definition_adapter.controller.definition_selected, self._on_definition_selected),
+            (self.definition_adapter.controller.definition_cleared, self._on_definition_cleared),
+            (self.workspace.graph_visibility_changed, self._on_graph_visibility_changed),
+            (
+                self.workspace.graph_v2_widget.child_graph_requested,
+                self.controller._request_child_graph,
+            ),
+            (
+                self.workspace.graph_v2_widget.refresh_events_requested,
+                self.controller._reload_graph_events,
+            ),
+            (
+                self.workspace.graph_v2_widget.scope_changed,
+                self.controller._on_execution_scope_changed,
+            ),
+        ):
+            try:
+                signal.disconnect(handler)
+            except (RuntimeError, TypeError):
+                pass
         self.controller.shutdown()
 
     def set_window_visible(self, visible: bool) -> None:
@@ -457,10 +501,11 @@ class WorkflowV2Feature(QObject):
     def refresh_current(self) -> bool:
         if self._shell.current_page_index != 1:
             return False
-        if self.navigation.subpage == RUN_HISTORY_SUBPAGE and self._window_visible:
-            self.controller.refresh()
-        elif self.is_definitions_active:
+        if self.is_definitions_active:
             self.definition_adapter.refresh()
+            self.controller.refresh()
+        elif self.is_run_history_active:
+            self.controller.refresh()
         return True
 
     def route_new_action(self, thread_action: Callable[[], None]) -> None:
@@ -472,6 +517,13 @@ class WorkflowV2Feature(QObject):
             self.definition_adapter.new_definition()
 
     def _on_ad_hoc_accepted(self, workflow_id: str) -> None:
+        self.workspace.set_history_scope(True)
+        self.controller.set_workflow_history_filter(
+            None,
+            None,
+            unassigned=True,
+        )
+        self.controller._pending_selected_workflow_id = workflow_id
         self.workspace.set_selected_workflow_id(workflow_id)
         if not self._window_visible or self._shell.current_page_index == 0:
             self.navigation.select_subpage(RUN_HISTORY_SUBPAGE)
@@ -481,13 +533,95 @@ class WorkflowV2Feature(QObject):
         self.navigation.select_subpage(RUN_HISTORY_SUBPAGE)
 
     def _on_workflow_selected(self, workflow_id: str) -> None:
+        self.controller._on_workflow_selected(workflow_id)
         self.workspace.set_selected_workflow_id(workflow_id)
 
     def _on_selection_cleared(self) -> None:
+        self.controller._on_selection_cleared()
+        self.navigation.select_subpage(DEFINITIONS_SUBPAGE)
         self.workspace.set_selected_workflow_id(None)
 
     def _on_graph_visibility_changed(self, _active: bool) -> None:
         self._sync_graph_visibility()
+
+    def _on_project_filter_changed(self, selection: object) -> None:
+        if not isinstance(selection, tuple) or len(selection) != 2:
+            return
+        project_id, unassigned = selection
+        if (project_id is not None and not isinstance(project_id, str)) or not isinstance(
+            unassigned, bool
+        ):
+            return
+        previous_project_id, previous_unassigned = self.definition_adapter.controller.project_filter
+        if not self.definition_adapter.set_project_filter(project_id, unassigned=unassigned):
+            self.navigation.select_project_filter(
+                previous_project_id,
+                unassigned=previous_unassigned,
+            )
+            return
+        self.definition_editor.set_default_project(project_id)
+        self.navigation.select_subpage(DEFINITIONS_SUBPAGE)
+        self.workspace.set_history_scope(True)
+        self.controller.set_workflow_history_filter(
+            None,
+            None,
+            unassigned=True,
+        )
+
+    def _on_history_scope_changed(self, unassigned: bool) -> None:
+        if unassigned:
+            self.controller.set_workflow_history_filter(
+                None,
+                None,
+                unassigned=True,
+            )
+            return
+        self._set_selected_revision_history_filter()
+
+    def _on_definition_selected(self, definition_id: str) -> None:
+        row = self.navigation.definition_list_widget.row_for(definition_id)
+        if row is not None:
+            project_id = row.get("project_id")
+            title = row.get("title")
+            version = row.get("metadata_version")
+            self.definition_editor.set_metadata_state(
+                definition_id=definition_id,
+                project_id=project_id if isinstance(project_id, str) else None,
+                title=title if isinstance(title, str) else None,
+                version=version if type(version) is int else 0,
+            )
+        self.workspace.set_history_scope(False, selected_revision_available=True)
+        latest = row.get("latest_revision") if row is not None else None
+        self.controller.set_workflow_history_filter(
+            definition_id,
+            latest if type(latest) is int else None,
+        )
+
+    def _on_definition_cleared(self) -> None:
+        self.workspace.set_history_scope(True)
+        self.controller.set_workflow_history_filter(
+            None,
+            None,
+            unassigned=True,
+        )
+
+    def _on_definition_revision_changed(self, _revision: int) -> None:
+        if self.definition_session.current_definition_id is None:
+            return
+        self._set_selected_revision_history_filter()
+
+    def _set_selected_revision_history_filter(self) -> None:
+        definition_id = self.definition_session.current_definition_id
+        revision = self.definition_session.selected_revision
+        self.controller.set_workflow_history_filter(
+            definition_id,
+            revision if definition_id is not None and revision > 0 else None,
+        )
+
+    def _load_more_definitions_near_end(self, value: int) -> None:
+        scrollbar = self.navigation.definition_list_widget.definition_list.verticalScrollBar()
+        if value >= scrollbar.maximum() - 8:
+            self.definition_adapter.load_more()
 
     def _sync_graph_visibility(self) -> None:
         active = self.is_graph_active
@@ -500,18 +634,18 @@ class WorkflowV2Feature(QObject):
         self._sync_workflow_subpage(subpage)
         self._sync_activation()
 
+    def _on_workspace_subpage_changed(self, subpage: str) -> None:
+        self.navigation.select_subpage(subpage)
+
     def _sync_workflow_subpage(self, subpage: str) -> None:
         self.workspace.set_subpage(subpage)
         self._shell.set_workflow_subpage(subpage)
 
     def _sync_activation(self, _page_index: int | None = None) -> None:
         self._sync_graph_visibility()
-        if self.is_run_history_active:
-            self.definition_adapter.deactivate_view()
-            self.controller.activate()
-        elif self.is_definitions_active:
-            self.controller.deactivate()
+        if self._window_visible and self._shell.current_page_index == 1:
             self.definition_adapter.open()
+            self.controller.activate()
         else:
             self.definition_adapter.deactivate_view()
             self.controller.deactivate()

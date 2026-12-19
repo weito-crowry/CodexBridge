@@ -7,12 +7,14 @@ from PySide6.QtCore import QModelIndex, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QBrush, QResizeEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QComboBox,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QSplitter,
     QStackedWidget,
     QTabWidget,
     QTreeWidget,
@@ -54,6 +56,7 @@ class WorkflowNavigationPage(QWidget):
     """V2's Workflow navigation and fetched run summary list."""
 
     subpage_selected = Signal(str)
+    project_filter_changed = Signal(object)
     workflow_selected = Signal(str)
     selection_cleared = Signal()
 
@@ -80,7 +83,13 @@ class WorkflowNavigationPage(QWidget):
         self.subpage_button_group.addButton(self.run_history_button)
         mode_layout.addWidget(self.definitions_button, 1)
         mode_layout.addWidget(self.run_history_button, 1)
-        layout.addLayout(mode_layout)
+        self.definitions_button.hide()
+        self.run_history_button.hide()
+
+        self.project_selector = QComboBox(self)
+        self.project_selector.setObjectName("v2WorkflowProjectSelector")
+        self.project_selector.setAccessibleName(tr("Workflow project"))
+        layout.addWidget(self.project_selector)
 
         self.subpage_stack = QStackedWidget(self)
         self.definitions_navigation = QWidget(self.subpage_stack)
@@ -96,6 +105,7 @@ class WorkflowNavigationPage(QWidget):
             self.definitions_navigation,
             filter_enabled=True,
             show_list_status=True,
+            title_only=True,
         )
         self.definitions_list = self.definition_list_widget.definition_list
         self.definition_search_edit = self.definition_list_widget.search_edit
@@ -103,6 +113,7 @@ class WorkflowNavigationPage(QWidget):
         self.definitions_refresh_button = self.definition_list_widget.update_button
         self.definitions_load_more_button = self.definition_list_widget.load_more_button
         self.new_definition_button = self.definition_list_widget.new_button
+        self.project_selector.currentIndexChanged.connect(self._project_filter_selected)
         definitions_layout.addWidget(self.definition_list_widget, 1)
 
         run_layout = QVBoxLayout(self.run_history_navigation)
@@ -139,6 +150,54 @@ class WorkflowNavigationPage(QWidget):
         self.select_subpage(DEFINITIONS_SUBPAGE, emit=False)
         self.set_list_status("not_loaded")
 
+    def set_projects(self, projects: Sequence[object]) -> None:
+        blocker = QSignalBlocker(self.project_selector)
+        self.project_selector.clear()
+        for project in projects:
+            project_id = getattr(project, "id", None)
+            project_name = getattr(project, "name", None)
+            if isinstance(project_id, str) and isinstance(project_name, str):
+                self.project_selector.addItem(project_name, (project_id, False))
+                self.project_selector.setItemData(
+                    self.project_selector.count() - 1,
+                    project_id,
+                    Qt.ItemDataRole.ToolTipRole,
+                )
+        self.project_selector.addItem(tr("Unassigned"), (None, bool(projects)))
+        self.project_selector.setCurrentIndex(0)
+        del blocker
+
+    @property
+    def project_filter(self) -> tuple[str | None, bool]:
+        value = self.project_selector.currentData()
+        if (
+            isinstance(value, tuple)
+            and len(value) == 2
+            and (value[0] is None or isinstance(value[0], str))
+            and isinstance(value[1], bool)
+        ):
+            return value
+        return None, True
+
+    def select_project_filter(self, project_id: str | None, *, unassigned: bool) -> None:
+        target = (project_id, unassigned)
+        for index in range(self.project_selector.count()):
+            if self.project_selector.itemData(index) == target:
+                blocker = QSignalBlocker(self.project_selector)
+                self.project_selector.setCurrentIndex(index)
+                del blocker
+                return
+
+    def _project_filter_selected(self, index: int) -> None:
+        selection = self.project_selector.itemData(index)
+        if (
+            isinstance(selection, tuple)
+            and len(selection) == 2
+            and (selection[0] is None or isinstance(selection[0], str))
+            and isinstance(selection[1], bool)
+        ):
+            self.project_filter_changed.emit(selection)
+
     @property
     def subpage(self) -> str:
         return self._subpage
@@ -155,7 +214,8 @@ class WorkflowNavigationPage(QWidget):
         is_run_history = resolved == RUN_HISTORY_SUBPAGE
         self.definitions_button.setChecked(not is_run_history)
         self.run_history_button.setChecked(is_run_history)
-        self.subpage_stack.setCurrentIndex(1 if is_run_history else 0)
+        # The sidebar remains on project/title navigation; the central workspace
+        # owns run history and run details.
         if emit:
             self.subpage_selected.emit(resolved)
 
@@ -329,6 +389,10 @@ class WorkflowWorkspacePage(QWidget):
     """Central V2 Workflow workspace for definitions and read-only run monitoring."""
 
     graph_visibility_changed = Signal(bool)
+    workflow_selected = Signal(str)
+    selection_cleared = Signal()
+    history_scope_changed = Signal(bool)
+    subpage_changed = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -338,6 +402,8 @@ class WorkflowWorkspacePage(QWidget):
         self._result_snapshot_loaded = False
         self._read_errors: dict[str, str | None] = {"detail": None, "result": None}
         self._selected_workflow_id: str | None = None
+        self._history_rows: dict[str, dict[str, object]] = {}
+        self._history_has_snapshot = False
         self._graph_tab_active = True
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
@@ -359,15 +425,56 @@ class WorkflowWorkspacePage(QWidget):
         self.definitions_placeholder_label.setObjectName("v2WorkflowDefinitionsPlaceholder")
         self.definitions_placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.definitions_placeholder_label.setWordWrap(True)
-        definitions_layout.addStretch(1)
-        definitions_layout.addWidget(self.definitions_placeholder_label)
-        definitions_layout.addStretch(1)
+        self.definitions_splitter = QSplitter(Qt.Orientation.Vertical, self.definitions_page)
+        self.definitions_splitter.setObjectName("v2WorkflowDefinitionsAndHistory")
+        self.definitions_splitter.addWidget(self.definitions_placeholder_label)
+        self.history_panel = QWidget(self.definitions_splitter)
+        history_layout = QVBoxLayout(self.history_panel)
+        history_layout.setContentsMargins(4, 4, 4, 4)
+        history_layout.setSpacing(4)
+        history_controls = QHBoxLayout()
+        history_controls.addWidget(QLabel(tr("Revision history"), self.history_panel))
+        self.history_scope_selector = QComboBox(self.history_panel)
+        self.history_scope_selector.setObjectName("v2WorkflowHistoryScope")
+        self.history_scope_selector.addItem(tr("Selected revision"), False)
+        self.history_scope_selector.addItem(tr("Unassigned or legacy runs"), True)
+        self.history_scope_selector.currentIndexChanged.connect(self._history_scope_selected)
+        history_controls.addWidget(self.history_scope_selector)
+        history_layout.addLayout(history_controls)
+        self.history_status_label = QLabel(
+            tr("Run history has not been loaded."), self.history_panel
+        )
+        self.history_status_label.setObjectName("v2WorkflowRunListStatus")
+        self.history_status_label.setWordWrap(True)
+        history_layout.addWidget(self.history_status_label)
+        self.workflow_list = QTreeWidget(self.history_panel)
+        self.workflow_list.setObjectName("v2WorkflowRunList")
+        self.workflow_list.setHeaderLabels([tr("Workflow"), tr("Status"), tr("Updated")])
+        self.workflow_list.setRootIsDecorated(False)
+        self.workflow_list.setItemsExpandable(False)
+        self.workflow_list.setUniformRowHeights(True)
+        self.workflow_list.setSelectionBehavior(QTreeWidget.SelectionBehavior.SelectRows)
+        self.workflow_list.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
+        self.workflow_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.workflow_list.header().setStretchLastSection(True)
+        self.workflow_list.setAccessibleName(tr("Workflow run history"))
+        self.workflow_list.currentItemChanged.connect(self._on_history_item_changed)
+        history_layout.addWidget(self.workflow_list, 1)
+        self.definitions_splitter.addWidget(self.history_panel)
+        self.definitions_splitter.setSizes([600, 220])
+        definitions_layout.addWidget(self.definitions_splitter, 1)
         self.subpage_stack.addWidget(self.definitions_page)
 
         self.run_page = QWidget(self.subpage_stack)
         run_layout = QVBoxLayout(self.run_page)
         run_layout.setContentsMargins(0, 0, 0, 0)
         run_layout.setSpacing(4)
+        self.back_to_definitions_button = QPushButton(tr("Back to run history"), self.run_page)
+        self.back_to_definitions_button.setObjectName("v2WorkflowBackToDefinitions")
+        self.back_to_definitions_button.clicked.connect(
+            lambda: self.set_subpage(DEFINITIONS_SUBPAGE)
+        )
+        run_layout.addWidget(self.back_to_definitions_button, 0, Qt.AlignmentFlag.AlignLeft)
         header = QGridLayout()
         header.setHorizontalSpacing(8)
         header.setVerticalSpacing(3)
@@ -501,22 +608,152 @@ class WorkflowWorkspacePage(QWidget):
         if getattr(self, "_definitions_editor", None) is editor:
             return
         self._definitions_editor = editor
-        while self._definitions_layout.count():
-            item = self._definitions_layout.takeAt(0)
-            if item is None:
-                break
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.deleteLater()
-        editor.setParent(self.definitions_page)
-        self._definitions_layout.addWidget(editor, 1)
+        replaced_widget = self.definitions_splitter.replaceWidget(0, editor)
+        if replaced_widget is not None:
+            replaced_widget.deleteLater()
+
+    def set_list_status(
+        self,
+        state: str,
+        *,
+        message: str | None = None,
+        count: int | None = None,
+        truncated: bool = False,
+    ) -> None:
+        if state == "loaded":
+            self._history_has_snapshot = True
+            displayed = tr("Showing {p0} loaded runs", p0=count or 0)
+            if truncated:
+                displayed = tr("Showing the newest 50 workflows")
+        elif state == "empty":
+            self._history_has_snapshot = True
+            displayed = tr("No runs found.")
+        elif state == "loading":
+            displayed = (
+                tr("Refreshing run history; previous results remain visible.")
+                if self._history_has_snapshot
+                else tr("Loading run history…")
+            )
+        elif state in {"stale", "unavailable"}:
+            displayed = (
+                tr("Showing previously loaded run history.")
+                if self._history_has_snapshot
+                else tr("Run history has not been loaded.")
+                if state == "stale"
+                else tr("Workflow connection is unavailable.")
+            )
+        elif state == "failed":
+            displayed = (
+                tr("Could not update run history; showing previous results.")
+                if self._history_has_snapshot
+                else tr("Could not load run history.")
+            )
+        else:
+            displayed = tr("Run history has not been loaded.")
+        self.history_status_label.setText(f"{displayed}\n{message}" if message else displayed)
+
+    @property
+    def unassigned_history_selected(self) -> bool:
+        return self.history_scope_selector.currentData() is True
+
+    def _history_scope_selected(self, _index: int) -> None:
+        self.history_scope_changed.emit(self.unassigned_history_selected)
+
+    def set_workflows(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        *,
+        selected_workflow_id: str | None,
+    ) -> WorkflowListUpdate:
+        previous_rows = self._history_rows
+        current = {
+            workflow_id: dict(row)
+            for row in rows
+            if isinstance((workflow_id := row.get("workflow_id")), str)
+        }
+        self._history_rows = current
+        if selected_workflow_id is not None:
+            self._selected_workflow_id = selected_workflow_id
+        selected = self._selected_workflow_id
+        previous_scroll = self.workflow_list.verticalScrollBar().value()
+        blocker = QSignalBlocker(self.workflow_list)
+        self.workflow_list.clear()
+        selected_item: QTreeWidgetItem | None = None
+        for _workflow_id, row in current.items():
+            formatted = _format_workflow_row(row)
+            if formatted is None:
+                continue
+            safe_id, _summary = formatted
+            status = workflow_run_status_presentation(
+                row.get("status"),
+                row.get("business_status"),
+                verified=row.get("status_verified") is not False,
+            )
+            item = QTreeWidgetItem(
+                [
+                    _short_id(safe_id),
+                    status.label,
+                    _display_identifier(row.get("updated_at")),
+                ]
+            )
+            item.setData(0, Qt.ItemDataRole.UserRole, safe_id)
+            item.setData(1, Qt.ItemDataRole.UserRole + 1, status.state)
+            item.setForeground(1, QBrush(workflow_status_color(status, self)))
+            item.setToolTip(0, safe_id)
+            item.setToolTip(1, status.tooltip)
+            item.setToolTip(2, item.text(2))
+            self.workflow_list.addTopLevelItem(item)
+            if selected == safe_id:
+                selected_item = item
+        if selected_item is not None:
+            self.workflow_list.setCurrentItem(selected_item)
+            selected_item.setSelected(True)
+        else:
+            self.workflow_list.setCurrentIndex(QModelIndex())
+            self.workflow_list.clearSelection()
+        self.workflow_list.verticalScrollBar().setValue(previous_scroll)
+        del blocker
+        self._history_has_snapshot = True
+        selected_row_changed = (
+            selected is not None
+            and selected in current
+            and current.get(selected) != previous_rows.get(selected)
+        )
+        return WorkflowListUpdate(selected, selected_row_changed)
+
+    def _on_history_item_changed(
+        self, current: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None
+    ) -> None:
+        workflow_id = current.data(0, Qt.ItemDataRole.UserRole) if current is not None else None
+        if not isinstance(workflow_id, str):
+            self.selection_cleared.emit()
+            return
+        if workflow_id == self._selected_workflow_id:
+            return
+        self._selected_workflow_id = workflow_id
+        self.workflow_selected.emit(workflow_id)
+        self.set_subpage(RUN_HISTORY_SUBPAGE)
 
     def set_subpage(self, subpage: str) -> None:
-        self._subpage = (
-            RUN_HISTORY_SUBPAGE if subpage == RUN_HISTORY_SUBPAGE else DEFINITIONS_SUBPAGE
-        )
+        resolved = RUN_HISTORY_SUBPAGE if subpage == RUN_HISTORY_SUBPAGE else DEFINITIONS_SUBPAGE
+        if resolved == self._subpage:
+            return
+        self._subpage = resolved
         self.subpage_stack.setCurrentIndex(1 if self._subpage == RUN_HISTORY_SUBPAGE else 0)
+        self.subpage_changed.emit(resolved)
+
+    def set_history_scope(
+        self, unassigned: bool, *, selected_revision_available: bool = False
+    ) -> None:
+        self.history_scope_selector.setEnabled(selected_revision_available)
+        target_index = 1 if unassigned else 0
+        if not selected_revision_available:
+            target_index = 1
+        if self.history_scope_selector.currentIndex() == target_index:
+            return
+        blocker = QSignalBlocker(self.history_scope_selector)
+        self.history_scope_selector.setCurrentIndex(target_index)
+        del blocker
 
     def set_run_details_expanded(self, expanded: bool) -> None:
         self.run_details_panel.setVisible(expanded)

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from codex_bridge.config import WorkflowProjectConfig, WorkflowWorkspaceConfig
 from codex_bridge.console import thread_interactions
 from codex_bridge.console.codex_resolver import CodexResolution
 from codex_bridge.console.codex_updates import CodexUpdateInfo
@@ -210,7 +211,22 @@ def _instrument_v2_workflow_client(client: FakeClient):
         calls.append({"kind": kind, "key": key, "token": token, **values})
         return True
 
-    client.get_control_workflows = lambda token, *, key: record("list", key=key, token=token)
+    client.get_control_workflows = (
+        lambda token, *, key, definition_id=None, revision=None, unassigned=False: record(
+            "list",
+            key=key,
+            token=token,
+            **{
+                key: value
+                for key, value in (
+                    ("definition_id", definition_id),
+                    ("revision", revision),
+                    ("unassigned", unassigned),
+                )
+                if value is not None and value is not False
+            },
+        )
+    )
     client.get_control_workflow_detail = lambda workflow_id, token, *, key: record(
         "detail", key=key, token=token, workflow_id=workflow_id
     )
@@ -384,9 +400,9 @@ def _load_v2_saved_revision(
 
 def _open_v2_workflow_runs(window: Any) -> Any:
     window.workflow_button.click()
-    navigation = window._shell.workflow_navigation
-    navigation.run_history_button.click()
-    return navigation
+    workspace = window._shell.workflow_page
+    workspace.set_subpage("runs")
+    return workspace
 
 
 def _succeed_v2_workflow_call(
@@ -410,7 +426,7 @@ def test_v2_workflow_status_projection_uses_locale_and_theme(
     settings.values["appearance/mode"] = theme
     window, _client, _runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
     workflow_id = "workflow-locale-theme"
-    window._shell.workflow_navigation.set_workflows(
+    window._shell.workflow_page.set_workflows(
         [
             {
                 "workflow_id": workflow_id,
@@ -436,7 +452,7 @@ def test_v2_workflow_status_projection_uses_locale_and_theme(
         )
     )
 
-    item = window._shell.workflow_navigation.workflow_list.topLevelItem(0)
+    item = window._shell.workflow_page.workflow_list.topLevelItem(0)
     assert item is not None
     assert item.text(1) == expected_label
     status_label = window._shell.workflow_page.status_value_label
@@ -1149,7 +1165,6 @@ def test_v2_tray_hide_hides_auxiliary_windows_but_keeps_usage_and_auth_polling(
     window.thread_button.click()
     assert runtime.timers.usage_poll_timer.isActive()
     window.workflow_button.click()
-    window._shell.workflow_navigation.run_history_button.click()
     window._account_auth_controller._login_pending = True
     window._account_auth_controller._poll_timer.start()
     runtime.timers.usage_initial_timer.stop()
@@ -3511,17 +3526,15 @@ def test_v2_workflow_run_list_connects_shared_controller_and_requests_graph_afte
     window.show()
     _make_v2_workflow_ready(runtime)
 
-    assert calls == []
     window.workflow_button.click()
-    assert calls == []
     navigation = window._shell.workflow_navigation
     assert navigation.definitions_button.isChecked()
+    assert navigation.run_history_button.isHidden()
+    assert navigation.project_selector.isVisible()
     assert "definition" in window.new_action_button.text().casefold()
     assert window.new_action_button.isEnabled()
     assert isinstance(window._shell.workflow_page, QWidget)
     assert not isinstance(window._shell.workflow_page, QDialog)
-
-    navigation.run_history_button.click()
 
     controller = window._workflow_management_controller
     assert len(calls) == 1
@@ -3552,12 +3565,13 @@ def test_v2_workflow_run_list_connects_shared_controller_and_requests_graph_afte
             "truncated": False,
         },
     )
-    item = navigation.workflow_list.topLevelItem(0)
+    history = window._shell.workflow_page
+    item = history.workflow_list.topLevelItem(0)
     assert item.data(0, Qt.ItemDataRole.UserRole) == workflow_id
     assert "…" in item.text(0)
     assert any(label in item.text(1) for label in ("Status not verified", "状態は未検証です"))
 
-    navigation.workflow_list.setCurrentItem(item)
+    history.workflow_list.setCurrentItem(item)
     detail_call = next(call for call in calls if call["kind"] == "detail")
     assert detail_call["workflow_id"] == workflow_id
     _succeed_v2_workflow_call(
@@ -3592,7 +3606,7 @@ def test_v2_workflow_run_list_connects_shared_controller_and_requests_graph_afte
     )
 
     assert window._shell.workflow_page.workflow_id_label.text() == workflow_id
-    item = navigation.workflow_list.topLevelItem(0)
+    item = window._shell.workflow_page.workflow_list.topLevelItem(0)
     assert item is not None
     assert any(label in item.text(1) for label in ("Success", "成功"))
     assert window._shell.workflow_page.status_value_label.text() == item.text(1)
@@ -3681,14 +3695,20 @@ def test_v2_definition_filter_and_load_more_keep_selection_local(v2_shell_factor
 
     navigation = window._shell.workflow_navigation
     request_count = len(client.workflow_definition_calls)
-    navigation.definition_search_edit.setText("Beta")
     visible_rows = [
         navigation.definitions_list.item(index)
         for index in range(navigation.definitions_list.count())
         if not navigation.definitions_list.item(index).isHidden()
     ]
-    assert len(visible_rows) == 1
-    assert second_id in visible_rows[0].text()
+    assert len(visible_rows) == 2
+    assert visible_rows[0].text() == "Definition"
+    assert visible_rows[1].text() == "Beta definition"
+    assert navigation.definition_search_edit.isHidden()
+    assert all(
+        definition_id not in item.text()
+        for item in visible_rows
+        for definition_id in (first_id, second_id)
+    )
     assert window._workflow_feature.definition_session.current_definition_id == first_id
     assert len(client.workflow_definition_calls) == request_count
 
@@ -3717,7 +3737,6 @@ def test_v2_definition_filter_and_load_more_keep_selection_local(v2_shell_factor
     assert not editor.yaml_editor.isReadOnly()
     assert editor.run_saved_revision_button.isEnabled()
 
-    navigation.definition_search_edit.clear()
     navigation.definitions_load_more_button.click()
     second_list = client.workflow_definition_calls[-1]
     assert second_list[0] == "list"
@@ -3931,6 +3950,7 @@ def test_v2_exit_cancel_after_unknown_update_keeps_same_retryable_mutation(
     v2_shell_factory,
 ) -> None:
     window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, _aborted = _instrument_v2_workflow_client(client)
     aborted: list[str] = []
     client.abort_workflow_request = lambda key: aborted.append(key) or True
     window.show()
@@ -3999,6 +4019,7 @@ do:
     before = session.snapshot()
     graph_refresh_active = editor._graph_refresh_timer.isActive()
     update_count = len([call for call in client.workflow_definition_calls if call[0] == "update"])
+    list_keys = {call["key"] for call in calls if call["kind"] == "list"}
 
     runtime._begin_exit()
 
@@ -4006,7 +4027,7 @@ do:
     assert len(prompts) == 2
     assert not runtime._closing
     assert not runtime._exit_finished
-    assert aborted == []
+    assert set(aborted) <= list_keys
     assert controller._inflight is None
     assert controller._pending_mutation is original_request
     assert session.snapshot() == before
@@ -4029,7 +4050,7 @@ do:
     retry_call = client.workflow_definition_calls[-1]
     assert retry_call[0] == "update"
     assert retry_call[3] == update_call[3]
-    assert aborted == []
+    assert set(aborted) <= list_keys
 
 
 def test_v2_exit_cancel_does_not_abort_inflight_definition_mutation(
@@ -4346,8 +4367,9 @@ def test_v2_definitions_navigation_and_graph_fit_narrow_layouts(
 
     navigation = window._shell.workflow_navigation
     editor = window._workflow_feature.definition_editor
-    assert navigation.definition_search_edit.isVisible()
-    assert navigation.definition_search_edit.width() > 0
+    assert navigation.project_selector.isVisible()
+    assert navigation.project_selector.width() > 0
+    assert navigation.definition_search_edit.isHidden()
     assert navigation.definitions_list.isVisible()
     assert navigation.definitions_list.width() > 0
     assert editor.draft_tabs.currentWidget() is editor.graph_widget
@@ -4370,8 +4392,138 @@ def test_v2_definitions_navigation_and_graph_fit_narrow_layouts(
     item = navigation.definitions_list.item(0)
     assert item is not None
     assert long_name in item.toolTip()
-    if language == "ja-JP":
-        assert navigation.definition_search_edit.placeholderText() == "読み込み済みの定義を絞り込む"
+    assert item.text() == long_name
+
+
+def test_v2_project_selection_metadata_revision_and_named_workspace_execution(
+    v2_shell_factory, tmp_path: Path
+) -> None:
+    project_a = WorkflowProjectConfig(
+        "project-a",
+        "Project Alpha",
+        (WorkflowWorkspaceConfig("source", "Source", str(tmp_path / "source")),),
+    )
+    project_b = WorkflowProjectConfig(
+        "project-b",
+        "Project Beta",
+        (
+            WorkflowWorkspaceConfig("main", "Main", str(tmp_path / "main")),
+            WorkflowWorkspaceConfig("validation", "Validation", str(tmp_path / "validation")),
+            WorkflowWorkspaceConfig("results", "Results", str(tmp_path / "results")),
+        ),
+    )
+    config = ConsoleConfig(allowed_roots=(str(tmp_path),), projects=(project_a, project_b))
+    window, client, runtime, _probe, _settings = v2_shell_factory(config=config)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+
+    navigation = window._shell.workflow_navigation
+    assert navigation.project_selector.currentData() == ("project-a", False)
+    first_project_list = client.workflow_definition_calls[-1]
+    assert first_project_list[3] == {
+        "cursor": None,
+        "limit": 50,
+        "project_id": "project-a",
+    }
+    navigation.project_selector.setCurrentIndex(1)
+    assert navigation.project_selector.currentData() == ("project-b", False)
+    second_project_list = client.workflow_definition_calls[-1]
+    assert second_project_list[3] == {
+        "cursor": None,
+        "limit": 50,
+        "project_id": "project-b",
+    }
+
+    definition_id = "00000000-0000-4000-8000-000000000209"
+    summary = _v2_definition_summary(definition_id, "Document title fallback", revision=2)
+    summary.update(
+        {
+            "project_id": "project-b",
+            "title": "Beta workflow title",
+            "metadata_version": 2,
+        }
+    )
+    client.workflow_succeeded.emit(
+        second_project_list[1], 200, {"definitions": [summary], "next_cursor": None}
+    )
+    detail_call = client.workflow_definition_calls[-1]
+    assert detail_call[0] == "detail"
+    client.workflow_succeeded.emit(
+        first_project_list[1],
+        200,
+        {
+            "definitions": [
+                _v2_definition_summary("00000000-0000-4000-8000-000000000210", "Stale")
+            ],
+            "next_cursor": None,
+        },
+    )
+    client.workflow_succeeded.emit(
+        detail_call[1], 200, _v2_definition_detail(definition_id, revision=2)
+    )
+
+    row = navigation.definitions_list.item(0)
+    assert row is not None and row.text() == "Beta workflow title"
+    assert definition_id not in row.text()
+    editor = window._workflow_feature.definition_editor
+    assert editor.revision_spin.isVisible()
+    assert editor.revision_spin.value() == 2
+    assert editor.graph_widget.isVisible()
+    assert editor.run_saved_revision_button.isEnabled()
+    QApplication.processEvents()
+    definitions_splitter = window._shell.workflow_page.definitions_splitter
+    assert editor.parent() is definitions_splitter
+    assert definitions_splitter.widget(0) is editor
+    assert editor.isVisible()
+    assert editor.geometry().width() > 0
+    assert editor.geometry().height() > 0
+    assert editor.graph_widget.geometry().width() > 0
+    assert editor.graph_widget.geometry().height() > 0
+
+    editor.v2_presentation.definition_details_toggle_button.click()
+    assert editor.metadata_title_edit.text() == "Beta workflow title"
+    editor.metadata_title_edit.setText("Updated Beta title")
+    editor.metadata_save_button.click()
+    metadata_call = client.workflow_definition_calls[-1]
+    assert metadata_call[0] == "metadata_update"
+    saved_definition_id, metadata_payload = metadata_call[3]
+    assert saved_definition_id == definition_id
+    assert metadata_payload == {
+        "project_id": "project-b",
+        "title": "Updated Beta title",
+        "expected_version": 2,
+    }
+    client.workflow_succeeded.emit(
+        metadata_call[1],
+        200,
+        {
+            "definition_id": definition_id,
+            "project_id": "project-b",
+            "title": "Updated Beta title",
+            "version": 3,
+            "updated_at": "2026-12-19T00:00:00+00:00",
+        },
+    )
+    assert editor.metadata_title_edit.text() == "Updated Beta title"
+    assert navigation.definitions_list.item(0).text() == "Updated Beta title"
+
+    editor.run_saved_revision_button.click()
+    saved_run = window._workflow_feature.definition_adapter.controller._saved_run_session
+    assert saved_run is not None
+    dialog = saved_run.dialog
+    assert saved_run.definition.project_id == "project-b"
+    assert saved_run.definition.title == "Updated Beta title"
+    assert dialog.project_workspace_selector.count() == 3
+    assert dialog.project_workspace_selector.itemText(2) == f"Results — {tmp_path / 'results'}"
+    dialog.project_workspace_selector.setCurrentIndex(2)
+    payload, error = dialog.collect_input()
+    assert error is None
+    assert payload == {
+        "project_id": "project-b",
+        "workspace_id": "results",
+        "input": {},
+    }
 
 
 def test_v2_exit_confirms_definition_draft_but_tray_hide_does_not(
@@ -4469,60 +4621,37 @@ def test_v2_workflow_filter_and_temporary_list_omission_preserve_selection_gener
     generation = controller.snapshot.selection_generation
     request_count = len(calls)
 
-    navigation.search_edit.setText("run-b")
-    visible_rows = [
-        navigation.workflow_list.topLevelItem(index)
-        for index in range(navigation.workflow_list.topLevelItemCount())
-        if not navigation.workflow_list.topLevelItem(index).isHidden()
-    ]
-    assert len(visible_rows) == 1
-    assert visible_rows[0].data(0, Qt.ItemDataRole.UserRole) == "run-b"
     assert controller.snapshot.selected_workflow_id == "run-a"
     assert controller.snapshot.selection_generation == generation
     assert len(calls) == request_count
 
     _trigger_v2_refresh_all(window)
-    refresh_call = calls[-1]
+    refresh_call = next(call for call in reversed(calls[request_count:]) if call["kind"] == "list")
     assert refresh_call["kind"] == "list"
     _succeed_v2_workflow_call(client, refresh_call, {"workflows": []})
     assert controller.snapshot.selected_workflow_id == "run-a"
     assert controller.snapshot.selection_generation == generation
     assert window._shell.workflow_page.workflow_id_label.text() == "run-a"
     assert navigation.workflow_list.topLevelItemCount() == 0
-    assert navigation.search_edit.text() == "run-b"
 
 
-def test_v2_workflow_subpage_buttons_stay_selected_on_real_reclick(
+def test_v2_workflow_sidebar_only_shows_project_and_definition_titles(
     v2_shell_factory,
 ) -> None:
     window, client, runtime, _probe, _settings = v2_shell_factory()
     calls, _aborted = _instrument_v2_workflow_client(client)
     window.show()
     _make_v2_workflow_ready(runtime)
-    navigation = _open_v2_workflow_runs(window)
+    window.workflow_button.click()
+    navigation = window._shell.workflow_navigation
 
-    assert navigation.run_history_button.isChecked()
-    first_list_count = len([call for call in calls if call["kind"] == "list"])
-    QTest.mouseClick(navigation.run_history_button, Qt.MouseButton.LeftButton)
-    assert navigation.run_history_button.isChecked()
-    assert not navigation.definitions_button.isChecked()
-    assert len([call for call in calls if call["kind"] == "list"]) == first_list_count
-    navigation.run_history_button.setFocus()
-    QTest.keyClick(navigation.run_history_button, Qt.Key.Key_Space)
-    assert navigation.run_history_button.isChecked()
-    assert not navigation.definitions_button.isChecked()
-    assert len([call for call in calls if call["kind"] == "list"]) == first_list_count
-
-    QTest.mouseClick(navigation.definitions_button, Qt.MouseButton.LeftButton)
-    assert navigation.definitions_button.isChecked()
-    assert not navigation.run_history_button.isChecked()
-    controller = window._workflow_management_controller
-    assert not controller.snapshot.display_active
-    request_count = len(calls)
-    QTest.mouseClick(navigation.definitions_button, Qt.MouseButton.LeftButton)
-    assert navigation.definitions_button.isChecked()
-    assert len(calls) == request_count
-    assert not controller.snapshot.display_active
+    assert navigation.project_selector.isVisible()
+    assert navigation.definitions_list.isVisible()
+    assert navigation.definitions_button.isHidden()
+    assert navigation.run_history_button.isHidden()
+    assert navigation.definition_search_edit.isHidden()
+    assert window._shell.workflow_page.history_scope_selector.isVisible()
+    assert any(call["kind"] == "list" for call in calls)
 
 
 def test_v2_workflow_detail_feedback_retries_same_row_and_preserves_last_good(
@@ -4797,8 +4926,8 @@ def test_v2_workflow_readiness_epochs_auth_block_and_empty_failure_states(
     calls, aborted = _instrument_v2_workflow_client(client)
     window.show()
     window.workflow_button.click()
-    navigation = window._shell.workflow_navigation
-    navigation.run_history_button.click()
+    navigation = window._shell.workflow_page
+    navigation.set_subpage("runs")
     controller = window._workflow_management_controller
     assert calls == []
     assert not controller.timer.isActive()
@@ -4817,7 +4946,7 @@ def test_v2_workflow_readiness_epochs_auth_block_and_empty_failure_states(
     assert navigation.workflow_list.topLevelItemCount() == 0
     _succeed_v2_workflow_call(client, new_call, {"workflows": []})
     assert navigation.workflow_list.topLevelItemCount() == 0
-    assert navigation.list_status_label.property("state") == "empty"
+    assert "no runs" in navigation.history_status_label.text().casefold()
 
     _trigger_v2_refresh_all(window)
     forbidden_call = calls[-1]
@@ -4833,14 +4962,14 @@ def test_v2_workflow_readiness_epochs_auth_block_and_empty_failure_states(
         retry_call,
         {"workflows": [{"workflow_id": "run-kept", "status": "running"}]},
     )
-    assert navigation.list_status_label.property("state") == "loaded"
+    assert "loaded runs" in navigation.history_status_label.text().casefold()
 
     runtime._runtime_state = "external"
     runtime._detached_launch_started = False
     runtime._control_token = None
     runtime._view_callbacks.notify_workflow_readiness()
     assert not controller.timer.isActive()
-    assert navigation.list_status_label.property("state") == "stale"
+    assert "previously loaded" in navigation.history_status_label.text().casefold()
     request_count = len(calls)
     _trigger_v2_refresh_all(window)
     assert len(calls) == request_count
@@ -4848,7 +4977,7 @@ def test_v2_workflow_readiness_epochs_auth_block_and_empty_failure_states(
     _make_v2_workflow_ready(runtime, "token-three")
     invalid_call = calls[-1]
     _succeed_v2_workflow_call(client, invalid_call, {"workflows": "invalid"})
-    assert navigation.list_status_label.property("state") == "failed"
+    assert "could not update" in navigation.history_status_label.text().casefold()
     assert navigation.workflow_list.topLevelItemCount() == 1
     assert navigation.workflow_list.topLevelItem(0).data(0, Qt.ItemDataRole.UserRole) == "run-kept"
 
@@ -4865,9 +4994,7 @@ def test_v2_run_header_opens_shared_start_session_and_resumes_hidden_ack(
     window.composer_widget.input.setPlainText("keep the Thread draft")
     thread_draft = window.composer_controller.state
     _make_v2_workflow_ready(runtime)
-    window.workflow_button.click()
-    navigation = window._shell.workflow_navigation
-    navigation.run_history_button.click()
+    navigation = _open_v2_workflow_runs(window)
     list_call = calls[-1]
     assert list_call["kind"] == "list"
     _succeed_v2_workflow_call(client, list_call, {"workflows": []})
@@ -4888,7 +5015,7 @@ def test_v2_run_header_opens_shared_start_session_and_resumes_hidden_ack(
     dialog.job_count_combo.setCurrentIndex(dialog.job_count_combo.findData(2))
     assert dialog.submit_button.isEnabled()
 
-    navigation.definitions_button.click()
+    navigation.set_subpage("definitions")
     assert dialog.isHidden()
     definition_id = "00000000-0000-4000-8000-000000000721"
     _load_v2_saved_revision(
@@ -4902,7 +5029,7 @@ def test_v2_run_header_opens_shared_start_session_and_resumes_hidden_ack(
     assert not editor.run_saved_revision_button.isEnabled()
     assert any(call[0] == "list" for call in client.workflow_definition_calls)
 
-    navigation.run_history_button.click()
+    navigation.set_subpage("runs")
     assert controller._active_start_dialog is dialog
     assert dialog.isVisible()
     assert dialog.yaml_path_edit.text() == str(yaml_file)
@@ -4955,7 +5082,7 @@ def test_v2_run_header_opens_shared_start_session_and_resumes_hidden_ack(
     assert controller._active_start_dialog is None
 
     window.workflow_button.click()
-    assert navigation.subpage == "runs"
+    assert window._shell.workflow_navigation.subpage == "runs"
     resumed_list = calls[-1]
     assert resumed_list["kind"] == "list"
     _succeed_v2_workflow_call(
@@ -4964,9 +5091,8 @@ def test_v2_run_header_opens_shared_start_session_and_resumes_hidden_ack(
         {"workflows": [{"workflow_id": "another-run", "status": "running"}]},
     )
     assert controller.snapshot.selected_workflow_id == accepted_id
-    assert navigation.selected_workflow_id == accepted_id
     assert navigation.workflow_list.currentItem() is None
-    assert "newest 50" in navigation.list_status_label.text().casefold()
+    assert "newest 50" in navigation.history_status_label.text().casefold()
     detail_call = next(
         call for call in calls if call["kind"] == "detail" and call["workflow_id"] == accepted_id
     )
@@ -5237,14 +5363,14 @@ def test_v2_saved_run_pins_revision_and_preserves_session_on_acceptance(
     assert not dialog.contract_schema_group.isHidden()
     assert saved_calls == []
 
-    navigation = window._shell.workflow_navigation
-    navigation.run_history_button.click()
+    navigation = window._shell.workflow_page
+    navigation.set_subpage("runs")
     assert dialog.isHidden()
     assert not window.new_action_button.isEnabled()
     window._workflow_management_controller._start_new_workflow()
     assert window._workflow_management_controller._active_start_dialog is None
     assert saved_calls == []
-    navigation.definitions_button.click()
+    navigation.set_subpage("definitions")
     assert dialog.isVisible()
     assert dialog.start_button.isEnabled(), dialog.status_label.text()
     assert adapter.controller._can_request()
@@ -5291,16 +5417,16 @@ def test_v2_saved_run_pins_revision_and_preserves_session_on_acceptance(
         assert len(calls) == calls_before_ack
         assert window._shell.current_page_index == 0
         assert window.composer_controller.state == thread_draft
-        assert navigation.subpage == "runs"
+        assert window._shell.workflow_navigation.subpage == "runs"
         window.workflow_button.click()
     else:
         client.workflow_succeeded.emit(saved["key"], 202, accepted)
         assert window._shell.current_page_index == 1
-        assert navigation.subpage == "runs"
+        assert window._shell.workflow_navigation.subpage == "runs"
 
     assert question_calls == []
     assert adapter.session_alive
-    assert not adapter.is_open
+    assert adapter.is_open
     assert adapter.session.current_definition_id == definition_id
     assert adapter.session.selected_revision == 2
     assert editor.current_definition_id == definition_id
@@ -5317,7 +5443,7 @@ def test_v2_saved_run_pins_revision_and_preserves_session_on_acceptance(
         call for call in calls if call["kind"] == "detail" and call["workflow_id"] == workflow_id
     )
     assert navigation.workflow_list.currentItem() is None
-    assert "newest 50" in navigation.list_status_label.text().casefold()
+    assert "newest 50" in navigation.history_status_label.text().casefold()
     _succeed_v2_workflow_call(
         client,
         detail_call,
@@ -5464,7 +5590,7 @@ def test_v2_ad_hoc_unknown_retry_uses_frozen_payload_and_explicit_discard(
     calls, _aborted = _instrument_v2_workflow_client(client)
     window.show()
     _make_v2_workflow_ready(runtime)
-    navigation = _open_v2_workflow_runs(window)
+    _open_v2_workflow_runs(window)
     _succeed_v2_workflow_call(client, calls[-1], {"workflows": []})
     window.new_action_button.click()
     controller = window._workflow_management_controller
@@ -5514,7 +5640,7 @@ def test_v2_ad_hoc_unknown_retry_uses_frozen_payload_and_explicit_discard(
     assert controller._inflight is not None
     assert controller._inflight.key == retry["key"]
     assert controller._active_start_dialog is dialog
-    assert navigation.selected_workflow_id is None
+    assert controller.snapshot.selected_workflow_id is None
 
     client.workflow_failed.emit(retry["key"], 0, "timeout")
     assert dialog.has_unknown_outcome
@@ -5545,9 +5671,7 @@ def test_v2_prepare_exit_no_keeps_unknown_start_and_definition_draft(
     calls, aborted = _instrument_v2_workflow_client(client)
     window.show()
     _make_v2_workflow_ready(runtime)
-    window.workflow_button.click()
-    navigation = window._shell.workflow_navigation
-    navigation.run_history_button.click()
+    navigation = _open_v2_workflow_runs(window)
     list_call = calls[-1]
     _succeed_v2_workflow_call(client, list_call, {"workflows": []})
     window.new_action_button.click()
@@ -5563,7 +5687,7 @@ def test_v2_prepare_exit_no_keeps_unknown_start_and_definition_draft(
     client.workflow_failed.emit(start_call["key"], 0, "timeout")
     assert dialog.has_unknown_outcome
 
-    navigation.definitions_button.click()
+    navigation.set_subpage("definitions")
     adapter = window._workflow_feature.definition_adapter
     adapter.new_definition()
     editor = adapter.editor
@@ -5604,8 +5728,9 @@ def test_v2_workflow_deactivation_resume_exit_and_mode_actions_preserve_thread_d
     assert calls == []
 
     window.workflow_button.click()
-    navigation = window._shell.workflow_navigation
-    assert calls == []
+    navigation = window._shell.workflow_page
+    first_call = calls[-1]
+    assert first_call["kind"] == "list"
     assert "definition" in window.new_action_button.text().casefold()
     assert window.new_action_button.isEnabled()
     window.new_action_button.click()
@@ -5613,24 +5738,18 @@ def test_v2_workflow_deactivation_resume_exit_and_mode_actions_preserve_thread_d
     assert window._workflow_feature.definition_editor.is_new_draft
     assert not client.control_json_posts
 
-    navigation.run_history_button.click()
-    first_call = calls[-1]
-    assert first_call["kind"] == "list"
+    navigation.set_subpage("runs")
     assert "run" in window.new_action_button.text().casefold()
     assert not window.new_action_button.isEnabled()
     window.new_action_button.click()
-    navigation.run_history_button.click()
-    window.workflow_button.click()
-    assert len([call for call in calls if call["kind"] == "list"]) == 1
-    assert window._workflow_management_controller.snapshot.display_active
-
-    navigation.definitions_button.click()
+    window.thread_button.click()
     assert first_call["key"] in aborted
     assert not window._workflow_management_controller.timer.isActive()
     assert window._timers.thread_timer.isActive()
-    navigation.run_history_button.click()
+    window.workflow_button.click()
     second_call = calls[-1]
     assert second_call["kind"] == "list"
+    assert window._workflow_management_controller.snapshot.display_active
 
     window.hide()
     assert second_call["key"] in aborted
@@ -5669,7 +5788,8 @@ def test_v2_workflow_navigation_remains_usable_when_narrow_and_supports_keyboard
     window.resize(360, 520)
     window.show()
     _make_v2_workflow_ready(runtime)
-    navigation = _open_v2_workflow_runs(window)
+    _open_v2_workflow_runs(window)
+    navigation = window._shell.workflow_navigation
     _succeed_v2_workflow_call(
         client,
         calls[-1],
@@ -5677,20 +5797,18 @@ def test_v2_workflow_navigation_remains_usable_when_narrow_and_supports_keyboard
     )
     _application().processEvents()
 
-    assert navigation.definitions_button.isVisible()
-    assert navigation.run_history_button.isVisible()
-    assert navigation.definitions_button.text() == ("Definitions" if language == "en" else "定義")
-    assert navigation.run_history_button.text() == (
-        "Run history" if language == "en" else "実行履歴"
-    )
-    assert navigation.search_edit.isVisible() and navigation.search_edit.width() > 0
-    assert navigation.workflow_list.isVisible() and navigation.workflow_list.width() > 0
+    assert navigation.project_selector.isVisible() and navigation.project_selector.width() > 0
+    assert navigation.definitions_list.isVisible() and navigation.definitions_list.width() > 0
+    assert navigation.definitions_button.isHidden()
+    assert navigation.run_history_button.isHidden()
+    assert navigation.definition_search_edit.isHidden()
     assert window._appearance_controller.theme.scheme == theme.casefold()
-    assert navigation.workflow_list.topLevelItem(0).data(0, Qt.ItemDataRole.UserRole) == (
+    history = window._shell.workflow_page
+    assert history.workflow_list.topLevelItem(0).data(0, Qt.ItemDataRole.UserRole) == (
         "long-" + "x" * 84
     )
-    navigation.workflow_list.setFocus(Qt.FocusReason.OtherFocusReason)
-    QTest.keyClick(navigation.workflow_list, Qt.Key.Key_Down)
+    history.workflow_list.setFocus(Qt.FocusReason.OtherFocusReason)
+    QTest.keyClick(history.workflow_list, Qt.Key.Key_Down)
     assert any(call["kind"] == "detail" for call in calls)
 
 
@@ -6757,7 +6875,7 @@ def test_v2_workflow_graph_stops_and_resumes_across_mode_and_window_visibility(
     if destination == "thread":
         window.thread_button.click()
     elif destination == "definitions":
-        navigation.definitions_button.click()
+        navigation.back_to_definitions_button.click()
     else:
         window.hide()
     assert old_tasks["key"] in aborted
@@ -6770,7 +6888,7 @@ def test_v2_workflow_graph_stops_and_resumes_across_mode_and_window_visibility(
     if destination == "thread":
         window.workflow_button.click()
     elif destination == "definitions":
-        navigation.run_history_button.click()
+        navigation.set_subpage("runs")
     else:
         window.show()
     assert window._workflow_feature.is_graph_active

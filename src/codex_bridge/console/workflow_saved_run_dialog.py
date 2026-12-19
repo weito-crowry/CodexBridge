@@ -8,6 +8,7 @@ from typing import Any
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCloseEvent, QFontDatabase
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..config import WorkflowProjectConfig
 from .i18n import tr
 from .workflow_definition_messages import saved_workflow_run_error_message
 from .workflow_definition_session import SavedWorkflowRevision
@@ -39,10 +41,17 @@ class SavedWorkflowRunDialog(QDialog):
         definition: SavedWorkflowRevision,
         allowed_roots: Sequence[str],
         parent: QWidget | None = None,
+        *,
+        projects: Sequence[WorkflowProjectConfig] = (),
     ) -> None:
         super().__init__(parent)
         self.definition = definition
         self._allowed_roots = tuple(allowed_roots)
+        project = next(
+            (item for item in projects if item.id == definition.project_id),
+            None,
+        )
+        self._project_workspaces = project.workspaces if project is not None else ()
         self._in_flight = False
         self._outcome_unknown = False
         self._available = True
@@ -56,7 +65,7 @@ class SavedWorkflowRunDialog(QDialog):
 
         layout = QVBoxLayout(self)
         details = QFormLayout()
-        self.name_label = QLabel(definition.document_name, self)
+        self.name_label = QLabel(definition.title or definition.document_name, self)
         self.name_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.id_label = QLabel(definition.definition_id, self)
         self.id_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -69,14 +78,33 @@ class SavedWorkflowRunDialog(QDialog):
         layout.addLayout(details)
 
         workspace_row = QHBoxLayout()
+        self.workspace_label = QLabel(tr("Workspace"), self)
+        self.project_workspace_selector = QComboBox(self)
+        self.project_workspace_selector.setObjectName("savedWorkflowProjectWorkspace")
+        self.project_workspace_selector.setAccessibleName(tr("Workspace"))
+        for workspace in self._project_workspaces:
+            self.project_workspace_selector.addItem(
+                f"{workspace.name} — {workspace.path}",
+                workspace.id,
+            )
+            self.project_workspace_selector.setItemData(
+                self.project_workspace_selector.count() - 1,
+                workspace.path,
+                Qt.ItemDataRole.ToolTipRole,
+            )
+        self.project_workspace_selector.setVisible(bool(self._project_workspaces))
         self.workspace_edit = QLineEdit(self)
         self.workspace_edit.setPlaceholderText(tr("Choose an existing workspace folder"))
         self.workspace_browse_button = QPushButton(tr("Browse…"), self)
         self.workspace_browse_button.clicked.connect(self._choose_workspace)
         workspace_row.addWidget(self.workspace_edit, 1)
         workspace_row.addWidget(self.workspace_browse_button)
-        layout.addWidget(QLabel(tr("Workspace"), self))
+        layout.addWidget(self.workspace_label)
+        layout.addWidget(self.project_workspace_selector)
         layout.addLayout(workspace_row)
+        self.workspace_edit.setVisible(not self._project_workspaces)
+        self.workspace_browse_button.setVisible(not self._project_workspaces)
+        self.workspace_label.setVisible(True)
 
         layout.addWidget(QLabel(tr("JSON input"), self))
         self.input_editor = QPlainTextEdit(self)
@@ -122,8 +150,20 @@ class SavedWorkflowRunDialog(QDialog):
         layout.addLayout(buttons)
 
     def collect_input(self) -> tuple[dict[str, object] | None, str | None]:
-        workspace = self._workspace_root()
-        if workspace is None:
+        project_workspace_id = self.project_workspace_selector.currentData()
+        if self._project_workspaces:
+            if not isinstance(project_workspace_id, str):
+                return None, "workspace_invalid"
+            selection: dict[str, object] = {
+                "project_id": self.definition.project_id,
+                "workspace_id": project_workspace_id,
+            }
+        else:
+            workspace = self._workspace_root()
+            if workspace is None:
+                return None, "workspace_invalid"
+            selection = {"workspace_root": workspace}
+        if not self._project_workspaces and not selection.get("workspace_root"):
             return None, "workspace_invalid"
         source = self.input_editor.toPlainText()
         try:
@@ -145,7 +185,8 @@ class SavedWorkflowRunDialog(QDialog):
             return None, "input_invalid"
         if len(encoded) > _MAX_SAVED_RUN_INPUT_BYTES:
             return None, "request_too_large"
-        return {"workspace_root": workspace, "input": value}, None
+        selection["input"] = value
+        return selection, None
 
     def set_submitting(self) -> None:
         self._in_flight = True
@@ -234,6 +275,7 @@ class SavedWorkflowRunDialog(QDialog):
     def _set_editable(self, editable: bool) -> None:
         self.workspace_edit.setEnabled(editable)
         self.workspace_browse_button.setEnabled(editable)
+        self.project_workspace_selector.setEnabled(editable)
         self.input_editor.setReadOnly(not editable)
 
     def reject(self) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -50,6 +51,10 @@ class WorkflowAgentQueryError(WorkflowRequestError):
     def __init__(self, error_code: str) -> None:
         super().__init__("Agent invocation query is invalid")
         self.error_code = error_code
+
+
+class WorkflowHistoryQueryError(WorkflowRequestError):
+    """A definition revision history filter is invalid."""
 
 
 def create_workflow_routes(
@@ -137,8 +142,18 @@ def create_workflow_routes(
         if forbidden is not None:
             return forbidden
         try:
-            limit = _parse_limit(request)
-            workflows = await service.list_workflows(limit=limit)
+            limit, definition_id, revision, unassigned = _parse_history_query(request)
+            workflows = (
+                await service.list_workflows(limit=limit)
+                if definition_id is None and not unassigned
+                else await service.list_workflows(limit=limit, unassigned=True)
+                if unassigned
+                else await service.list_workflows(
+                    limit=limit,
+                    definition_id=definition_id,
+                    revision=revision,
+                )
+            )
             return JSONResponse(
                 {
                     "workflows": [_list_item_json(snapshot) for snapshot in workflows],
@@ -146,6 +161,8 @@ def create_workflow_routes(
                     "truncated": len(workflows) == limit,
                 }
             )
+        except WorkflowHistoryQueryError:
+            return JSONResponse({"error": "invalid_workflow_filter"}, status_code=400)
         except WorkflowRequestError:
             return JSONResponse({"error": "invalid_limit"}, status_code=400)
         except WorkflowServiceUnavailable:
@@ -159,8 +176,18 @@ def create_workflow_routes(
         if forbidden is not None:
             return forbidden
         try:
-            limit = _parse_limit(request)
-            summaries = await service.list_workflow_summaries(limit=limit)
+            limit, definition_id, revision, unassigned = _parse_history_query(request)
+            summaries = (
+                await service.list_workflow_summaries(limit=limit)
+                if definition_id is None and not unassigned
+                else await service.list_workflow_summaries(limit=limit, unassigned=True)
+                if unassigned
+                else await service.list_workflow_summaries(
+                    limit=limit,
+                    definition_id=definition_id,
+                    revision=revision,
+                )
+            )
             return JSONResponse(
                 {
                     "workflows": [
@@ -185,6 +212,8 @@ def create_workflow_routes(
                     "projection": "workflow_summary",
                 }
             )
+        except WorkflowHistoryQueryError:
+            return JSONResponse({"error": "invalid_workflow_filter"}, status_code=400)
         except WorkflowRequestError:
             return JSONResponse({"error": "invalid_limit"}, status_code=400)
         except WorkflowServiceUnavailable:
@@ -553,6 +582,46 @@ def _parse_limit(request: Request) -> int:
     if not 1 <= limit <= 100:
         raise WorkflowRequestError("limit is invalid")
     return limit
+
+
+def _parse_history_query(
+    request: Request,
+) -> tuple[int, str | None, int | None, bool]:
+    items = list(request.query_params.multi_items())
+    keys = [key for key, _value in items]
+    if any(key not in {"limit", "definition_id", "revision", "unassigned"} for key in keys):
+        raise WorkflowHistoryQueryError("workflow history query is invalid")
+    if len(keys) != len(set(keys)):
+        raise WorkflowHistoryQueryError("workflow history query is duplicated")
+    limit = _parse_limit(request)
+    definition_id = request.query_params.get("definition_id")
+    raw_revision = request.query_params.get("revision")
+    raw_unassigned = request.query_params.get("unassigned", "false")
+    if raw_unassigned not in {"true", "false"}:
+        raise WorkflowHistoryQueryError("unassigned filter is invalid")
+    unassigned = raw_unassigned == "true"
+    if (definition_id is None) != (raw_revision is None) or (
+        unassigned and definition_id is not None
+    ):
+        raise WorkflowHistoryQueryError("definition history requires both ID and revision")
+    if definition_id is None:
+        return limit, None, None, unassigned
+    if (
+        not definition_id
+        or raw_revision is None
+        or not raw_revision.isascii()
+        or not raw_revision.isdecimal()
+    ):
+        raise WorkflowHistoryQueryError("definition history filter is invalid")
+    revision = int(raw_revision)
+    if revision < 1 or str(revision) != raw_revision:
+        raise WorkflowHistoryQueryError("definition history filter is invalid")
+    try:
+        if str(uuid.UUID(definition_id)) != definition_id:
+            raise ValueError
+    except (ValueError, AttributeError):
+        raise WorkflowHistoryQueryError("definition history filter is invalid") from None
+    return limit, definition_id, revision, unassigned
 
 
 def _parse_agent_invocation_query(request: Request) -> tuple[int, tuple[int, str] | None]:

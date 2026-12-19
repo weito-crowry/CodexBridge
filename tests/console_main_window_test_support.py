@@ -57,15 +57,43 @@ class FakeClient:
         self.json_posts: list[tuple[str, str, dict[str, object]]] = []
         self.control_json_posts: list[tuple[str, dict[str, object], str, str]] = []
         self._pending_control_json: set[str] = set()
+        self.workflow_calls: list[tuple[str, str, dict[str, object]]] = []
         self.workflow_definition_calls: list[tuple[str, str, str, object]] = []
         self.aborted_workflow_requests: list[str] = []
 
     def get_control_workflow_definitions(
-        self, token: str, *, key: str, cursor: str | None = None, limit: int = 50
+        self,
+        token: str,
+        *,
+        key: str,
+        cursor: str | None = None,
+        limit: int = 50,
+        project_id: str | None = None,
+        unassigned: bool = False,
     ) -> bool:
-        self.workflow_definition_calls.append(
-            ("list", key, token, {"cursor": cursor, "limit": limit})
-        )
+        query: dict[str, object] = {"cursor": cursor, "limit": limit}
+        if project_id is not None:
+            query["project_id"] = project_id
+        if unassigned:
+            query["unassigned"] = True
+        self.workflow_definition_calls.append(("list", key, token, query))
+        return True
+
+    def get_control_workflows(
+        self,
+        token: str,
+        *,
+        key: str,
+        definition_id: str | None = None,
+        revision: int | None = None,
+        unassigned: bool = False,
+    ) -> bool:
+        query: dict[str, object] = {}
+        if definition_id is not None:
+            query.update({"definition_id": definition_id, "revision": revision})
+        if unassigned:
+            query["unassigned"] = True
+        self.workflow_calls.append((key, token, query))
         return True
 
     def get_control_workflow_definition(
@@ -97,6 +125,19 @@ class FakeClient:
     ) -> bool:
         self.workflow_definition_calls.append(
             ("update", key, token, (definition_id, dict(payload), etag))
+        )
+        return True
+
+    def update_control_workflow_definition_metadata(
+        self,
+        definition_id: str,
+        token: str,
+        payload: Mapping[str, object],
+        *,
+        key: str,
+    ) -> bool:
+        self.workflow_definition_calls.append(
+            ("metadata_update", key, token, (definition_id, dict(payload)))
         )
         return True
 
