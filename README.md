@@ -130,6 +130,21 @@ Minimal configuration:
 [bridge]
 allowed_roots = ["C:\\Users\\you\\Documents\\src"]
 
+[projects.research]
+name = "Research"
+
+[projects.research.workspaces.feature-lab]
+name = "Feature lab"
+path = "C:\\Users\\you\\Documents\\src\\research-feature-lab"
+
+[projects.research.workspaces.validation]
+name = "Validation workspace"
+path = "C:\\Users\\you\\Documents\\src\\research-validation"
+
+[projects.research.workspaces.experiment-bench]
+name = "Experiment bench"
+path = "C:\\Users\\you\\Documents\\src\\research-experiments"
+
 [console]
 ui_port = 8001
 # Optional; defaults to the first allowed root's .codexbridge-staging directory.
@@ -139,6 +154,10 @@ attachment_staging_directory = "C:\\Users\\you\\Documents\\src\\.codexbridge-sta
 name = "Local PC"
 kind = "local"
 ```
+
+Project and workspace IDs are stable TOML keys. A project can contain any number of named
+workspaces. Registering a workspace only makes it selectable; runs still use the existing
+`allowed_roots` and target authorization.
 
 Set `console.attachment_staging_directory` (or
 `CODEX_BRIDGE_ATTACHMENT_STAGING_DIRECTORY`) to choose where explicitly selected files outside

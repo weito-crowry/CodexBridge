@@ -18,6 +18,24 @@ allowed_roots = ["C:\\path\\to\\allowed"]
 # shutdown_grace_seconds = 2.0
 # file_put_dir = "C:\\path\\to\\allowed\\inbox"
 
+# Workflow projects organize definitions and workspace choices. This registry
+# does not grant filesystem access; allowed_roots and normal run authorization
+# still apply.
+[projects.research]
+name = "Research"
+
+[projects.research.workspaces.feature-lab]
+name = "Feature lab"
+path = "C:\\path\\to\\allowed\\research-feature-lab"
+
+[projects.research.workspaces.validation]
+name = "Validation workspace"
+path = "C:\\path\\to\\allowed\\validation"
+
+[projects.research.workspaces.experiment-bench]
+name = "Experiment bench"
+path = "C:\\path\\to\\allowed\\research-experiments"
+
 [console]
 ui_port = 8001
 # attachment_staging_directory = "C:\\path\\to\\allowed\\attachments"

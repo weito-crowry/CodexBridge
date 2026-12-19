@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import sys
@@ -7,7 +8,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
 
@@ -187,6 +188,72 @@ def _validate_mcp_extra_headers(value: object) -> dict[str, str]:
     return normalized
 
 
+def _validate_projects(value: object) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, dict):
+        raise ConfigFileError("projects must be a TOML table")
+    projects: dict[str, dict[str, Any]] = {}
+    for project_id, raw_project in value.items():
+        if (
+            not isinstance(project_id, str)
+            or not project_id.strip()
+            or any(ord(character) < 32 for character in project_id)
+            or not isinstance(raw_project, dict)
+        ):
+            raise ConfigFileError("projects entries require a non-empty project ID and table")
+        if set(raw_project) - {"name", "workspaces"}:
+            raise ConfigFileError(f"projects.{project_id} contains an unsupported key")
+        name = raw_project.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigFileError(f"projects.{project_id}.name must be a non-empty string")
+        raw_workspaces = raw_project.get("workspaces")
+        if not isinstance(raw_workspaces, dict) or not raw_workspaces:
+            raise ConfigFileError(f"projects.{project_id}.workspaces must be a non-empty table")
+        workspaces: dict[str, dict[str, str]] = {}
+        for workspace_id, raw_workspace in raw_workspaces.items():
+            if (
+                not isinstance(workspace_id, str)
+                or not workspace_id.strip()
+                or any(ord(character) < 32 for character in workspace_id)
+                or not isinstance(raw_workspace, dict)
+            ):
+                raise ConfigFileError(
+                    f"projects.{project_id}.workspaces entries require a non-empty ID and table"
+                )
+            if set(raw_workspace) - {"name", "path"}:
+                raise ConfigFileError(
+                    f"projects.{project_id}.workspaces.{workspace_id} contains an unsupported key"
+                )
+            workspace_name = raw_workspace.get("name")
+            workspace_path = raw_workspace.get("path")
+            if not isinstance(workspace_name, str) or not workspace_name.strip():
+                raise ConfigFileError(
+                    f"projects.{project_id}.workspaces.{workspace_id}.name "
+                    "must be a non-empty string"
+                )
+            if (
+                not isinstance(workspace_path, str)
+                or not workspace_path.strip()
+                or not (
+                    Path(workspace_path).is_absolute()
+                    or PureWindowsPath(workspace_path).is_absolute()
+                )
+            ):
+                raise ConfigFileError(
+                    f"projects.{project_id}.workspaces.{workspace_id}.path must be an absolute path"
+                )
+            normalized_path = (
+                ntpath.normpath(workspace_path)
+                if PureWindowsPath(workspace_path).is_absolute()
+                else os.path.normpath(workspace_path)
+            )
+            workspaces[workspace_id] = {
+                "name": workspace_name.strip(),
+                "path": normalized_path,
+            }
+        projects[project_id] = {"name": name.strip(), "workspaces": workspaces}
+    return projects
+
+
 def _validate_tunnel_section(value: object, name: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ConfigFileError(f"tunnel.{name} must be a TOML table")
@@ -251,6 +318,9 @@ def load_user_config_with_digest(
 
     result: dict[str, Any] = {}
     for section, values in document.items():
+        if section == "projects":
+            result[section] = _validate_projects(values)
+            continue
         if section == "targets":
             if not isinstance(values, dict):
                 raise ConfigFileError("targets must be a TOML table")

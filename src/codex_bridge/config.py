@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from .config_file import (
     WORKFLOW_MCP_PERMISSIONS,
     ConfigFileError,
+    _validate_projects,
     active_config_source,
     load_user_config,
     load_user_config_with_digest,
@@ -47,6 +48,28 @@ def validate_allowed_roots(allowed_roots: tuple[str, ...]) -> tuple[str, ...]:
             raise ConfigurationError("allowed roots must be existing directories")
         canonical.append(os.path.normcase(os.fspath(resolved)))
     return tuple(canonical)
+
+
+def _workflow_projects(value: object) -> tuple[WorkflowProjectConfig, ...]:
+    try:
+        normalized = _validate_projects(value)
+    except ConfigFileError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    return tuple(
+        WorkflowProjectConfig(
+            id=project_id,
+            name=project["name"],
+            workspaces=tuple(
+                WorkflowWorkspaceConfig(
+                    id=workspace_id,
+                    name=workspace["name"],
+                    path=workspace["path"],
+                )
+                for workspace_id, workspace in project["workspaces"].items()
+            ),
+        )
+        for project_id, project in normalized.items()
+    )
 
 
 _CONTROL_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,256}", re.ASCII)
@@ -511,6 +534,20 @@ class GitHubMcpConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkflowWorkspaceConfig:
+    id: str
+    name: str
+    path: str
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowProjectConfig:
+    id: str
+    name: str
+    workspaces: tuple[WorkflowWorkspaceConfig, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class BridgeConfig:
     host: str
     port: int
@@ -542,9 +579,31 @@ class BridgeConfig:
     config_path: Path | None = field(default=None, repr=False, compare=False)
     config_mode: str = field(default="unknown", repr=False, compare=False)
     config_file_digest: str | None = field(default=None, repr=False, compare=False)
+    projects: tuple[WorkflowProjectConfig, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "targets", _validate_execution_targets(self.targets))
+        if any(not isinstance(project, WorkflowProjectConfig) for project in self.projects):
+            raise ConfigurationError("projects must contain workflow project definitions")
+        project_ids = [project.id for project in self.projects]
+        if len(project_ids) != len(set(project_ids)):
+            raise ConfigurationError("projects must contain unique workflow project IDs")
+        for project in self.projects:
+            if (
+                not project.id.strip()
+                or not project.name.strip()
+                or not project.workspaces
+                or any(
+                    not isinstance(workspace, WorkflowWorkspaceConfig)
+                    or not workspace.id.strip()
+                    or not workspace.name.strip()
+                    or not workspace.path.strip()
+                    for workspace in project.workspaces
+                )
+                or len({workspace.id for workspace in project.workspaces})
+                != len(project.workspaces)
+            ):
+                raise ConfigurationError("project or workspace configuration is invalid")
         object.__setattr__(
             self,
             "workflow_mcp_permissions",
@@ -650,6 +709,8 @@ class BridgeConfig:
             or not isinstance(mcp_events_config, Mapping)
         ):
             raise ConfigurationError("CodexBridge configuration sections are malformed")
+
+        projects = _workflow_projects(file_config.get("projects", {}))
 
         workflow_permissions = _workflow_mcp_permissions(
             _split(values["CODEX_BRIDGE_WORKFLOW_MCP_PERMISSIONS"], ",")
@@ -850,6 +911,7 @@ class BridgeConfig:
             config_mode="unknown" if source is None else source.mode,
             config_file_digest=config_file_digest,
             targets=_execution_targets(target_config),
+            projects=projects,
             mcp_events=McpEventsConfig(
                 enabled=enabled,
                 db_path=db_path,

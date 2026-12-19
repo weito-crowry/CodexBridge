@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol
@@ -340,7 +341,15 @@ class WorkflowManagementClient(Protocol):
     @property
     def workflow_failed(self) -> object: ...
 
-    def get_control_workflows(self, token: str, *, key: str) -> bool: ...
+    def get_control_workflows(
+        self,
+        token: str,
+        *,
+        key: str,
+        definition_id: str | None = None,
+        revision: int | None = None,
+        unassigned: bool = False,
+    ) -> bool: ...
 
     def get_control_workflow_detail(self, workflow_id: str, token: str, *, key: str) -> bool: ...
 
@@ -448,6 +457,9 @@ class WorkflowManagementController(QObject):
         self._shutdown = False
         self._display_active = False
         self._list_refresh_pending = False
+        self._history_definition_id: str | None = None
+        self._history_revision: int | None = None
+        self._history_unassigned = False
 
     @property
     def timer(self) -> QTimer:
@@ -608,7 +620,7 @@ class WorkflowManagementController(QObject):
             or not self._display_active
             or not self._availability[0]
             or self._auth_blocked_token == self._availability[1]
-            or self._definitions.is_open
+            or self._definitions_block_run_management()
         ):
             self._timer.stop()
         elif not self._timer.isActive():
@@ -774,9 +786,70 @@ class WorkflowManagementController(QObject):
         ):
             return
         self._set_list_status("loading")
+        definition_id = self._history_definition_id
+        revision = self._history_revision
+
+        def send(key: str, token: str) -> bool:
+            if definition_id is not None and revision is not None:
+                return self._client.get_control_workflows(
+                    token, key=key, definition_id=definition_id, revision=revision
+                )
+            if self._history_unassigned:
+                return self._client.get_control_workflows(token, key=key, unassigned=True)
+            return self._client.get_control_workflows(token, key=key)
+
         self._send_request(
-            "list", None, lambda key, token: self._client.get_control_workflows(token, key=key)
+            "list",
+            None,
+            send,
         )
+
+    def set_workflow_history_filter(
+        self,
+        definition_id: str | None,
+        revision: int | None,
+        *,
+        unassigned: bool = False,
+    ) -> None:
+        if (definition_id is None) != (revision is None) or (
+            unassigned and definition_id is not None
+        ):
+            raise ValueError("workflow history filter must identify a revision or unassigned runs")
+        if definition_id is not None:
+            try:
+                if str(uuid.UUID(definition_id)) != definition_id:
+                    raise ValueError
+            except (ValueError, AttributeError):
+                raise ValueError("workflow history definition ID is invalid") from None
+            if type(revision) is not int or revision < 1:
+                raise ValueError("workflow history revision is invalid")
+        if type(unassigned) is not bool:
+            raise ValueError("workflow unassigned filter must be a boolean")
+        resolved = (definition_id, revision, unassigned)
+        if resolved == (
+            self._history_definition_id,
+            self._history_revision,
+            self._history_unassigned,
+        ):
+            return
+        self._history_definition_id, self._history_revision, self._history_unassigned = resolved
+        self._selection_generation += 1
+        self._clear_workflow_selection()
+        self._view.clear_detail()
+        self._view.clear_result()
+        self._view.set_workflows((), selected_workflow_id=None)
+        set_selected = getattr(self._view, "set_selected_workflow_id", None)
+        if callable(set_selected):
+            set_selected(None)
+        if self._inflight is not None and self._inflight.kind != "start":
+            self._cancel_inflight()
+        if self._inflight is not None:
+            self._list_refresh_pending = True
+            return
+        if self._display_active:
+            self._request_list()
+        else:
+            self._list_refresh_pending = True
 
     def _set_list_status(self, state: str, **details: object) -> None:
         callback = getattr(self._view, "set_list_status", None)
@@ -822,7 +895,12 @@ class WorkflowManagementController(QObject):
         self._selection_generation += 1
         self._selected_workflow_id = None
         self._detail = None
+        self._view.clear_detail()
+        self._view.clear_result()
         self._reset_graph_state(clear_widget=True)
+        set_selected = getattr(self._view, "set_selected_workflow_id", None)
+        if callable(set_selected):
+            set_selected(None)
         self._pending_selected_workflow_id = None
         self._pending_detail_workflow_id = None
         self._manual_detail_refresh_id = None
@@ -1087,7 +1165,13 @@ class WorkflowManagementController(QObject):
             and isinstance(token, str)
             and token == self._availability[1]
             and self._auth_blocked_token != token
-            and not self._definitions.is_open
+            and not self._definitions_block_run_management()
+        )
+
+    def _definitions_block_run_management(self) -> bool:
+        return (
+            self._definitions.is_open
+            and getattr(self._view, "allow_parallel_definition_requests", False) is not True
         )
 
     def _request_is_current(self, request: _WorkflowRequest) -> bool:
@@ -1096,7 +1180,7 @@ class WorkflowManagementController(QObject):
             return False
         if request.kind == "start":
             return self._active_start_dialog is not None
-        if not self._display_active or self._definitions.is_open:
+        if not self._display_active or self._definitions_block_run_management():
             return False
         if request.kind in {"detail", "result", "tasks", "task_events", "child_graph"}:
             if request.kind in {"tasks", "task_events", "child_graph"} and not self._graph.active:
@@ -1467,7 +1551,7 @@ class WorkflowManagementController(QObject):
 
     def _start_new_workflow(self) -> None:
         self.notify_readiness_changed()
-        if self._definitions.is_open:
+        if self._definitions_block_run_management():
             self._set_message(tr("Close saved definitions before starting a run"))
             return
         if self._inflight is not None and self._inflight.kind in {
@@ -1624,7 +1708,7 @@ class WorkflowManagementController(QObject):
             )
             and self._auth_blocked_token != self._availability[1]
             and self._active_start_dialog is None
-            and not self._definitions.is_open
+            and not self._definitions_block_run_management()
             and not self._shutdown
         )
 

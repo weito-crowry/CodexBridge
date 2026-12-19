@@ -497,6 +497,7 @@ class MainWindow(QMainWindow):
             self._client,
             self._runtime_controller,
             self._config.allowed_roots,
+            self._config.projects,
         )
         self._workflow_management_controller = self._workflow_feature.controller
         self.setCentralWidget(self._shell)

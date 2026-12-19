@@ -45,6 +45,22 @@ class WorkflowDefinitionV2Presentation:
         revision_page = QWidget(self.definition_details_tabs)
         revision_layout = QVBoxLayout(revision_page)
         revision_layout.setContentsMargins(4, 4, 4, 4)
+
+        selected_revision_row = editor._identity_form.takeRow(1)
+        latest_revision_row = editor._identity_form.takeRow(1)
+        selected_revision_layout = (
+            None
+            if selected_revision_row.fieldItem is None
+            else selected_revision_row.fieldItem.layout()
+        )
+        if selected_revision_layout is not None:
+            selected_revision_layout.removeWidget(editor.revision_spin)
+            selected_revision_layout.removeWidget(editor.latest_button)
+            selected_revision_layout.deleteLater()
+        for row in (selected_revision_row, latest_revision_row):
+            label = None if row.labelItem is None else row.labelItem.widget()
+            if label is not None:
+                label.deleteLater()
         revision_layout.addWidget(identity_group)
         revision_layout.addWidget(metadata_group)
         secondary_actions = QHBoxLayout()
@@ -80,6 +96,12 @@ class WorkflowDefinitionV2Presentation:
         actions.removeWidget(editor.save_revision_button)
         run_row.removeWidget(editor.run_saved_revision_button)
         primary_actions = QHBoxLayout()
+        primary_actions.addWidget(QLabel(tr("Selected revision"), right))
+        primary_actions.addWidget(editor.revision_spin)
+        primary_actions.addWidget(QLabel("/", right))
+        primary_actions.addWidget(editor.latest_revision_label)
+        primary_actions.addWidget(editor.latest_button)
+        primary_actions.addSpacing(12)
         primary_actions.addWidget(editor.validate_button)
         primary_actions.addWidget(editor.create_button)
         primary_actions.addWidget(editor.save_revision_button)

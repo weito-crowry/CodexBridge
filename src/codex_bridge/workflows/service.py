@@ -1928,9 +1928,19 @@ class WorkflowService:
             await self._snapshot_for_row(row, forced_state="needs_reconciliation")
         )
 
-    async def list_workflows(self, *, limit: int = 50) -> list[WorkflowSnapshot]:
+    async def list_workflows(
+        self,
+        *,
+        limit: int = 50,
+        definition_id: str | None = None,
+        revision: int | None = None,
+        unassigned: bool = False,
+    ) -> list[WorkflowSnapshot]:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise WorkflowRequestError("workflow list limit must be between 1 and 100")
+        definition_filter = _definition_history_filter(definition_id, revision)
+        if type(unassigned) is not bool or (unassigned and definition_filter is not None):
+            raise WorkflowRequestError("workflow history filter is invalid")
         try:
             return await asyncio.to_thread(
                 _list_workflows,
@@ -1938,6 +1948,9 @@ class WorkflowService:
                 limit,
                 allowed_roots=self._allowed_roots,
                 worker_manager=self._worker_manager,
+                definition_id=None if definition_filter is None else definition_filter[0],
+                revision=None if definition_filter is None else definition_filter[1],
+                unassigned=unassigned,
             )
         except WorkflowServiceUnavailable:
             raise
@@ -1963,14 +1976,37 @@ class WorkflowService:
         except (OSError, sqlite3.Error, ValueError):
             raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
 
-    async def list_workflow_summaries(self, *, limit: int = 50) -> list[WorkflowListSummary]:
+    async def list_workflow_summaries(
+        self,
+        *,
+        limit: int = 50,
+        definition_id: str | None = None,
+        revision: int | None = None,
+        unassigned: bool = False,
+    ) -> list[WorkflowListSummary]:
         """Return light list headers, reusing current status and scheduling bounded enrichment."""
         if type(limit) is not int or not 1 <= limit <= 50:
             raise WorkflowRequestError("workflow summary limit must be between 1 and 50")
+        definition_filter = _definition_history_filter(definition_id, revision)
+        if type(unassigned) is not bool or (unassigned and definition_filter is not None):
+            raise WorkflowRequestError("workflow history filter is invalid")
+
+        def list_reader(state_root: Path, page_limit: int) -> list[WorkflowListSummary]:
+            if definition_filter is not None:
+                return _list_workflow_summaries(
+                    state_root,
+                    page_limit,
+                    definition_id=definition_filter[0],
+                    revision=definition_filter[1],
+                )
+            if unassigned:
+                return _list_workflow_summaries(state_root, page_limit, unassigned=True)
+            return _list_workflow_summaries(state_root, page_limit)
+
         try:
             return await self._workflow_summary_status_projection.project(
                 limit=limit,
-                list_reader=_list_workflow_summaries,
+                list_reader=list_reader,
                 signature_reader=_workflow_summary_evidence_signatures,
                 version_builder=_workflow_status_version,
             )
@@ -3512,6 +3548,9 @@ def _list_workflows(
     *,
     allowed_roots: tuple[str, ...] = (),
     worker_manager: WorkflowWorkerStarter | None = None,
+    definition_id: str | None = None,
+    revision: int | None = None,
+    unassigned: bool = False,
 ) -> list[WorkflowSnapshot]:
     root = _ensure_state_root(state_root, create=False)
     if root is None:
@@ -3523,12 +3562,13 @@ def _list_workflows(
         return []
     connection = _connect_read(database)
     try:
-        rows = connection.execute(
-            "SELECT client_request_id, workflow_id, run_id, request_digest, state, "
-            "created_at, updated_at FROM workflow_requests "
-            "ORDER BY created_at DESC, workflow_id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
+        rows = _list_request_rows(
+            connection,
+            limit,
+            definition_id=definition_id,
+            revision=revision,
+            unassigned=unassigned,
+        )
     finally:
         connection.close()
     snapshots: list[WorkflowSnapshot] = []
@@ -3543,6 +3583,73 @@ def _list_workflows(
             )
         )
     return snapshots
+
+
+def _definition_history_filter(
+    definition_id: str | None, revision: int | None
+) -> tuple[str, int] | None:
+    if definition_id is None and revision is None:
+        return None
+    if not isinstance(definition_id, str) or type(revision) is not int or revision < 1:
+        raise WorkflowRequestError("definition history filter must include an ID and revision")
+    try:
+        canonical_id = str(uuid.UUID(definition_id))
+    except (ValueError, AttributeError):
+        raise WorkflowRequestError("definition history filter is invalid") from None
+    if canonical_id != definition_id:
+        raise WorkflowRequestError("definition history filter is invalid")
+    return canonical_id, revision
+
+
+def _list_request_rows(
+    connection: sqlite3.Connection,
+    limit: int,
+    *,
+    definition_id: str | None,
+    revision: int | None,
+    unassigned: bool,
+) -> list[sqlite3.Row]:
+    definition_filter = _definition_history_filter(definition_id, revision)
+    if definition_filter is None and not unassigned:
+        return connection.execute(
+            "SELECT client_request_id, workflow_id, run_id, request_digest, state, "
+            "created_at, updated_at FROM workflow_requests "
+            "ORDER BY created_at DESC, workflow_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    source_table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        ("workflow_request_sources",),
+    ).fetchone()
+    if source_table is None:
+        return (
+            connection.execute(
+                "SELECT client_request_id, workflow_id, run_id, request_digest, state, "
+                "created_at, updated_at FROM workflow_requests "
+                "ORDER BY created_at DESC, workflow_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            if unassigned
+            else []
+        )
+    if unassigned:
+        return connection.execute(
+            "SELECT r.client_request_id, r.workflow_id, r.run_id, r.request_digest, r.state, "
+            "r.created_at, r.updated_at FROM workflow_requests AS r "
+            "LEFT JOIN workflow_request_sources AS s ON s.run_id = r.run_id "
+            "WHERE s.run_id IS NULL "
+            "ORDER BY r.created_at DESC, r.workflow_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    assert definition_filter is not None
+    return connection.execute(
+        "SELECT r.client_request_id, r.workflow_id, r.run_id, r.request_digest, r.state, "
+        "r.created_at, r.updated_at FROM workflow_requests AS r "
+        "INNER JOIN workflow_request_sources AS s ON s.run_id = r.run_id "
+        "WHERE s.definition_id = ? AND s.revision = ? "
+        "ORDER BY r.created_at DESC, r.workflow_id DESC LIMIT ?",
+        (definition_filter[0], definition_filter[1], limit),
+    ).fetchall()
 
 
 def _list_running_workflows(
@@ -3588,6 +3695,10 @@ def _list_running_workflows(
 def _list_workflow_summaries(
     state_root: Path,
     limit: int,
+    *,
+    definition_id: str | None = None,
+    revision: int | None = None,
+    unassigned: bool = False,
 ) -> list[WorkflowListSummary]:
     root = _ensure_state_root(state_root, create=False)
     if root is None:
@@ -3599,12 +3710,13 @@ def _list_workflow_summaries(
         return []
     connection = _connect_read(database)
     try:
-        rows = connection.execute(
-            "SELECT client_request_id, workflow_id, run_id, request_digest, state, "
-            "created_at, updated_at FROM workflow_requests "
-            "ORDER BY created_at DESC, workflow_id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
+        rows = _list_request_rows(
+            connection,
+            limit,
+            definition_id=definition_id,
+            revision=revision,
+            unassigned=unassigned,
+        )
     finally:
         connection.close()
     return [

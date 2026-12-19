@@ -1200,6 +1200,9 @@ class StrictWorkflowDefinitionStore:
         cursor: str | None = None,
         *,
         allow_d6_calls: bool = False,
+        project_id: str | None = None,
+        unassigned: bool = False,
+        known_project_ids: tuple[str, ...] = (),
     ) -> DefinitionPage:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise DefinitionInvalid("workflow definition list limit is invalid")
@@ -1208,7 +1211,34 @@ class StrictWorkflowDefinitionStore:
         with self._read_connection(required=False) as connection:
             if connection is None:
                 return DefinitionPage(items=(), next_cursor=None)
-            query = """
+            from .definition_metadata import attach_metadata_database, metadata_filter_clause
+
+            metadata_attached = attach_metadata_database(connection, self._state_root)
+            try:
+                metadata_filter, filter_params = metadata_filter_clause(
+                    attached=metadata_attached,
+                    project_id=project_id,
+                    unassigned=unassigned,
+                    known_project_ids=known_project_ids,
+                )
+            except ValueError as error:
+                raise DefinitionInvalid(str(error)) from None
+            metadata_projection = (
+                "metadata.project_id AS metadata_project_id, "
+                "metadata.title AS metadata_title, "
+                "metadata.metadata_version AS metadata_version, "
+                "metadata.updated_at AS metadata_updated_at"
+                if metadata_attached
+                else "NULL AS metadata_project_id, NULL AS metadata_title, "
+                "0 AS metadata_version, NULL AS metadata_updated_at"
+            )
+            metadata_join = (
+                "LEFT JOIN definition_metadata.workflow_definition_metadata AS metadata "
+                "ON metadata.definition_id = d.definition_id"
+                if metadata_attached
+                else ""
+            )
+            query = f"""
                 SELECT d.definition_id, d.latest_revision,
                        d.created_at AS definition_created_at,
                        d.updated_at AS definition_updated_at,
@@ -1219,34 +1249,44 @@ class StrictWorkflowDefinitionStore:
                        c.contract_json_canonical AS strict_contract_json_canonical,
                        c.contract_sha256 AS strict_contract_sha256,
                        c.binding_digest AS strict_binding_digest,
-                       c.created_at AS strict_contract_created_at
+                       c.created_at AS strict_contract_created_at,
+                       {metadata_projection}
                 FROM workflow_definitions AS d
                 LEFT JOIN workflow_definition_revisions AS r
                   ON r.definition_id = d.definition_id
                  AND r.revision = d.latest_revision
                 LEFT JOIN workflow_definition_contracts AS c
                   ON c.definition_id = r.definition_id AND c.revision = r.revision
+                {metadata_join}
             """
             items: list[DefinitionSummary] = []
             scan_after = after
             batch_size = max(100, limit + 1)
             while len(items) <= limit:
                 if scan_after is None:
+                    predicates = []
+                    parameters: list[object] = list(filter_params)
+                    if metadata_filter is not None:
+                        predicates.append(metadata_filter)
+                    where = f" WHERE {' AND '.join(predicates)}" if predicates else ""
                     rows = connection.execute(
-                        query + " ORDER BY d.created_at DESC, d.definition_id DESC LIMIT ?",
-                        (batch_size,),
+                        query + where + " ORDER BY d.created_at DESC, d.definition_id DESC LIMIT ?",
+                        (*parameters, batch_size),
                     ).fetchall()
                 else:
                     last_created_at, last_definition_id = scan_after
+                    predicates = []
+                    parameters = list(filter_params)
+                    if metadata_filter is not None:
+                        predicates.append(metadata_filter)
+                    predicates.append(
+                        "(d.created_at < ? OR (d.created_at = ? AND d.definition_id < ?))"
+                    )
+                    parameters.extend((last_created_at, last_created_at, last_definition_id))
+                    where = f" WHERE {' AND '.join(predicates)}"
                     rows = connection.execute(
-                        query
-                        + """
-                        WHERE d.created_at < ?
-                           OR (d.created_at = ? AND d.definition_id < ?)
-                        ORDER BY d.created_at DESC, d.definition_id DESC
-                        LIMIT ?
-                        """,
-                        (last_created_at, last_created_at, last_definition_id, batch_size),
+                        query + where + " ORDER BY d.created_at DESC, d.definition_id DESC LIMIT ?",
+                        (*parameters, batch_size),
                     ).fetchall()
                 if not rows:
                     break
@@ -1315,6 +1355,14 @@ class StrictWorkflowDefinitionStore:
                             contract_version=(1 if revision.is_strict else None),
                             contract_sha256=revision.contract_sha256,
                             binding_digest=revision.binding_digest,
+                            project_id=row["metadata_project_id"],
+                            title=row["metadata_title"],
+                            metadata_version=(
+                                row["metadata_version"]
+                                if type(row["metadata_version"]) is int
+                                else 0
+                            ),
+                            metadata_updated_at=row["metadata_updated_at"],
                         )
                     )
                     if len(items) > limit:
@@ -1335,6 +1383,10 @@ class StrictWorkflowDefinitionStore:
         self,
         limit: int = 50,
         cursor: str | None = None,
+        *,
+        project_id: str | None = None,
+        unassigned: bool = False,
+        known_project_ids: tuple[str, ...] = (),
     ) -> tuple[tuple[dict[str, object], ...], str | None]:
         """Return compact GUI labels without validating revision or D6 graph content.
 
@@ -1347,34 +1399,61 @@ class StrictWorkflowDefinitionStore:
         with self._read_connection(required=False) as connection:
             if connection is None:
                 return (), None
-            query = """
+            from .definition_metadata import attach_metadata_database, metadata_filter_clause
+
+            metadata_attached = attach_metadata_database(connection, self._state_root)
+            try:
+                metadata_filter, filter_params = metadata_filter_clause(
+                    attached=metadata_attached,
+                    project_id=project_id,
+                    unassigned=unassigned,
+                    known_project_ids=known_project_ids,
+                )
+            except ValueError as error:
+                raise DefinitionInvalid(str(error)) from None
+            metadata_projection = (
+                "metadata.project_id AS metadata_project_id, "
+                "metadata.title AS metadata_title, "
+                "metadata.metadata_version AS metadata_version, "
+                "metadata.updated_at AS metadata_updated_at"
+                if metadata_attached
+                else "NULL AS metadata_project_id, NULL AS metadata_title, "
+                "0 AS metadata_version, NULL AS metadata_updated_at"
+            )
+            metadata_join = (
+                "LEFT JOIN definition_metadata.workflow_definition_metadata AS metadata "
+                "ON metadata.definition_id = d.definition_id"
+                if metadata_attached
+                else ""
+            )
+            query = f"""
                 SELECT d.definition_id, d.latest_revision,
                        d.created_at AS definition_created_at,
                        d.updated_at AS definition_updated_at,
                        r.revision AS revision_number,
-                       r.source_yaml
+                       r.source_yaml,
+                       {metadata_projection}
                 FROM workflow_definitions AS d
                 LEFT JOIN workflow_definition_revisions AS r
                   ON r.definition_id = d.definition_id
                  AND r.revision = d.latest_revision
+                {metadata_join}
             """
-            if after is None:
-                rows = connection.execute(
-                    query + " ORDER BY d.created_at DESC, d.definition_id DESC LIMIT ?",
-                    (limit + 1,),
-                ).fetchall()
-            else:
+            predicates: list[str] = []
+            parameters: list[object] = list(filter_params)
+            if metadata_filter is not None:
+                predicates.append(metadata_filter)
+            if after is not None:
                 last_created_at, last_definition_id = after
-                rows = connection.execute(
-                    query
-                    + """
-                    WHERE d.created_at < ?
-                       OR (d.created_at = ? AND d.definition_id < ?)
-                    ORDER BY d.created_at DESC, d.definition_id DESC
-                    LIMIT ?
-                    """,
-                    (last_created_at, last_created_at, last_definition_id, limit + 1),
-                ).fetchall()
+                predicates.append(
+                    "(d.created_at < ? OR (d.created_at = ? AND d.definition_id < ?))"
+                )
+                parameters.extend((last_created_at, last_created_at, last_definition_id))
+            where = f" WHERE {' AND '.join(predicates)}" if predicates else ""
+            rows = connection.execute(
+                query + where + " ORDER BY d.created_at DESC, d.definition_id DESC LIMIT ?",
+                (*parameters, limit + 1),
+            ).fetchall()
 
         items: list[dict[str, object]] = []
         for row in rows:
@@ -1408,6 +1487,10 @@ class StrictWorkflowDefinitionStore:
                     "document_name": document_name,
                     "created_at": created_at,
                     "updated_at": updated_at,
+                    "project_id": row["metadata_project_id"],
+                    "title": row["metadata_title"],
+                    "metadata_version": row["metadata_version"] or 0,
+                    "metadata_updated_at": row["metadata_updated_at"],
                     "verification_status": "unverified",
                 }
             )

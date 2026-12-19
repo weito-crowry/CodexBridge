@@ -15,7 +15,9 @@ from .definition_api import (
     _create_definition_revision,
     _get_definition_revision,
     _list_definition_page,
+    _metadata_json,
     _project_definition_graph,
+    _project_json,
     _revision_detail_json,
     _revision_metadata,
     _summary_json,
@@ -26,6 +28,7 @@ from .definition_contract import CONTRACT_MISSING
 from .definitions import (
     DefinitionError,
     DefinitionInvalid,
+    DefinitionMetadataConflict,
     DefinitionMutationConflict,
     DefinitionNotFound,
     DefinitionPreconditionFailed,
@@ -64,19 +67,44 @@ def register_workflow_definition_tools(
     if "read" in config.workflow_mcp_permissions:
 
         @mcp.tool()
+        async def workflow_projects_list(ctx: Context) -> dict[str, Any]:
+            """List configured Workflow projects and named workspace IDs."""
+            _, permission_error = repository_for_request("read")
+            if permission_error is not None:
+                return permission_error
+            if _has_unexpected_arguments(ctx, set()):
+                return {"error": "workflow_definition_invalid"}
+            return _bounded_definition_response(
+                {
+                    "projects": [
+                        _project_json(project, include_paths=False) for project in config.projects
+                    ]
+                }
+            )
+
+        @mcp.tool()
         async def workflow_definitions_list(
-            ctx: Context, limit: int = 50, cursor: str | None = None
+            ctx: Context,
+            limit: int = 50,
+            cursor: str | None = None,
+            project_id: str | None = None,
+            unassigned: bool = False,
         ) -> dict[str, Any]:
             """List bounded metadata for saved Workflow definitions."""
             repository, permission_error = repository_for_request("read")
             if permission_error is not None:
                 return permission_error
-            if _has_unexpected_arguments(ctx, {"limit", "cursor"}):
+            if _has_unexpected_arguments(ctx, {"limit", "cursor", "project_id", "unassigned"}):
                 return {"error": "workflow_definition_invalid"}
             if type(limit) is not int or not 1 <= limit <= 100:
                 return {"error": "invalid_limit"}
             if cursor is not None and not isinstance(cursor, str):
                 return {"error": "invalid_cursor"}
+            if (
+                project_id is not None
+                and (not isinstance(project_id, str) or not project_id or unassigned)
+            ) or type(unassigned) is not bool:
+                return {"error": "invalid_project_filter"}
             assert repository is not None
             try:
                 enable_d6 = (
@@ -89,6 +117,9 @@ def register_workflow_definition_tools(
                     limit,
                     cursor,
                     enable_d6=enable_d6,
+                    project_id=project_id,
+                    unassigned=unassigned,
+                    known_project_ids=tuple(project.id for project in config.projects),
                 )
                 return _bounded_definition_response(
                     {
@@ -101,6 +132,27 @@ def register_workflow_definition_tools(
                 )
             except DefinitionError as definition_error:
                 return _definition_error(definition_error)
+            except Exception:
+                return {"error": "internal_error"}
+
+        @mcp.tool()
+        async def workflow_definition_metadata_get(
+            ctx: Context, definition_id: str
+        ) -> dict[str, Any]:
+            """Read editable project and title metadata for one saved definition."""
+            repository, permission_error = repository_for_request("read")
+            if permission_error is not None:
+                return permission_error
+            if _has_unexpected_arguments(ctx, {"definition_id"}):
+                return {"error": "workflow_definition_invalid"}
+            if not isinstance(definition_id, str):
+                return {"error": "invalid_definition_id"}
+            assert repository is not None
+            try:
+                metadata = await asyncio.to_thread(repository.get_metadata, definition_id)
+                return _bounded_definition_response(_metadata_json(metadata))
+            except DefinitionError as error:
+                return _definition_error(error)
             except Exception:
                 return {"error": "internal_error"}
 
@@ -189,6 +241,47 @@ def register_workflow_definition_tools(
                 return {"error": "internal_error"}
 
     if "write" in config.workflow_mcp_permissions:
+
+        @mcp.tool()
+        async def workflow_definition_metadata_update(
+            ctx: Context,
+            definition_id: str,
+            project_id: str | None,
+            title: str | None,
+            expected_version: int,
+        ) -> dict[str, Any]:
+            """Compare-and-swap editable project and title metadata."""
+            repository, permission_error = repository_for_request("write")
+            if permission_error is not None:
+                return permission_error
+            if _has_unexpected_arguments(
+                ctx, {"definition_id", "project_id", "title", "expected_version"}
+            ):
+                return {"error": "workflow_definition_invalid"}
+            if (
+                not isinstance(definition_id, str)
+                or (project_id is not None and not isinstance(project_id, str))
+                or (title is not None and not isinstance(title, str))
+                or type(expected_version) is not int
+                or expected_version < 0
+            ):
+                return {"error": "invalid_workflow_definition_metadata"}
+            assert repository is not None
+            try:
+                metadata = await asyncio.to_thread(
+                    repository.update_metadata,
+                    definition_id,
+                    project_id=project_id,
+                    title=title,
+                    expected_version=expected_version,
+                )
+                return _bounded_definition_response(_metadata_json(metadata))
+            except DefinitionError as error:
+                return _definition_error(error)
+            except ValueError:
+                return {"error": "invalid_workflow_definition_metadata"}
+            except Exception:
+                return {"error": "internal_error"}
 
         @mcp.tool()
         async def workflow_definition_validate(
@@ -422,6 +515,8 @@ def register_workflow_definition_tools(
 
 
 def _definition_error(error: DefinitionError) -> dict[str, str]:
+    if isinstance(error, DefinitionMetadataConflict):
+        return {"error": "metadata_conflict"}
     if isinstance(error, WorkflowContractInvalid):
         return {"error": "workflow_contract_invalid"}
     if isinstance(error, WorkflowContractRequired):

@@ -252,18 +252,57 @@ class StrictWorkflowDefinitionRepository(WorkflowDefinitionRepository):
             allow_d6_calls=allow_d6_calls,
         )
 
-    def list(self, limit: int = 50, cursor: str | None = None) -> DefinitionPage:
-        return self._strict_store.list(limit, cursor)
+    def list(
+        self,
+        limit: int = 50,
+        cursor: str | None = None,
+        *,
+        project_id: str | None = None,
+        unassigned: bool = False,
+        known_project_ids: tuple[str, ...] = (),
+    ) -> DefinitionPage:
+        return self._strict_store.list(
+            limit,
+            cursor,
+            project_id=project_id,
+            unassigned=unassigned,
+            known_project_ids=known_project_ids,
+        )
 
-    def list_d6(self, limit: int = 50, cursor: str | None = None) -> DefinitionPage:
-        return self._strict_store.list(limit, cursor, allow_d6_calls=True)
+    def list_d6(
+        self,
+        limit: int = 50,
+        cursor: str | None = None,
+        *,
+        project_id: str | None = None,
+        unassigned: bool = False,
+        known_project_ids: tuple[str, ...] = (),
+    ) -> DefinitionPage:
+        return self._strict_store.list(
+            limit,
+            cursor,
+            allow_d6_calls=True,
+            project_id=project_id,
+            unassigned=unassigned,
+            known_project_ids=known_project_ids,
+        )
 
     def list_gui_summaries(
         self,
         limit: int = 50,
         cursor: str | None = None,
+        *,
+        project_id: str | None = None,
+        unassigned: bool = False,
+        known_project_ids: tuple[str, ...] = (),
     ) -> tuple[tuple[dict[str, object], ...], str | None]:
-        return self._strict_store.list_gui_summaries(limit, cursor)
+        return self._strict_store.list_gui_summaries(
+            limit,
+            cursor,
+            project_id=project_id,
+            unassigned=unassigned,
+            known_project_ids=known_project_ids,
+        )
 
 
 def _definition_revision(saved: StrictDefinitionRevision) -> DefinitionRevision:

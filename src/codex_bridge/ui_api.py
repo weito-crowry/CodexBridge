@@ -775,6 +775,7 @@ def create_ui_app(
                     config.workflow_strict_child_workflows_enabled
                     and config.workflow_strict_runtime_enabled
                 ),
+                projects=config.projects,
             )
         )
     app = Starlette(routes=routes)
