@@ -439,7 +439,8 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self.graph_widget.refresh_requested.connect(self._refresh_graph_if_visible)
         self.graph_widget.apply_requested.connect(self._apply_graph_property)
         self.graph_widget.structure_edit_requested.connect(self._apply_graph_structure_edit)
-        self.graph_widget.draft_changed.connect(self._draft_changed)
+        self.graph_widget.draft_changed.connect(self._graph_draft_state_changed)
+        self.graph_widget.draft_state_changed.connect(self._graph_draft_state_changed)
         self._graph_refresh_timer = QTimer(self)
         self._graph_refresh_timer.setSingleShot(True)
         self._graph_refresh_timer.setInterval(160)
@@ -995,6 +996,10 @@ class WorkflowDefinitionEditorWidget(QWidget):
         if self.validation_label.text().startswith(tr("Validated")):
             self.validation_label.setText(tr("Validation result is stale"))
         self._session.set_validation_fingerprint(None)
+        self._update_editor_state()
+
+    def _graph_draft_state_changed(self) -> None:
+        self._session.set_graph_fragment_pending(self.graph_widget.has_unapplied_property_fragment)
         self._update_editor_state()
 
     def _graph_is_visible(self) -> bool:
