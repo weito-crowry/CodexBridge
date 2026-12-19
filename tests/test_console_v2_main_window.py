@@ -4526,6 +4526,242 @@ def test_v2_project_selection_metadata_revision_and_named_workspace_execution(
     }
 
 
+def test_v2_definition_selection_recovers_after_project_filter_roundtrip(
+    v2_shell_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_a = WorkflowProjectConfig(
+        "project-a",
+        "Project Alpha",
+        (WorkflowWorkspaceConfig("source", "Source", str(tmp_path / "source")),),
+    )
+    project_b = WorkflowProjectConfig(
+        "project-b",
+        "Project Beta",
+        (WorkflowWorkspaceConfig("main", "Main", str(tmp_path / "main")),),
+    )
+    config = ConsoleConfig(allowed_roots=(str(tmp_path),), projects=(project_a, project_b))
+    window, client, runtime, _probe, _settings = v2_shell_factory(config=config)
+    prompts: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args: prompts.append(args) or QMessageBox.StandardButton.Yes,
+    )
+    saved_run_posts: list[tuple[object, ...]] = []
+    client.post_control_saved_workflow = lambda *args, **kwargs: (
+        saved_run_posts.append((*args, kwargs)) or True
+    )
+
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+
+    navigation = window._shell.workflow_navigation
+    feature = window._workflow_feature
+    controller = feature.definition_adapter.controller
+    session = feature.definition_session
+    editor = feature.definition_editor
+    selected_ids: list[str] = []
+    controller.definition_selected.connect(selected_ids.append)
+
+    initial_project_list = client.workflow_definition_calls[-1]
+    assert initial_project_list[0] == "list"
+    navigation.project_selector.setCurrentIndex(2)
+    assert navigation.project_selector.currentData() == (None, True)
+    unassigned_list = client.workflow_definition_calls[-1]
+    assert unassigned_list[0] == "list"
+    old_definition_id = "00000000-0000-4000-8000-000000000810"
+    other_unassigned_id = "00000000-0000-4000-8000-000000000811"
+
+    # The old project response must not repopulate the new unassigned filter.
+    client.workflow_succeeded.emit(
+        initial_project_list[1],
+        200,
+        {
+            "definitions": [
+                _v2_definition_summary("00000000-0000-4000-8000-000000000812", "Stale")
+            ],
+            "next_cursor": None,
+        },
+    )
+    assert navigation.definitions_list.count() == 0
+    client.workflow_succeeded.emit(
+        unassigned_list[1],
+        200,
+        {
+            "definitions": [
+                _v2_definition_summary(old_definition_id, "console-v2-phase1-navigation r6"),
+                _v2_definition_summary(other_unassigned_id, "Unassigned alternative"),
+            ],
+            "next_cursor": None,
+        },
+    )
+    old_detail = client.workflow_definition_calls[-1]
+    assert old_detail[0] == "detail"
+    client.workflow_succeeded.emit(
+        old_detail[1],
+        200,
+        _v2_definition_detail(
+            old_definition_id,
+            source="document:\n  name: console-v2-phase1-navigation r6\n",
+        ),
+    )
+    assert controller._selected_definition_id == old_definition_id
+    assert session.current_definition_id == old_definition_id
+    assert selected_ids == [old_definition_id]
+
+    navigation.project_selector.setCurrentIndex(1)
+    assert navigation.project_selector.currentData() == ("project-b", False)
+    project_b_list = client.workflow_definition_calls[-1]
+    assert project_b_list[0] == "list"
+    assert controller._selected_definition_id is None
+    assert session.current_definition_id == old_definition_id
+    assert not session.saved_start_busy
+    assert not editor.run_saved_revision_button.isEnabled()
+    assert navigation.definitions_list.isEnabled()
+    assert not navigation.definitions_list.signalsBlocked()
+
+    project_definition_id = "00000000-0000-4000-8000-000000000813"
+    second_project_definition_id = "00000000-0000-4000-8000-000000000814"
+    client.workflow_succeeded.emit(
+        project_b_list[1],
+        200,
+        {
+            "definitions": [
+                _v2_definition_summary(project_definition_id, "Project B definition"),
+                _v2_definition_summary(second_project_definition_id, "Project B alternative"),
+            ],
+            "next_cursor": None,
+        },
+    )
+    assert editor.status_label.text() == "Saved definition list updated"
+    assert navigation.definitions_list.count() == 2
+    assert navigation.definitions_list.currentRow() == -1
+    assert navigation.definitions_list.isEnabled()
+    assert not navigation.definitions_list.signalsBlocked()
+    assert session.current_definition_id == old_definition_id
+    assert not session.saved_start_busy
+    assert not editor.run_saved_revision_button.isEnabled()
+
+    # The actual saved-run slot must reject the retained old definition while IDs differ.
+    editor.run_saved_revision_requested.emit()
+    assert controller._saved_run_session is None
+    assert saved_run_posts == []
+
+    def click_definition(definition_id: str) -> None:
+        row = next(
+            index
+            for index in range(navigation.definitions_list.count())
+            if navigation.definitions_list.item(index).data(Qt.ItemDataRole.UserRole)
+            == definition_id
+        )
+        item = navigation.definitions_list.item(row)
+        assert item is not None
+        navigation.definitions_list.scrollToItem(item)
+        QApplication.processEvents()
+        rect = navigation.definitions_list.visualItemRect(item)
+        assert not rect.isNull()
+        QTest.mouseClick(
+            navigation.definitions_list.viewport(),
+            Qt.MouseButton.LeftButton,
+            pos=rect.center(),
+        )
+        QApplication.processEvents()
+
+    click_definition(project_definition_id)
+    project_detail = client.workflow_definition_calls[-1]
+    assert project_detail[0] == "detail"
+    assert project_detail[3] == (project_definition_id, None)
+    assert controller._selected_definition_id == project_definition_id
+    assert selected_ids[-1] == project_definition_id
+    assert client.workflow_calls[-1][2] == {
+        "definition_id": project_definition_id,
+        "revision": 1,
+    }
+    client.workflow_succeeded.emit(
+        project_detail[1], 200, _v2_definition_detail(project_definition_id)
+    )
+    assert session.current_definition_id == project_definition_id
+    assert session.bridge_ready
+    assert not session.saved_start_busy
+    assert editor.run_saved_revision_button.isEnabled()
+
+    # A second project detail is canceled by switching filters; its late reply is ignored.
+    click_definition(second_project_definition_id)
+    stale_project_detail = client.workflow_definition_calls[-1]
+    assert stale_project_detail[0] == "detail"
+    assert controller._selected_definition_id == second_project_definition_id
+    assert selected_ids[-1] == second_project_definition_id
+    navigation.project_selector.setCurrentIndex(2)
+    assert navigation.project_selector.currentData() == (None, True)
+    unassigned_again = client.workflow_definition_calls[-1]
+    assert unassigned_again[0] == "list"
+    assert stale_project_detail[1] in client.aborted_workflow_requests
+    client.workflow_succeeded.emit(
+        stale_project_detail[1],
+        200,
+        _v2_definition_detail(
+            second_project_definition_id,
+            source="document:\n  name: stale Project B response\n",
+        ),
+    )
+    assert session.current_definition_id == project_definition_id
+    assert controller._selected_definition_id is None
+    assert (
+        editor.yaml_editor.toPlainText()
+        == _v2_definition_detail(project_definition_id)["source_yaml"]
+    )
+    assert navigation.definitions_list.isEnabled()
+    assert not navigation.definitions_list.signalsBlocked()
+    client.workflow_succeeded.emit(
+        unassigned_again[1],
+        200,
+        {
+            "definitions": [
+                _v2_definition_summary(old_definition_id, "console-v2-phase1-navigation r6"),
+                _v2_definition_summary(other_unassigned_id, "Unassigned alternative"),
+            ],
+            "next_cursor": None,
+        },
+    )
+    assert navigation.definitions_list.currentRow() == -1
+    assert navigation.definitions_list.isEnabled()
+
+    click_definition(other_unassigned_id)
+    unassigned_detail = client.workflow_definition_calls[-1]
+    assert unassigned_detail[0] == "detail"
+    assert unassigned_detail[3] == (other_unassigned_id, None)
+    assert controller._selected_definition_id == other_unassigned_id
+    assert selected_ids[-1] == other_unassigned_id
+    assert client.workflow_calls[-1][2] == {"definition_id": other_unassigned_id, "revision": 1}
+    client.workflow_succeeded.emit(
+        unassigned_detail[1], 200, _v2_definition_detail(other_unassigned_id)
+    )
+    assert session.current_definition_id == other_unassigned_id
+    assert session.bridge_ready
+    assert not session.saved_start_busy
+    assert editor.run_saved_revision_button.isEnabled()
+    assert not prompts
+
+    # Active saved-run session still locks definition actions and rejects filter changes.
+    editor.run_saved_revision_button.click()
+    saved_session = controller._saved_run_session
+    assert saved_session is not None
+    assert session.saved_start_busy
+    assert not navigation.definitions_list.isEnabled()
+    definition_calls_before_filter_attempt = len(client.workflow_definition_calls)
+    navigation.project_selector.setCurrentIndex(1)
+    assert navigation.project_selector.currentData() == (None, True)
+    assert controller.project_filter == (None, True)
+    assert len(client.workflow_definition_calls) == definition_calls_before_filter_attempt
+    saved_session.dialog.close_button.click()
+    assert controller._saved_run_session is None
+    assert not session.saved_start_busy
+    assert navigation.definitions_list.isEnabled()
+    assert not prompts
+    assert saved_run_posts == []
+
+
 def test_v2_exit_confirms_definition_draft_but_tray_hide_does_not(
     monkeypatch: pytest.MonkeyPatch,
     v2_shell_factory,
