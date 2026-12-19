@@ -17,6 +17,7 @@ from .config_file import (
     ConfigFileError,
     active_config_source,
     load_user_config,
+    load_user_config_with_digest,
 )
 from .file_put import validate_file_put_inbox
 
@@ -537,6 +538,10 @@ class BridgeConfig:
     workflow_strict_codex_jobs_enabled: bool = False
     workflow_strict_agent_enabled: bool = False
     workflow_strict_child_workflows_enabled: bool = False
+    allowed_roots_source: str = "configuration"
+    config_path: Path | None = field(default=None, repr=False, compare=False)
+    config_mode: str = field(default="unknown", repr=False, compare=False)
+    config_file_digest: str | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "targets", _validate_execution_targets(self.targets))
@@ -616,12 +621,18 @@ class BridgeConfig:
     ) -> BridgeConfig:
         values = os.environ if environ is None else environ
         source = None
+        config_file_digest: str | None = None
+        file_config: Mapping[str, Any]
         if config_data is None:
             try:
                 source = active_config_source(values)
+                file_config, config_file_digest = load_user_config_with_digest(
+                    values, path=source.path
+                )
             except ConfigFileError as exc:
                 raise ConfigurationError(str(exc)) from exc
-        file_config = _config(values, config_data, path=None if source is None else source.path)
+        else:
+            file_config = config_data
         if source is not None and source.mode == "managed":
             _reject_managed_environment_conflicts(values)
         bridge_config = file_config.get("bridge", {})
@@ -770,11 +781,18 @@ class BridgeConfig:
 
         if explicit_allowed_roots is not None:
             allowed_roots = tuple(explicit_allowed_roots)
+            allowed_roots_source = "cli"
         elif "CODEX_BRIDGE_ALLOWED_ROOTS" in values:
             allowed_roots = _split(values["CODEX_BRIDGE_ALLOWED_ROOTS"], os.pathsep)
+            allowed_roots_source = "environment"
         else:
             raw_roots = bridge_config.get("allowed_roots", ())
             allowed_roots = tuple(raw_roots) if isinstance(raw_roots, list) else ()
+            allowed_roots_source = (
+                "managed_toml"
+                if source is not None and source.mode == "managed"
+                else "configuration"
+            )
 
         if "CODEX_BRIDGE_FILE_PUT_DIR" in values:
             file_put_dir = values["CODEX_BRIDGE_FILE_PUT_DIR"].strip() or None
@@ -827,6 +845,10 @@ class BridgeConfig:
             workflow_strict_codex_jobs_enabled=strict_codex_jobs_enabled,
             workflow_strict_agent_enabled=strict_agent_enabled,
             workflow_strict_child_workflows_enabled=strict_child_workflows_enabled,
+            allowed_roots_source=allowed_roots_source,
+            config_path=None if source is None else source.path,
+            config_mode="unknown" if source is None else source.mode,
+            config_file_digest=config_file_digest,
             targets=_execution_targets(target_config),
             mcp_events=McpEventsConfig(
                 enabled=enabled,

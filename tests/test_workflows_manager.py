@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -12,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from codex_bridge.allowed_roots import AllowedRootsRegistry
 from codex_bridge.runtime_mode import INTERNAL_RUNTIME_FLAG, WORKFLOW_WORKER_FLAG
 from codex_bridge.workflows.codex_job_adapter import CodexJobAdapter
 from codex_bridge.workflows.http_client import CONTROL_TOKEN_ENV
@@ -209,6 +211,56 @@ async def test_worker_starts_only_on_explicit_call_and_reports_exit(
     assert events[1]["pid"] == process.pid
     assert events[2]["returncode"] == exit_code
     assert events[2]["state"] == expected_state
+
+
+@pytest.mark.asyncio
+async def test_existing_worker_keeps_launch_snapshot_and_new_worker_uses_latest_roots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial = tmp_path / "initial"
+    added = tmp_path / "added"
+    initial.mkdir()
+    added.mkdir()
+    registry = AllowedRootsRegistry((str(initial),), source="configuration")
+    created: list[tuple[FakeProcess, tuple[object, ...]]] = []
+
+    async def create_process(*args: object, **_kwargs: object) -> FakeProcess:
+        process = FakeProcess(exit_code=0, pid=43210 + len(created))
+        created.append((process, args))
+        return process
+
+    monkeypatch.setattr(
+        "codex_bridge.workflows.manager.asyncio.create_subprocess_exec", create_process
+    )
+    manager = WorkflowWorkerManager(
+        state_root=tmp_path / "state",
+        allowed_roots=registry,
+        python_executable=sys.executable,
+        frozen=False,
+    )
+    first_run = manager.create_run_directory()
+    _write_manifest(first_run)
+    first_handle = await manager.start_worker(first_run, mode="start")
+    first_command = created[0][1]
+    first_config_path = Path(str(first_command[first_command.index("--config") + 1]))
+    first_config = json.loads(first_config_path.read_text(encoding="utf-8"))
+    await first_handle.wait()
+
+    registry.add(str(added), source="temporary")
+    second_run = manager.create_run_directory()
+    _write_manifest(second_run)
+    second_handle = await manager.start_worker(second_run, mode="start")
+    second_command = created[1][1]
+    second_config_path = Path(str(second_command[second_command.index("--config") + 1]))
+    second_config = json.loads(second_config_path.read_text(encoding="utf-8"))
+    await second_handle.wait()
+
+    canonical_initial = os.path.normcase(str(initial.resolve()))
+    canonical_added = os.path.normcase(str(added.resolve()))
+    assert first_config["allowed_roots"] == [canonical_initial]
+    assert second_config["allowed_roots"] == [canonical_initial, canonical_added]
+    assert manager.allowed_roots == (canonical_initial, canonical_added)
 
 
 @pytest.mark.asyncio

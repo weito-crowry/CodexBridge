@@ -20,7 +20,7 @@ from .attachment_policy import (
 )
 from .config import BridgeConfig
 from .models import SandboxMode
-from .paths import AllowedPathPolicy, PathPolicyError
+from .paths import AllowedPathPolicy, AllowedRootsSource, PathPolicyError
 from .thread_titles import normalize_explicit_title
 
 _MAX_BODY_BYTES = 64 * 1024
@@ -262,9 +262,16 @@ def _safe_turn_result(result: Mapping[str, Any], thread_id: str | None = None) -
 
 
 class UiControl:
-    def __init__(self, bridge: ControlBridge, config: BridgeConfig) -> None:
+    def __init__(
+        self,
+        bridge: ControlBridge,
+        config: BridgeConfig,
+        allowed_roots: tuple[str, ...] | AllowedRootsSource | None = None,
+    ) -> None:
         self._bridge = bridge
-        self._path_policy = AllowedPathPolicy(config.allowed_roots)
+        self._path_policy = AllowedPathPolicy(
+            config.allowed_roots if allowed_roots is None else allowed_roots
+        )
         self._attachment_policy = AttachmentPolicy(self._path_policy)
         self._requests = _IdempotencyRegistry()
         self._inflight_thread_operations: set[str] = set()
@@ -544,8 +551,9 @@ def create_control_routes(
     config: BridgeConfig,
     authorize: Callable[[Request, str | None], bool],
     error_response: Callable[[Exception], Response],
+    allowed_roots: tuple[str, ...] | AllowedRootsSource | None = None,
 ) -> list[Route]:
-    control = UiControl(bridge, config)
+    control = UiControl(bridge, config, allowed_roots)
 
     def authorized(request: Request) -> bool:
         return authorize(request, config.control_token) and _valid_origin(request, config.ui_port)

@@ -154,7 +154,9 @@ _REQUEST_ROW_GENERATION = tuple[str, str, str, str, str, str, str]
 
 class WorkflowWorkerStarter(Protocol):
     state_root: Path
-    allowed_roots: tuple[str, ...]
+
+    @property
+    def allowed_roots(self) -> tuple[str, ...]: ...
 
     def create_run_directory(self) -> Path: ...
 
@@ -412,7 +414,6 @@ class WorkflowService:
             raise ValueError("workflow CodexBridge port is invalid")
         self._worker_manager = worker_manager
         self._state_root = Path(worker_manager.state_root)
-        self._allowed_roots = tuple(worker_manager.allowed_roots)
         self._codex_bridge_port = codex_bridge_port
         self._enable_isolated_strict_runtime = bool(
             enable_isolated_strict_runtime
@@ -441,6 +442,10 @@ class WorkflowService:
         set_lifecycle_handler = getattr(worker_manager, "set_lifecycle_handler", None)
         if callable(set_lifecycle_handler):
             set_lifecycle_handler(self._on_worker_lifecycle)
+
+    @property
+    def _allowed_roots(self) -> tuple[str, ...]:
+        return tuple(self._worker_manager.allowed_roots)
 
     def set_terminal_publisher(self, publisher: Callable[[str, str, str], None] | None) -> None:
         self._terminal_publisher = publisher

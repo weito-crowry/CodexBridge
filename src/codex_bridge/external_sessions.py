@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
-from .paths import AllowedPathPolicy
+from .paths import AllowedPathPolicy, AllowedRootsSource
 
 _START_EVENTS = {"task_started", "turn_started"}
 _TERMINAL_EVENTS = {
@@ -135,14 +135,14 @@ class CodexSessionScanner:
     def __init__(
         self,
         *,
-        allowed_roots: Sequence[str],
+        allowed_roots: Sequence[str] | AllowedRootsSource,
         codex_home: Path | str | None = None,
     ) -> None:
         self._codex_home: Path | None = None
         self._policy: AllowedPathPolicy | None = None
         self._states: dict[Path, _SessionState] = {}
         try:
-            self._policy = AllowedPathPolicy(tuple(allowed_roots))
+            self._policy = AllowedPathPolicy(allowed_roots)
         except (OSError, RuntimeError, ValueError):
             return
         try:

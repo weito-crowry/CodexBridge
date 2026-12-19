@@ -11,12 +11,15 @@ import httpx2 as httpx
 import pytest
 
 from codex_bridge.activity import ActivityStore
+from codex_bridge.allowed_roots import AllowedRootsRegistry
 from codex_bridge.config import BridgeConfig
 from codex_bridge.ui_api import create_ui_app
 from codex_bridge.workflows.api import _snapshot_json
 from codex_bridge.workflows.interpreter import SAFE_CODEX_JOB_PROMPT
+from codex_bridge.workflows.manager import WorkflowWorkerManager
 from codex_bridge.workflows.service import (
     WorkflowListSummary,
+    WorkflowRequestError,
     WorkflowResultSnapshot,
     WorkflowService,
     WorkflowSnapshot,
@@ -186,6 +189,40 @@ def _valid_payload(workspace: Path) -> dict[str, Any]:
         "input": {"value": 4},
         "workspace_root": str(workspace),
     }
+
+
+def test_workflow_admission_uses_latest_allowed_roots_snapshot(tmp_path: Path) -> None:
+    first = tmp_path / "workspaces" / "first"
+    second = tmp_path / "workspaces" / "second"
+    first.mkdir(parents=True)
+    second.mkdir()
+    registry = AllowedRootsRegistry((str(first),), source="managed_toml")
+    manager = WorkflowWorkerManager(
+        state_root=tmp_path / "state",
+        allowed_roots=registry,
+    )
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    workflow_yaml = _workflow_yaml()
+
+    with pytest.raises(WorkflowRequestError, match="outside allowed roots"):
+        service._prepare_request(
+            "issue268-before-add",
+            workflow_yaml,
+            {"value": 4},
+            str(second),
+            validate_definition=False,
+        )
+
+    registry.add(str(second), source="temporary")
+    prepared = service._prepare_request(
+        "issue268-after-add",
+        workflow_yaml,
+        {"value": 4},
+        str(second),
+        validate_definition=False,
+    )
+
+    assert prepared.workspace_root == str(second.resolve())
 
 
 @pytest.mark.asyncio

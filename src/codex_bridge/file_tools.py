@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import BinaryIO, Literal, TypedDict
 
-from .paths import AllowedPathPolicy, PathPolicyError
+from .paths import AllowedPathPolicy, AllowedRootsSource, PathPolicyError
 
 
 class FileToolError(ValueError):
@@ -46,7 +46,7 @@ class FileTools:
     SEARCH_SNIPPET_CHARS = 240
     SEARCH_TIME_SECONDS = 2.0
 
-    def __init__(self, allowed_roots: tuple[str, ...]) -> None:
+    def __init__(self, allowed_roots: tuple[str, ...] | AllowedRootsSource) -> None:
         self._policy = AllowedPathPolicy(allowed_roots)
 
     def file_read(

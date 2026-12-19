@@ -6,6 +6,7 @@ import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
 
@@ -109,7 +110,13 @@ def active_config_source(environ: Mapping[str, str] | None = None) -> ConfigSour
     if override is not None:
         if not override.strip():
             raise ConfigFileError("CODEX_BRIDGE_CONFIG must be a non-empty file path")
-        return ConfigSource(Path(override).expanduser().resolve(strict=False), "explicit")
+        override_path = Path(override).expanduser().resolve(strict=False)
+        repository_config = _repository_config_path()
+        if repository_config is not None and override_path == repository_config.resolve(
+            strict=False
+        ):
+            return ConfigSource(repository_config, "managed")
+        return ConfigSource(override_path, "explicit")
     repository_config = _repository_config_path()
     if repository_config is not None:
         return ConfigSource(repository_config, "managed")
@@ -218,12 +225,12 @@ def _validate_tunnel_section(value: object, name: str) -> dict[str, Any]:
     return normalized
 
 
-def load_user_config(
+def load_user_config_with_digest(
     environ: Mapping[str, str] | None = None,
     *,
     platform: str | None = None,
     path: str | os.PathLike[str] | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str | None]:
     config_path = (
         Path(path).expanduser()
         if path is not None
@@ -232,7 +239,7 @@ def load_user_config(
     try:
         raw = config_path.read_bytes()
     except FileNotFoundError:
-        return {}
+        return {}, None
     except OSError as exc:
         raise ConfigFileError("CodexBridge configuration file cannot be read") from exc
     try:
@@ -314,4 +321,14 @@ def load_user_config(
                 raise ConfigFileError(f"{section}.{key} must be a string")
             normalized[key] = value
         result[section] = normalized
-    return result
+    return result, sha256(raw).hexdigest()
+
+
+def load_user_config(
+    environ: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
+    path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Read the active TOML settings without exposing file fingerprint details."""
+    return load_user_config_with_digest(environ, platform=platform, path=path)[0]

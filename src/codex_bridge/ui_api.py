@@ -22,6 +22,7 @@ from .account_auth import (
     validate_auth_url,
 )
 from .activity import ActivityStore
+from .allowed_roots import AllowedRootsManager, AllowedRootsOperationError, AllowedRootsSnapshot
 from .attachment_policy import AttachmentPolicyError
 from .bridge import ApprovalConflictError, Bridge, BridgeError
 from .config import BridgeConfig
@@ -328,6 +329,7 @@ def create_ui_app(
     lifecycle_state: BridgeLifecycleState | None = None,
     workflow_service: WorkflowService | None = None,
     workflow_definitions: WorkflowDefinitionRepository | None = None,
+    allowed_roots_manager: AllowedRootsManager | None = None,
 ) -> Starlette:
     async def healthz(request: Request) -> Response:
         if lifecycle_state is None:
@@ -637,6 +639,64 @@ def create_ui_app(
         except Exception as exc:
             return _error_response(exc)
 
+    def roots_authorized(request: Request) -> bool:
+        if config.cpp_mcp_token is not None:
+            authorization = request.headers.get("authorization", "")
+            if authorization.startswith("Bearer "):
+                try:
+                    if hmac.compare_digest(authorization[len("Bearer ") :], config.cpp_mcp_token):
+                        return False
+                except TypeError:
+                    return False
+        return _authorized_control_request(request, config.control_token)
+
+    def roots_payload(snapshot: AllowedRootsSnapshot) -> dict[str, object]:
+        return {
+            "generation": snapshot.generation,
+            "roots": [{"path": entry.path, "source": entry.source} for entry in snapshot.entries],
+            "persistent_add_available": (
+                allowed_roots_manager.persistent_add_available
+                if allowed_roots_manager is not None
+                else False
+            ),
+        }
+
+    async def allowed_roots(request: Request) -> Response:
+        if not roots_authorized(request):
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        if allowed_roots_manager is None:
+            return JSONResponse({"error": "unavailable"}, status_code=503)
+        if request.method == "GET":
+            return _auth_response(roots_payload(allowed_roots_manager.registry.snapshot))
+        try:
+            content_type = request.headers.get("content-type", "").split(";", 1)[0].strip()
+            raw = await request.body()
+            if content_type != "application/json" or not raw or len(raw) > 4_096:
+                raise AllowedRootsOperationError("invalid_request")
+            payload = json.loads(raw)
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"path", "persistence"}
+                or not isinstance(payload.get("path"), str)
+                or not isinstance(payload.get("persistence"), str)
+            ):
+                raise AllowedRootsOperationError("invalid_request")
+            snapshot = allowed_roots_manager.add(
+                payload["path"], persistence=payload["persistence"]
+            )
+            return _auth_response(roots_payload(snapshot))
+        except AllowedRootsOperationError as exc:
+            status = (
+                400
+                if exc.code in {"invalid_request", "invalid_root"}
+                else 409
+                if exc.code in {"persistent_unavailable", "config_changed", "config_invalid"}
+                else 500
+            )
+            return JSONResponse({"error": exc.code}, status_code=status)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return JSONResponse({"error": "invalid_request"}, status_code=400)
+
     routes = [
         Route("/healthz", healthz),
         Route("/ui-api/status", status),
@@ -654,6 +714,14 @@ def create_ui_app(
         routes.append(Route("/ui-api/control/shutdown", shutdown, methods=["POST"]))
     if config.control_token is not None:
         routes.append(Route("/ui-api/control/approval", approval, methods=["POST"]))
+        if allowed_roots_manager is not None:
+            routes.append(
+                Route(
+                    "/ui-api/control/allowed-roots",
+                    allowed_roots,
+                    methods=["GET", "POST"],
+                )
+            )
         routes.extend(
             [
                 Route(
@@ -674,7 +742,15 @@ def create_ui_app(
             ]
         )
         routes.extend(
-            create_control_routes(bridge, config, _authorized_control_request, _error_response)
+            create_control_routes(
+                bridge,
+                config,
+                _authorized_control_request,
+                _error_response,
+                allowed_roots=(
+                    None if allowed_roots_manager is None else allowed_roots_manager.registry
+                ),
+            )
         )
         if workflow_service is not None:
             routes.extend(

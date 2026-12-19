@@ -94,6 +94,7 @@ def bind_v2_account_settings(
         control_token=lambda: window._runtime_controller._control_token,
         request_restart=lambda arguments: window._runtime_binding.request_restart(arguments),
         control_token_identity=window._account_auth_token_identity,
+        allowed_roots_client=window._client,
     )
     window._account_auth_controller = auth_controller_factory(
         AccountAuthPorts(

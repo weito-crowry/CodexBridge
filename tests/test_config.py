@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from codex_bridge.config import BridgeConfig, ConfigurationError
+from codex_bridge.config_file import active_config_source
 
 
 @pytest.fixture(autouse=True)
@@ -309,6 +310,45 @@ def test_user_config_file_supplies_bridge_values(tmp_path, monkeypatch) -> None:
     assert config.allowed_roots == (root.as_posix(),)
     assert config.codex_executable == "configured-codex"
     assert config.ui_port == 8123
+    assert config.config_mode == "explicit"
+    assert config.allowed_roots_source == "configuration"
+
+
+def test_allowed_roots_source_tracks_cli_environment_and_unknown_destination(
+    tmp_path: Path,
+) -> None:
+    cli = BridgeConfig.from_sources(
+        explicit_allowed_roots=(str(tmp_path),),
+        environ={},
+        config_data={},
+    )
+    environment = BridgeConfig.from_sources(
+        environ={"CODEX_BRIDGE_ALLOWED_ROOTS": str(tmp_path)},
+        config_data={},
+    )
+    unknown = BridgeConfig.from_sources(environ={}, config_data={})
+
+    assert cli.allowed_roots_source == "cli"
+    assert environment.allowed_roots_source == "environment"
+    assert unknown.allowed_roots_source == "configuration"
+    assert cli.config_path is None
+    assert environment.config_path is None
+    assert unknown.config_mode == "unknown"
+
+
+def test_console_pinned_repository_config_path_remains_managed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import codex_bridge.config_file as config_file
+
+    managed_path = tmp_path / "config.toml"
+    managed_path.write_text("[bridge]\nallowed_roots = []\n", encoding="utf-8")
+    monkeypatch.setattr(config_file, "_repository_config_path", lambda: managed_path)
+
+    source = active_config_source({"CODEX_BRIDGE_CONFIG": str(managed_path)})
+
+    assert source.path == managed_path
+    assert source.mode == "managed"
 
 
 def test_user_config_file_supplies_non_secret_github_mcp_values(tmp_path, monkeypatch) -> None:
