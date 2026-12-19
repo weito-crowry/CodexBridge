@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QTextCursor
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QGraphicsTextItem, QMessageBox
 
 from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
@@ -69,6 +70,36 @@ def test_add_node_is_one_undoable_source_preserving_edit() -> None:
     assert dialog.yaml_editor.toPlainText() == source
     dialog.yaml_editor.redo()
     assert dialog.yaml_editor.toPlainText() == changed
+    dialog.force_close()
+
+
+def test_graph_property_initialization_is_silent_but_user_edit_emits_draft_changed() -> None:
+    _app()
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - sample: {set: {value: before}}\n"
+    )
+    dialog = _load_editable_graph(source)
+    graph = dialog.graph_widget
+    draft_changes: list[None] = []
+    property_text_changes: list[None] = []
+    graph.draft_changed.connect(lambda: draft_changes.append(None))
+    graph.property_editor.textChanged.connect(lambda: property_text_changes.append(None))
+
+    assert graph.set_source(source)
+    assert draft_changes == []
+    assert property_text_changes == []
+    assert graph.select_node("/do/0/sample")
+    assert draft_changes == []
+    assert property_text_changes == []
+
+    graph.property_editor.setFocus()
+    graph.property_editor.selectAll()
+    QTest.keyClicks(graph.property_editor, "after")
+    assert draft_changes
+    assert property_text_changes
+    assert graph.has_unapplied_property_fragment
     dialog.force_close()
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
 from collections.abc import Mapping
 from dataclasses import fields, replace
@@ -9,7 +10,7 @@ from typing import Any
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QProcess, QSettings, Qt, QTimer
-from PySide6.QtGui import QAction, QDesktopServices, QInputMethodEvent
+from PySide6.QtGui import QAction, QDesktopServices, QInputMethodEvent, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -4524,6 +4525,208 @@ def test_v2_project_selection_metadata_revision_and_named_workspace_execution(
         "workspace_id": "results",
         "input": {},
     }
+
+
+def test_v2_legacy_d6_graph_projection_preserves_clean_baseline_across_selection_and_discard(
+    v2_shell_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    prompts: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args: prompts.append(args) or QMessageBox.StandardButton.Yes,
+    )
+
+    d6_first_id = "00000000-0000-4000-8000-000000000830"
+    d7_id = "00000000-0000-4000-8000-000000000831"
+    d6_second_id = "00000000-0000-4000-8000-000000000832"
+    d6_source_lf = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, "
+        "name: d6-i6-agent-root-v1, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n"
+        '  - capture: {set: {value: "${ $input.item }"}}\n'
+        "  - child: {call: codexbridge-workflow, with: "
+        "{definition_id: 00000000-0000-4000-8000-000000000099, revision: 1, input: {}}}\n"
+    )
+    d6_source = d6_source_lf.replace("\n", "\r\n")
+    d6_second_source_lf = d6_source_lf.replace("d6-i6-agent-root-v1", "d6-i6-agent-root-v1-copy")
+    d6_second_source = d6_second_source_lf.replace("\n", "\r\n")
+    d7_source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, "
+        "name: d7-i4-multi-issue-git-root-v1, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n"
+        '  - normalize: {set: {value: "${ $input.item }"}}\n'
+        "  - child: {call: codexbridge-workflow, with: "
+        "{definition_id: 00000000-0000-4000-8000-000000000099, revision: 1, input: {}}}\n"
+    )
+
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    list_call = client.workflow_definition_calls[-1]
+    assert list_call[0] == "list"
+    client.workflow_succeeded.emit(
+        list_call[1],
+        200,
+        {
+            "definitions": [
+                _v2_definition_summary(d6_first_id, "d6-i6-agent-root-v1"),
+                _v2_definition_summary(d7_id, "d7-i4-multi-issue-git-root-v1"),
+                _v2_definition_summary(d6_second_id, "d6-i6-agent-root-v1 copy"),
+            ],
+            "next_cursor": None,
+        },
+    )
+
+    navigation = window._shell.workflow_navigation
+    editor = window._workflow_feature.definition_editor
+    session = window._workflow_feature.definition_session
+    graph_changes: list[None] = []
+    property_text_changes: list[None] = []
+    editor.graph_widget.draft_changed.connect(lambda: graph_changes.append(None))
+    editor.graph_widget.property_editor.textChanged.connect(
+        lambda: property_text_changes.append(None)
+    )
+
+    def click_definition(definition_id: str) -> None:
+        row = next(
+            index
+            for index in range(navigation.definitions_list.count())
+            if navigation.definitions_list.item(index).data(Qt.ItemDataRole.UserRole)
+            == definition_id
+        )
+        item = navigation.definitions_list.item(row)
+        assert item is not None
+        navigation.definitions_list.scrollToItem(item)
+        QApplication.processEvents()
+        rect = navigation.definitions_list.visualItemRect(item)
+        assert not rect.isNull()
+        QTest.mouseClick(
+            navigation.definitions_list.viewport(),
+            Qt.MouseButton.LeftButton,
+            pos=rect.center(),
+        )
+        QApplication.processEvents()
+
+    def selected_payload(definition_id: str, source: str, name: str) -> dict[str, object]:
+        source_sha = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        payload = _v2_definition_detail(
+            definition_id,
+            source=source,
+            etag=f'"workflow-definition-v2-{source_sha}"',
+        )
+        payload.update(
+            {
+                "document_name": name,
+                "source_sha256": source_sha,
+                "canonical_sha256": "b" * 64,
+                "contract": {
+                    "contract_version": 1,
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"item": {"type": "string"}},
+                        "required": ["item"],
+                    },
+                    "output_schema": {"type": "object"},
+                    "variables": [],
+                },
+            }
+        )
+        return payload
+
+    def load_selected(definition_id: str, source: str, name: str) -> dict[str, object]:
+        detail = client.workflow_definition_calls[-1]
+        assert detail[0] == "detail"
+        assert detail[3] == (definition_id, None)
+        payload = selected_payload(definition_id, source, name)
+        client.workflow_succeeded.emit(detail[1], 200, payload)
+        QTest.qWait(220)
+        return payload
+
+    click_definition(d6_first_id)
+    d6_first_payload = load_selected(d6_first_id, d6_source, "d6-i6-agent-root-v1")
+    assert session.baseline is not None
+    assert session.baseline.source_yaml == d6_source
+    assert session.draft.source_yaml == d6_source
+    assert editor.yaml_editor.toPlainText() == d6_source_lf
+    assert editor.graph_widget.model is not None
+    assert editor.graph_widget.model.source_yaml == d6_source_lf
+    assert "input: {}" in editor.yaml_editor.toPlainText()
+    assert editor.is_dirty is False
+    assert session.etag == d6_first_payload["etag"]
+    assert editor.metadata_labels["source_sha256"].text() == d6_first_payload["source_sha256"]
+    assert graph_changes == []
+    assert property_text_changes == []
+
+    click_definition(d7_id)
+    assert prompts == []
+    d7_payload = load_selected(d7_id, d7_source, "d7-i4-multi-issue-git-root-v1")
+    assert session.baseline is not None
+    assert session.baseline.source_yaml == d7_source
+    assert session.draft.source_yaml == d7_source
+    assert editor.yaml_editor.toPlainText() == d7_source
+    assert session.etag == d7_payload["etag"]
+    assert not editor.is_dirty
+    assert graph_changes == []
+    assert property_text_changes == []
+
+    editor.yaml_editor.setFocus()
+    editor.yaml_editor.moveCursor(QTextCursor.MoveOperation.End)
+    QTest.keyClicks(editor.yaml_editor, "# user YAML edit")
+    QApplication.processEvents()
+    assert editor.is_dirty
+    click_definition(d6_second_id)
+    assert len(prompts) == 1
+    assert prompts[0][1] == "Discard unsaved definition"
+    QTest.qWait(220)
+    assert session.draft.source_yaml == d7_source
+    assert not editor.is_dirty
+    assert graph_changes == []
+    assert property_text_changes == []
+
+    d6_second_payload = load_selected(d6_second_id, d6_second_source, "d6-i6-agent-root-v1-copy")
+    assert session.baseline is not None
+    assert session.baseline.source_yaml == d6_second_source
+    assert session.etag == d6_second_payload["etag"]
+    assert not editor.is_dirty
+    assert graph_changes == []
+    assert property_text_changes == []
+
+    graph = editor.graph_widget
+    assert graph.model is not None and graph.model.nodes
+    assert graph.select_node(graph.model.nodes[0].pointer)
+    graph.property_editor.setFocus()
+    graph.property_editor.selectAll()
+    QTest.keyClicks(graph.property_editor, "edited")
+    assert graph.has_unapplied_property_fragment
+    assert editor.is_dirty
+    assert session.draft.source_yaml == d6_second_source
+    graph_change_count = len(graph_changes)
+    property_change_count = len(property_text_changes)
+    assert graph_change_count > 0
+    assert property_change_count > 0
+
+    click_definition(d6_first_id)
+    assert len(prompts) == 2
+    assert prompts[1][1] == "Discard unsaved definition"
+    QTest.qWait(220)
+    assert session.draft.source_yaml == d6_second_source
+    assert not editor.is_dirty
+    assert not graph.has_unapplied_property_fragment
+    assert len(graph_changes) == graph_change_count
+    assert len(property_text_changes) == property_change_count
+
+    load_selected(d6_first_id, d6_source, "d6-i6-agent-root-v1")
+    assert session.baseline is not None
+    assert session.baseline.source_yaml == d6_source
+    assert session.draft.source_yaml == d6_source
+    assert not editor.is_dirty
+    assert len(prompts) == 2
+    assert len(graph_changes) == graph_change_count
+    assert len(property_text_changes) == property_change_count
 
 
 def test_v2_definition_selection_recovers_after_project_filter_roundtrip(
