@@ -393,6 +393,7 @@ class WorkflowDefinitionController(QObject):
         self._next_cursor = None
         self._view.select_list_definition(None)
         self._view.set_definition_rows((), None, append=False)
+        self._update_saved_run_availability()
         self.definition_cleared.emit()
         if self._inflight is not None and self._inflight.kind in {"list", "detail", "validate"}:
             self._cancel_inflight(preserve_read_intent=False)
@@ -444,6 +445,10 @@ class WorkflowDefinitionController(QObject):
 
     def _update_saved_run_availability(self) -> None:
         ready, token = self._readiness_snapshot()
+        selection_matches_loaded_definition = (
+            self._selected_definition_id is not None
+            and self._selected_definition_id == self._session.current_definition_id
+        )
         can_start = (
             ready
             and isinstance(token, str)
@@ -451,12 +456,11 @@ class WorkflowDefinitionController(QObject):
             and self._auth_blocked_token != token
             and self._view_active
             and self._session_alive
+            and selection_matches_loaded_definition
             and self._saved_run_start_allowed()
             and (self._inflight is None or self._inflight.kind in {"list", "validate"})
         )
-        busy = self._saved_run_start_active() or (
-            self._selected_definition_id != self._session.current_definition_id
-        )
+        busy = self._saved_run_start_active()
         self._session.set_saved_run_availability(bridge_ready=can_start, busy=busy)
         self._view.set_saved_run_availability(bridge_ready=can_start, busy=busy)
         if self._saved_run_session is not None:
