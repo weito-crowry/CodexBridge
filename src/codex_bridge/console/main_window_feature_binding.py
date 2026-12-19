@@ -108,6 +108,7 @@ def bind_v1_settings_features(
         can_display_control_token=lambda: window._can_display_control_token(),
         control_token=lambda: window._control_token,
         request_restart=lambda arguments: window._runtime_binding.request_restart(arguments),
+        allowed_roots_client=window._client,
     )
     window._account_auth_controller = AccountAuthController(
         AccountAuthPorts(

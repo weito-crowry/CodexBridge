@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import stat
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Protocol
 
 
 class PathPolicyError(ValueError):
@@ -13,9 +15,29 @@ class PathPolicyError(ValueError):
         self.category = category
 
 
+class AllowedRootsSnapshotView(Protocol):
+    @property
+    def roots(self) -> tuple[str, ...]: ...
+
+
+class AllowedRootsSource(Protocol):
+    @property
+    def snapshot(self) -> AllowedRootsSnapshotView: ...
+
+
 class AllowedPathPolicy:
-    def __init__(self, allowed_roots: tuple[str, ...]) -> None:
-        self._allowed_roots = tuple(self._canonical_directory(root) for root in allowed_roots)
+    def __init__(self, allowed_roots: Sequence[str] | AllowedRootsSource) -> None:
+        if hasattr(allowed_roots, "snapshot"):
+            self._roots_source: AllowedRootsSource | None = allowed_roots
+            self._fixed_roots: tuple[str, ...] | None = None
+        else:
+            self._roots_source = None
+            self._fixed_roots = tuple(self._canonical_directory(root) for root in allowed_roots)
+
+    def _roots(self) -> tuple[str, ...]:
+        if self._roots_source is None:
+            return self._fixed_roots or ()
+        return self._roots_source.snapshot.roots
 
     @staticmethod
     def _canonical_directory(value: str) -> str:
@@ -51,7 +73,7 @@ class AllowedPathPolicy:
             raise PathPolicyError("cwd must be an existing directory", category="cwd_not_directory")
 
         normalized = os.path.normcase(os.fspath(canonical))
-        for root in self._allowed_roots:
+        for root in self._roots():
             try:
                 if os.path.commonpath((root, normalized)) == root:
                     return os.fspath(canonical)
@@ -79,7 +101,7 @@ class AllowedPathPolicy:
             )
 
         normalized = os.path.normcase(os.fspath(canonical))
-        for root in self._allowed_roots:
+        for root in self._roots():
             try:
                 if os.path.commonpath((root, normalized)) == root:
                     return os.fspath(canonical)
@@ -100,7 +122,7 @@ class AllowedPathPolicy:
         except OSError:
             return "<path omitted>"
         normalized = os.path.normcase(os.fspath(canonical))
-        for root in self._allowed_roots:
+        for root in self._roots():
             try:
                 if os.path.commonpath((root, normalized)) != root:
                     continue

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from dataclasses import replace
 from typing import Any
 
@@ -9,6 +10,7 @@ import pytest
 from starlette.requests import Request
 
 from codex_bridge.activity import ActivityStore
+from codex_bridge.allowed_roots import AllowedRootsManager, AllowedRootsRegistry
 from codex_bridge.bridge import ApprovalConflictError
 from codex_bridge.config import BridgeConfig
 from codex_bridge.history import HistoryValidationError
@@ -1227,3 +1229,69 @@ async def test_ui_app_rejects_unexpected_host(tmp_path) -> None:
     )
 
     assert sent[0]["status"] == 400
+
+
+@pytest.mark.asyncio
+async def test_allowed_roots_control_api_requires_control_principal_and_supports_temporary_add(
+    tmp_path,
+) -> None:
+    control_token = "A" * 40
+    cpp_token = "B" * 40
+    settings = replace(
+        config(tmp_path),
+        control_token=control_token,
+        cpp_mcp_token=cpp_token,
+    )
+    registry = AllowedRootsRegistry((str(tmp_path),), source="configuration")
+    manager = AllowedRootsManager(registry)
+    app = create_ui_app(
+        FakeBridge(),
+        ActivityStore(),
+        settings,
+        allowed_roots_manager=manager,
+    )
+    roots_route = _route(app, "/ui-api/control/allowed-roots")
+    added = tmp_path / "added"
+    added.mkdir()
+
+    unauthorized = await roots_route.endpoint(_request("/ui-api/control/allowed-roots"))
+    cpp_principal = await roots_route.endpoint(
+        _request(
+            "/ui-api/control/allowed-roots",
+            authorization=f"Bearer {cpp_token}",
+        )
+    )
+    authorized = await roots_route.endpoint(
+        _request(
+            "/ui-api/control/allowed-roots",
+            authorization=f"Bearer {control_token}",
+        )
+    )
+    temporary = await roots_route.endpoint(
+        _request(
+            "/ui-api/control/allowed-roots",
+            method="POST",
+            authorization=f"Bearer {control_token}",
+            body=json.dumps({"path": str(added), "persistence": "temporary"}).encode("utf-8"),
+        )
+    )
+    persistent = await roots_route.endpoint(
+        _request(
+            "/ui-api/control/allowed-roots",
+            method="POST",
+            authorization=f"Bearer {control_token}",
+            body=json.dumps({"path": str(added), "persistence": "permanent"}).encode("utf-8"),
+        )
+    )
+
+    assert unauthorized.status_code == 403
+    assert cpp_principal.status_code == 403
+    assert authorized.status_code == 200
+    assert temporary.status_code == 200
+    temporary_payload = json.loads(temporary.body)
+    assert temporary_payload["roots"][-1] == {
+        "path": os.path.normcase(str(added.resolve())),
+        "source": "temporary",
+    }
+    assert persistent.status_code == 409
+    assert json.loads(persistent.body) == {"error": "persistent_unavailable"}

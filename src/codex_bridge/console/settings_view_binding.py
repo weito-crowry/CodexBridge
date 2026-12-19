@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from .account_auth_controller import AccountAuthController, AccountAuthPresentation
+from .allowed_roots_dialog import AllowedRootsDialog
 from .common.ui_version import UIVersion, install_ui_version_menu
 from .config import ConsoleConfig
 from .configuration_error_presentation import format_configuration_error
@@ -59,6 +60,7 @@ class SettingsViewBinding:
         control_token: Callable[[], object],
         request_restart: Callable[[tuple[str, ...]], None],
         control_token_identity: Callable[[], object] | None = None,
+        allowed_roots_client: Any | None = None,
     ) -> None:
         self._parent = parent
         self.menu = menu
@@ -73,6 +75,10 @@ class SettingsViewBinding:
         self._control_token = control_token
         self._request_restart = request_restart
         self._control_token_identity = control_token_identity
+        self._allowed_roots_client = allowed_roots_client
+        self._allowed_roots_dialog: AllowedRootsDialog | None = None
+        self._allowed_roots_signals_bound = False
+        self._allowed_roots_request_pending = False
         self._account_auth_controller: AccountAuthController | None = None
         self.actions: dict[str, Any] = {}
         self.apply_pending_action: Any | None = None
@@ -259,6 +265,112 @@ class SettingsViewBinding:
         dialog = NotificationSettingsDialog(self._appearance_settings, self._parent)
         dialog.exec()
 
+    def show_allowed_roots(self) -> None:
+        token = self._control_token()
+        if not self._can_display_control_token() or not isinstance(token, str) or not token:
+            QMessageBox.warning(
+                self._parent,
+                tr("Allowed folders"),
+                tr("Start the Console-managed Bridge to manage allowed folders."),
+            )
+            return
+        dialog = self._allowed_roots_dialog
+        was_visible = dialog is not None and dialog.isVisible()
+        if dialog is None:
+            dialog = AllowedRootsDialog(
+                self._parent,
+                request_refresh=self._request_allowed_roots_refresh,
+                request_add=self._request_allowed_root_add,
+            )
+            self._allowed_roots_dialog = dialog
+        if not self._allowed_roots_signals_bound:
+            succeeded = getattr(self._allowed_roots_client, "workflow_succeeded", None)
+            failed = getattr(self._allowed_roots_client, "workflow_failed", None)
+            if succeeded is not None and callable(getattr(succeeded, "connect", None)):
+                succeeded.connect(self._allowed_roots_succeeded)
+            if failed is not None and callable(getattr(failed, "connect", None)):
+                failed.connect(self._allowed_roots_failed)
+            self._allowed_roots_signals_bound = True
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        if not was_visible and not self._allowed_roots_request_pending:
+            self._request_allowed_roots_refresh()
+
+    def _request_allowed_roots_refresh(self) -> None:
+        dialog = self._allowed_roots_dialog
+        token = self._control_token()
+        getter = getattr(self._allowed_roots_client, "get_control_allowed_roots", None)
+        if dialog is None or not isinstance(token, str) or not callable(getter):
+            if dialog is not None:
+                dialog.set_loading(False)
+                dialog.set_error(tr("The allowed-folder Control API is unavailable."))
+            return
+        dialog.set_loading(True)
+        self._allowed_roots_request_pending = True
+        if not getter(token, key="allowed-roots-list"):
+            self._allowed_roots_request_pending = False
+            dialog.set_loading(False)
+            dialog.set_error(tr("The allowed-folder request could not be started."))
+
+    def _request_allowed_root_add(self, path: str, persistence: str) -> None:
+        dialog = self._allowed_roots_dialog
+        token = self._control_token()
+        sender = getattr(self._allowed_roots_client, "add_control_allowed_root", None)
+        if dialog is None:
+            return
+        if not path.strip():
+            dialog.set_error(tr("Choose an existing folder first."))
+            return
+        if not isinstance(token, str) or not callable(sender):
+            dialog.set_error(tr("The allowed-folder Control API is unavailable."))
+            return
+        dialog.set_loading(True)
+        self._allowed_roots_request_pending = True
+        if not sender(path, persistence, token, key="allowed-roots-add"):
+            self._allowed_roots_request_pending = False
+            dialog.set_loading(False)
+            dialog.set_error(tr("The allowed-folder request could not be started."))
+
+    def _allowed_roots_succeeded(self, key: str, _status_code: int, payload: object) -> None:
+        if key not in {"allowed-roots-list", "allowed-roots-add"}:
+            return
+        dialog = self._allowed_roots_dialog
+        if dialog is None:
+            return
+        self._allowed_roots_request_pending = False
+        dialog.set_loading(False)
+        if not isinstance(payload, dict):
+            dialog.set_error(tr("The Bridge returned an invalid allowed-folder list."))
+            return
+        dialog.set_roots(payload)
+
+    def _allowed_roots_failed(self, key: str, _status_code: int, code: str) -> None:
+        if key not in {"allowed-roots-list", "allowed-roots-add"}:
+            return
+        dialog = self._allowed_roots_dialog
+        if dialog is None:
+            return
+        self._allowed_roots_request_pending = False
+        dialog.set_loading(False)
+        messages = {
+            "invalid_root": tr("Choose an existing absolute folder."),
+            "persistent_unavailable": tr(
+                "Permanent addition is unavailable for this Bridge configuration."
+            ),
+            "config_changed": tr(
+                "The managed TOML changed outside the Bridge. Reload the Bridge configuration "
+                "before adding a permanent folder."
+            ),
+            "config_invalid": tr("The managed TOML no longer has a valid bridge.allowed_roots."),
+            "persist_failed": tr("The managed TOML could not be updated."),
+            "invalid_request": tr("The allowed-folder request is invalid."),
+            "http_403": tr("Control API authentication was rejected."),
+            "network_error": tr("The Bridge Control API is unavailable."),
+            "timeout": tr("The Bridge Control API request timed out."),
+        }
+        dialog.set_error(messages.get(code, tr("Could not update allowed folders: {p0}", p0=code)))
+
     def control_token_is_current(self, token: str, identity: object = _NO_TOKEN_IDENTITY) -> bool:
         if not self._can_display_control_token() or self._control_token() != token:
             return False
@@ -360,6 +472,7 @@ class SettingsMenuBinding:
         view.actions = {
             "Open settings file": menu.addAction(tr("Open settings file"), view.open_settings_file),
             "Reload settings": menu.addAction(tr("Reload settings"), view.reload_configuration),
+            "Allowed folders…": menu.addAction(tr("Allowed folders…"), view.show_allowed_roots),
             "Open settings folder": menu.addAction(
                 tr("Open settings folder"), view.open_settings_folder
             ),
@@ -404,10 +517,12 @@ class SettingsMenuBinding:
                 tr("Open settings folder"), view.open_settings_folder
             ),
             "Reload settings": menu.addAction(tr("Reload settings"), view.reload_configuration),
+            "Allowed folders…": menu.addAction(tr("Allowed folders…"), view.show_allowed_roots),
         }
         view.actions["Open settings file"].setData("open-settings-file")
         view.actions["Open settings folder"].setData("open-settings-folder")
         view.actions["Reload settings"].setData("reload-settings")
+        view.actions["Allowed folders…"].setData("allowed-roots")
         menu.addSeparator()
         view.apply_pending_action = menu.addAction(
             tr("Restart Console to apply pending settings…"), view.apply_pending_configuration

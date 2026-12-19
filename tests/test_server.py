@@ -17,6 +17,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from starlette.datastructures import Headers
 
 import codex_bridge.server as server_module
+from codex_bridge.allowed_roots import AllowedRootsRegistry
 from codex_bridge.config import (
     BridgeConfig,
     ConfigurationError,
@@ -1511,7 +1512,7 @@ async def test_create_app_shares_its_lifecycle_state_with_runtime_builder(
     runtime = FakeRuntime()
     received: list[object] = []
 
-    def fake_build_runtime(_config, *, shutdown_callback, lifecycle_state):
+    def fake_build_runtime(_config, *, shutdown_callback, lifecycle_state, **_kwargs):
         del shutdown_callback
         received.append(lifecycle_state)
         return runtime
@@ -1828,6 +1829,41 @@ def test_build_runtime_attaches_inert_workflow_manager(tmp_path, monkeypatch) ->
     assert runtime.workflow_service._enable_isolated_strict_runtime is False
     assert runtime.workflow_service._enable_isolated_strict_codex_jobs is False
     assert runtime.workflow_manager.get_status("run-0123456789abcdef0123456789abcdef") is None
+
+
+def test_runtime_services_share_dynamic_allowed_roots_registry(tmp_path, monkeypatch) -> None:
+    import codex_bridge.workflows.manager as manager_module
+
+    initial = tmp_path / "initial"
+    added = tmp_path / "added"
+    initial.mkdir()
+    added.mkdir()
+    monkeypatch.setattr(
+        manager_module, "default_workflow_state_root", lambda: tmp_path / "workflow-state"
+    )
+    registry = AllowedRootsRegistry((str(initial),), source="cli")
+    runtime = build_runtime(
+        replace(config(tmp_path), allowed_roots=(str(initial),)),
+        allowed_roots_registry=registry,
+        final_answer_database_path=tmp_path / "final-answers.sqlite3",
+    )
+
+    assert runtime.allowed_roots_registry is registry
+    assert runtime.bridge._path_policy._roots_source is registry
+    assert runtime.external_monitor is not None
+    assert runtime.external_monitor._scanner._policy is not None
+    assert runtime.external_monitor._scanner._policy._roots_source is registry
+    assert runtime.workflow_manager is not None
+    assert runtime.workflow_manager._allowed_roots_source is registry
+    assert runtime.workflow_service is not None
+    with pytest.raises(PathPolicyError):
+        runtime.bridge._path_policy.validate_cwd(str(added))
+
+    registry.add(str(added), source="temporary")
+
+    assert runtime.bridge._path_policy.validate_cwd(str(added)) == str(added)
+    assert runtime.workflow_manager.allowed_roots == registry.snapshot.roots
+    assert runtime.workflow_service._allowed_roots == registry.snapshot.roots
 
 
 @pytest.mark.asyncio

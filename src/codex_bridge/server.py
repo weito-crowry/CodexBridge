@@ -25,6 +25,11 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.routing import Mount
 
 from .activity import ActivityStore
+from .allowed_roots import (
+    AllowedRootsManager,
+    AllowedRootsRegistry,
+    create_allowed_roots_manager,
+)
 from .app_server import AppServerClient
 from .bridge import Bridge, BridgeError
 from .codex_resolver import CodexResolutionError, resolve_codex_executable
@@ -129,6 +134,8 @@ class BridgeRuntime:
     workflow_service: WorkflowService | None = None
     workflow_definitions: WorkflowDefinitionRepository | None = None
     native_task_registry: NativeTaskRegistry | None = None
+    allowed_roots_registry: AllowedRootsRegistry | None = None
+    allowed_roots_manager: AllowedRootsManager | None = None
     _startup_rollback: set[str] = field(default_factory=set, init=False, repr=False)
 
     async def start(self) -> None:
@@ -390,22 +397,34 @@ def build_runtime(
     shutdown_callback: ShutdownCallback | None = None,
     lifecycle_state: BridgeLifecycleState | None = None,
     final_answer_database_path: Path | None = None,
+    allowed_roots_registry: AllowedRootsRegistry | None = None,
+    allowed_roots_manager: AllowedRootsManager | None = None,
 ) -> BridgeRuntime:
     config = prepare_config(config)
+    roots_registry = allowed_roots_registry or AllowedRootsRegistry(
+        config.allowed_roots, source=config.allowed_roots_source
+    )
+    roots_manager = allowed_roots_manager or create_allowed_roots_manager(
+        roots_registry,
+        config_path=config.config_path,
+        config_mode=config.config_mode,
+        config_file_digest=config.config_file_digest,
+        roots_source=config.allowed_roots_source,
+    )
     state = StateStore()
     activity_store = ActivityStore()
     app_server = AppServerClient(config.codex_executable)
     bridge = Bridge(
         app_server,
         state,
-        AllowedPathPolicy(config.allowed_roots),
+        AllowedPathPolicy(roots_registry),
         activity_store=activity_store,
         final_answer_store=FinalAnswerStore(final_answer_database_path),
         wait_default_seconds=config.wait_default_seconds,
         wait_max_seconds=config.wait_max_seconds,
     )
     bridge.observations.external = ExternalExecutionMonitor(
-        CodexSessionScanner(allowed_roots=config.allowed_roots)
+        CodexSessionScanner(allowed_roots=roots_registry)
     )
     app_server.set_handlers(
         on_notification=bridge.handle_notification_async,
@@ -413,7 +432,7 @@ def build_runtime(
         on_failure=bridge.handle_app_server_failure,
     )
     workflow_manager = WorkflowWorkerManager(
-        allowed_roots=config.allowed_roots,
+        allowed_roots=roots_registry,
         control_token=config.control_token,
         shutdown_grace_seconds=config.shutdown_grace_seconds,
         enable_isolated_strict_runtime=config.workflow_strict_runtime_enabled,
@@ -440,6 +459,7 @@ def build_runtime(
             lifecycle_state=lifecycle_state,
             workflow_service=workflow_service,
             workflow_definitions=workflow_definitions,
+            allowed_roots_manager=roots_manager,
         ),
         config.ui_port,
         graceful_shutdown_timeout=config.shutdown_grace_seconds,
@@ -455,6 +475,8 @@ def build_runtime(
         workflow_service=workflow_service,
         workflow_definitions=workflow_definitions,
         native_task_registry=native_task_registry,
+        allowed_roots_registry=roots_registry,
+        allowed_roots_manager=roots_manager,
     )
 
 
@@ -582,6 +604,16 @@ def create_app(
     )
     observer = observability or ObservabilityLogger()
     runtime_holder: dict[str, RuntimeLike | None] = {"runtime": None}
+    allowed_roots_registry = AllowedRootsRegistry(
+        config.allowed_roots, source=config.allowed_roots_source
+    )
+    allowed_roots_manager = create_allowed_roots_manager(
+        allowed_roots_registry,
+        config_path=config.config_path,
+        config_mode=config.config_mode,
+        config_file_digest=config.config_file_digest,
+        roots_source=config.allowed_roots_source,
+    )
     lifecycle_state = BridgeLifecycleState()
 
     def bridge() -> Bridge:
@@ -703,13 +735,13 @@ def create_app(
         register_workflow_definition_tools(mcp, config, lambda: runtime_holder["runtime"])
     if "execute" in config.workflow_mcp_permissions:
         register_workflow_run_start_tool(mcp, config, lambda: runtime_holder["runtime"])
-    files = FileTools(config.allowed_roots)
+    files = FileTools(allowed_roots_registry)
 
     @mcp.tool()
     async def git_status(repo_path: str) -> dict[str, object]:
         """Read branch and staged, unstaged, and untracked status in an allowed repository."""
         return await _run_sync_tool(
-            lambda: run_git_status(repo_path, allowed_roots=config.allowed_roots)
+            lambda: run_git_status(repo_path, allowed_roots=allowed_roots_registry.snapshot.roots)
         )
 
     @mcp.tool()
@@ -722,7 +754,7 @@ def create_app(
                 repo_path,
                 staged=staged,
                 path=path,
-                allowed_roots=config.allowed_roots,
+                allowed_roots=allowed_roots_registry.snapshot.roots,
             )
         )
 
@@ -734,7 +766,7 @@ def create_app(
                 filename,
                 content,
                 inbox_dir=config.file_put_dir,
-                allowed_roots=config.allowed_roots,
+                allowed_roots=allowed_roots_registry.snapshot.roots,
             )
         )
 
@@ -1196,6 +1228,8 @@ def create_app(
                             config,
                             shutdown_callback=shutdown_callback,
                             lifecycle_state=lifecycle_state,
+                            allowed_roots_registry=allowed_roots_registry,
+                            allowed_roots_manager=allowed_roots_manager,
                         )
                     else:
                         runtime = runtime_factory(config)

@@ -258,6 +258,49 @@ class ApiClient(QObject):
             preserve_http_status=True,
         )
 
+    def get_control_allowed_roots(self, token: str, *, key: str) -> bool:
+        return self._start_workflow_request(
+            "GET",
+            self._url("/ui-api/control/allowed-roots"),
+            token,
+            key=key,
+            response_limit=64 * 1024,
+            success_statuses=frozenset({200}),
+            preserve_http_status=True,
+        )
+
+    def add_control_allowed_root(
+        self,
+        path: str,
+        persistence: str,
+        token: str,
+        *,
+        key: str,
+    ) -> bool:
+        if persistence not in {"temporary", "permanent"} or not path.strip():
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        try:
+            body = json.dumps(
+                {"path": path, "persistence": persistence}, separators=(",", ":")
+            ).encode("utf-8")
+        except (UnicodeEncodeError, TypeError, ValueError):
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        if len(body) > 4_096:
+            self.workflow_failed.emit(key, 0, "request_too_large")
+            return False
+        return self._start_workflow_request(
+            "POST",
+            self._url("/ui-api/control/allowed-roots"),
+            token,
+            key=key,
+            response_limit=64 * 1024,
+            success_statuses=frozenset({200}),
+            preserve_http_status=True,
+            body=body,
+        )
+
     def get_control_workflow_detail(self, workflow_id: str, token: str, *, key: str) -> bool:
         safe_id = self._workflow_path_id(workflow_id)
         if safe_id is None:
@@ -648,6 +691,7 @@ class ApiClient(QObject):
         response_limit: int,
         success_statuses: frozenset[int],
         preserve_http_status: bool = False,
+        body: bytes | None = None,
     ) -> bool:
         if key in self._workflow_replies:
             return False
@@ -656,11 +700,17 @@ class ApiClient(QObject):
             self._add_workflow_headers(
                 request,
                 token,
-                json_body=False,
-                transfer_timeout_ms=_WORKFLOW_GET_TRANSFER_TIMEOUT_MS,
+                json_body=body is not None,
+                transfer_timeout_ms=(
+                    _WORKFLOW_POST_TRANSFER_TIMEOUT_MS
+                    if body is not None
+                    else _WORKFLOW_GET_TRANSFER_TIMEOUT_MS
+                ),
             )
             reply = (
-                self._manager.get(request) if method == "GET" else self._manager.post(request, b"")
+                self._manager.get(request)
+                if method == "GET"
+                else self._manager.post(request, b"" if body is None else body)
             )
         except (UnicodeEncodeError, TypeError, ValueError):
             self.workflow_failed.emit(key, 0, "invalid_request")

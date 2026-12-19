@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..logging_utils import log_event
-from ..paths import AllowedPathPolicy, PathPolicyError
+from ..paths import AllowedPathPolicy, AllowedRootsSource, PathPolicyError
 from ..runtime_mode import WORKFLOW_WORKER_FLAG
 from ..shutdown_budget import (
     DEFAULT_GRACEFUL_WORKER_SHUTDOWN_SECONDS,
@@ -291,7 +291,7 @@ class WorkflowWorkerManager:
         self,
         *,
         state_root: Path | None = None,
-        allowed_roots: tuple[str, ...] = (),
+        allowed_roots: tuple[str, ...] | AllowedRootsSource = (),
         control_token: str | None = None,
         python_executable: str | None = None,
         frozen: bool | None = None,
@@ -309,7 +309,12 @@ class WorkflowWorkerManager:
         self.state_root = (
             Path(state_root or default_workflow_state_root()).expanduser().resolve(strict=False)
         )
-        self.allowed_roots = tuple(allowed_roots)
+        if hasattr(allowed_roots, "snapshot"):
+            self._allowed_roots_source: AllowedRootsSource | None = allowed_roots
+            self._fixed_allowed_roots: tuple[str, ...] | None = None
+        else:
+            self._allowed_roots_source = None
+            self._fixed_allowed_roots = tuple(allowed_roots)
         self._control_token = control_token
         self._python_executable = python_executable or sys.executable
         self._frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
@@ -327,6 +332,12 @@ class WorkflowWorkerManager:
         self._lifecycle_handler: _WorkerLifecycleHandler | None = None
         self._lifecycle_sync_tasks: set[asyncio.Task[None]] = set()
         self._lifecycle_sync_closing = False
+
+    @property
+    def allowed_roots(self) -> tuple[str, ...]:
+        if self._allowed_roots_source is not None:
+            return self._allowed_roots_source.snapshot.roots
+        return self._fixed_allowed_roots or ()
 
     def set_lifecycle_handler(self, handler: _WorkerLifecycleHandler) -> None:
         """Attach the owning service's private request-lifecycle observer."""

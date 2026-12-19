@@ -485,6 +485,47 @@ def test_api_client_gets_authenticated_bounded_graph_endpoints() -> None:
     assert successes == [("tasks", {"nodes": [], "edges": []}), ("events", {"events": []})]
 
 
+def test_api_client_gets_and_updates_allowed_roots_with_control_bearer() -> None:
+    _application()
+    roots_payload = b'{"generation":1,"roots":[],"persistent_add_available":true}'
+    refreshed_payload = (
+        b'{"generation":2,"roots":[{"path":"C:/work","source":"temporary"}],'
+        b'"persistent_add_available":true}'
+    )
+    get_reply = FakeReply(roots_payload, status=200)
+    post_reply = FakeReply(refreshed_payload, status=200)
+    manager = FakeManager([get_reply, post_reply])
+    client = ApiClient("http://127.0.0.1:18001", manager=manager)
+    successes: list[tuple[str, object]] = []
+    client.workflow_succeeded.connect(
+        lambda key, _status, payload: successes.append((key, payload))
+    )
+    token = "C" * 40
+
+    assert client.get_control_allowed_roots(token, key="allowed-roots-list")
+    assert client.add_control_allowed_root("C:/work", "temporary", token, key="allowed-roots-add")
+
+    get_request, post_request = manager.requests
+    assert get_request.url().toString() == ("http://127.0.0.1:18001/ui-api/control/allowed-roots")
+    assert post_request.url().toString() == get_request.url().toString()
+    assert bytes(get_request.rawHeader("Authorization")) == f"Bearer {token}".encode()
+    assert bytes(post_request.rawHeader("Authorization")) == f"Bearer {token}".encode()
+    assert bytes(post_request.rawHeader("Content-Type")) == b"application/json"
+    assert json.loads(manager.post_bodies[0]) == {
+        "path": "C:/work",
+        "persistence": "temporary",
+    }
+    assert get_request.transferTimeout() == 10_000
+    assert post_request.transferTimeout() == 25_000
+
+    get_reply.finished.emit()
+    post_reply.finished.emit()
+    assert [key for key, _payload in successes] == [
+        "allowed-roots-list",
+        "allowed-roots-add",
+    ]
+
+
 def test_api_client_rejects_invalid_graph_event_query_without_request() -> None:
     _application()
     manager = FakeManager([])
