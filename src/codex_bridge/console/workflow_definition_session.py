@@ -53,6 +53,17 @@ class DefinitionDraftValue:
     contract_json: str = ""
 
 
+def _draft_values_equal_for_dirty(
+    draft: DefinitionDraftValue, baseline: DefinitionDraftValue
+) -> bool:
+    return (
+        draft.source_yaml.replace("\r\n", "\n") == baseline.source_yaml.replace("\r\n", "\n")
+        and draft.max_live_codex_jobs == baseline.max_live_codex_jobs
+        and draft.has_contract == baseline.has_contract
+        and draft.contract_json == baseline.contract_json
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class DefinitionEditingSnapshot:
     current_definition_id: str | None
@@ -83,7 +94,10 @@ class DefinitionEditingSnapshot:
     def is_dirty(self) -> bool:
         return self.draft_kind != "none" and (
             self.graph_fragment_pending
-            or (self.baseline is not None and self.draft != self.baseline)
+            or (
+                self.baseline is not None
+                and not _draft_values_equal_for_dirty(self.draft, self.baseline)
+            )
         )
 
     @property

@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Literal
 
 import yaml
-from PySide6.QtCore import QPoint, QPointF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -55,6 +55,12 @@ from .workflow_definition_graph_model import (
     WorkflowGraphProperty,
     parse_workflow_definition_graph,
 )
+
+
+def _set_plain_text_without_signal(editor: QPlainTextEdit, text: str) -> None:
+    blocker = QSignalBlocker(editor)
+    editor.setPlainText(text)
+    del blocker
 
 
 class _DefinitionGraphView(QGraphicsView):
@@ -147,6 +153,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
     apply_requested = Signal(str, object, str, str)
     structure_edit_requested = Signal(str, object, str)
     draft_changed = Signal()
+    draft_state_changed = Signal()
     refresh_requested = Signal()
     yaml_fallback_requested = Signal()
 
@@ -434,7 +441,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_property = None
         self._property_fragment_baseline = None
         self._selected_property_row = -1
-        self.property_editor.clear()
+        _set_plain_text_without_signal(self.property_editor, "")
         self._update_property_controls()
 
     @property
@@ -450,7 +457,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._scene_text_items.clear()
         self.property_list.clear()
         self.branch_list.clear()
-        self.property_editor.clear()
+        _set_plain_text_without_signal(self.property_editor, "")
         self._selected_pointer = None
         self._selected_property = None
         self._terminal_message_baseline = None
@@ -625,7 +632,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._terminal_message_baseline = None
         self._selected_property_row = -1
         self.property_list.clear()
-        self.property_editor.clear()
+        _set_plain_text_without_signal(self.property_editor, "")
         model = self.model
         if selected is None or model is None:
             self.node_identity_label.setText(tr("Select a node"))
@@ -641,8 +648,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
             if isinstance(values, tuple):
                 template, bindings, configured = values
                 self._terminal_message_configured = configured
-                self.terminal_message_template_editor.setPlainText(template)
-                self.terminal_message_bindings_editor.setPlainText(bindings)
+                _set_plain_text_without_signal(self.terminal_message_template_editor, template)
+                _set_plain_text_without_signal(self.terminal_message_bindings_editor, bindings)
                 self._terminal_message_baseline = (template, bindings)
             else:
                 self.status_label.setText(
@@ -695,7 +702,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_property = None
         self._property_fragment_baseline = None
         self._selected_property_row = -1
-        self.property_editor.clear()
+        _set_plain_text_without_signal(self.property_editor, "")
         model = self.model
         if model is not None and self._selected_pointer is not None and isinstance(path, tuple):
             node = model.node(self._selected_pointer)
@@ -703,7 +710,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 (prop for prop in node.properties if prop.path == path), None
             )
         if self._selected_property is not None:
-            self.property_editor.setPlainText(self._selected_property.fragment)
+            _set_plain_text_without_signal(self.property_editor, self._selected_property.fragment)
             self._property_fragment_baseline = self._selected_property.fragment
             self._selected_property_row = self.property_list.currentRow()
         self._update_property_controls()
@@ -740,10 +747,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
 
     def _discard_property_fragment(self) -> None:
         if self._selected_property is not None:
-            self.property_editor.setPlainText(self._selected_property.fragment)
+            _set_plain_text_without_signal(self.property_editor, self._selected_property.fragment)
             self._property_fragment_baseline = self._selected_property.fragment
         self.status_label.setText(tr("Property fragment discarded"))
         self._update_property_controls()
+        self.draft_state_changed.emit()
 
     def clear_unapplied_terminal_message(self) -> None:
         self._terminal_message_baseline = None
@@ -752,10 +760,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def _discard_terminal_message(self) -> None:
         if self._terminal_message_baseline is not None:
             template, bindings = self._terminal_message_baseline
-            self.terminal_message_template_editor.setPlainText(template)
-            self.terminal_message_bindings_editor.setPlainText(bindings)
+            _set_plain_text_without_signal(self.terminal_message_template_editor, template)
+            _set_plain_text_without_signal(self.terminal_message_bindings_editor, bindings)
         self.status_label.setText(tr("Terminal message edits discarded"))
         self._update_property_controls()
+        self.draft_state_changed.emit()
 
     def _apply_terminal_message(self) -> None:
         model = self.model

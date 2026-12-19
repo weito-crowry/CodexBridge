@@ -46,6 +46,32 @@ def test_definition_session_tracks_dirty_against_baseline_and_graph_fragment() -
     assert session.snapshot().graph_fragment_pending
 
 
+def test_definition_session_ignores_crlf_lf_only_dirty_difference_and_keeps_raw_values() -> None:
+    session = DefinitionEditingSession()
+    source = "document:\r\n  name: saved\r\ndo:\r\n  - step: {set: {value: 1}}\r\n"
+    line_normalized = source.replace("\r\n", "\n")
+    etag = '"workflow-definition-v2-' + "e" * 64 + '"'
+    session.load_revision(
+        definition_id="00000000-0000-4000-8000-000000000001",
+        latest_revision=1,
+        selected_revision=1,
+        etag=etag,
+        draft=DefinitionDraftValue(source),
+        document_name="saved",
+        input_schema_json=None,
+    )
+
+    session.set_draft(DefinitionDraftValue(line_normalized))
+    assert not session.is_dirty
+    assert session.baseline is not None
+    assert session.baseline.source_yaml == source
+    assert session.draft.source_yaml == line_normalized
+    assert session.etag == etag
+
+    session.set_draft(DefinitionDraftValue(line_normalized + "# actual edit\n"))
+    assert session.is_dirty
+
+
 def test_latest_revision_refresh_keeps_selected_revision_and_edit_draft() -> None:
     session = DefinitionEditingSession()
     original = DefinitionDraftValue(
