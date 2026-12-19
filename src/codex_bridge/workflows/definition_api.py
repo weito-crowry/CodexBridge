@@ -292,6 +292,9 @@ def create_workflow_definition_routes(
                     != _normalized_workspace_path(resolved_workspace_root)
                 ):
                     raise WorkflowRequestError("workspace does not belong to the project")
+                metadata = repository.get_metadata(request.path_params["definition_id"])
+                if metadata.project_id != project_id:
+                    raise WorkflowRequestError("workflow definition does not belong to the project")
             else:
                 workspace_root_value = payload.get("workspace_root")
                 if not isinstance(workspace_root_value, str):

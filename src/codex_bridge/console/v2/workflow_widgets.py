@@ -608,9 +608,9 @@ class WorkflowWorkspacePage(QWidget):
         if getattr(self, "_definitions_editor", None) is editor:
             return
         self._definitions_editor = editor
-        self.definitions_splitter.replaceWidget(0, editor)
-        editor.setParent(self.definitions_page)
-        self._definitions_editor = editor
+        replaced_widget = self.definitions_splitter.replaceWidget(0, editor)
+        if replaced_widget is not None:
+            replaced_widget.deleteLater()
 
     def set_list_status(
         self,

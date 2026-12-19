@@ -85,6 +85,14 @@ async def test_projects_metadata_workspace_run_and_revision_history_are_consiste
     app, repository, manager, workspace = _app(tmp_path)
     first = _save(repository, "project-run-first")
     second = _save(repository, "project-run-second")
+    mismatched = _save(repository, "project-run-mismatched")
+    repository.update_metadata(
+        mismatched.definition_id,
+        project_id="different-project",
+        title=None,
+        expected_version=0,
+    )
+    unassigned = _save(repository, "project-run-unassigned")
 
     async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
         projects = await client.get("/ui-api/control/workflow-projects", headers=_headers())
@@ -146,6 +154,25 @@ async def test_projects_metadata_workspace_run_and_revision_history_are_consiste
         )
         assert first_run.status_code == 202
         assert manager.start_calls[-1][1] == workspace
+
+        dispatched_runs = len(manager.start_calls)
+        for saved, request_id in (
+            (mismatched, "project-api-mismatched-run"),
+            (unassigned, "project-api-unassigned-run"),
+        ):
+            rejected_run = await client.post(
+                f"{_BASE}/{saved.definition_id}/runs",
+                headers=_headers(),
+                json={
+                    "client_request_id": request_id,
+                    "revision": 1,
+                    "project_id": "project-key",
+                    "workspace_id": "workspace-key",
+                    "input": {},
+                },
+            )
+            assert rejected_run.status_code == 400
+            assert len(manager.start_calls) == dispatched_runs
 
         second_workspace = tmp_path / "legacy-workspace"
         second_run = await client.post(

@@ -4471,6 +4471,15 @@ def test_v2_project_selection_metadata_revision_and_named_workspace_execution(
     assert editor.revision_spin.value() == 2
     assert editor.graph_widget.isVisible()
     assert editor.run_saved_revision_button.isEnabled()
+    QApplication.processEvents()
+    definitions_splitter = window._shell.workflow_page.definitions_splitter
+    assert editor.parent() is definitions_splitter
+    assert definitions_splitter.widget(0) is editor
+    assert editor.isVisible()
+    assert editor.geometry().width() > 0
+    assert editor.geometry().height() > 0
+    assert editor.graph_widget.geometry().width() > 0
+    assert editor.graph_widget.geometry().height() > 0
 
     editor.v2_presentation.definition_details_toggle_button.click()
     assert editor.metadata_title_edit.text() == "Beta workflow title"
