@@ -1253,7 +1253,6 @@ def test_d6_root_worker_observation_requires_matching_live_process_identity(
         "child.terminate()\n"
         "child.wait(timeout=10)\n"
         "pathlib.Path(sys.argv[3]).write_text('done')\n"
-        "time.sleep(30)\n"
     )
     manager_process = subprocess.Popen(
         [
@@ -1324,14 +1323,182 @@ def test_d6_root_worker_observation_requires_matching_live_process_identity(
         while not child_stopped_path.is_file() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert child_stopped_path.is_file()
+        assert manager_process.wait(timeout=10) == 0
         stale_status = _d6_root_worker_observation(run_dir, row, status)
         assert stale_status.ownership_verified is False
         assert stale_status.alive is None
+        exited_manager = replace(
+            status,
+            state="completed",
+            returncode=manager_process.returncode,
+        )
+        verified_stopped = _d6_root_worker_observation(run_dir, row, exited_manager)
+        assert verified_stopped.ownership_verified is True
+        assert verified_stopped.alive is False
+        recovered_without_manager = _d6_root_worker_observation(run_dir, row, None)
+        assert recovered_without_manager.ownership_verified is False
+        assert recovered_without_manager.alive is None
+        empty_run_dir = run_dir.parent / "empty-run"
+        empty_run_dir.mkdir()
+        no_identity = _d6_root_worker_observation(empty_run_dir, row, exited_manager)
+        assert no_identity.ownership_verified is False
+        assert no_identity.alive is None
     finally:
         stop_path.write_text("stop", encoding="utf-8")
         if manager_process.poll() is None:
             manager_process.terminate()
             manager_process.wait(timeout=10)
+
+
+def test_d6_root_worker_observation_requires_aligned_terminal_manager_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import process_identity
+    from codex_bridge.workflows.diagnostic_log import append_lifecycle_event
+    from codex_bridge.workflows.service import _d6_root_worker_observation
+
+    run_id = "run-11111111111111111111111111111111"
+    workflow_id = "22222222-3333-4333-8333-444444444444"
+    parent_pid = 5678
+    worker_pid = 1234
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    row = SimpleNamespace(run_id=run_id, workflow_id=workflow_id)
+    identity = {
+        "mode": "start",
+        "pid": worker_pid,
+        "parent_pid": parent_pid,
+        "run_dir": str(run_dir),
+        "workflow_id": workflow_id,
+        "creation_time_100ns": 123456789,
+        "image_path": r"C:\Python\python.exe",
+    }
+    (run_dir / "start-worker.json").write_text(json.dumps(identity), encoding="utf-8")
+    terminal = WorkflowWorkerStatus(
+        run_id=run_id,
+        state="failed",
+        pid=parent_pid,
+        returncode=1,
+        workflow_id=workflow_id,
+    )
+
+    monkeypatch.setattr(process_identity, "get_process_identity", lambda _pid: None)
+    vanished_with_manager = _d6_root_worker_observation(run_dir, row, terminal)
+    assert vanished_with_manager.ownership_verified is True
+    assert vanished_with_manager.alive is False
+    no_pid_without_manager = _d6_root_worker_observation(run_dir, row, None)
+    assert no_pid_without_manager.ownership_verified is False
+    assert no_pid_without_manager.alive is None
+
+    no_identity_dir = tmp_path / "legacy-run"
+    no_identity_dir.mkdir()
+    no_identity = _d6_root_worker_observation(no_identity_dir, row, terminal)
+    assert no_identity.ownership_verified is False
+    assert no_identity.alive is None
+
+    mismatch = _d6_root_worker_observation(
+        run_dir,
+        row,
+        replace(terminal, workflow_id="33333333-3333-4333-8333-444444444444"),
+    )
+    assert mismatch.ownership_verified is False
+    assert mismatch.alive is None
+
+    manager_pid_mismatch = _d6_root_worker_observation(
+        run_dir,
+        row,
+        replace(terminal, pid=parent_pid + 1),
+    )
+    assert manager_pid_mismatch.ownership_verified is False
+    assert manager_pid_mismatch.alive is None
+
+    monkeypatch.setattr(
+        process_identity,
+        "get_process_identity",
+        lambda _pid: {
+            "creation_time_100ns": identity["creation_time_100ns"],
+            "active": False,
+            "parent_pid": None,
+            "image_path": None,
+            "exit_code": 1,
+        },
+    )
+    closed_without_manager = _d6_root_worker_observation(run_dir, row, None)
+    assert closed_without_manager.ownership_verified is False
+    assert closed_without_manager.alive is None
+    closed_handle = _d6_root_worker_observation(run_dir, row, terminal)
+    assert closed_handle.ownership_verified is True
+    assert closed_handle.alive is False
+
+    monkeypatch.setattr(
+        process_identity,
+        "get_process_identity",
+        lambda _pid: {
+            "creation_time_100ns": identity["creation_time_100ns"] + 1,
+            "active": False,
+            "parent_pid": None,
+            "image_path": None,
+            "exit_code": 0,
+        },
+    )
+    pid_reuse = _d6_root_worker_observation(run_dir, row, terminal)
+    assert pid_reuse.ownership_verified is False
+    assert pid_reuse.alive is None
+
+    def permission_error(_pid: int) -> None:
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(process_identity, "get_process_identity", permission_error)
+    denied = _d6_root_worker_observation(run_dir, row, terminal)
+    assert denied.ownership_verified is False
+    assert denied.alive is None
+
+    monkeypatch.setattr(process_identity, "get_process_identity", lambda _pid: None)
+    launch_id = "0123456789abcdef0123456789abcdef"
+    assert append_lifecycle_event(
+        run_dir,
+        source="bridge",
+        event="worker_launch_requested",
+        run_id=run_id,
+        workflow_id=workflow_id,
+        launch_id=launch_id,
+        mode="start",
+    )
+    assert append_lifecycle_event(
+        run_dir,
+        source="bridge",
+        event="worker_spawn_succeeded",
+        run_id=run_id,
+        workflow_id=workflow_id,
+        launch_id=launch_id,
+        mode="start",
+        pid=parent_pid,
+    )
+    assert append_lifecycle_event(
+        run_dir,
+        source="bridge",
+        event="worker_exited",
+        run_id=run_id,
+        workflow_id=workflow_id,
+        launch_id=launch_id,
+        mode="start",
+        pid=parent_pid,
+        returncode=1,
+        shutdown_requested=False,
+        state="failed",
+    )
+    persisted_manager = _d6_root_worker_observation(run_dir, row, None)
+    assert persisted_manager.ownership_verified is True
+    assert persisted_manager.alive is False
+
+    wrong_status = _d6_root_worker_observation(
+        run_dir,
+        row,
+        replace(terminal, state="running", returncode=None),
+    )
+    assert wrong_status.ownership_verified is False
+    assert wrong_status.alive is None
 
 
 def test_request_v2_migration_command_requires_explicit_stopped_confirmation(

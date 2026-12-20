@@ -1748,13 +1748,17 @@ class ExecutionTargetRouter:
             overflow = overflow or workflow_overflow
             for snapshot in workflows[:_MAX_RUNNING_WORKFLOW_ROOTS]:
                 self._remember_workflow_snapshot_child_origins(snapshot)
-                if snapshot.status in {
-                    "queued",
-                    "starting",
-                    "running",
-                    "needs_reconciliation",
-                    "unknown",
-                }:
+                if (
+                    snapshot.status
+                    in {
+                        "queued",
+                        "starting",
+                        "running",
+                        "needs_reconciliation",
+                        "unknown",
+                    }
+                    and getattr(snapshot, "_execution_occupied", True) is not False
+                ):
                     virtual_threads.append(workflow_thread_summary(snapshot))
         virtual_threads.sort(key=_running_thread_timestamp, reverse=True)
         virtual_limit = min(

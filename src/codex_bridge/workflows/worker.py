@@ -1269,6 +1269,7 @@ _STRICT_REASON_CODES = frozenset(
         "strict_execution_mode_invalid",
         "strict_execution_target_unavailable",
         "strict_operation_invalid",
+        "strict_operation_failed",
         "resource_limit_exceeded",
         "output_contract_violation",
     }
@@ -1363,9 +1364,16 @@ def _definition_contains_codex_job(value: object) -> bool:
 
 
 def _strict_failure_reason(error: BaseException) -> str:
-    reason_code = getattr(error, "reason_code", None)
-    if type(reason_code) is str and reason_code in _STRICT_REASON_CODES:
-        return reason_code
+    try:
+        reason_code = getattr(error, "reason_code", None)
+        if type(reason_code) is str and reason_code in _STRICT_REASON_CODES:
+            return reason_code
+        if getattr(error, "name", type(error).__name__) == "D6NativeExecutionError":
+            portable_code = getattr(error, "code", None)
+            if type(portable_code) is str and portable_code in _STRICT_REASON_CODES:
+                return portable_code
+    except Exception:
+        pass
     return "strict_execution_uncertain"
 
 

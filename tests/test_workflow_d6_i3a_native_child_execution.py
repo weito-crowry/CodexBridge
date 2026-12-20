@@ -46,7 +46,9 @@ from codex_bridge.workflows.d6_child_preparation import D6ChildWorkflowPreparer
 from codex_bridge.workflows.d6_child_snapshot import D6PinnedRevisionSnapshot
 from codex_bridge.workflows.d6_native_executor import (
     D6NativeExecutionError,
+    _pure_action_step_body,
     _verify_child_result,
+    d6_native_execution_reason,
 )
 from codex_bridge.workflows.d6_tree_projection import (
     D6RootWorkerObservationV1,
@@ -2305,6 +2307,73 @@ def test_child_result_envelope_rejects_binding_and_result_tampering(tmp_path: Pa
                 child_workflow_id=binding.child_workflow_id,
                 contract=contract,
             )
+
+
+def test_d6_pure_operation_failure_has_safe_reason_and_unknown_stays_uncertain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import d6_native_executor
+    from codex_bridge.workflows.service import _STRICT_TERMINAL_REASON_CODES
+    from codex_bridge.workflows.worker import _strict_failure_reason
+
+    contract = compile_contract(_contract(kind="root"))
+    execution_identity_json = canonical_json({"contract_sha256": contract.contract_sha256})
+    arguments = (
+        execution_identity_json,
+        "a" * 64,
+        "/do/0",
+        [],
+        "bad operation",
+        "for",
+        canonical_json({"for": {"in": "."}}),
+        {"private_input": "private-sentinel"},
+        {},
+        contract.contract_json_canonical,
+    )
+
+    with pytest.raises(D6NativeExecutionError) as captured:
+        _pure_action_step_body(*arguments)
+    error = captured.value
+    assert error.reason_code == "strict_operation_failed"
+    assert error.code == "strict_operation_failed"
+    assert "strict_operation_failed" in _STRICT_TERMINAL_REASON_CODES
+    assert d6_native_execution_reason(error) == "strict_operation_failed"
+    assert _strict_failure_reason(error) == "strict_operation_failed"
+    from dbos._serialization import (
+        DBOSPortableJSONSerializer,
+        deserialize_exception,
+        serialize_exception,
+    )
+
+    serializer = DBOSPortableJSONSerializer()
+    encoded_error, serialization = serialize_exception(error, serializer.name(), serializer)
+    portable_error = deserialize_exception(encoded_error, serialization, serializer)
+    assert _strict_failure_reason(portable_error) == "strict_operation_failed"
+    assert "private-sentinel" not in str(portable_error)
+    assert (
+        _strict_failure_reason(
+            SimpleNamespace(name="D6NativeExecutionError", code="strict_operation_failed")
+        )
+        == "strict_operation_failed"
+    )
+    assert (
+        _strict_failure_reason(
+            SimpleNamespace(name="D6NativeExecutionError", code={"untrusted": "value"})
+        )
+        == "strict_execution_uncertain"
+    )
+    assert "private-sentinel" not in str(error)
+
+    def unknown_failure(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("private-sentinel")
+
+    monkeypatch.setattr(d6_native_executor, "compute_task_action", unknown_failure)
+    with pytest.raises(D6NativeExecutionError) as unknown_captured:
+        _pure_action_step_body(*arguments)
+    unknown = unknown_captured.value
+    assert unknown.reason_code is None
+    assert _strict_failure_reason(unknown) == "strict_execution_uncertain"
+    assert "private-sentinel" not in str(unknown)
 
 
 def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_finishes(

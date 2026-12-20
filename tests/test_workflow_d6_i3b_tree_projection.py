@@ -3,14 +3,18 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from codex_bridge.workflows.d6_child_ledger_v2 import ChildInvocationLedgerV2
+from codex_bridge.workflows.d6_execution_evidence import _D6AgentEvidenceCollector
 from codex_bridge.workflows.d6_native_executor import _root_execution_identity
 from codex_bridge.workflows.d6_tree_projection import (
     D6RootWorkerObservationV1,
+    _agent_execution_state,
+    _execution_occupied,
     project_d6_tree_status,
 )
 from codex_bridge.workflows.d6_variable_runtime import (
@@ -574,3 +578,139 @@ def test_d6_tree_projection_pending_and_integrity_states(tmp_path: Path) -> None
     finally:
         connection.close()
     assert project_d6_tree_status(snapshot, ledger, database, stopped).status == "succeeded"
+
+
+def test_agent_execution_liveness_preserves_accepted_uncertainty() -> None:
+    snapshot = SimpleNamespace(
+        context=SimpleNamespace(graph_plan=SimpleNamespace(requires_agent=True))
+    )
+
+    def classify(dispatch_state: str, agent_state: str) -> str:
+        invocation = SimpleNamespace(
+            dispatch_state=dispatch_state,
+            operation="invoke",
+            agent_state=agent_state,
+        )
+        collector = _D6AgentEvidenceCollector("run-test")
+        collector.append(
+            execution_id="execution-test",
+            workflow_id="workflow-test",
+            definition_id="definition-test",
+            definition_revision=1,
+            node_pointer="/do/0",
+            iteration_vector=(),
+            invocation_id="invocation-test",
+            operation="invoke",
+            dispatch_state=dispatch_state,
+            result_status=None,
+            created_ms=1,
+            agent_state=agent_state,
+        )
+        return _agent_execution_state(snapshot, (invocation,), collector)
+
+    assert classify("ACCEPTED", "in_progress") == "live"
+    assert classify("ACCEPTED", "unknown") == "unknown"
+    assert classify("ACCEPTED", "completed") == "stopped"
+    assert classify("MAYBE_SENT", "unknown") == "unknown"
+    worker_stopped = D6RootWorkerObservationV1(ownership_verified=True, alive=False)
+    assert _execution_occupied((), "live", worker_stopped)
+    assert _execution_occupied((), "unknown", worker_stopped)
+    assert not _execution_occupied((), "stopped", worker_stopped)
+
+
+def test_failed_root_requires_stopped_actors_and_verified_child_receipts(tmp_path: Path) -> None:
+    _run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "run",
+        root_items=["alpha"],
+    )
+    root = Path(root_text)
+    result = _run_worker(root_text, bootstrap_text, "start")
+    assert result.returncode == 0, result.stdout + result.stderr
+    snapshot, ledger = _reopen_snapshot_and_ledger(root, Path(bootstrap_text))
+    database = root / "dbos.sqlite"
+    stopped = D6RootWorkerObservationV1(ownership_verified=True, alive=False)
+    unknown = D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE workflow_status SET status='ERROR' WHERE workflow_uuid=?",
+            (root_workflow_id,),
+        )
+        connection.execute(
+            "UPDATE workflow_output SET output=NULL,error='D6NativeExecutionError' "
+            "WHERE workflow_uuid=?",
+            (root_workflow_id,),
+        )
+
+    verified_failure = project_d6_tree_status(snapshot, ledger, database, stopped)
+    assert verified_failure.status == "failed"
+    assert verified_failure._execution_occupied is False
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE workflow_status SET status='RUNNING' WHERE workflow_uuid=?",
+            (root_workflow_id,),
+        )
+        connection.execute(
+            "UPDATE workflow_output SET output=NULL,error=NULL WHERE workflow_uuid=?",
+            (root_workflow_id,),
+        )
+    stopped_active_root = project_d6_tree_status(snapshot, ledger, database, stopped)
+    assert stopped_active_root.status == "needs_reconciliation"
+    assert stopped_active_root._execution_occupied is False
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE workflow_status SET status='ERROR' WHERE workflow_uuid=?",
+            (root_workflow_id,),
+        )
+        connection.execute(
+            "UPDATE workflow_output SET output=NULL,error='D6NativeExecutionError' "
+            "WHERE workflow_uuid=?",
+            (root_workflow_id,),
+        )
+    old_uncertain = project_d6_tree_status(snapshot, ledger, database, unknown)
+    assert old_uncertain.status == "needs_reconciliation"
+    assert old_uncertain._execution_occupied is True
+
+    binding = next(
+        record.binding
+        for record in ledger.read_tree_snapshot().records
+        if record.binding.parent_execution_id == snapshot.context.manifest.run_id
+    )
+    child_database = root / "child-invocations.sqlite"
+    with sqlite3.connect(child_database) as connection:
+        trigger = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND name='child_receipts_immutable_delete'"
+        ).fetchone()
+        assert trigger is not None and type(trigger[0]) is str
+        connection.execute("DROP TRIGGER child_receipts_immutable_delete")
+        connection.execute(
+            "DELETE FROM child_receipts WHERE invocation_sha256=?",
+            (binding.invocation_sha256,),
+        )
+        connection.execute(trigger[0])
+
+    missing_receipt = project_d6_tree_status(snapshot, ledger, database, stopped)
+    assert missing_receipt.status == "needs_reconciliation"
+    assert missing_receipt._execution_occupied is False
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE workflow_status SET status='RUNNING' WHERE workflow_uuid=?",
+            (binding.child_workflow_id,),
+        )
+        connection.execute(
+            "DELETE FROM workflow_output WHERE workflow_uuid=?",
+            (binding.child_workflow_id,),
+        )
+        connection.execute(
+            "DELETE FROM operation_outputs WHERE workflow_uuid=? "
+            "AND function_name='DBOS.getResult' AND child_workflow_id=?",
+            (binding.parent_workflow_id, binding.child_workflow_id),
+        )
+
+    active_child = project_d6_tree_status(snapshot, ledger, database, stopped)
+    assert active_child.status == "needs_reconciliation"
+    assert active_child._execution_occupied is True
