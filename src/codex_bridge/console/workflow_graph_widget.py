@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import re
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -38,11 +37,16 @@ from PySide6.QtWidgets import (
 
 from .i18n import tr
 from .workflow_graph_presentation import (
+    WorkflowEdgeGeometry,
     WorkflowNodeShape,
     default_node_shape,
+    edge_label_position,
     node_content_rect,
     node_shape_path,
-    shape_connection_points,
+    orthogonal_edge_geometry,
+    readable_fit_scale,
+    shape_port_point,
+    switch_branch_geometry,
 )
 
 _MAX_NODES = 256
@@ -461,6 +465,7 @@ class _WorkflowNodeItem(QGraphicsObject):
         self.visual_shape: WorkflowNodeShape = display_shape or default_node_shape(
             self.operation, loop_mode=self.loop_mode
         )
+        self.is_loop_end = self.visual_shape == "loop_end"
         self._width, self._height = self._dimensions(self.visual_shape)
         self.state = cast(str, node["state"])
         self.display_state_override: str | None = None
@@ -541,14 +546,15 @@ class _WorkflowNodeItem(QGraphicsObject):
         content = node_content_rect(self.visual_shape, self._width, self._height)
         if self._toggle_text is not None:
             content.setRight(min(content.right(), self._width - 32.0))
-        operation_label = self.loop_mode or self.operation
+        operation_label = tr("Loop end") if self.is_loop_end else self.loop_mode or self.operation
         heading = f"{_safe_text(operation_label, 32)} · {_short_node_id(self.node_id)}"
         state = (
             f"{tr('Observed state')}: {tr(self.observation_state)}"
             if self.observation_state in observation_fills
             else f"{tr('State')}: {display_state}"
         )
-        row_height = content.height() / (3.0 if self.child_count is not None else 2.0)
+        show_child_count = self.child_count is not None and not self.is_loop_end
+        row_height = content.height() / (3.0 if show_child_count else 2.0)
         painter.drawText(
             QRectF(content.left(), content.top(), content.width(), row_height),
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
@@ -559,7 +565,7 @@ class _WorkflowNodeItem(QGraphicsObject):
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
             state,
         )
-        if self.child_count is not None:
+        if show_child_count and self.child_count is not None:
             summary = f"{tr('{p0} child tasks', p0=self.child_count)} · {self.child_summary}"
             painter.drawText(
                 QRectF(
@@ -628,12 +634,21 @@ class _WorkflowNodeItem(QGraphicsObject):
 
 
 class _WorkflowGraphView(QGraphicsView):
+    def __init__(self, scene: QGraphicsScene, parent: QWidget | None = None) -> None:
+        super().__init__(scene, parent)
+        self._user_adjusted_zoom = False
+
+    def zoom_by(self, factor: float) -> None:
+        current_scale = self.transform().m11()
+        target_scale = current_scale * factor
+        if 0.25 <= target_scale <= 3.5:
+            self.scale(factor, factor)
+            self._user_adjusted_zoom = True
+
     def wheelEvent(self, event: QWheelEvent) -> None:
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
-            current_scale = self.transform().m11()
-            if 0.25 <= current_scale * factor <= 3.5:
-                self.scale(factor, factor)
+            self.zoom_by(factor)
             event.accept()
             return
         super().wheelEvent(event)
@@ -816,9 +831,7 @@ class WorkflowExecutionGraphWidget(QWidget):
         node_id = self._pending_initial_center_node_id
         self._pending_initial_center_node_id = None
         if node_id is not None:
-            node_item = self._node_items.get(node_id)
-            if node_item is not None:
-                self.graph_view.centerOn(node_item)
+            self._fit_initial_view()
 
     @property
     def node_items(self) -> dict[str, _WorkflowNodeItem]:
@@ -889,7 +902,10 @@ class WorkflowExecutionGraphWidget(QWidget):
                 item.update_node(records[node_id])
                 item.set_observation_state(self._observation_states.get(node_id))
         else:
-            self._rebuild_graph(normalized)
+            self._rebuild_graph(
+                normalized,
+                preserve_view=not different_run and self.graph_view._user_adjusted_zoom,
+            )
         self._workflow_id = next_workflow
         self._run_id = next_run
         self._snapshot_version = next_version
@@ -958,7 +974,16 @@ class WorkflowExecutionGraphWidget(QWidget):
             + max(0, len(edges) - len(self._edge_items) - self._collapsed_edge_count)
         )
 
-    def _rebuild_graph(self, snapshot: Mapping[str, Any]) -> None:
+    def _rebuild_graph(
+        self,
+        snapshot: Mapping[str, Any],
+        *,
+        preserve_view: bool = False,
+    ) -> None:
+        previous_transform = self.graph_view.transform()
+        previous_horizontal = self.graph_view.horizontalScrollBar().value()
+        previous_vertical = self.graph_view.verticalScrollBar().value()
+        previous_user_zoom = self.graph_view._user_adjusted_zoom
         self._pending_initial_center_node_id = None
         self.graph_scene.clear()
         self._node_items.clear()
@@ -986,6 +1011,7 @@ class WorkflowExecutionGraphWidget(QWidget):
 
         loop_scopes: dict[str, str] = {}
         loop_modes: dict[str, str] = {}
+        switch_edge_counts: dict[str, int] = {}
         for node_id, node in node_by_id.items():
             operation = cast(str, node["operation"])
             mode_value = node.get("loop_mode")
@@ -1001,6 +1027,14 @@ class WorkflowExecutionGraphWidget(QWidget):
                 loop_modes[node_id] = mode
                 if isinstance(child_scope, str):
                     loop_scopes[node_id] = child_scope
+        for edge in edges:
+            source = edge["source"]
+            if (
+                edge["kind"] in {"branch", "fallthrough"}
+                and source in node_by_id
+                and node_by_id[source]["operation"] == "switch"
+            ):
+                switch_edge_counts[source] = switch_edge_counts.get(source, 0) + 1
         self._loop_scope_by_node = loop_scopes
         self._loop_metadata_limit = sum(
             1
@@ -1079,49 +1113,48 @@ class WorkflowExecutionGraphWidget(QWidget):
                 node_id = cast(str, node["node_id"])
                 loop_scope = loop_scopes.get(node_id)
                 if loop_scope is not None:
-                    if (
-                        node_id in self._expanded_loop_ids
-                        and virtual_count + 2 <= _MAX_VIRTUAL_NODES
-                    ):
-                        virtual_count += 2
-                        start_item = add_node(
-                            node,
-                            x,
-                            current_row * 132.0 + 30.0,
-                            display_id=f"@loop:{node_id}:start",
-                            expanded=True,
-                        )
-                        first = first or start_item
-                        current_row += 1
-                        current_row, _child_last = render_scope(loop_scope, x + 324.0, current_row)
-                        end_item = add_node(
-                            node,
-                            x,
-                            current_row * 132.0 + 30.0,
-                            display_id=f"@loop:{node_id}:end",
-                            display_shape="loop_end",
-                        )
-                        last = end_item
-                        current_row += 1
-                        continue
-                    if node_id in self._expanded_loop_ids:
-                        display_limit += 1
+                    if virtual_count + 2 > _MAX_VIRTUAL_NODES:
+                        display_limit += 2
                         hidden_scopes.add(loop_scope)
                         expanded_scope_owner.pop(loop_scope, None)
-                    item = add_node(
+                        continue
+                    virtual_count += 2
+                    expanded = node_id in self._expanded_loop_ids
+                    if not expanded:
+                        hidden_scopes.add(loop_scope)
+                        expanded_scope_owner.pop(loop_scope, None)
+                    start_item = add_node(
                         node,
                         x,
                         current_row * 132.0 + 30.0,
-                        expanded=False,
+                        display_id=f"@loop:{node_id}:start",
+                        expanded=expanded,
                     )
-                    first = first or item
-                    last = item
+                    first = first or start_item
+                    current_row += 1
+                    if expanded:
+                        current_row, _child_last = render_scope(loop_scope, x, current_row)
+                    end_item = add_node(
+                        node,
+                        x,
+                        current_row * 132.0 + 30.0,
+                        display_id=f"@loop:{node_id}:end",
+                        display_shape="loop_end",
+                    )
+                    last = end_item
                     current_row += 1
                     continue
                 item = add_node(node, x, current_row * 132.0 + 30.0)
                 first = first or item
                 last = item
-                current_row += 1
+                branch_count = switch_edge_counts.get(node_id, 0)
+                if branch_count:
+                    source_height = item.boundingRect().height()
+                    required_gap = 64.0 + 14.0 * max(0, branch_count - 1)
+                    row_steps = max(1, int((source_height + required_gap + 131.0) // 132.0))
+                    current_row += row_steps
+                else:
+                    current_row += 1
             if first is not None and last is not None:
                 scope_bounds[scope] = (first, last, x)
             row = max(row, current_row)
@@ -1132,13 +1165,13 @@ class WorkflowExecutionGraphWidget(QWidget):
             all_scopes - set(loop_scopes.values()), key=lambda value: (value.count("/"), value)
         )
         for scope in roots:
-            row, _last = render_scope(scope, min(8, scope.count("/")) * 324.0, row + 1)
+            row, _last = render_scope(scope, 0.0, row + 1)
         for scope in sorted(
             all_scopes - visited_scopes, key=lambda value: (value.count("/"), value)
         ):
             if any(scope == hidden or scope.startswith(hidden + "/") for hidden in hidden_scopes):
                 continue
-            row, _last = render_scope(scope, min(8, scope.count("/")) * 324.0, row + 1)
+            row, _last = render_scope(scope, 0.0, row + 1)
 
         def hidden_endpoint(endpoint: str) -> bool:
             for scope in hidden_scopes:
@@ -1177,15 +1210,15 @@ class WorkflowExecutionGraphWidget(QWidget):
                 continue
             virtual_count += 2
             first_bounds, last_bounds = first.sceneBoundingRect(), last.sceneBoundingRect()
-            for side, anchor, marker_x in (
-                ("entry", first_bounds, first_bounds.left() - 54.0),
-                ("exit", last_bounds, last_bounds.right() + 38.0),
+            for side, marker_x, marker_y in (
+                ("entry", first_bounds.center().x() - 6.0, first_bounds.top() - 54.0),
+                ("exit", last_bounds.center().x() - 6.0, last_bounds.bottom() + 38.0),
             ):
                 virtual_id = f"@scope:{scope}:{side}"
                 marker = QGraphicsEllipseItem(QRectF(0.0, 0.0, 12.0, 12.0))
                 marker.setBrush(QBrush(QApplication.palette().color(QPalette.ColorRole.Highlight)))
                 marker.setPen(QPen(QApplication.palette().color(QPalette.ColorRole.Text), 1.0))
-                marker.setPos(marker_x, anchor.center().y() - 6.0)
+                marker.setPos(marker_x, marker_y)
                 marker.setToolTip(f"{tr('Virtual scope point')}: {tr(side)}")
                 marker.setData(0, virtual_id)
                 self.graph_scene.addItem(marker)
@@ -1193,7 +1226,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                 visible[virtual_id] = marker
                 label = QGraphicsSimpleTextItem(tr(side))
                 label.setBrush(QBrush(QApplication.palette().color(QPalette.ColorRole.Text)))
-                label.setPos(marker_x + 14.0, anchor.center().y() - 9.0)
+                label.setPos(marker_x + 18.0, marker_y + 1.0)
                 self.graph_scene.addItem(label)
                 label.setToolTip(marker.toolTip())
 
@@ -1213,57 +1246,197 @@ class WorkflowExecutionGraphWidget(QWidget):
             self._scope_labels.append(label)
 
         visible_kinds: set[str] = set()
-        for edge in edges:
-            if hidden_endpoint(edge["source"]) or hidden_endpoint(edge["target"]):
+        switch_edges: dict[str, list[tuple[int, dict[str, str]]]] = {}
+        for edge_index, edge in enumerate(edges):
+            source_id = edge["source"]
+            if (
+                edge["kind"] in {"branch", "fallthrough"}
+                and source_id in node_by_id
+                and node_by_id[source_id]["operation"] == "switch"
+            ):
+                switch_edges.setdefault(source_id, []).append((edge_index, edge))
+
+        branch_routes: dict[int, WorkflowEdgeGeometry] = {}
+        label_rects: list[QRectF] = []
+        obstacles = [item.sceneBoundingRect() for item in dict.fromkeys(visible.values())]
+        for switch_id, outgoing in switch_edges.items():
+            if switch_id not in visible:
+                continue
+            source_item = visible[switch_id]
+            source_bounds = source_item.sceneBoundingRect()
+            source_path = self._item_path(source_item)
+            trunk_start = shape_port_point(source_path, source_bounds, "bottom")
+            split_point = QPointF(trunk_start.x(), trunk_start.y() + 22.0)
+            visible_outgoing = [
+                (edge_index, edge)
+                for edge_index, edge in outgoing
+                if edge["target"] in visible
+                and not hidden_endpoint(edge["source"])
+                and not hidden_endpoint(edge["target"])
+            ]
+            target_counts: dict[str, int] = {}
+            prepared: list[tuple[int, dict[str, str], QGraphicsItem, int]] = []
+            for edge_index, edge in visible_outgoing:
+                target_item = visible[edge["target"]]
+                target_rank = target_counts.get(edge["target"], 0)
+                target_counts[edge["target"]] = target_rank + 1
+                prepared.append((edge_index, edge, target_item, target_rank))
+
+            prepared_routes: list[tuple[int, dict[str, str], WorkflowEdgeGeometry]] = []
+            for branch_order, (edge_index, edge, target_item, target_rank) in enumerate(prepared):
+                target_bounds = target_item.sceneBoundingRect()
+                target_path = self._item_path(target_item)
+                edge_obstacles = [
+                    item.sceneBoundingRect()
+                    for identity, item in visible.items()
+                    if identity not in {switch_id, edge["target"]}
+                ]
+                geometry = switch_branch_geometry(
+                    split_point,
+                    source_bounds,
+                    target_path,
+                    target_bounds,
+                    edge_obstacles,
+                    target_rank=target_rank,
+                    target_count=target_counts[edge["target"]],
+                    branch_order=branch_order,
+                )
+                branch_routes[edge_index] = geometry
+                prepared_routes.append((edge_index, edge, geometry))
+
+            if prepared_routes:
+                stem = QPainterPath(trunk_start)
+                stem.lineTo(split_point)
+                stem_item = QGraphicsPathItem(stem)
+                stem_color = QApplication.palette().color(QPalette.ColorRole.Mid)
+                stem_item.setPen(QPen(stem_color, 1.8))
+                stem_item.setBrush(Qt.BrushStyle.NoBrush)
+                stem_item.setData(0, "switch_trunk")
+                stem_item.setData(1, switch_id)
+                stem_item.setToolTip(tr("Switch common output"))
+                stem_item.setZValue(-1.1)
+                self.graph_scene.addItem(stem_item)
+                split_item = QGraphicsEllipseItem(
+                    QRectF(split_point.x() - 4.0, split_point.y() - 4.0, 8.0, 8.0)
+                )
+                split_item.setBrush(QBrush(QApplication.palette().color(QPalette.ColorRole.Mid)))
+                split_item.setPen(QPen(QApplication.palette().color(QPalette.ColorRole.Base), 1.0))
+                split_item.setData(0, "switch_split")
+                split_item.setData(1, switch_id)
+                split_item.setToolTip(tr("Switch branch point"))
+                self.graph_scene.addItem(split_item)
+
+        for edge_index, edge in enumerate(edges):
+            collapsed_loop_body = edge["kind"] == "loop_body" and edge["source"] in loop_scopes
+            if (
+                hidden_endpoint(edge["source"]) or hidden_endpoint(edge["target"])
+            ) and not collapsed_loop_body:
                 continue
             source, target = edge["source"], edge["target"]
             kind = edge["kind"]
-            if kind == "scope_entry" and any(
-                source == f"@scope:{scope}:entry" for scope in expanded_scope_owner
-            ):
-                continue
-            if kind == "loop_body" and source in self._expanded_loop_ids and source in loop_scopes:
-                loop_id = source
-                child_scope = loop_scopes[source]
-                child_nodes = nodes_by_scope.get(child_scope, [])
-                source = f"@loop:{loop_id}:start"
-                target = (
-                    cast(str, child_nodes[0]["node_id"]) if child_nodes else f"@loop:{loop_id}:end"
-                )
+            if edge_index in branch_routes:
+                geometry = branch_routes[edge_index]
             else:
-                for loop_id, child_scope in loop_scopes.items():
-                    if loop_id not in self._expanded_loop_ids:
-                        continue
-                    if source == f"@scope:{child_scope}:exit":
-                        source = f"@loop:{loop_id}:end"
-                        if kind == "loop_repeat" and loop_modes.get(loop_id) in {
-                            "for",
-                            "while",
-                        }:
+                if source in switch_edges and kind in {"branch", "fallthrough"}:
+                    continue
+                if kind == "scope_entry" and any(
+                    source == f"@scope:{scope}:entry" for scope in expanded_scope_owner
+                ):
+                    continue
+                if kind == "loop_body" and source in loop_scopes:
+                    loop_id = source
+                    child_scope = loop_scopes[loop_id]
+                    child_nodes = nodes_by_scope.get(child_scope, [])
+                    source = f"@loop:{loop_id}:start"
+                    target = (
+                        cast(str, child_nodes[0]["node_id"])
+                        if loop_id in self._expanded_loop_ids and child_nodes
+                        else f"@loop:{loop_id}:end"
+                    )
+                else:
+                    for loop_id, child_scope in loop_scopes.items():
+                        if source == f"@scope:{child_scope}:exit":
+                            source = f"@loop:{loop_id}:end"
+                            if kind == "loop_repeat" and loop_modes.get(loop_id) in {
+                                "for",
+                                "while",
+                            }:
+                                target = f"@loop:{loop_id}:start"
+                        if (
+                            kind == "loop_repeat"
+                            and loop_id in self._expanded_loop_ids
+                            and nodes_by_scope.get(child_scope)
+                            and source == cast(str, nodes_by_scope[child_scope][-1]["node_id"])
+                            and target == cast(str, nodes_by_scope[child_scope][0]["node_id"])
+                        ):
+                            source = f"@loop:{loop_id}:end"
+                            if loop_modes.get(loop_id) in {"for", "while"}:
+                                target = f"@loop:{loop_id}:start"
+                        if target == f"@scope:{child_scope}:exit":
+                            target = f"@loop:{loop_id}:end"
+                        if target == f"@scope:{child_scope}:entry":
                             target = f"@loop:{loop_id}:start"
-                    if target == f"@scope:{child_scope}:exit":
-                        target = f"@loop:{loop_id}:end"
-                    if target == f"@scope:{child_scope}:entry":
-                        target = f"@loop:{loop_id}:start"
-            if source not in visible or target not in visible:
-                continue
-            path = self._edge_path(source, target, visible)
-            edge_item = QGraphicsPathItem(path)
+                if source not in visible or target not in visible:
+                    continue
+                geometry = self._edge_geometry(source, target, visible, kind)
+            edge_item = QGraphicsPathItem(geometry.path)
             edge_item.setPen(QPen(QApplication.palette().color(QPalette.ColorRole.Mid), 1.4))
-            edge_item.setBrush(QBrush(QApplication.palette().color(QPalette.ColorRole.Mid)))
-            edge_item.setToolTip(f"{tr('Edge type')}: {tr(_EDGE_LABELS[kind])}")
+            edge_item.setBrush(Qt.BrushStyle.NoBrush)
+            raw_label = edge.get("label", "")
+            display_label = self._display_edge_label(kind, raw_label)
+            tooltip = f"{tr('Edge type')}: {tr(_EDGE_LABELS[kind])}"
+            if raw_label:
+                tooltip += f" · {tr(raw_label)}"
+            edge_item.setToolTip(tooltip)
             edge_item.setZValue(-1.0)
+            edge_item.setData(0, kind)
+            edge_item.setData(1, edge["source"])
+            edge_item.setData(2, edge["target"])
+            edge_item.setData(3, raw_label)
+            edge_item.setData(4, geometry.start)
+            edge_item.setData(5, geometry.end)
+            edge_item.setData(
+                6,
+                tuple((point.x(), point.y()) for point in geometry.points),
+            )
+            edge_item.setData(7, edge_index)
             self.graph_scene.addItem(edge_item)
             self._edge_items.append(edge_item)
+            arrow_item = QGraphicsPathItem(geometry.arrowhead)
+            arrow_color = QApplication.palette().color(QPalette.ColorRole.Mid)
+            arrow_item.setPen(QPen(arrow_color, 1.4))
+            arrow_item.setBrush(QBrush(arrow_color))
+            arrow_item.setData(0, "edge_arrowhead")
+            arrow_item.setData(1, kind)
+            arrow_item.setData(2, edge["source"])
+            arrow_item.setData(3, edge["target"])
+            arrow_item.setZValue(-1.0)
+            self.graph_scene.addItem(arrow_item)
             visible_kinds.add(kind)
-            edge_label = edge.get("label")
-            if edge_label:
-                edge_label_item = QGraphicsSimpleTextItem(edge_label)
+            if display_label:
+                edge_label_item = QGraphicsSimpleTextItem(display_label)
                 edge_label_item.setBrush(
                     QBrush(QApplication.palette().color(QPalette.ColorRole.Text))
                 )
-                edge_label_item.setPos(path.pointAtPercent(0.5))
+                label_position = edge_label_position(
+                    geometry.points,
+                    (
+                        edge_label_item.boundingRect().width(),
+                        edge_label_item.boundingRect().height(),
+                    ),
+                    obstacles,
+                    label_rects,
+                )
+                edge_label_item.setPos(label_position)
                 self.graph_scene.addItem(edge_label_item)
+                label_rects.append(
+                    QRectF(
+                        label_position.x(),
+                        label_position.y(),
+                        edge_label_item.boundingRect().width(),
+                        edge_label_item.boundingRect().height(),
+                    )
+                )
 
         bounds = self.graph_scene.itemsBoundingRect()
         if visible_kinds:
@@ -1274,7 +1447,6 @@ class WorkflowExecutionGraphWidget(QWidget):
             self.graph_scene.addItem(label)
         bounds = self.graph_scene.itemsBoundingRect()
         self.graph_scene.setSceneRect(bounds.adjusted(-48.0, -48.0, 64.0, 48.0))
-        self.graph_view.resetTransform()
         first_node_id = min(
             self._node_items,
             key=lambda node_id: (
@@ -1284,61 +1456,118 @@ class WorkflowExecutionGraphWidget(QWidget):
             ),
             default=None,
         )
-        if first_node_id is not None:
-            self.graph_view.centerOn(self._node_items[first_node_id])
-            if (
-                not self.isVisible()
-                or self.graph_view.viewport().width() <= 0
-                or self.graph_view.viewport().height() <= 0
-            ):
+        if preserve_view:
+            self.graph_view.setTransform(previous_transform)
+            self.graph_view._user_adjusted_zoom = previous_user_zoom
+            self.graph_view.horizontalScrollBar().setValue(previous_horizontal)
+            self.graph_view.verticalScrollBar().setValue(previous_vertical)
+        else:
+            self._fit_initial_view()
+            if first_node_id is not None and not self.isVisible():
                 self._pending_initial_center_node_id = first_node_id
 
-    def _edge_path(
+    def _fit_initial_view(self) -> None:
+        bounds = self.graph_scene.sceneRect()
+        if bounds.isEmpty():
+            return
+        viewport_width = max(self.graph_view.viewport().width(), self.graph_view.width(), 640)
+        viewport_height = max(self.graph_view.viewport().height(), self.graph_view.height(), 480)
+        scale = readable_fit_scale(bounds.width(), float(viewport_width))
+        self.graph_view.resetTransform()
+        self.graph_view.scale(scale, scale)
+        self.graph_view._user_adjusted_zoom = False
+        visible_height = viewport_height / scale
+        center_y = (
+            bounds.center().y()
+            if bounds.height() <= visible_height
+            else bounds.top() + visible_height / 2.0
+        )
+        self.graph_view.centerOn(bounds.center().x(), center_y)
+
+    @staticmethod
+    def _item_path(item: QGraphicsItem) -> QPainterPath:
+        bounds = item.sceneBoundingRect()
+        if isinstance(item, _WorkflowNodeItem):
+            return item.shape()
+        path = QPainterPath()
+        path.addEllipse(QRectF(0.0, 0.0, bounds.width(), bounds.height()))
+        return path
+
+    @staticmethod
+    def _display_edge_label(kind: str, label: str) -> str:
+        if kind == "loop_repeat" and label in {"repeat", "next iteration"}:
+            return ""
+        return tr(label) if label else ""
+
+    def _edge_geometry(
         self,
         source: str,
         target: str,
         items: Mapping[str, QGraphicsItem],
-    ) -> QPainterPath:
+        kind: str,
+    ) -> WorkflowEdgeGeometry:
         source_item, target_item = items[source], items[target]
         source_bounds = source_item.sceneBoundingRect()
         target_bounds = target_item.sceneBoundingRect()
-        source_path = (
-            source_item.shape()
-            if isinstance(source_item, _WorkflowNodeItem)
-            else self._ellipse_path(source_bounds.width(), source_bounds.height())
+        source_path = self._item_path(source_item)
+        target_path = self._item_path(target_item)
+        if kind == "loop_repeat":
+            start = shape_port_point(source_path, source_bounds, "left")
+            end = shape_port_point(target_path, target_bounds, "left")
+            lane_x = min(source_bounds.left(), target_bounds.left()) - 30.0
+            return orthogonal_edge_geometry(
+                (start, QPointF(lane_x, start.y()), QPointF(lane_x, end.y()), end)
+            )
+        if (
+            kind == "loop_exit"
+            and isinstance(source_item, _WorkflowNodeItem)
+            and source_item.visual_shape == "loop_start"
+            and target_bounds.top() > source_bounds.bottom() + 20.0
+        ):
+            start = shape_port_point(source_path, source_bounds, "right")
+            end = shape_port_point(target_path, target_bounds, "top")
+            lane_x = max(item.sceneBoundingRect().right() for item in items.values()) + 30.0
+            approach_y = max(start.y() + 18.0, end.y() - 16.0)
+            return orthogonal_edge_geometry(
+                (
+                    start,
+                    QPointF(lane_x, start.y()),
+                    QPointF(lane_x, approach_y),
+                    QPointF(end.x(), approach_y),
+                    end,
+                )
+            )
+
+        delta_y = target_bounds.center().y() - source_bounds.center().y()
+        delta_x = target_bounds.center().x() - source_bounds.center().x()
+        points: tuple[QPointF, ...]
+        if delta_y > 2.0:
+            start = shape_port_point(source_path, source_bounds, "bottom")
+            end = shape_port_point(target_path, target_bounds, "top")
+            if abs(start.x() - end.x()) < 1.0:
+                points = (start, end)
+            else:
+                middle_y = (start.y() + end.y()) / 2.0
+                points = (start, QPointF(start.x(), middle_y), QPointF(end.x(), middle_y), end)
+            return orthogonal_edge_geometry(points)
+        if delta_y < -2.0:
+            start = shape_port_point(source_path, source_bounds, "top")
+            end = shape_port_point(target_path, target_bounds, "bottom")
+            lane_x = min(source_bounds.left(), target_bounds.left()) - 30.0
+            return orthogonal_edge_geometry(
+                (start, QPointF(lane_x, start.y()), QPointF(lane_x, end.y()), end)
+            )
+        if delta_x >= 0.0:
+            start = shape_port_point(source_path, source_bounds, "right")
+            end = shape_port_point(target_path, target_bounds, "left")
+            lane_x = (start.x() + end.x()) / 2.0
+        else:
+            start = shape_port_point(source_path, source_bounds, "left")
+            end = shape_port_point(target_path, target_bounds, "right")
+            lane_x = (start.x() + end.x()) / 2.0
+        return orthogonal_edge_geometry(
+            (start, QPointF(lane_x, start.y()), QPointF(lane_x, end.y()), end)
         )
-        target_path = (
-            target_item.shape()
-            if isinstance(target_item, _WorkflowNodeItem)
-            else self._ellipse_path(target_bounds.width(), target_bounds.height())
-        )
-        start, end = shape_connection_points(source_path, source_bounds, target_path, target_bounds)
-        dx = end.x() - start.x()
-        control_one = QPointF(start.x() + dx * 0.45, start.y())
-        control_two = QPointF(end.x() - dx * 0.45, end.y())
-        if dx < 20.0:
-            control_one.setX(start.x() + 50.0)
-            control_two.setX(end.x() - 50.0)
-            lift = -32.0 if target_bounds.center().y() < source_bounds.center().y() else 32.0
-            control_one.setY(start.y() + lift)
-            control_two.setY(end.y() + lift)
-        angle = math.atan2(end.y() - control_two.y(), end.x() - control_two.x())
-        size = 8.0
-        left = QPointF(
-            end.x() - size * math.cos(angle - math.pi / 6.0),
-            end.y() - size * math.sin(angle - math.pi / 6.0),
-        )
-        right = QPointF(
-            end.x() - size * math.cos(angle + math.pi / 6.0),
-            end.y() - size * math.sin(angle + math.pi / 6.0),
-        )
-        path = QPainterPath(start)
-        path.cubicTo(control_one, control_two, end)
-        path.moveTo(end)
-        path.lineTo(left)
-        path.lineTo(right)
-        path.closeSubpath()
-        return path
 
     @staticmethod
     def _ellipse_path(width: float, height: float) -> QPainterPath:
@@ -1392,7 +1621,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                 horizontal = self.graph_view.horizontalScrollBar().value()
                 vertical = self.graph_view.verticalScrollBar().value()
                 self._expanded_loop_ids.update(newly_expanded)
-                self._rebuild_graph(self._snapshot)
+                self._rebuild_graph(self._snapshot, preserve_view=True)
                 self._update_omitted_graph_count(self._snapshot)
                 self.graph_view.setTransform(transform)
                 self.graph_view.horizontalScrollBar().setValue(horizontal)
@@ -1423,18 +1652,12 @@ class WorkflowExecutionGraphWidget(QWidget):
         if self._snapshot is None or node_id not in self._loop_scope_by_node:
             return
         previous_selection = self._selected_node_id
-        transform = self.graph_view.transform()
-        horizontal = self.graph_view.horizontalScrollBar().value()
-        vertical = self.graph_view.verticalScrollBar().value()
         if node_id in self._expanded_loop_ids:
             self._expanded_loop_ids.remove(node_id)
         else:
             self._expanded_loop_ids.add(node_id)
-        self._rebuild_graph(self._snapshot)
+        self._rebuild_graph(self._snapshot, preserve_view=True)
         self._update_omitted_graph_count(self._snapshot)
-        self.graph_view.setTransform(transform)
-        self.graph_view.horizontalScrollBar().setValue(horizontal)
-        self.graph_view.verticalScrollBar().setValue(vertical)
         selected = previous_selection if previous_selection in self._node_items else None
         if selected is None and previous_selection is not None:
             record = self._node_records.get(previous_selection)
@@ -1448,6 +1671,10 @@ class WorkflowExecutionGraphWidget(QWidget):
                 ]
                 if visible_ancestors:
                     selected = max(visible_ancestors)[1]
+                else:
+                    selected = (
+                        previous_selection if previous_selection in self._node_records else None
+                    )
         self._selected_node_id = selected
         for current_id, item in self._node_items.items():
             item.setSelected(current_id == selected)
