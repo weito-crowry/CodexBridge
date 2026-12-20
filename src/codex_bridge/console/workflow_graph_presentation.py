@@ -221,6 +221,180 @@ def orthogonal_edge_geometry(
     return WorkflowEdgeGeometry(path, arrowhead, tuple(cleaned), start, end)
 
 
+def switch_branch_geometry(
+    split: QPointF,
+    source_bounds: QRectF,
+    target_path: QPainterPath,
+    target_bounds: QRectF,
+    obstacles: Sequence[QRectF],
+    *,
+    target_rank: int,
+    target_count: int,
+    branch_order: int,
+) -> WorkflowEdgeGeometry:
+    """Route one existing Switch edge from its local shared split point."""
+    offset_step = min(24.0, target_bounds.width() * 0.14)
+    target_offset = (target_rank - (target_count - 1) / 2.0) * offset_step
+    if target_bounds.top() >= split.y() + 2.0:
+        target_point = shape_boundary_point(
+            target_path,
+            target_bounds,
+            QPointF(
+                target_bounds.center().x() + target_offset,
+                target_bounds.top() - target_bounds.height() * 2.0,
+            ),
+        )
+        direction = "below"
+    elif target_bounds.bottom() <= split.y() - 2.0:
+        target_point = shape_boundary_point(
+            target_path,
+            target_bounds,
+            QPointF(
+                target_bounds.center().x() + target_offset,
+                target_bounds.bottom() + target_bounds.height() * 2.0,
+            ),
+        )
+        direction = "above"
+    else:
+        side: WorkflowPort = "right" if target_bounds.center().x() >= split.x() else "left"
+        target_point = shape_port_point(target_path, target_bounds, side)
+        direction = "overlap"
+
+    if direction == "below" and target_rank == 0:
+        gap = target_point.y() - split.y()
+        if abs(target_point.x() - split.x()) < 1.0:
+            direct: tuple[QPointF, ...] = (split, target_point)
+        elif gap > 2.0:
+            approach_y = split.y() + gap / 2.0
+            direct = (
+                split,
+                QPointF(split.x(), approach_y),
+                QPointF(target_point.x(), approach_y),
+                target_point,
+            )
+        else:
+            direct = (split, target_point)
+        if _switch_route_is_clear(direct, obstacles):
+            return orthogonal_edge_geometry(direct)
+
+    side_order: tuple[WorkflowPort, WorkflowPort] = (
+        ("right", "left") if branch_order % 2 == 0 else ("left", "right")
+    )
+    lane_slot = branch_order // 2
+    y_top = min(split.y(), target_bounds.top())
+    y_bottom = max(split.y(), target_bounds.bottom())
+    clearance = 18.0 + lane_slot * 16.0
+    for side in side_order:
+        lane_x = _switch_side_lane_x(side, source_bounds, y_top, y_bottom, obstacles, clearance)
+        side_point = shape_port_point(target_path, target_bounds, side)
+        opposite: WorkflowPort = "left" if side == "right" else "right"
+        endpoints = (
+            target_point,
+            side_point,
+            shape_port_point(target_path, target_bounds, opposite),
+        )
+        for endpoint_index, endpoint in enumerate(endpoints):
+            if endpoint_index == 0 and direction in {"below", "above"}:
+                offsets = (6.0, 10.0, 16.0, 24.0, 36.0)
+                for offset in offsets:
+                    approach_y = (
+                        endpoint.y() - offset if direction == "below" else endpoint.y() + offset
+                    )
+                    if direction == "below" and approach_y <= split.y():
+                        continue
+                    if direction == "above" and approach_y >= split.y():
+                        continue
+                    candidate: tuple[QPointF, ...] = (
+                        split,
+                        QPointF(lane_x, split.y()),
+                        QPointF(lane_x, approach_y),
+                        QPointF(endpoint.x(), approach_y),
+                        endpoint,
+                    )
+                    if _switch_route_is_clear(candidate, obstacles):
+                        return orthogonal_edge_geometry(candidate)
+            else:
+                candidate = (
+                    split,
+                    QPointF(lane_x, split.y()),
+                    QPointF(lane_x, endpoint.y()),
+                    endpoint,
+                )
+                if _switch_route_is_clear(candidate, obstacles):
+                    return orthogonal_edge_geometry(candidate)
+
+    endpoint = target_point
+    if direction == "below":
+        approach_y = max(split.y() + 2.0, endpoint.y() - 4.0)
+    elif direction == "above":
+        approach_y = min(split.y() - 2.0, endpoint.y() + 4.0)
+    else:
+        approach_y = endpoint.y()
+    side = side_order[0]
+    lane_x = _switch_side_lane_x(side, source_bounds, y_top, y_bottom, obstacles, clearance)
+    fallback = (
+        split,
+        QPointF(lane_x, split.y()),
+        QPointF(lane_x, approach_y),
+        QPointF(endpoint.x(), approach_y),
+        endpoint,
+    )
+    return orthogonal_edge_geometry(fallback)
+
+
+def _switch_side_lane_x(
+    side: WorkflowPort,
+    source_bounds: QRectF,
+    y_top: float,
+    y_bottom: float,
+    obstacles: Sequence[QRectF],
+    clearance: float,
+) -> float:
+    sign = 1.0 if side == "right" else -1.0
+    lane_x = source_bounds.right() + clearance if sign > 0.0 else source_bounds.left() - clearance
+    for _ in range(len(obstacles) + 1):
+        blockers = [
+            rect.adjusted(-3.0, -3.0, 3.0, 3.0)
+            for rect in obstacles
+            if rect.bottom() >= y_top - 3.0
+            and rect.top() <= y_bottom + 3.0
+            and rect.left() - 3.0 <= lane_x <= rect.right() + 3.0
+        ]
+        if not blockers:
+            return lane_x
+        lane_x = (
+            max(rect.right() for rect in blockers) + clearance
+            if sign > 0.0
+            else min(rect.left() for rect in blockers) - clearance
+        )
+    return lane_x
+
+
+def _switch_route_is_clear(points: Sequence[QPointF], obstacles: Sequence[QRectF]) -> bool:
+    for start, end in zip(points, points[1:], strict=False):
+        horizontal = abs(start.y() - end.y()) < 0.01
+        vertical = abs(start.x() - end.x()) < 0.01
+        if not horizontal and not vertical:
+            return False
+        for original in obstacles:
+            rect = original.adjusted(-3.0, -3.0, 3.0, 3.0)
+            if horizontal:
+                crosses = (
+                    rect.top() <= start.y() <= rect.bottom()
+                    and max(start.x(), end.x()) >= rect.left()
+                    and min(start.x(), end.x()) <= rect.right()
+                )
+            else:
+                crosses = (
+                    rect.left() <= start.x() <= rect.right()
+                    and max(start.y(), end.y()) >= rect.top()
+                    and min(start.y(), end.y()) <= rect.bottom()
+                )
+            if crosses:
+                return False
+    return True
+
+
 def edge_label_position(
     points: Sequence[QPointF],
     label_size: tuple[float, float],

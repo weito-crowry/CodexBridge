@@ -45,8 +45,8 @@ from .workflow_graph_presentation import (
     node_shape_path,
     orthogonal_edge_geometry,
     readable_fit_scale,
-    shape_boundary_point,
     shape_port_point,
+    switch_branch_geometry,
 )
 
 _MAX_NODES = 256
@@ -1265,13 +1265,8 @@ class WorkflowExecutionGraphWidget(QWidget):
             source_item = visible[switch_id]
             source_bounds = source_item.sceneBoundingRect()
             source_path = self._item_path(source_item)
-            lane_x = (
-                max(
-                    (item.sceneBoundingRect().right() for item in dict.fromkeys(visible.values())),
-                    default=source_bounds.right(),
-                )
-                + 48.0
-            )
+            trunk_start = shape_port_point(source_path, source_bounds, "bottom")
+            split_point = QPointF(trunk_start.x(), trunk_start.y() + 22.0)
             visible_outgoing = [
                 (edge_index, edge)
                 for edge_index, edge in outgoing
@@ -1280,68 +1275,38 @@ class WorkflowExecutionGraphWidget(QWidget):
                 and not hidden_endpoint(edge["target"])
             ]
             target_counts: dict[str, int] = {}
-            top_ranks: dict[float, int] = {}
-            prepared: list[tuple[int, dict[str, str], QGraphicsItem, int, int]] = []
+            prepared: list[tuple[int, dict[str, str], QGraphicsItem, int]] = []
             for edge_index, edge in visible_outgoing:
                 target_item = visible[edge["target"]]
-                target_bounds = target_item.sceneBoundingRect()
                 target_rank = target_counts.get(edge["target"], 0)
                 target_counts[edge["target"]] = target_rank + 1
-                top_key = round(target_bounds.top(), 1)
-                top_rank = top_ranks.get(top_key, 0)
-                top_ranks[top_key] = top_rank + 1
-                prepared.append((edge_index, edge, target_item, target_rank, top_rank))
+                prepared.append((edge_index, edge, target_item, target_rank))
 
             prepared_routes: list[tuple[int, dict[str, str], WorkflowEdgeGeometry]] = []
-            for edge_index, edge, target_item, target_rank, top_rank in prepared:
+            for branch_order, (edge_index, edge, target_item, target_rank) in enumerate(prepared):
                 target_bounds = target_item.sceneBoundingRect()
                 target_path = self._item_path(target_item)
-                duplicate_count = target_counts[edge["target"]]
-                offset_step = min(24.0, target_bounds.width() * 0.14)
-                target_offset = (target_rank - (duplicate_count - 1) / 2.0) * offset_step
-                target_point = shape_boundary_point(
+                edge_obstacles = [
+                    item.sceneBoundingRect()
+                    for identity, item in visible.items()
+                    if identity not in {switch_id, edge["target"]}
+                ]
+                geometry = switch_branch_geometry(
+                    split_point,
+                    source_bounds,
                     target_path,
                     target_bounds,
-                    QPointF(
-                        target_bounds.center().x() + target_offset,
-                        target_bounds.top() - target_bounds.height() * 2.0,
-                    ),
+                    edge_obstacles,
+                    target_rank=target_rank,
+                    target_count=target_counts[edge["target"]],
+                    branch_order=branch_order,
                 )
-                points: tuple[QPointF, ...]
-                if target_bounds.top() > source_bounds.bottom() + 48.0:
-                    approach_y = min(
-                        target_point.y() - 14.0,
-                        target_bounds.top() - 14.0 - top_rank * 14.0,
-                    )
-                    branch_y = approach_y - 18.0
-                    if branch_y <= source_bounds.bottom() + 18.0:
-                        branch_y = source_bounds.bottom() + 24.0 + top_rank * 14.0
-                        approach_y = branch_y + 18.0
-                    points = (
-                        QPointF(lane_x, branch_y),
-                        QPointF(lane_x, approach_y),
-                        QPointF(target_point.x(), approach_y),
-                        target_point,
-                    )
-                else:
-                    target_point = shape_port_point(target_path, target_bounds, "right")
-                    branch_y = source_bounds.bottom() + 28.0 + top_rank * 14.0
-                    points = (
-                        QPointF(lane_x, branch_y),
-                        QPointF(lane_x, target_point.y()),
-                        target_point,
-                    )
-                geometry = orthogonal_edge_geometry(points)
                 branch_routes[edge_index] = geometry
                 prepared_routes.append((edge_index, edge, geometry))
 
             if prepared_routes:
-                trunk_start = shape_port_point(source_path, source_bounds, "bottom")
-                trunk_end_y = max(route.points[0].y() for _index, _edge, route in prepared_routes)
                 stem = QPainterPath(trunk_start)
-                stem.lineTo(trunk_start.x(), trunk_start.y() + 22.0)
-                stem.lineTo(lane_x, trunk_start.y() + 22.0)
-                stem.lineTo(lane_x, trunk_end_y)
+                stem.lineTo(split_point)
                 stem_item = QGraphicsPathItem(stem)
                 stem_color = QApplication.palette().color(QPalette.ColorRole.Mid)
                 stem_item.setPen(QPen(stem_color, 1.8))
@@ -1351,16 +1316,12 @@ class WorkflowExecutionGraphWidget(QWidget):
                 stem_item.setToolTip(tr("Switch common output"))
                 stem_item.setZValue(-1.1)
                 self.graph_scene.addItem(stem_item)
-
-            for _edge_index, _edge, geometry in prepared_routes:
-                points = geometry.points
-                split = points[0]
                 split_item = QGraphicsEllipseItem(
-                    QRectF(split.x() - 4.0, split.y() - 4.0, 8.0, 8.0)
+                    QRectF(split_point.x() - 4.0, split_point.y() - 4.0, 8.0, 8.0)
                 )
                 split_item.setBrush(QBrush(QApplication.palette().color(QPalette.ColorRole.Mid)))
                 split_item.setPen(QPen(QApplication.palette().color(QPalette.ColorRole.Base), 1.0))
-                split_item.setData(0, f"@switch:{switch_id}:split")
+                split_item.setData(0, "switch_split")
                 split_item.setData(1, switch_id)
                 split_item.setToolTip(tr("Switch branch point"))
                 self.graph_scene.addItem(split_item)
@@ -1438,6 +1399,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                 6,
                 tuple((point.x(), point.y()) for point in geometry.points),
             )
+            edge_item.setData(7, edge_index)
             self.graph_scene.addItem(edge_item)
             self._edge_items.append(edge_item)
             arrow_item = QGraphicsPathItem(geometry.arrowhead)
