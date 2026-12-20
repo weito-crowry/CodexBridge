@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
-from PySide6.QtCore import QPoint, QPointF, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QPoint, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -21,9 +21,10 @@ from PySide6.QtWidgets import (
     QComboBox,
     QGraphicsEllipseItem,
     QGraphicsItem,
+    QGraphicsObject,
     QGraphicsPathItem,
-    QGraphicsRectItem,
     QGraphicsScene,
+    QGraphicsSceneMouseEvent,
     QGraphicsTextItem,
     QGraphicsView,
     QHBoxLayout,
@@ -54,6 +55,14 @@ from .workflow_definition_graph_model import (
     WorkflowGraphNode,
     WorkflowGraphProperty,
     parse_workflow_definition_graph,
+)
+from .workflow_graph_presentation import (
+    WORKFLOW_NODE_SHAPES,
+    WorkflowNodeShape,
+    default_node_shape,
+    node_content_rect,
+    node_shape_path,
+    shape_connection_points,
 )
 
 
@@ -147,6 +156,89 @@ class _DefinitionGraphView(QGraphicsView):
         super().mouseReleaseEvent(event)
 
 
+class _DefinitionGraphNodeItem(QGraphicsObject):
+    def __init__(
+        self,
+        pointer: str,
+        display_id: str,
+        label: str,
+        tooltip: str,
+        shape: str,
+        width: float,
+        height: float,
+        *,
+        expanded: bool | None = None,
+        toggle: Any = None,
+    ) -> None:
+        super().__init__()
+        self.pointer = pointer
+        self.display_id = display_id
+        self._shape = shape
+        self._width = width
+        self._height = height
+        self._toggle = toggle
+        self.setData(0, display_id)
+        self.setData(1, pointer)
+        self.setToolTip(tooltip)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
+        self._label = QGraphicsTextItem(self)
+        self._label.setDefaultTextColor(QColor("#172a3b"))
+        self._label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._toggle_rect = QRectF(width * 0.74, height * 0.42, 20.0, 20.0)
+        self._toggle_text: QGraphicsTextItem | None = None
+        if expanded is not None:
+            self._toggle_text = QGraphicsTextItem(self)
+            self._toggle_text.setPlainText("−" if expanded else "+")
+            self._toggle_text.setDefaultTextColor(QColor("#172a3b"))
+            self._toggle_text.setTextWidth(18.0)
+            self._toggle_text.setPos(width * 0.76, height * 0.4)
+            self._toggle_text.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.set_label(label)
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(0.0, 0.0, self._width, self._height)
+
+    def shape(self) -> QPainterPath:
+        return node_shape_path(self._shape, self._width, self._height)
+
+    def paint(self, painter: QPainter, _option: object, _widget: QWidget | None = None) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(QBrush(QColor("#edf4fb")))
+        outline = QColor("#356e9a") if self.isSelected() else QColor("#3f6484")
+        painter.setPen(QPen(outline, 2.0 if self.isSelected() else 1.4))
+        painter.drawPath(self.shape())
+
+    def set_shape(self, shape: str) -> None:
+        self.prepareGeometryChange()
+        self._shape = shape
+        self._layout_label()
+        self.update()
+
+    def set_label(self, label: str) -> None:
+        self._label.setPlainText(label)
+        cursor = QTextCursor(self._label.document())
+        cursor.select(QTextCursor.SelectionType.Document)
+        text_format = QTextCharFormat()
+        text_format.setForeground(QColor("#172a3b"))
+        cursor.mergeCharFormat(text_format)
+        self._layout_label()
+
+    def _layout_label(self) -> None:
+        rect = node_content_rect(self._shape, self._width, self._height)
+        if self._toggle is not None:
+            rect.setRight(min(rect.right(), self._width * 0.7))
+        self._label.setTextWidth(max(30.0, rect.width()))
+        text_height = self._label.boundingRect().height()
+        self._label.setPos(rect.left(), max(rect.top(), (self._height - text_height) / 2.0))
+
+    def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        if self._toggle is not None and self._toggle_rect.contains(event.pos()):
+            self._toggle(self.pointer)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
 class WorkflowDefinitionGraphWidget(QWidget):
     """Local YAML graph editor with source-preserving structural operations."""
 
@@ -170,6 +262,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._read_only = True
         self._stale = False
         self._selected_pointer: str | None = None
+        self._selected_display_id: str | None = None
         self._selected_property: WorkflowGraphProperty | None = None
         self._property_fragment_baseline: str | None = None
         self._terminal_message_baseline: tuple[str, str] | None = None
@@ -177,6 +270,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_property_row = -1
         self._selected_case_index: int | None = None
         self._restoring_selection = False
+        self._restoring_shape_selection = False
+        self._node_items: dict[str, QGraphicsItem] = {}
+        self._display_items: dict[str, _DefinitionGraphNodeItem] = {}
+        self._expanded_loop_pointers: set[str] = set()
+        self._shape_overrides: dict[str, WorkflowNodeShape] = {}
         self.edit_controls_panel: QWidget | None = None
 
         root = QVBoxLayout(self)
@@ -187,6 +285,23 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.scope_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.open_child_scope_button = QPushButton(tr("Open child scope"), self)
         self.open_child_scope_button.clicked.connect(self._open_selected_child_scope)
+        self.shape_preset_combo = QComboBox(self)
+        self.shape_preset_combo.setObjectName("workflowDefinitionShapePreset")
+        self.shape_preset_combo.addItem(tr("Automatic shape"), "")
+        shape_labels = {
+            "rectangle": tr("Rectangle"),
+            "rounded_rectangle": tr("Rounded rectangle"),
+            "diamond": tr("Diamond"),
+            "ellipse": tr("Ellipse"),
+            "hexagon": tr("Hexagon"),
+            "loop_start": tr("Loop start"),
+            "loop_end": tr("Loop end"),
+        }
+        for shape in WORKFLOW_NODE_SHAPES:
+            self.shape_preset_combo.addItem(shape_labels[shape], shape)
+        self.shape_preset_combo.currentIndexChanged.connect(self._shape_preset_changed)
+        self.reset_shape_button = QPushButton(tr("Reset shape"), self)
+        self.reset_shape_button.clicked.connect(self._reset_selected_shape)
         self.refresh_button = QPushButton(tr("Refresh graph"), self)
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
         self.node_details_toggle_button = QPushButton(tr("Show node details"), self)
@@ -198,6 +313,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
         toolbar.addWidget(self.scope_up_button)
         toolbar.addWidget(self.scope_label, 1)
         toolbar.addWidget(self.open_child_scope_button)
+        toolbar.addWidget(QLabel(tr("Node shape"), self))
+        toolbar.addWidget(self.shape_preset_combo)
+        toolbar.addWidget(self.reset_shape_button)
         toolbar.addWidget(self.refresh_button)
         toolbar.addWidget(self.node_details_toggle_button)
         root.addLayout(toolbar)
@@ -446,19 +564,26 @@ class WorkflowDefinitionGraphWidget(QWidget):
 
     @property
     def node_items(self) -> dict[str, QGraphicsItem]:
-        return {
-            item.data(0): item
-            for item in self.graph_scene.items()
-            if isinstance(item, QGraphicsItem) and isinstance(item.data(0), str)
-        }
+        return dict(self._node_items)
 
-    def _rebuild(self) -> None:
+    def _rebuild(
+        self,
+        *,
+        preserve_view: bool = False,
+        selected_pointer: str | None = None,
+    ) -> None:
+        transform = self.graph_view.transform()
+        horizontal = self.graph_view.horizontalScrollBar().value()
+        vertical = self.graph_view.verticalScrollBar().value()
         self.graph_scene.clear()
         self._scene_text_items.clear()
+        self._node_items.clear()
+        self._display_items.clear()
         self.property_list.clear()
         self.branch_list.clear()
         _set_plain_text_without_signal(self.property_editor, "")
         self._selected_pointer = None
+        self._selected_display_id = None
         self._selected_property = None
         self._terminal_message_baseline = None
         self._terminal_message_configured = False
@@ -488,145 +613,350 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.scope_up_button.setEnabled(scope.parent_pointer is not None)
         self.open_child_scope_button.setEnabled(False)
         node_map = {node.pointer: node for node in model.nodes}
-        items: dict[str, QGraphicsItem] = {}
-        width = 218.0
-        height = 76.0
-        x_gap = 42.0
-        y_gap = 26.0
-        columns = 2 if len(scope.node_pointers) > 8 else 1
-        for index, pointer in enumerate(scope.node_pointers):
-            node = node_map.get(pointer)
-            if node is None:
-                continue
-            column = index % columns
-            row = index // columns
-            rect = QGraphicsRectItem(0.0, 0.0, width, height)
-            rect.setBrush(QBrush(QColor("#edf4fb")))
-            rect.setPen(QPen(QColor("#3f6484"), 1.4))
-            rect.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
-            rect.setData(0, node.pointer)
-            rect.setToolTip(f"{node.operation} · {node.pointer}")
-            rect.setPos(column * (width + x_gap), row * (height + y_gap))
-            label = node.name
-            if node.loop_mode is not None:
-                label += f"  [{node.loop_mode}]"
-            if node.child_scope is not None:
-                child_count = len(model.scope(node.child_scope).node_pointers)
-                label += tr("\n{p0} child tasks", p0=child_count)
-            if node.call_target is not None:
-                label += f"\n{node.call_target}"
-            text = QGraphicsTextItem(rect)
-            text.setPlainText(label)
-            text.setTextWidth(width - 16)
-            node_text_color = QColor("#172a3b")
-            text.setDefaultTextColor(node_text_color)
-            cursor = QTextCursor(text.document())
-            cursor.select(QTextCursor.SelectionType.Document)
-            text_format = QTextCharFormat()
-            text_format.setForeground(node_text_color)
-            cursor.mergeCharFormat(text_format)
-            text.setPos(8, 7)
-            text.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-            self._scene_text_items.append(text)
-            items[node.pointer] = rect
-            self.graph_scene.addItem(rect)
+        scope_map = {item.pointer: item for item in model.scopes}
+        visible: dict[str, QGraphicsItem] = {}
+        loop_scopes: dict[str, str] = {}
+        loop_starts: dict[str, _DefinitionGraphNodeItem] = {}
+        loop_ends: dict[str, _DefinitionGraphNodeItem] = {}
+        hidden_scopes: set[str] = set()
+        loop_modes = {"for", "while", "repeat-until"}
 
-        if scope.node_pointers:
-            first_item = items.get(scope.node_pointers[0])
-            last_item = items.get(scope.node_pointers[-1])
-            if first_item is not None and last_item is not None:
-                entry_id = f"@scope:{scope.pointer}:entry"
-                exit_id = f"@scope:{scope.pointer}:exit"
-                marker_pen = QPen(QColor("#476c52"))
-                marker_brush = QBrush(QColor("#e5f3e9"))
-                entry_marker = QGraphicsEllipseItem(0.0, 0.0, 16.0, 16.0)
-                entry_marker.setPen(marker_pen)
-                entry_marker.setBrush(marker_brush)
-                entry_marker.setPos(
-                    first_item.sceneBoundingRect().left() - 34,
-                    first_item.sceneBoundingRect().center().y() - 8,
-                )
-                self.graph_scene.addItem(entry_marker)
-                exit_marker = QGraphicsEllipseItem(0.0, 0.0, 16.0, 16.0)
-                exit_marker.setPen(marker_pen)
-                exit_marker.setBrush(marker_brush)
-                if scope.pointer == "/do":
-                    exit_marker.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
-                    exit_marker.setData(0, exit_id)
-                rightmost = max(item.sceneBoundingRect().right() for item in items.values())
-                exit_marker.setPos(
-                    rightmost + 36,
-                    last_item.sceneBoundingRect().center().y() - 8,
-                )
-                self.graph_scene.addItem(exit_marker)
-                items[entry_id] = entry_marker
-                items[exit_id] = exit_marker
-                entry_label = self.graph_scene.addText(tr("Entry"))
-                self._scene_text_items.append(entry_label)
-                entry_label.setPos(entry_marker.x() - 4, entry_marker.y() - 19)
-                entry_label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-                exit_label = self.graph_scene.addText(tr("Exit"))
-                self._scene_text_items.append(exit_label)
-                exit_label.setPos(exit_marker.x() - 2, exit_marker.y() - 19)
-                exit_label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        def mode_for(node: WorkflowGraphNode) -> str | None:
+            if node.loop_mode in loop_modes:
+                return node.loop_mode
+            return node.operation if node.operation in loop_modes else None
 
+        def size_for(shape: str) -> tuple[float, float]:
+            return {
+                "diamond": (276.0, 104.0),
+                "ellipse": (240.0, 86.0),
+                "loop_start": (250.0, 88.0),
+                "loop_end": (250.0, 88.0),
+                "hexagon": (260.0, 88.0),
+            }.get(shape, (218.0, 76.0))
+
+        def create_item(
+            node: WorkflowGraphNode,
+            display_id: str,
+            label: str,
+            x: float,
+            y: float,
+            shape: str,
+            *,
+            main: bool,
+            expanded: bool | None = None,
+        ) -> _DefinitionGraphNodeItem:
+            shape = self._shape_overrides.get(display_id, shape)
+            width, height = size_for(shape)
+            item = _DefinitionGraphNodeItem(
+                node.pointer,
+                display_id,
+                label,
+                f"{node.operation} · {node.pointer}",
+                shape,
+                width,
+                height,
+                expanded=expanded,
+                toggle=self._toggle_loop if expanded is not None else None,
+            )
+            item.setPos(x, y)
+            self.graph_scene.addItem(item)
+            self._display_items[display_id] = item
+            visible[display_id] = item
+            if main:
+                self._node_items[node.pointer] = item
+                visible[node.pointer] = item
+            return item
+
+        def label_for(node: WorkflowGraphNode, *, ending: bool = False) -> str:
+            mode = mode_for(node)
+            child = scope_map.get(node.child_scope or "")
+            count = len(child.node_pointers) if child is not None else 0
+            if mode is None:
+                label = node.name
+                if child is not None:
+                    label += tr("\n{p0} child tasks", p0=count)
+                if node.call_target is not None:
+                    label += f"\n{node.call_target}"
+                return label
+            if ending:
+                detail = {
+                    "for": tr("For loop end"),
+                    "while": tr("While condition checked before body"),
+                    "repeat-until": tr("Exit when condition is true after body"),
+                }[mode]
+                return f"{node.name}\n{tr('{p0} loop end', p0=mode)}\n{detail}"
+            return f"{node.name}\n{tr('Loop · {p0}', p0=mode)} · {tr('{p0} child tasks', p0=count)}"
+
+        def add_scope(scope_pointer: str, x: float, row: int) -> tuple[int, QGraphicsItem | None]:
+            nested = scope_map.get(scope_pointer)
+            if nested is None:
+                return row, None
+            last: QGraphicsItem | None = None
+            for pointer in nested.node_pointers:
+                node = node_map.get(pointer)
+                if node is None:
+                    continue
+                mode = mode_for(node)
+                child = scope_map.get(node.child_scope or "")
+                if mode is not None and child is not None:
+                    loop_scopes[node.pointer] = child.pointer
+                    if node.pointer in self._expanded_loop_pointers:
+                        start_id = f"@loop:{node.pointer}:start"
+                        start = create_item(
+                            node,
+                            start_id,
+                            label_for(node),
+                            x,
+                            row * 114.0,
+                            default_node_shape(node.operation, loop_mode=mode),
+                            main=True,
+                            expanded=True,
+                        )
+                        loop_starts[node.pointer] = start
+                        row += 1
+                        row, _ = add_scope(child.pointer, x + 306.0, row)
+                        end_id = f"@loop:{node.pointer}:end"
+                        end_item = create_item(
+                            node,
+                            end_id,
+                            label_for(node, ending=True),
+                            x,
+                            row * 114.0,
+                            default_node_shape(node.operation, loop_mode=mode, loop_end=True),
+                            main=False,
+                        )
+                        loop_ends[node.pointer] = end_item
+                        row += 1
+                        last = end_item
+                        continue
+                    hidden_scopes.add(child.pointer)
+                    last = create_item(
+                        node,
+                        node.pointer,
+                        label_for(node),
+                        x,
+                        row * 114.0,
+                        default_node_shape(node.operation, loop_mode=mode),
+                        main=True,
+                        expanded=False,
+                    )
+                else:
+                    last = create_item(
+                        node,
+                        node.pointer,
+                        label_for(node),
+                        x,
+                        row * 114.0,
+                        default_node_shape(node.operation, loop_mode=node.loop_mode),
+                        main=True,
+                    )
+                row += 1
+            return row, last
+
+        expanded_root = any(
+            pointer in self._expanded_loop_pointers
+            and node_map.get(pointer) is not None
+            and node_map[pointer].child_scope in scope_map
+            for pointer in scope.node_pointers
+        )
+        if expanded_root:
+            _row, last_outer = add_scope(scope.pointer, 0.0, 0)
+            first_outer = next(
+                (self._node_items[p] for p in scope.node_pointers if p in self._node_items), None
+            )
+        else:
+            first_outer = last_outer = None
+            columns = 2 if len(scope.node_pointers) > 8 else 1
+            for index, pointer in enumerate(scope.node_pointers):
+                node = node_map.get(pointer)
+                if node is None:
+                    continue
+                mode = mode_for(node)
+                child = scope_map.get(node.child_scope or "")
+                expand_state: bool | None = None
+                if mode is not None and child is not None:
+                    loop_scopes[node.pointer] = child.pointer
+                    hidden_scopes.add(child.pointer)
+                    expand_state = False
+                item = create_item(
+                    node,
+                    node.pointer,
+                    label_for(node),
+                    (index % columns) * 302.0,
+                    (index // columns) * 110.0,
+                    default_node_shape(node.operation, loop_mode=node.loop_mode),
+                    main=True,
+                    expanded=expand_state,
+                )
+                first_outer = first_outer or item
+                last_outer = item
+
+        entry_id = f"@scope:{scope.pointer}:entry"
+        exit_id = f"@scope:{scope.pointer}:exit"
+        if first_outer is not None and last_outer is not None:
+            pen = QPen(QColor("#476c52"))
+            brush = QBrush(QColor("#e5f3e9"))
+            entry = QGraphicsEllipseItem(0.0, 0.0, 16.0, 16.0)
+            entry.setPen(pen)
+            entry.setBrush(brush)
+            entry.setPos(
+                first_outer.sceneBoundingRect().left() - 34.0,
+                first_outer.sceneBoundingRect().center().y() - 8.0,
+            )
+            self.graph_scene.addItem(entry)
+            visible[entry_id] = entry
+            exit_item = QGraphicsEllipseItem(0.0, 0.0, 16.0, 16.0)
+            exit_item.setPen(pen)
+            exit_item.setBrush(brush)
+            if scope.pointer == "/do":
+                exit_item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
+                exit_item.setData(0, exit_id)
+                exit_item.setData(1, exit_id)
+                self._node_items[exit_id] = exit_item
+            right = max(item.sceneBoundingRect().right() for item in self._node_items.values())
+            exit_item.setPos(right + 36.0, last_outer.sceneBoundingRect().center().y() - 8.0)
+            self.graph_scene.addItem(exit_item)
+            visible[exit_id] = exit_item
+            for title, marker in ((tr("Entry"), entry), (tr("Exit"), exit_item)):
+                label = self.graph_scene.addText(title)
+                self._scene_text_items.append(label)
+                label.setPos(marker.x() - 4.0, marker.y() - 19.0)
+                label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+
+        def hidden(endpoint: str) -> bool:
+            for hidden_scope in hidden_scopes:
+                if endpoint.startswith(f"@scope:{hidden_scope}:"):
+                    return True
+                node = node_map.get(endpoint)
+                if node is not None and (
+                    node.scope_pointer == hidden_scope
+                    or node.scope_pointer.startswith(hidden_scope + "/")
+                ):
+                    return True
+            return False
+
+        expanded_scopes = {
+            loop_scopes[pointer] for pointer in loop_starts if pointer in loop_scopes
+        }
         for edge in model.edges:
-            source_item = items.get(edge.source)
-            target_item = items.get(edge.target)
-            if source_item is None or target_item is None:
+            if hidden(edge.source) or hidden(edge.target):
                 continue
-            source_rect = source_item.sceneBoundingRect()
-            target_rect = target_item.sceneBoundingRect()
-            start = QPointF(source_rect.right(), source_rect.center().y())
-            end = QPointF(target_rect.left(), target_rect.center().y())
+            source_id, target_id = edge.source, edge.target
+            if edge.kind == "scope_entry" and any(
+                edge.source == f"@scope:{child}:entry" for child in expanded_scopes
+            ):
+                continue
+            if edge.kind == "loop_body" and edge.source in loop_starts:
+                child = scope_map[loop_scopes[edge.source]]
+                source_id = f"@loop:{edge.source}:start"
+                target_id = (
+                    child.node_pointers[0] if child.node_pointers else f"@loop:{edge.source}:end"
+                )
+            else:
+                for pointer, child_scope in loop_scopes.items():
+                    if pointer not in loop_ends:
+                        continue
+                    if edge.source == f"@scope:{child_scope}:exit":
+                        source_id = f"@loop:{pointer}:end"
+                        if edge.kind == "loop_repeat" and mode_for(node_map[pointer]) in {
+                            "for",
+                            "while",
+                        }:
+                            target_id = f"@loop:{pointer}:start"
+                    if edge.target == f"@scope:{child_scope}:exit":
+                        target_id = f"@loop:{pointer}:end"
+                    if edge.target == f"@scope:{child_scope}:entry":
+                        target_id = f"@loop:{pointer}:start"
+            if source_id not in visible or target_id not in visible:
+                continue
+            source_item, target_item = visible[source_id], visible[target_id]
+            source_bounds, target_bounds = (
+                source_item.sceneBoundingRect(),
+                target_item.sceneBoundingRect(),
+            )
+            source_path = (
+                source_item.shape()
+                if isinstance(source_item, _DefinitionGraphNodeItem)
+                else self._ellipse_path(source_bounds.width(), source_bounds.height())
+            )
+            target_path = (
+                target_item.shape()
+                if isinstance(target_item, _DefinitionGraphNodeItem)
+                else self._ellipse_path(target_bounds.width(), target_bounds.height())
+            )
+            start, end = shape_connection_points(
+                source_path, source_bounds, target_path, target_bounds
+            )
             path = QPainterPath(start)
-            if abs(start.y() - end.y()) > 1:
-                midpoint = (start.x() + end.x()) / 2
-                path.lineTo(midpoint, start.y())
-                path.lineTo(midpoint, end.y())
+            if abs(start.y() - end.y()) > 1.0:
+                middle = (start.x() + end.x()) / 2.0
+                path.lineTo(middle, start.y())
+                path.lineTo(middle, end.y())
             path.lineTo(end)
             edge_item = QGraphicsPathItem(path)
-            color = QColor("#7b8994") if edge.kind != "branch" else QColor("#996c20")
-            style = Qt.PenStyle.DashLine if "loop" in edge.kind else Qt.PenStyle.SolidLine
-            edge_item.setPen(QPen(color, 1.4, style))
-            edge_item.setZValue(-1)
+            edge_color = QColor("#7b8994") if edge.kind != "branch" else QColor("#996c20")
+            edge_style = Qt.PenStyle.DashLine if "loop" in edge.kind else Qt.PenStyle.SolidLine
+            edge_item.setPen(QPen(edge_color, 1.4, edge_style))
+            edge_item.setZValue(-1.0)
             self.graph_scene.addItem(edge_item)
             if edge.label:
-                label_item = self.graph_scene.addText(edge.label)
-                self._scene_text_items.append(label_item)
-                label_item.setDefaultTextColor(color)
-                label_item.setPos((start.x() + end.x()) / 2, (start.y() + end.y()) / 2 - 16)
-        if not items:
-            empty_label = self.graph_scene.addText(tr("This scope has no recognized tasks"))
-            self._scene_text_items.append(empty_label)
+                label = self.graph_scene.addText(edge.label)
+                self._scene_text_items.append(label)
+                label.setDefaultTextColor(edge_color)
+                label.setPos((start.x() + end.x()) / 2.0, (start.y() + end.y()) / 2.0 - 16.0)
+
+        if not visible:
+            label = self.graph_scene.addText(tr("This scope has no recognized tasks"))
+            self._scene_text_items.append(label)
         self.graph_scene.setSceneRect(
-            self.graph_scene.itemsBoundingRect().adjusted(-25, -25, 25, 25)
+            self.graph_scene.itemsBoundingRect().adjusted(-25.0, -25.0, 25.0, 25.0)
         )
-        self.graph_view.fit_graph()
+        if preserve_view:
+            self.graph_view.setTransform(transform)
+            self.graph_view._zoom = transform.m11()
+            self.graph_view._user_adjusted_view = True
+            self.graph_view.horizontalScrollBar().setValue(horizontal)
+            self.graph_view.verticalScrollBar().setValue(vertical)
+        else:
+            self.graph_view.fit_graph()
         self.branch_panel.setVisible(False)
+        self._sync_shape_controls()
         self._update_property_controls()
+        if selected_pointer is not None:
+            self.select_node(selected_pointer)
+
+    @staticmethod
+    def _ellipse_path(width: float, height: float) -> QPainterPath:
+        path = QPainterPath()
+        path.addEllipse(QRectF(0.0, 0.0, width, height))
+        return path
 
     def _selection_changed(self) -> None:
         if self._restoring_selection:
             return
-        selected = next(
-            (
-                item.data(0)
-                for item in self.graph_scene.selectedItems()
-                if isinstance(item.data(0), str)
-            ),
-            None,
-        )
-        if self.has_unapplied_property_fragment and selected != self._selected_pointer:
+        selected_item = next(iter(self.graph_scene.selectedItems()), None)
+        display_id = selected_item.data(0) if selected_item is not None else None
+        selected = selected_item.data(1) if selected_item is not None else None
+        if not isinstance(display_id, str):
+            display_id = None
+        if not isinstance(selected, str):
+            selected = display_id
+        if self.has_unapplied_property_fragment and (
+            selected != self._selected_pointer or display_id != self._selected_display_id
+        ):
             self._restoring_selection = True
             self.graph_scene.clearSelection()
-            prior = self.node_items.get(self._selected_pointer or "")
+            prior = self._display_items.get(self._selected_display_id or "") or self.node_items.get(
+                self._selected_pointer or ""
+            )
             if prior is not None:
                 prior.setSelected(True)
             self._restoring_selection = False
             self.status_label.setText(tr("Apply or discard the property fragment first"))
             return
         self._selected_pointer = selected
+        self._selected_display_id = display_id
         self._selected_property = None
         self._property_fragment_baseline = None
         self._terminal_message_baseline = None
@@ -638,6 +968,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.node_identity_label.setText(tr("Select a node"))
             self.open_child_scope_button.setEnabled(False)
             self._show_terminal_message_editor(False)
+            self._sync_shape_controls()
             self._update_property_controls()
             return
         if selected == "@scope:/do:exit" and self.current_scope_pointer == "/do":
@@ -659,6 +990,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     )
                 )
                 self._terminal_message_baseline = ("", "{}\n")
+            self._sync_shape_controls()
             self._update_property_controls()
             return
         self._show_terminal_message_editor(False)
@@ -681,7 +1013,70 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.property_list.setCurrentRow(0)
         self._refresh_switch_cases(node.pointer)
         self._refresh_continuation(node.pointer)
+        self._sync_shape_controls()
         self._update_property_controls()
+
+    def _toggle_loop(self, pointer: str) -> None:
+        if self.has_unapplied_property_fragment:
+            self.status_label.setText(tr("Apply or discard the property fragment first"))
+            return
+        if pointer in self._expanded_loop_pointers:
+            self._expanded_loop_pointers.remove(pointer)
+        else:
+            self._expanded_loop_pointers.add(pointer)
+        self._rebuild(preserve_view=True, selected_pointer=pointer)
+
+    def _select_display_item(self, display_id: str) -> None:
+        item = self._display_items.get(display_id)
+        if item is None:
+            return
+        self.graph_scene.clearSelection()
+        item.setSelected(True)
+        self.graph_scene.setFocus()
+
+    def _shape_preset_changed(self, index: int) -> None:
+        display_id = self._selected_display_id
+        item = self._display_items.get(display_id or "")
+        if self.has_unapplied_property_fragment:
+            self.status_label.setText(tr("Apply or discard the property fragment first"))
+            self._sync_shape_controls()
+            return
+        if item is None or self._read_only or self._stale:
+            return
+        value = self.shape_preset_combo.itemData(index)
+        if isinstance(value, str) and value in WORKFLOW_NODE_SHAPES:
+            self._shape_overrides[display_id or ""] = value
+        else:
+            self._shape_overrides.pop(display_id or "", None)
+        selected_display_id = display_id or ""
+        self._rebuild(preserve_view=True)
+        self._select_display_item(selected_display_id)
+
+    def _reset_selected_shape(self) -> None:
+        display_id = self._selected_display_id
+        if display_id is None or self.has_unapplied_property_fragment:
+            return
+        self._shape_overrides.pop(display_id, None)
+        self._rebuild(preserve_view=True)
+        self._select_display_item(display_id)
+
+    def _sync_shape_controls(self) -> None:
+        display_id = self._selected_display_id
+        item = self._display_items.get(display_id or "")
+        editable = (
+            item is not None
+            and not self._read_only
+            and not self._stale
+            and not self.has_unapplied_property_fragment
+        )
+        blocker = QSignalBlocker(self.shape_preset_combo)
+        override = self._shape_overrides.get(display_id or "")
+        self.shape_preset_combo.setCurrentIndex(
+            self.shape_preset_combo.findData(override if override is not None else "")
+        )
+        del blocker
+        self.shape_preset_combo.setEnabled(bool(editable))
+        self.reset_shape_button.setEnabled(bool(editable and override is not None))
 
     def _property_selection_changed(
         self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
@@ -1349,3 +1744,4 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 and not self._terminal_message_dirty
             )
         )
+        self._sync_shape_controls()
