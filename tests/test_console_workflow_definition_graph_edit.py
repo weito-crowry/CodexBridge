@@ -578,6 +578,11 @@ def test_expanded_definition_loop_edges_attach_to_the_matching_loop_outlines() -
             single_while,
         ),
         (
+            ("loop_exit", f"@scope:{empty_for}/do:exit", single_while, "continue"),
+            loop_end(empty_for),
+            single_while,
+        ),
+        (
             ("loop_body", single_while, f"@scope:{single_while}/do:entry", ""),
             loop_start(single_while),
             only,
