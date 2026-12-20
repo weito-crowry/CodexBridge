@@ -5167,13 +5167,7 @@ def _d6_root_worker_observation(
     ):
         return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
     worker_live = _is_live_worker_status(worker_status, row.run_id)
-    worker_stopped = bool(
-        worker_status is not None
-        and worker_status.state in {"completed", "failed", "stopped"}
-        and type(worker_status.pid) is int
-        and worker_status.pid > 0
-        and type(worker_status.returncode) is int
-    )
+    worker_stopped = _d6_worker_status_proves_stopped(worker_status)
     if worker_status is not None and not worker_live and not worker_stopped:
         return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
     candidates: list[tuple[int, dict[str, Any]]] = []
@@ -5194,15 +5188,18 @@ def _d6_root_worker_observation(
                 or value.get("run_dir") != str(run_dir)
                 or value.get("workflow_id") != row.workflow_id
                 or type(value.get("pid")) is not int
+                or value["pid"] <= 0
                 or type(value.get("parent_pid")) is not int
+                or value["parent_pid"] <= 0
+                or value["pid"] == value["parent_pid"]
                 or type(value.get("creation_time_100ns")) is not int
+                or value["creation_time_100ns"] <= 0
                 or type(value.get("image_path")) is not str
+                or not value["image_path"].strip()
             ):
                 return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
             candidates.append((path.stat().st_mtime_ns, value))
         if not candidates:
-            if worker_stopped:
-                return D6RootWorkerObservationV1(ownership_verified=True, alive=False)
             return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
         _, latest = max(candidates, key=lambda item: item[0])
         if worker_status is not None and latest["parent_pid"] != worker_status.pid:
@@ -5210,16 +5207,21 @@ def _d6_root_worker_observation(
         from .process_identity import get_process_identity
 
         actual = get_process_identity(latest["pid"])
-        if actual is None:
+        if (
+            actual is not None
+            and actual.get("creation_time_100ns") != latest["creation_time_100ns"]
+        ):
             return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
-        if actual.get("creation_time_100ns") != latest["creation_time_100ns"]:
-            if worker_live:
+        if actual is None or actual.get("active") is False:
+            if worker_status is None:
+                worker_status = _d6_persisted_worker_exit_status(run_dir, row, latest)
+                worker_stopped = _d6_worker_status_proves_stopped(worker_status)
+            if worker_status is not None and latest["parent_pid"] != worker_status.pid:
                 return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
-            return D6RootWorkerObservationV1(ownership_verified=True, alive=False)
-        if actual.get("active") is False:
-            if worker_live:
-                return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
-            return D6RootWorkerObservationV1(ownership_verified=True, alive=False)
+            return D6RootWorkerObservationV1(
+                ownership_verified=worker_stopped,
+                alive=False if worker_stopped else None,
+            )
         actual_image_path = actual.get("image_path")
         if actual.get("active") is not True or actual.get("parent_pid") != latest["parent_pid"]:
             return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
@@ -5230,6 +5232,97 @@ def _d6_root_worker_observation(
         return D6RootWorkerObservationV1(ownership_verified=True, alive=True)
     except Exception:
         return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+
+
+def _d6_worker_status_proves_stopped(status: WorkflowWorkerStatus | None) -> bool:
+    if (
+        status is None
+        or status.state not in {"completed", "failed", "stopped"}
+        or type(status.pid) is not int
+        or status.pid <= 0
+        or type(status.returncode) is not int
+    ):
+        return False
+    if status.state == "completed":
+        return status.returncode == 0
+    if status.state == "failed":
+        return status.returncode != 0
+    return True
+
+
+def _d6_persisted_worker_exit_status(
+    run_dir: Path,
+    row: _RequestRow,
+    identity: Mapping[str, Any],
+) -> WorkflowWorkerStatus | None:
+    """Recover one exact terminal manager observation from the durable lifecycle log."""
+    try:
+        events = read_lifecycle_events(
+            run_dir,
+            source="bridge",
+            expected_run_id=row.run_id,
+        )
+    except Exception:
+        return None
+    if not events:
+        return None
+
+    mode = identity.get("mode")
+    parent_pid = identity.get("parent_pid")
+    if mode not in {"start", "recover"} or type(parent_pid) is not int or parent_pid <= 0:
+        return None
+
+    matching: list[WorkflowWorkerStatus] = []
+    for exit_index, exited in enumerate(events):
+        launch_id = exited.get("launch_id")
+        returncode = exited.get("returncode")
+        state = exited.get("state")
+        if (
+            exited.get("event") != "worker_exited"
+            or exited.get("workflow_id") != row.workflow_id
+            or exited.get("mode") != mode
+            or exited.get("pid") != parent_pid
+            or type(launch_id) is not str
+            or not launch_id
+            or state not in {"completed", "failed", "stopped"}
+            or type(returncode) is not int
+            or (state == "completed" and returncode != 0)
+            or (state == "failed" and returncode == 0)
+        ):
+            continue
+        requested_indexes = [
+            index
+            for index, event in enumerate(events[:exit_index])
+            if event.get("event") == "worker_launch_requested"
+            and event.get("workflow_id") == row.workflow_id
+            and event.get("mode") == mode
+            and event.get("launch_id") == launch_id
+        ]
+        spawned_indexes = [
+            index
+            for index, event in enumerate(events[:exit_index])
+            if event.get("event") == "worker_spawn_succeeded"
+            and event.get("workflow_id") == row.workflow_id
+            and event.get("mode") == mode
+            and event.get("launch_id") == launch_id
+            and event.get("pid") == parent_pid
+        ]
+        if (
+            len(requested_indexes) == 1
+            and len(spawned_indexes) == 1
+            and requested_indexes[0] < spawned_indexes[0] < exit_index
+        ):
+            matching.append(
+                WorkflowWorkerStatus(
+                    run_id=row.run_id,
+                    state=state,
+                    pid=parent_pid,
+                    returncode=returncode,
+                    workflow_id=row.workflow_id,
+                    launch_id=launch_id,
+                )
+            )
+    return matching[0] if len(matching) == 1 else None
 
 
 def _two_job_task_identities(definition: Any) -> tuple[str, str]:
