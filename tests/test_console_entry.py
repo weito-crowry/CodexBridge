@@ -155,6 +155,69 @@ def test_entrypoint_constructs_and_runs_gui_after_configuration(monkeypatch) -> 
     assert calls[9:] == ["exec", "sigint", ("signal", signal.SIGINT, previous_sigint)]
 
 
+def test_restart_entry_waits_for_old_console_before_loading_settings(monkeypatch) -> None:
+    from codex_bridge.console.console_restart import (
+        CONSOLE_RESTART_HANDOFF_ENV,
+        ConsoleRestartHandoff,
+    )
+
+    entry = importlib.import_module("codex_bridge.console_entry")
+    calls: list[object] = []
+    settings = FakeSettings({"console/ui_version": "v2"})
+    handoff = ConsoleRestartHandoff(
+        parent_pid=123,
+        parent_creation_time_100ns=456,
+        managed_launch=False,
+        control_token=None,
+        detached_pid=None,
+        detached_process_creation_time_100ns=None,
+        managed_bridge_identity=None,
+        managed_bridge_runtime_config=None,
+        launch_generation=0,
+        tunnel=None,
+    )
+    monkeypatch.setenv(CONSOLE_RESTART_HANDOFF_ENV, handoff.to_environment_value())
+    monkeypatch.setattr(
+        entry,
+        "wait_for_restart_parent_exit",
+        lambda value: calls.append(("wait", value)),
+    )
+
+    def load_settings() -> FakeSettings:
+        calls.append("settings")
+        return settings
+
+    class FakeApplication:
+        def __init__(self, _config, **kwargs) -> None:
+            calls.append(("application", kwargs.get("restart_handoff")))
+
+        def run(self) -> int:
+            calls.append("run")
+            return 0
+
+    monkeypatch.setattr(entry, "_load_ui_settings", load_settings)
+    monkeypatch.setattr(
+        entry,
+        "_load_gui",
+        lambda _version="v1": calls.append("gui") or (object, object),
+    )
+    monkeypatch.setattr(entry, "_load_application_icon", lambda: "icon")
+    monkeypatch.setattr(entry, "_load_api_client_factory", lambda: lambda *_args: object())
+    monkeypatch.setattr(entry, "_load_runtime_controller_factory", lambda: object, raising=False)
+    monkeypatch.setattr(entry, "_set_windows_app_user_model_id", lambda: None)
+    monkeypatch.setattr(entry, "ConsoleApplication", FakeApplication)
+    monkeypatch.setattr(signal, "getsignal", lambda _signal: None)
+    monkeypatch.setattr(signal, "signal", lambda *_args: None)
+
+    assert entry.main([]) == 0
+
+    assert calls[0] == ("wait", handoff)
+    wait_index = next(index for index, value in enumerate(calls) if isinstance(value, tuple))
+    assert wait_index < calls.index("settings") < calls.index("gui")
+    assert ("application", handoff) in calls
+    assert calls[-1] == "run"
+
+
 def test_internal_runtime_dispatches_before_gui_and_uses_bridge_main(monkeypatch) -> None:
     entry = importlib.import_module("codex_bridge.console_entry")
     bridge_main = importlib.import_module("codex_bridge.__main__")

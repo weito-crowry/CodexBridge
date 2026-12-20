@@ -205,6 +205,7 @@ def _controller(
     tray_available: bool = True,
     icon_null: bool = False,
     tray: FakeTray | None = None,
+    restart_console=None,
 ) -> tuple[FakeWindow, TrayController, FakeTray, list[object]]:
     _application()
     fake_tray = tray if tray is not None else FakeTray()
@@ -237,6 +238,7 @@ def _controller(
             ("Restart Tunnel", window._restart_tunnel),
         ),
         message_clicked=lambda: None,
+        restart_console=restart_console,
     )
     controller = TrayController(ports)
     window.controller = controller
@@ -371,6 +373,36 @@ def test_build_preserves_menu_callbacks_icon_tooltip_and_activation_behavior() -
         "_stop_tunnel",
         "_restart_tunnel",
         "_begin_exit",
+    ]
+
+
+def test_tray_restart_console_action_uses_the_shared_restart_callback() -> None:
+    calls: list[bool] = []
+    window, controller, _tray, _factory_calls = _controller(
+        restart_console=lambda: calls.append(True)
+    )
+
+    controller.build()
+    action = window._tray_actions["Restart Console"]
+    action.trigger()
+
+    assert action.text() == "Restart Console"
+    assert calls == [True]
+    assert ["|" if item.isSeparator() else item.text() for item in window.tray_menu.actions()] == [
+        "Show Console",
+        "Hide Console",
+        "|",
+        "Restart Console",
+        "|",
+        "Start Bridge",
+        "Stop Bridge",
+        "Restart Bridge",
+        "|",
+        "Start Tunnel",
+        "Stop Tunnel",
+        "Restart Tunnel",
+        "|",
+        "Exit",
     ]
 
 

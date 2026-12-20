@@ -131,6 +131,7 @@ def build_v2_tray(
             before_hide=window._hide_auxiliary_windows_for_tray,
             keep_visible_on_cancelled_exit=True,
             message_clicked=window._handle_notification_message_clicked,
+            restart_console=window._runtime_controller.request_console_restart,
         )
     )
     window._tray_controller.build()
@@ -189,6 +190,7 @@ def bind_v2_runtime_exit(window: MainWindow) -> None:
             reset_history_requests=window._reset_selected_requests_for_exit,
             cleanup_view_resources=window._cleanup_view_resources,
             show_restart_failure=window._show_restart_failure,
+            show_console_restart_failure=window._show_console_restart_failure,
             quit_application=window._quit_application,
             prepare_exit=window._workflow_feature.confirm_exit,
         )

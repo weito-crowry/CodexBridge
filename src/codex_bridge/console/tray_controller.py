@@ -46,6 +46,7 @@ class TrayControllerPorts:
     begin_exit: Callable[[], None]
     action_callbacks: tuple[tuple[str, Callable[..., None]], ...]
     message_clicked: Callable[[], None]
+    restart_console: Callable[[], None] | None = None
     before_hide: Callable[[], None] | None = None
     keep_visible_on_cancelled_exit: bool = False
 
@@ -78,13 +79,22 @@ class TrayController:
 
         menu = QMenu(self._ports.parent)
         self._state.tray_menu = menu
-        action_callbacks: tuple[tuple[str, Callable[..., None]], ...] = (
+        for label, callback in (
             ("Show Console", self.show_console),
             ("Hide Console", self.hide_console),
-            *self._ports.action_callbacks,
-        )
-        for index, (label, callback) in enumerate(action_callbacks):
-            if index == 2 or index == 5:
+        ):
+            action = QAction(tr(label), self._ports.parent)
+            action.triggered.connect(callback)
+            menu.addAction(action)
+            self._state.actions[label] = action
+        if self._ports.restart_console is not None:
+            menu.addSeparator()
+            action = QAction(tr("Restart Console"), self._ports.parent)
+            action.triggered.connect(self._ports.restart_console)
+            menu.addAction(action)
+            self._state.actions["Restart Console"] = action
+        for label, callback in self._ports.action_callbacks:
+            if label in {"Start Bridge", "Start Tunnel"}:
                 menu.addSeparator()
             action = QAction(tr(label), self._ports.parent)
             action.triggered.connect(callback)

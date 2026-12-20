@@ -1496,6 +1496,13 @@ class MainWindow(QMainWindow):
             tr("Console could not restart. Launch it again to apply the validated settings."),
         )
 
+    def _show_console_restart_failure(self) -> None:
+        QMessageBox.warning(
+            self,
+            tr("Restart Console"),
+            tr("Console could not restart. The current Console is still running."),
+        )
+
     def _quit_qapplication(self) -> None:
         application = QApplication.instance()
         if isinstance(application, QApplication):

@@ -46,6 +46,7 @@ def bind_v1_tray_and_runtime_view(window: MainWindow) -> None:
                 ("Restart Tunnel", window._restart_tunnel),
             ),
             message_clicked=window._on_tray_message_clicked,
+            restart_console=window._runtime_controller.request_console_restart,
         )
     )
     window._build_tray()
@@ -88,6 +89,7 @@ def bind_v1_tray_and_runtime_view(window: MainWindow) -> None:
             reset_history_requests=window._history_requests.reset,
             cleanup_view_resources=window._cleanup_view_resources,
             show_restart_failure=window._show_restart_failure,
+            show_console_restart_failure=window._show_console_restart_failure,
             quit_application=window._quit_application,
         )
     )
