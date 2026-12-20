@@ -487,6 +487,18 @@ def test_v2_workflow_status_projection_uses_locale_and_theme(
     assert expected_label in status_label.toolTip()
 
 
+def test_v2_startup_reads_language_before_constructing_first_view(v2_shell_factory) -> None:
+    from codex_bridge.console.i18n import language
+
+    settings = FakeSettings()
+    settings.values["language"] = "ja-JP"
+    window, _client, _runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
+
+    assert language() == "ja-JP"
+    assert window.thread_button.text() == "スレッド"
+    assert window._shell.header.settings_button.text() == "設定"
+
+
 @pytest.fixture
 def v2_shell_factory():
     application = _application()

@@ -735,3 +735,42 @@ def test_v2_factory_failure_is_reported_without_constructing_v1() -> None:
     assert calls[0] == ("resolve", "v2")
     assert not any(call == "v1-resolved" for call in calls)
     assert calls[1][0] == "error"
+
+
+def test_console_application_initializes_language_before_runtime_and_view() -> None:
+    from codex_bridge.console.common.application import ConsoleApplication
+    from codex_bridge.console.config import ConsoleConfig
+    from codex_bridge.console.i18n import language, tr
+
+    settings = FakeSettings({"language": "ja-JP"})
+    calls: list[object] = []
+
+    class FakeApplication:
+        def __init__(self, _args) -> None: ...
+
+        def setStyle(self, _style: str) -> None: ...
+
+        def setWindowIcon(self, _icon: object) -> None: ...
+
+    class Runtime:
+        def __init__(self, _config, _client, *, parent) -> None:
+            calls.append(("runtime", language()))
+
+    class Window:
+        def __init__(self, _config, *, runtime_controller, **_kwargs) -> None:
+            self._runtime_controller = runtime_controller
+            calls.append(("view", tr("Settings")))
+
+        def show(self) -> None: ...
+
+    ConsoleApplication(
+        ConsoleConfig.from_sources(),
+        application_factory=FakeApplication,
+        main_window_factory=Window,
+        api_client_factory=lambda *_args: object(),
+        icon_factory=object,
+        runtime_controller_factory=Runtime,
+        appearance_settings=settings,
+    )
+
+    assert calls == [("runtime", "ja-JP"), ("view", "設定")]

@@ -1,3 +1,7 @@
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,12 +28,207 @@ def test_language_persistence_is_restart_only(tmp_path: Path):
     assert language() == "ja-JP"
     assert not settings.contains("language")
     assert tr("Settings") == "設定"
-    save_language(settings, "en")
+    assert save_language(settings, "en")
     assert language() == "ja-JP"
     restored = QSettings(str(tmp_path / "console.ini"), QSettings.Format.IniFormat)
     initialize_language(restored, system_locale="ja_JP")
     assert language() == "en"
     assert tr("Settings") == "Settings"
+
+
+def test_first_start_keeps_system_selected_until_the_user_saves_a_choice(tmp_path: Path):
+    from PySide6.QtWidgets import QMenu
+
+    from codex_bridge.console.i18n import initialize_language, install_language_menu, language
+    from tests.console_main_window_test_support import _application
+
+    _application()
+    settings = QSettings(str(tmp_path / "console.ini"), QSettings.Format.IniFormat)
+    initialize_language(settings, system_locale="ja_JP")
+    menu = QMenu()
+    install_language_menu(menu, settings)
+    language_menu = menu.actions()[0].menu()
+
+    assert language_menu is not None
+    assert language() == "ja-JP"
+    assert not settings.contains("language")
+    system_action = next(action for action in language_menu.actions() if action.data() == "system")
+    assert system_action.isChecked()
+
+
+def test_windows_bundle_layout_resolves_the_japanese_catalog(tmp_path: Path):
+    import importlib.util
+    import shutil
+
+    from codex_bridge.console import i18n
+
+    bundled_console = tmp_path / "_MEI-test" / "codex_bridge" / "console"
+    bundled_locales = bundled_console / "locales"
+    bundled_locales.mkdir(parents=True)
+    shutil.copy2(i18n.__file__, bundled_console / "i18n.py")
+    shutil.copy2(i18n._CATALOG_PATH, bundled_locales / "ja-JP.json")
+    spec = importlib.util.spec_from_file_location(
+        "packaged_console_i18n", bundled_console / "i18n.py"
+    )
+    assert spec is not None and spec.loader is not None
+    packaged_i18n = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packaged_i18n)
+
+    assert packaged_i18n._CATALOG_PATH == bundled_locales / "ja-JP.json"
+    assert packaged_i18n._CATALOG["Settings"] == "設定"
+
+
+@pytest.mark.parametrize(
+    ("selected", "expected_language", "expected_label", "expected_locale"),
+    [("ja-JP", "ja-JP", "設定", "ja_JP"), ("en", "en", "Settings", "en_US")],
+)
+def test_saved_language_is_loaded_before_console_view_in_fresh_processes(
+    tmp_path: Path,
+    selected: str,
+    expected_language: str,
+    expected_label: str,
+    expected_locale: str,
+):
+    settings_path = tmp_path / "console.ini"
+    settings = QSettings(str(settings_path), QSettings.Format.IniFormat)
+
+    from codex_bridge.console.i18n import save_language
+
+    assert save_language(settings, selected)
+    source = r"""
+import json
+import sys
+from PySide6.QtCore import QSettings, QLocale
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication
+from codex_bridge.console.common.application import ConsoleApplication
+from codex_bridge.console.config import ConsoleConfig
+from codex_bridge.console.i18n import language, tr
+
+settings = QSettings(sys.argv[1], QSettings.Format.IniFormat)
+observed = {}
+
+class Runtime:
+    def __init__(self, _config, _client, *, parent):
+        observed["runtime_language"] = language()
+
+class Window:
+    def __init__(self, _config, *, runtime_controller, **_kwargs):
+        self._runtime_controller = runtime_controller
+        observed["view_language"] = language()
+        observed["first_label"] = tr("Settings")
+
+    def show(self):
+        return None
+
+ConsoleApplication(
+    ConsoleConfig.from_sources(),
+    application_factory=QApplication,
+    main_window_factory=Window,
+    api_client_factory=lambda _url, _parent: object(),
+    icon_factory=QIcon,
+    runtime_controller_factory=Runtime,
+    appearance_settings=settings,
+)
+observed["qt_locale"] = QLocale().name()
+observed["stored_language"] = settings.value("language", "system")
+print(json.dumps(observed, ensure_ascii=False))
+"""
+    environment = dict(os.environ)
+    environment["QT_QPA_PLATFORM"] = "offscreen"
+    source_root = str(Path(__file__).parents[1] / "src")
+    environment["PYTHONPATH"] = os.pathsep.join(
+        part for part in (source_root, environment.get("PYTHONPATH", "")) if part
+    )
+    for _restart in range(2):
+        result = subprocess.run(
+            [sys.executable, "-c", source, str(settings_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=Path(__file__).parents[1],
+            env=environment,
+        )
+        observed = json.loads(result.stdout.splitlines()[-1])
+        assert observed == {
+            "runtime_language": expected_language,
+            "view_language": expected_language,
+            "first_label": expected_label,
+            "qt_locale": expected_locale,
+            "stored_language": selected,
+        }
+
+
+def test_language_save_failure_restores_the_stored_choice_and_menu(caplog):
+    from PySide6.QtWidgets import QMenu
+
+    from codex_bridge.console.i18n import initialize_language, install_language_menu
+    from tests.console_main_window_test_support import _application
+
+    class FailedSettings:
+        def __init__(self) -> None:
+            self.values: dict[str, object] = {"language": "ja-JP"}
+
+        def value(self, key: str, default: object = None) -> object:
+            return self.values.get(key, default)
+
+        def setValue(self, key: str, value: object) -> None:
+            self.values[key] = value
+
+        def remove(self, key: str) -> None:
+            self.values.pop(key, None)
+
+        def sync(self) -> None:
+            return None
+
+        def status(self) -> QSettings.Status:
+            return QSettings.Status.AccessError
+
+    _application()
+    settings = FailedSettings()
+    initialize_language(settings, system_locale="en_US")
+    menu = QMenu()
+    install_language_menu(menu, settings)
+    language_menu = menu.actions()[0].menu()
+    assert language_menu is not None
+
+    english = next(action for action in language_menu.actions() if action.data() == "en")
+    english.trigger()
+
+    japanese = next(action for action in language_menu.actions() if action.data() == "ja-JP")
+    assert settings.value("language") == "ja-JP"
+    assert japanese.isChecked()
+    assert not english.isChecked()
+    assert "Failed to save Console language selection" in caplog.text
+
+
+def test_language_save_rejects_a_success_status_without_a_matching_readback(caplog):
+    from codex_bridge.console.i18n import save_language
+
+    class NonPersistingSettings:
+        def __init__(self) -> None:
+            self.values: dict[str, object] = {"language": "en"}
+
+        def value(self, key: str, default: object = None) -> object:
+            return self.values.get(key, default)
+
+        def setValue(self, _key: str, _value: object) -> None:
+            return None
+
+        def remove(self, key: str) -> None:
+            self.values.pop(key, None)
+
+        def sync(self) -> None:
+            return None
+
+        def status(self) -> QSettings.Status:
+            return QSettings.Status.NoError
+
+    settings = NonPersistingSettings()
+
+    assert not save_language(settings, "ja-JP")
+    assert settings.value("language") == "en"
+    assert "QSettings readback mismatch" in caplog.text
 
 
 def test_translation_interpolates_data_after_lookup(tmp_path: Path):
@@ -48,7 +247,7 @@ def test_translation_interpolates_data_after_lookup(tmp_path: Path):
 def test_major_qt_surfaces_and_raw_data(tmp_path: Path, selected: str, theme: str):
     from PySide6.QtWidgets import QApplication, QMessageBox
 
-    from codex_bridge.console.i18n import initialize_language, tr
+    from codex_bridge.console.i18n import tr
     from codex_bridge.console.main_window import MainWindow
     from codex_bridge.console.notification_controller import NotificationSettingsDialog
     from codex_bridge.console.usage_history_window import UsageHistoryWindow
@@ -65,7 +264,6 @@ def test_major_qt_surfaces_and_raw_data(tmp_path: Path, selected: str, theme: st
     settings = QSettings(str(tmp_path / "console.ini"), QSettings.Format.IniFormat)
     settings.setValue("language", selected)
     settings.setValue("appearance/mode", theme)
-    initialize_language(settings)
     window = MainWindow(
         _config(),
         api_client=FakeClient(),
