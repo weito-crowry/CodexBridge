@@ -1372,6 +1372,16 @@ async def test_workflow_child_metadata_uses_exact_thread_turn_and_flows_to_statu
                         ),
                     ),
                 ),
+                SimpleNamespace(
+                    workflow_id="workflow-three",
+                    run_id="run-three",
+                    status="needs_reconciliation",
+                    created_at="2026-12-03T00:00:00.000Z",
+                    updated_at="2026-12-19T00:00:00.000Z",
+                    business_status=None,
+                    jobs=(),
+                    _execution_occupied=False,
+                ),
             ]
 
     bridge = ChildBridge()
@@ -1394,6 +1404,10 @@ async def test_workflow_child_metadata_uses_exact_thread_turn_and_flows_to_statu
     assert "task_kind" not in ordinary
     assert "task_kind" not in unknown
     assert running["next_cursor"] is None
+    assert all(
+        row.get("current_execution", {}).get("workflow_id") != "workflow-three"
+        for row in running["threads"]
+    )
 
     normal = await router.codex_threads(limit=20, cursor="next-page")
     normal_child = next(row for row in normal["threads"] if row["id"] == "shared-thread")

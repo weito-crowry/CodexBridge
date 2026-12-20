@@ -68,12 +68,44 @@ from .workflow_diagnostics import (
     workflow_diagnostic_sink,
 )
 
+_D6_NATIVE_REASON_CODES = frozenset({"strict_operation_failed"})
+
 
 class D6NativeExecutionError(RuntimeError):
     """Value-free failure for the private D6 native child runtime."""
 
-    def __init__(self) -> None:
+    def __init__(self, reason_code: str | None = None) -> None:
+        if reason_code is not None and (
+            type(reason_code) is not str or reason_code not in _D6_NATIVE_REASON_CODES
+        ):
+            raise ValueError("D6 native execution reason code is invalid")
+        self.reason_code = reason_code
+        # DBOS portable error serialization preserves `code` while omitting arbitrary attrs.
+        self.code = reason_code
         super().__init__("D6 native child execution is invalid or unavailable")
+
+
+def d6_native_execution_reason(error: BaseException) -> str | None:
+    """Read the one structured D6 reason without inspecting exception text."""
+    if isinstance(error, D6NativeExecutionError):
+        reason_code = error.reason_code
+        return (
+            reason_code
+            if type(reason_code) is str and reason_code in _D6_NATIVE_REASON_CODES
+            else None
+        )
+    try:
+        error_name = getattr(error, "name", type(error).__name__)
+        code = getattr(error, "code", None)
+    except Exception:
+        return None
+    if (
+        error_name == "D6NativeExecutionError"
+        and type(code) is str
+        and code in _D6_NATIVE_REASON_CODES
+    ):
+        return code
+    return None
 
 
 def _workflow_diagnostic_observer(
@@ -419,13 +451,18 @@ def _pure_action_step_body(
         contract = compile_contract(raw_contract)
         if contract.contract_sha256 != execution_identity.get("contract_sha256"):
             raise D6NativeExecutionError()
-        result = compute_task_action(
-            operation,
-            task_spec,
-            input_data,
-            variables,
-            strict_contract=contract,
-        )
+        try:
+            result = compute_task_action(
+                operation,
+                task_spec,
+                input_data,
+                variables,
+                strict_contract=contract,
+            )
+        except OwsError:
+            # Pure task evaluation has no external side effect. Keep the reason code only;
+            # the original exception can contain workflow data and is intentionally dropped.
+            raise D6NativeExecutionError("strict_operation_failed") from None
         result_json = canonical_json(result)
         return {
             "version": 1,
@@ -443,8 +480,9 @@ def _pure_action_step_body(
         }
     except D6NativeExecutionError:
         raise
-    except Exception:
-        raise D6NativeExecutionError() from None
+    except Exception as error:
+        reason_code = d6_native_execution_reason(error)
+        raise D6NativeExecutionError(reason_code) from None
 
 
 def _receipt_step_body(
@@ -551,8 +589,9 @@ def _run_pure_action(
         return result
     except D6NativeExecutionError:
         raise
-    except Exception:
-        raise D6NativeExecutionError() from None
+    except Exception as error:
+        reason_code = d6_native_execution_reason(error)
+        raise D6NativeExecutionError(reason_code) from None
 
 
 def _verify_child_result(

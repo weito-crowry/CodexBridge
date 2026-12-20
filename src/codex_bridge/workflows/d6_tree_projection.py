@@ -51,6 +51,8 @@ _OPERATION_OUTPUT_COLUMNS = frozenset(
 )
 _ACTIVE_STATUSES = frozenset({"PENDING", "ENQUEUED", "RUNNING"})
 _FAILED_STATUSES = frozenset({"ERROR", "CANCELLED"})
+_AGENT_LIVE_STATES = frozenset({"in_progress", "needs_approval", "needs_input"})
+_AGENT_TERMINAL_STATES = frozenset({"completed", "failed", "interrupted", "timed_out"})
 
 
 class D6TreeProjectionError(RuntimeError):
@@ -84,6 +86,7 @@ class D6TreeStatusProjectionV1:
         repr=False,
         compare=False,
     )
+    _execution_occupied: bool = field(default=True, repr=False, compare=False)
 
     def __repr__(self) -> str:
         return f"D6TreeStatusProjectionV1(status={self.status!r})"
@@ -188,7 +191,9 @@ def project_d6_tree_status(
             ):
                 raise D6TreeProjectionError()
         children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
-        agent_collector = _new_agent_evidence_collector(snapshot, include_execution_evidence)
+        agent_collector = _new_agent_evidence_collector(
+            snapshot, include_execution_evidence=include_execution_evidence
+        )
         agent_invocations = _verify_agent_evidence(
             snapshot,
             ledger,
@@ -199,9 +204,21 @@ def project_d6_tree_status(
             historical_readonly=historical_readonly,
             evidence_collector=agent_collector,
         )
+        agent_state = _agent_execution_state(snapshot, agent_invocations, agent_collector)
+        execution_occupied = _execution_occupied(children, agent_state, worker)
         if root_row.status in _FAILED_STATUSES:
-            if any(item.active for item in children):
-                raise D6TreeProjectionError()
+            if (
+                execution_occupied
+                or agent_state != "stopped"
+                or _failed_root_has_unverified_child(children, workflow_rows)
+            ):
+                return D6TreeStatusProjectionV1(
+                    "needs_reconciliation",
+                    None,
+                    "strict_execution_uncertain",
+                    agent_invocations,
+                    _execution_occupied=execution_occupied,
+                )
             return D6TreeStatusProjectionV1(
                 "failed",
                 None,
@@ -218,6 +235,7 @@ def project_d6_tree_status(
                     agent_collector,
                     include_execution_evidence=include_execution_evidence,
                 ),
+                _execution_occupied=False,
             )
         if root_row.status in _ACTIVE_STATUSES:
             if _worker_live(worker):
@@ -237,9 +255,13 @@ def project_d6_tree_status(
                         agent_collector,
                         include_execution_evidence=include_execution_evidence,
                     ),
+                    _execution_occupied=True,
                 )
             return D6TreeStatusProjectionV1(
-                "needs_reconciliation", None, "strict_execution_uncertain"
+                "needs_reconciliation",
+                None,
+                "strict_execution_uncertain",
+                _execution_occupied=execution_occupied,
             )
         if root_row.status != "SUCCESS":
             raise D6TreeProjectionError()
@@ -257,9 +279,9 @@ def project_d6_tree_status(
             ):
                 raise D6TreeProjectionError()
             children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
-            if not all(item.complete for item in children):
-                raise D6TreeProjectionError()
-            agent_collector = _new_agent_evidence_collector(snapshot, include_execution_evidence)
+            agent_collector = _new_agent_evidence_collector(
+                snapshot, include_execution_evidence=include_execution_evidence
+            )
             agent_invocations = _verify_agent_evidence(
                 snapshot,
                 ledger,
@@ -269,6 +291,24 @@ def project_d6_tree_status(
                 worker,
                 historical_readonly=historical_readonly,
                 evidence_collector=agent_collector,
+            )
+            agent_state = _agent_execution_state(snapshot, agent_invocations, agent_collector)
+            execution_occupied = _execution_occupied(children, agent_state, worker)
+            if not all(item.complete for item in children):
+                return D6TreeStatusProjectionV1(
+                    "needs_reconciliation",
+                    None,
+                    "strict_execution_uncertain",
+                    agent_invocations,
+                    _execution_occupied=execution_occupied,
+                )
+        if agent_state != "stopped":
+            return D6TreeStatusProjectionV1(
+                "needs_reconciliation",
+                None,
+                "strict_execution_uncertain",
+                agent_invocations,
+                _execution_occupied=execution_occupied,
             )
         if root_row.error is not None:
             raise D6TreeProjectionError()
@@ -297,6 +337,7 @@ def project_d6_tree_status(
                 agent_collector,
                 include_execution_evidence=include_execution_evidence,
             ),
+            _execution_occupied=execution_occupied,
         )
     except D6TreeProjectionError:
         return D6TreeStatusProjectionV1("needs_reconciliation", None, "strict_execution_uncertain")
@@ -521,14 +562,71 @@ def _verify_agent_evidence(
 
 def _new_agent_evidence_collector(
     snapshot: D6VerifiedPinnedSnapshotV1,
+    *,
     include_execution_evidence: bool,
 ) -> _D6AgentEvidenceCollector | None:
-    if not include_execution_evidence:
+    if not include_execution_evidence and not snapshot.context.graph_plan.requires_agent:
         return None
     try:
         return _D6AgentEvidenceCollector(snapshot.context.manifest.run_id)
     except Exception:
         return None
+
+
+def _agent_execution_state(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    invocations: tuple[Any, ...] | None,
+    collector: _D6AgentEvidenceCollector | None,
+) -> str:
+    if not snapshot.context.graph_plan.requires_agent:
+        return "stopped"
+    if (
+        invocations is None
+        or type(collector) is not _D6AgentEvidenceCollector
+        or collector.available is not True
+        or len(collector.values()) != len(invocations)
+    ):
+        return "unknown"
+    for invocation in collector.values():
+        if invocation.dispatch_state == "MAYBE_SENT":
+            return "unknown"
+        if invocation.operation != "invoke" or invocation.dispatch_state != "ACCEPTED":
+            continue
+        if invocation.agent_state in _AGENT_TERMINAL_STATES:
+            continue
+        if invocation.agent_state in _AGENT_LIVE_STATES:
+            return "live"
+        return "unknown"
+    return "stopped"
+
+
+def _execution_occupied(
+    children: tuple[_ChildEvidence, ...],
+    agent_state: str,
+    worker: D6RootWorkerObservationV1,
+) -> bool:
+    return (
+        worker.ownership_verified is not True
+        or worker.alive is not False
+        or any(item.active for item in children)
+        or agent_state != "stopped"
+    )
+
+
+def _failed_root_has_unverified_child(
+    children: tuple[_ChildEvidence, ...],
+    workflow_rows: tuple[_WorkflowRow, ...],
+) -> bool:
+    workflow_by_id = {item.workflow_id: item for item in workflow_rows}
+    for child in children:
+        if child.complete:
+            continue
+        workflow = workflow_by_id.get(child.record.binding.child_workflow_id)
+        # A failed child has no result receipt by design. A missing DBOS row or a
+        # successful child without its receipt cannot establish a terminal tree.
+        if workflow is None or workflow.status not in _FAILED_STATUSES:
+            return True
+    return False
 
 
 def _optional_execution_evidence(

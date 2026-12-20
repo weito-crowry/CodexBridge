@@ -127,7 +127,6 @@ _MAX_WORKFLOW_YAML_BYTES = 64 * 1024
 _MAX_RESULT_BYTES = 64 * 1024
 _MAX_RUN_FILE_BYTES = 2 * 1024 * 1024
 _MAX_TERMINAL_MESSAGE_SIDECAR_BYTES = 2 * MAX_TERMINAL_MESSAGE_BYTES + 4 * 1024
-_MAX_ACTIVE_CHECKS = 100
 _MAX_RUNNING_WORKFLOW_CANDIDATES = 100
 _WORKFLOW_MONITORING_CACHE_TTL_SECONDS = 0.25
 _WORKFLOW_SUMMARY_UNVERIFIED_RETRY_SECONDS = 10.0
@@ -145,6 +144,7 @@ _STRICT_TERMINAL_REASON_CODES = frozenset(
         "strict_execution_mode_invalid",
         "strict_execution_target_unavailable",
         "strict_operation_invalid",
+        "strict_operation_failed",
         "resource_limit_exceeded",
         "output_contract_violation",
     }
@@ -267,6 +267,7 @@ class WorkflowSnapshot:
     _terminal_evidence_identity: tuple[str, str] | None = field(
         default=None, repr=False, compare=False
     )
+    _execution_occupied: bool = field(default=True, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,6 +396,7 @@ class _RunInspection:
     )
     _d6_execution_evidence: Any | None = field(default=None, repr=False, compare=False)
     _terminal_evidence_verified: bool = field(default=False, repr=False, compare=False)
+    _execution_occupied: bool = field(default=True, repr=False, compare=False)
 
 
 class WorkflowService:
@@ -3408,14 +3410,10 @@ def _assert_strict_admission_capacity(
             "SELECT client_request_id, workflow_id, run_id, request_digest, state, "
             "created_at, updated_at FROM workflow_requests "
             "WHERE state IN ('queued','starting','running','needs_reconciliation','unknown') "
-            "ORDER BY created_at DESC LIMIT ?",
-            (_MAX_ACTIVE_CHECKS + 1,),
+            "ORDER BY created_at DESC"
         ).fetchall()
     finally:
         connection.close()
-    if len(candidates) > _MAX_ACTIVE_CHECKS:
-        raise WorkflowConcurrencyConflict("workflow capacity is occupied")
-
     requested_workspace = Path(workspace_root)
     active_workspaces: list[Path] = []
     for candidate_sql in candidates:
@@ -3444,6 +3442,8 @@ def _assert_strict_admission_capacity(
                     inspection,
                     expected_user_version=request_schema_version,
                 )
+            continue
+        if getattr(inspection, "_execution_occupied", True) is False:
             continue
         if inspection.status not in _ACTIVE_STATES:
             raise WorkflowConcurrencyConflict("workflow capacity is occupied")
@@ -3673,8 +3673,7 @@ def _list_running_workflows(
             "SELECT client_request_id, workflow_id, run_id, request_digest, state, "
             "created_at, updated_at FROM workflow_requests "
             "WHERE state IN ('queued','starting','running','needs_reconciliation','unknown') "
-            "ORDER BY updated_at DESC, created_at DESC, workflow_id DESC LIMIT ?",
-            (limit,),
+            "ORDER BY updated_at DESC, created_at DESC, workflow_id DESC"
         ).fetchall()
     finally:
         connection.close()
@@ -3687,8 +3686,10 @@ def _list_running_workflows(
             allowed_roots=allowed_roots,
             worker_status=_manager_worker_status(worker_manager, row.run_id),
         )
-        if snapshot.status in _ACTIVE_STATES:
+        if snapshot.status in _ACTIVE_STATES and snapshot._execution_occupied is not False:
             snapshots.append(snapshot)
+            if len(snapshots) >= limit:
+                break
     return snapshots
 
 
@@ -3766,11 +3767,8 @@ def _reserve_request(
             "SELECT client_request_id, workflow_id, run_id, request_digest, state, "
             "created_at, updated_at FROM workflow_requests "
             "WHERE state IN ('queued','starting','running','needs_reconciliation','unknown') "
-            "ORDER BY created_at DESC LIMIT ?",
-            (_MAX_ACTIVE_CHECKS + 1,),
+            "ORDER BY created_at DESC"
         ).fetchall()
-        if len(candidates) > _MAX_ACTIVE_CHECKS:
-            raise WorkflowConcurrencyConflict("workflow capacity is occupied")
         active_workspaces: list[Path] = []
         for candidate_sql in candidates:
             candidate = _row_from_sql(candidate_sql)
@@ -3782,6 +3780,8 @@ def _reserve_request(
                     "UPDATE workflow_requests SET state = ?, updated_at = ? WHERE run_id = ?",
                     (inspection.status, _utc_now(), candidate.run_id),
                 )
+            elif getattr(inspection, "_execution_occupied", True) is False:
+                continue
             elif inspection.status in _ACTIVE_STATES:
                 workspace = _verified_active_workspace(
                     state_root,
@@ -4723,6 +4723,7 @@ def _inspect_d6_reserved_run_impl(
     )
     max_live_codex_jobs = 1
     verified_workspace: Path | None = None
+    projection: Any | None = None
 
     def reconciliation(
         worker_state: str = "unknown",
@@ -4730,6 +4731,9 @@ def _inspect_d6_reserved_run_impl(
         reason_code: str = "strict_execution_uncertain",
         timestamp: str = updated_at,
     ) -> _RunInspection:
+        execution_occupied = (
+            True if projection is None else projection._execution_occupied is not False
+        )
         return _RunInspection(
             "needs_reconciliation",
             worker_state,
@@ -4742,6 +4746,7 @@ def _inspect_d6_reserved_run_impl(
             _strict_candidate=True,
             _strict_metadata=replace(metadata, reason_code=reason_code),
             _verified_workspace=verified_workspace,
+            _execution_occupied=execution_occupied,
         )
 
     try:
@@ -5157,11 +5162,19 @@ def _d6_root_worker_observation(
 ) -> Any:
     from .d6_tree_projection import D6RootWorkerObservationV1
 
-    if (
-        not _is_live_worker_status(worker_status, row.run_id)
-        or worker_status is None
-        or worker_status.workflow_id != row.workflow_id
+    if worker_status is not None and (
+        worker_status.run_id != row.run_id or worker_status.workflow_id != row.workflow_id
     ):
+        return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+    worker_live = _is_live_worker_status(worker_status, row.run_id)
+    worker_stopped = bool(
+        worker_status is not None
+        and worker_status.state in {"completed", "failed", "stopped"}
+        and type(worker_status.pid) is int
+        and worker_status.pid > 0
+        and type(worker_status.returncode) is int
+    )
+    if worker_status is not None and not worker_live and not worker_stopped:
         return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
     candidates: list[tuple[int, dict[str, Any]]] = []
     try:
@@ -5187,26 +5200,36 @@ def _d6_root_worker_observation(
             ):
                 return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
             candidates.append((path.stat().st_mtime_ns, value))
-        if candidates:
-            _, latest = max(candidates, key=lambda item: item[0])
-            if latest["parent_pid"] != worker_status.pid:
-                return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
-            from .process_identity import get_process_identity
+        if not candidates:
+            if worker_stopped:
+                return D6RootWorkerObservationV1(ownership_verified=True, alive=False)
+            return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+        _, latest = max(candidates, key=lambda item: item[0])
+        if worker_status is not None and latest["parent_pid"] != worker_status.pid:
+            return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+        from .process_identity import get_process_identity
 
-            actual = get_process_identity(latest["pid"])
-            alive = bool(
-                actual is not None
-                and actual["active"] is True
-                and actual["parent_pid"] == worker_status.pid
-                and actual["creation_time_100ns"] == latest["creation_time_100ns"]
-                and type(actual["image_path"]) is str
-                and os.path.normcase(actual["image_path"]) == os.path.normcase(latest["image_path"])
-            )
-            if not alive:
+        actual = get_process_identity(latest["pid"])
+        if actual is None:
+            return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+        if actual.get("creation_time_100ns") != latest["creation_time_100ns"]:
+            if worker_live:
                 return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+            return D6RootWorkerObservationV1(ownership_verified=True, alive=False)
+        if actual.get("active") is False:
+            if worker_live:
+                return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+            return D6RootWorkerObservationV1(ownership_verified=True, alive=False)
+        actual_image_path = actual.get("image_path")
+        if actual.get("active") is not True or actual.get("parent_pid") != latest["parent_pid"]:
+            return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+        if type(actual_image_path) is not str or os.path.normcase(
+            actual_image_path
+        ) != os.path.normcase(latest["image_path"]):
+            return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
+        return D6RootWorkerObservationV1(ownership_verified=True, alive=True)
     except Exception:
         return D6RootWorkerObservationV1(ownership_verified=False, alive=None)
-    return D6RootWorkerObservationV1(ownership_verified=True, alive=True)
 
 
 def _two_job_task_identities(definition: Any) -> tuple[str, str]:
@@ -6920,6 +6943,7 @@ def _snapshot_from_inspection(
         ),
         _strict_metadata=inspection._strict_metadata,
         _terminal_evidence_identity=_verified_terminal_evidence_identity(row, inspection),
+        _execution_occupied=inspection._execution_occupied,
         terminal_message=(
             None
             if state_root is None

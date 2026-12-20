@@ -1327,6 +1327,18 @@ def test_d6_root_worker_observation_requires_matching_live_process_identity(
         stale_status = _d6_root_worker_observation(run_dir, row, status)
         assert stale_status.ownership_verified is False
         assert stale_status.alive is None
+        exited_manager = replace(status, state="stopped", returncode=0)
+        verified_stopped = _d6_root_worker_observation(run_dir, row, exited_manager)
+        assert verified_stopped.ownership_verified is True
+        assert verified_stopped.alive is False
+        recovered_without_manager = _d6_root_worker_observation(run_dir, row, None)
+        assert recovered_without_manager.ownership_verified is True
+        assert recovered_without_manager.alive is False
+        empty_run_dir = run_dir.parent / "empty-run"
+        empty_run_dir.mkdir()
+        no_identity = _d6_root_worker_observation(empty_run_dir, row, exited_manager)
+        assert no_identity.ownership_verified is True
+        assert no_identity.alive is False
     finally:
         stop_path.write_text("stop", encoding="utf-8")
         if manager_process.poll() is None:
