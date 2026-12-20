@@ -3,13 +3,17 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
+from time import monotonic
 from typing import Any, Protocol, cast
 from urllib.parse import quote
+from uuid import uuid4
 
 from PySide6.QtCore import QObject, QUrl, QUrlQuery, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 from ..models import ApprovalDecision, RequestId
+from ..observability import ObservabilityLogger, workflow_ui_route_template
 from .sse import SseParser, SseProtocolError, parse_activity_event
 
 _MAX_CONTROL_RESPONSE_BYTES = 4 * 1024
@@ -59,6 +63,14 @@ class NetworkManagerLike(Protocol):
     def put(self, request: QNetworkRequest, body: bytes) -> Any: ...
 
 
+@dataclass(frozen=True)
+class _WorkflowRequestObservation:
+    request_id: str
+    route_template: str
+    method: str
+    started_at: float
+
+
 def parse_json_reply(status_code: int, body: bytes) -> object:
     if status_code == 404:
         raise ApiClientError("Thread not found")
@@ -92,12 +104,14 @@ class ApiClient(QObject):
         parent: QObject | None = None,
         *,
         manager: NetworkManagerLike | None = None,
+        observer: ObservabilityLogger | None = None,
     ) -> None:
         super().__init__(parent)
         if not base_url.startswith("http://127.0.0.1:"):
             raise ValueError("console API base URL must use fixed loopback")
         self._base_url = base_url.rstrip("/")
         self._manager: NetworkManagerLike = manager or QNetworkAccessManager(self)
+        self._observer = observer
         self._json_replies: dict[str, Any] = {}
         self._control_replies: dict[str, Any] = {}
         self._control_response_sizes: dict[str, int] = {}
@@ -111,6 +125,7 @@ class ApiClient(QObject):
         self._workflow_response_limits: dict[str, int] = {}
         self._workflow_success_statuses: dict[str, frozenset[int]] = {}
         self._workflow_http_status_errors: set[str] = set()
+        self._workflow_request_observations: dict[str, _WorkflowRequestObservation] = {}
         self._stream_reply: Any | None = None
         self._stream_generation: int | None = None
         self._stream_parser: SseParser | None = None
@@ -635,12 +650,14 @@ class ApiClient(QObject):
             if len(body) > _MAX_WORKFLOW_REQUEST_BYTES:
                 self.workflow_failed.emit(key, 0, "request_too_large")
                 return False
+        observation = self._new_workflow_request_observation(method, url)
         request = self._request(url)
         try:
             self._add_workflow_headers(
                 request,
                 token,
                 json_body=body is not None,
+                request_id=None if observation is None else observation.request_id,
                 transfer_timeout_ms=(
                     _WORKFLOW_GET_TRANSFER_TIMEOUT_MS
                     if method == "GET"
@@ -666,6 +683,7 @@ class ApiClient(QObject):
             else:
                 raise ValueError("unsupported workflow definition method")
         except (UnicodeEncodeError, TypeError, ValueError):
+            self._log_workflow_request(observation, status=0, error_kind="request_error")
             self.workflow_failed.emit(key, 0, "invalid_request")
             return False
         return self._track_workflow_reply(
@@ -674,6 +692,7 @@ class ApiClient(QObject):
             response_limit=_MAX_WORKFLOW_DEFINITION_RESPONSE_BYTES,
             success_statuses=success_statuses,
             preserve_http_status=True,
+            observation=observation,
         )
 
     @staticmethod
@@ -687,6 +706,39 @@ class ApiClient(QObject):
         ):
             return None
         return quote(workflow_id, safe="")
+
+    def _new_workflow_request_observation(
+        self, method: str, url: QUrl
+    ) -> _WorkflowRequestObservation | None:
+        route_template = workflow_ui_route_template(url.path(), method)
+        if route_template is None:
+            return None
+        return _WorkflowRequestObservation(
+            request_id=uuid4().hex,
+            route_template=route_template,
+            method=method,
+            started_at=monotonic(),
+        )
+
+    def _log_workflow_request(
+        self,
+        observation: _WorkflowRequestObservation | None,
+        *,
+        status: int | None,
+        error_kind: str | None,
+    ) -> None:
+        if observation is None or self._observer is None:
+            return
+        elapsed_ms = max(0.0, (monotonic() - observation.started_at) * 1000.0)
+        self._observer.workflow_ui_request(
+            "client",
+            request_id=observation.request_id,
+            route_template=observation.route_template,
+            method=observation.method,
+            elapsed_ms=elapsed_ms,
+            status=status,
+            error_kind=error_kind,
+        )
 
     def post_control_workflow(
         self,
@@ -709,16 +761,19 @@ class ApiClient(QObject):
             self.workflow_failed.emit(key, 0, "request_too_large")
             return False
         request_url = self._url("/ui-api/control/workflows")
+        observation = self._new_workflow_request_observation("POST", request_url)
         request = self._request(request_url)
         try:
             self._add_workflow_headers(
                 request,
                 token,
                 json_body=True,
+                request_id=None if observation is None else observation.request_id,
                 transfer_timeout_ms=_WORKFLOW_POST_TRANSFER_TIMEOUT_MS,
             )
             reply = self._manager.post(request, body)
         except (UnicodeEncodeError, TypeError, ValueError):
+            self._log_workflow_request(observation, status=0, error_kind="request_error")
             self.workflow_failed.emit(key, 0, "invalid_request")
             return False
         return self._track_workflow_reply(
@@ -726,6 +781,7 @@ class ApiClient(QObject):
             key=key,
             response_limit=_MAX_WORKFLOW_DETAIL_RESPONSE_BYTES,
             success_statuses=frozenset({202}),
+            observation=observation,
         )
 
     @staticmethod
@@ -734,11 +790,14 @@ class ApiClient(QObject):
         token: str,
         *,
         json_body: bool,
+        request_id: str | None,
         transfer_timeout_ms: int,
     ) -> None:
         if not isinstance(token, str) or not token.strip():
             raise ValueError("control token is unavailable")
         request.setRawHeader(b"Authorization", f"Bearer {token}".encode("ascii"))
+        if request_id is not None:
+            request.setRawHeader(b"X-CodexBridge-Request-ID", request_id.encode("ascii"))
         if json_body:
             request.setRawHeader(b"Content-Type", b"application/json")
         set_transfer_timeout = getattr(request, "setTransferTimeout", None)
@@ -759,12 +818,14 @@ class ApiClient(QObject):
     ) -> bool:
         if key in self._workflow_replies:
             return False
+        observation = self._new_workflow_request_observation(method, url)
         request = self._request(url)
         try:
             self._add_workflow_headers(
                 request,
                 token,
                 json_body=body is not None,
+                request_id=None if observation is None else observation.request_id,
                 transfer_timeout_ms=(
                     _WORKFLOW_POST_TRANSFER_TIMEOUT_MS
                     if body is not None
@@ -777,6 +838,7 @@ class ApiClient(QObject):
                 else self._manager.post(request, b"" if body is None else body)
             )
         except (UnicodeEncodeError, TypeError, ValueError):
+            self._log_workflow_request(observation, status=0, error_kind="request_error")
             self.workflow_failed.emit(key, 0, "invalid_request")
             return False
         return self._track_workflow_reply(
@@ -785,6 +847,7 @@ class ApiClient(QObject):
             response_limit=response_limit,
             success_statuses=success_statuses,
             preserve_http_status=preserve_http_status,
+            observation=observation,
         )
 
     def _track_workflow_reply(
@@ -795,16 +858,22 @@ class ApiClient(QObject):
         response_limit: int,
         success_statuses: frozenset[int],
         preserve_http_status: bool = False,
+        observation: _WorkflowRequestObservation | None = None,
     ) -> bool:
         if key in self._workflow_replies:
             reply.abort()
             reply.deleteLater()
+            self._log_workflow_request(
+                observation, status=self._status(reply), error_kind="cancelled"
+            )
             return False
         self._workflow_replies[key] = reply
         self._workflow_response_sizes[key] = 0
         self._workflow_response_bodies[key] = bytearray()
         self._workflow_response_limits[key] = response_limit
         self._workflow_success_statuses[key] = success_statuses
+        if observation is not None:
+            self._workflow_request_observations[key] = observation
         if preserve_http_status:
             self._workflow_http_status_errors.add(key)
         reply.readyRead.connect(
@@ -817,9 +886,17 @@ class ApiClient(QObject):
         active_reply = self._workflow_replies.get(key)
         if active_reply is None or active_reply is not reply:
             return
+        observation = self._workflow_request_observations.get(key)
         self._drop_workflow_reply(key)
         active_reply.abort()
         active_reply.deleteLater()
+        self._log_workflow_request(
+            observation,
+            status=status,
+            error_kind=(
+                "response_too_large" if code == "response_too_large" else "invalid_response"
+            ),
+        )
         self.workflow_failed.emit(key, status, code)
 
     def _drop_workflow_reply(self, key: str) -> tuple[Any | None, bytes]:
@@ -829,6 +906,7 @@ class ApiClient(QObject):
         self._workflow_response_limits.pop(key, None)
         self._workflow_success_statuses.pop(key, None)
         self._workflow_http_status_errors.discard(key)
+        self._workflow_request_observations.pop(key, None)
         return reply, body
 
     def _consume_workflow_data(self, key: str, reply: Any) -> bool:
@@ -883,33 +961,48 @@ class ApiClient(QObject):
             return
         success_statuses = self._workflow_success_statuses.get(key, frozenset())
         preserve_http_status = key in self._workflow_http_status_errors
+        observation = self._workflow_request_observations.get(key)
         _, body = self._drop_workflow_reply(key)
         status = self._status(active_reply)
+        error_kind: str | None = None
         try:
             network_error = self._workflow_network_error(active_reply)
             status_error = status not in success_statuses and status != 0
+            if status_error:
+                error_kind = "http_error"
             if (
                 network_error is not None and not (preserve_http_status and status_error)
             ) or status == 0:
+                if error_kind is None:
+                    error_kind = "timeout" if network_error == "timeout" else "network_error"
                 raise ApiClientError(network_error or "network_error")
             if status not in success_statuses:
+                error_kind = "http_error"
                 raise ApiClientError(self._workflow_error_code(body))
             try:
                 payload = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, ValueError, TypeError) as exc:
+                error_kind = "invalid_json"
                 raise ApiClientError("invalid_json") from exc
             if not isinstance(payload, dict):
+                error_kind = "invalid_json"
                 raise ApiClientError("invalid_json")
         except ApiClientError as exc:
+            self._log_workflow_request(observation, status=status, error_kind=error_kind)
             self.workflow_failed.emit(key, status, str(exc))
         else:
+            self._log_workflow_request(observation, status=status, error_kind=None)
             self.workflow_succeeded.emit(key, status, payload)
         finally:
             active_reply.deleteLater()
 
     def abort_workflow_request(self, key: str) -> None:
+        observation = self._workflow_request_observations.get(key)
         reply, _body = self._drop_workflow_reply(key)
         if reply is not None:
+            self._log_workflow_request(
+                observation, status=self._status(reply), error_kind="cancelled"
+            )
             reply.abort()
             reply.deleteLater()
 
