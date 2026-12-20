@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import pytest
@@ -157,6 +158,71 @@ def test_workflow_summary_keeps_qt_timeout_as_timeout() -> None:
     reply.finished.emit()
 
     assert failures == [("list", 0, "timeout")]
+
+
+def test_workflow_client_logs_safe_correlatable_request_outcomes(tmp_path) -> None:
+    from codex_bridge.observability import ObservabilityLogger
+
+    _app()
+    detail_reply = FakeReply(b'{"workflow_id":"safe"}', 200)
+    timeout_reply = FakeReply(b"", 0, QNetworkReply.NetworkError.TimeoutError.value)
+    error_reply = FakeReply(b'{"error":"private_error_payload"}', 500)
+    start_reply = FakeReply(b'{"workflow_id":"safe"}', 202)
+    manager = FakeManager([detail_reply, timeout_reply, error_reply, start_reply])
+    log_path = tmp_path / "console-observability.jsonl"
+    client = ApiClient(
+        "http://127.0.0.1:8001",
+        manager=manager,
+        observer=ObservabilityLogger(log_path),
+    )
+
+    assert client.get_control_workflow_detail(
+        "private-path-value", "private-token-value", key="detail"
+    )
+    detail_reply.finished.emit()
+    assert client.get_control_workflows("private-token-value", key="timeout")
+    timeout_reply.finished.emit()
+    assert client.get_control_workflow_definitions(
+        "private-token-value", key="definitions", project_id="private-query-value"
+    )
+    error_reply.finished.emit()
+    assert client.post_control_workflow(
+        "private-token-value",
+        {"workflow_yaml": "private-payload-value"},
+        key="start",
+    )
+    start_reply.finished.emit()
+
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 4
+    expected = [
+        ("/ui-api/control/workflows/{workflow_id}", 200, None),
+        ("/ui-api/control/workflows-summary", 0, "timeout"),
+        ("/ui-api/control/workflow-definitions-summary", 500, "http_error"),
+        ("/ui-api/control/workflows", 202, None),
+    ]
+    for request, record, (route_template, status, error_kind) in zip(
+        manager.requests, records, expected, strict=True
+    ):
+        request_id = bytes(request.rawHeader("X-CodexBridge-Request-ID")).decode("ascii")
+        assert re.fullmatch(r"[0-9a-f]{32}", request_id)
+        assert record["event"] == "workflow.ui.client.request"
+        assert record["request_id"] == request_id
+        assert record["route_template"] == route_template
+        assert record["method"] in {"GET", "POST"}
+        assert record["status"] == status
+        assert record["elapsed_ms"] >= 0
+        assert record.get("error_kind") == error_kind
+
+    log_text = log_path.read_text(encoding="utf-8")
+    for secret in (
+        "private-path-value",
+        "private-token-value",
+        "private-query-value",
+        "private-payload-value",
+        "private_error_payload",
+    ):
+        assert secret not in log_text
 
 
 def test_workflow_client_authenticates_and_accepts_only_expected_success_status() -> None:

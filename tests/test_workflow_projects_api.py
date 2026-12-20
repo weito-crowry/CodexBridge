@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -9,6 +10,7 @@ import pytest
 
 from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
+from codex_bridge.observability import ObservabilityLogger
 from codex_bridge.ui_api import create_ui_app
 from codex_bridge.workflows.definitions import WorkflowDefinitionRepository
 from codex_bridge.workflows.service import WorkflowService
@@ -30,6 +32,7 @@ def _app(
     *,
     project_path: Path | None = None,
     allowed_root: Path | None = None,
+    observer: ObservabilityLogger | None = None,
 ):
     workspace = project_path or tmp_path / _WORKSPACE
     workspace.mkdir(parents=True, exist_ok=True)
@@ -63,8 +66,71 @@ def _app(
         settings,
         workflow_service=service,
         workflow_definitions=repository,
+        observability=observer,
     )
     return app, repository, manager, workspace
+
+
+@pytest.mark.asyncio
+async def test_workflow_ui_server_logs_correlated_safe_request_observations(tmp_path: Path) -> None:
+    log_path = tmp_path / "bridge-observability.jsonl"
+    observer = ObservabilityLogger(log_path)
+    app, _repository, _manager, _workspace_path = _app(tmp_path, observer=observer)
+    request_id = "b" * 32
+
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        success = await client.get(
+            "/ui-api/control/workflow-projects",
+            headers={**_headers(), "X-CodexBridge-Request-ID": request_id},
+        )
+        assert success.status_code == 200
+        summary = await client.get(
+            "/ui-api/control/workflow-definitions-summary?limit=1&project_id=private-query-value",
+            headers={**_headers(), "X-CodexBridge-Request-ID": "private-invalid-request-id"},
+        )
+        assert summary.status_code == 200
+        detail = await client.get(
+            "/ui-api/control/workflow-definitions/private-definition-path-value",
+            headers=_headers(),
+        )
+        assert detail.status_code == 400
+        validation = await client.post(
+            "/ui-api/control/workflow-definitions/validate",
+            headers={**_headers(), "X-CodexBridge-Request-ID": "c" * 32},
+            json={
+                "source_yaml": "private-server-payload-value",
+                "max_live_codex_jobs": 1,
+            },
+        )
+        assert 100 <= validation.status_code <= 599
+
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 4
+    assert records[0]["event"] == "workflow.ui.server.request"
+    assert records[0]["request_id"] == request_id
+    assert records[0]["route_template"] == "/ui-api/control/workflow-projects"
+    assert records[0]["method"] == "GET"
+    assert records[0]["status"] == 200
+    assert records[0]["elapsed_ms"] >= 0
+    assert records[1]["route_template"] == "/ui-api/control/workflow-definitions-summary"
+    assert records[1]["request_id"] != "private-invalid-request-id"
+    assert len(records[1]["request_id"]) == 32
+    assert records[2]["route_template"] == "/ui-api/control/workflow-definitions/{definition_id}"
+    assert records[2]["status"] == 400
+    assert records[2]["error_kind"] == "http_error"
+    assert records[3]["request_id"] == "c" * 32
+    assert records[3]["route_template"] == "/ui-api/control/workflow-definitions/validate"
+    assert records[3]["method"] == "POST"
+
+    log_text = log_path.read_text(encoding="utf-8")
+    for secret in (
+        _TOKEN,
+        "private-query-value",
+        "private-invalid-request-id",
+        "private-definition-path-value",
+        "private-server-payload-value",
+    ):
+        assert secret not in log_text
 
 
 def _save(repository: WorkflowDefinitionRepository, name: str):

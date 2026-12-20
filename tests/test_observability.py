@@ -128,6 +128,55 @@ def test_emit_writes_safe_jsonl_record(tmp_path) -> None:
     assert set(record) == {"timestamp", "event", "pid"}
 
 
+def test_workflow_ui_observability_uses_fixed_route_templates_and_request_ids(tmp_path) -> None:
+    from codex_bridge.observability import ObservabilityLogger, workflow_ui_route_template
+
+    log_path = tmp_path / "workflow-ui.jsonl"
+    observer = ObservabilityLogger(log_path)
+    request_id = "a" * 32
+
+    assert (
+        workflow_ui_route_template(
+            "/ui-api/control/workflow-definitions/private-definition-id/graph", "GET"
+        )
+        == "/ui-api/control/workflow-definitions/{definition_id}/graph"
+    )
+    assert (
+        workflow_ui_route_template("/ui-api/control/workflow-definitions/validate", "POST")
+        == "/ui-api/control/workflow-definitions/validate"
+    )
+    assert (
+        workflow_ui_route_template("/ui-api/control/workflow-definitions/validate", "GET")
+        == "/ui-api/control/workflow-definitions/{definition_id}"
+    )
+
+    observer.workflow_ui_request(
+        "client",
+        request_id=request_id,
+        route_template="/ui-api/control/workflows/{workflow_id}",
+        method="GET",
+        elapsed_ms=4.25,
+        status=200,
+    )
+    observer.workflow_ui_request(
+        "client",
+        request_id="private-request-id",
+        route_template="/ui-api/control/workflows/private-workflow-id",
+        method="GET",
+        elapsed_ms=4.25,
+        status=200,
+    )
+
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    assert records[0]["event"] == "workflow.ui.client.request"
+    assert records[0]["request_id"] == request_id
+    assert records[0]["route_template"] == "/ui-api/control/workflows/{workflow_id}"
+    assert records[0]["method"] == "GET"
+    assert records[0]["status"] == 200
+    assert records[0]["elapsed_ms"] == 4.25
+
+
 def test_tunnel_observability_records_lifecycle_fields_and_rejects_unlisted_data(tmp_path) -> None:
     from codex_bridge.observability import ObservabilityLogger
 

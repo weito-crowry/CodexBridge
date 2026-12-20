@@ -50,7 +50,10 @@ from .mcp_remote import RemoteMcpProvider
 from .mcp_router import ToolRouter
 from .models import ApprovalDecision, ApprovalsReviewer, SandboxMode
 from .native_tasks import NativeTaskRegistry
-from .observability import MCPObservabilityMiddleware, ObservabilityLogger
+from .observability import (
+    MCPObservabilityMiddleware,
+    ObservabilityLogger,
+)
 from .paths import AllowedPathPolicy, PathPolicyError
 from .server_instructions import MCP_SERVER_INSTRUCTIONS
 from .shutdown_budget import bridge_runtime_shutdown_budget, workflow_manager_shutdown_budget
@@ -399,6 +402,7 @@ def build_runtime(
     final_answer_database_path: Path | None = None,
     allowed_roots_registry: AllowedRootsRegistry | None = None,
     allowed_roots_manager: AllowedRootsManager | None = None,
+    observability: ObservabilityLogger | None = None,
 ) -> BridgeRuntime:
     config = prepare_config(config)
     roots_registry = allowed_roots_registry or AllowedRootsRegistry(
@@ -460,6 +464,7 @@ def build_runtime(
             workflow_service=workflow_service,
             workflow_definitions=workflow_definitions,
             allowed_roots_manager=roots_manager,
+            observability=observability,
         ),
         config.ui_port,
         graceful_shutdown_timeout=config.shutdown_grace_seconds,
@@ -1230,6 +1235,7 @@ def create_app(
                             lifecycle_state=lifecycle_state,
                             allowed_roots_registry=allowed_roots_registry,
                             allowed_roots_manager=allowed_roots_manager,
+                            observability=observer,
                         )
                     else:
                         runtime = runtime_factory(config)

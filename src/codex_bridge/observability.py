@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from time import monotonic
+from uuid import uuid4
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -25,6 +26,54 @@ _DEFAULT_BACKUP_COUNT = 3
 _PROTOCOL_VERSION_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 _SAFE_STRING_PATTERN = re.compile(r"[^\r\n\x00-\x1f\x7f]{1,256}\Z")
 _SUPERVISOR_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
+_WORKFLOW_UI_REQUEST_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
+_WORKFLOW_UI_METHODS = frozenset(
+    {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "OTHER"}
+)
+_WORKFLOW_UI_ERROR_KINDS = frozenset(
+    {
+        "cancelled",
+        "http_error",
+        "invalid_json",
+        "invalid_response",
+        "network_error",
+        "request_error",
+        "response_too_large",
+        "server_error",
+        "timeout",
+    }
+)
+_WORKFLOW_UI_ROUTE_TEMPLATES = frozenset(
+    {
+        "/ui-api/control/workflow-projects",
+        "/ui-api/control/workflow-definitions",
+        "/ui-api/control/workflow-definitions-summary",
+        "/ui-api/control/workflow-definitions/validate",
+        "/ui-api/control/workflow-definitions/{definition_id}",
+        "/ui-api/control/workflow-definitions/{definition_id}/runs",
+        "/ui-api/control/workflow-definitions/{definition_id}/metadata",
+        "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}",
+        "/ui-api/control/workflow-definitions/{definition_id}/graph",
+        "/ui-api/control/workflows",
+        "/ui-api/control/workflows-summary",
+        "/ui-api/control/workflows/{workflow_id}",
+        "/ui-api/control/workflows/{workflow_id}/result",
+        "/ui-api/control/workflows/{workflow_id}/tasks",
+        "/ui-api/control/workflows/{workflow_id}/status",
+        "/ui-api/control/workflows/{workflow_id}/task-events",
+        "/ui-api/control/workflows/{workflow_id}/agent-invocations",
+        "/ui-api/control/workflows/{workflow_id}/agent-invocations/{invocation_id}",
+    }
+)
+_WORKFLOW_UI_STATIC_ROUTE_TEMPLATES = frozenset(
+    {
+        "/ui-api/control/workflow-projects",
+        "/ui-api/control/workflow-definitions",
+        "/ui-api/control/workflow-definitions-summary",
+        "/ui-api/control/workflows",
+        "/ui-api/control/workflows-summary",
+    }
+)
 _TUNNEL_REASONS = frozenset(
     {
         "readiness",
@@ -126,6 +175,10 @@ _ALLOWED_FIELDS = {
     "path",
     "status",
     "duration_ms",
+    "elapsed_ms",
+    "request_id",
+    "route_template",
+    "error_kind",
     "protocol_version",
     "exception_type",
     "cancelled",
@@ -160,6 +213,63 @@ _ALLOWED_FIELDS = {
     "port_release",
     "relaunch_result",
 }
+
+
+def workflow_ui_route_template(path: object, method: object) -> str | None:
+    """Return a fixed Workflow UI route template without retaining path values."""
+    if not isinstance(path, str) or not path.startswith("/") or "?" in path or "#" in path:
+        return None
+    method_name = method.upper() if isinstance(method, str) else ""
+    validation_path = "/ui-api/control/workflow-definitions/validate"
+    if path == validation_path and method_name == "POST":
+        return validation_path
+    if path in _WORKFLOW_UI_STATIC_ROUTE_TEMPLATES:
+        return path
+
+    parts = path[1:].split("/")
+    if not parts or any(not part for part in parts):
+        return None
+    if parts[:3] == ["ui-api", "control", "workflow-definitions"]:
+        if len(parts) == 4:
+            return "/ui-api/control/workflow-definitions/{definition_id}"
+        if len(parts) == 5:
+            suffix = parts[4]
+            if suffix in {"runs", "metadata", "graph"}:
+                return f"/ui-api/control/workflow-definitions/{{definition_id}}/{suffix}"
+        if len(parts) == 6 and parts[4] == "revisions":
+            return "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}"
+        return None
+    if parts[:3] == ["ui-api", "control", "workflows"]:
+        if len(parts) == 4:
+            return "/ui-api/control/workflows/{workflow_id}"
+        if len(parts) == 5:
+            suffix = parts[4]
+            if suffix in {"result", "tasks", "status", "task-events", "agent-invocations"}:
+                return f"/ui-api/control/workflows/{{workflow_id}}/{suffix}"
+        if len(parts) == 6 and parts[4] == "agent-invocations":
+            return "/ui-api/control/workflows/{workflow_id}/agent-invocations/{invocation_id}"
+    return None
+
+
+def is_workflow_ui_request_path(path: object) -> bool:
+    if not isinstance(path, str):
+        return False
+    return any(
+        path == prefix or path.startswith(prefix + "/")
+        for prefix in (
+            "/ui-api/control/workflow-projects",
+            "/ui-api/control/workflow-definitions",
+            "/ui-api/control/workflow-definitions-summary",
+            "/ui-api/control/workflows",
+            "/ui-api/control/workflows-summary",
+        )
+    )
+
+
+def is_valid_workflow_ui_request_id(value: object) -> bool:
+    return isinstance(value, str) and bool(_WORKFLOW_UI_REQUEST_ID_PATTERN.fullmatch(value))
+
+
 _observer: ObservabilityLogger | None = None
 
 
@@ -260,6 +370,53 @@ class ObservabilityLogger:
 
     def server_shutdown(self) -> None:
         self._emit("server.shutdown")
+
+    def workflow_ui_request(
+        self,
+        source: str,
+        *,
+        request_id: str,
+        route_template: str,
+        method: str,
+        elapsed_ms: float,
+        status: int | None,
+        error_kind: str | None = None,
+    ) -> None:
+        if (
+            not isinstance(source, str)
+            or source not in {"client", "server"}
+            or not is_valid_workflow_ui_request_id(request_id)
+            or not isinstance(route_template, str)
+            or route_template not in _WORKFLOW_UI_ROUTE_TEMPLATES | {"unknown"}
+            or not isinstance(method, str)
+            or method not in _WORKFLOW_UI_METHODS
+            or isinstance(elapsed_ms, bool)
+            or not isinstance(elapsed_ms, (int, float))
+            or not math.isfinite(float(elapsed_ms))
+            or elapsed_ms < 0
+            or (
+                status is not None
+                and (
+                    isinstance(status, bool)
+                    or not isinstance(status, int)
+                    or not 0 <= status <= 599
+                )
+            )
+            or (
+                error_kind is not None
+                and (not isinstance(error_kind, str) or error_kind not in _WORKFLOW_UI_ERROR_KINDS)
+            )
+        ):
+            return
+        self._emit(
+            f"workflow.ui.{source}.request",
+            request_id=request_id,
+            route_template=route_template,
+            method=method,
+            elapsed_ms=elapsed_ms,
+            status=status,
+            error_kind=error_kind,
+        )
 
     def bridge_status_observation(
         self,
@@ -531,6 +688,25 @@ class ObservabilityLogger:
                     "exit_status",
                 }:
                     value = self._safe_string(value)
+                elif key == "request_id":
+                    if not is_valid_workflow_ui_request_id(value):
+                        value = None
+                elif key == "route_template":
+                    if value not in _WORKFLOW_UI_ROUTE_TEMPLATES | {"unknown"}:
+                        value = None
+                elif key == "error_kind":
+                    if not isinstance(value, str) or value not in _WORKFLOW_UI_ERROR_KINDS:
+                        value = None
+                elif key == "elapsed_ms":
+                    if (
+                        not isinstance(value, (int, float))
+                        or isinstance(value, bool)
+                        or not math.isfinite(float(value))
+                        or value < 0
+                    ):
+                        value = None
+                    else:
+                        value = round(float(value), 3)
                 elif key == "protocol_version":
                     value = self._safe_protocol_version(value)
                 elif key == "supervisor_id":
@@ -690,6 +866,85 @@ class MCPObservabilityMiddleware:
             raise
         else:
             self.observer.mcp_request_end(request, status=status)
+
+
+class WorkflowUiObservabilityMiddleware:
+    def __init__(self, app: ASGIApp, *, observer: ObservabilityLogger) -> None:
+        self.app = app
+        self.observer = observer
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http" or not is_workflow_ui_request_path(scope.get("path")):
+            await self.app(scope, receive, send)
+            return
+
+        raw_method = scope.get("method")
+        method = raw_method.upper() if isinstance(raw_method, str) else "OTHER"
+        if method not in _WORKFLOW_UI_METHODS:
+            method = "OTHER"
+        route_template = workflow_ui_route_template(scope.get("path"), method) or "unknown"
+        request_id = self._request_id(scope)
+        started_at = monotonic()
+        status: int | None = None
+        response_started_at: float | None = None
+        error_kind: str | None = None
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal response_started_at, status
+            if message.get("type") == "http.response.start":
+                value = message.get("status")
+                if isinstance(value, int) and not isinstance(value, bool):
+                    status = value
+                    if response_started_at is None:
+                        response_started_at = monotonic()
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except asyncio.CancelledError:
+            error_kind = "cancelled"
+            raise
+        except Exception:
+            error_kind = "server_error"
+            raise
+        finally:
+            ended_at = response_started_at if response_started_at is not None else monotonic()
+            elapsed_ms = max(0.0, (ended_at - started_at) * 1000.0)
+            if error_kind is None and status is not None:
+                if status >= 500:
+                    error_kind = "server_error"
+                elif status >= 400:
+                    error_kind = "http_error"
+            self.observer.workflow_ui_request(
+                "server",
+                request_id=request_id,
+                route_template=route_template,
+                method=method,
+                elapsed_ms=elapsed_ms,
+                status=status,
+                error_kind=error_kind,
+            )
+
+    @staticmethod
+    def _request_id(scope: Scope) -> str:
+        headers = scope.get("headers", ())
+        values = [
+            value
+            for item in headers
+            if isinstance(item, (tuple, list))
+            and len(item) == 2
+            and isinstance(item[0], bytes)
+            and item[0].lower() == b"x-codexbridge-request-id"
+            for value in (item[1],)
+        ]
+        if len(values) == 1 and isinstance(values[0], bytes):
+            try:
+                value = values[0].decode("ascii")
+            except UnicodeDecodeError:
+                value = ""
+            if is_valid_workflow_ui_request_id(value):
+                return value
+        return uuid4().hex
 
 
 def _protocol_version(scope: Scope) -> str | None:

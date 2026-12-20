@@ -131,8 +131,12 @@ def _load_ui_settings() -> Any:
 
 def _load_api_client_factory() -> Callable[[str, Any], Any]:
     from .console.api_client import ApiClient
+    from .observability import get_observer
 
-    return ApiClient
+    def factory(base_url: str, parent: Any) -> ApiClient:
+        return ApiClient(base_url, parent, observer=get_observer())
+
+    return factory
 
 
 def _load_runtime_controller_factory() -> Callable[..., Any]:

@@ -31,6 +31,7 @@ from .jsonrpc import JsonRpcClosedError
 from .lifecycle_state import BridgeLifecycleState
 from .logging_utils import log_event
 from .models import ApprovalDecision, RequestId
+from .observability import ObservabilityLogger, WorkflowUiObservabilityMiddleware
 from .paths import PathPolicyError
 from .thread_titles import normalize_explicit_title
 from .ui_control import ControlConflictError, create_control_routes
@@ -330,6 +331,7 @@ def create_ui_app(
     workflow_service: WorkflowService | None = None,
     workflow_definitions: WorkflowDefinitionRepository | None = None,
     allowed_roots_manager: AllowedRootsManager | None = None,
+    observability: ObservabilityLogger | None = None,
 ) -> Starlette:
     async def healthz(request: Request) -> Response:
         if lifecycle_state is None:
@@ -779,6 +781,8 @@ def create_ui_app(
             )
         )
     app = Starlette(routes=routes)
+    if observability is not None:
+        app.add_middleware(WorkflowUiObservabilityMiddleware, observer=observability)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     app.state.bridge = bridge
     app.state.activity_store = activity_store
