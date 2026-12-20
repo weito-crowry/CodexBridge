@@ -1130,6 +1130,7 @@
   "Reset shape": "形状を既定に戻す",
   "Loop · {p0}": "loop · {p0}",
   "For loop end": "for loopの終端",
+  "While loop end": "while loopの終端",
   "While condition checked before body": "while条件を本体の前に判定",
   "Exit when condition is true after body": "本体の後に条件がtrueなら終了",
   "For iteration loop": "for反復",

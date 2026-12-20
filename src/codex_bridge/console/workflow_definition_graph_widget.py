@@ -682,11 +682,16 @@ class WorkflowDefinitionGraphWidget(QWidget):
             if ending:
                 detail = {
                     "for": tr("For loop end"),
-                    "while": tr("While condition checked before body"),
+                    "while": tr("While loop end"),
                     "repeat-until": tr("Exit when condition is true after body"),
                 }[mode]
                 return f"{node.name}\n{tr('{p0} loop end', p0=mode)}\n{detail}"
-            return f"{node.name}\n{tr('Loop · {p0}', p0=mode)} · {tr('{p0} child tasks', p0=count)}"
+            label = (
+                f"{node.name}\n{tr('Loop · {p0}', p0=mode)} · {tr('{p0} child tasks', p0=count)}"
+            )
+            if mode == "while":
+                label += f"\n{tr('While condition checked before body')}"
+            return label
 
         def add_scope(scope_pointer: str, x: float, row: int) -> tuple[int, QGraphicsItem | None]:
             nested = scope_map.get(scope_pointer)
@@ -857,6 +862,16 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 for pointer, child_scope in loop_scopes.items():
                     if pointer not in loop_ends:
                         continue
+                    child_nodes = scope_map[child_scope].node_pointers
+                    if (
+                        edge.kind == "loop_repeat"
+                        and child_nodes
+                        and edge.source == child_nodes[-1]
+                        and edge.target == child_nodes[0]
+                    ):
+                        source_id = f"@loop:{pointer}:end"
+                        if mode_for(node_map[pointer]) in {"for", "while"}:
+                            target_id = f"@loop:{pointer}:start"
                     if edge.source == f"@scope:{child_scope}:exit":
                         source_id = f"@loop:{pointer}:end"
                         if edge.kind == "loop_repeat" and mode_for(node_map[pointer]) in {
@@ -899,6 +914,10 @@ class WorkflowDefinitionGraphWidget(QWidget):
             edge_style = Qt.PenStyle.DashLine if "loop" in edge.kind else Qt.PenStyle.SolidLine
             edge_item.setPen(QPen(edge_color, 1.4, edge_style))
             edge_item.setZValue(-1.0)
+            edge_item.setData(0, edge.kind)
+            edge_item.setData(1, edge.source)
+            edge_item.setData(2, edge.target)
+            edge_item.setData(3, edge.label or "")
             self.graph_scene.addItem(edge_item)
             if edge.label:
                 label = self.graph_scene.addText(edge.label)

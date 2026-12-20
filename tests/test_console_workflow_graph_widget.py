@@ -665,6 +665,45 @@ def test_nested_loops_open_independently_and_execution_updates_keep_view_and_sel
     assert widget._expanded_loop_ids == {outer_id, inner_id}
 
 
+def test_loop_toggle_preserves_visible_selection_and_falls_back_to_nearest_visible_parent() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    snapshot = _loop_snapshot(nested=True)
+    assert widget.set_snapshot("workflow-one", snapshot)
+    outer_id = "/do/0/outer"
+    inner_id = f"{outer_id}/do/0/inner"
+    child_id = f"{inner_id}/do/0/leaf"
+    after_id = "/do/1/after"
+    widget._toggle_loop(outer_id)
+    widget._toggle_loop(inner_id)
+    widget.graph_view.scale(1.15, 1.15)
+    transform = widget.graph_view.transform()
+    emitted: list[str] = []
+
+    widget.select_node(after_id)
+    sibling_details = widget.detail_view.toPlainText()
+    widget.node_selected.connect(emitted.append)
+    widget._toggle_loop(inner_id)
+    assert widget.selected_node_id == after_id
+    assert widget.detail_view.toPlainText() == sibling_details
+    assert emitted == []
+    assert widget.graph_view.transform() == transform
+
+    widget._toggle_loop(inner_id)
+    widget.select_node(child_id)
+    widget._toggle_loop(inner_id)
+    assert widget.selected_node_id == inner_id
+    assert "while" in widget.detail_view.toPlainText().lower()
+    assert emitted[-1] == inner_id
+    assert widget.graph_view.transform() == transform
+
+    widget._toggle_loop(outer_id)
+    assert widget.selected_node_id == outer_id
+    assert "for" in widget.detail_view.toPlainText().lower()
+    assert emitted[-1] == outer_id
+    assert widget.graph_view.transform() == transform
+
+
 def test_folded_loop_status_aggregates_observed_children_without_assuming_success() -> None:
     _app()
     for child_state, child_completed, expected in (
@@ -723,12 +762,21 @@ def test_inline_loop_endpoints_share_the_existing_virtual_node_display_limit() -
         _snapshot(nodes=nodes, edges=[], counts={"nodes": len(nodes), "edges": 0, "executions": 0}),
     )
 
+    selected_id = "/do/39/loop"
+    widget.select_node(selected_id)
+    selected_details = widget.detail_view.toPlainText()
+    widget.graph_view.scale(1.1, 1.1)
+    transform = widget.graph_view.transform()
+
     for index in range(40):
         widget._toggle_loop(f"/do/{index}/loop")
 
     assert len(widget._loop_end_items) == 32
     assert widget._loop_display_limit > 0
     assert "display limit" in widget.graph_status_label.text()
+    assert widget.selected_node_id == selected_id
+    assert widget.detail_view.toPlainText() == selected_details
+    assert widget.graph_view.transform() == transform
 
 
 def test_execution_graph_renders_in_english_and_japanese_light_and_dark_themes(tmp_path) -> None:

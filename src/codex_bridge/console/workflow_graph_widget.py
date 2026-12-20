@@ -1422,6 +1422,7 @@ class WorkflowExecutionGraphWidget(QWidget):
     def _toggle_loop(self, node_id: str) -> None:
         if self._snapshot is None or node_id not in self._loop_scope_by_node:
             return
+        previous_selection = self._selected_node_id
         transform = self.graph_view.transform()
         horizontal = self.graph_view.horizontalScrollBar().value()
         vertical = self.graph_view.verticalScrollBar().value()
@@ -1434,12 +1435,27 @@ class WorkflowExecutionGraphWidget(QWidget):
         self.graph_view.setTransform(transform)
         self.graph_view.horizontalScrollBar().setValue(horizontal)
         self.graph_view.verticalScrollBar().setValue(vertical)
-        self._selected_node_id = node_id
+        selected = previous_selection if previous_selection in self._node_items else None
+        if selected is None and previous_selection is not None:
+            record = self._node_records.get(previous_selection)
+            if record is not None:
+                parent_scope = cast(str, record["parent_scope"])
+                visible_ancestors = [
+                    (len(scope), loop_id)
+                    for loop_id, scope in self._loop_scope_by_node.items()
+                    if loop_id in self._node_items
+                    and (parent_scope == scope or parent_scope.startswith(scope + "/"))
+                ]
+                if visible_ancestors:
+                    selected = max(visible_ancestors)[1]
+        self._selected_node_id = selected
         for current_id, item in self._node_items.items():
-            item.setSelected(current_id == node_id)
+            item.setSelected(current_id == selected)
         self._sync_node_list()
         self._render_selected_node()
         self._update_metadata()
+        if selected is not None and selected != previous_selection:
+            self.node_selected.emit(selected)
 
     def _render_selected_node(self) -> None:
         if self._selected_node_id is None or self._snapshot is None:
