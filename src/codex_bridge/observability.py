@@ -7,12 +7,15 @@ import math
 import os
 import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from time import monotonic
+from typing import ParamSpec, TypeVar
 from uuid import uuid4
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -41,6 +44,7 @@ _WORKFLOW_UI_ERROR_KINDS = frozenset(
         "response_too_large",
         "server_error",
         "timeout",
+        "worker_error",
     }
 )
 _WORKFLOW_UI_ROUTE_TEMPLATES = frozenset(
@@ -64,6 +68,23 @@ _WORKFLOW_UI_ROUTE_TEMPLATES = frozenset(
         "/ui-api/control/workflows/{workflow_id}/agent-invocations",
         "/ui-api/control/workflows/{workflow_id}/agent-invocations/{invocation_id}",
     }
+)
+_WORKFLOW_UI_SERVER_STAGE_NAMES = {
+    "/ui-api/control/workflow-definitions/{definition_id}": frozenset(
+        {"definition.revision_read", "definition.response_projection"}
+    ),
+    "/ui-api/control/workflows-summary": frozenset(
+        {
+            "history.ledger_read_initial",
+            "history.evidence_signature",
+            "history.ledger_read_recheck",
+            "history.cache_projection",
+            "history.response_projection",
+        }
+    ),
+}
+_ALL_WORKFLOW_UI_SERVER_STAGE_NAMES = frozenset(
+    stage for stages in _WORKFLOW_UI_SERVER_STAGE_NAMES.values() for stage in stages
 )
 _WORKFLOW_UI_STATIC_ROUTE_TEMPLATES = frozenset(
     {
@@ -179,6 +200,10 @@ _ALLOWED_FIELDS = {
     "request_id",
     "route_template",
     "error_kind",
+    "stage",
+    "executor_wait_ms",
+    "worker_elapsed_ms",
+    "stage_elapsed_ms",
     "protocol_version",
     "exception_type",
     "cancelled",
@@ -338,6 +363,20 @@ class RequestObservation:
     started_at: float
 
 
+@dataclass(frozen=True, slots=True)
+class _WorkflowUiStageContext:
+    observer: ObservabilityLogger
+    request_id: str
+    route_template: str
+
+
+_workflow_ui_stage_context: ContextVar[_WorkflowUiStageContext | None] = ContextVar(
+    "workflow_ui_stage_context", default=None
+)
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
 class ObservabilityLogger:
     def __init__(
         self,
@@ -415,6 +454,52 @@ class ObservabilityLogger:
             method=method,
             elapsed_ms=elapsed_ms,
             status=status,
+            error_kind=error_kind,
+        )
+
+    def workflow_ui_server_stage(
+        self,
+        *,
+        request_id: str,
+        route_template: str,
+        stage: str,
+        executor_wait_ms: float | None = None,
+        worker_elapsed_ms: float | None = None,
+        stage_elapsed_ms: float | None = None,
+        error_kind: str | None = None,
+    ) -> None:
+        durations = (executor_wait_ms, worker_elapsed_ms, stage_elapsed_ms)
+        if (
+            not is_valid_workflow_ui_request_id(request_id)
+            or not isinstance(route_template, str)
+            or route_template not in _WORKFLOW_UI_SERVER_STAGE_NAMES
+            or not isinstance(stage, str)
+            or stage not in _WORKFLOW_UI_SERVER_STAGE_NAMES.get(route_template, frozenset())
+            or not any(duration is not None for duration in durations)
+            or any(
+                duration is not None
+                and (
+                    isinstance(duration, bool)
+                    or not isinstance(duration, (int, float))
+                    or not math.isfinite(float(duration))
+                    or duration < 0
+                )
+                for duration in durations
+            )
+            or (
+                error_kind is not None
+                and (not isinstance(error_kind, str) or error_kind not in _WORKFLOW_UI_ERROR_KINDS)
+            )
+        ):
+            return
+        self._emit(
+            "workflow.ui.server.stage",
+            request_id=request_id,
+            route_template=route_template,
+            stage=stage,
+            executor_wait_ms=executor_wait_ms,
+            worker_elapsed_ms=worker_elapsed_ms,
+            stage_elapsed_ms=stage_elapsed_ms,
             error_kind=error_kind,
         )
 
@@ -697,7 +782,12 @@ class ObservabilityLogger:
                 elif key == "error_kind":
                     if not isinstance(value, str) or value not in _WORKFLOW_UI_ERROR_KINDS:
                         value = None
-                elif key == "elapsed_ms":
+                elif key in {
+                    "elapsed_ms",
+                    "executor_wait_ms",
+                    "worker_elapsed_ms",
+                    "stage_elapsed_ms",
+                }:
                     if (
                         not isinstance(value, (int, float))
                         or isinstance(value, bool)
@@ -707,6 +797,12 @@ class ObservabilityLogger:
                         value = None
                     else:
                         value = round(float(value), 3)
+                elif key == "stage":
+                    if (
+                        not isinstance(value, str)
+                        or value not in _ALL_WORKFLOW_UI_SERVER_STAGE_NAMES
+                    ):
+                        value = None
                 elif key == "protocol_version":
                     value = self._safe_protocol_version(value)
                 elif key == "supervisor_id":
@@ -822,9 +918,81 @@ class ObservabilityLogger:
                 args=(),
                 exc_info=None,
             )
-            handler.emit(record)
+            handler.handle(record)
         except Exception:
             return
+
+
+async def run_workflow_ui_server_worker_stage(
+    stage: str,
+    function: Callable[_P, _T],
+    *args: _P.args,
+    **kwargs: _P.kwargs,
+) -> _T:
+    """Run one fixed Workflow UI worker stage and record queue/execution time."""
+    context = _workflow_ui_stage_context.get()
+    if context is None:
+        return await asyncio.to_thread(function, *args, **kwargs)
+    submitted_at = monotonic()
+
+    def execute() -> _T:
+        worker_started_at = monotonic()
+        error_kind: str | None = None
+        try:
+            return function(*args, **kwargs)
+        except BaseException:
+            error_kind = "worker_error"
+            raise
+        finally:
+            worker_finished_at = monotonic()
+            if context is not None:
+                context.observer.workflow_ui_server_stage(
+                    request_id=context.request_id,
+                    route_template=context.route_template,
+                    stage=stage,
+                    executor_wait_ms=max(0.0, worker_started_at - submitted_at) * 1000.0,
+                    worker_elapsed_ms=max(0.0, worker_finished_at - worker_started_at) * 1000.0,
+                    stage_elapsed_ms=max(0.0, worker_finished_at - submitted_at) * 1000.0,
+                    error_kind=error_kind,
+                )
+
+    return await asyncio.to_thread(execute)
+
+
+def record_workflow_ui_server_stage(stage: str, started_at: float) -> None:
+    context = _workflow_ui_stage_context.get()
+    if context is None:
+        return
+    context.observer.workflow_ui_server_stage(
+        request_id=context.request_id,
+        route_template=context.route_template,
+        stage=stage,
+        stage_elapsed_ms=max(0.0, monotonic() - started_at) * 1000.0,
+    )
+
+
+@contextmanager
+def workflow_ui_server_stage_timer(stage: str) -> Iterator[None]:
+    """Record one fixed event-loop stage without adding data from the request."""
+    context = _workflow_ui_stage_context.get()
+    if context is None:
+        yield
+        return
+    started_at = monotonic()
+    error_kind: str | None = None
+    try:
+        yield
+    except BaseException:
+        error_kind = "worker_error"
+        raise
+    finally:
+        context.observer.workflow_ui_server_stage(
+            request_id=context.request_id,
+            route_template=context.route_template,
+            stage=stage,
+            stage_elapsed_ms=max(0.0, monotonic() - started_at) * 1000.0,
+            error_kind=error_kind,
+        )
 
 
 class MCPObservabilityMiddleware:
@@ -884,6 +1052,13 @@ class WorkflowUiObservabilityMiddleware:
             method = "OTHER"
         route_template = workflow_ui_route_template(scope.get("path"), method) or "unknown"
         request_id = self._request_id(scope)
+        stage_context_token = _workflow_ui_stage_context.set(
+            _WorkflowUiStageContext(
+                observer=self.observer,
+                request_id=request_id,
+                route_template=route_template,
+            )
+        )
         started_at = monotonic()
         status: int | None = None
         response_started_at: float | None = None
@@ -908,6 +1083,7 @@ class WorkflowUiObservabilityMiddleware:
             error_kind = "server_error"
             raise
         finally:
+            _workflow_ui_stage_context.reset(stage_context_token)
             ended_at = response_started_at if response_started_at is not None else monotonic()
             elapsed_ms = max(0.0, (ended_at - started_at) * 1000.0)
             if error_kind is None and status is not None:

@@ -8,6 +8,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..observability import (
+    record_workflow_ui_server_stage,
+    run_workflow_ui_server_worker_stage,
+)
+
 if TYPE_CHECKING:
     from .service import WorkflowListSummary
 
@@ -54,13 +59,19 @@ class WorkflowSummaryStatusProjection:
         ],
         version_builder: Callable[[str, str, str, str, tuple[object, ...]], str],
     ) -> list[WorkflowListSummary]:
-        initial = await asyncio.to_thread(list_reader, self._state_root, limit)
-        signatures = await asyncio.to_thread(
+        initial = await run_workflow_ui_server_worker_stage(
+            "history.ledger_read_initial", list_reader, self._state_root, limit
+        )
+        signatures = await run_workflow_ui_server_worker_stage(
+            "history.evidence_signature",
             signature_reader,
             self._state_root,
             tuple((row.workflow_id, row.run_id) for row in initial),
         )
-        current = await asyncio.to_thread(list_reader, self._state_root, limit)
+        current = await run_workflow_ui_server_worker_stage(
+            "history.ledger_read_recheck", list_reader, self._state_root, limit
+        )
+        projection_started_at = time.monotonic()
         initial_by_id = {row.workflow_id: row for row in initial}
         signatures = {
             row.workflow_id: signatures.get(row.workflow_id)
@@ -130,6 +141,7 @@ class WorkflowSummaryStatusProjection:
             if candidate is not None:
                 self._enqueue(candidate)
         self._schedule()
+        record_workflow_ui_server_stage("history.cache_projection", projection_started_at)
         return projected
 
     @property
