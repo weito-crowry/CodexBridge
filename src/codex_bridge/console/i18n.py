@@ -7,6 +7,7 @@ as a template. Named arguments are interpolated after catalog lookup.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ from shiboken6 import isValid
 
 _CATALOG_PATH = Path(__file__).with_name("locales") / "ja-JP.json"
 _CATALOG: dict[str, str] = json.loads(_CATALOG_PATH.read_text(encoding="utf-8"))
+_LOGGER = logging.getLogger(__name__)
 _LANGUAGE = "en"
 _QT_TRANSLATOR: QTranslator | None = None
 
@@ -85,9 +87,37 @@ def initialize_language(
     return _LANGUAGE
 
 
-def save_language(settings: QSettings, selected: str) -> None:
-    settings.setValue("language", selected if selected in ("system", "ja-JP", "en") else "en")
-    settings.sync()
+def save_language(settings: QSettings, selected: str) -> bool:
+    old_value = settings.value("language", None)
+    selected_value = selected if selected in ("system", "ja-JP", "en") else "en"
+    try:
+        settings.setValue("language", selected_value)
+        settings.sync()
+        status = settings.status()
+        saved_value = settings.value("language", None)
+    except Exception:
+        _restore_language(settings, old_value)
+        _LOGGER.error("Failed to save Console language selection.")
+        return False
+    if status == QSettings.Status.NoError and saved_value == selected_value:
+        return True
+    _restore_language(settings, old_value)
+    if status == QSettings.Status.NoError:
+        _LOGGER.error("Failed to save Console language selection: QSettings readback mismatch.")
+    else:
+        _LOGGER.error("Failed to save Console language selection: QSettings status %s", status)
+    return False
+
+
+def _restore_language(settings: QSettings, old_value: object) -> None:
+    try:
+        if old_value is None:
+            settings.remove("language")
+        else:
+            settings.setValue("language", old_value)
+        settings.sync()
+    except Exception:
+        return
 
 
 def install_language_menu(menu: Any, settings: QSettings) -> None:
@@ -104,6 +134,15 @@ def install_language_menu(menu: Any, settings: QSettings) -> None:
         action.setCheckable(True)
         action.setChecked(key == selected)
         group.addAction(action)
-        action.triggered.connect(
-            lambda checked=False, value=key: save_language(settings, value) if checked else None
-        )
+
+        def save_selection(checked: bool = False, value: str = key) -> None:
+            if not checked:
+                return
+            previous = settings.value("language", "system")
+            if save_language(settings, value):
+                return
+            previous = previous if previous in ("system", "ja-JP", "en") else "en"
+            for candidate in group.actions():
+                candidate.setChecked(candidate.data() == previous)
+
+        action.triggered.connect(save_selection)

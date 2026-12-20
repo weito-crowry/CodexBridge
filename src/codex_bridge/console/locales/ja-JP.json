@@ -99,7 +99,6 @@
   "attempt_started": "実行試行開始",
   "awaiting_receipt": "receipt待ち",
   "branch_selected": "分岐選択",
-  "break": "break",
   "case {case_index}": "case {case_index}",
   "condition": "条件成立",
   "continue": "継続",

@@ -31,6 +31,11 @@ class ConsoleApplication:
         startup_error_presenter: Callable[[str], None] | None = None,
     ) -> None:
         self.application = application_factory([sys.argv[0]])
+        # Initialize localization before constructing the shared runtime or either view.
+        # Keep this import local so importing the CLI entry point does not require Qt.
+        from ..i18n import initialize_language
+
+        initialize_language(appearance_settings)
         self.application.setStyle("Fusion")
         self.application.setWindowIcon(icon_factory())
         self.api_client = api_client_factory(config.base_url, self.application)
