@@ -4,6 +4,7 @@ import time
 from dataclasses import replace
 
 import pytest
+from PySide6.QtCore import QSettings
 
 from codex_bridge.console import bridge_lifecycle_actions as lifecycle_actions_module
 from codex_bridge.console import bridge_readiness as bridge_readiness_module
@@ -21,6 +22,7 @@ from codex_bridge.console.common.runtime import RuntimeController
 from codex_bridge.console.config import ConsoleConfig
 from codex_bridge.console.i18n import tr
 from codex_bridge.console.main_window import MainWindow
+from codex_bridge.console.runtime_launcher import DetachedLaunchResult
 from codex_bridge.console.tunnel_resolver import TunnelCandidate, TunnelResolutionError
 from codex_bridge.tunnel_profile import TunnelProfileError, TunnelProfileResult
 from tests.console_main_window_test_support import (
@@ -1158,6 +1160,7 @@ def _owned_window(
     tunnel: StableTunnel | None = None,
     *,
     pid: int | None = 1234,
+    appearance_settings: QSettings | None = None,
 ) -> tuple[MainWindow, FakeClient, FakeLauncher]:
     _application()
     client = FakeClient()
@@ -1171,6 +1174,7 @@ def _owned_window(
         runtime_launcher=launcher,
         tunnel_supervisor=tunnel,
         tray_available=False,
+        appearance_settings=appearance_settings,
     )
     probe.result(CodexResolution("C:/Codex/codex.exe", "1.2.3", "path"))
     client.failure("health", "Bridge unavailable")
@@ -1430,6 +1434,109 @@ def test_exit_uses_dynamic_managed_stop_budget_and_extends_active_confirmation(
     window._finish_exit()
     assert window._exit_finished
     window.close()
+
+
+def test_console_restart_relaunches_only_the_console_and_is_single_shot() -> None:
+    window, client, launcher = _owned_window()
+    runtime = window._runtime_controller
+    restart_calls: list[object] = []
+    shutdown_workflows: list[bool] = []
+    quit_calls: list[bool] = []
+
+    class ConsoleRestartLauncher:
+        def launch(self, handoff):
+            restart_calls.append(handoff)
+            return DetachedLaunchResult(True, 9876)
+
+        def cancel(self, _process_id) -> None:
+            raise AssertionError("a successful Console restart must not be cancelled")
+
+    runtime._console_restart_launcher = ConsoleRestartLauncher()
+    callbacks = runtime._exit_callbacks
+    assert callbacks is not None
+    runtime.bind_exit_callbacks(
+        replace(
+            callbacks,
+            shutdown_workflows=lambda: shutdown_workflows.append(True),
+            quit_application=lambda: quit_calls.append(True),
+        )
+    )
+
+    runtime.request_console_restart()
+    runtime.request_console_restart()
+
+    assert len(restart_calls) == 1
+    handoff = restart_calls[0]
+    assert handoff.control_token == runtime._control_token
+    assert handoff.managed_launch
+    assert handoff.detached_pid == 1234
+    assert shutdown_workflows == []
+    assert client.control_requests == []
+    assert runtime.tunnel.closed == 0
+    assert launcher.closes == 1
+    assert runtime._closing
+    assert runtime._exit_finished
+    assert quit_calls == [True]
+    window.close()
+
+
+def test_console_restart_spawn_failure_keeps_the_current_console_running() -> None:
+    window, client, launcher = _owned_window()
+    runtime = window._runtime_controller
+    failure_messages: list[bool] = []
+    quit_calls: list[bool] = []
+
+    class FailedConsoleRestartLauncher:
+        def launch(self, _handoff):
+            return DetachedLaunchResult(False, None)
+
+    runtime._console_restart_launcher = FailedConsoleRestartLauncher()
+    callbacks = runtime._exit_callbacks
+    assert callbacks is not None
+    runtime.bind_exit_callbacks(
+        replace(
+            callbacks,
+            show_console_restart_failure=lambda: failure_messages.append(True),
+            quit_application=lambda: quit_calls.append(True),
+        )
+    )
+
+    runtime.request_console_restart()
+
+    assert failure_messages == [True]
+    assert quit_calls == []
+    assert not runtime._closing
+    assert not runtime._exit_finished
+    assert not runtime._console_restart_requested
+    assert not client.aborted_all
+    assert client.control_requests == []
+    assert runtime.tunnel.closed == 0
+    assert launcher.closes == 0
+    runtime._closing = True
+    window.close()
+
+
+def test_v1_console_restart_preserves_window_geometry(tmp_path) -> None:
+    settings = QSettings(str(tmp_path / "console.ini"), QSettings.Format.IniFormat)
+    window, _client, _launcher = _owned_window(appearance_settings=settings)
+    window.resize(760, 520)
+    window.show()
+    _application().processEvents()
+    expected_geometry = window.saveGeometry()
+    runtime = window._runtime_controller
+
+    class ConsoleRestartLauncher:
+        def launch(self, _handoff):
+            return DetachedLaunchResult(True, 9876)
+
+    runtime._console_restart_launcher = ConsoleRestartLauncher()
+    runtime.request_console_restart()
+
+    assert settings.value("console/v1/geometry") == expected_geometry
+    restarted_window, _client, _launcher = _owned_window(appearance_settings=settings)
+    assert restarted_window.geometry() == window.geometry()
+    window.close()
+    restarted_window.close()
 
 
 def test_owned_ready_bridge_enables_stop_and_restart_with_process_local_token() -> None:

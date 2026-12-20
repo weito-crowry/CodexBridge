@@ -533,6 +533,7 @@ class MainWindow(QMainWindow):
         self._global_stream_retry_initial_ms = 1_500
         self._global_stream_retry_max_ms = 30_000
         self._set_initial_size()
+        self._restore_window_geometry()
         self._build_timers()
         runtime_callbacks.bind_v1_runtime_services(
             self,
@@ -775,6 +776,14 @@ class MainWindow(QMainWindow):
         height = min(850, available_height, max(480, available_height - 64))
         self.setMinimumSize(0, 0)
         self.resize(width, height)
+
+    def _restore_window_geometry(self) -> None:
+        geometry = self._appearance_settings.value("console/v1/geometry")
+        if geometry is not None:
+            try:
+                self.restoreGeometry(geometry)
+            except (RuntimeError, TypeError):
+                pass
 
     @staticmethod
     def _quit_qapplication() -> None:
@@ -1321,6 +1330,11 @@ class MainWindow(QMainWindow):
             abort_update()
 
     def _cleanup_view_resources(self) -> None:
+        try:
+            self._appearance_settings.setValue("console/v1/geometry", self.saveGeometry())
+            self._appearance_settings.sync()
+        except (RuntimeError, TypeError):
+            pass
         if self._usage_history_window is not None:
             self._usage_history_window.close()
         if self.tray_icon is not None:
@@ -1337,4 +1351,13 @@ class MainWindow(QMainWindow):
             self,
             tr("Settings"),
             tr("Console could not restart. Launch it again to apply the validated settings."),
+        )
+
+    def _show_console_restart_failure(self) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        QMessageBox.warning(
+            self,
+            tr("Restart Console"),
+            tr("Console could not restart. The current Console is still running."),
         )

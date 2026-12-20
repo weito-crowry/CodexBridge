@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -16,6 +17,7 @@ from .console.common.ui_version import (
     resolve_ui_version,
 )
 from .console.config import ConsoleConfig, ConsoleConfigurationError
+from .console.console_restart import ConsoleRestartHandoff, wait_for_restart_parent_exit
 from .runtime_mode import INTERNAL_RUNTIME_FLAG, WORKFLOW_WORKER_FLAG
 
 _MISSING_EXTRA_MESSAGE = (
@@ -193,6 +195,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = _parser().parse_args(arguments)
     try:
+        restart_handoff = ConsoleRestartHandoff.from_environment(os.environ)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if restart_handoff is not None:
+        wait_for_restart_parent_exit(restart_handoff)
+    try:
         explicit_port = None if args.ui_port is None else args.ui_port
         config = ConsoleConfig.from_sources(
             explicit_port=explicit_port,
@@ -227,6 +236,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             appearance_settings=settings,
             ui_version=ui_version,
             startup_error_presenter=_show_v2_startup_error,
+            restart_handoff=restart_handoff,
         )
         return application.run()
     except ConsoleStartupError as exc:

@@ -24,6 +24,11 @@ from ..codex_resolver import (
     enumerate_candidates,
 )
 from ..config import ConsoleConfig
+from ..console_restart import (
+    ConsoleRestartHandoff,
+    ConsoleRestartLauncher,
+    current_process_creation_time_100ns,
+)
 from ..i18n import tr
 from ..runtime_launcher import BridgeRuntimeLauncher
 from ..tunnel_resolver import TunnelResolutionError
@@ -71,6 +76,7 @@ class RuntimeSession:
     _config: ConsoleConfig = field(repr=False)
     _restart_after_settings_apply: bool = False
     _restart_arguments: tuple[str, ...] | None = field(default=None, repr=False)
+    _console_restart_requested: bool = False
     _tunnel_resolution_error: str | None = None
     _tunnel_resolution_status: str = "not_run"
     _tunnel_profile_status: str = "not_run"
@@ -291,6 +297,7 @@ class RuntimeExitCallbacks:
     reset_history_requests: Callable[[], None]
     cleanup_view_resources: Callable[[], None]
     show_restart_failure: Callable[[], None]
+    show_console_restart_failure: Callable[[], None]
     quit_application: Callable[[], None]
     prepare_exit: Callable[[], bool] | None = None
 
@@ -308,6 +315,7 @@ class RuntimeController(QObject):
 
     _restart_after_settings_apply = RuntimeSessionAlias[bool]("_restart_after_settings_apply")
     _restart_arguments = RuntimeSessionAlias[tuple[str, ...] | None]("_restart_arguments")
+    _console_restart_requested = RuntimeSessionAlias[bool]("_console_restart_requested")
     _tunnel_resolution_error = RuntimeSessionAlias[str | None]("_tunnel_resolution_error")
     _tunnel_resolution_status = RuntimeSessionAlias[str]("_tunnel_resolution_status")
     _tunnel_profile_status = RuntimeSessionAlias[str]("_tunnel_profile_status")
@@ -366,6 +374,7 @@ class RuntimeController(QObject):
         parent: QObject | None = None,
         codex_probe: Any | None = None,
         runtime_launcher: Any | None = None,
+        console_restart_launcher: Any | None = None,
         tunnel_supervisor: Any | None = None,
     ) -> None:
         super().__init__(parent)
@@ -374,6 +383,11 @@ class RuntimeController(QObject):
         self._codex_probe = codex_probe if codex_probe is not None else self._new_codex_probe()
         self._launcher = (
             runtime_launcher if runtime_launcher is not None else BridgeRuntimeLauncher()
+        )
+        self._console_restart_launcher = (
+            console_restart_launcher
+            if console_restart_launcher is not None
+            else ConsoleRestartLauncher()
         )
         self._tunnel = (
             tunnel_supervisor if tunnel_supervisor is not None else self._new_tunnel_supervisor()
@@ -489,6 +503,25 @@ class RuntimeController(QObject):
         self._restart_after_settings_apply = True
         self._restart_arguments = None if arguments is None else tuple(arguments)
 
+    def request_console_restart(self) -> None:
+        if self._closing or self._exit_finished or self._console_restart_requested:
+            return
+        self._console_restart_requested = True
+        self._begin_exit()
+
+    def restore_console_restart_handoff(self, handoff: ConsoleRestartHandoff) -> None:
+        self._control_token = handoff.control_token
+        self._detached_launch_started = handoff.managed_launch
+        self._detached_pid = handoff.detached_pid
+        self._detached_process_creation_time_100ns = handoff.detached_process_creation_time_100ns
+        self._managed_bridge_identity = handoff.managed_bridge_identity
+        self._managed_bridge_runtime_config = handoff.managed_bridge_runtime_config
+        self._launch_generation = handoff.launch_generation
+        if handoff.tunnel is not None:
+            adopt_tunnel = getattr(self._tunnel, "adopt_console_restart", None)
+            if callable(adopt_tunnel):
+                adopt_tunnel(handoff.tunnel)
+
     def _request_sigint(self) -> None:
         self.request_sigint()
 
@@ -506,11 +539,18 @@ class RuntimeController(QObject):
         if callbacks.prepare_exit is not None and not callbacks.prepare_exit():
             self._restart_after_settings_apply = False
             self._restart_arguments = None
+            self._console_restart_requested = False
+            return
+        console_restart = self._console_restart_requested
+        if console_restart and not self._launch_console_restart():
+            self._console_restart_requested = False
+            callbacks.show_console_restart_failure()
             return
         callbacks.close_auth()
         self._closing = True
-        callbacks.notify_workflow_readiness()
-        callbacks.shutdown_workflows()
+        if not console_restart:
+            callbacks.notify_workflow_readiness()
+            callbacks.shutdown_workflows()
         observer = getattr(self, "_bridge_runtime_observer", None)
         if observer is not None:
             observer.close()
@@ -533,10 +573,53 @@ class RuntimeController(QObject):
             self.timers.stop_confirmation_timer.stop()
         callbacks.reset_history_requests()
         self._codex_probe.abort()
+        if console_restart:
+            self._restart_after_settings_apply = False
+            self._restart_arguments = None
+            self._finish_exit()
+            return
         timeout_seconds = 12.0 if self.timers is None else self.timers.exit_timer.interval() / 1_000
         self._exit_deadline = monotonic() + timeout_seconds
         self.exit_timer.start()
         self._tunnel.close(on_finished=self._on_exit_tunnel_stopped)
+
+    def _launch_console_restart(self) -> bool:
+        tunnel_handoff = None
+        create_tunnel_handoff = getattr(self._tunnel, "console_restart_handoff", None)
+        if callable(create_tunnel_handoff):
+            tunnel_handoff = create_tunnel_handoff()
+        tunnel_actions = getattr(self._tunnel, "action_state", None)
+        if bool(getattr(tunnel_actions, "stop_enabled", False)) and tunnel_handoff is None:
+            return False
+        handoff = ConsoleRestartHandoff(
+            parent_pid=os.getpid(),
+            parent_creation_time_100ns=current_process_creation_time_100ns(),
+            managed_launch=self._detached_launch_started,
+            control_token=self._control_token,
+            detached_pid=self._detached_pid,
+            detached_process_creation_time_100ns=self._detached_process_creation_time_100ns,
+            managed_bridge_identity=self._managed_bridge_identity,
+            managed_bridge_runtime_config=self._managed_bridge_runtime_config,
+            launch_generation=self._launch_generation,
+            tunnel=tunnel_handoff,
+        )
+        try:
+            result = self._console_restart_launcher.launch(handoff)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return False
+        if not result.started:
+            return False
+        detach_tunnel = getattr(self._tunnel, "detach_for_console_restart", None)
+        if callable(detach_tunnel) and not detach_tunnel(tunnel_handoff):
+            # The replacement is waiting for this process to exit; a lost tunnel handoff
+            # would otherwise stop the still-owned process during Console teardown.
+            cancel_restart = getattr(self._console_restart_launcher, "cancel", None)
+            if callable(cancel_restart):
+                cancel_restart(result.pid)
+            return False
+        self._restart_after_settings_apply = False
+        self._restart_arguments = None
+        return True
 
     def _on_exit_tunnel_stopped(self) -> None:
         if self._exit_finished or self._exit_shutdown_pending:

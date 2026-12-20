@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..config import ConsoleConfig
+from ..console_restart import ConsoleRestartHandoff
 from .ui_version import DEFAULT_UI_VERSION, UIVersion
 
 
@@ -29,6 +30,7 @@ class ConsoleApplication:
         appearance_settings: Any | None = None,
         ui_version: UIVersion = DEFAULT_UI_VERSION,
         startup_error_presenter: Callable[[str], None] | None = None,
+        restart_handoff: ConsoleRestartHandoff | None = None,
     ) -> None:
         self.application = application_factory([sys.argv[0]])
         self.application.setStyle("Fusion")
@@ -49,6 +51,14 @@ class ConsoleApplication:
                 self.api_client,
                 parent=self.application,
             )
+            if restart_handoff is not None:
+                restore_handoff = getattr(
+                    self.runtime_controller,
+                    "restore_console_restart_handoff",
+                    None,
+                )
+                if callable(restore_handoff):
+                    restore_handoff(restart_handoff)
             self.main_window = selected_factory(
                 config,
                 api_client=self.api_client,

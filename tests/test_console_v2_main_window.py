@@ -25,11 +25,18 @@ from PySide6.QtWidgets import (
 
 from codex_bridge.config import WorkflowProjectConfig, WorkflowWorkspaceConfig
 from codex_bridge.console import thread_interactions
+from codex_bridge.console.bridge_process_recovery import (
+    BridgeEndpoint,
+    BridgeRuntimeConfig,
+    ManagedBridgeIdentity,
+)
 from codex_bridge.console.codex_resolver import CodexResolution
 from codex_bridge.console.codex_updates import CodexUpdateInfo
 from codex_bridge.console.common.runtime import RuntimeController
 from codex_bridge.console.composer_widget import ComposerWidget
 from codex_bridge.console.config import ConsoleConfig
+from codex_bridge.console.console_restart import ConsoleRestartHandoff
+from codex_bridge.console.runtime_launcher import DetachedLaunchResult
 from codex_bridge.console.tunnel_supervisor import TunnelActionState
 from codex_bridge.console.usage_history import get_usage_samples
 from codex_bridge.console.v2 import main_window as v2_main_window
@@ -74,6 +81,19 @@ class FakeSettings:
 
     def status(self) -> QSettings.Status:
         return self._status
+
+
+class FakeConsoleRestartLauncher:
+    def __init__(self, *, started: bool = True) -> None:
+        self.started = started
+        self.calls: list[object] = []
+
+    def launch(self, handoff: object) -> DetachedLaunchResult:
+        self.calls.append(handoff)
+        return DetachedLaunchResult(self.started, 9876 if self.started else None)
+
+    def cancel(self, _process_id: int | None) -> None:
+        raise AssertionError("unexpected replacement Console cancellation")
 
 
 def _application() -> QApplication:
@@ -576,6 +596,70 @@ def test_v2_shell_switches_placeholders_refreshes_only_runtime_and_shows_observe
     assert "console/v1/geometry" not in settings.values
 
 
+def test_v2_restart_handoff_reconnects_with_managed_bridge_ownership() -> None:
+    from tests.console_main_window_test_support import _config
+
+    application = _application()
+    config = _config()
+    client = FakeClient()
+    probe = FakeCodexProbe()
+    tunnel = StableTunnel()
+    runtime = RuntimeController(
+        config,
+        client,
+        parent=application,
+        codex_probe=probe,
+        runtime_launcher=FakeLauncher(),
+        tunnel_supervisor=tunnel,
+    )
+    runtime_config = BridgeRuntimeConfig(
+        (
+            BridgeEndpoint("mcp", "127.0.0.1", 18_000),
+            BridgeEndpoint("ui", "127.0.0.1", 18_001),
+        ),
+        2.0,
+    )
+    identity = ManagedBridgeIdentity(4321, 123456, "C:/runtime/python.exe", 3, runtime_config)
+    handoff = ConsoleRestartHandoff(
+        parent_pid=99,
+        parent_creation_time_100ns=88,
+        managed_launch=True,
+        control_token="restart-control-token",
+        detached_pid=identity.pid,
+        detached_process_creation_time_100ns=identity.creation_time_100ns,
+        managed_bridge_identity=identity,
+        managed_bridge_runtime_config=runtime_config,
+        launch_generation=identity.generation,
+        tunnel=None,
+    )
+    runtime.restore_console_restart_handoff(handoff)
+    settings = FakeSettings()
+    window = _main_window_type()(
+        config,
+        api_client=client,
+        runtime_controller=runtime,
+        appearance_settings=settings,
+        ui_version="v2",
+        tray_available=False,
+        diagnostics_reader=FakeDiagnosticsReader(),
+        codex_update_probe=FakeCodexUpdateProbe(),
+    )
+
+    assert runtime._control_token == "restart-control-token"
+    assert runtime._managed_bridge_identity == identity
+    assert runtime._detached_launch_started
+    assert [(key, path) for key, path, _query in client.requests] == [
+        ("health:0", "/healthz"),
+        ("bridge-status:0", "/ui-api/status"),
+        ("threads", "/ui-api/threads"),
+    ]
+    client.result("health:0", {"status": "ok"})
+    client.result("bridge-status:0", {"bridge": "ready", "app_server": "ready"})
+    assert runtime.snapshot().control_available
+    runtime._closing = True
+    window.close()
+
+
 def test_v2_sigint_uses_shared_runtime_exit_and_saves_window_state(
     v2_shell_factory,
 ) -> None:
@@ -599,6 +683,57 @@ def test_v2_sigint_uses_shared_runtime_exit_and_saves_window_state(
     assert settings.values["console/v2/geometry"]
     assert settings.values["console/v2/maximized"] is True
     assert "console/geometry" not in settings.values
+
+
+def test_v2_console_restart_preserves_runtime_and_window_settings() -> None:
+    window, client, runtime, _probe, settings = _window()
+    window.resize(760, 520)
+    window.show()
+    _application().processEvents()
+    restart_launcher = FakeConsoleRestartLauncher()
+    runtime._console_restart_launcher = restart_launcher
+    workflow_shutdowns: list[bool] = []
+    quit_calls: list[bool] = []
+    callbacks = runtime._exit_callbacks
+    assert callbacks is not None
+    runtime.bind_exit_callbacks(
+        replace(
+            callbacks,
+            shutdown_workflows=lambda: workflow_shutdowns.append(True),
+            quit_application=lambda: quit_calls.append(True),
+        )
+    )
+
+    runtime.request_console_restart()
+
+    assert len(restart_launcher.calls) == 1
+    assert runtime._exit_finished
+    assert runtime.tunnel.closed == 0
+    assert workflow_shutdowns == []
+    assert client.control_requests == []
+    assert client.aborted_all
+    assert settings.values["console/v2/geometry"]
+    assert settings.values["console/v2/maximized"] is False
+    assert quit_calls == [True]
+    window.close()
+
+
+def test_v2_console_restart_respects_existing_unsaved_edit_guard() -> None:
+    window, _client, runtime, _probe, _settings = _window()
+    restart_launcher = FakeConsoleRestartLauncher()
+    runtime._console_restart_launcher = restart_launcher
+    callbacks = runtime._exit_callbacks
+    assert callbacks is not None
+    runtime.bind_exit_callbacks(replace(callbacks, prepare_exit=lambda: False))
+
+    runtime.request_console_restart()
+
+    assert restart_launcher.calls == []
+    assert not runtime._closing
+    assert not runtime._exit_finished
+    assert not runtime._console_restart_requested
+    runtime._closing = True
+    window.close()
 
 
 def test_v2_settings_menu_can_select_v1_and_restarts_without_the_old_override(

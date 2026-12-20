@@ -7,7 +7,12 @@ from PySide6.QtCore import QCoreApplication, QProcess
 from PySide6.QtNetwork import QNetworkRequest
 from PySide6.QtWidgets import QApplication
 
-from codex_bridge.console.tunnel_supervisor import TunnelSupervisor, parse_tunnel_version
+from codex_bridge.console import tunnel_supervisor as tunnel_module
+from codex_bridge.console.tunnel_supervisor import (
+    TunnelProcessHandoff,
+    TunnelSupervisor,
+    parse_tunnel_version,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -95,6 +100,32 @@ class FakeProcess:
 
     def deleteLater(self) -> None:
         self.delete_calls += 1
+
+
+class FakeDetachedProcess:
+    def __init__(self, pid: int = 6543) -> None:
+        self.pid = pid
+        self.command: list[str] | None = None
+        self.options: dict[str, object] | None = None
+        self.returncode: int | None = None
+        self.terminate_calls = 0
+        self.kill_calls = 0
+
+    def __call__(self, command: list[str], **options: object) -> FakeDetachedProcess:
+        self.command = command
+        self.options = options
+        return self
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminate_calls += 1
+        self.returncode = 1
+
+    def kill(self) -> None:
+        self.kill_calls += 1
+        self.returncode = 1
 
 
 class FakeReply:
@@ -192,6 +223,148 @@ def test_version_preflight_runs_before_doctor_and_rejects_old_client() -> None:
     assert supervisor.state == "failed"
     assert supervisor.client_version is None
     assert doctor.start_calls == 0
+    supervisor.close()
+
+
+def test_console_restart_detaches_tunnel_process_without_stopping_it() -> None:
+    _application()
+    process = FakeDetachedProcess()
+    identity = {
+        "pid": process.pid,
+        "creation_time_100ns": 987654,
+        "image_path": "C:/tools/tunnel-client.exe",
+        "active": True,
+        "exit_code": 259,
+    }
+    supervisor = TunnelSupervisor(
+        executable="C:/tools/tunnel-client.exe",
+        profile="codex-bridge",
+        process_factory=lambda _parent: FakeProcess(),
+        run_process_factory=lambda parent: tunnel_module._DetachedTunnelProcess(
+            parent,
+            process_factory=process,
+            process_identity_reader=lambda _pid, **_kwargs: identity,
+        ),
+        network_manager=FakeNetworkManager(),
+        health_port_provider=lambda: 41_001,
+    )
+    supervisor._doctor_passed = True
+    supervisor.set_bridge_ready(True)
+
+    handoff = supervisor.console_restart_handoff()
+    assert handoff is not None
+    assert handoff.pid == process.pid
+    assert handoff.health_port == 41_001
+    assert supervisor.detach_for_console_restart(handoff)
+
+    assert process.command == [
+        "C:/tools/tunnel-client.exe",
+        "run",
+        "--profile",
+        "codex-bridge",
+        "--health.listen-addr",
+        "127.0.0.1:41001",
+    ]
+    assert process.terminate_calls == 0
+    assert process.kill_calls == 0
+    assert process.poll() is None
+    assert supervisor._process is None
+    supervisor.close()
+
+
+def test_restarted_console_adopts_tunnel_ownership_and_can_stop_that_process() -> None:
+    _application()
+    active = [True]
+    handoff = TunnelProcessHandoff(
+        7654,
+        321987,
+        "C:/tools/tunnel-client.exe",
+        41_002,
+        "supervisor-2",
+        7,
+        "readiness",
+    )
+    terminate_calls: list[tuple[int, dict[str, object]]] = []
+
+    def read_identity(process_id: int, **_kwargs) -> dict[str, int | str | bool]:
+        return {
+            "pid": process_id,
+            "creation_time_100ns": handoff.creation_time_100ns,
+            "image_path": handoff.image_path or "",
+            "active": active[0],
+            "exit_code": 0,
+        }
+
+    def terminate_process(process_id: int, **kwargs) -> bool:
+        terminate_calls.append((process_id, kwargs))
+        active[0] = False
+        return True
+
+    supervisor = TunnelSupervisor(
+        executable="C:/tools/tunnel-client.exe",
+        profile="codex-bridge",
+        process_factory=lambda _parent: FakeProcess(),
+        process_identity_reader=read_identity,
+        process_terminator=terminate_process,
+        network_manager=FakeNetworkManager(),
+        health_port_provider=lambda: 41_003,
+    )
+
+    assert supervisor.adopt_console_restart(handoff)
+    assert supervisor.state == "running"
+    assert supervisor.action_state.stop_enabled
+    assert supervisor._active_tunnel_pid == handoff.pid
+    assert supervisor.stop()
+    process = supervisor._process
+    assert process is not None
+    process._poll_process()
+
+    assert terminate_calls == [
+        (
+            handoff.pid,
+            {
+                "expected_creation_time_100ns": handoff.creation_time_100ns,
+                "expected_image_path": handoff.image_path,
+            },
+        )
+    ]
+    assert supervisor.state == "stopped"
+    assert not supervisor.action_state.stop_enabled
+    supervisor.close()
+
+
+def test_adopted_tunnel_waits_through_temporary_identity_read_failure() -> None:
+    _application()
+    handoff = TunnelProcessHandoff(
+        7655,
+        321988,
+        "C:/tools/tunnel-client.exe",
+        41_004,
+        "supervisor-3",
+        1,
+        "readiness",
+    )
+
+    def read_identity(_process_id: int, **_kwargs):
+        raise OSError("temporary process query failure")
+
+    supervisor = TunnelSupervisor(
+        executable="C:/tools/tunnel-client.exe",
+        profile="codex-bridge",
+        process_factory=lambda _parent: FakeProcess(),
+        process_identity_reader=read_identity,
+        network_manager=FakeNetworkManager(),
+        health_port_provider=lambda: 41_005,
+    )
+
+    assert supervisor.adopt_console_restart(handoff)
+    process = supervisor._process
+    assert process is not None
+    process._poll_process()
+
+    assert supervisor._process is process
+    assert supervisor.state == "running"
+    assert not supervisor.recovery_timer.isActive()
     supervisor.close()
 
 
