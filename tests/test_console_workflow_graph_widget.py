@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication, QGraphicsSimpleTextItem
 from codex_bridge.console.i18n import initialize_language, language
 from codex_bridge.console.workflow_graph_presentation import (
     default_node_shape,
-    shape_connection_points,
+    shape_port_point,
 )
 from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWidget
 
@@ -542,6 +542,63 @@ def test_run_graph_does_not_guess_loop_shapes_from_unrecognized_operations() -> 
     assert widget.graph_status_label.text() == ""
 
 
+def test_switch_without_model_edges_does_not_create_a_display_route() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    snapshot = _snapshot(
+        nodes=[
+            {
+                "node_id": "/do/0/choose",
+                "operation": "switch",
+                "parent_scope": "/do",
+                "order": 0,
+                "state": "unknown",
+                "completion_observed": False,
+                "executions": [],
+            }
+        ],
+        edges=[],
+        counts={"nodes": 1, "edges": 0, "executions": 0},
+    )
+
+    assert widget.set_snapshot("workflow-one", snapshot)
+
+    assert widget.edge_items == []
+    assert not any(item.data(0) == "switch_trunk" for item in widget.graph_scene.items())
+
+
+def test_initial_graph_scale_stays_readable_and_user_zoom_survives_structure_refresh() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    widget.resize(960, 620)
+    widget.show()
+    snapshot = _snapshot()
+    assert widget.set_snapshot("workflow-one", snapshot)
+    assert 0.75 <= widget.graph_view.transform().m11() <= 1.0
+
+    widget.graph_view.zoom_by(1.2)
+    transform = widget.graph_view.transform()
+    updated = dict(snapshot)
+    updated["snapshot_version"] = "sha256:" + "5" * 64
+    updated_nodes = list(snapshot["nodes"])
+    updated_nodes.append(
+        {
+            "node_id": "/do/1/after",
+            "operation": "set",
+            "parent_scope": "/do",
+            "order": 1,
+            "state": "not_started",
+            "completion_observed": False,
+            "executions": [],
+        }
+    )
+    updated["nodes"] = updated_nodes
+    updated["counts"] = {"nodes": 2, "edges": len(snapshot["edges"]), "executions": 3}
+    assert widget.set_snapshot("workflow-one", updated)
+    assert widget.graph_view.transform() == transform
+    widget.close()
+
+
 def test_clicking_a_graph_node_selects_its_execution_details() -> None:
     _app()
     widget = WorkflowExecutionGraphWidget()
@@ -568,6 +625,7 @@ def test_expanded_loop_modes_keep_repeat_and_zero_iteration_routes_on_shape_outl
         outer_id = "/do/0/outer"
         child_id = f"{outer_id}/do/0/leaf"
         start = widget.node_items[outer_id]
+        assert outer_id in widget._loop_end_items
         assert start.visual_shape == "loop_start"
         assert child_id not in widget.node_items
         widget._toggle_loop(outer_id)
@@ -580,33 +638,26 @@ def test_expanded_loop_modes_keep_repeat_and_zero_iteration_routes_on_shape_outl
         assert mode in start.toolTip()
         repeat = next(item for item in widget.edge_items if "loop repeat" in item.toolTip())
         expected_target = start if mode in {"for", "while"} else widget.node_items[child_id]
-        expected_start, expected_end = shape_connection_points(
-            end.shape(),
-            end.sceneBoundingRect(),
-            expected_target.shape(),
-            expected_target.sceneBoundingRect(),
+        expected_start = shape_port_point(end.shape(), end.sceneBoundingRect(), "left")
+        expected_end = shape_port_point(
+            expected_target.shape(), expected_target.sceneBoundingRect(), "left"
         )
-        path = repeat.path()
-        actual_start = QPointF(path.elementAt(0).x, path.elementAt(0).y)
-        actual_end = QPointF(path.elementAt(3).x, path.elementAt(3).y)
-        assert actual_start == expected_start
-        assert actual_end == expected_end
+        assert repeat.data(4) == expected_start
+        assert repeat.data(5) == expected_end
+        points = repeat.data(6)
+        assert all(
+            abs(first[0] - second[0]) < 0.01 or abs(first[1] - second[1]) < 0.01
+            for first, second in zip(points, points[1:], strict=False)
+        )
         child = widget.node_items[child_id]
-        exit_start, exit_end = shape_connection_points(
-            child.shape(),
-            child.sceneBoundingRect(),
-            end.shape(),
-            end.sceneBoundingRect(),
-        )
+        exit_start = shape_port_point(child.shape(), child.sceneBoundingRect(), "bottom")
+        exit_end = shape_port_point(end.shape(), end.sceneBoundingRect(), "top")
         scope_exit = next(
             item
             for item in widget.edge_items
-            if "scope exit" in item.toolTip()
-            and QPointF(item.path().elementAt(0).x, item.path().elementAt(0).y) == exit_start
+            if "scope exit" in item.toolTip() and item.data(4) == exit_start
         )
-        assert (
-            QPointF(scope_exit.path().elementAt(3).x, scope_exit.path().elementAt(3).y) == exit_end
-        )
+        assert scope_exit.data(5) == exit_end
         assert any(
             "zero iterations" in item.text()
             for item in widget.graph_scene.items()
@@ -636,7 +687,7 @@ def test_nested_loops_open_independently_and_execution_updates_keep_view_and_sel
 
     widget._toggle_loop(outer_id)
     assert inner_id in widget.node_items
-    assert inner_id not in widget._loop_end_items
+    assert inner_id in widget._loop_end_items
     widget._toggle_loop(inner_id)
     assert child_id in widget.node_items
     assert inner_id in widget._loop_end_items
@@ -722,8 +773,12 @@ def test_folded_loop_status_aggregates_observed_children_without_assuming_succes
             ),
         )
         loop = widget.node_items["/do/0/outer"]
+        loop_end = widget._loop_end_items["/do/0/outer"]
         assert loop.child_count == 1
         assert loop.display_state_override == expected
+        assert loop_end.child_count == 1
+        assert loop_end.child_summary == loop.child_summary
+        assert loop_end.display_state_override == expected
         assert "/do/0/outer/do/0/leaf" not in widget.node_items
 
 
@@ -772,6 +827,11 @@ def test_inline_loop_endpoints_share_the_existing_virtual_node_display_limit() -
         widget._toggle_loop(f"/do/{index}/loop")
 
     assert len(widget._loop_end_items) == 32
+    assert set(widget._loop_end_items) == {
+        loop_id
+        for loop_id in (f"/do/{index}/loop" for index in range(40))
+        if loop_id in widget.node_items
+    }
     assert widget._loop_display_limit > 0
     assert "display limit" in widget.graph_status_label.text()
     assert widget.selected_node_id == selected_id

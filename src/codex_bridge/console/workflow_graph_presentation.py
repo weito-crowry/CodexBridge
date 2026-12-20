@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
+from math import atan2, cos, hypot, pi, sin
 from typing import Literal
 
 from PySide6.QtCore import QPointF, QRectF
@@ -25,6 +28,16 @@ WORKFLOW_NODE_SHAPES: tuple[WorkflowNodeShape, ...] = (
     "loop_end",
 )
 _LOOP_MODES = frozenset({"for", "while", "repeat-until"})
+WorkflowPort = Literal["top", "bottom", "left", "right"]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowEdgeGeometry:
+    path: QPainterPath
+    arrowhead: QPainterPath
+    points: tuple[QPointF, ...]
+    start: QPointF
+    end: QPointF
 
 
 def default_node_shape(
@@ -144,3 +157,114 @@ def shape_connection_points(
     start = shape_boundary_point(source_path, source_bounds, target_bounds.center())
     end = shape_boundary_point(target_path, target_bounds, source_bounds.center())
     return start, end
+
+
+def shape_port_point(path: QPainterPath, bounds: QRectF, side: WorkflowPort) -> QPointF:
+    directions = {
+        "top": QPointF(0.0, -1.0),
+        "bottom": QPointF(0.0, 1.0),
+        "left": QPointF(-1.0, 0.0),
+        "right": QPointF(1.0, 0.0),
+    }
+    center = bounds.center()
+    direction = directions[side]
+    extent = max(bounds.width(), bounds.height(), 1.0) * 2.0
+    return shape_boundary_point(path, bounds, center + direction * extent)
+
+
+def orthogonal_edge_geometry(
+    points: Sequence[QPointF], *, arrow_size: float = 8.0
+) -> WorkflowEdgeGeometry:
+    """Build a right-angle edge with an arrowhead at its final target point."""
+    cleaned: list[QPointF] = []
+    for point in points:
+        if (
+            cleaned
+            and abs(cleaned[-1].x() - point.x()) < 0.01
+            and abs(cleaned[-1].y() - point.y()) < 0.01
+        ):
+            continue
+        if cleaned:
+            previous = cleaned[-1]
+            if abs(previous.x() - point.x()) > 0.01 and abs(previous.y() - point.y()) > 0.01:
+                cleaned.append(QPointF(previous.x(), point.y()))
+        cleaned.append(QPointF(point))
+    if len(cleaned) < 2:
+        point = cleaned[0] if cleaned else QPointF()
+        cleaned = [QPointF(point), QPointF(point.x(), point.y() + 1.0)]
+
+    path = QPainterPath(cleaned[0])
+    for point in cleaned[1:]:
+        path.lineTo(point)
+    start, end = cleaned[0], cleaned[-1]
+    previous = next(
+        (
+            point
+            for point in reversed(cleaned[:-1])
+            if hypot(end.x() - point.x(), end.y() - point.y()) > 0.01
+        ),
+        start,
+    )
+    angle = atan2(end.y() - previous.y(), end.x() - previous.x())
+    left = QPointF(
+        end.x() - arrow_size * cos(angle - pi / 6.0),
+        end.y() - arrow_size * sin(angle - pi / 6.0),
+    )
+    right = QPointF(
+        end.x() - arrow_size * cos(angle + pi / 6.0),
+        end.y() - arrow_size * sin(angle + pi / 6.0),
+    )
+    arrowhead = QPainterPath(end)
+    arrowhead.lineTo(left)
+    arrowhead.lineTo(right)
+    arrowhead.closeSubpath()
+    return WorkflowEdgeGeometry(path, arrowhead, tuple(cleaned), start, end)
+
+
+def edge_label_position(
+    points: Sequence[QPointF],
+    label_size: tuple[float, float],
+    obstacles: Sequence[QRectF],
+    occupied: Sequence[QRectF],
+) -> QPointF:
+    """Place a label beside an edge segment without covering known shapes or labels."""
+    width, height = label_size
+    segments = [
+        (hypot(end.x() - start.x(), end.y() - start.y()), start, end)
+        for start, end in zip(points, points[1:], strict=False)
+    ]
+    segments.sort(key=lambda segment: segment[0], reverse=True)
+    candidates: list[QPointF] = []
+    for length, start, end in segments:
+        if length < min(20.0, max(width, height) * 0.55):
+            continue
+        horizontal = abs(end.y() - start.y()) <= 0.01
+        for fraction in (0.5, 0.34, 0.66):
+            center_x = start.x() + (end.x() - start.x()) * fraction
+            center_y = start.y() + (end.y() - start.y()) * fraction
+            offsets = (
+                ((0.0, -(height / 2.0 + 7.0)), (0.0, height / 2.0 + 7.0))
+                if horizontal
+                else ((-(width / 2.0 + 7.0), 0.0), (width / 2.0 + 7.0, 0.0))
+            )
+            for offset_x, offset_y in offsets:
+                candidates.append(
+                    QPointF(center_x + offset_x - width / 2.0, center_y + offset_y - height / 2.0)
+                )
+    for position in candidates:
+        rect = QRectF(position.x(), position.y(), width, height).adjusted(-3.0, -2.0, 3.0, 2.0)
+        if not any(rect.intersects(obstacle) for obstacle in obstacles) and not any(
+            rect.intersects(other) for other in occupied
+        ):
+            return position
+    if candidates:
+        return candidates[0]
+    anchor = points[len(points) // 2] if points else QPointF()
+    return QPointF(anchor.x() + 8.0, anchor.y() - height - 4.0)
+
+
+def readable_fit_scale(graph_width: float, viewport_width: float) -> float:
+    """Prefer a readable initial zoom; larger graphs remain scrollable."""
+    available = max(1.0, viewport_width - 48.0)
+    fitted = available / max(1.0, graph_width)
+    return min(1.0, max(0.75, fitted))

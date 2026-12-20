@@ -3,14 +3,26 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSettings, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QTextCursor
+from PySide6.QtCore import QPointF, QRectF, QSettings, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPathStroker, QPalette, QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QGraphicsPathItem, QGraphicsTextItem, QMessageBox
+from PySide6.QtWidgets import (
+    QApplication,
+    QGraphicsEllipseItem,
+    QGraphicsPathItem,
+    QGraphicsSimpleTextItem,
+    QGraphicsTextItem,
+    QMessageBox,
+)
 
-from codex_bridge.console.i18n import initialize_language, language
+from codex_bridge.console.i18n import initialize_language, language, tr
+from codex_bridge.console.workflow_definition_graph_model import (
+    WorkflowDefinitionGraph,
+    parse_workflow_definition_graph,
+)
 from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
-from codex_bridge.console.workflow_graph_presentation import shape_connection_points
+from codex_bridge.console.workflow_graph_presentation import shape_port_point
+from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWidget
 
 
 def _app() -> QApplication:
@@ -414,6 +426,26 @@ def test_loop_shapes_inline_nested_bodies_and_session_shape_presets_keep_source_
     widget.reset_shape_button.click()
     assert widget.node_items[outer_pointer]._shape == "loop_start"
     assert dialog.yaml_editor.toPlainText() == original_source
+    assert f"@loop:{outer_pointer}:start" in widget._display_items
+    assert f"@loop:{outer_pointer}:end" in widget._display_items
+    assert leaf_pointer not in widget.node_items
+    collapsed_end = widget._display_items[f"@loop:{outer_pointer}:end"]
+    assert collapsed_end._shape == "loop_end"
+    collapsed_body_edge = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem)
+        and item.data(0) == "loop_body"
+        and item.data(1) == outer_pointer
+    )
+    assert collapsed_body_edge.data(4) == shape_port_point(
+        widget._display_items[f"@loop:{outer_pointer}:start"].shape(),
+        widget._display_items[f"@loop:{outer_pointer}:start"].sceneBoundingRect(),
+        "bottom",
+    )
+    assert collapsed_body_edge.data(5) == shape_port_point(
+        collapsed_end.shape(), collapsed_end.sceneBoundingRect(), "top"
+    )
 
     widget._toggle_loop(outer_pointer)
     assert middle_pointer in widget.node_items
@@ -524,6 +556,8 @@ def test_expanded_definition_loop_edges_attach_to_the_matching_loop_outlines() -
     pointers = (empty_for, single_while, outer_for, inner_repeat)
     for pointer in pointers:
         widget._toggle_loop(pointer)
+    assert f"@loop:{empty_for}:start" in widget._display_items
+    assert f"@loop:{empty_for}:end" in widget._display_items
 
     path_items = {
         (
@@ -533,7 +567,7 @@ def test_expanded_definition_loop_edges_attach_to_the_matching_loop_outlines() -
             str(item.data(3)),
         ): item
         for item in widget.graph_scene.items()
-        if isinstance(item, QGraphicsPathItem)
+        if isinstance(item, QGraphicsPathItem) and item.data(0) != "edge_arrowhead"
     }
     expanded_child_entries = {
         f"@scope:{model.node(pointer).child_scope}:entry" for pointer in pointers
@@ -548,17 +582,28 @@ def test_expanded_definition_loop_edges_attach_to_the_matching_loop_outlines() -
     def assert_path(edge_key: tuple[str, str, str, str], source_id: str, target_id: str) -> None:
         source_item = widget._display_items.get(source_id) or widget.node_items[source_id]
         target_item = widget._display_items.get(target_id) or widget.node_items[target_id]
-        start, end = shape_connection_points(
-            source_item.shape(),
-            source_item.sceneBoundingRect(),
-            target_item.shape(),
-            target_item.sceneBoundingRect(),
+        edge_item = path_items[edge_key]
+        kind = edge_key[0]
+        if kind == "loop_repeat":
+            start = shape_port_point(source_item.shape(), source_item.sceneBoundingRect(), "left")
+            end = shape_port_point(target_item.shape(), target_item.sceneBoundingRect(), "left")
+        elif kind == "loop_exit" and source_id.endswith(":start"):
+            start = shape_port_point(source_item.shape(), source_item.sceneBoundingRect(), "right")
+            end = shape_port_point(target_item.shape(), target_item.sceneBoundingRect(), "top")
+        else:
+            start = shape_port_point(source_item.shape(), source_item.sceneBoundingRect(), "bottom")
+            end = shape_port_point(target_item.shape(), target_item.sceneBoundingRect(), "top")
+        actual_start = edge_item.data(4)
+        actual_end = edge_item.data(5)
+        assert isinstance(actual_start, QPointF) and abs(actual_start.x() - start.x()) < 0.01
+        assert abs(actual_start.y() - start.y()) < 0.01
+        assert isinstance(actual_end, QPointF) and abs(actual_end.x() - end.x()) < 0.01
+        assert abs(actual_end.y() - end.y()) < 0.01
+        route_points = edge_item.data(6)
+        assert all(
+            abs(first[0] - second[0]) < 0.01 or abs(first[1] - second[1]) < 0.01
+            for first, second in zip(route_points, route_points[1:], strict=False)
         )
-        path = path_items[edge_key].path()
-        actual_start = path.elementAt(0)
-        actual_end = path.elementAt(path.elementCount() - 1)
-        assert (actual_start.x, actual_start.y) == (start.x(), start.y())
-        assert (actual_end.x, actual_end.y) == (end.x(), end.y())
 
     def loop_start(pointer: str) -> str:
         return f"@loop:{pointer}:start"
@@ -762,4 +807,255 @@ def test_d5_repair_and_d7_process_issues_recipes_expand_from_their_real_source()
         assert f"@loop:{loop.pointer}:end" in widget._display_items
         assert all(not key.startswith("@loop:") for key in widget.node_items)
         assert dialog.yaml_editor.toPlainText() == source
+        dialog.force_close()
+
+
+def _switch_source(case_rows: tuple[tuple[str, str, bool], ...]) -> str:
+    lines = [
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}",
+        "evaluate: {language: jq, mode: strict}",
+        "do:",
+        "  - choose:",
+        "      switch:",
+    ]
+    if not case_rows:
+        lines.append("        []")
+    for name, target, is_default in case_rows:
+        if is_default:
+            lines.append(f"        - {name}: {{then: {target}}}")
+        else:
+            lines.append(f'        - {name}: {{when: "${{ .route }}", then: {target}}}')
+    target_names = dict.fromkeys(target for _name, target, _default in case_rows)
+    for target_name in target_names:
+        lines.append(f"  - {target_name}: {{set: {{value: 1}}}}")
+    return "\n".join((*lines, ""))
+
+
+def _run_snapshot_from_model(model: WorkflowDefinitionGraph) -> dict[str, object]:
+    nodes: list[dict[str, object]] = []
+    for node in model.nodes:
+        record: dict[str, object] = {
+            "node_id": node.pointer,
+            "operation": node.operation,
+            "parent_scope": node.scope_pointer,
+            "order": node.order,
+            "state": "unknown",
+            "completion_observed": False,
+            "executions": [],
+        }
+        if node.loop_mode is not None:
+            record["loop_mode"] = node.loop_mode
+        if node.child_scope is not None:
+            record["child_scope"] = node.child_scope
+        nodes.append(record)
+    edges: list[dict[str, str]] = []
+    for edge in model.edges:
+        record = {"source": edge.source, "target": edge.target, "kind": edge.kind}
+        if edge.label is not None:
+            record["label"] = edge.label
+        edges.append(record)
+    return {
+        "schema_version": 1,
+        "workflow_id": "workflow-one",
+        "run_id": "switch-run",
+        "workflow_status": "running",
+        "coverage": "complete",
+        "coverage_reason": None,
+        "latest_event_id": 1,
+        "snapshot_version": "sha256:" + "9" * 64,
+        "truncated": False,
+        "counts": {"nodes": len(nodes), "edges": len(edges), "executions": 0},
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+
+def test_switch_routes_share_one_trunk_and_preserve_model_branches_in_both_graphs() -> None:
+    _app()
+    variants = (
+        ("zero cases", (), 0),
+        ("one case", (("default", "after", True),), 1),
+        (
+            "four targets",
+            (
+                ("case-a", "target-a", False),
+                ("case-b", "target-b", False),
+                ("case-c", "target-c", False),
+                ("default", "target-d", True),
+            ),
+            4,
+        ),
+        (
+            "four cases to one target",
+            (
+                ("case-a", "shared", False),
+                ("case-b", "shared", False),
+                ("case-c", "shared", False),
+                ("default", "shared", True),
+            ),
+            4,
+        ),
+    )
+    for _title, case_rows, case_count in variants:
+        source = _switch_source(case_rows)
+        model = parse_workflow_definition_graph(source)
+        assert model.error is None
+        switch = next(node for node in model.nodes if node.operation == "switch")
+        model_edges = [
+            edge
+            for edge in model.edges
+            if edge.source == switch.pointer and edge.kind in {"branch", "fallthrough"}
+        ]
+        assert sum(edge.kind == "branch" for edge in model_edges) == case_count
+        assert len(model_edges) == (1 if case_count == 0 else case_count)
+
+        dialog = _load_editable_graph(source)
+        definition = dialog.graph_widget
+        execution = WorkflowExecutionGraphWidget()
+        assert execution.set_snapshot("workflow-one", _run_snapshot_from_model(model))
+        run_switch = execution.node_items[switch.pointer]
+
+        definition_entry = next(
+            item
+            for item in definition.graph_scene.items()
+            if isinstance(item, QGraphicsEllipseItem) and item.data(0) == "@scope:/do:entry"
+        )
+        definition_exit = next(
+            item
+            for item in definition.graph_scene.items()
+            if isinstance(item, QGraphicsEllipseItem) and item.data(0) == "@scope:/do:exit"
+        )
+        first_definition = definition.node_items[switch.pointer]
+        last_definition = definition.node_items[model.nodes[-1].pointer]
+        assert (
+            definition_entry.sceneBoundingRect().bottom()
+            < first_definition.sceneBoundingRect().top()
+        )
+        assert (
+            definition_exit.sceneBoundingRect().top() > last_definition.sceneBoundingRect().bottom()
+        )
+        assert (
+            abs(
+                definition_entry.sceneBoundingRect().center().x()
+                - first_definition.sceneBoundingRect().center().x()
+            )
+            < 0.01
+        )
+
+        run_entry = execution.virtual_node_items["@scope:/do:entry"]
+        run_exit = execution.virtual_node_items["@scope:/do:exit"]
+        first_run = execution.node_items[switch.pointer]
+        last_run = execution.node_items[model.nodes[-1].pointer]
+        assert run_entry.sceneBoundingRect().bottom() < first_run.sceneBoundingRect().top()
+        assert run_exit.sceneBoundingRect().top() > last_run.sceneBoundingRect().bottom()
+
+        definition_paths = [
+            item
+            for item in definition.graph_scene.items()
+            if isinstance(item, QGraphicsPathItem)
+            and item.data(1) == switch.pointer
+            and item.data(0) in {"branch", "fallthrough"}
+        ]
+        run_paths = [
+            item
+            for item in execution.edge_items
+            if item.data(1) == switch.pointer and item.data(0) in {"branch", "fallthrough"}
+        ]
+        assert len(definition_paths) == len(model_edges)
+        assert len(run_paths) == len(model_edges)
+
+        for widget, paths, split_items in (
+            (
+                definition,
+                definition_paths,
+                [
+                    item
+                    for item in definition.graph_scene.items()
+                    if isinstance(item, QGraphicsPathItem)
+                    and item.data(0) == "switch_trunk"
+                    and item.data(1) == switch.pointer
+                ],
+            ),
+            (
+                execution,
+                run_paths,
+                [
+                    item
+                    for item in execution.graph_scene.items()
+                    if isinstance(item, QGraphicsPathItem)
+                    and item.data(0) == "switch_trunk"
+                    and item.data(1) == switch.pointer
+                ],
+            ),
+        ):
+            assert len(split_items) == 1
+            stem = split_items[0]
+            assert stem.brush().style() == Qt.BrushStyle.NoBrush
+            switch_item = (
+                definition.node_items[switch.pointer] if widget is definition else run_switch
+            )
+            expected_stem_start = shape_port_point(
+                switch_item.shape(), switch_item.sceneBoundingRect(), "bottom"
+            )
+            actual_stem_start = stem.path().elementAt(0)
+            assert abs(actual_stem_start.x - expected_stem_start.x()) < 0.01
+            assert abs(actual_stem_start.y - expected_stem_start.y()) < 0.01
+            for edge_item in paths:
+                assert edge_item.brush().style() == Qt.BrushStyle.NoBrush
+                route = edge_item.data(6)
+                assert all(
+                    abs(first[0] - second[0]) < 0.01 or abs(first[1] - second[1]) < 0.01
+                    for first, second in zip(route, route[1:], strict=False)
+                )
+                target_id = edge_item.data(2)
+                if isinstance(target_id, str) and not target_id.startswith("@scope:"):
+                    target_item = widget.node_items[target_id]
+                    target_point = edge_item.data(5)
+                    stroker = QPainterPathStroker()
+                    stroker.setWidth(1.0)
+                    outline = stroker.createStroke(target_item.shape())
+                    local_target = target_item.mapFromScene(target_point)
+                    assert outline.contains(local_target)
+
+            arrow_items = [
+                item
+                for item in widget.graph_scene.items()
+                if isinstance(item, QGraphicsPathItem)
+                and item.data(0) == "edge_arrowhead"
+                and item.data(1) in {"branch", "fallthrough"}
+                and item.data(2) == switch.pointer
+            ]
+            assert len(arrow_items) == len(model_edges)
+            assert all(item.brush().style() != Qt.BrushStyle.NoBrush for item in arrow_items)
+
+            expected_labels = {tr(edge.label) for edge in model_edges if edge.label}
+            if expected_labels:
+                if widget is definition:
+                    label_items = [
+                        item
+                        for item in definition._scene_text_items
+                        if item.toPlainText() in expected_labels
+                    ]
+                else:
+                    label_items = [
+                        item
+                        for item in execution.graph_scene.items()
+                        if isinstance(item, QGraphicsSimpleTextItem)
+                        and item.text() in expected_labels
+                    ]
+                assert len(label_items) == len(expected_labels)
+                node_items = (
+                    list(definition._display_items.values())
+                    if widget is definition
+                    else list(execution.node_items.values())
+                )
+                assert all(
+                    not label.sceneBoundingRect().intersects(node.sceneBoundingRect())
+                    for label in label_items
+                    for node in node_items
+                )
+
+        if case_count == 4 and case_rows[0][1] == "shared":
+            endpoints = {(item.data(5).x(), item.data(5).y()) for item in definition_paths}
+            assert len(endpoints) == 4
         dialog.force_close()
