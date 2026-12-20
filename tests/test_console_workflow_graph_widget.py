@@ -2,11 +2,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, QSettings, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QGraphicsSimpleTextItem
 
+from codex_bridge.console.i18n import initialize_language, language
+from codex_bridge.console.workflow_graph_presentation import (
+    default_node_shape,
+    shape_connection_points,
+)
 from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWidget
 
 
@@ -100,6 +105,164 @@ def _snapshot(**overrides: Any) -> dict[str, Any]:
     return value
 
 
+def _loop_snapshot(
+    mode: str = "for",
+    *,
+    child_state: str = "succeeded",
+    child_completion: bool = True,
+    owner_state: str = "unknown",
+    owner_completion: bool = False,
+    nested: bool = False,
+) -> dict[str, Any]:
+    outer_id = "/do/0/outer"
+    outer_scope = f"{outer_id}/do"
+    inner_id = f"{outer_scope}/0/inner"
+    inner_scope = f"{inner_id}/do"
+    child_id = f"{inner_scope}/0/leaf" if nested else f"{outer_scope}/0/leaf"
+    after_id = "/do/1/after"
+
+    def node(
+        node_id: str,
+        operation: str,
+        parent_scope: str,
+        order: int,
+        state: str,
+        completed: bool,
+        **metadata: Any,
+    ) -> dict[str, Any]:
+        return {
+            "node_id": node_id,
+            "operation": operation,
+            "parent_scope": parent_scope,
+            "order": order,
+            "state": state,
+            "completion_observed": completed,
+            "executions": [],
+            **metadata,
+        }
+
+    nodes = [
+        node(
+            outer_id,
+            mode,
+            "/do",
+            0,
+            owner_state,
+            owner_completion,
+            child_scope=outer_scope,
+        ),
+        node(
+            after_id,
+            "set",
+            "/do",
+            1,
+            "not_started",
+            False,
+        ),
+    ]
+    if nested:
+        nodes.extend(
+            (
+                node(
+                    inner_id,
+                    "while",
+                    outer_scope,
+                    0,
+                    "unknown",
+                    False,
+                    child_scope=inner_scope,
+                ),
+                node(child_id, "set", inner_scope, 0, child_state, child_completion),
+            )
+        )
+    else:
+        nodes.append(node(child_id, "set", outer_scope, 0, child_state, child_completion))
+
+    edges: list[dict[str, str]] = [
+        {"source": "@scope:/do:entry", "target": outer_id, "kind": "scope_entry"},
+        {
+            "source": outer_id,
+            "target": f"@scope:{outer_scope}:entry",
+            "kind": "loop_body",
+            "label": "enter body",
+        },
+        {
+            "source": outer_id,
+            "target": after_id,
+            "kind": "loop_exit",
+            "label": "zero iterations",
+        },
+        {
+            "source": f"@scope:{outer_scope}:entry",
+            "target": inner_id if nested else child_id,
+            "kind": "scope_entry",
+        },
+    ]
+    if nested:
+        edges.extend(
+            (
+                {
+                    "source": inner_id,
+                    "target": f"@scope:{inner_scope}:entry",
+                    "kind": "loop_body",
+                },
+                {
+                    "source": f"@scope:{inner_scope}:entry",
+                    "target": child_id,
+                    "kind": "scope_entry",
+                },
+                {
+                    "source": child_id,
+                    "target": f"@scope:{inner_scope}:exit",
+                    "kind": "scope_exit",
+                },
+                {
+                    "source": f"@scope:{inner_scope}:exit",
+                    "target": child_id,
+                    "kind": "loop_repeat",
+                    "label": "continue",
+                },
+            )
+        )
+    else:
+        edges.extend(
+            (
+                {
+                    "source": child_id,
+                    "target": f"@scope:{outer_scope}:exit",
+                    "kind": "scope_exit",
+                },
+                {
+                    "source": f"@scope:{outer_scope}:exit",
+                    "target": child_id,
+                    "kind": "loop_repeat",
+                    "label": "continue",
+                },
+                {
+                    "source": f"@scope:{outer_scope}:exit",
+                    "target": after_id,
+                    "kind": "loop_exit",
+                    "label": "break",
+                },
+            )
+        )
+    edges.append({"source": after_id, "target": "@scope:/do:exit", "kind": "scope_exit"})
+    return {
+        "schema_version": 1,
+        "workflow_id": "workflow-one",
+        "run_id": "loop-run",
+        "workflow_status": "running",
+        "coverage": "complete",
+        "coverage_reason": None,
+        "latest_event_id": 1,
+        "snapshot_version": "sha256:" + "3" * 64,
+        "truncated": False,
+        "counts": {"nodes": len(nodes), "edges": len(edges), "executions": 0},
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+
 def test_graph_draws_virtual_scope_edges_and_keeps_unknown_distinct() -> None:
     _app()
     widget = WorkflowExecutionGraphWidget()
@@ -108,9 +271,15 @@ def test_graph_draws_virtual_scope_edges_and_keeps_unknown_distinct() -> None:
 
     assert widget.graph_scene.items()
     assert widget.node_items["/do/0/loop"].state == "unknown"
+    assert widget.node_items["/do/0/loop"].visual_shape == "loop_start"
     assert widget.node_items["/do/0/loop"].toolTip() == "for · /do/0/loop · unknown"
+    assert "omits loop mode or child scope" in widget.graph_status_label.text()
     assert widget.metadata_label.text().find("partial") >= 0
     assert widget.metadata_label.text().find("workflow_not_confirmed") >= 0
+    assert any(
+        isinstance(item, QGraphicsSimpleTextItem) and "Scope:" in item.text()
+        for item in widget.graph_scene.items()
+    )
     assert len(widget.edge_items) == 3
     assert len(widget.virtual_node_items) == 2
     assert len(widget.graph_scene.items()) <= 2048
@@ -357,6 +526,22 @@ def test_graph_displays_unicode_node_names_and_rejects_invalid_snapshot_identity
     assert widget.snapshot_identity is not None
 
 
+def test_run_graph_does_not_guess_loop_shapes_from_unrecognized_operations() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    snapshot = _snapshot()
+    snapshot["nodes"] = [dict(snapshot["nodes"][0], operation="custom-operation")]
+    snapshot["edges"] = []
+    snapshot["counts"] = {"nodes": 1, "edges": 0, "executions": 3}
+
+    assert widget.set_snapshot("workflow-one", snapshot)
+
+    node = widget.node_items["/do/0/loop"]
+    assert node.visual_shape == "rounded_rectangle"
+    assert node._toggle is None
+    assert widget.graph_status_label.text() == ""
+
+
 def test_clicking_a_graph_node_selects_its_execution_details() -> None:
     _app()
     widget = WorkflowExecutionGraphWidget()
@@ -372,3 +557,257 @@ def test_clicking_a_graph_node_selects_its_execution_details() -> None:
     assert widget.selected_node_id == "/do/0/loop"
     assert "execution-1" in widget.detail_view.toPlainText()
     widget.close()
+
+
+def test_expanded_loop_modes_keep_repeat_and_zero_iteration_routes_on_shape_outlines() -> None:
+    _app()
+    for mode in ("for", "while", "repeat-until"):
+        widget = WorkflowExecutionGraphWidget()
+        snapshot = _loop_snapshot(mode)
+        assert widget.set_snapshot("workflow-one", snapshot)
+        outer_id = "/do/0/outer"
+        child_id = f"{outer_id}/do/0/leaf"
+        start = widget.node_items[outer_id]
+        assert start.visual_shape == "loop_start"
+        assert child_id not in widget.node_items
+        widget._toggle_loop(outer_id)
+
+        start = widget.node_items[outer_id]
+        end = widget._loop_end_items[outer_id]
+        assert start.visual_shape == default_node_shape(mode)
+        assert end.visual_shape == "loop_end"
+        assert child_id in widget.node_items
+        assert mode in start.toolTip()
+        repeat = next(item for item in widget.edge_items if "loop repeat" in item.toolTip())
+        expected_target = start if mode in {"for", "while"} else widget.node_items[child_id]
+        expected_start, expected_end = shape_connection_points(
+            end.shape(),
+            end.sceneBoundingRect(),
+            expected_target.shape(),
+            expected_target.sceneBoundingRect(),
+        )
+        path = repeat.path()
+        actual_start = QPointF(path.elementAt(0).x, path.elementAt(0).y)
+        actual_end = QPointF(path.elementAt(3).x, path.elementAt(3).y)
+        assert actual_start == expected_start
+        assert actual_end == expected_end
+        child = widget.node_items[child_id]
+        exit_start, exit_end = shape_connection_points(
+            child.shape(),
+            child.sceneBoundingRect(),
+            end.shape(),
+            end.sceneBoundingRect(),
+        )
+        scope_exit = next(
+            item
+            for item in widget.edge_items
+            if "scope exit" in item.toolTip()
+            and QPointF(item.path().elementAt(0).x, item.path().elementAt(0).y) == exit_start
+        )
+        assert (
+            QPointF(scope_exit.path().elementAt(3).x, scope_exit.path().elementAt(3).y) == exit_end
+        )
+        assert any(
+            "zero iterations" in item.text()
+            for item in widget.graph_scene.items()
+            if isinstance(item, QGraphicsSimpleTextItem)
+        )
+        assert any(
+            "break" in item.text()
+            for item in widget.graph_scene.items()
+            if isinstance(item, QGraphicsSimpleTextItem)
+        )
+        assert any(
+            "continue" in item.text()
+            for item in widget.graph_scene.items()
+            if isinstance(item, QGraphicsSimpleTextItem)
+        )
+
+
+def test_nested_loops_open_independently_and_execution_updates_keep_view_and_selection() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    snapshot = _loop_snapshot(nested=True)
+    assert widget.set_snapshot("workflow-one", snapshot)
+    outer_id = "/do/0/outer"
+    inner_id = f"{outer_id}/do/0/inner"
+    child_id = f"{inner_id}/do/0/leaf"
+    assert inner_id not in widget.node_items
+
+    widget._toggle_loop(outer_id)
+    assert inner_id in widget.node_items
+    assert inner_id not in widget._loop_end_items
+    widget._toggle_loop(inner_id)
+    assert child_id in widget.node_items
+    assert inner_id in widget._loop_end_items
+
+    widget.select_node(child_id)
+    widget.graph_view.scale(1.2, 1.2)
+    transform = widget.graph_view.transform()
+    updated = dict(snapshot)
+    updated["snapshot_version"] = "sha256:" + "4" * 64
+    updated["nodes"] = [
+        dict(node, state="running", completion_observed=False)
+        if node["node_id"] == child_id
+        else node
+        for node in snapshot["nodes"]
+    ]
+    assert widget.set_snapshot("workflow-one", updated)
+    assert widget._expanded_loop_ids == {outer_id, inner_id}
+    assert widget.selected_node_id == child_id
+    assert widget.graph_view.transform() == transform
+    assert widget.node_items[child_id].state == "running"
+
+    widget._toggle_loop(outer_id)
+    assert inner_id not in widget.node_items
+    widget._toggle_loop(outer_id)
+    assert child_id in widget.node_items
+    assert widget._expanded_loop_ids == {outer_id, inner_id}
+
+
+def test_loop_toggle_preserves_visible_selection_and_falls_back_to_nearest_visible_parent() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    snapshot = _loop_snapshot(nested=True)
+    assert widget.set_snapshot("workflow-one", snapshot)
+    outer_id = "/do/0/outer"
+    inner_id = f"{outer_id}/do/0/inner"
+    child_id = f"{inner_id}/do/0/leaf"
+    after_id = "/do/1/after"
+    widget._toggle_loop(outer_id)
+    widget._toggle_loop(inner_id)
+    widget.graph_view.scale(1.15, 1.15)
+    transform = widget.graph_view.transform()
+    emitted: list[str] = []
+
+    widget.select_node(after_id)
+    sibling_details = widget.detail_view.toPlainText()
+    widget.node_selected.connect(emitted.append)
+    widget._toggle_loop(inner_id)
+    assert widget.selected_node_id == after_id
+    assert widget.detail_view.toPlainText() == sibling_details
+    assert emitted == []
+    assert widget.graph_view.transform() == transform
+
+    widget._toggle_loop(inner_id)
+    widget.select_node(child_id)
+    widget._toggle_loop(inner_id)
+    assert widget.selected_node_id == inner_id
+    assert "while" in widget.detail_view.toPlainText().lower()
+    assert emitted[-1] == inner_id
+    assert widget.graph_view.transform() == transform
+
+    widget._toggle_loop(outer_id)
+    assert widget.selected_node_id == outer_id
+    assert "for" in widget.detail_view.toPlainText().lower()
+    assert emitted[-1] == outer_id
+    assert widget.graph_view.transform() == transform
+
+
+def test_folded_loop_status_aggregates_observed_children_without_assuming_success() -> None:
+    _app()
+    for child_state, child_completed, expected in (
+        ("failed", True, "failed"),
+        ("running", False, "running"),
+        ("succeeded", True, "unknown"),
+    ):
+        widget = WorkflowExecutionGraphWidget()
+        assert widget.set_snapshot(
+            "workflow-one",
+            _loop_snapshot(
+                child_state=child_state,
+                child_completion=child_completed,
+                owner_state="unknown",
+                owner_completion=False,
+            ),
+        )
+        loop = widget.node_items["/do/0/outer"]
+        assert loop.child_count == 1
+        assert loop.display_state_override == expected
+        assert "/do/0/outer/do/0/leaf" not in widget.node_items
+
+
+def test_inline_loop_endpoints_share_the_existing_virtual_node_display_limit() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    nodes: list[dict[str, Any]] = []
+    for index in range(40):
+        loop_id = f"/do/{index}/loop"
+        child_scope = f"{loop_id}/do"
+        nodes.extend(
+            (
+                {
+                    "node_id": loop_id,
+                    "operation": "for",
+                    "parent_scope": "/do",
+                    "order": index,
+                    "state": "unknown",
+                    "completion_observed": False,
+                    "child_scope": child_scope,
+                    "executions": [],
+                },
+                {
+                    "node_id": f"{child_scope}/0/leaf",
+                    "operation": "set",
+                    "parent_scope": child_scope,
+                    "order": 0,
+                    "state": "unknown",
+                    "completion_observed": False,
+                    "executions": [],
+                },
+            )
+        )
+    assert widget.set_snapshot(
+        "workflow-one",
+        _snapshot(nodes=nodes, edges=[], counts={"nodes": len(nodes), "edges": 0, "executions": 0}),
+    )
+
+    selected_id = "/do/39/loop"
+    widget.select_node(selected_id)
+    selected_details = widget.detail_view.toPlainText()
+    widget.graph_view.scale(1.1, 1.1)
+    transform = widget.graph_view.transform()
+
+    for index in range(40):
+        widget._toggle_loop(f"/do/{index}/loop")
+
+    assert len(widget._loop_end_items) == 32
+    assert widget._loop_display_limit > 0
+    assert "display limit" in widget.graph_status_label.text()
+    assert widget.selected_node_id == selected_id
+    assert widget.detail_view.toPlainText() == selected_details
+    assert widget.graph_view.transform() == transform
+
+
+def test_execution_graph_renders_in_english_and_japanese_light_and_dark_themes(tmp_path) -> None:
+    app = _app()
+    prior_language = language()
+    prior_palette = app.palette()
+    settings = QSettings(str(tmp_path / "language.ini"), QSettings.Format.IniFormat)
+    try:
+        for selected_language in ("en", "ja-JP"):
+            settings.setValue("language", selected_language)
+            initialize_language(settings, system_locale="en_US")
+            widget = WorkflowExecutionGraphWidget()
+            assert widget.set_snapshot("workflow-one", _loop_snapshot("while"))
+            for window_color, text_color in (("#202124", "#ffffff"), ("#ffffff", "#101010")):
+                palette = QPalette(prior_palette)
+                palette.setColor(QPalette.ColorRole.Window, QColor(window_color))
+                palette.setColor(QPalette.ColorRole.Text, QColor(text_color))
+                app.setPalette(palette)
+                image = QImage(420, 180, QImage.Format.Format_ARGB32)
+                image.fill(QColor("#ffffff"))
+                painter = QPainter(image)
+                widget.graph_scene.render(painter, QRectF(0.0, 0.0, 420.0, 180.0))
+                painter.end()
+                colored_pixels = sum(
+                    1
+                    for y in range(image.height())
+                    for x in range(image.width())
+                    if image.pixelColor(x, y) != QColor("#ffffff")
+                )
+                assert colored_pixels > 100
+    finally:
+        settings.setValue("language", prior_language)
+        initialize_language(settings, system_locale="en_US")
+        app.setPalette(prior_palette)
