@@ -13,6 +13,10 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from ..config import WorkflowProjectConfig
+from ..observability import (
+    run_workflow_ui_server_worker_stage,
+    workflow_ui_server_stage_timer,
+)
 from .api import (
     WorkflowPayloadTooLarge,
     _authorization_error,
@@ -369,15 +373,18 @@ def create_workflow_definition_routes(
             return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
         try:
             _strict_query(request, set())
-            revision = await asyncio.to_thread(
+            revision = await run_workflow_ui_server_worker_stage(
+                "definition.revision_read",
                 _get_definition_revision,
                 repository,
                 request.path_params["definition_id"],
                 enable_d6=enable_d6,
             )
-            return _bounded_json_response(
-                _revision_detail_json(revision, include_contract=True), etag=revision.etag
-            )
+            with workflow_ui_server_stage_timer("definition.response_projection"):
+                response = _bounded_json_response(
+                    _revision_detail_json(revision, include_contract=True), etag=revision.etag
+                )
+            return response
         except DefinitionError as error:
             return _definition_error(error)
         except Exception:

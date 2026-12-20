@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from dataclasses import replace
@@ -105,22 +106,31 @@ async def test_workflow_ui_server_logs_correlated_safe_request_observations(tmp_
         assert 100 <= validation.status_code <= 599
 
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
-    assert len(records) == 4
-    assert records[0]["event"] == "workflow.ui.server.request"
-    assert records[0]["request_id"] == request_id
-    assert records[0]["route_template"] == "/ui-api/control/workflow-projects"
-    assert records[0]["method"] == "GET"
-    assert records[0]["status"] == 200
-    assert records[0]["elapsed_ms"] >= 0
-    assert records[1]["route_template"] == "/ui-api/control/workflow-definitions-summary"
-    assert records[1]["request_id"] != "private-invalid-request-id"
-    assert len(records[1]["request_id"]) == 32
-    assert records[2]["route_template"] == "/ui-api/control/workflow-definitions/{definition_id}"
-    assert records[2]["status"] == 400
-    assert records[2]["error_kind"] == "http_error"
-    assert records[3]["request_id"] == "c" * 32
-    assert records[3]["route_template"] == "/ui-api/control/workflow-definitions/validate"
-    assert records[3]["method"] == "POST"
+    request_records = [
+        record for record in records if record["event"] == "workflow.ui.server.request"
+    ]
+    assert len(request_records) == 4
+    assert request_records[0]["request_id"] == request_id
+    assert request_records[0]["route_template"] == "/ui-api/control/workflow-projects"
+    assert request_records[0]["method"] == "GET"
+    assert request_records[0]["status"] == 200
+    assert request_records[0]["elapsed_ms"] >= 0
+    assert request_records[1]["route_template"] == "/ui-api/control/workflow-definitions-summary"
+    assert request_records[1]["request_id"] != "private-invalid-request-id"
+    assert len(request_records[1]["request_id"]) == 32
+    assert (
+        request_records[2]["route_template"]
+        == "/ui-api/control/workflow-definitions/{definition_id}"
+    )
+    assert request_records[2]["status"] == 400
+    assert request_records[2]["error_kind"] == "http_error"
+    assert request_records[3]["request_id"] == "c" * 32
+    assert request_records[3]["route_template"] == "/ui-api/control/workflow-definitions/validate"
+    assert request_records[3]["method"] == "POST"
+    stage_records = [record for record in records if record["event"] == "workflow.ui.server.stage"]
+    assert len(stage_records) == 1
+    assert stage_records[0]["stage"] == "definition.revision_read"
+    assert stage_records[0]["error_kind"] == "worker_error"
 
     log_text = log_path.read_text(encoding="utf-8")
     for secret in (
@@ -139,6 +149,133 @@ def _save(repository: WorkflowDefinitionRepository, name: str):
         source_yaml=_workflow_yaml(name).replace("fixed-codex-job", name),
         max_live_codex_jobs=1,
     )
+
+
+@pytest.mark.asyncio
+async def test_workflow_detail_and_history_stage_timings_are_correlated_and_safe(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "workflow-stage-observability.jsonl"
+    observer = ObservabilityLogger(log_path)
+    app, repository, _manager, _workspace = _app(tmp_path, observer=observer)
+    saved = _save(repository, "workflow-stage-observation")
+    detail_request_id = "d" * 32
+    history_request_id = "e" * 32
+
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        detail = await client.get(
+            f"{_BASE}/{saved.definition_id}",
+            headers={**_headers(), "X-CodexBridge-Request-ID": detail_request_id},
+        )
+        history = await client.get(
+            f"/ui-api/control/workflows-summary?limit=50&definition_id={saved.definition_id}&revision=1",
+            headers={**_headers(), "X-CodexBridge-Request-ID": history_request_id},
+        )
+
+    assert detail.status_code == 200
+    assert detail.json()["revision"] == 1
+    assert history.status_code == 200
+    assert history.json()["workflows"] == []
+
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    detail_stages = {
+        record["stage"]: record
+        for record in records
+        if record.get("event") == "workflow.ui.server.stage"
+        and record.get("request_id") == detail_request_id
+    }
+    history_stages = {
+        record["stage"]: record
+        for record in records
+        if record.get("event") == "workflow.ui.server.stage"
+        and record.get("request_id") == history_request_id
+    }
+    assert set(detail_stages) == {
+        "definition.revision_read",
+        "definition.response_projection",
+    }
+    assert set(history_stages) == {
+        "history.ledger_read_initial",
+        "history.evidence_signature",
+        "history.ledger_read_recheck",
+        "history.cache_projection",
+        "history.response_projection",
+    }
+    for stage in (
+        "definition.revision_read",
+        "history.ledger_read_initial",
+        "history.evidence_signature",
+        "history.ledger_read_recheck",
+    ):
+        event = detail_stages.get(stage) or history_stages[stage]
+        assert event["executor_wait_ms"] >= 0
+        assert event["worker_elapsed_ms"] >= 0
+        assert event["stage_elapsed_ms"] >= event["worker_elapsed_ms"]
+    for stage in (
+        "definition.response_projection",
+        "history.cache_projection",
+        "history.response_projection",
+    ):
+        event = detail_stages.get(stage) or history_stages[stage]
+        assert event["stage_elapsed_ms"] >= 0
+
+    log_text = log_path.read_text(encoding="utf-8")
+    for private_value in (_TOKEN, saved.definition_id, "workflow-stage-observation"):
+        assert private_value not in log_text
+
+
+@pytest.mark.asyncio
+async def test_workflow_ui_stage_ids_remain_separate_for_four_concurrent_requests(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "workflow-stage-parallel.jsonl"
+    observer = ObservabilityLogger(log_path)
+    app, repository, _manager, _workspace = _app(tmp_path, observer=observer)
+    saved = _save(repository, "workflow-stage-parallel")
+    requests = (
+        ("detail", f"{_BASE}/{saved.definition_id}", "1" * 32),
+        ("detail", f"{_BASE}/{saved.definition_id}", "2" * 32),
+        ("history", "/ui-api/control/workflows-summary?limit=50", "3" * 32),
+        ("history", "/ui-api/control/workflows-summary?limit=50", "4" * 32),
+    )
+
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        responses = await asyncio.gather(
+            *(
+                client.get(
+                    path,
+                    headers={**_headers(), "X-CodexBridge-Request-ID": request_id},
+                )
+                for _kind, path, request_id in requests
+            )
+        )
+
+    assert [response.status_code for response in responses] == [200, 200, 200, 200]
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    request_ids = {request_id for _kind, _path, request_id in requests}
+    server_requests = [
+        record for record in records if record.get("event") == "workflow.ui.server.request"
+    ]
+    stages = [record for record in records if record.get("event") == "workflow.ui.server.stage"]
+    assert len(server_requests) == 4
+    assert {record["request_id"] for record in server_requests} == request_ids
+    for request_kind, _path, request_id in requests:
+        request_stages = {
+            record["stage"] for record in stages if record["request_id"] == request_id
+        }
+        expected = (
+            {"definition.revision_read", "definition.response_projection"}
+            if request_kind == "detail"
+            else {
+                "history.ledger_read_initial",
+                "history.evidence_signature",
+                "history.ledger_read_recheck",
+                "history.cache_projection",
+                "history.response_projection",
+            }
+        )
+        assert request_stages == expected
+    assert saved.definition_id not in log_path.read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio

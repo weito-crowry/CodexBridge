@@ -11,6 +11,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from ..observability import workflow_ui_server_stage_timer
 from ..ui_control import _valid_origin
 from .monitoring import (
     _business_status,
@@ -188,30 +189,32 @@ def create_workflow_routes(
                     revision=revision,
                 )
             )
-            return JSONResponse(
-                {
-                    "workflows": [
-                        {
-                            "workflow_id": summary.workflow_id,
-                            "run_id": summary.run_id,
-                            "status": summary.status,
-                            "business_status": _public_business_status(summary.business_status),
-                            "created_at": summary.created_at,
-                            "updated_at": summary.updated_at,
-                            "status_verified": summary.status_verified,
-                            **(
-                                {"status_version": summary.status_version}
-                                if summary.status_version is not None
-                                else {}
-                            ),
-                        }
-                        for summary in summaries
-                    ],
-                    "limit": limit,
-                    "truncated": len(summaries) == limit,
-                    "projection": "workflow_summary",
-                }
-            )
+            with workflow_ui_server_stage_timer("history.response_projection"):
+                response = JSONResponse(
+                    {
+                        "workflows": [
+                            {
+                                "workflow_id": summary.workflow_id,
+                                "run_id": summary.run_id,
+                                "status": summary.status,
+                                "business_status": _public_business_status(summary.business_status),
+                                "created_at": summary.created_at,
+                                "updated_at": summary.updated_at,
+                                "status_verified": summary.status_verified,
+                                **(
+                                    {"status_version": summary.status_version}
+                                    if summary.status_version is not None
+                                    else {}
+                                ),
+                            }
+                            for summary in summaries
+                        ],
+                        "limit": limit,
+                        "truncated": len(summaries) == limit,
+                        "projection": "workflow_summary",
+                    }
+                )
+            return response
         except WorkflowHistoryQueryError:
             return JSONResponse({"error": "invalid_workflow_filter"}, status_code=400)
         except WorkflowRequestError:
