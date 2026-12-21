@@ -39,6 +39,7 @@ from .workflow_definition_graph_edit import (
     move_graph_task,
     rename_graph_task,
     set_graph_continuation,
+    set_graph_display_name,
     set_graph_terminal_message,
     set_switch_case_target,
 )
@@ -1135,6 +1136,17 @@ class WorkflowDefinitionEditorWidget(QWidget):
                 self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
                 return
             result = rename_graph_task(model, node_pointer, new_name, current_source=current_source)
+        elif action == "set_display_name" and isinstance(node_pointer, str):
+            display_name = payload.get("display_name")
+            if display_name is not None and type(display_name) is not str:
+                self.graph_widget.status_label.setText(tr("Graph edit request was invalid"))
+                return
+            result = set_graph_display_name(
+                model,
+                node_pointer,
+                display_name,
+                current_source=current_source,
+            )
         elif action == "set_continuation" and isinstance(node_pointer, str):
             directive = payload.get("directive")
             if not isinstance(directive, str):

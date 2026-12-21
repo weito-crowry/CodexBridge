@@ -78,6 +78,101 @@ def test_node_ids_escape_json_pointer_names_and_allow_nested_duplicate_names() -
     assert graph["static_task_count"] == 3
 
 
+def test_display_name_metadata_is_projected_without_changing_task_identity() -> None:
+    definition: dict[str, Any] = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "codexbridge",
+            "name": "display-name-test",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [
+            {
+                "internal_first": {
+                    "metadata": {"display_name": "受信を検証する 🌿"},
+                    "set": {"value": 1},
+                }
+            },
+            {
+                "internal_second": {
+                    "metadata": {"display_name": "受信を検証する 🌿"},
+                    "set": {"value": 2},
+                }
+            },
+        ],
+    }
+
+    graph = project_workflow_graph(definition)
+
+    assert [node["task_name"] for node in graph["nodes"]] == [
+        "internal_first",
+        "internal_second",
+    ]
+    assert [node["node_id"] for node in graph["nodes"]] == [
+        "/do/0/internal_first",
+        "/do/1/internal_second",
+    ]
+    assert [node["definition_display_name"] for node in graph["nodes"]] == [
+        "受信を検証する 🌿",
+        "受信を検証する 🌿",
+    ]
+
+
+@pytest.mark.parametrize("value", [None, 1, True, [], {}])
+def test_display_name_rejects_non_string_metadata(value: object) -> None:
+    definition = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "codexbridge",
+            "name": "display-name-invalid",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [{"internal": {"metadata": {"display_name": value}, "set": {"value": 1}}}],
+    }
+
+    with pytest.raises(OwsError, match=r"metadata\.display_name.*must be a string"):
+        project_workflow_graph(definition)
+
+
+def test_display_name_does_not_allow_other_unhandled_metadata() -> None:
+    definition = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "codexbridge",
+            "name": "display-name-unknown-metadata",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [
+            {
+                "internal": {
+                    "metadata": {"display_name": "表示", "unhandled": True},
+                    "set": {"value": 1},
+                }
+            }
+        ],
+    }
+
+    with pytest.raises(OwsError, match="unsupported task metadata key 'unhandled'"):
+        project_workflow_graph(definition)
+
+
+def test_japanese_display_name_fixture_projects_switch_and_nested_loop_labels() -> None:
+    source = (Path(__file__).parent / "fixtures" / "workflow-display-names.yaml").read_text(
+        encoding="utf-8-sig"
+    )
+
+    graph = project_workflow_graph(parse_workflow_text(source))
+
+    display_names = {node["task_name"]: node["definition_display_name"] for node in graph["nodes"]}
+    assert display_names["choose"] == "入力に応じて分岐する"
+    assert display_names["collect-items"] == "一覧を順番に確認する長い日本語表示名"
+    assert display_names["record-item"] == "項目を記録する"
+    assert graph["nodes"][1]["node_id"] == "/do/1/choose"
+
+
 def test_switch_edges_keep_priority_case_metadata_and_no_match_fallthrough() -> None:
     definition = {
         "document": {

@@ -348,6 +348,102 @@ def rename_graph_task(
     return _finish(graph, candidate, expected, selected_pointer)
 
 
+def set_graph_display_name(
+    graph: WorkflowDefinitionGraph,
+    node_pointer: str,
+    display_name: str | None,
+    *,
+    current_source: str,
+) -> WorkflowGraphStructureEdit:
+    """Set or remove only metadata.display_name using local YAML source patches."""
+    if display_name is not None and type(display_name) is not str:
+        return _error("invalid_display_name")
+    value = display_name if isinstance(display_name, str) and display_name.strip() else None
+    context = _context(graph, current_source)
+    if isinstance(context, WorkflowGraphStructureEdit):
+        return context
+    resolved = _task_from_pointer(graph, context.root, node_pointer)
+    if isinstance(resolved, WorkflowGraphStructureEdit):
+        return resolved
+    _scope, task, task_path = resolved
+
+    if _mapping_pair_count(task.spec, "metadata") > 1:
+        return _error("task_metadata_ambiguous")
+    metadata = _mapping_value(task.spec, "metadata")
+    if metadata is not None and not isinstance(metadata, MappingNode):
+        return _error("task_metadata_unavailable")
+    if not isinstance(metadata, MappingNode):
+        if value is None:
+            return WorkflowGraphStructureEdit(current_source, node_pointer)
+        metadata_source = "{display_name: " + _dump_scalar(value) + "}"
+        patch = _insert_mapping_value_source(
+            current_source,
+            task.spec,
+            "metadata",
+            metadata_source,
+        )
+        if patch is None:
+            return _error("task_metadata_read_only")
+        expected_metadata = (
+            "mapping",
+            ((_semantic_scalar("display_name"), _semantic_scalar(value)),),
+        )
+        expected = _semantic_map_append(context.semantic, task_path, "metadata", expected_metadata)
+        return _finish(graph, _apply_patch(current_source, patch), expected, node_pointer)
+
+    display_pair_count = _mapping_pair_count(metadata, "display_name")
+    if display_pair_count > 1:
+        return _error("task_display_name_ambiguous")
+    display_node = _mapping_value(metadata, "display_name")
+    metadata_path = (*task_path, "metadata")
+    if value is None:
+        if display_pair_count == 0:
+            return WorkflowGraphStructureEdit(current_source, node_pointer)
+        if len(metadata.value) == 1:
+            patch = _remove_mapping_pair_local(current_source, task.spec, "metadata")
+            if patch is None:
+                return _error("task_metadata_read_only")
+            expected = _semantic_map_remove(context.semantic, task_path, "metadata")
+        else:
+            patch = _remove_mapping_pair_local(current_source, metadata, "display_name")
+            if patch is None:
+                return _error("task_display_name_read_only")
+            expected = _semantic_map_remove(context.semantic, metadata_path, "display_name")
+        return _finish(graph, _apply_patch(current_source, patch), expected, node_pointer)
+
+    if display_node is None:
+        patch = _insert_mapping_value_source(
+            current_source,
+            metadata,
+            "display_name",
+            _dump_scalar(value),
+        )
+        if patch is None:
+            return _error("task_display_name_read_only")
+        expected = _semantic_map_append(
+            context.semantic,
+            metadata_path,
+            "display_name",
+            _semantic_scalar(value),
+        )
+    elif isinstance(display_node, ScalarNode):
+        if display_node.tag == "tag:yaml.org,2002:str" and display_node.value == value:
+            return WorkflowGraphStructureEdit(current_source, node_pointer)
+        patch = (
+            display_node.start_mark.index,
+            display_node.end_mark.index,
+            _dump_scalar(value),
+        )
+        expected = _semantic_set(
+            context.semantic,
+            (*metadata_path, "display_name"),
+            _semantic_scalar(value),
+        )
+    else:
+        return _error("task_display_name_read_only")
+    return _finish(graph, _apply_patch(current_source, patch), expected, node_pointer)
+
+
 def get_graph_continuation(
     graph: WorkflowDefinitionGraph, node_pointer: str, *, current_source: str
 ) -> str | None:

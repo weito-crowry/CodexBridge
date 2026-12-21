@@ -559,8 +559,14 @@ def project_workflow_tasks(
             {
                 "node_id": node_id,
                 "operation": node["operation"],
+                "task_name": node["task_name"],
                 "parent_scope": node["parent_scope"],
                 "order": node["order"],
+                **(
+                    {"definition_display_name": node["definition_display_name"]}
+                    if "definition_display_name" in node
+                    else {}
+                ),
                 "state": summary_state,
                 "completion_observed": any(
                     execution["completion_observed"] for execution in node_executions
@@ -631,8 +637,14 @@ def _project_strict_static_tasks(
         {
             "node_id": node["node_id"],
             "operation": node["operation"],
+            "task_name": node["task_name"],
             "parent_scope": node["parent_scope"],
             "order": node["order"],
+            **(
+                {"definition_display_name": node["definition_display_name"]}
+                if "definition_display_name" in node
+                else {}
+            ),
             "state": "unknown",
             "completion_observed": False,
             "executions": [],

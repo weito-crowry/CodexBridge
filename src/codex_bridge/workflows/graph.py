@@ -136,16 +136,18 @@ def _project_workflow_graph(
                 task_spec=task_spec,
             )
             scope.tasks.append(record)
-            nodes.append(
-                {
-                    "node_id": node_id,
-                    "task_name": task_name,
-                    "operation": operation,
-                    "parent_scope": scope_pointer,
-                    "order": order,
-                    "attributes": {key: value for key, value in task_spec.items() if key != "do"},
-                }
-            )
+            node_value: dict[str, Any] = {
+                "node_id": node_id,
+                "task_name": task_name,
+                "operation": operation,
+                "parent_scope": scope_pointer,
+                "order": order,
+                "attributes": {key: value for key, value in task_spec.items() if key != "do"},
+            }
+            display_name = _definition_display_name(task_spec)
+            if display_name is not None:
+                node_value["definition_display_name"] = display_name
+            nodes.append(node_value)
             if operation in {"do", "for"}:
                 child_pointer = f"{node_id}/do"
                 scope.child_scopes[node_id] = collect_scope(
@@ -316,6 +318,14 @@ def _task_operation(task_spec: dict[str, Any]) -> str:
     if operation not in _TASK_OPERATIONS:
         raise OwsError("workflow task operation is unsupported")
     return operation
+
+
+def _definition_display_name(task_spec: Mapping[str, Any]) -> str | None:
+    metadata = task_spec.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return None
+    value = metadata.get("display_name")
+    return value if type(value) is str else None
 
 
 def _escape_pointer_segment(value: str) -> str:

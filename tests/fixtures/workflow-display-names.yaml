@@ -1,0 +1,55 @@
+document:
+  dsl: 1.0.3
+  namespace: codexbridge
+  name: Workflow-Display-Names
+  version: 1.0.0
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - prepare:
+      metadata:
+        display_name: "入力を準備する 🌱"
+      set:
+        ready: true
+  - choose:
+      metadata:
+        display_name: "入力に応じて分岐する"
+      switch:
+        - enabled-case:
+            when: ${ .enabled == true }
+            then: enabled-result
+        - disabled-case:
+            then: disabled-result
+  - enabled-result:
+      metadata:
+        display_name: "有効時の結果を計算する"
+      set:
+        branch: enabled
+        result: ${ .value * 2 }
+      then: finish
+  - disabled-result:
+      metadata:
+        display_name: "無効時の結果を計算する"
+      set:
+        branch: disabled
+        result: ${ .value }
+      then: finish
+  - collect-items:
+      metadata:
+        display_name: "一覧を順番に確認する長い日本語表示名"
+      for:
+        each: item
+        in: ${ .items }
+      do:
+        - record-item:
+            metadata:
+              display_name: "項目を記録する"
+            set:
+              last_item: ${ $item }
+  - finish:
+      metadata:
+        display_name: "結果をまとめる"
+      set:
+        branch: ${ .branch }
+        result: ${ .result }

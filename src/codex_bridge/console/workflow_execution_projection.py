@@ -235,6 +235,8 @@ class StaticNode:
     operation: str
     parent_scope: str
     order: int
+    task_name: str | None = None
+    definition_display_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1325,6 +1327,8 @@ def _static_nodes(value: list[Any]) -> tuple[StaticNode, ...] | None:
         operation = raw.get("operation")
         parent_scope = raw.get("parent_scope")
         order = raw.get("order")
+        task_name = raw.get("task_name")
+        definition_display_name = raw.get("definition_display_name")
         if (
             not _valid_pointer(node_id)
             or cast(str, node_id).startswith("@scope:")
@@ -1335,10 +1339,21 @@ def _static_nodes(value: list[Any]) -> tuple[StaticNode, ...] | None:
             or not _bounded_text(parent_scope, MAX_POINTER_BYTES)
             or type(order) is not int
             or not 0 <= order <= MAX_INT
+            or ("task_name" in raw and type(task_name) is not str)
+            or ("definition_display_name" in raw and type(definition_display_name) is not str)
         ):
             return None
         seen.add(cast(str, node_id))
-        result.append(StaticNode(cast(str, node_id), operation, parent_scope, order))
+        result.append(
+            StaticNode(
+                cast(str, node_id),
+                operation,
+                parent_scope,
+                order,
+                cast(str | None, task_name),
+                cast(str | None, definition_display_name),
+            )
+        )
     return tuple(result)
 
 

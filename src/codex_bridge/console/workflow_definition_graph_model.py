@@ -70,6 +70,7 @@ class WorkflowGraphNode:
     call_target: str | None
     control_kind: str | None
     properties: tuple[WorkflowGraphProperty, ...]
+    display_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +344,14 @@ class _GraphBuilder:
                 child_scope = f"{pointer}/do"
                 child_seq = child_tasks
             call_target = _scalar_text(_mapping_value(spec_node, "call"))
+            metadata_node = _mapping_value(spec_node, "metadata")
+            display_name_node = _mapping_value(metadata_node, "display_name")
+            display_name = (
+                cast(str, display_name_node.value)
+                if isinstance(display_name_node, ScalarNode)
+                and display_name_node.tag == "tag:yaml.org,2002:str"
+                else None
+            )
             control_kind = None
             if call_target == "codexbridge-loop-control":
                 with_node = _mapping_value(spec_node, "with")
@@ -358,6 +367,7 @@ class _GraphBuilder:
                 call_target=call_target,
                 control_kind=control_kind,
                 properties=tuple(self._properties(spec_node)),
+                display_name=display_name,
             )
             task = _Task(node, spec_node)
             scope.tasks.append(task)

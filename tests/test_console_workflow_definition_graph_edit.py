@@ -243,6 +243,48 @@ def test_graph_node_label_is_retained_and_readable_in_light_and_dark_themes() ->
         app.setPalette(prior_palette)
 
 
+def test_definition_display_name_is_editable_and_keeps_internal_pointer_identity() -> None:
+    _app()
+    source = """document: {dsl: 1.0.3, namespace: codexbridge, name: alias, version: 1.0.0}
+evaluate: {language: jq, mode: strict}
+do:
+  - internal_task: {metadata: {display_name: "日本語の長い表示名を折り返し表示"}, set: {value: 1}}
+"""
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    pointer = "/do/0/internal_task"
+    assert widget.select_node(pointer)
+    item = widget.node_items[pointer]
+    assert "日本語の長い表示名を折り返し表示" in item.toolTip()
+    assert "internal_task" in item.toolTip()
+    assert "internal_task" in widget.node_identity_label.text()
+    assert "日本語の長い表示名を折り返し表示" in widget.node_identity_label.text()
+    assert widget.display_name_button.isEnabled()
+    assert widget.clear_display_name_button.isEnabled()
+
+    widget.structure_edit_requested.emit(
+        "set_display_name",
+        {"node_pointer": pointer, "display_name": "子issueを順番に処理"},
+        dialog.yaml_editor.toPlainText(),
+    )
+    changed = dialog.yaml_editor.toPlainText()
+    changed_graph = parse_workflow_definition_graph(changed)
+    assert changed_graph.error is None
+    assert changed_graph.node(pointer).name == "internal_task"
+    assert changed_graph.node(pointer).display_name == "子issueを順番に処理"
+
+    widget.structure_edit_requested.emit(
+        "set_display_name",
+        {"node_pointer": pointer, "display_name": None},
+        changed,
+    )
+    cleared = parse_workflow_definition_graph(dialog.yaml_editor.toPlainText())
+    assert cleared.error is None
+    assert cleared.node(pointer).name == "internal_task"
+    assert cleared.node(pointer).display_name is None
+    dialog.force_close()
+
+
 def test_rename_dispatch_updates_explicit_reference_and_rejects_stale_source() -> None:
     _app()
     source = "\n".join(
@@ -909,6 +951,56 @@ def test_definition_graph_renders_in_english_and_japanese_light_and_dark_themes(
         app.setPalette(prior_palette)
 
 
+def test_japanese_alias_fixture_renders_in_definition_and_execution_graphs(tmp_path) -> None:
+    app = _app()
+    prior_language = language()
+    prior_palette = app.palette()
+    settings = QSettings(str(tmp_path / "language-alias.ini"), QSettings.Format.IniFormat)
+    fixture = Path(__file__).parent / "fixtures" / "workflow-display-names.yaml"
+    source = fixture.read_text(encoding="utf-8-sig")
+    model = parse_workflow_definition_graph(source)
+    assert model.error is None
+    dialog = _load_editable_graph(source)
+    definition_widget = dialog.graph_widget
+    execution_widget = WorkflowExecutionGraphWidget()
+    assert execution_widget.set_snapshot("workflow-one", _run_snapshot_from_model(model))
+    switch_pointer = "/do/1/choose"
+    assert "入力に応じて分岐する" in definition_widget.node_items[switch_pointer].toolTip()
+    assert "入力に応じて分岐する" in execution_widget.node_items[switch_pointer].toolTip()
+
+    try:
+        for selected_language in ("en", "ja-JP"):
+            settings.setValue("language", selected_language)
+            initialize_language(settings, system_locale="en_US")
+            for window_color, text_color in (("#202124", "#ffffff"), ("#ffffff", "#101010")):
+                palette = QPalette(prior_palette)
+                palette.setColor(QPalette.ColorRole.Window, QColor(window_color))
+                palette.setColor(QPalette.ColorRole.Text, QColor(text_color))
+                app.setPalette(palette)
+                for widget in (definition_widget, execution_widget):
+                    image = QImage(720, 480, QImage.Format.Format_ARGB32)
+                    image.fill(QColor("#ffffff"))
+                    painter = QPainter(image)
+                    widget.graph_scene.render(
+                        painter,
+                        QRectF(0.0, 0.0, 720.0, 480.0),
+                        widget.graph_scene.itemsBoundingRect(),
+                    )
+                    painter.end()
+                    colored_pixels = sum(
+                        1
+                        for y in range(image.height())
+                        for x in range(image.width())
+                        if image.pixelColor(x, y) != QColor("#ffffff")
+                    )
+                    assert colored_pixels > 100
+    finally:
+        dialog.force_close()
+        settings.setValue("language", prior_language)
+        initialize_language(settings, system_locale="en_US")
+        app.setPalette(prior_palette)
+
+
 def test_d5_repair_and_d7_process_issues_recipes_expand_from_their_real_source() -> None:
     _app()
     root = Path(__file__).resolve().parents[1]
@@ -989,12 +1081,15 @@ def _run_snapshot_from_model(model: WorkflowDefinitionGraph) -> dict[str, object
         record: dict[str, object] = {
             "node_id": node.pointer,
             "operation": node.operation,
+            "task_name": node.name,
             "parent_scope": node.scope_pointer,
             "order": node.order,
             "state": "unknown",
             "completion_observed": False,
             "executions": [],
         }
+        if node.display_name is not None:
+            record["definition_display_name"] = node.display_name
         if node.loop_mode is not None:
             record["loop_mode"] = node.loop_mode
         if node.child_scope is not None:
