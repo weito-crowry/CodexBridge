@@ -21,7 +21,10 @@ from codex_bridge.console.workflow_definition_graph_model import (
     parse_workflow_definition_graph,
 )
 from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
-from codex_bridge.console.workflow_graph_presentation import shape_port_point
+from codex_bridge.console.workflow_graph_presentation import (
+    shape_port_point,
+    switch_primary_edge_index,
+)
 from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWidget
 
 
@@ -894,12 +897,40 @@ def _route_intersects_rect(points: tuple[tuple[float, float], ...], rect: QRectF
     return False
 
 
-def test_switch_routes_share_one_trunk_and_preserve_model_branches_in_both_graphs() -> None:
+def test_switch_route_shape_depends_on_visible_edge_count_in_both_graphs() -> None:
     _app()
     variants = (
         ("zero cases", (), 0, ()),
         ("one case", (("default", "after", True),), 1, ()),
         ("one upstream target", (("default", "before", True),), 1, ("before",)),
+        (
+            "two targets",
+            (("case-a", "target-a", False), ("default", "target-b", True)),
+            2,
+            (),
+        ),
+        (
+            "two cases to one target",
+            (("case-a", "shared", False), ("default", "shared", True)),
+            2,
+            (),
+        ),
+        (
+            "two branches with an upstream target",
+            (("case-a", "before", False), ("default", "after", True)),
+            2,
+            ("before",),
+        ),
+        (
+            "three targets",
+            (
+                ("case-a", "target-a", False),
+                ("case-b", "target-b", False),
+                ("default", "target-c", True),
+            ),
+            3,
+            (),
+        ),
         (
             "four targets",
             (
@@ -1005,6 +1036,11 @@ def test_switch_routes_share_one_trunk_and_preserve_model_branches_in_both_graph
             )
             < 0.01
         )
+        definition_axis = first_definition.sceneBoundingRect().center().x()
+        assert all(
+            abs(item.sceneBoundingRect().center().x() - definition_axis) < 0.01
+            for item in definition.node_items.values()
+        )
 
         run_entry = execution.virtual_node_items["@scope:/do:entry"]
         run_exit = execution.virtual_node_items["@scope:/do:exit"]
@@ -1012,6 +1048,11 @@ def test_switch_routes_share_one_trunk_and_preserve_model_branches_in_both_graph
         last_run = execution.node_items[model.nodes[-1].pointer]
         assert run_entry.sceneBoundingRect().bottom() < first_run.sceneBoundingRect().top()
         assert run_exit.sceneBoundingRect().top() > last_run.sceneBoundingRect().bottom()
+        run_axis = first_run.sceneBoundingRect().center().x()
+        assert all(
+            abs(item.sceneBoundingRect().center().x() - run_axis) < 0.01
+            for item in (*execution.node_items.values(), *execution.virtual_node_items.values())
+        )
 
         definition_paths = [
             item
@@ -1064,31 +1105,14 @@ def test_switch_routes_share_one_trunk_and_preserve_model_branches_in_both_graph
                 ],
             ),
         ):
-            assert len(trunk_items) == 1
-            stem = trunk_items[0]
-            assert stem.brush().style() == Qt.BrushStyle.NoBrush
             switch_item = (
                 definition.node_items[switch.pointer] if widget is definition else run_switch
             )
-            expected_stem_start = shape_port_point(
+            switch_bounds = switch_item.sceneBoundingRect()
+            expected_bottom = shape_port_point(
                 switch_item.shape(), switch_item.sceneBoundingRect(), "bottom"
             )
-            actual_stem_start = stem.path().elementAt(0)
-            actual_split = stem.path().elementAt(1)
-            assert abs(actual_stem_start.x - expected_stem_start.x()) < 0.01
-            assert abs(actual_stem_start.y - expected_stem_start.y()) < 0.01
-            assert abs(actual_split.x - actual_stem_start.x) < 0.01
-            assert 15.0 <= actual_split.y - actual_stem_start.y <= 30.0
-            stem_route = (
-                (actual_stem_start.x, actual_stem_start.y),
-                (actual_split.x, actual_split.y),
-            )
             node_items = definition.node_items if widget is definition else execution.node_items
-            assert all(
-                node_id == switch.pointer
-                or not _route_intersects_rect(stem_route, obstacle.sceneBoundingRect())
-                for node_id, obstacle in node_items.items()
-            )
             split_items = [
                 item
                 for item in widget.graph_scene.items()
@@ -1096,17 +1120,80 @@ def test_switch_routes_share_one_trunk_and_preserve_model_branches_in_both_graph
                 and item.data(0) == "switch_split"
                 and item.data(1) == switch.pointer
             ]
-            assert len(split_items) == 1
-            assert (
-                split_items[0].sceneBoundingRect().center()
-                - QPointF(actual_split.x, actual_split.y)
-            ).manhattanLength() < 0.01
-            assert abs(actual_split.x - switch_item.sceneBoundingRect().center().x()) < 0.01
+            split_point: QPointF | None = None
+            if len(model_edges) >= 3:
+                assert len(trunk_items) == 1
+                stem = trunk_items[0]
+                assert stem.brush().style() == Qt.BrushStyle.NoBrush
+                actual_stem_start = stem.path().elementAt(0)
+                actual_split = stem.path().elementAt(1)
+                assert abs(actual_stem_start.x - expected_bottom.x()) < 0.01
+                assert abs(actual_stem_start.y - expected_bottom.y()) < 0.01
+                assert abs(actual_split.x - actual_stem_start.x) < 0.01
+                assert 15.0 <= actual_split.y - actual_stem_start.y <= 30.0
+                stem_route = (
+                    (actual_stem_start.x, actual_stem_start.y),
+                    (actual_split.x, actual_split.y),
+                )
+                assert all(
+                    node_id == switch.pointer
+                    or not _route_intersects_rect(stem_route, obstacle.sceneBoundingRect())
+                    for node_id, obstacle in node_items.items()
+                )
+                assert len(split_items) == 1
+                assert (
+                    split_items[0].sceneBoundingRect().center()
+                    - QPointF(actual_split.x, actual_split.y)
+                ).manhattanLength() < 0.01
+                assert abs(actual_split.x - switch_bounds.center().x()) < 0.01
+                split_point = QPointF(actual_split.x, actual_split.y)
+            else:
+                assert trunk_items == []
+                assert split_items == []
+                if len(model_edges) == 2:
+                    primary_index = switch_primary_edge_index([edge.kind for edge in model_edges])
+                    assert primary_index is not None
+                    model_edge_indexes = [
+                        index
+                        for index, edge in enumerate(model.edges)
+                        if edge.source == switch.pointer and edge.kind in {"branch", "fallthrough"}
+                    ]
+                    path_by_edge_index = {item.data(7): item for item in paths}
+                    primary_path = path_by_edge_index[model_edge_indexes[primary_index]]
+                    side_path = path_by_edge_index[model_edge_indexes[1 - primary_index]]
+                    primary_start = primary_path.data(4)
+                    side_start = side_path.data(4)
+                    assert (primary_start - expected_bottom).manhattanLength() < 0.01
+                    expected_sides = (
+                        shape_port_point(switch_item.shape(), switch_bounds, "left"),
+                        shape_port_point(switch_item.shape(), switch_bounds, "right"),
+                    )
+                    assert any(
+                        (side_start - expected_side).manhattanLength() < 0.01
+                        for expected_side in expected_sides
+                    )
+                elif len(model_edges) == 1:
+                    route_start = paths[0].data(4)
+                    assert (route_start - expected_bottom).manhattanLength() < 0.01
+                else:
+                    assert paths == []
+
             for edge_item in paths:
                 assert edge_item.brush().style() == Qt.BrushStyle.NoBrush
                 route = edge_item.data(6)
-                assert abs(route[0][0] - actual_split.x) < 0.01
-                assert abs(route[0][1] - actual_split.y) < 0.01
+                if split_point is not None:
+                    assert abs(route[0][0] - split_point.x()) < 0.01
+                    assert abs(route[0][1] - split_point.y()) < 0.01
+                else:
+                    valid_source_points = (
+                        expected_bottom,
+                        shape_port_point(switch_item.shape(), switch_bounds, "left"),
+                        shape_port_point(switch_item.shape(), switch_bounds, "right"),
+                    )
+                    assert any(
+                        abs(route[0][0] - point.x()) < 0.01 and abs(route[0][1] - point.y()) < 0.01
+                        for point in valid_source_points
+                    )
                 assert all(
                     abs(first[0] - second[0]) < 0.01 or abs(first[1] - second[1]) < 0.01
                     for first, second in zip(route, route[1:], strict=False)
@@ -1221,8 +1308,21 @@ def test_nested_switches_keep_local_junctions_and_route_only_model_edges() -> No
     execution = WorkflowExecutionGraphWidget()
     assert execution.set_snapshot("workflow-one", _run_snapshot_from_model(model))
     for widget in (definition, execution):
+        widget.graph_view.zoom_by(1.12)
+        zoom_before_expand = widget.graph_view.transform().m11()
         widget._toggle_loop(outer_loop.pointer)
         widget._toggle_loop(inner_loop.pointer)
+        assert abs(widget.graph_view.transform().m11() - zoom_before_expand) < 0.001
+        if widget is definition:
+            items = list(definition._display_items.values())
+        else:
+            items = [
+                *execution.node_items.values(),
+                *execution._loop_end_items.values(),
+                *execution.virtual_node_items.values(),
+            ]
+        loop_axis = widget.node_items[outer_loop.pointer].sceneBoundingRect().center().x()
+        assert all(abs(item.sceneBoundingRect().center().x() - loop_axis) < 0.01 for item in items)
         for switch in switches:
             model_edges = [
                 edge
