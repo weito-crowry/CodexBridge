@@ -31,6 +31,11 @@ _LOOP_MODES = frozenset({"for", "while", "repeat-until"})
 WorkflowPort = Literal["top", "bottom", "left", "right"]
 
 
+def workflow_node_display_label(display_name: object, fallback: str) -> str:
+    """Use a non-blank definition alias while preserving the caller's identity fallback."""
+    return display_name if type(display_name) is str and display_name.strip() else fallback
+
+
 @dataclass(frozen=True, slots=True)
 class WorkflowEdgeGeometry:
     path: QPainterPath

@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from codex_bridge.workflows.contracts import DRAFT_2020_12, CompiledContract, compile_contract
+from codex_bridge.workflows.graph import project_workflow_graph
 from codex_bridge.workflows.interpreter import OwsError, validate_official_schema, validate_workflow
 
 _LOOP_MARKER = "codexbridge-loop"
@@ -134,11 +135,12 @@ def test_compiles_loop_modes_nested_pointers_scope_owners_and_phase_visibility()
             {
                 "watch": {
                     "metadata": {
+                        "display_name": "繰り返し確認",
                         "codexbridge-loop": _marker(
                             "while",
                             condition='${ $cbvars.workflow["workflow_flag"] == 1 }',
                             max_iterations=10,
-                        )
+                        ),
                     },
                     "do": [{"tick": {"set": {"seen": True}}}],
                 }
@@ -592,9 +594,10 @@ def test_official_schema_and_public_strict_validator_accept_d5_wire() -> None:
             {
                 "repeat": {
                     "metadata": {
+                        "display_name": "繰り返し確認",
                         "codexbridge-loop": _marker(
                             "repeat-until", condition="${ .done }", max_iterations=3
-                        )
+                        ),
                     },
                     "do": [_control("continue")],
                 }
@@ -606,6 +609,61 @@ def test_official_schema_and_public_strict_validator_accept_d5_wire() -> None:
     with pytest.raises(OwsError):
         validate_workflow(definition)
     validate_workflow(definition, strict_contract=_contract())
+
+    graph = project_workflow_graph(definition, strict_contract=_contract())
+    assert graph["nodes"][0]["definition_display_name"] == "繰り返し確認"
+
+
+def test_d5_for_display_names_survive_loop_metadata_normalization() -> None:
+    contract = _contract()
+    definition = _definition(
+        [
+            {
+                "loop": {
+                    "metadata": {
+                        "display_name": "外側の反復",
+                        "codexbridge-loop": _marker("for"),
+                    },
+                    "for": {"in": "${ [1, 2] }", "each": "item", "at": "index"},
+                    "do": [
+                        {
+                            "nested": {
+                                "metadata": {"display_name": "内側のscope"},
+                                "do": [
+                                    {
+                                        "record": {
+                                            "metadata": {"display_name": "値を記録"},
+                                            "set": {"value": "${ $item }"},
+                                        }
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                }
+            }
+        ]
+    )
+
+    validate_workflow(definition, strict_contract=contract)
+
+    invalid = _definition(
+        [
+            {
+                "loop": {
+                    "metadata": {
+                        "display_name": "外側の反復",
+                        "codexbridge-loop": _marker("for"),
+                        "unhandled": True,
+                    },
+                    "for": {"in": "${ [1] }", "each": "item"},
+                    "do": [{"record": {"set": {"value": "${ $item }"}}}],
+                }
+            }
+        ]
+    )
+    with pytest.raises(OwsError, match="unsupported task metadata key 'unhandled'"):
+        validate_workflow(invalid, strict_contract=contract)
 
 
 def test_existing_validator_keeps_d1_d2_for_and_legacy_paths_unchanged() -> None:

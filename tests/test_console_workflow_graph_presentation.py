@@ -12,6 +12,7 @@ from codex_bridge.console.workflow_graph_presentation import (
     switch_parallel_branch_layout,
     switch_primary_edge_index,
     switch_two_branch_geometries,
+    workflow_node_display_label,
 )
 
 
@@ -25,6 +26,13 @@ def test_default_shape_resolution_keeps_known_operations_and_unknown_fallback() 
     assert default_node_shape("while", loop_mode="while") == "loop_start"
     assert default_node_shape("repeat-until", loop_mode="repeat-until") == "loop_start"
     assert default_node_shape("for", loop_mode="for", loop_end=True) == "loop_end"
+
+
+def test_display_name_falls_back_for_missing_empty_or_whitespace_aliases() -> None:
+    assert workflow_node_display_label("日本語の別名", "internal-task") == "日本語の別名"
+    assert workflow_node_display_label(None, "internal-task") == "internal-task"
+    assert workflow_node_display_label("", "internal-task") == "internal-task"
+    assert workflow_node_display_label(" \t\n", "internal-task") == "internal-task"
 
 
 def test_every_preset_uses_its_outline_for_bounds_and_hit_testing() -> None:

@@ -922,7 +922,14 @@ def _validate_task_list(
         operation, action = _task_action(task_name, task_spec)
         if operation not in SUPPORTED_TASKS:
             raise OwsError(f"unsupported task '{operation}' at {scope_path}[{index}]")
-        unsupported = set(task_spec) - {"then", operation, "input", "output", "export"}
+        unsupported = set(task_spec) - {
+            "then",
+            operation,
+            "input",
+            "output",
+            "export",
+            "metadata",
+        }
         if operation == "for":
             unsupported = set(task_spec) - {
                 "then",
@@ -931,6 +938,7 @@ def _validate_task_list(
                 "input",
                 "output",
                 "export",
+                "metadata",
             }
         elif operation == "call":
             unsupported = set(task_spec) - {
@@ -940,10 +948,22 @@ def _validate_task_list(
                 "input",
                 "output",
                 "export",
+                "metadata",
             }
         if unsupported:
             key = sorted(unsupported)[0]
             raise OwsError(f"unsupported task key '{key}' on '{task_name}'")
+
+        if "metadata" in task_spec:
+            metadata = task_spec["metadata"]
+            if not isinstance(metadata, dict):
+                raise OwsError(f"task metadata on '{task_name}' must be an object")
+            unsupported_metadata = set(metadata) - {"display_name"}
+            if unsupported_metadata:
+                key = sorted(unsupported_metadata, key=str)[0]
+                raise OwsError(f"unsupported task metadata key '{key}' on '{task_name}'")
+            if "display_name" in metadata and type(metadata["display_name"]) is not str:
+                raise OwsError(f"task metadata.display_name on '{task_name}' must be a string")
 
         task_path = f"{scope_path}[{index}].{task_name}"
         if "input" in task_spec:
@@ -1010,7 +1030,7 @@ def _validate_task_list(
 
 
 def _task_action(task_name: str, task_spec: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    action_keys = set(task_spec) - {"then", "input", "output", "export"}
+    action_keys = set(task_spec) - {"then", "input", "output", "export", "metadata"}
     if "call" in action_keys:
         operation = "call"
         action = {"call": task_spec["call"], "with": task_spec.get("with")}

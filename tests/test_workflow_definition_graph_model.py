@@ -62,6 +62,7 @@ evaluate: {language: jq, mode: strict}
 do:
   - watch:
       metadata:
+        display_name: "監視条件 🌙"
         codexbridge-loop:
           version: 1
           mode: while
@@ -77,6 +78,7 @@ do:
     assert graph.error is None
     assert loop.operation == "do"
     assert loop.loop_mode == "while"
+    assert loop.display_name == "監視条件 🌙"
     assert loop.child_scope == "/do/0/watch/do"
     properties = {prop.path: prop for prop in loop.properties}
     assert properties[("metadata", "codexbridge-loop", "condition")].editable
@@ -92,6 +94,29 @@ do:
     )
     assert edited.error is None
     assert edited.source == source.replace("condition: ${ true }", "condition: ${ false }")
+
+
+def test_display_name_is_independent_of_internal_name_and_blank_is_available_for_fallback() -> None:
+    source = """document: {dsl: 1.0.3, namespace: codexbridge, name: display-name, version: 1.0.0}
+evaluate: {language: jq, mode: strict}
+do:
+  - internal_task:
+      metadata: {display_name: "長い日本語の表示名を省略しても内部名は保持"}
+      set: {value: 1}
+  - empty_alias:
+      metadata: {display_name: "   "}
+      set: {value: 2}
+"""
+
+    graph = parse_workflow_definition_graph(source)
+
+    assert graph.error is None
+    first = graph.node("/do/0/internal_task")
+    second = graph.node("/do/1/empty_alias")
+    assert first.name == "internal_task"
+    assert first.display_name == "長い日本語の表示名を省略しても内部名は保持"
+    assert second.name == "empty_alias"
+    assert second.display_name == "   "
 
 
 def test_repeat_until_graph_has_no_zero_iteration_exit_edge() -> None:

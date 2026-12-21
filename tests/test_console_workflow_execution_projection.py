@@ -141,6 +141,8 @@ def _snapshot_payload() -> dict[str, object]:
             {
                 "node_id": "/do/0/work",
                 "operation": "call",
+                "task_name": "internal-work",
+                "definition_display_name": "rootの固定revision別名",
                 "parent_scope": "/do",
                 "order": 0,
                 "state": "unknown",
@@ -494,6 +496,8 @@ def test_child_graph_normalization_uses_only_allowlisted_static_fields() -> None
                 {
                     "node_id": "/do/0/child-node",
                     "operation": "call",
+                    "task_name": "internal_child",
+                    "definition_display_name": "子workflowを呼び出す 🌾",
                     "order": 0,
                     "parent_scope": "/do",
                     "attributes": {"with": {"prompt": "do not retain"}},
@@ -508,8 +512,38 @@ def test_child_graph_normalization_uses_only_allowlisted_static_fields() -> None
     assert graph is not None
     assert graph.nodes[0].node_id == "/do/0/child-node"
     assert graph.nodes[0].operation == "call"
+    assert graph.nodes[0].task_name == "internal_child"
+    assert graph.nodes[0].definition_display_name == "子workflowを呼び出す 🌾"
     assert "do not retain" not in repr(graph)
     assert normalize_definition_graph(CHILD_DEFINITION_ID, 2, payload) is None
+
+
+def test_definition_graph_alias_fields_are_optional_but_type_checked() -> None:
+    payload = {
+        "definition_id": CHILD_DEFINITION_ID,
+        "revision": 1,
+        "graph": {
+            "schema_version": 1,
+            "nodes": [
+                {
+                    "node_id": "/do/0/task",
+                    "operation": "set",
+                    "order": 0,
+                    "parent_scope": "/do",
+                }
+            ],
+            "edges": [],
+        },
+    }
+
+    legacy = normalize_definition_graph(CHILD_DEFINITION_ID, 1, payload)
+    assert legacy is not None
+    assert legacy.nodes[0].task_name is None
+    assert legacy.nodes[0].definition_display_name is None
+
+    invalid = deepcopy(payload)
+    invalid["graph"]["nodes"][0]["definition_display_name"] = 42  # type: ignore[index]
+    assert normalize_definition_graph(CHILD_DEFINITION_ID, 1, invalid) is None
 
 
 def test_execution_widget_drills_into_pinned_child_scope_and_keeps_pointer_identity() -> None:
@@ -532,6 +566,10 @@ def test_execution_widget_drills_into_pinned_child_scope_and_keeps_pointer_ident
     assert widget.snapshot is not None
     assert widget.status_label.text().endswith("succeeded")
     assert widget.graph_widget.node_items["/do/0/work"].observation_state == "observed_completed"
+    assert (
+        widget.graph_widget.node_items["/do/0/work"].definition_display_name
+        == "rootの固定revision別名"
+    )
     assert widget.attempt_selector.currentData() == "attempt-root"
     assert widget.occurrence_table.rowCount() == 1
 
@@ -556,6 +594,8 @@ def test_execution_widget_drills_into_pinned_child_scope_and_keeps_pointer_ident
                 {
                     "node_id": "/do/0/work",
                     "operation": "call",
+                    "task_name": "internal-work",
+                    "definition_display_name": "固定revisionの日本語alias",
                     "order": 0,
                     "parent_scope": "/do",
                     "attributes": {"prompt": "never display this"},
@@ -566,6 +606,13 @@ def test_execution_widget_drills_into_pinned_child_scope_and_keeps_pointer_ident
     }
     assert widget.set_child_graph(CHILD_DEFINITION_ID, 1, payload_graph)
     assert widget.graph_widget.node_items["/do/0/work"].observation_state == "observed_failed"
+    child_item = widget.graph_widget.node_items["/do/0/work"]
+    assert child_item.task_name == "internal-work"
+    assert child_item.definition_display_name == "固定revisionの日本語alias"
+    assert "固定revisionの日本語alias" in child_item.toolTip()
+    widget.graph_widget.select_node("/do/0/work")
+    assert "internal-work" in widget.graph_widget.detail_view.toPlainText()
+    assert "固定revisionの日本語alias" in widget.graph_widget.detail_view.toPlainText()
     evidence_text = "\n".join(
         widget.evidence_list.item(index).text() for index in range(widget.evidence_list.count())
     )

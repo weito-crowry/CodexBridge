@@ -8,6 +8,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QFontDatabase,
+    QFontMetricsF,
     QMouseEvent,
     QPainter,
     QPainterPath,
@@ -76,6 +77,7 @@ from .workflow_graph_presentation import (
     switch_primary_edge_index,
     switch_two_branch_geometries,
     switch_vertex_branch_geometry,
+    workflow_node_display_label,
 )
 
 
@@ -198,6 +200,7 @@ class _DefinitionGraphNodeItem(QGraphicsObject):
         self._width = width
         self._height = height
         self._toggle = toggle
+        self._full_label = label
         self.setData(0, display_id)
         self.setData(1, pointer)
         self.setToolTip(tooltip)
@@ -236,18 +239,24 @@ class _DefinitionGraphNodeItem(QGraphicsObject):
         self.update()
 
     def set_label(self, label: str) -> None:
-        self._label.setPlainText(label)
-        cursor = QTextCursor(self._label.document())
-        cursor.select(QTextCursor.SelectionType.Document)
-        text_format = QTextCharFormat()
-        text_format.setForeground(QColor("#172a3b"))
-        cursor.mergeCharFormat(text_format)
+        self._full_label = label
         self._layout_label()
 
     def _layout_label(self) -> None:
         rect = node_content_rect(self._shape, self._width, self._height)
         if self._toggle is not None:
             rect.setRight(min(rect.right(), self._width * 0.7))
+        lines = self._full_label.splitlines()
+        if lines:
+            lines[0] = QFontMetricsF(self._label.font()).elidedText(
+                lines[0], Qt.TextElideMode.ElideRight, max(30.0, rect.width())
+            )
+            self._label.setPlainText("\n".join(lines))
+            cursor = QTextCursor(self._label.document())
+            cursor.select(QTextCursor.SelectionType.Document)
+            text_format = QTextCharFormat()
+            text_format.setForeground(QColor("#172a3b"))
+            cursor.mergeCharFormat(text_format)
         self._label.setTextWidth(max(30.0, rect.width()))
         text_height = self._label.boundingRect().height()
         self._label.setPos(rect.left(), max(rect.top(), (self._height - text_height) / 2.0))
@@ -346,6 +355,10 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.add_node_button.clicked.connect(self._add_node)
         self.rename_node_button = QPushButton(tr("Rename node"), self)
         self.rename_node_button.clicked.connect(self._rename_node)
+        self.display_name_button = QPushButton(tr("Set display name"), self)
+        self.display_name_button.clicked.connect(self._set_display_name)
+        self.clear_display_name_button = QPushButton(tr("Clear display name"), self)
+        self.clear_display_name_button.clicked.connect(self._clear_display_name)
         self.delete_node_button = QPushButton(tr("Delete node"), self)
         self.delete_node_button.clicked.connect(self._delete_node)
         self.move_node_up_button = QPushButton(tr("Move up"), self)
@@ -355,6 +368,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         for button in (
             self.add_node_button,
             self.rename_node_button,
+            self.display_name_button,
+            self.clear_display_name_button,
             self.delete_node_button,
             self.move_node_up_button,
             self.move_node_down_button,
@@ -681,7 +696,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
             width, height = size_for(shape)
             mode = mode_for(node)
             child = scope_map.get(node.child_scope or "")
-            tooltip = f"{node.operation} · {node.pointer}"
+            tooltip = f"{node.operation} · {node.pointer}\n{tr('Internal task name')}: {node.name}"
+            if node.display_name is not None and node.display_name.strip():
+                tooltip += f"\n{tr('Display name')}: {node.display_name}"
             if mode is not None:
                 child_count = len(child.node_pointers) if child is not None else 0
                 tooltip += f" · {tr('{p0} child tasks', p0=child_count)}"
@@ -721,20 +738,21 @@ class WorkflowDefinitionGraphWidget(QWidget):
             mode = mode_for(node)
             child = scope_map.get(node.child_scope or "")
             count = len(child.node_pointers) if child is not None else 0
+            display_name = workflow_node_display_label(node.display_name, node.name)
             if mode is None:
-                label = node.name
+                label = display_name
                 if child is not None:
                     label += tr("\n{p0} child tasks", p0=count)
                 if node.call_target is not None:
                     label += f"\n{node.call_target}"
                 return label
             if ending:
-                label = f"{node.name}\n{tr('{p0} loop end', p0=mode)}"
+                label = f"{display_name}\n{tr('{p0} loop end', p0=mode)}"
                 if mode == "repeat-until":
                     label += f"\n{tr('Until condition checked after body; true exits')}"
                 return label
             label = (
-                f"{node.name}\n{tr('Loop · {p0}', p0=mode)} · {tr('{p0} child tasks', p0=count)}"
+                f"{display_name}\n{tr('Loop · {p0}', p0=mode)} · {tr('{p0} child tasks', p0=count)}"
             )
             if mode == "while":
                 label += f"\n{tr('While condition checked before body')}"
@@ -1261,7 +1279,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
             return
         self._show_terminal_message_editor(False)
         node = model.node(selected)
-        identity = f"{node.name} · {node.pointer}\n{node.operation}"
+        identity = f"{tr('Internal task name')}: {node.name} · {node.pointer}\n{node.operation}"
+        if node.display_name is not None and node.display_name.strip():
+            identity += f"\n{tr('Display name')}: {node.display_name}"
         if node.loop_mode is not None:
             identity += f" · {node.loop_mode}"
         self.node_identity_label.setText(identity)
@@ -1610,6 +1630,16 @@ class WorkflowDefinitionGraphWidget(QWidget):
         )
         self.add_node_button.setEnabled(scope_complete)
         self.rename_node_button.setEnabled(bool(can_edit and selected_here))
+        self.display_name_button.setEnabled(bool(can_edit and selected_here))
+        self.clear_display_name_button.setEnabled(
+            bool(
+                can_edit
+                and selected_here
+                and selected_node is not None
+                and selected_node.display_name is not None
+                and selected_node.display_name.strip()
+            )
+        )
         self.delete_node_button.setEnabled(bool(can_edit and selected_here))
         self.move_node_up_button.setEnabled(
             bool(
@@ -1838,6 +1868,30 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if accepted:
             self._emit_structure_edit(
                 "rename_task", {"node_pointer": node.pointer, "new_name": name}
+            )
+
+    def _set_display_name(self) -> None:
+        node = self._selected_node()
+        if node is None:
+            return
+        value, accepted = QInputDialog.getText(
+            self,
+            tr("Set display name"),
+            tr("Enter display name (blank clears)"),
+            text=node.display_name or "",
+        )
+        if accepted:
+            self._emit_structure_edit(
+                "set_display_name",
+                {"node_pointer": node.pointer, "display_name": value},
+            )
+
+    def _clear_display_name(self) -> None:
+        node = self._selected_node()
+        if node is not None:
+            self._emit_structure_edit(
+                "set_display_name",
+                {"node_pointer": node.pointer, "display_name": None},
             )
 
     def _delete_node(self) -> None:

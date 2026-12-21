@@ -141,7 +141,16 @@ def test_schema2_task_projection_uses_shared_budget_with_diagnostics(
     run_format_version: int,
 ) -> None:
     definition = _definition()
+    definition["do"][0]["private_task"]["metadata"] = {
+        "display_name": "runが固定したrevisionの表示名"
+    }
+    latest_definition = _definition()
+    latest_definition["do"][0]["private_task"]["metadata"] = {
+        "display_name": "新しいrevisionの表示名"
+    }
     graph = project_workflow_graph(definition, codex_job_live=True)
+    latest_graph = project_workflow_graph(latest_definition, codex_job_live=True)
+    assert latest_graph["nodes"][0]["definition_display_name"] == "新しいrevisionの表示名"
     manifest = SimpleNamespace(
         run_format_version=run_format_version,
         run_id="strict-projection-run",
@@ -228,6 +237,7 @@ def test_schema2_task_projection_uses_shared_budget_with_diagnostics(
     assert result["diagnostic_coverage"] == "available"
     assert result["record_counts"]["nodes"]["returned"] == len(result["nodes"])
     assert result["record_counts"]["edges"]["returned"] == len(result["edges"])
+    assert result["nodes"][0]["definition_display_name"] == "runが固定したrevisionの表示名"
     assert result["snapshot_version"].startswith("sha256:")
     assert legacy_fits == [1]
 
@@ -287,6 +297,9 @@ async def test_task_projection_exposes_safe_graph_and_observed_execution_only(
     tmp_path: Path,
 ) -> None:
     definition = _definition()
+    definition["do"][0]["private_task"]["metadata"] = {
+        "display_name": "実行時も固定定義の日本語名を表示"
+    }
     service, snapshot, run_dir = await _running_service(tmp_path, definition)
     graph_node_id = project_workflow_graph(definition, codex_job_live=True)["nodes"][0]["node_id"]
     writer = NodeEventWriter(run_dir, workflow_id=snapshot.workflow_id, run_id=snapshot.run_id)
@@ -310,6 +323,8 @@ async def test_task_projection_exposes_safe_graph_and_observed_execution_only(
     assert projection["coverage_reason"] == "workflow_not_confirmed"
     assert projection["nodes"][0]["node_id"] == "/do/0/private_task"
     assert projection["nodes"][0]["operation"] == "set"
+    assert projection["nodes"][0]["task_name"] == "private_task"
+    assert projection["nodes"][0]["definition_display_name"] == ("実行時も固定定義の日本語名を表示")
     assert projection["nodes"][0]["state"] == "unknown"
     execution = projection["nodes"][0]["executions"][0]
     assert execution["completion_observed"] is True

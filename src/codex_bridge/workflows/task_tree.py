@@ -74,7 +74,7 @@ def classify_task_tree(
                 raise TaskTreeClassificationError("workflow task tree is invalid")
             escaped_name = task_name.replace("~", "~0").replace("/", "~1")
             node_pointer = f"{pointer}/{index}/{escaped_name}"
-            action_keys = set(task_spec) - {"then", "input", "output", "export"}
+            action_keys = set(task_spec) - {"then", "input", "output", "export", "metadata"}
             if "call" in action_keys:
                 target = task_spec.get("call")
                 if type(target) is not str:

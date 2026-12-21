@@ -7,7 +7,7 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QGraphicsPathItem, QGraphicsSimpleTextItem
 
-from codex_bridge.console.i18n import initialize_language, language
+from codex_bridge.console.i18n import initialize_language, language, tr
 from codex_bridge.console.workflow_graph_presentation import (
     default_node_shape,
     shape_port_point,
@@ -524,6 +524,40 @@ def test_graph_displays_unicode_node_names_and_rejects_invalid_snapshot_identity
     bad_edge["edges"] = [{"source": "/do/0/missing", "target": "/do/0/loop", "kind": "sequence"}]
     assert not widget.set_snapshot("workflow-one", bad_edge)
     assert widget.snapshot_identity is not None
+
+
+def test_execution_graph_uses_definition_alias_and_keeps_observed_display_name_separate() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    snapshot = _snapshot()
+    node = dict(
+        snapshot["nodes"][0],
+        task_name="internal_task",
+        definition_display_name="日本語で子taskを処理する 🌱",
+        display_name="runtime observation must not replace alias",
+    )
+    snapshot["nodes"] = [node]
+    snapshot["edges"] = []
+    snapshot["counts"] = {"nodes": 1, "edges": 0, "executions": 3}
+
+    assert widget.set_snapshot("workflow-one", snapshot)
+    item = widget.node_items["/do/0/loop"]
+    assert item.task_name == "internal_task"
+    assert item.definition_display_name == "日本語で子taskを処理する 🌱"
+    assert f"{tr('Internal task name')}: internal_task" in item.toolTip()
+    assert f"{tr('Display name')}: 日本語で子taskを処理する 🌱" in item.toolTip()
+    assert "runtime observation must not replace alias" not in item.toolTip()
+    assert "日本語で子taskを処理する 🌱" in widget.node_list.item(0).text()
+    widget.select_node("/do/0/loop")
+    assert f"{tr('Internal task name')}: internal_task" in widget.detail_view.toPlainText()
+    assert f"{tr('Display name')}: 日本語で子taskを処理する 🌱" in widget.detail_view.toPlainText()
+
+    legacy = _snapshot()
+    legacy["snapshot_version"] = "sha256:" + "2" * 64
+    legacy["edges"] = []
+    legacy["counts"] = {"nodes": 1, "edges": 0, "executions": 3}
+    assert widget.set_snapshot("workflow-one", legacy)
+    assert widget.node_items["/do/0/loop"].definition_display_name is None
 
 
 def test_run_graph_does_not_guess_loop_shapes_from_unrecognized_operations() -> None:

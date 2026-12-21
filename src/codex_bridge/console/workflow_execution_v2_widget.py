@@ -957,6 +957,12 @@ class WorkflowExecutionV2Widget(QWidget):
                     "operation": node.operation,
                     "parent_scope": node.parent_scope,
                     "order": node.order,
+                    **({"task_name": node.task_name} if node.task_name is not None else {}),
+                    **(
+                        {"definition_display_name": node.definition_display_name}
+                        if node.definition_display_name is not None
+                        else {}
+                    ),
                     "state": "unknown",
                     "completion_observed": False,
                     "executions": [],

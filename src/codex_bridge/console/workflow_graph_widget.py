@@ -9,6 +9,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QFontMetricsF,
     QPainter,
     QPainterPath,
     QPalette,
@@ -54,6 +55,7 @@ from .workflow_graph_presentation import (
     switch_primary_edge_index,
     switch_two_branch_geometries,
     switch_vertex_branch_geometry,
+    workflow_node_display_label,
 )
 
 _MAX_NODES = 256
@@ -289,6 +291,8 @@ def _validate_snapshot(workflow_id: str, payload: object) -> dict[str, Any] | No
         parent_scope = raw.get("parent_scope")
         loop_mode = raw.get("loop_mode")
         child_scope = raw.get("child_scope")
+        task_name = raw.get("task_name")
+        definition_display_name = raw.get("definition_display_name")
         order = raw.get("order")
         executions = raw.get("executions")
         if (
@@ -312,6 +316,8 @@ def _validate_snapshot(workflow_id: str, payload: object) -> dict[str, Any] | No
             or _CONTROL.search(parent_scope)
             or type(order) is not int
             or not 0 <= order <= _MAX_INT
+            or ("task_name" in raw and type(task_name) is not str)
+            or ("definition_display_name" in raw and type(definition_display_name) is not str)
             or _known_state(raw.get("state")) is None
             or type(raw.get("completion_observed")) is not bool
             or not isinstance(executions, list)
@@ -386,6 +392,10 @@ def _validate_snapshot(workflow_id: str, payload: object) -> dict[str, Any] | No
             node["loop_mode"] = loop_mode
         if child_scope is not None:
             node["child_scope"] = child_scope
+        if task_name is not None:
+            node["task_name"] = task_name
+        if definition_display_name is not None:
+            node["definition_display_name"] = definition_display_name
         nodes.append(node)
         execution_total += len(clean_executions)
         if execution_total > _MAX_TOTAL_EXECUTIONS:
@@ -468,6 +478,8 @@ class _WorkflowNodeItem(QGraphicsObject):
         super().__init__()
         self.node_id = cast(str, node["node_id"])
         self.operation = cast(str, node["operation"])
+        self.task_name = cast(str | None, node.get("task_name"))
+        self.definition_display_name = cast(str | None, node.get("definition_display_name"))
         self.loop_mode = self._loop_mode(node)
         self.visual_shape: WorkflowNodeShape = display_shape or default_node_shape(
             self.operation, loop_mode=self.loop_mode
@@ -554,7 +566,16 @@ class _WorkflowNodeItem(QGraphicsObject):
         if self._toggle_text is not None:
             content.setRight(min(content.right(), self._width - 32.0))
         operation_label = tr("Loop end") if self.is_loop_end else self.loop_mode or self.operation
-        heading = f"{_safe_text(operation_label, 32)} · {_short_node_id(self.node_id)}"
+        alias = workflow_node_display_label(self.definition_display_name, "")
+        title = _safe_text(alias or _short_node_id(self.node_id), 2048)
+        heading = (
+            f"{title} · {_safe_text(operation_label, 32)}"
+            if alias
+            else (f"{_safe_text(operation_label, 32)} · {title}")
+        )
+        heading = QFontMetricsF(painter.font()).elidedText(
+            heading, Qt.TextElideMode.ElideRight, max(30.0, content.width())
+        )
         state = (
             f"{tr('Observed state')}: {tr(self.observation_state)}"
             if self.observation_state in observation_fills
@@ -593,6 +614,8 @@ class _WorkflowNodeItem(QGraphicsObject):
 
     def update_node(self, node: Mapping[str, Any]) -> None:
         self.operation = cast(str, node["operation"])
+        self.task_name = cast(str | None, node.get("task_name"))
+        self.definition_display_name = cast(str | None, node.get("definition_display_name"))
         self.loop_mode = self._loop_mode(node)
         self.state = cast(str, node["state"])
         self.setToolTip(self._tooltip())
@@ -620,6 +643,10 @@ class _WorkflowNodeItem(QGraphicsObject):
             f"{_safe_text(self.node_id, 2048, node_id=True)} · "
             f"{tr(self.observation_state) if self.observation_state else self.state}"
         )
+        if self.task_name is not None:
+            text += f"\n{tr('Internal task name')}: {_safe_text(self.task_name, 256)}"
+        if self.definition_display_name is not None and self.definition_display_name.strip():
+            text += f"\n{tr('Display name')}: {_safe_text(self.definition_display_name, 2048)}"
         if self.child_count is not None:
             text += f" · {tr('{p0} child tasks', p0=self.child_count)} · {self.child_summary}"
         if self.loop_mode is not None and self.child_count is not None:
@@ -1644,8 +1671,11 @@ class WorkflowExecutionGraphWidget(QWidget):
                 ),
             ):
                 node = self._node_records[node_id]
+                display_name = workflow_node_display_label(
+                    node.get("definition_display_name"), _short_node_id(node_id)
+                )
                 text = (
-                    f"{_safe_text(node['operation'], 32)} · {_short_node_id(node_id)} · "
+                    f"{_safe_text(node['operation'], 32)} · {_safe_text(display_name, 256)} · "
                     f"{node['state']}"
                 )
                 item = QListWidgetItem(text)
@@ -1749,12 +1779,24 @@ class WorkflowExecutionGraphWidget(QWidget):
             self._selected_node_id = None
             self.detail_view.clear()
             return
+        visible_name = workflow_node_display_label(
+            node.get("definition_display_name"), _short_node_id(self._selected_node_id)
+        )
         node_label = (
-            f"{tr('Workflow node')}: {_safe_text(node['operation'], 64)} · "
-            f"{_short_node_id(self._selected_node_id)}"
+            f"{tr('Workflow node')}: "
+            f"{_safe_text(node['operation'], 64)} · "
+            f"{_safe_text(visible_name, 256)}"
         )
         parts = [
             node_label,
+            f"{tr('Internal task name')}: "
+            f"{_safe_text(node.get('task_name') or _short_node_id(self._selected_node_id), 256)}",
+            *(
+                [f"{tr('Display name')}: {_safe_text(node['definition_display_name'], 2048)}"]
+                if isinstance(node.get("definition_display_name"), str)
+                and cast(str, node["definition_display_name"]).strip()
+                else []
+            ),
             f"{tr('State')}: {node['state']}",
             f"{tr('Completion observed')}: {_yes_no(node['completion_observed'])}",
             f"{tr('Execution count')}: {len(node['executions'])}",

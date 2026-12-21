@@ -114,6 +114,51 @@ do:
     assert "${ true }" in result.source
 
 
+def test_display_name_edit_roundtrips_unicode_and_preserves_loop_metadata(edit_api) -> None:
+    assert edit_api is not None, "workflow structure edit model is not implemented yet"
+    source = """document: {dsl: 1.0.3, namespace: codexbridge, name: alias-edit, version: 1.0.0}
+evaluate: {language: jq, mode: strict}
+do:
+  - watch:
+      metadata:
+        codexbridge-loop: {version: 1, mode: while, condition: '${ true }'}
+        vendor-note: 保持
+        display_name: Old
+      do:
+        - tick: {set: {value: 1}}
+"""
+
+    graph = _graph(source)
+    renamed = edit_api.set_graph_display_name(
+        graph,
+        "/do/0/watch",
+        "監視状態を詳細に確認する 🌙",
+        current_source=source,
+    )
+
+    assert renamed.error is None
+    renamed_graph = _graph(renamed.source)
+    node = renamed_graph.node("/do/0/watch")
+    assert node.name == "watch"
+    assert node.display_name == "監視状態を詳細に確認する 🌙"
+    assert "vendor-note: 保持" in renamed.source
+    assert "mode: while" in renamed.source
+
+    cleared = edit_api.set_graph_display_name(
+        renamed_graph,
+        node.pointer,
+        " \t ",
+        current_source=renamed.source,
+    )
+    assert cleared.error is None
+    cleared_graph = _graph(cleared.source)
+    assert cleared_graph.node(node.pointer).name == "watch"
+    assert cleared_graph.node(node.pointer).display_name is None
+    assert "vendor-note: 保持" in cleared.source
+    assert "mode: while" in cleared.source
+    assert "display_name:" not in cleared.source
+
+
 def test_terminal_message_edit_adds_to_flow_document_and_preserves_other_source(edit_api) -> None:
     assert edit_api is not None, "workflow structure edit model is not implemented yet"
     source = (
