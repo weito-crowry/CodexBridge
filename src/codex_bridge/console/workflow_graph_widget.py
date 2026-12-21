@@ -38,16 +38,19 @@ from PySide6.QtWidgets import (
 from .i18n import tr
 from .workflow_graph_presentation import (
     WorkflowEdgeGeometry,
+    WorkflowLoopDisplay,
     WorkflowNodeShape,
     centered_node_left,
     default_node_shape,
     edge_label_position,
+    loop_edge_display_endpoints,
     node_content_rect,
     node_shape_path,
     orthogonal_edge_geometry,
     readable_fit_scale,
     shape_port_point,
     switch_branch_geometry,
+    switch_parallel_branch_layout,
     switch_primary_edge_index,
     switch_two_branch_geometries,
     switch_vertex_branch_geometry,
@@ -1113,8 +1116,36 @@ class WorkflowExecutionGraphWidget(QWidget):
             visited_scopes.add(scope)
             first: QGraphicsItem | None = None
             last: QGraphicsItem | None = None
-            for node in nodes_by_scope[scope]:
+            scope_nodes = nodes_by_scope[scope]
+            scope_node_ids = [cast(str, node["node_id"]) for node in scope_nodes]
+            scope_switches = [
+                node_id
+                for node_id in scope_node_ids
+                if node_by_id[node_id]["operation"] == "switch"
+            ]
+            parallelizable = frozenset(
+                node_id
+                for node_id in scope_node_ids
+                if node_id not in loop_scopes and node_by_id[node_id]["operation"] != "switch"
+            )
+            node_centers, parallel_groups = switch_parallel_branch_layout(
+                scope_node_ids,
+                [(edge["source"], edge["target"], edge["kind"]) for edge in edges],
+                scope_switches,
+                center_x=center_x,
+                parallelizable_node_ids=parallelizable,
+            )
+            group_by_start = {group[0]: group for group in parallel_groups}
+            active_group: tuple[str, ...] | None = None
+            active_group_row = current_row
+            for node in scope_nodes:
                 node_id = cast(str, node["node_id"])
+                if node_id in group_by_start:
+                    active_group = group_by_start[node_id]
+                    active_group_row = current_row
+                grouped = active_group is not None and node_id in active_group
+                placement_row = active_group_row if grouped else current_row
+                node_center_x = node_centers.get(node_id, center_x)
                 loop_scope = loop_scopes.get(node_id)
                 if loop_scope is not None:
                     if virtual_count + 2 > _MAX_VIRTUAL_NODES:
@@ -1129,18 +1160,20 @@ class WorkflowExecutionGraphWidget(QWidget):
                         expanded_scope_owner.pop(loop_scope, None)
                     start_item = add_node(
                         node,
-                        center_x,
-                        current_row * 132.0 + 30.0,
+                        node_center_x,
+                        placement_row * 132.0 + 30.0,
                         display_id=f"@loop:{node_id}:start",
                         expanded=expanded,
                     )
                     first = first or start_item
                     current_row += 1
                     if expanded:
-                        current_row, _child_last = render_scope(loop_scope, center_x, current_row)
+                        current_row, _child_last = render_scope(
+                            loop_scope, node_center_x, current_row
+                        )
                     end_item = add_node(
                         node,
-                        center_x,
+                        node_center_x,
                         current_row * 132.0 + 30.0,
                         display_id=f"@loop:{node_id}:end",
                         display_shape="loop_end",
@@ -1148,7 +1181,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                     last = end_item
                     current_row += 1
                     continue
-                item = add_node(node, center_x, current_row * 132.0 + 30.0)
+                item = add_node(node, node_center_x, placement_row * 132.0 + 30.0)
                 first = first or item
                 last = item
                 branch_count = switch_edge_counts.get(node_id, 0)
@@ -1159,6 +1192,9 @@ class WorkflowExecutionGraphWidget(QWidget):
                     current_row += row_steps
                 else:
                     current_row += 1
+                if active_group is not None and node_id == active_group[-1]:
+                    current_row -= len(active_group) - 1
+                    active_group = None
             if first is not None and last is not None:
                 scope_bounds[scope] = (first, last, center_x)
             row = max(row, current_row)
@@ -1370,14 +1406,23 @@ class WorkflowExecutionGraphWidget(QWidget):
                 split_item.setToolTip(tr("Switch branch point"))
                 self.graph_scene.addItem(split_item)
 
+        loop_displays = tuple(
+            WorkflowLoopDisplay(
+                loop_id,
+                child_scope,
+                loop_modes[loop_id],
+                loop_id in self._expanded_loop_ids,
+                tuple(cast(str, node["node_id"]) for node in nodes_by_scope.get(child_scope, ())),
+            )
+            for loop_id, child_scope in loop_scopes.items()
+        )
         for edge_index, edge in enumerate(edges):
-            collapsed_loop_body = edge["kind"] == "loop_body" and edge["source"] in loop_scopes
-            if (
-                hidden_endpoint(edge["source"]) or hidden_endpoint(edge["target"])
-            ) and not collapsed_loop_body:
-                continue
-            source, target = edge["source"], edge["target"]
             kind = edge["kind"]
+            source, target = loop_edge_display_endpoints(
+                edge["source"], edge["target"], kind, loop_displays
+            )
+            if hidden_endpoint(source) or hidden_endpoint(target):
+                continue
             if edge_index in branch_routes:
                 geometry = branch_routes[edge_index]
             else:
@@ -1387,39 +1432,6 @@ class WorkflowExecutionGraphWidget(QWidget):
                     source == f"@scope:{scope}:entry" for scope in expanded_scope_owner
                 ):
                     continue
-                if kind == "loop_body" and source in loop_scopes:
-                    loop_id = source
-                    child_scope = loop_scopes[loop_id]
-                    child_nodes = nodes_by_scope.get(child_scope, [])
-                    source = f"@loop:{loop_id}:start"
-                    target = (
-                        cast(str, child_nodes[0]["node_id"])
-                        if loop_id in self._expanded_loop_ids and child_nodes
-                        else f"@loop:{loop_id}:end"
-                    )
-                else:
-                    for loop_id, child_scope in loop_scopes.items():
-                        if source == f"@scope:{child_scope}:exit":
-                            source = f"@loop:{loop_id}:end"
-                            if kind == "loop_repeat" and loop_modes.get(loop_id) in {
-                                "for",
-                                "while",
-                            }:
-                                target = f"@loop:{loop_id}:start"
-                        if (
-                            kind == "loop_repeat"
-                            and loop_id in self._expanded_loop_ids
-                            and nodes_by_scope.get(child_scope)
-                            and source == cast(str, nodes_by_scope[child_scope][-1]["node_id"])
-                            and target == cast(str, nodes_by_scope[child_scope][0]["node_id"])
-                        ):
-                            source = f"@loop:{loop_id}:end"
-                            if loop_modes.get(loop_id) in {"for", "while"}:
-                                target = f"@loop:{loop_id}:start"
-                        if target == f"@scope:{child_scope}:exit":
-                            target = f"@loop:{loop_id}:end"
-                        if target == f"@scope:{child_scope}:entry":
-                            target = f"@loop:{loop_id}:start"
                 if source not in visible or target not in visible:
                     continue
                 geometry = self._edge_geometry(source, target, visible, kind)

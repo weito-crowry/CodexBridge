@@ -5,7 +5,7 @@ from typing import Any
 from PySide6.QtCore import QPointF, QRectF, QSettings, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QGraphicsSimpleTextItem
+from PySide6.QtWidgets import QApplication, QGraphicsPathItem, QGraphicsSimpleTextItem
 
 from codex_bridge.console.i18n import initialize_language, language
 from codex_bridge.console.workflow_graph_presentation import (
@@ -673,6 +673,58 @@ def test_expanded_loop_modes_keep_repeat_and_zero_iteration_routes_on_shape_outl
             for item in widget.graph_scene.items()
             if isinstance(item, QGraphicsSimpleTextItem)
         )
+
+
+def test_repeated_loop_toggle_and_snapshot_refresh_leave_no_stale_graph_items() -> None:
+    _app()
+    for mode in ("for", "repeat-until"):
+        widget = WorkflowExecutionGraphWidget()
+        snapshot = _loop_snapshot(mode)
+        assert widget.set_snapshot("workflow-one", snapshot)
+        loop_id = "/do/0/outer"
+        after_id = "/do/1/after"
+        widget.select_node(after_id)
+        detail_before = widget.detail_view.toPlainText()
+        widget.graph_view.scale(1.12, 1.12)
+        transform_before = widget.graph_view.transform()
+
+        for update_number in range(6):
+            widget._toggle_loop(loop_id)
+            assert widget.selected_node_id == after_id
+            assert widget.detail_view.toPlainText() == detail_before
+            assert widget.graph_view.transform() == transform_before
+            assert loop_id in widget.node_items
+            assert loop_id in widget._loop_end_items
+            assert (
+                len(
+                    [
+                        item
+                        for item in widget.graph_scene.items()
+                        if isinstance(item, QGraphicsPathItem)
+                        and item.data(0) == "loop_repeat"
+                        and item.data(1) == f"@scope:{loop_id}/do:exit"
+                    ]
+                )
+                == 1
+            )
+            edge_indexes = [item.data(7) for item in widget.edge_items]
+            assert len(edge_indexes) == len(set(edge_indexes))
+
+            updated = dict(snapshot)
+            updated["snapshot_version"] = "sha256:" + f"{update_number + 5:064x}"
+            updated["nodes"] = [
+                dict(node, state="running", completion_observed=False)
+                if node["node_id"] == f"{loop_id}/do/0/leaf"
+                else dict(node)
+                for node in snapshot["nodes"]
+            ]
+            assert widget.set_snapshot("workflow-one", updated)
+            assert loop_id in widget.node_items
+            assert loop_id in widget._loop_end_items
+            assert widget.selected_node_id == after_id
+            assert widget.detail_view.toPlainText() == detail_before
+            assert widget.graph_view.transform() == transform_before
+        widget.close()
 
 
 def test_nested_loops_open_independently_and_execution_updates_keep_view_and_selection() -> None:

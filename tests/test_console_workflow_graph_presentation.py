@@ -9,6 +9,7 @@ from codex_bridge.console.workflow_graph_presentation import (
     node_shape_path,
     shape_connection_points,
     shape_port_point,
+    switch_parallel_branch_layout,
     switch_primary_edge_index,
     switch_two_branch_geometries,
 )
@@ -71,6 +72,46 @@ def test_switch_primary_edge_uses_existing_fallthrough_then_model_order() -> Non
     assert switch_primary_edge_index(["branch", "branch"]) == 0
     assert switch_primary_edge_index(["branch", "fallthrough"]) == 1
     assert switch_primary_edge_index(["fallthrough", "branch"]) == 0
+
+
+def test_switch_parallel_layout_requires_distinct_real_branch_paths_and_join() -> None:
+    nodes = ("choose", "left", "right", "join", "after")
+    edges = (
+        ("choose", "left", "branch"),
+        ("choose", "right", "fallthrough"),
+        ("left", "join", "jump"),
+        ("right", "join", "jump"),
+        ("join", "after", "sequence"),
+    )
+
+    centers, groups = switch_parallel_branch_layout(nodes, edges, ("choose",), center_x=40.0)
+
+    assert centers == {"right": 40.0, "left": 360.0}
+    assert groups == (("left", "right"),)
+
+    serial_centers, serial_groups = switch_parallel_branch_layout(
+        nodes,
+        (
+            ("choose", "left", "branch"),
+            ("choose", "right", "fallthrough"),
+            ("left", "right", "sequence"),
+            ("right", "join", "jump"),
+            ("join", "after", "sequence"),
+        ),
+        ("choose",),
+        center_x=40.0,
+    )
+    assert serial_centers == {}
+    assert serial_groups == ()
+
+    no_join_centers, no_join_groups = switch_parallel_branch_layout(
+        nodes,
+        (("choose", "left", "branch"), ("choose", "right", "fallthrough")),
+        ("choose",),
+        center_x=40.0,
+    )
+    assert no_join_centers == {}
+    assert no_join_groups == ()
 
 
 def test_two_switch_edges_use_bottom_and_side_vertices_for_same_target() -> None:

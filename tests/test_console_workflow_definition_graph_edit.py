@@ -23,6 +23,7 @@ from codex_bridge.console.workflow_definition_graph_model import (
 from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
 from codex_bridge.console.workflow_graph_presentation import (
     shape_port_point,
+    switch_parallel_branch_layout,
     switch_primary_edge_index,
 )
 from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWidget
@@ -721,6 +722,148 @@ def test_expanded_definition_loop_edges_attach_to_the_matching_loop_outlines() -
     dialog.force_close()
 
 
+def test_collapsed_loop_exit_and_repeat_edges_keep_real_paths_in_both_graphs() -> None:
+    _app()
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: collapsed, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - empty-for:",
+            '      for: {in: "${ .items }", each: item}',
+            "      do: []",
+            "  - for-loop:",
+            '      for: {in: "${ .items }", each: item}',
+            "      do:",
+            "        - for-child: {set: {value: 1}}",
+            "  - while-loop:",
+            "      metadata:",
+            "        codexbridge-loop: {version: 1, mode: while, condition: '${ true }'}",
+            "      do:",
+            "        - while-child: {set: {value: 2}}",
+            "  - repeat-loop:",
+            "      metadata:",
+            "        codexbridge-loop: {version: 1, mode: repeat-until, condition: '${ true }'}",
+            "      do:",
+            "        - repeat-child: {set: {value: 3}}",
+            "  - result: {set: {done: true}}",
+            "",
+        )
+    )
+    model = parse_workflow_definition_graph(source)
+    assert model.error is None
+    dialog = _load_editable_graph(source)
+    definition = dialog.graph_widget
+    execution = WorkflowExecutionGraphWidget()
+    assert execution.set_snapshot("workflow-one", _run_snapshot_from_model(model))
+    node_by_name = {node.name: node for node in model.nodes}
+
+    for loop_name, mode in (
+        ("empty-for", "for"),
+        ("for-loop", "for"),
+        ("while-loop", "while"),
+        ("repeat-loop", "repeat-until"),
+    ):
+        loop = node_by_name[loop_name]
+        assert loop.loop_mode == mode
+        child_scope = loop.child_scope
+        assert child_scope is not None
+        child_nodes = next(
+            scope.node_pointers for scope in model.scopes if scope.pointer == child_scope
+        )
+        loop_edges = [
+            (index, edge)
+            for index, edge in enumerate(model.edges)
+            if edge.source == loop.pointer
+            or edge.source == f"@scope:{child_scope}:exit"
+            or edge.target in {f"@scope:{child_scope}:entry", f"@scope:{child_scope}:exit"}
+            or edge.source in child_nodes
+            or edge.target in child_nodes
+        ]
+
+        for widget in (definition, execution):
+            end_item = (
+                definition._display_items[f"@loop:{loop.pointer}:end"]
+                if widget is definition
+                else execution._loop_end_items[loop.pointer]
+            )
+            start_item = widget.node_items[loop.pointer]
+            rendered_by_index = {
+                item.data(7): item
+                for item in widget.graph_scene.items()
+                if isinstance(item, QGraphicsPathItem) and isinstance(item.data(7), int)
+            }
+            rendered_edge_items = [
+                item
+                for item in widget.graph_scene.items()
+                if isinstance(item, QGraphicsPathItem) and isinstance(item.data(7), int)
+            ]
+            assert len(rendered_by_index) == len(rendered_edge_items)
+            body_index, body_edge = next(
+                (index, edge) for index, edge in loop_edges if edge.kind == "loop_body"
+            )
+            body = rendered_by_index[body_index]
+            assert (body.data(1), body.data(2)) == (body_edge.source, body_edge.target)
+            assert body.data(4) == shape_port_point(
+                start_item.shape(), start_item.sceneBoundingRect(), "bottom"
+            )
+            assert body.data(5) == shape_port_point(
+                end_item.shape(), end_item.sceneBoundingRect(), "top"
+            )
+
+            continuation_edge = next(
+                (
+                    (index, edge)
+                    for index, edge in loop_edges
+                    if edge.kind == "loop_exit" and edge.source == f"@scope:{child_scope}:exit"
+                ),
+                None,
+            )
+            assert continuation_edge is not None
+            continuation_index, continuation_model_edge = continuation_edge
+            continuation = rendered_by_index[continuation_index]
+            assert (continuation.data(1), continuation.data(2)) == (
+                continuation_model_edge.source,
+                continuation_model_edge.target,
+            )
+            source_shape = end_item.shape()
+            target_item = widget.node_items[continuation_model_edge.target]
+            source_local = end_item.mapFromScene(continuation.data(4))
+            target_local = target_item.mapFromScene(continuation.data(5))
+            assert source_shape.contains(source_local)
+            assert target_item.shape().contains(target_local)
+
+            repeat_edges = [
+                (index, edge) for index, edge in loop_edges if edge.kind == "loop_repeat"
+            ]
+            if child_nodes:
+                assert len(repeat_edges) == 2
+                repeat_index, repeat_model_edge = next(
+                    (index, edge)
+                    for index, edge in repeat_edges
+                    if edge.source == f"@scope:{child_scope}:exit"
+                )
+                repeat = rendered_by_index[repeat_index]
+                assert (repeat.data(1), repeat.data(2)) == (
+                    repeat_model_edge.source,
+                    repeat_model_edge.target,
+                )
+                assert repeat.data(4) == shape_port_point(
+                    end_item.shape(), end_item.sceneBoundingRect(), "left"
+                )
+                assert repeat.data(5) == shape_port_point(
+                    start_item.shape(), start_item.sceneBoundingRect(), "left"
+                )
+                hidden_body_repeat = next(
+                    index for index, edge in repeat_edges if edge.source in child_nodes
+                )
+                assert hidden_body_repeat not in rendered_by_index
+            else:
+                assert repeat_edges == []
+
+    dialog.force_close()
+
+
 def test_definition_graph_renders_in_english_and_japanese_light_and_dark_themes(tmp_path) -> None:
     app = _app()
     prior_language = language()
@@ -834,7 +977,9 @@ def _switch_source(
     for target_name in target_names:
         if target_name in leading_targets:
             continue
-        lines.append(f"  - {target_name}: {{set: {{value: 1}}}}")
+        lines.append(f"  - {target_name}: {{set: {{value: 1}}, then: finish}}")
+    if any(target_name not in leading_targets for target_name in target_names):
+        lines.append("  - finish: {set: {complete: true}}")
     return "\n".join((*lines, ""))
 
 
@@ -1037,10 +1182,6 @@ def test_switch_route_shape_depends_on_visible_edge_count_in_both_graphs() -> No
             < 0.01
         )
         definition_axis = first_definition.sceneBoundingRect().center().x()
-        assert all(
-            abs(item.sceneBoundingRect().center().x() - definition_axis) < 0.01
-            for item in definition.node_items.values()
-        )
 
         run_entry = execution.virtual_node_items["@scope:/do:entry"]
         run_exit = execution.virtual_node_items["@scope:/do:exit"]
@@ -1049,10 +1190,6 @@ def test_switch_route_shape_depends_on_visible_edge_count_in_both_graphs() -> No
         assert run_entry.sceneBoundingRect().bottom() < first_run.sceneBoundingRect().top()
         assert run_exit.sceneBoundingRect().top() > last_run.sceneBoundingRect().bottom()
         run_axis = first_run.sceneBoundingRect().center().x()
-        assert all(
-            abs(item.sceneBoundingRect().center().x() - run_axis) < 0.01
-            for item in (*execution.node_items.values(), *execution.virtual_node_items.values())
-        )
 
         definition_paths = [
             item
@@ -1080,6 +1217,68 @@ def test_switch_route_shape_depends_on_visible_edge_count_in_both_graphs() -> No
                 (item.data(0), item.data(1), item.data(2), item.data(3))
                 for item in sorted(paths, key=lambda item: item.data(7))
             ] == [(edge.kind, edge.source, edge.target, edge.label or "") for edge in model_edges]
+
+        distinct_targets = tuple(dict.fromkeys(edge.target for edge in model_edges))
+        expected_centers, parallel_groups = switch_parallel_branch_layout(
+            [node.pointer for node in model.nodes if node.scope_pointer == switch.scope_pointer],
+            [(edge.source, edge.target, edge.kind) for edge in model.edges],
+            [switch.pointer],
+            center_x=definition_axis,
+        )
+        has_parallel_join = any(set(group) == set(distinct_targets) for group in parallel_groups)
+        if has_parallel_join:
+            definition_targets = [definition.node_items[target] for target in distinct_targets]
+            run_targets = [execution.node_items[target] for target in distinct_targets]
+            for target_items in (definition_targets, run_targets):
+                target_centers = [item.sceneBoundingRect().center() for item in target_items]
+                assert len({round(point.x(), 2) for point in target_centers}) == len(
+                    distinct_targets
+                )
+                assert len({round(point.y(), 2) for point in target_centers}) == 1
+            for target in distinct_targets:
+                assert (
+                    abs(
+                        definition.node_items[target].sceneBoundingRect().center().x()
+                        - expected_centers[target]
+                    )
+                    < 0.01
+                )
+                assert (
+                    abs(
+                        execution.node_items[target].sceneBoundingRect().center().x()
+                        - expected_centers[target]
+                    )
+                    < 0.01
+                )
+            primary_index = switch_primary_edge_index([edge.kind for edge in model_edges])
+            assert primary_index is not None
+            primary_target = model_edges[primary_index].target
+            assert (
+                abs(
+                    definition.node_items[primary_target].sceneBoundingRect().center().x()
+                    - definition_axis
+                )
+                < 0.01
+            )
+            assert (
+                abs(
+                    execution.node_items[primary_target].sceneBoundingRect().center().x() - run_axis
+                )
+                < 0.01
+            )
+            for widget, axis in ((definition, definition_axis), (execution, run_axis)):
+                for node_id, item in widget.node_items.items():
+                    if node_id not in distinct_targets:
+                        assert abs(item.sceneBoundingRect().center().x() - axis) < 0.01
+        else:
+            assert all(
+                abs(item.sceneBoundingRect().center().x() - definition_axis) < 0.01
+                for item in definition.node_items.values()
+            )
+            assert all(
+                abs(item.sceneBoundingRect().center().x() - run_axis) < 0.01
+                for item in (*execution.node_items.values(), *execution.virtual_node_items.values())
+            )
 
         for widget, paths, trunk_items in (
             (
