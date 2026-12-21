@@ -89,6 +89,146 @@ def _text_digest(result: dict[str, object]) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _create_v1_database(
+    database_path: Path,
+    *,
+    items: list[tuple[str, str, float]],
+    issue: str | None = None,
+) -> None:
+    with sqlite3.connect(database_path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE final_items (
+                thread_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                answer_text TEXT NOT NULL,
+                answer_sha256 TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (thread_id, turn_id, item_id)
+            );
+            CREATE TABLE terminal_evidence (
+                thread_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (thread_id, turn_id)
+            );
+            CREATE TABLE issues (
+                thread_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (thread_id, turn_id, reason)
+            );
+            PRAGMA user_version=1;
+            """
+        )
+        for item_id, text, updated_at in items:
+            connection.execute(
+                """
+                INSERT INTO final_items (
+                    thread_id, turn_id, item_id, answer_text, answer_sha256, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    THREAD_ID,
+                    TURN_ID,
+                    item_id,
+                    text,
+                    hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    updated_at,
+                ),
+            )
+        connection.execute(
+            """
+            INSERT INTO terminal_evidence (thread_id, turn_id, status, updated_at)
+            VALUES (?, ?, 'completed', 100.0)
+            """,
+            (THREAD_ID, TURN_ID),
+        )
+        if issue is not None:
+            connection.execute(
+                """
+                INSERT INTO issues (thread_id, turn_id, reason, updated_at)
+                VALUES (?, ?, ?, 100.0)
+                """,
+                (THREAD_ID, TURN_ID, issue),
+            )
+
+
+def test_v1_single_candidate_remains_read_only_and_migrates_on_write(tmp_path: Path) -> None:
+    database_path = tmp_path / "v1-single.sqlite3"
+    _create_v1_database(database_path, items=[("item-legacy", FINAL_TEXT, 10.0)])
+    store = FinalAnswerStore(database_path, clock=lambda: 100.0)
+
+    before_migration = store.read(THREAD_ID, TURN_ID)
+    with sqlite3.connect(database_path) as connection:
+        version_after_read = connection.execute("PRAGMA user_version").fetchone()[0]
+
+    store.record_terminal(THREAD_ID, TURN_ID, "completed")
+    after_migration = store.read(THREAD_ID, TURN_ID)
+    with sqlite3.connect(database_path) as connection:
+        version_after_write = connection.execute("PRAGMA user_version").fetchone()[0]
+        received_orders = connection.execute(
+            "SELECT received_order FROM final_items WHERE thread_id=? AND turn_id=?",
+            (THREAD_ID, TURN_ID),
+        ).fetchall()
+
+    assert before_migration["status"] == "retrieved"
+    assert before_migration["item_id"] == "item-legacy"
+    assert version_after_read == 1
+    assert after_migration["status"] == "retrieved"
+    assert after_migration["item_id"] == "item-legacy"
+    assert version_after_write == 2
+    assert received_orders == [(1,)]
+
+
+def test_v1_multiple_candidates_and_legacy_issue_remain_retrievable(tmp_path: Path) -> None:
+    database_path = tmp_path / "v1-multiple.sqlite3"
+    _create_v1_database(
+        database_path,
+        items=[
+            ("item-legacy-1", "First legacy answer.", 90.0),
+            ("item-legacy-2", "Second legacy answer.", 10.0),
+        ],
+        issue="multiple_final_answers",
+    )
+    store = FinalAnswerStore(database_path, clock=lambda: 100.0)
+
+    before_migration = store.read(THREAD_ID, TURN_ID)
+    store.record_terminal(THREAD_ID, TURN_ID, "completed")
+    after_migration = store.read(THREAD_ID, TURN_ID)
+    with sqlite3.connect(database_path) as connection:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        rows = connection.execute(
+            "SELECT item_id, received_order FROM final_items "
+            "WHERE thread_id=? AND turn_id=? ORDER BY received_order",
+            (THREAD_ID, TURN_ID),
+        ).fetchall()
+        issue_count = connection.execute(
+            "SELECT COUNT(*) FROM issues WHERE thread_id=? AND turn_id=? "
+            "AND reason='multiple_final_answers'",
+            (THREAD_ID, TURN_ID),
+        ).fetchone()[0]
+
+    assert before_migration["status"] == "retrieved"
+    assert before_migration["item_id"] == "item-legacy-2"
+    assert after_migration["status"] == "retrieved"
+    assert after_migration["item_id"] == "item-legacy-2"
+    assert _text_digest(after_migration) == hashlib.sha256(b"Second legacy answer.").hexdigest()
+    assert version == 2
+    assert rows == [("item-legacy-1", 1), ("item-legacy-2", 2)]
+    assert issue_count == 1
+
+    store.record_final_answer(THREAD_ID, TURN_ID, "item-legacy-3", "Third legacy answer.")
+    after_third_item = store.read(THREAD_ID, TURN_ID)
+
+    assert after_third_item["status"] == "retrieved"
+    assert after_third_item["item_id"] == "item-legacy-3"
+    assert _text_digest(after_third_item) == hashlib.sha256(b"Third legacy answer.").hexdigest()
+
+
 def test_final_answer_is_pending_until_completed_terminal_is_persisted(tmp_path: Path) -> None:
     bridge, _store = _bridge(tmp_path)
 
@@ -178,7 +318,7 @@ def test_item_id_content_collision_is_incomplete(tmp_path: Path) -> None:
     assert "text" not in result
 
 
-def test_distinct_final_items_are_a_conflict(tmp_path: Path) -> None:
+def test_two_distinct_final_items_return_latest_received_item(tmp_path: Path) -> None:
     bridge, _store = _bridge(tmp_path)
 
     _item(bridge, item_id="item-final-1")
@@ -187,9 +327,140 @@ def test_distinct_final_items_are_a_conflict(tmp_path: Path) -> None:
 
     result = bridge.final_answer(THREAD_ID, TURN_ID)
 
-    assert result["status"] == "incomplete"
-    assert result["reason"] == "multiple_final_answers"
-    assert "text" not in result
+    assert result["status"] == "retrieved"
+    assert result["item_id"] == "item-final-2"
+    assert _text_digest(result) == hashlib.sha256(b"A second final item.").hexdigest()
+
+
+def test_three_distinct_final_items_return_latest_received_item(tmp_path: Path) -> None:
+    bridge, store = _bridge(tmp_path)
+
+    _item(bridge, item_id="item-final-1", text="First final item.")
+    _item(bridge, item_id="item-final-2", text="Second final item.")
+    _item(bridge, item_id="item-final-3", text="Third final item.")
+    _terminal(bridge)
+
+    result = bridge.final_answer(THREAD_ID, TURN_ID)
+    with sqlite3.connect(store.database_path) as connection:
+        issue_count = connection.execute(
+            "SELECT COUNT(*) FROM issues WHERE thread_id=? AND turn_id=? "
+            "AND reason='multiple_final_answers'",
+            (THREAD_ID, TURN_ID),
+        ).fetchone()[0]
+
+    assert result["status"] == "retrieved"
+    assert result["item_id"] == "item-final-3"
+    assert _text_digest(result) == hashlib.sha256(b"Third final item.").hexdigest()
+    assert issue_count == 0
+
+
+def test_replayed_older_item_does_not_advance_received_order(tmp_path: Path) -> None:
+    bridge, _store = _bridge(tmp_path)
+
+    _item(bridge, item_id="item-final-1", text="First final item.")
+    _item(bridge, item_id="item-final-2", text="Second final item.")
+    _item(bridge, item_id="item-final-1", text="First final item.")
+    _terminal(bridge)
+
+    result = bridge.final_answer(THREAD_ID, TURN_ID)
+
+    assert result["status"] == "retrieved"
+    assert result["item_id"] == "item-final-2"
+    assert _text_digest(result) == hashlib.sha256(b"Second final item.").hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_app_server_history_order_wins_over_delayed_item_arrival(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = FinalAnswerStore(tmp_path / "history-order.sqlite3")
+    app_server = FakeAppServer()
+    bridge = Bridge(
+        app_server,
+        StateStore(),
+        AllowedPathPolicy((str(tmp_path),)),
+        final_answer_store=store,
+    )
+
+    _item(bridge, item_id="item-generated-newest", text="Newest generated answer.")
+    _item(bridge, item_id="item-generated-oldest", text="Oldest generated answer.")
+    _item(bridge, item_id="item-generated-middle", text="Middle generated answer.")
+    _terminal(bridge)
+
+    def item_for(item_id: str, text: str) -> dict[str, object]:
+        return {
+            "turnId": TURN_ID,
+            "item": {
+                "id": item_id,
+                "type": "agentMessage",
+                "phase": "final_answer",
+                "text": text,
+            },
+        }
+
+    original_request = app_server.request
+    history_calls: list[dict[str, object]] = []
+
+    async def request_history(method: str, params: dict[str, object]) -> dict[str, object]:
+        if method != "thread/items/list":
+            return await original_request(method, params)
+        history_calls.append(params)
+        if params.get("cursor") is None:
+            return {
+                "data": [
+                    item_for("item-generated-newest", "Newest generated answer."),
+                    item_for("item-generated-middle", "Middle generated answer."),
+                ],
+                "nextCursor": "older-items",
+            }
+        return {
+            "data": [item_for("item-generated-oldest", "Oldest generated answer.")],
+            "nextCursor": None,
+        }
+
+    monkeypatch.setattr(app_server, "request", request_history)
+
+    result = await bridge.final_answer_async(THREAD_ID, TURN_ID)
+
+    assert result["status"] == "retrieved"
+    assert result["item_id"] == "item-generated-newest"
+    assert _text_digest(result) == hashlib.sha256(b"Newest generated answer.").hexdigest()
+    assert history_calls == [
+        {
+            "threadId": THREAD_ID,
+            "turnId": TURN_ID,
+            "sortDirection": "desc",
+            "limit": 100,
+        },
+        {
+            "threadId": THREAD_ID,
+            "turnId": TURN_ID,
+            "sortDirection": "desc",
+            "limit": 100,
+            "cursor": "older-items",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unavailable_app_server_order_uses_received_order(tmp_path: Path) -> None:
+    store = FinalAnswerStore(tmp_path / "history-fallback.sqlite3")
+    app_server = FakeAppServer()
+    bridge = Bridge(
+        app_server,
+        StateStore(),
+        AllowedPathPolicy((str(tmp_path),)),
+        final_answer_store=store,
+    )
+    _item(bridge, item_id="item-final-1", text="First received answer.")
+    _item(bridge, item_id="item-final-2", text="Second received answer.")
+    _terminal(bridge)
+
+    result = await bridge.final_answer_async(THREAD_ID, TURN_ID)
+
+    assert result["status"] == "retrieved"
+    assert result["item_id"] == "item-final-2"
+    assert _text_digest(result) == hashlib.sha256(b"Second received answer.").hexdigest()
 
 
 def test_request_thread_or_turn_mismatch_never_returns_other_text(tmp_path: Path) -> None:
@@ -214,6 +485,7 @@ def test_request_thread_or_turn_mismatch_never_returns_other_text(tmp_path: Path
     [
         ("failed", "turn_failed"),
         ("interrupted", "turn_interrupted"),
+        ("unknown", "turn_terminal_status_unknown"),
         ("inProgress", "turn_terminal_status_unknown"),
     ],
 )
@@ -244,6 +516,25 @@ def test_terminal_before_final_item_is_supported_without_guessing(tmp_path: Path
     assert before_item["reason"] == "no_confirmed_final_answer"
     assert result["status"] == "retrieved"
     assert _text_digest(result) == hashlib.sha256(FINAL_TEXT.encode("utf-8")).hexdigest()
+
+
+def test_interrupted_turn_does_not_mix_with_completed_new_turn(tmp_path: Path) -> None:
+    bridge, _store = _bridge(tmp_path)
+
+    _item(bridge, turn_id="turn-final-interrupted", item_id="item-old")
+    _terminal(bridge, "interrupted", turn_id="turn-final-interrupted")
+    _item(bridge, turn_id="turn-final-new", item_id="item-new", text="New turn answer.")
+    _terminal(bridge, turn_id="turn-final-new")
+
+    interrupted = bridge.final_answer(THREAD_ID, "turn-final-interrupted")
+    new_turn = bridge.final_answer(THREAD_ID, "turn-final-new")
+
+    assert interrupted["status"] == "incomplete"
+    assert interrupted["reason"] == "turn_interrupted"
+    assert "text" not in interrupted
+    assert new_turn["status"] == "retrieved"
+    assert new_turn["item_id"] == "item-new"
+    assert _text_digest(new_turn) == hashlib.sha256(b"New turn answer.").hexdigest()
 
 
 def test_utf16_size_boundary_is_exact_and_oversize_is_not_truncated(tmp_path: Path) -> None:
@@ -279,6 +570,21 @@ def test_restart_preserves_final_text_and_terminal_evidence(tmp_path: Path) -> N
 
     assert result["status"] == "retrieved"
     assert _text_digest(result) == hashlib.sha256(FINAL_TEXT.encode("utf-8")).hexdigest()
+
+
+def test_restart_preserves_received_order_for_multiple_candidates(tmp_path: Path) -> None:
+    database_path = tmp_path / "persistent-order.sqlite3"
+    first_bridge, _first_store = _bridge(tmp_path, database_path)
+    _item(first_bridge, item_id="item-final-1", text="First persisted answer.")
+    _item(first_bridge, item_id="item-final-2", text="Second persisted answer.")
+    _terminal(first_bridge)
+
+    restarted_bridge, _restarted_store = _bridge(tmp_path, database_path)
+    result = restarted_bridge.final_answer(THREAD_ID, TURN_ID)
+
+    assert result["status"] == "retrieved"
+    assert result["item_id"] == "item-final-2"
+    assert _text_digest(result) == hashlib.sha256(b"Second persisted answer.").hexdigest()
 
 
 def test_invalid_event_turn_binding_is_ignored(tmp_path: Path) -> None:

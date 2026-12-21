@@ -85,6 +85,8 @@ _PERMISSION_TEXT_LIMIT = 16_000
 _ACTIVITY_LIMIT_MIN = 1
 _ACTIVITY_LIMIT_MAX = 100
 _FINAL_ANSWER_WRITE_QUEUE_CAPACITY = 4
+_FINAL_ANSWER_HISTORY_PAGE_SIZE = 100
+_FINAL_ANSWER_HISTORY_REQUEST_TIMEOUT_SECONDS = 5.0
 _LOCAL_THREAD_CATALOG_PATH = Path.home() / ".codex" / "sqlite" / "codex-dev.db"
 _LOCAL_THREAD_TITLE_MAX_CHARS = 200
 _MAX_EPOCH_MILLISECONDS = 253_402_300_799_999
@@ -1860,7 +1862,13 @@ class Bridge:
         except Exception as exc:
             log_event("final_answer.terminal_error", error_type=exc.__class__.__name__)
 
-    def final_answer(self, thread_id: str, turn_id: str) -> dict[str, object]:
+    def final_answer(
+        self,
+        thread_id: str,
+        turn_id: str,
+        *,
+        preferred_item_order: Sequence[str] | None = None,
+    ) -> dict[str, object]:
         if not is_valid_final_answer_identifier(thread_id) or not is_valid_final_answer_identifier(
             turn_id
         ):
@@ -1874,7 +1882,10 @@ class Bridge:
                 "reason": "storage_unavailable",
             }
         try:
-            result = store.read(thread_id, turn_id)
+            if preferred_item_order is None:
+                result = store.read(thread_id, turn_id)
+            else:
+                result = store.read(thread_id, turn_id, preferred_item_order=preferred_item_order)
         except FinalAnswerStoreError:
             result = {
                 "thread_id": thread_id,
@@ -1929,9 +1940,81 @@ class Bridge:
         result.pop("source", None)
         return result
 
+    async def _app_server_final_item_order(
+        self, thread_id: str, turn_id: str, candidate_ids: Sequence[str]
+    ) -> tuple[str, ...] | None:
+        pending = set(candidate_ids)
+        if not pending:
+            return None
+        ordered: list[str] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            params: dict[str, Any] = {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "sortDirection": "desc",
+                "limit": _FINAL_ANSWER_HISTORY_PAGE_SIZE,
+            }
+            if cursor is not None:
+                params["cursor"] = cursor
+            response = await asyncio.wait_for(
+                self._app_server.request("thread/items/list", params),
+                timeout=_FINAL_ANSWER_HISTORY_REQUEST_TIMEOUT_SECONDS,
+            )
+            entries = response.get("data")
+            if not isinstance(entries, list):
+                return None
+            for entry in entries:
+                if not isinstance(entry, dict) or entry.get("turnId") != turn_id:
+                    return None
+                item = entry.get("item")
+                if not isinstance(item, dict):
+                    return None
+                if item.get("type") != "agentMessage" or item.get("phase") != "final_answer":
+                    continue
+                item_id = item.get("id")
+                if not is_valid_final_answer_identifier(item_id):
+                    return None
+                if item_id not in pending:
+                    # A newer candidate missing from the store makes this history incomplete.
+                    return None
+                pending.remove(item_id)
+                ordered.append(item_id)
+                if not pending:
+                    return tuple(ordered)
+            next_cursor = response.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                return None
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+
     async def final_answer_async(self, thread_id: str, turn_id: str) -> dict[str, object]:
         await self.drain_final_answer_writes()
-        return await asyncio.to_thread(self.final_answer, thread_id, turn_id)
+        result = await asyncio.to_thread(self.final_answer, thread_id, turn_id)
+        store = self._final_answer_store
+        if store is None or result.get("status") != "retrieved":
+            return result
+        try:
+            candidate_ids = await asyncio.to_thread(store.final_item_ids, thread_id, turn_id)
+        except Exception:
+            return result
+        if len(candidate_ids) < 2:
+            return result
+        try:
+            preferred_item_order = await self._app_server_final_item_order(
+                thread_id, turn_id, candidate_ids
+            )
+        except Exception:
+            return result
+        if preferred_item_order is None:
+            return result
+        return await asyncio.to_thread(
+            self.final_answer,
+            thread_id,
+            turn_id,
+            preferred_item_order=preferred_item_order,
+        )
 
     def _public_snapshot(self, thread_id: str, turn_id: str) -> dict[str, Any]:
         snapshot = self._state.snapshot_if_known(thread_id, turn_id)

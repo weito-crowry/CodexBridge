@@ -4,7 +4,7 @@ import hashlib
 import os
 import sqlite3
 import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from time import time
@@ -13,7 +13,7 @@ MAX_FINAL_ANSWER_UTF16_CODE_UNITS = 256 * 1024
 MAX_IDENTIFIER_UTF16_CODE_UNITS = 256
 FINAL_ANSWER_SOURCE = "app_server.item/completed.agentMessage.phase=final_answer"
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _RETENTION_SECONDS = 30 * 24 * 60 * 60
 _MAX_RETAINED_TURNS = 256
 _MAX_RETAINED_TEXT_BYTES = 24 * 1024 * 1024
@@ -130,7 +130,7 @@ class FinalAnswerStore:
             )
             connection.execute("PRAGMA query_only=ON")
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-            if version != _SCHEMA_VERSION:
+            if version not in {1, _SCHEMA_VERSION}:
                 raise FinalAnswerStoreError("storage_schema_unsupported")
             # A deferred read transaction keeps the multi-query result on one snapshot.
             connection.execute("BEGIN")
@@ -149,7 +149,7 @@ class FinalAnswerStore:
         try:
             connection.execute("BEGIN IMMEDIATE")
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-            if version > _SCHEMA_VERSION or version not in {0, _SCHEMA_VERSION}:
+            if version > _SCHEMA_VERSION or version not in {0, 1, _SCHEMA_VERSION}:
                 raise FinalAnswerStoreError("storage_schema_unsupported")
             if version == 0:
                 connection.execute(
@@ -161,8 +161,15 @@ class FinalAnswerStore:
                         answer_text TEXT NOT NULL,
                         answer_sha256 TEXT NOT NULL,
                         updated_at REAL NOT NULL,
+                        received_order INTEGER NOT NULL,
                         PRIMARY KEY (thread_id, turn_id, item_id)
                     )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE UNIQUE INDEX final_items_received_order_idx
+                    ON final_items (thread_id, turn_id, received_order)
                     """
                 )
                 connection.execute(
@@ -185,6 +192,36 @@ class FinalAnswerStore:
                         updated_at REAL NOT NULL,
                         PRIMARY KEY (thread_id, turn_id, reason)
                     )
+                    """
+                )
+                connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+            elif version == 1:
+                columns = {
+                    str(row[1]) for row in connection.execute("PRAGMA table_info(final_items)")
+                }
+                if "received_order" in columns:
+                    raise FinalAnswerStoreError("storage_schema_unsupported")
+                connection.execute("ALTER TABLE final_items ADD COLUMN received_order INTEGER")
+                legacy_rows = connection.execute(
+                    """
+                    SELECT rowid, thread_id, turn_id
+                    FROM final_items
+                    ORDER BY rowid
+                    """
+                ).fetchall()
+                next_order_by_turn: dict[tuple[str, str], int] = {}
+                for rowid, thread_id, turn_id in legacy_rows:
+                    identity = (str(thread_id), str(turn_id))
+                    received_order = next_order_by_turn.get(identity, 0) + 1
+                    connection.execute(
+                        "UPDATE final_items SET received_order=? WHERE rowid=?",
+                        (received_order, rowid),
+                    )
+                    next_order_by_turn[identity] = received_order
+                connection.execute(
+                    """
+                    CREATE UNIQUE INDEX final_items_received_order_idx
+                    ON final_items (thread_id, turn_id, received_order)
                     """
                 )
                 connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
@@ -271,6 +308,22 @@ class FinalAnswerStore:
         ).fetchone()
         return int(row[0])
 
+    def final_item_ids(self, thread_id: str, turn_id: str) -> tuple[str, ...]:
+        """Return retained candidate IDs for an optional App Server order lookup."""
+        self._require_identity(thread_id, turn_id)
+        if not self.database_path.is_file():
+            return ()
+        cutoff = self._clock() - self._retention_seconds
+        with self._read_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT item_id FROM final_items
+                WHERE thread_id=? AND turn_id=? AND updated_at>=?
+                """,
+                (thread_id, turn_id, cutoff),
+            ).fetchall()
+        return tuple(str(row[0]) for row in rows)
+
     @staticmethod
     def _delete_turn(connection: sqlite3.Connection, thread_id: str, turn_id: str) -> None:
         for table in ("final_items", "terminal_evidence", "issues"):
@@ -329,33 +382,25 @@ class FinalAnswerStore:
                                 (now, thread_id, turn_id, item_id),
                             )
                     else:
-                        count = int(
+                        received_order = int(
                             connection.execute(
                                 """
-                                SELECT COUNT(*) FROM final_items
+                                SELECT COALESCE(MAX(received_order), 0) + 1
+                                FROM final_items
                                 WHERE thread_id=? AND turn_id=?
                                 """,
                                 (thread_id, turn_id),
                             ).fetchone()[0]
                         )
-                        if count >= 2:
-                            self._add_issue(
-                                connection, thread_id, turn_id, "multiple_final_answers", now
-                            )
-                        else:
-                            connection.execute(
-                                """
-                                INSERT INTO final_items (
-                                    thread_id, turn_id, item_id, answer_text, answer_sha256,
-                                    updated_at
-                                ) VALUES (?, ?, ?, ?, ?, ?)
-                                """,
-                                (thread_id, turn_id, item_id, text, digest, now),
-                            )
-                            if count == 1:
-                                self._add_issue(
-                                    connection, thread_id, turn_id, "multiple_final_answers", now
-                                )
+                        connection.execute(
+                            """
+                            INSERT INTO final_items (
+                                thread_id, turn_id, item_id, answer_text, answer_sha256,
+                                updated_at, received_order
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (thread_id, turn_id, item_id, text, digest, now, received_order),
+                        )
                 self._prune(connection, now)
 
     def record_terminal(self, thread_id: str, turn_id: str, status: str) -> None:
@@ -391,7 +436,13 @@ class FinalAnswerStore:
                     self._add_issue(connection, thread_id, turn_id, "terminal_status_conflict", now)
                 self._prune(connection, now)
 
-    def read(self, thread_id: str, turn_id: str) -> dict[str, object]:
+    def read(
+        self,
+        thread_id: str,
+        turn_id: str,
+        *,
+        preferred_item_order: Sequence[str] | None = None,
+    ) -> dict[str, object]:
         self._require_identity(thread_id, turn_id)
         result: dict[str, object] = {
             "thread_id": thread_id,
@@ -406,6 +457,7 @@ class FinalAnswerStore:
             return result
         try:
             with self._read_connection() as connection:
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 issues = connection.execute(
                     """
                     SELECT reason FROM issues
@@ -414,11 +466,12 @@ class FinalAnswerStore:
                     """,
                     (thread_id, turn_id, cutoff),
                 ).fetchall()
+                order_column = "rowid" if version == 1 else "received_order"
                 items = connection.execute(
-                    """
+                    f"""
                     SELECT item_id, answer_text, answer_sha256 FROM final_items
                     WHERE thread_id=? AND turn_id=? AND updated_at>=?
-                    ORDER BY item_id
+                    ORDER BY {order_column} DESC
                     """,
                     (thread_id, turn_id, cutoff),
                 ).fetchall()
@@ -436,7 +489,6 @@ class FinalAnswerStore:
         issue_reasons = {str(row[0]) for row in issues}
         for reason in (
             "item_id_content_collision",
-            "multiple_final_answers",
             "terminal_status_conflict",
             "final_answer_too_large",
             "invalid_final_answer_text",
@@ -445,10 +497,6 @@ class FinalAnswerStore:
                 result["status"] = "incomplete"
                 result["reason"] = reason
                 return result
-        if len(items) > 1:
-            result["status"] = "incomplete"
-            result["reason"] = "multiple_final_answers"
-            return result
         if terminal is None:
             if items:
                 result["status"] = "pending"
@@ -465,7 +513,15 @@ class FinalAnswerStore:
         if not items:
             return result
 
-        item_id, answer_text, digest = items[0]
+        selected_item = items[0]
+        if preferred_item_order is not None:
+            order_by_id = {item_id: index for index, item_id in enumerate(preferred_item_order)}
+            candidate_ids = {str(item[0]) for item in items}
+            if len(order_by_id) == len(preferred_item_order) and candidate_ids.issubset(
+                order_by_id
+            ):
+                selected_item = min(items, key=lambda item: order_by_id[str(item[0])])
+        item_id, answer_text, digest = selected_item
         if (
             not is_valid_final_answer_identifier(item_id)
             or not isinstance(answer_text, str)
