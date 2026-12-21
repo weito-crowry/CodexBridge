@@ -209,6 +209,64 @@ def test_task_tree_classifier_only_reads_actual_task_call_targets() -> None:
     assert len(classified.agent_calls) == 1
 
 
+@pytest.mark.parametrize(
+    "target",
+    ["codexbridge-agent", "codexbridge-workflow", "codexbridge-git"],
+)
+def test_task_tree_recognizes_calls_with_display_names_in_nested_do_and_for(
+    target: str,
+) -> None:
+    from codex_bridge.workflows.task_tree import classify_task_tree
+
+    definition = _definition(
+        [
+            {
+                "outer": {
+                    "metadata": {"display_name": "親scope"},
+                    "do": [
+                        {
+                            "loop": {
+                                "metadata": {
+                                    "display_name": "反復",
+                                    "codexbridge-loop": {"version": 1, "mode": "for"},
+                                },
+                                "for": {"in": "${ .items }", "each": "item"},
+                                "do": [
+                                    {
+                                        "nested": {
+                                            "metadata": {"display_name": "子scope"},
+                                            "do": [
+                                                {
+                                                    "invoke": {
+                                                        "metadata": {"display_name": "実行"},
+                                                        "call": target,
+                                                        "with": {},
+                                                    }
+                                                }
+                                            ],
+                                        }
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                }
+            }
+        ]
+    )
+
+    classified = classify_task_tree(definition, strict_contract=True)
+
+    assert len(classified.calls) == 1
+    call = classified.calls[0]
+    assert (call.target, call.task_name, call.node_pointer, call.under_for) == (
+        target,
+        "invoke",
+        "/do/0/outer/do/0/loop/do/0/nested/do/0/invoke",
+        True,
+    )
+
+
 def test_strict_executor_modes_match_the_classified_pinned_task_tree() -> None:
     from codex_bridge.workflows.strict_executor import (
         StrictWorkflowExecutionError,
