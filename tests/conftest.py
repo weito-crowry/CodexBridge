@@ -102,7 +102,7 @@ def _isolated_console_settings() -> QSettings:
 
 
 @pytest.fixture(autouse=True)
-def console_english_baseline(request, isolated_qsettings_store):
+def console_english_baseline(request, isolated_qsettings_store, monkeypatch: pytest.MonkeyPatch):
     """Keep legacy UI assertions independent of the host language; i18n tests own theirs."""
     if (
         not request.node.path.name.startswith("test_console_")
@@ -110,7 +110,13 @@ def console_english_baseline(request, isolated_qsettings_store):
     ):
         yield
         return
+    from codex_bridge.console import main_window as main_window_module
     from codex_bridge.console.i18n import initialize_language
+
+    def isolated_default_settings(_organization: str, _application: str) -> QSettings:
+        return _isolated_console_settings()
+
+    monkeypatch.setattr(main_window_module, "QSettings", isolated_default_settings)
 
     settings = _isolated_console_settings()
     settings.setValue("language", "en")

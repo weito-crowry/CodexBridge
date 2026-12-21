@@ -5,6 +5,7 @@ import importlib
 import json
 import signal
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -52,6 +53,18 @@ def test_console_entry_import_does_not_import_pyside6() -> None:
     importlib.import_module("codex_bridge.console_entry")
 
     assert "PySide6" not in sys.modules
+
+
+def test_console_english_baseline_fixture_uses_tmp_ini_settings(tmp_path: Path) -> None:
+    from PySide6.QtCore import QSettings
+
+    from codex_bridge.console import main_window as main_window_module
+
+    settings = main_window_module.QSettings("CodexBridge", "Console")
+
+    assert settings.format() == QSettings.Format.IniFormat
+    assert settings.value("language") == "en"
+    assert Path(settings.fileName()).resolve().is_relative_to((tmp_path / "qsettings").resolve())
 
 
 def test_missing_console_extra_has_bounded_error(monkeypatch, capsys) -> None:

@@ -9,15 +9,6 @@ import pytest
 from PySide6.QtCore import QSettings
 
 
-def test_console_baseline_qsettings_uses_the_autouse_tmp_ini_store(tmp_path: Path) -> None:
-    from tests.conftest import _isolated_console_settings
-
-    settings = _isolated_console_settings()
-
-    assert settings.format() == QSettings.Format.IniFormat
-    assert Path(settings.fileName()).resolve().is_relative_to((tmp_path / "qsettings").resolve())
-
-
 def test_language_resolution_and_invalid_fallback():
     from codex_bridge.console.i18n import resolve_language
 
