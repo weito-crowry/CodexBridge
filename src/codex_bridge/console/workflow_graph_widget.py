@@ -39,6 +39,7 @@ from .i18n import tr
 from .workflow_graph_presentation import (
     WorkflowEdgeGeometry,
     WorkflowNodeShape,
+    centered_node_left,
     default_node_shape,
     edge_label_position,
     node_content_rect,
@@ -47,6 +48,9 @@ from .workflow_graph_presentation import (
     readable_fit_scale,
     shape_port_point,
     switch_branch_geometry,
+    switch_primary_edge_index,
+    switch_two_branch_geometries,
+    switch_vertex_branch_geometry,
 )
 
 _MAX_NODES = 256
@@ -1069,7 +1073,7 @@ class WorkflowExecutionGraphWidget(QWidget):
 
         def add_node(
             node: dict[str, Any],
-            x: float,
+            center_x: float,
             y: float,
             *,
             display_id: str | None = None,
@@ -1090,7 +1094,7 @@ class WorkflowExecutionGraphWidget(QWidget):
             if loop_scope is not None:
                 child_count, summary, aggregate = loop_summary(node_id, loop_scope)
                 item.set_loop_summary(child_count, summary, aggregate)
-            item.setPos(x, y)
+            item.setPos(centered_node_left(center_x, item.boundingRect().width()), y)
             self.graph_scene.addItem(item)
             visible[display_id or node_id] = item
             if display_id is None or display_id == node_id or display_id.endswith(":start"):
@@ -1101,7 +1105,7 @@ class WorkflowExecutionGraphWidget(QWidget):
             return item
 
         def render_scope(
-            scope: str, x: float, current_row: int
+            scope: str, center_x: float, current_row: int
         ) -> tuple[int, QGraphicsItem | None]:
             nonlocal display_limit, row, virtual_count
             if scope in visited_scopes or scope not in nodes_by_scope:
@@ -1125,7 +1129,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                         expanded_scope_owner.pop(loop_scope, None)
                     start_item = add_node(
                         node,
-                        x,
+                        center_x,
                         current_row * 132.0 + 30.0,
                         display_id=f"@loop:{node_id}:start",
                         expanded=expanded,
@@ -1133,10 +1137,10 @@ class WorkflowExecutionGraphWidget(QWidget):
                     first = first or start_item
                     current_row += 1
                     if expanded:
-                        current_row, _child_last = render_scope(loop_scope, x, current_row)
+                        current_row, _child_last = render_scope(loop_scope, center_x, current_row)
                     end_item = add_node(
                         node,
-                        x,
+                        center_x,
                         current_row * 132.0 + 30.0,
                         display_id=f"@loop:{node_id}:end",
                         display_shape="loop_end",
@@ -1144,7 +1148,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                     last = end_item
                     current_row += 1
                     continue
-                item = add_node(node, x, current_row * 132.0 + 30.0)
+                item = add_node(node, center_x, current_row * 132.0 + 30.0)
                 first = first or item
                 last = item
                 branch_count = switch_edge_counts.get(node_id, 0)
@@ -1156,7 +1160,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                 else:
                     current_row += 1
             if first is not None and last is not None:
-                scope_bounds[scope] = (first, last, x)
+                scope_bounds[scope] = (first, last, center_x)
             row = max(row, current_row)
             return current_row, last
 
@@ -1282,29 +1286,69 @@ class WorkflowExecutionGraphWidget(QWidget):
                 target_counts[edge["target"]] = target_rank + 1
                 prepared.append((edge_index, edge, target_item, target_rank))
 
-            prepared_routes: list[tuple[int, dict[str, str], WorkflowEdgeGeometry]] = []
-            for branch_order, (edge_index, edge, target_item, target_rank) in enumerate(prepared):
-                target_bounds = target_item.sceneBoundingRect()
-                target_path = self._item_path(target_item)
-                edge_obstacles = [
+            edge_obstacles_by_target = [
+                [
                     item.sceneBoundingRect()
                     for identity, item in visible.items()
                     if identity not in {switch_id, edge["target"]}
                 ]
-                geometry = switch_branch_geometry(
-                    split_point,
+                for _edge_index, edge, _target_item, _target_rank in prepared
+            ]
+            if len(prepared) == 1:
+                edge_index, edge, target_item, _target_rank = prepared[0]
+                geometry = switch_vertex_branch_geometry(
+                    source_path,
                     source_bounds,
-                    target_path,
-                    target_bounds,
-                    edge_obstacles,
-                    target_rank=target_rank,
-                    target_count=target_counts[edge["target"]],
-                    branch_order=branch_order,
+                    self._item_path(target_item),
+                    target_item.sceneBoundingRect(),
+                    edge_obstacles_by_target[0],
+                    source_port="bottom",
                 )
-                branch_routes[edge_index] = geometry
-                prepared_routes.append((edge_index, edge, geometry))
+                prepared_routes = [(edge_index, edge, geometry)]
+            elif len(prepared) == 2:
+                primary_index = switch_primary_edge_index(
+                    [edge["kind"] for _index, edge, _target_item, _target_rank in prepared]
+                )
+                if primary_index is None:
+                    prepared_routes = []
+                else:
+                    geometries = switch_two_branch_geometries(
+                        source_path,
+                        source_bounds,
+                        [
+                            (self._item_path(target_item), target_item.sceneBoundingRect())
+                            for _index, _edge, target_item, _target_rank in prepared
+                        ],
+                        edge_obstacles_by_target,
+                        primary_index=primary_index,
+                    )
+                    prepared_routes = [
+                        (edge_index, edge, geometry)
+                        for (edge_index, edge, _target_item, _target_rank), geometry in zip(
+                            prepared, geometries, strict=True
+                        )
+                    ]
+            else:
+                prepared_routes = []
+                for branch_order, (edge_index, edge, target_item, target_rank) in enumerate(
+                    prepared
+                ):
+                    geometry = switch_branch_geometry(
+                        split_point,
+                        source_bounds,
+                        self._item_path(target_item),
+                        target_item.sceneBoundingRect(),
+                        edge_obstacles_by_target[branch_order],
+                        target_rank=target_rank,
+                        target_count=target_counts[edge["target"]],
+                        branch_order=branch_order,
+                    )
+                    prepared_routes.append((edge_index, edge, geometry))
 
-            if prepared_routes:
+            for edge_index, _edge, geometry in prepared_routes:
+                branch_routes[edge_index] = geometry
+
+            if len(prepared_routes) >= 3:
                 stem = QPainterPath(trunk_start)
                 stem.lineTo(split_point)
                 stem_item = QGraphicsPathItem(stem)

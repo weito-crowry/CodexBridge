@@ -58,6 +58,18 @@ def default_node_shape(
     return "rounded_rectangle"
 
 
+def centered_node_left(center_x: float, width: float) -> float:
+    """Return a node's left coordinate for the shared vertical main path."""
+    return center_x - width / 2.0
+
+
+def switch_primary_edge_index(edge_kinds: Sequence[str]) -> int | None:
+    """Prefer an existing fallthrough edge, otherwise keep model edge order."""
+    if not edge_kinds:
+        return None
+    return next((index for index, kind in enumerate(edge_kinds) if kind == "fallthrough"), 0)
+
+
 def node_shape_path(
     shape: str,
     width: float,
@@ -340,6 +352,201 @@ def switch_branch_geometry(
         endpoint,
     )
     return orthogonal_edge_geometry(fallback)
+
+
+def switch_vertex_branch_geometry(
+    source_path: QPainterPath,
+    source_bounds: QRectF,
+    target_path: QPainterPath,
+    target_bounds: QRectF,
+    obstacles: Sequence[QRectF],
+    *,
+    source_port: WorkflowPort,
+    preferred_side: WorkflowPort = "right",
+) -> WorkflowEdgeGeometry:
+    """Route one edge from an actual Switch outline vertex without a shared stem."""
+    if source_port not in {"bottom", "left", "right"}:
+        raise ValueError("Switch vertex routes support bottom, left, or right source ports")
+    if preferred_side not in {"left", "right"}:
+        raise ValueError("Switch route side must be left or right")
+    if source_port in {"left", "right"}:
+        return _switch_side_vertex_geometry(
+            source_path,
+            source_bounds,
+            target_path,
+            target_bounds,
+            obstacles,
+            side=source_port,
+        )
+
+    if target_bounds.top() >= source_bounds.bottom() - 1.0:
+        target_port: WorkflowPort = "top"
+    elif target_bounds.bottom() <= source_bounds.top() + 1.0:
+        target_port = "bottom"
+    else:
+        delta_x = target_bounds.center().x() - source_bounds.center().x()
+        target_port = "right" if delta_x > 1.0 else "left" if delta_x < -1.0 else preferred_side
+
+    start = shape_port_point(source_path, source_bounds, source_port)
+    end = shape_port_point(target_path, target_bounds, target_port)
+
+    if target_port == "top" and target_bounds.top() >= source_bounds.bottom() - 1.0:
+        direct: tuple[QPointF, ...]
+        if abs(start.x() - end.x()) < 1.0:
+            direct = (start, end)
+        else:
+            middle_y = (start.y() + end.y()) / 2.0
+            direct = (start, QPointF(start.x(), middle_y), QPointF(end.x(), middle_y), end)
+        if _switch_route_is_clear(direct, obstacles):
+            return orthogonal_edge_geometry(direct)
+
+    opposite_side: WorkflowPort = "left" if preferred_side == "right" else "right"
+    sides: tuple[WorkflowPort, WorkflowPort] = (preferred_side, opposite_side)
+    fallback: WorkflowEdgeGeometry | None = None
+    for side in sides:
+        lane_x = _switch_outer_lane_x(side, source_bounds, target_bounds, obstacles, 18.0)
+        points: tuple[QPointF, ...]
+        if target_port == "top" and target_bounds.top() >= source_bounds.bottom() - 1.0:
+            gap = max(0.0, end.y() - start.y())
+            approach_y = end.y() - min(16.0, max(2.0, gap / 3.0))
+            points = (
+                start,
+                QPointF(lane_x, start.y()),
+                QPointF(lane_x, approach_y),
+                QPointF(end.x(), approach_y),
+                end,
+            )
+        elif target_port == "bottom" and target_bounds.bottom() <= source_bounds.top() + 1.0:
+            gap = max(0.0, start.y() - end.y())
+            approach_y = end.y() + min(16.0, max(2.0, gap / 3.0))
+            points = (
+                start,
+                QPointF(lane_x, start.y()),
+                QPointF(lane_x, approach_y),
+                QPointF(end.x(), approach_y),
+                end,
+            )
+        else:
+            points = (
+                start,
+                QPointF(lane_x, start.y()),
+                QPointF(lane_x, end.y()),
+                end,
+            )
+        geometry = orthogonal_edge_geometry(points)
+        if _switch_route_is_clear(geometry.points, obstacles):
+            return geometry
+        fallback = fallback or geometry
+    return fallback or orthogonal_edge_geometry((start, end))
+
+
+def switch_two_branch_geometries(
+    source_path: QPainterPath,
+    source_bounds: QRectF,
+    targets: Sequence[tuple[QPainterPath, QRectF]],
+    obstacles_by_target: Sequence[Sequence[QRectF]],
+    *,
+    primary_index: int,
+) -> tuple[WorkflowEdgeGeometry, WorkflowEdgeGeometry]:
+    """Draw a two-edge Switch from its bottom and one placement-selected side vertex."""
+    if len(targets) != 2 or len(obstacles_by_target) != 2:
+        raise ValueError("Two-branch Switch geometry requires exactly two targets")
+    if primary_index not in {0, 1}:
+        raise ValueError("The primary Switch edge index must be zero or one")
+
+    side_index = 1 - primary_index
+    side_path, side_bounds = targets[side_index]
+    side_obstacles = obstacles_by_target[side_index]
+    delta_x = side_bounds.center().x() - source_bounds.center().x()
+    preferred_side: WorkflowPort = "right" if delta_x >= 0.0 else "left"
+    opposite_side: WorkflowPort = "left" if preferred_side == "right" else "right"
+    side = preferred_side
+    side_geometry = _switch_side_vertex_geometry(
+        source_path,
+        source_bounds,
+        side_path,
+        side_bounds,
+        side_obstacles,
+        side=preferred_side,
+    )
+    if not _switch_route_is_clear(side_geometry.points, side_obstacles):
+        alternate = _switch_side_vertex_geometry(
+            source_path,
+            source_bounds,
+            side_path,
+            side_bounds,
+            side_obstacles,
+            side=opposite_side,
+        )
+        if _switch_route_is_clear(alternate.points, side_obstacles):
+            side = opposite_side
+            side_geometry = alternate
+
+    primary_path, primary_bounds = targets[primary_index]
+    primary_preferred_side: WorkflowPort = "left" if side == "right" else "right"
+    primary_geometry = switch_vertex_branch_geometry(
+        source_path,
+        source_bounds,
+        primary_path,
+        primary_bounds,
+        obstacles_by_target[primary_index],
+        source_port="bottom",
+        preferred_side=primary_preferred_side,
+    )
+    return (
+        (primary_geometry, side_geometry)
+        if primary_index == 0
+        else (side_geometry, primary_geometry)
+    )
+
+
+def _switch_side_vertex_geometry(
+    source_path: QPainterPath,
+    source_bounds: QRectF,
+    target_path: QPainterPath,
+    target_bounds: QRectF,
+    obstacles: Sequence[QRectF],
+    *,
+    side: WorkflowPort,
+) -> WorkflowEdgeGeometry:
+    start = shape_port_point(source_path, source_bounds, side)
+    end = shape_port_point(target_path, target_bounds, side)
+    lane_x = _switch_outer_lane_x(side, source_bounds, target_bounds, obstacles, 18.0)
+    return orthogonal_edge_geometry(
+        (start, QPointF(lane_x, start.y()), QPointF(lane_x, end.y()), end)
+    )
+
+
+def _switch_outer_lane_x(
+    side: WorkflowPort,
+    source_bounds: QRectF,
+    target_bounds: QRectF,
+    obstacles: Sequence[QRectF],
+    clearance: float,
+) -> float:
+    if side not in {"left", "right"}:
+        raise ValueError("Switch outer lane requires a left or right side")
+    sign = 1.0 if side == "right" else -1.0
+    bounds = source_bounds.united(target_bounds)
+    lane_x = bounds.right() + clearance if sign > 0.0 else bounds.left() - clearance
+    y_top = min(source_bounds.top(), target_bounds.top())
+    y_bottom = max(source_bounds.bottom(), target_bounds.bottom())
+    for _ in range(len(obstacles) + 1):
+        blockers = [
+            rect.adjusted(-3.0, -3.0, 3.0, 3.0)
+            for rect in obstacles
+            if rect.bottom() >= y_top - 3.0
+            and rect.top() <= y_bottom + 3.0
+            and rect.left() - 3.0 <= lane_x <= rect.right() + 3.0
+        ]
+        if not blockers:
+            return lane_x
+        lane_x = (
+            max(rect.right() for rect in blockers) + clearance
+            if sign > 0.0
+            else min(rect.left() for rect in blockers) - clearance
+        )
+    return lane_x
 
 
 def _switch_side_lane_x(

@@ -4,9 +4,13 @@ from PySide6.QtCore import QPointF, QRectF
 
 from codex_bridge.console.workflow_graph_presentation import (
     WORKFLOW_NODE_SHAPES,
+    centered_node_left,
     default_node_shape,
     node_shape_path,
     shape_connection_points,
+    shape_port_point,
+    switch_primary_edge_index,
+    switch_two_branch_geometries,
 )
 
 
@@ -51,3 +55,93 @@ def test_connection_points_lie_on_the_same_shape_paths_used_for_hit_testing() ->
             )
             assert source_path.contains(start - source_bounds.topLeft())
             assert target_path.contains(end - target_bounds.topLeft())
+
+
+def test_centered_node_positions_keep_different_widths_on_the_same_axis() -> None:
+    center_x = 37.0
+    widths = (218.0, 276.0, 250.0, 240.0)
+    assert all(
+        abs(centered_node_left(center_x, width) + width / 2.0 - center_x) < 0.01 for width in widths
+    )
+
+
+def test_switch_primary_edge_uses_existing_fallthrough_then_model_order() -> None:
+    assert switch_primary_edge_index([]) is None
+    assert switch_primary_edge_index(["branch"]) == 0
+    assert switch_primary_edge_index(["branch", "branch"]) == 0
+    assert switch_primary_edge_index(["branch", "fallthrough"]) == 1
+    assert switch_primary_edge_index(["fallthrough", "branch"]) == 0
+
+
+def test_two_switch_edges_use_bottom_and_side_vertices_for_same_target() -> None:
+    source_path = node_shape_path("diamond", 280.0, 104.0)
+    source_bounds = QRectF(-140.0, 0.0, 280.0, 104.0)
+    target_path = node_shape_path("rounded_rectangle", 218.0, 76.0)
+    target_bounds = QRectF(-109.0, 150.0, 218.0, 76.0)
+
+    routes = switch_two_branch_geometries(
+        source_path,
+        source_bounds,
+        ((target_path, target_bounds), (target_path, target_bounds)),
+        ((), ()),
+        primary_index=0,
+    )
+
+    bottom = shape_port_point(source_path, source_bounds, "bottom")
+    right = shape_port_point(source_path, source_bounds, "right")
+    assert (routes[0].start - bottom).manhattanLength() < 0.01
+    assert (routes[1].start - right).manhattanLength() < 0.01
+    assert (routes[0].end - routes[1].end).manhattanLength() > 1.0
+    for route in routes:
+        assert all(
+            abs(start.x() - end.x()) < 0.01 or abs(start.y() - end.y()) < 0.01
+            for start, end in zip(route.points, route.points[1:], strict=False)
+        )
+        assert target_path.contains(route.end - target_bounds.topLeft())
+
+
+def test_two_switch_edges_route_an_upstream_target_around_intermediate_nodes() -> None:
+    source_path = node_shape_path("diamond", 280.0, 104.0)
+    source_bounds = QRectF(-140.0, 150.0, 280.0, 104.0)
+    target_path = node_shape_path("rounded_rectangle", 218.0, 76.0)
+    upstream = QRectF(-109.0, 20.0, 218.0, 76.0)
+    downstream = QRectF(-109.0, 330.0, 218.0, 76.0)
+    blocker = QRectF(-109.0, 270.0, 218.0, 48.0)
+
+    routes = switch_two_branch_geometries(
+        source_path,
+        source_bounds,
+        ((target_path, upstream), (target_path, downstream)),
+        ((blocker, downstream), (blocker, upstream)),
+        primary_index=0,
+    )
+
+    bottom = shape_port_point(source_path, source_bounds, "bottom")
+    assert (routes[0].start - bottom).manhattanLength() < 0.01
+    assert target_path.contains(routes[0].end - upstream.topLeft())
+    side = shape_port_point(source_path, source_bounds, "right")
+    assert (routes[1].start - side).manhattanLength() < 0.01
+    for route, obstacles in (
+        (routes[0], (blocker, downstream)),
+        (routes[1], (blocker, upstream)),
+    ):
+        assert all(
+            abs(start.x() - end.x()) < 0.01 or abs(start.y() - end.y()) < 0.01
+            for start, end in zip(route.points, route.points[1:], strict=False)
+        )
+        assert all(
+            not (
+                abs(start.y() - end.y()) < 0.01
+                and rect.top() - 3.0 <= start.y() <= rect.bottom() + 3.0
+                and max(start.x(), end.x()) >= rect.left() - 3.0
+                and min(start.x(), end.x()) <= rect.right() + 3.0
+            )
+            and not (
+                abs(start.x() - end.x()) < 0.01
+                and rect.left() - 3.0 <= start.x() <= rect.right() + 3.0
+                and max(start.y(), end.y()) >= rect.top() - 3.0
+                and min(start.y(), end.y()) <= rect.bottom() + 3.0
+            )
+            for start, end in zip(route.points, route.points[1:], strict=False)
+            for rect in obstacles
+        )
