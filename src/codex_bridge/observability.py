@@ -187,6 +187,20 @@ _BRIDGE_RECOVERY_STATES = frozenset(
     }
 )
 _LISTENER_STATES = frozenset({"free", "owned", "foreign", "unknown"})
+_CONSOLE_LANGUAGE_VALUES = frozenset({"system", "ja-JP", "en", "missing", "invalid"})
+_CONSOLE_RESOLVED_LANGUAGES = frozenset({"ja-JP", "en"})
+_CONSOLE_SETTINGS_ORGANIZATIONS = frozenset({"CodexBridge", "other", "unknown"})
+_CONSOLE_SETTINGS_APPLICATIONS = frozenset({"Console", "other", "unknown"})
+_CONSOLE_SETTINGS_FORMATS = frozenset({"NativeFormat", "IniFormat", "Unknown"})
+_CONSOLE_SETTINGS_SCOPES = frozenset({"UserScope", "SystemScope", "Unknown"})
+_CONSOLE_UI_VERSIONS = frozenset({"v1", "v2", "unknown"})
+_CONSOLE_LANGUAGE_RESULTS = frozenset({"saved", "settings_error", "readback_mismatch", "exception"})
+_CONSOLE_LANGUAGE_STATUSES = frozenset({"NoError", "AccessError", "FormatError", "Unknown"})
+_CONSOLE_LANGUAGE_CALLERS = frozenset({"language_menu", "direct"})
+_CONSOLE_LANGUAGE_ROLLBACK_RESULTS = frozenset(
+    {"not_needed", "readback_matches", "readback_mismatch"}
+)
+_SAFE_BUILD_VERSION_PATTERN = re.compile(r"[A-Za-z0-9.+_-]{1,64}\Z")
 _BRIDGE_RECOVERY_KILL_RESULTS = frozenset({"failed", "requested", "exit_or_port_release_timeout"})
 _BRIDGE_RECOVERY_RELAUNCH_RESULTS = frozenset(
     {"blocked", "requested", "not_requested", "started", "failed"}
@@ -237,6 +251,21 @@ _ALLOWED_FIELDS = {
     "kill_result",
     "port_release",
     "relaunch_result",
+    "stored_language",
+    "resolved_language",
+    "settings_organization",
+    "settings_application",
+    "settings_format",
+    "settings_scope",
+    "ui_version",
+    "build_version",
+    "previous_language",
+    "requested_language",
+    "save_result",
+    "readback_language",
+    "settings_status",
+    "rollback_result",
+    "caller",
 }
 
 
@@ -409,6 +438,73 @@ class ObservabilityLogger:
 
     def server_shutdown(self) -> None:
         self._emit("server.shutdown")
+
+    def console_language_startup(
+        self,
+        *,
+        stored_language: str,
+        resolved_language: str,
+        settings_organization: str,
+        settings_application: str,
+        settings_format: str,
+        settings_scope: str,
+        ui_version: str,
+        build_version: str,
+    ) -> None:
+        if (
+            stored_language not in _CONSOLE_LANGUAGE_VALUES
+            or resolved_language not in _CONSOLE_RESOLVED_LANGUAGES
+            or settings_organization not in _CONSOLE_SETTINGS_ORGANIZATIONS
+            or settings_application not in _CONSOLE_SETTINGS_APPLICATIONS
+            or settings_format not in _CONSOLE_SETTINGS_FORMATS
+            or settings_scope not in _CONSOLE_SETTINGS_SCOPES
+            or ui_version not in _CONSOLE_UI_VERSIONS
+            or not _SAFE_BUILD_VERSION_PATTERN.fullmatch(build_version)
+        ):
+            return
+        self._emit(
+            "console.language.startup",
+            stored_language=stored_language,
+            resolved_language=resolved_language,
+            settings_organization=settings_organization,
+            settings_application=settings_application,
+            settings_format=settings_format,
+            settings_scope=settings_scope,
+            ui_version=ui_version,
+            build_version=build_version,
+        )
+
+    def console_language_save(
+        self,
+        *,
+        previous_language: str,
+        requested_language: str,
+        save_result: str,
+        readback_language: str,
+        settings_status: str,
+        rollback_result: str,
+        caller: str,
+    ) -> None:
+        if (
+            previous_language not in _CONSOLE_LANGUAGE_VALUES
+            or requested_language not in _CONSOLE_LANGUAGE_VALUES
+            or save_result not in _CONSOLE_LANGUAGE_RESULTS
+            or readback_language not in _CONSOLE_LANGUAGE_VALUES | {"unavailable"}
+            or settings_status not in _CONSOLE_LANGUAGE_STATUSES
+            or rollback_result not in _CONSOLE_LANGUAGE_ROLLBACK_RESULTS
+            or caller not in _CONSOLE_LANGUAGE_CALLERS
+        ):
+            return
+        self._emit(
+            "console.language.save",
+            previous_language=previous_language,
+            requested_language=requested_language,
+            save_result=save_result,
+            readback_language=readback_language,
+            settings_status=settings_status,
+            rollback_result=rollback_result,
+            caller=caller,
+        )
 
     def workflow_ui_request(
         self,

@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Protocol
 
 from PySide6.QtCore import QCoreApplication, QLibraryInfo, QLocale, QObject, QSettings, QTranslator
 from shiboken6 import isValid
@@ -19,6 +21,149 @@ _CATALOG: dict[str, str] = json.loads(_CATALOG_PATH.read_text(encoding="utf-8"))
 _LOGGER = logging.getLogger(__name__)
 _LANGUAGE = "en"
 _QT_TRANSLATOR: QTranslator | None = None
+_LANGUAGE_OBSERVER: LanguageObserver | None = None
+
+LanguageValue = Literal["system", "ja-JP", "en", "missing", "invalid"]
+
+
+class LanguageObserver(Protocol):
+    def console_language_startup(
+        self,
+        *,
+        stored_language: str,
+        resolved_language: str,
+        settings_organization: str,
+        settings_application: str,
+        settings_format: str,
+        settings_scope: str,
+        ui_version: str,
+        build_version: str,
+    ) -> None: ...
+
+    def console_language_save(
+        self,
+        *,
+        previous_language: str,
+        requested_language: str,
+        save_result: str,
+        readback_language: str,
+        settings_status: str,
+        rollback_result: str,
+        caller: str,
+    ) -> None: ...
+
+
+@contextmanager
+def use_language_observer(observer: LanguageObserver | None) -> Iterator[None]:
+    global _LANGUAGE_OBSERVER
+    previous = _LANGUAGE_OBSERVER
+    _LANGUAGE_OBSERVER = observer
+    try:
+        yield
+    finally:
+        _LANGUAGE_OBSERVER = previous
+
+
+def record_language_startup(settings: Any, resolved_language: str, ui_version: str) -> None:
+    observer = _LANGUAGE_OBSERVER
+    if observer is None:
+        return
+    try:
+        from .. import __version__
+
+        resolved = resolved_language if resolved_language in ("ja-JP", "en") else "en"
+        observer.console_language_startup(
+            stored_language=_language_value(_read_language_value(settings)),
+            resolved_language=resolved,
+            settings_organization=_settings_label(settings, "organizationName", {"CodexBridge"}),
+            settings_application=_settings_label(settings, "applicationName", {"Console"}),
+            settings_format=_settings_label(
+                settings, "format", {"NativeFormat", "IniFormat"}, unknown="Unknown"
+            ),
+            settings_scope=_settings_label(
+                settings, "scope", {"UserScope", "SystemScope"}, unknown="Unknown"
+            ),
+            ui_version=ui_version if ui_version in ("v1", "v2") else "unknown",
+            build_version=__version__,
+        )
+    except Exception:
+        return
+
+
+def _read_language_value(settings: Any) -> object:
+    try:
+        return settings.value("language", None)
+    except Exception:
+        return object()
+
+
+def _language_value(value: object) -> LanguageValue:
+    if value is None:
+        return "missing"
+    if value in ("system", "ja-JP", "en"):
+        return value
+    return "invalid"
+
+
+def _settings_label(
+    settings: Any,
+    method_name: str,
+    allowed: set[str],
+    *,
+    unknown: str = "unknown",
+) -> str:
+    try:
+        raw_value = getattr(settings, method_name)()
+    except Exception:
+        return unknown
+    value = getattr(raw_value, "name", raw_value)
+    if isinstance(value, str) and value in allowed:
+        return value
+    return "other" if "other" in allowed and isinstance(value, str) else unknown
+
+
+def _settings_status_label(status: object) -> str:
+    name = getattr(status, "name", None)
+    return name if name in {"NoError", "AccessError", "FormatError"} else "Unknown"
+
+
+def _emit_language_save(
+    *,
+    previous: object,
+    requested: object,
+    result: str,
+    readback: object,
+    status: str,
+    rollback_result: str,
+    caller: str,
+) -> None:
+    observer = _LANGUAGE_OBSERVER
+    if observer is None:
+        return
+    try:
+        observer.console_language_save(
+            previous_language=_language_value(previous),
+            requested_language=_language_value(requested),
+            save_result=result,
+            readback_language=(
+                "unavailable" if readback is _UNAVAILABLE else _language_value(readback)
+            ),
+            settings_status=status,
+            rollback_result=rollback_result,
+            caller=caller if caller in ("language_menu", "direct") else "direct",
+        )
+    except Exception:
+        return
+
+
+_UNAVAILABLE = object()
+
+
+def _readback_after_restore(settings: QSettings) -> object:
+    try:
+        return settings.value("language", None)
+    except Exception:
+        return _UNAVAILABLE
 
 
 def resolve_language(setting: object, system_locale: str) -> str:
@@ -87,8 +232,14 @@ def initialize_language(
     return _LANGUAGE
 
 
-def save_language(settings: QSettings, selected: str) -> bool:
+def save_language(
+    settings: QSettings,
+    selected: str,
+    *,
+    caller: Literal["language_menu", "direct"] = "direct",
+) -> bool:
     old_value = settings.value("language", None)
+    requested_value = selected
     selected_value = selected if selected in ("system", "ja-JP", "en") else "en"
     try:
         settings.setValue("language", selected_value)
@@ -96,12 +247,41 @@ def save_language(settings: QSettings, selected: str) -> bool:
         status = settings.status()
         saved_value = settings.value("language", None)
     except Exception:
-        _restore_language(settings, old_value)
+        rollback_restored = _restore_language(settings, old_value)
+        _emit_language_save(
+            previous=old_value,
+            requested=requested_value,
+            result="exception",
+            readback=_readback_after_restore(settings),
+            status="Unknown",
+            rollback_result="readback_matches" if rollback_restored else "readback_mismatch",
+            caller=caller,
+        )
         _LOGGER.error("Failed to save Console language selection.")
         return False
+    settings_status = _settings_status_label(status)
     if status == QSettings.Status.NoError and saved_value == selected_value:
+        _emit_language_save(
+            previous=old_value,
+            requested=requested_value,
+            result="saved",
+            readback=saved_value,
+            status=settings_status,
+            rollback_result="not_needed",
+            caller=caller,
+        )
         return True
-    _restore_language(settings, old_value)
+    rollback_restored = _restore_language(settings, old_value)
+    save_result = "settings_error" if status != QSettings.Status.NoError else "readback_mismatch"
+    _emit_language_save(
+        previous=old_value,
+        requested=requested_value,
+        result=save_result,
+        readback=saved_value,
+        status=settings_status,
+        rollback_result="readback_matches" if rollback_restored else "readback_mismatch",
+        caller=caller,
+    )
     if status == QSettings.Status.NoError:
         _LOGGER.error("Failed to save Console language selection: QSettings readback mismatch.")
     else:
@@ -109,15 +289,16 @@ def save_language(settings: QSettings, selected: str) -> bool:
     return False
 
 
-def _restore_language(settings: QSettings, old_value: object) -> None:
+def _restore_language(settings: QSettings, old_value: object) -> bool:
     try:
         if old_value is None:
             settings.remove("language")
         else:
             settings.setValue("language", old_value)
         settings.sync()
+        return settings.value("language", None) == old_value
     except Exception:
-        return
+        return False
 
 
 def install_language_menu(menu: Any, settings: QSettings) -> None:
@@ -139,7 +320,7 @@ def install_language_menu(menu: Any, settings: QSettings) -> None:
             if not checked:
                 return
             previous = settings.value("language", "system")
-            if save_language(settings, value):
+            if save_language(settings, value, caller="language_menu"):
                 return
             previous = previous if previous in ("system", "ja-JP", "en") else "en"
             for candidate in group.actions():

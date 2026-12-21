@@ -91,6 +91,16 @@ def isolated_qsettings_store(tmp_path: Path):
     QSettings.setDefaultFormat(previous_format)
 
 
+def _isolated_console_settings() -> QSettings:
+    # QSettings(organization, application) always selects NativeFormat and ignores defaultFormat().
+    return QSettings(
+        QSettings.Format.IniFormat,
+        QSettings.Scope.UserScope,
+        "CodexBridge",
+        "Console",
+    )
+
+
 @pytest.fixture(autouse=True)
 def console_english_baseline(request, isolated_qsettings_store):
     """Keep legacy UI assertions independent of the host language; i18n tests own theirs."""
@@ -102,7 +112,7 @@ def console_english_baseline(request, isolated_qsettings_store):
         return
     from codex_bridge.console.i18n import initialize_language
 
-    settings = QSettings("CodexBridge", "Console")
+    settings = _isolated_console_settings()
     settings.setValue("language", "en")
     initialize_language(settings)
     yield

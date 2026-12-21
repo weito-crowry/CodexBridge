@@ -141,6 +141,12 @@ def _load_api_client_factory() -> Callable[[str, Any], Any]:
     return factory
 
 
+def _load_console_observer() -> Any:
+    from .observability import get_observer
+
+    return get_observer()
+
+
 def _load_runtime_controller_factory() -> Callable[..., Any]:
     from .console.common.runtime import RuntimeController
 
@@ -225,24 +231,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     _set_windows_app_user_model_id()
-    try:
-        application = ConsoleApplication(
-            config,
-            application_factory=QApplication,
-            main_window_factory=MainWindow,
-            api_client_factory=api_client_factory,
-            icon_factory=_load_application_icon,
-            runtime_controller_factory=runtime_controller_factory,
-            appearance_settings=settings,
-            ui_version=ui_version,
-            startup_error_presenter=_show_v2_startup_error,
-            restart_handoff=restart_handoff,
-        )
-        return application.run()
-    except ConsoleStartupError as exc:
-        if sys.stderr is not None:
-            print(str(exc), file=sys.stderr)
-        return 1
+    from .console.i18n import use_language_observer
+
+    with use_language_observer(_load_console_observer()):
+        try:
+            application = ConsoleApplication(
+                config,
+                application_factory=QApplication,
+                main_window_factory=MainWindow,
+                api_client_factory=api_client_factory,
+                icon_factory=_load_application_icon,
+                runtime_controller_factory=runtime_controller_factory,
+                appearance_settings=settings,
+                ui_version=ui_version,
+                startup_error_presenter=_show_v2_startup_error,
+                restart_handoff=restart_handoff,
+            )
+            return application.run()
+        except ConsoleStartupError as exc:
+            if sys.stderr is not None:
+                print(str(exc), file=sys.stderr)
+            return 1
 
 
 if __name__ == "__main__":

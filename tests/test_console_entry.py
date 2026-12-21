@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import importlib
+import json
 import signal
 import sys
 from types import ModuleType, SimpleNamespace
@@ -9,6 +10,18 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from codex_bridge.console.common.ui_version import save_ui_version, strip_ui_version_arguments
+
+
+@pytest.fixture(autouse=True)
+def isolated_console_observer(tmp_path, monkeypatch):
+    from codex_bridge import observability
+    from codex_bridge.observability import ObservabilityLogger
+
+    entry = importlib.import_module("codex_bridge.console_entry")
+    observer = ObservabilityLogger(tmp_path / "console-observability.jsonl")
+    monkeypatch.setattr(observability, "_observer", observer)
+    monkeypatch.setattr(entry, "_load_console_observer", lambda: observer, raising=False)
+    return observer
 
 
 class FakeSettings:
@@ -59,7 +72,9 @@ def test_missing_console_extra_has_bounded_error(monkeypatch, capsys) -> None:
     assert "Traceback" not in captured.err
 
 
-def test_entrypoint_constructs_and_runs_gui_after_configuration(monkeypatch) -> None:
+def test_entrypoint_constructs_and_runs_gui_after_configuration(
+    monkeypatch, isolated_console_observer
+) -> None:
     entry = importlib.import_module("codex_bridge.console_entry")
     calls: list[object] = []
     app_instances: list[object] = []
@@ -68,7 +83,7 @@ def test_entrypoint_constructs_and_runs_gui_after_configuration(monkeypatch) -> 
     client = object()
     icon = object()
     runtime = object()
-    settings = FakeSettings({"console/ui_version": "v1"})
+    settings = FakeSettings({"console/ui_version": "v1", "language": "ja-JP"})
 
     class FakeApplication:
         def __init__(self, args) -> None:
@@ -116,6 +131,14 @@ def test_entrypoint_constructs_and_runs_gui_after_configuration(monkeypatch) -> 
         return client
 
     def create_runtime(config, api_client, *, parent) -> object:
+        startup_record = json.loads(
+            isolated_console_observer.log_path.read_text(encoding="utf-8").splitlines()[0]
+        )
+        assert startup_record["event"] == "console.language.startup"
+        assert startup_record["stored_language"] == "ja-JP"
+        assert startup_record["resolved_language"] == "ja-JP"
+        assert startup_record["ui_version"] == "v1"
+        assert startup_record["pid"] > 0
         calls.append(("runtime", config.port, api_client, parent))
         return runtime
 

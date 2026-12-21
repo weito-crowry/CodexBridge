@@ -3,9 +3,19 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from PySide6.QtCore import QSettings
+
+
+def test_console_baseline_qsettings_uses_the_autouse_tmp_ini_store(tmp_path: Path) -> None:
+    from tests.conftest import _isolated_console_settings
+
+    settings = _isolated_console_settings()
+
+    assert settings.format() == QSettings.Format.IniFormat
+    assert Path(settings.fileName()).resolve().is_relative_to((tmp_path / "qsettings").resolve())
 
 
 def test_language_resolution_and_invalid_fallback():
@@ -157,6 +167,185 @@ print(json.dumps(observed, ensure_ascii=False))
             "qt_locale": expected_locale,
             "stored_language": selected,
         }
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="NativeFormat registry coverage is Windows-only"
+)
+def test_native_format_language_action_persists_to_a_fresh_process(tmp_path: Path) -> None:
+    organization = "CodexBridgeDiagnosticsTests"
+    application = f"Language-{uuid4().hex}"
+    selection_source = r"""
+import json, os, sys
+from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import QApplication, QMenu
+from codex_bridge.console.i18n import install_language_menu
+organization, application = sys.argv[1:3]
+app = QApplication(["isolated-native-language-selection"])
+settings = QSettings(
+    QSettings.Format.NativeFormat,
+    QSettings.Scope.UserScope,
+    organization,
+    application,
+)
+menu = QMenu()
+install_language_menu(menu, settings)
+language_menu = menu.actions()[0].menu()
+action = next(item for item in language_menu.actions() if item.data() == "ja-JP")
+action.trigger()
+settings.sync()
+print(
+    json.dumps(
+        {
+            "pid": os.getpid(),
+            "selected": settings.value("language"),
+            "checked": action.isChecked(),
+            "status": settings.status().name,
+        }
+    )
+)
+"""
+    readback_source = r"""
+import json, os, sys
+from PySide6.QtCore import QLocale, QSettings
+from PySide6.QtWidgets import QApplication
+from codex_bridge.console.i18n import initialize_language, language, tr
+organization, application = sys.argv[1:3]
+app = QApplication(["isolated-native-language-restart"])
+settings = QSettings(
+    QSettings.Format.NativeFormat,
+    QSettings.Scope.UserScope,
+    organization,
+    application,
+)
+value = settings.value("language", "system")
+resolved = initialize_language(settings, system_locale="en_US")
+print(
+    json.dumps(
+        {
+            "pid": os.getpid(),
+            "stored": value,
+            "resolved": resolved,
+            "language": language(),
+            "locale": QLocale().name(),
+            "label": tr("Settings"),
+            "status": settings.status().name,
+        }
+    )
+)
+"""
+    environment = dict(os.environ)
+    environment["QT_QPA_PLATFORM"] = "offscreen"
+    source_root = str(Path(__file__).parents[1] / "src")
+    environment["PYTHONPATH"] = os.pathsep.join(
+        part for part in (source_root, environment.get("PYTHONPATH", "")) if part
+    )
+    cwd = Path(__file__).parents[1]
+    settings = QSettings(
+        QSettings.Format.NativeFormat,
+        QSettings.Scope.UserScope,
+        organization,
+        application,
+    )
+    try:
+        selection = subprocess.run(
+            [sys.executable, "-c", selection_source, organization, application],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            env=environment,
+        )
+        readback = subprocess.run(
+            [sys.executable, "-c", readback_source, organization, application],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            env=environment,
+        )
+        selected = json.loads(selection.stdout)
+        restored = json.loads(readback.stdout)
+        assert selected["selected"] == "ja-JP"
+        assert selected["checked"] is True
+        assert selected["status"] == "NoError"
+        assert restored["stored"] == "ja-JP"
+        assert restored["resolved"] == "ja-JP"
+        assert restored["language"] == "ja-JP"
+        assert restored["locale"] == "ja_JP"
+        assert restored["label"] == "設定"
+        assert restored["status"] == "NoError"
+        assert selected["pid"] != restored["pid"]
+    finally:
+        settings.remove("")
+        settings.sync()
+    assert settings.status() == QSettings.Status.NoError
+
+
+def test_language_save_diagnostics_record_success_and_failed_readback(tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QMenu
+
+    from codex_bridge.console.i18n import (
+        install_language_menu,
+        save_language,
+        use_language_observer,
+    )
+    from codex_bridge.observability import ObservabilityLogger
+    from tests.console_main_window_test_support import _application
+
+    log_path = tmp_path / "console-observability.jsonl"
+    observer = ObservabilityLogger(log_path)
+    settings = QSettings(str(tmp_path / "language-diagnostics.ini"), QSettings.Format.IniFormat)
+    settings.setValue("language", "en")
+
+    class NonPersistingSettings:
+        def __init__(self) -> None:
+            self.values: dict[str, object] = {"language": "en"}
+
+        def value(self, key: str, default: object = None) -> object:
+            return self.values.get(key, default)
+
+        def setValue(self, _key: str, _value: object) -> None:
+            return None
+
+        def remove(self, key: str) -> None:
+            self.values.pop(key, None)
+
+        def sync(self) -> None:
+            return None
+
+        def status(self) -> QSettings.Status:
+            return QSettings.Status.NoError
+
+    with use_language_observer(observer):
+        _application()
+        menu = QMenu()
+        install_language_menu(menu, settings)
+        language_menu = menu.actions()[0].menu()
+        japanese = next(action for action in language_menu.actions() if action.data() == "ja-JP")
+        japanese.trigger()
+        assert settings.value("language") == "ja-JP"
+        assert not save_language(NonPersistingSettings(), "ja-JP")
+
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert [record["event"] for record in records] == [
+        "console.language.save",
+        "console.language.save",
+    ]
+    assert records[0]["previous_language"] == "en"
+    assert records[0]["requested_language"] == "ja-JP"
+    assert records[0]["save_result"] == "saved"
+    assert records[0]["readback_language"] == "ja-JP"
+    assert records[0]["settings_status"] == "NoError"
+    assert records[0]["rollback_result"] == "not_needed"
+    assert records[0]["caller"] == "language_menu"
+    assert records[1]["previous_language"] == "en"
+    assert records[1]["requested_language"] == "ja-JP"
+    assert records[1]["save_result"] == "readback_mismatch"
+    assert records[1]["readback_language"] == "en"
+    assert records[1]["rollback_result"] == "readback_matches"
+    assert records[1]["caller"] == "direct"
+    assert records[1]["pid"] == os.getpid()
 
 
 def test_language_save_failure_restores_the_stored_choice_and_menu(caplog):
