@@ -1305,11 +1305,31 @@ class WorkflowManagementController(QObject):
             (row for row in self._workflows if row.workflow_id == detail.workflow_id),
             None,
         )
+        summary_has_version = summary is not None and isinstance(summary.status_version, str)
+        detail_has_version = isinstance(detail.status_version, str)
+        run_identity_matches = (
+            summary is not None
+            and isinstance(summary.run_id, str)
+            and isinstance(detail.run_id, str)
+            and summary.run_id == detail.run_id
+        )
         if (
             summary is not None
-            and isinstance(summary.status_version, str)
+            and isinstance(summary.run_id, str)
+            and isinstance(detail.run_id, str)
+            and summary.run_id != detail.run_id
+        ):
+            self._pending_detail_workflow_id = detail.workflow_id
+            return
+        if (
+            summary is not None
+            and summary_has_version
+            and detail_has_version
             and summary.status_version != detail.status_version
         ):
+            self._pending_detail_workflow_id = detail.workflow_id
+            return
+        if summary_has_version and not detail_has_version and not run_identity_matches:
             self._pending_detail_workflow_id = detail.workflow_id
             return
         run_id = payload.get("run_id")
@@ -1334,18 +1354,17 @@ class WorkflowManagementController(QObject):
             self._request_graph_tasks()
 
     def _share_detail_status_with_list(self, detail: WorkflowDetailSnapshot) -> None:
-        if (
-            not isinstance(detail.run_id, str)
-            or not isinstance(detail.status_version, str)
-            or not detail.status_version
-        ):
+        if not isinstance(detail.run_id, str) or not detail.run_id:
             return
         for index, row in enumerate(self._workflows):
-            if (
-                row.workflow_id != detail.workflow_id
-                or row.run_id != detail.run_id
-                or row.status_version != detail.status_version
-            ):
+            if row.workflow_id != detail.workflow_id or row.run_id != detail.run_id:
+                continue
+            matching_version = (
+                isinstance(detail.status_version, str)
+                and bool(detail.status_version)
+                and row.status_version == detail.status_version
+            )
+            if not matching_version and detail.terminal is not True:
                 continue
             updated = replace(
                 row,

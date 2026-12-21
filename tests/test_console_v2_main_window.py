@@ -487,6 +487,72 @@ def test_v2_workflow_status_projection_uses_locale_and_theme(
     assert expected_label in status_label.toolTip()
 
 
+@pytest.mark.parametrize(
+    ("language", "expected_label", "expected_business_label"),
+    [
+        ("en", "Workflow completed (business status not set)", "Business status: not set"),
+        ("ja-JP", "ワークフローは正常終了（業務状態は未設定）", "業務状態: 未設定"),
+    ],
+)
+@pytest.mark.parametrize("theme", ["Light", "Dark"])
+def test_v2_workflow_without_business_status_shows_lifecycle_completion_in_locale_and_theme(
+    v2_shell_factory,
+    language: str,
+    expected_label: str,
+    expected_business_label: str,
+    theme: str,
+) -> None:
+    from codex_bridge.console.workflow_controller import WorkflowDetailSnapshot
+
+    settings = FakeSettings()
+    settings.values["language"] = language
+    settings.values["appearance/mode"] = theme
+    window, _client, _runtime, _probe, _settings = v2_shell_factory(appearance_settings=settings)
+    workflow_id = "workflow-terminal-without-business-status"
+    history = window._shell.workflow_page
+    history.set_workflows(
+        [
+            {
+                "workflow_id": workflow_id,
+                "run_id": "run-terminal-without-business-status",
+                "status": "succeeded",
+                "business_status": None,
+                "status_verified": True,
+                "created_at": "created",
+                "updated_at": "updated",
+            }
+        ],
+        selected_workflow_id=workflow_id,
+    )
+    history.set_selected_workflow_id(workflow_id)
+    history.set_detail(
+        WorkflowDetailSnapshot.from_payload(
+            {
+                "workflow_id": workflow_id,
+                "run_id": "run-terminal-without-business-status",
+                "status": "succeeded",
+                "business_status": None,
+                "terminal": True,
+                "worker_state": "completed",
+            }
+        )
+    )
+
+    item = history.workflow_list.topLevelItem(0)
+    assert item is not None
+    assert item.text(1) == expected_label
+    assert history.status_value_label.text() == expected_label
+    assert history.status_value_label.property("workflowStatusState") == "success"
+    assert expected_business_label in history.detail_text.toPlainText()
+    assert expected_business_label in history.status_value_label.toolTip()
+    expected_color = window._appearance_controller.theme.tokens.link
+    assert (
+        item.foreground(1).color()
+        == history.status_value_label.palette().color(history.status_value_label.foregroundRole())
+        == expected_color
+    )
+
+
 def test_v2_startup_reads_language_before_constructing_first_view(v2_shell_factory) -> None:
     from codex_bridge.console.i18n import language
 
@@ -3775,6 +3841,177 @@ def test_v2_workflow_run_list_connects_shared_controller_and_requests_graph_afte
     assert graph_call["workflow_id"] == workflow_id
     assert graph_call["projection_version"] == 2
     assert not client.control_json_posts
+
+
+def test_v2_definition_history_double_click_reopens_actual_terminal_run_and_keeps_revision(
+    v2_shell_factory,
+) -> None:
+    from tests.test_console_workflow_execution_projection import (
+        ROOT_DEFINITION_ID,
+        _event_page,
+        _snapshot_payload,
+    )
+
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, _aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    definition_id = "5ee9b522-30a2-41ae-83f3-a2654cd6b889"
+    workflow_id = "2d022c9e-f12f-49fc-bebb-71458ffa7a1f"
+    run_id = "run-a36683fb47ad47d790df48248840cbe3"
+    _load_v2_saved_revision(
+        window,
+        client,
+        definition_id=definition_id,
+        latest_revision=3,
+        selected_revision=2,
+    )
+    history = window._shell.workflow_page
+    list_call = next(call for call in reversed(calls) if call["kind"] == "list")
+    _succeed_v2_workflow_call(
+        client,
+        list_call,
+        {
+            "workflows": [
+                {
+                    "workflow_id": workflow_id,
+                    "run_id": run_id,
+                    "status": "unknown",
+                    "status_verified": False,
+                    "status_version": "summary-evidence-v1",
+                    "created_at": "2026-12-20T12:00:00Z",
+                    "updated_at": "2026-12-20T12:01:00Z",
+                },
+                {
+                    "workflow_id": "another-run",
+                    "run_id": "run-another",
+                    "status": "running",
+                    "status_verified": True,
+                    "created_at": "2026-12-20T11:00:00Z",
+                    "updated_at": "2026-12-20T11:01:00Z",
+                },
+            ],
+            "limit": 50,
+            "truncated": False,
+        },
+    )
+
+    item = history.workflow_list.topLevelItem(0)
+    assert item is not None
+    history.workflow_list.setCurrentItem(item)
+    assert history.subpage_stack.currentWidget() is history.run_page
+    detail_call = next(call for call in reversed(calls) if call["kind"] == "detail")
+    _succeed_v2_workflow_call(
+        client,
+        detail_call,
+        {
+            "workflow_id": workflow_id,
+            "run_id": run_id,
+            "status": "succeeded",
+            "created_at": "2026-12-20T12:00:00Z",
+            "updated_at": "2026-12-20T12:01:00Z",
+            "worker_state": "completed",
+            "terminal": True,
+        },
+    )
+    assert history.run_id_label.text() == run_id
+    assert history.detail_status_label.property("state") == "success"
+    assert history.status_value_label.text() == "Workflow completed (business status not set)"
+    assert "Business status: not set" in history.detail_text.toPlainText()
+    item = history.workflow_list.topLevelItem(0)
+    assert item is not None
+    assert "Workflow completed (business status not set)" in item.text(1)
+    result_call = next(call for call in reversed(calls) if call["kind"] == "result")
+    _succeed_v2_workflow_call(
+        client,
+        result_call,
+        {"result": {"branch": "enabled", "result": 14}},
+    )
+    assert "enabled" in history.result_view.toPlainText()
+    assert "14" in history.result_view.toPlainText()
+
+    tasks_call = next(call for call in reversed(calls) if call["kind"] == "tasks")
+    snapshot_payload = _snapshot_payload()
+
+    def adapt_graph_value(value: object) -> object:
+        if isinstance(value, dict):
+            root_identity = (
+                value.get("workflow_id") == "workflow-root"
+                or value.get("definition_id") == ROOT_DEFINITION_ID
+            )
+            updated: dict[str, object] = {}
+            for key, nested in value.items():
+                if key == "workflow_id" and nested == "workflow-root":
+                    updated[key] = workflow_id
+                elif key in {"run_id", "execution_id", "root_run_id"} and nested == "run-01":
+                    updated[key] = run_id
+                elif (
+                    key in {"definition_id", "root_definition_id"} and nested == ROOT_DEFINITION_ID
+                ):
+                    updated[key] = definition_id
+                elif key == "root_definition_revision":
+                    updated[key] = 2
+                elif key == "definition_revision" and root_identity:
+                    updated[key] = 2
+                else:
+                    updated[key] = adapt_graph_value(nested)
+            return updated
+        if isinstance(value, list):
+            return [adapt_graph_value(item) for item in value]
+        return value
+
+    adapted_snapshot = adapt_graph_value(snapshot_payload)
+    assert isinstance(adapted_snapshot, dict)
+    nodes = adapted_snapshot["nodes"]
+    assert isinstance(nodes, list) and isinstance(nodes[0], dict)
+    nodes[0]["definition_display_name"] = "有効／無効を判定"
+    _succeed_v2_workflow_call(client, tasks_call, adapted_snapshot)
+    event_call = next(call for call in reversed(calls) if call["kind"] == "events")
+    _succeed_v2_workflow_call(client, event_call, adapt_graph_value(_event_page()))
+    assert history.graph_status_label.property("state") == "success"
+    assert history.graph_v2_widget.snapshot is not None
+    assert history.graph_v2_widget.snapshot.root_definition_id == definition_id
+    assert history.graph_v2_widget.snapshot.root_definition_revision == 2
+    assert history.graph_v2_widget.snapshot.nodes[0].definition_display_name == "有効／無効を判定"
+
+    detail_count = sum(call["kind"] == "detail" for call in calls)
+    history.back_to_definitions_button.click()
+    assert history.subpage_stack.currentWidget() is history.definitions_page
+    assert history.workflow_list.currentItem() is item
+    assert window._workflow_feature.definition_session.current_definition_id == definition_id
+    assert window._workflow_feature.definition_session.selected_revision == 2
+    history.workflow_list.itemDoubleClicked.emit(item, 0)
+    assert history.subpage_stack.currentWidget() is history.run_page
+    assert history.workflow_list.currentItem() is item
+    assert sum(call["kind"] == "detail" for call in calls) == detail_count
+    assert window._workflow_feature.definition_session.current_definition_id == definition_id
+    assert window._workflow_feature.definition_session.selected_revision == 2
+
+    other_item = history.workflow_list.topLevelItem(1)
+    assert other_item is not None
+    history.back_to_definitions_button.click()
+    history.workflow_list.setCurrentItem(other_item)
+    assert history.subpage_stack.currentWidget() is history.run_page
+    assert window._workflow_management_controller.snapshot.selected_workflow_id == "another-run"
+    assert sum(call["kind"] == "detail" for call in calls) == detail_count + 1
+    other_detail_call = next(call for call in reversed(calls) if call["kind"] == "detail")
+    _succeed_v2_workflow_call(
+        client,
+        other_detail_call,
+        {
+            "workflow_id": "another-run",
+            "run_id": "run-another",
+            "status": "running",
+            "worker_state": "running",
+            "terminal": False,
+        },
+    )
+    detail_count += 1
+    history.back_to_definitions_button.click()
+    history.workflow_list.itemDoubleClicked.emit(other_item, 0)
+    assert history.subpage_stack.currentWidget() is history.run_page
+    assert window._workflow_management_controller.snapshot.selected_workflow_id == "another-run"
+    assert sum(call["kind"] == "detail" for call in calls) == detail_count
 
 
 def test_v2_definitions_load_in_navigation_and_new_action_creates_only_a_local_draft(

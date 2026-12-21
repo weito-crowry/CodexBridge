@@ -459,6 +459,7 @@ class WorkflowWorkspacePage(QWidget):
         self.workflow_list.header().setStretchLastSection(True)
         self.workflow_list.setAccessibleName(tr("Workflow run history"))
         self.workflow_list.currentItemChanged.connect(self._on_history_item_changed)
+        self.workflow_list.itemDoubleClicked.connect(self._on_history_item_double_clicked)
         history_layout.addWidget(self.workflow_list, 1)
         self.definitions_splitter.addWidget(self.history_panel)
         self.definitions_splitter.setSizes([600, 220])
@@ -734,6 +735,15 @@ class WorkflowWorkspacePage(QWidget):
         self.workflow_selected.emit(workflow_id)
         self.set_subpage(RUN_HISTORY_SUBPAGE)
 
+    def _on_history_item_double_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
+        workflow_id = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(workflow_id, str):
+            return
+        if workflow_id != self._selected_workflow_id:
+            self._selected_workflow_id = workflow_id
+            self.workflow_selected.emit(workflow_id)
+        self.set_subpage(RUN_HISTORY_SUBPAGE)
+
     def set_subpage(self, subpage: str) -> None:
         resolved = RUN_HISTORY_SUBPAGE if subpage == RUN_HISTORY_SUBPAGE else DEFINITIONS_SUBPAGE
         if resolved == self._subpage:
@@ -950,7 +960,19 @@ def _selectable_label(parent: QWidget) -> QLabel:
 
 
 def _detail_lines(detail: WorkflowDetailSnapshot) -> list[str]:
+    business_status = detail.business_status
+    if business_status is None or (
+        isinstance(business_status, str) and not business_status.strip()
+    ):
+        business_status_line = tr("Business status: not set")
+    elif isinstance(business_status, str):
+        business_status_line = tr(
+            "Business status: {p0}", p0=tr(_display_identifier(business_status.strip().upper()))
+        )
+    else:
+        business_status_line = tr("Business status: {p0}", p0=tr("Unknown"))
     lines = [
+        business_status_line,
         tr("Created: {p0}", p0=_display_identifier(detail.created_at)),
         tr("Updated: {p0}", p0=_display_identifier(detail.updated_at)),
         tr("Worker state: {p0}", p0=_safe_state(detail.worker_state)),
