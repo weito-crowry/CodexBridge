@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSettings, Qt
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPathStroker, QPalette, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -20,6 +20,7 @@ from codex_bridge.console.workflow_definition_graph_model import (
     WorkflowDefinitionGraph,
     parse_workflow_definition_graph,
 )
+from codex_bridge.console.workflow_definition_graph_widget import WorkflowDefinitionGraphWidget
 from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
 from codex_bridge.console.workflow_graph_presentation import (
     shape_port_point,
@@ -1663,3 +1664,259 @@ def test_nested_switches_keep_local_junctions_and_route_only_model_edges() -> No
                     if node_id not in {switch.pointer, target_id}:
                         assert not _route_intersects_rect(route, obstacle.sceneBoundingRect())
     dialog.force_close()
+
+
+def _definition_edge_viewport_point(
+    widget: WorkflowDefinitionGraphWidget,
+    item: QGraphicsPathItem,
+) -> QPoint:
+    points = item.data(6)
+    assert isinstance(points, tuple) and len(points) >= 2
+    segments = list(zip(points[:-1], points[1:], strict=True))
+    start, end = max(
+        segments,
+        key=lambda pair: (pair[1][0] - pair[0][0]) ** 2 + (pair[1][1] - pair[0][1]) ** 2,
+    )
+    first = widget.graph_view.mapFromScene(QPointF(*start))
+    second = widget.graph_view.mapFromScene(QPointF(*end))
+    return QPoint(round((first.x() + second.x()) / 2), round((first.y() + second.y()) / 2))
+
+
+def _click_definition_edge(
+    widget: WorkflowDefinitionGraphWidget,
+    item: QGraphicsPathItem,
+) -> None:
+    QTest.mouseClick(
+        widget.graph_view.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=_definition_edge_viewport_point(widget, item),
+    )
+    QApplication.processEvents()
+
+
+def test_definition_edge_line_arrow_label_and_switch_trunk_selection() -> None:
+    _app()
+    widget = WorkflowDefinitionGraphWidget()
+    widget.resize(1000, 650)
+    source = _switch_source(
+        (("alpha", "shared", False), ("beta", "shared", False), ("gamma", "other", True))
+    )
+    assert widget.set_source(source)
+    widget.show()
+    QApplication.processEvents()
+
+    edge = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem)
+        and item.data(0) == "branch"
+        and item.data(3) == "alpha"
+    )
+    identity = edge.data(8)
+    _click_definition_edge(widget, edge)
+    assert widget._selected_edge == identity
+    assert "${ .route }" in widget.property_editor.toPlainText()
+    assert "shared" in widget.node_identity_label.text()
+    assert "Connection source" in widget.node_identity_label.text()
+    assert widget.property_editor.isReadOnly()
+    assert not widget.apply_button.isEnabled()
+    assert widget._display_items["/do/0/choose"]._edge_endpoint_highlight
+    assert widget._display_items["/do/1/shared"]._edge_endpoint_highlight
+    assert not widget._display_items["/do/2/other"]._edge_endpoint_highlight
+
+    arrow = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem)
+        and item.data(0) == "edge_arrowhead"
+        and item.data(8) == identity
+    )
+    arrow_position = widget.graph_view.mapFromScene(arrow.sceneBoundingRect().center())
+    QTest.mouseClick(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=arrow_position)
+    assert widget._selected_edge == identity
+    label = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsTextItem) and item.data(8) == identity
+    )
+    label_position = widget.graph_view.mapFromScene(label.sceneBoundingRect().center())
+    QTest.mouseClick(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=label_position)
+    assert widget._selected_edge == identity
+    pan_start = _definition_edge_viewport_point(widget, edge)
+    QTest.mousePress(widget.graph_view.viewport(), Qt.MouseButton.MiddleButton, pos=pan_start)
+    QTest.mouseMove(widget.graph_view.viewport(), pan_start + QPoint(36, 24), 80)
+    QTest.mouseRelease(
+        widget.graph_view.viewport(),
+        Qt.MouseButton.MiddleButton,
+        pos=pan_start + QPoint(36, 24),
+    )
+    assert widget._selected_edge == identity
+
+    node_position = widget.graph_view.mapFromScene(
+        widget._display_items["/do/0/choose"].sceneBoundingRect().center()
+    )
+    QTest.mouseClick(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=node_position)
+    assert widget._selected_edge is None
+    assert widget._selected_pointer == "/do/0/choose"
+
+    trunk = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem) and item.data(0) == "switch_trunk"
+    )
+    _click_definition_edge(widget, trunk)
+    assert widget._selected_edge is not None and widget._selected_edge.is_trunk
+    details = widget.property_editor.toPlainText()
+    assert "alpha" in details and "beta" in details and "gamma" in details
+    split = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsEllipseItem) and item.data(0) == "switch_split"
+    )
+    split_position = widget.graph_view.mapFromScene(split.sceneBoundingRect().center())
+    QTest.mouseClick(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=split_position)
+    assert widget._selected_edge is not None and widget._selected_edge.is_trunk
+
+    QTest.keyClick(widget.graph_view, Qt.Key.Key_Escape)
+    assert widget._selected_edge is None
+    assert widget.select_edge(identity)
+    blank_position = next(
+        QPoint(x, y)
+        for y in range(4, widget.graph_view.viewport().height(), 12)
+        for x in range(4, widget.graph_view.viewport().width(), 12)
+        if not widget._node_hit_at(QPoint(x, y)) and widget._edge_selection_at(QPoint(x, y)) is None
+    )
+    QTest.mouseClick(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=blank_position)
+    assert widget._selected_edge is None
+    widget.close()
+
+
+def test_definition_edge_highlights_loop_display_endpoint() -> None:
+    _app()
+    widget = WorkflowDefinitionGraphWidget()
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - before: {set: {value: 0}}",
+            "  - loop:",
+            '      for: {in: "${ .items }", each: item}',
+            "      do:",
+            "        - inside: {set: {value: 1}}",
+            "        - after: {set: {value: 2}}",
+        )
+    )
+    assert widget.set_source(source)
+    assert widget.model is not None
+    loop = next(node for node in widget.model.nodes if node.name == "loop")
+    before = next(node for node in widget.model.nodes if node.name == "before")
+    edge = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem)
+        and item.data(0) == "sequence"
+        and item.data(1) == before.pointer
+    )
+    assert edge.data(9) == (before.pointer, f"@loop:{loop.pointer}:start")
+    assert widget.select_edge(edge.data(8))
+    assert widget._display_items[f"@loop:{loop.pointer}:start"]._edge_endpoint_highlight
+    assert widget._display_items[before.pointer]._edge_endpoint_highlight
+
+    assert loop.child_scope is not None
+    widget.current_scope_pointer = loop.child_scope
+    widget._rebuild()
+    child_edge = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem) and item.data(0) == "sequence"
+    )
+    assert widget.select_edge(child_edge.data(8))
+    widget._go_up()
+    assert widget._selected_edge is None
+    widget.close()
+
+
+def test_definition_duplicate_raw_edge_identity_selects_exact_case_condition() -> None:
+    _app()
+    widget = WorkflowDefinitionGraphWidget()
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - choose:",
+            "      switch:",
+            "        - same: {when: \"${ .route == 'first' }\", then: shared}",
+            "        - same: {when: \"${ .route == 'second' }\", then: shared}",
+            "        - other: {when: \"${ .route == 'other' }\", then: tail}",
+            "  - shared: {set: {value: 1}}",
+            "  - tail: {set: {value: 2}}",
+        )
+    )
+    assert widget.set_source(source)
+    branch_edges = [
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem)
+        and item.data(0) == "branch"
+        and item.data(3) == "same"
+    ]
+    assert len(branch_edges) == 2
+    first, second = sorted(branch_edges, key=lambda item: item.data(7))
+    assert first.data(1) == second.data(1)
+    assert first.data(2) == second.data(2)
+    assert first.data(8) != second.data(8)
+    assert (first.data(8).occurrence, second.data(8).occurrence) == (0, 1)
+
+    assert widget.select_edge(second.data(8))
+    assert "${ .route == 'second' }" in widget.property_editor.toPlainText()
+    widget.close()
+
+
+def test_definition_edge_selection_keeps_dirty_property_and_terminal_message() -> None:
+    _app()
+    widget = WorkflowDefinitionGraphWidget()
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - first: {set: {value: before}}",
+            "  - second: {set: {value: after}}",
+        )
+    )
+    assert widget.set_source(source)
+    widget.resize(1000, 650)
+    widget.show()
+    QApplication.processEvents()
+    edge = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem) and item.data(0) == "sequence"
+    )
+    assert widget.select_node("/do/0/first")
+    property_item = next(
+        widget.property_list.item(index)
+        for index in range(widget.property_list.count())
+        if widget.property_list.item(index).data(Qt.ItemDataRole.UserRole) == ("set", "value")
+    )
+    widget.property_list.setCurrentItem(property_item)
+    widget.property_editor.setPlainText("unapplied property")
+    _click_definition_edge(widget, edge)
+    assert widget._selected_edge is None
+    assert widget._selected_pointer == "/do/0/first"
+    assert widget.property_editor.toPlainText() == "unapplied property"
+
+    widget.clear_unapplied_property_fragment()
+    exit_pointer = "@scope:/do:exit"
+    assert widget.select_node(exit_pointer)
+    widget.terminal_message_template_editor.setPlainText("unapplied terminal message")
+    assert widget._terminal_message_dirty
+    _click_definition_edge(widget, edge)
+    assert widget._selected_edge is None
+    assert widget._selected_pointer == exit_pointer
+    assert widget.terminal_message_template_editor.toPlainText() == "unapplied terminal message"
+    assert not widget.set_source(source)
+    assert widget.model is not None and widget.model.source_yaml == source
+    widget.close()

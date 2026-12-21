@@ -9,9 +9,11 @@ from PySide6.QtGui import (
     QColor,
     QFontDatabase,
     QFontMetricsF,
+    QKeyEvent,
     QMouseEvent,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
     QResizeEvent,
     QTextCharFormat,
@@ -19,6 +21,7 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QGraphicsEllipseItem,
     QGraphicsItem,
@@ -61,8 +64,10 @@ from .workflow_definition_graph_model import (
 from .workflow_graph_presentation import (
     WORKFLOW_NODE_SHAPES,
     WorkflowEdgeGeometry,
+    WorkflowEdgeSelection,
     WorkflowLoopDisplay,
     WorkflowNodeShape,
+    apply_workflow_edge_selection,
     centered_node_left,
     default_node_shape,
     edge_label_position,
@@ -77,6 +82,8 @@ from .workflow_graph_presentation import (
     switch_primary_edge_index,
     switch_two_branch_geometries,
     switch_vertex_branch_geometry,
+    workflow_edge_selection_at,
+    workflow_edge_selection_identities,
     workflow_node_display_label,
 )
 
@@ -103,6 +110,10 @@ class _DefinitionGraphView(QGraphicsView):
         self._pan_anchor: QPoint | None = None
         self._zoom = 1.0
         self._user_adjusted_view = False
+        self._owner: WorkflowDefinitionGraphWidget | None = None
+        self._left_press_position: QPoint | None = None
+        self._left_dragged = False
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     @property
     def zoom_level(self) -> float:
@@ -157,6 +168,9 @@ class _DefinitionGraphView(QGraphicsView):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._left_press_position = event.position().toPoint()
+            self._left_dragged = False
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
@@ -168,6 +182,11 @@ class _DefinitionGraphView(QGraphicsView):
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
             event.accept()
             return
+        if self._left_press_position is not None:
+            if (
+                event.position().toPoint() - self._left_press_position
+            ).manhattanLength() > QApplication.startDragDistance():
+                self._left_dragged = True
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -176,7 +195,35 @@ class _DefinitionGraphView(QGraphicsView):
             self.unsetCursor()
             event.accept()
             return
+        if event.button() == Qt.MouseButton.LeftButton:
+            position = event.position().toPoint()
+            was_click = (
+                self._left_press_position is not None
+                and not self._left_dragged
+                and (position - self._left_press_position).manhattanLength()
+                <= QApplication.startDragDistance()
+            )
+            self._left_press_position = None
+            self._left_dragged = False
+            owner = self._owner
+            selection = owner._edge_selection_at(position) if was_click and owner else None
+            node_hit = owner._node_hit_at(position) if was_click and owner else True
+            super().mouseReleaseEvent(event)
+            if was_click and not node_hit and owner is not None:
+                if selection is not None:
+                    owner.select_edge(selection)
+                else:
+                    owner.clear_edge_selection()
+            return
         super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._owner is not None:
+            if self._owner._selected_edge is not None:
+                self._owner.clear_edge_selection()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
 
 class _DefinitionGraphNodeItem(QGraphicsObject):
@@ -201,6 +248,7 @@ class _DefinitionGraphNodeItem(QGraphicsObject):
         self._height = height
         self._toggle = toggle
         self._full_label = label
+        self._edge_endpoint_highlight = False
         self.setData(0, display_id)
         self.setData(1, pointer)
         self.setToolTip(tooltip)
@@ -228,9 +276,18 @@ class _DefinitionGraphNodeItem(QGraphicsObject):
     def paint(self, painter: QPainter, _option: object, _widget: QWidget | None = None) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setBrush(QBrush(QColor("#edf4fb")))
-        outline = QColor("#356e9a") if self.isSelected() else QColor("#3f6484")
+        outline = (
+            QApplication.palette().color(QPalette.ColorRole.Highlight)
+            if self._edge_endpoint_highlight and not self.isSelected()
+            else (QColor("#356e9a") if self.isSelected() else QColor("#3f6484"))
+        )
         painter.setPen(QPen(outline, 2.0 if self.isSelected() else 1.4))
         painter.drawPath(self.shape())
+
+    def set_edge_endpoint_highlight(self, enabled: bool) -> None:
+        if self._edge_endpoint_highlight != enabled:
+            self._edge_endpoint_highlight = enabled
+            self.update()
 
     def set_shape(self, shape: str) -> None:
         self.prepareGeometryChange()
@@ -293,6 +350,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._stale = False
         self._selected_pointer: str | None = None
         self._selected_display_id: str | None = None
+        self._selected_edge: WorkflowEdgeSelection | None = None
         self._selected_property: WorkflowGraphProperty | None = None
         self._property_fragment_baseline: str | None = None
         self._terminal_message_baseline: tuple[str, str] | None = None
@@ -408,6 +466,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.splitter,
             auto_fit_on_resize=presentation_mode == "v2",
         )
+        self.graph_view._owner = self
         if presentation_mode == "v2":
             self.graph_view.setMinimumSize(180, 100)
         else:
@@ -535,6 +594,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if self.has_unapplied_property_fragment:
             self.status_label.setText(tr("Apply or discard the property fragment first"))
             return False
+        if self._terminal_message_dirty:
+            self.status_label.setText(tr("Apply or discard the terminal message first"))
+            return False
         prior_scope = self.current_scope_pointer
         self.model = parse_workflow_definition_graph(source_yaml)
         self._stale = False
@@ -554,6 +616,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 tr("Graph is partial · {p0}", p0=reason) if reason else tr("Graph view is ready")
             )
         self._selected_pointer = None
+        self._selected_edge = None
         self._selected_property = None
         self._property_fragment_baseline = None
         self._terminal_message_baseline = None
@@ -602,16 +665,203 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def node_items(self) -> dict[str, QGraphicsItem]:
         return dict(self._node_items)
 
+    def _node_hit_at(self, position: QPoint) -> bool:
+        point = self.graph_view.mapToScene(position)
+        known_nodes = (*self._node_items.values(), *self._display_items.values())
+        for item in self.graph_scene.items(point):
+            current: QGraphicsItem | None = item
+            while current is not None:
+                if isinstance(current, _DefinitionGraphNodeItem) or current in known_nodes:
+                    return True
+                current = current.parentItem()
+        return False
+
+    def _edge_selection_at(self, position: QPoint) -> WorkflowEdgeSelection | None:
+        paths = [
+            item
+            for item in self.graph_scene.items()
+            if isinstance(item, QGraphicsPathItem)
+            and isinstance(item.data(8), WorkflowEdgeSelection)
+        ]
+        trunks = [item for item in paths if item.data(8).is_trunk]
+        edges = [item for item in paths if not item.data(8).is_trunk]
+        return workflow_edge_selection_at(self.graph_view, position, edges, trunks)
+
+    def select_edge(self, selection: WorkflowEdgeSelection) -> bool:
+        if self.has_unapplied_property_fragment:
+            self.status_label.setText(tr("Apply or discard the property fragment first"))
+            return False
+        if self._terminal_message_dirty:
+            self.status_label.setText(tr("Apply or discard the terminal message first"))
+            return False
+        if not any(
+            item.data(8) == selection
+            for item in self.graph_scene.items()
+            if isinstance(item, QGraphicsPathItem)
+        ):
+            return False
+        self._restoring_selection = True
+        try:
+            self.graph_scene.clearSelection()
+        finally:
+            self._restoring_selection = False
+        self._selected_pointer = None
+        self._selected_display_id = None
+        self._selected_property = None
+        self._property_fragment_baseline = None
+        self._terminal_message_baseline = None
+        self._selected_property_row = -1
+        self._selected_case_index = None
+        self._selected_edge = selection
+        self.property_list.clear()
+        self.branch_list.clear()
+        self.branch_panel.setVisible(False)
+        self._show_terminal_message_editor(False)
+        self._render_edge_selection()
+        self.graph_view.setFocus(Qt.FocusReason.MouseFocusReason)
+        return True
+
+    def clear_edge_selection(self) -> None:
+        if self._selected_edge is None:
+            return
+        self._selected_edge = None
+        self._apply_edge_selection()
+        self._selection_changed()
+
+    def _apply_edge_selection(self) -> None:
+        endpoint_ids: set[str] = set()
+        selection = self._selected_edge
+        if selection is not None:
+            for item in self.graph_scene.items():
+                if item.data(8) != selection:
+                    continue
+                endpoints = item.data(9)
+                if isinstance(endpoints, tuple):
+                    endpoint_ids.update(value for value in endpoints if isinstance(value, str))
+                if endpoint_ids:
+                    break
+        apply_workflow_edge_selection(self.graph_view, selection, endpoint_ids)
+
+    def _edge_endpoint_label(self, pointer: str) -> str:
+        model = self.model
+        if model is not None:
+            try:
+                node = model.node(pointer)
+            except KeyError:
+                pass
+            else:
+                name = (
+                    node.display_name
+                    if isinstance(node.display_name, str) and node.display_name.strip()
+                    else node.name
+                )
+                return f"{name} ({pointer})"
+        if pointer.startswith("@scope:") and pointer.endswith(":entry"):
+            return f"{tr('Entry')} ({pointer})"
+        if pointer.startswith("@scope:") and pointer.endswith(":exit"):
+            return f"{tr('Exit')} ({pointer})"
+        return pointer
+
+    def _edge_condition(self, selection: WorkflowEdgeSelection) -> str:
+        model = self.model
+        if model is None or selection.kind != "branch":
+            return tr("Not available")
+        matching_indexes = [
+            index
+            for index, edge in enumerate(model.edges)
+            if (edge.source, edge.target, edge.kind, edge.label or "")
+            == (selection.source, selection.target, selection.kind, selection.label)
+        ]
+        if selection.occurrence >= len(matching_indexes):
+            return tr("Not available")
+        selected_index = matching_indexes[selection.occurrence]
+        case_index = sum(
+            1
+            for edge in model.edges[:selected_index]
+            if edge.source == selection.source and edge.kind == "branch"
+        )
+        case = next(
+            (
+                case
+                for case in list_switch_cases(
+                    model, selection.source, current_source=model.source_yaml
+                )
+                if case.index == case_index
+            ),
+            None,
+        )
+        if case is None:
+            return tr("Not available")
+        if case.is_default:
+            return tr("Default")
+        return case.when_expression if case.when_expression is not None else tr("Not available")
+
+    def _render_edge_selection(self) -> None:
+        selection = self._selected_edge
+        if selection is None:
+            return
+        self._apply_edge_selection()
+        if selection.is_trunk:
+            source_label = self._edge_endpoint_label(selection.source)
+            self.node_identity_label.setText(
+                f"{tr('Edge type')}: {tr('Switch common output')}\n"
+                f"{tr('Connection source')}: {source_label}"
+            )
+            parts = [f"{tr('Switch branches')}:"]
+            model = self.model
+            if model is not None:
+                edge_selections = workflow_edge_selection_identities(
+                    tuple(
+                        (edge.source, edge.target, edge.kind, edge.label or "")
+                        for edge in model.edges
+                    )
+                )
+                for edge, edge_selection in zip(model.edges, edge_selections, strict=True):
+                    if edge.source != selection.source or edge.kind not in {
+                        "branch",
+                        "fallthrough",
+                    }:
+                        continue
+                    parts.append(
+                        f"- {self._edge_endpoint_label(edge.target)} · "
+                        f"{tr('Condition')}: {self._edge_condition(edge_selection)} · "
+                        f"{tr('Raw label')}: {edge.label or tr('Not available')}"
+                    )
+            else:
+                parts.append(tr("Not available"))
+        else:
+            source_label = self._edge_endpoint_label(selection.source)
+            target_label = self._edge_endpoint_label(selection.target)
+            self.node_identity_label.setText(
+                f"{tr('Edge type')}: {tr(selection.kind.replace('_', ' '))}\n"
+                f"{tr('Connection source')}: {source_label}\n"
+                f"{tr('Connection target')}: {target_label}"
+            )
+            parts = [
+                f"{tr('Condition')}: {self._edge_condition(selection)}",
+                f"{tr('Raw label')}: {selection.label or tr('Not available')}",
+            ]
+        _set_plain_text_without_signal(self.property_editor, "\n".join(parts))
+        self.property_editor.setReadOnly(True)
+        self._update_property_controls()
+        self.property_editor.setReadOnly(True)
+
     def _rebuild(
         self,
         *,
         preserve_view: bool = False,
         selected_pointer: str | None = None,
     ) -> None:
+        selected_edge = self._selected_edge
         transform = self.graph_view.transform()
         horizontal = self.graph_view.horizontalScrollBar().value()
         vertical = self.graph_view.verticalScrollBar().value()
-        self.graph_scene.clear()
+        self._restoring_selection = True
+        try:
+            self.graph_scene.clear()
+        finally:
+            self._restoring_selection = False
+        self._selected_edge = selected_edge
         self._scene_text_items.clear()
         self._node_items.clear()
         self._display_items.clear()
@@ -627,6 +877,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_case_index = None
         model = self.model
         if model is None or model.error is not None:
+            self._selected_edge = None
             self.scope_label.setText(tr("No graph structure to display"))
             self.scope_up_button.setEnabled(False)
             self.open_child_scope_button.setEnabled(False)
@@ -640,6 +891,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.current_scope_pointer = "/do"
             scope = next((item for item in model.scopes if item.pointer == "/do"), None)
         if scope is None:
+            self._selected_edge = None
             self.status_label.setText(tr("No graph structure to display"))
             self.branch_panel.setVisible(False)
             self._update_property_controls()
@@ -649,6 +901,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.scope_up_button.setEnabled(scope.parent_pointer is not None)
         self.open_child_scope_button.setEnabled(False)
         node_map = {node.pointer: node for node in model.nodes}
+        edge_identities = workflow_edge_selection_identities(
+            tuple((edge.source, edge.target, edge.kind, edge.label or "") for edge in model.edges)
+        )
         scope_map = {item.pointer: item for item in model.scopes}
         visible: dict[str, QGraphicsItem] = {}
         loop_scopes: dict[str, str] = {}
@@ -733,6 +988,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 self._node_items[node.pointer] = item
                 visible[node.pointer] = item
             return item
+
+        def display_endpoint_id(endpoint_id: str) -> str:
+            item = visible.get(endpoint_id)
+            display_id = item.data(0) if item is not None else None
+            return display_id if isinstance(display_id, str) else endpoint_id
 
         def label_for(node: WorkflowGraphNode, *, ending: bool = False) -> str:
             mode = mode_for(node)
@@ -1012,10 +1272,33 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 stem.lineTo(split_point)
                 stem_item = QGraphicsPathItem(stem)
                 stem_color = QColor("#996c20")
-                stem_item.setPen(QPen(stem_color, 1.8))
-                stem_item.setBrush(Qt.BrushStyle.NoBrush)
+                stem_pen = QPen(stem_color, 1.8)
+                stem_brush = QBrush(Qt.BrushStyle.NoBrush)
+                stem_item.setPen(stem_pen)
+                stem_item.setBrush(stem_brush)
                 stem_item.setData(0, "switch_trunk")
                 stem_item.setData(1, switch_id)
+                trunk_selection = WorkflowEdgeSelection(switch_id, "", "switch_trunk", "", 0)
+                stem_item.setData(
+                    6,
+                    (
+                        (trunk_start.x(), trunk_start.y()),
+                        (split_point.x(), split_point.y()),
+                    ),
+                )
+                stem_item.setData(8, trunk_selection)
+                stem_item.setData(
+                    9,
+                    tuple(
+                        display_endpoint_id(endpoint)
+                        for endpoint in (
+                            switch_id,
+                            *(edge.target for _index, edge, _geometry in prepared_routes),
+                        )
+                    ),
+                )
+                stem_item.setData(10, stem_pen)
+                stem_item.setData(11, stem_brush)
                 stem_item.setToolTip(tr("Switch common output"))
                 stem_item.setZValue(-1.1)
                 self.graph_scene.addItem(stem_item)
@@ -1026,6 +1309,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 split_item.setPen(QPen(QColor("#ffffff"), 1.0))
                 split_item.setData(0, "switch_split")
                 split_item.setData(1, switch_id)
+                split_item.setData(8, trunk_selection)
+                split_item.setData(10, split_item.pen())
+                split_item.setData(11, split_item.brush())
                 split_item.setToolTip(tr("Switch branch point"))
                 self.graph_scene.addItem(split_item)
 
@@ -1041,6 +1327,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             if pointer in loop_ends and pointer in node_map and child_scope in scope_map
         )
         for edge_index, edge in enumerate(model.edges):
+            edge_selection = edge_identities[edge_index]
             source_id, target_id = loop_edge_display_endpoints(
                 edge.source, edge.target, edge.kind, loop_displays
             )
@@ -1065,8 +1352,10 @@ class WorkflowDefinitionGraphWidget(QWidget):
             )
             edge_style = Qt.PenStyle.DashLine if "loop" in edge.kind else Qt.PenStyle.SolidLine
             edge_item = QGraphicsPathItem(geometry.path)
-            edge_item.setPen(QPen(edge_color, 1.4, edge_style))
-            edge_item.setBrush(Qt.BrushStyle.NoBrush)
+            edge_pen = QPen(edge_color, 1.4, edge_style)
+            edge_brush = QBrush(Qt.BrushStyle.NoBrush)
+            edge_item.setPen(edge_pen)
+            edge_item.setBrush(edge_brush)
             edge_item.setZValue(-1.0)
             edge_item.setData(0, edge.kind)
             edge_item.setData(1, edge.source)
@@ -1076,18 +1365,30 @@ class WorkflowDefinitionGraphWidget(QWidget):
             edge_item.setData(5, geometry.end)
             edge_item.setData(6, tuple((point.x(), point.y()) for point in geometry.points))
             edge_item.setData(7, edge_index)
+            edge_item.setData(8, edge_selection)
+            edge_item.setData(
+                9,
+                (display_endpoint_id(source_id), display_endpoint_id(target_id)),
+            )
+            edge_item.setData(10, edge_pen)
+            edge_item.setData(11, edge_brush)
             tooltip = f"{tr('Edge type')}: {tr(edge.kind.replace('_', ' '))}"
             if edge.label:
                 tooltip += f" · {tr(edge.label)}"
             edge_item.setToolTip(tooltip)
             self.graph_scene.addItem(edge_item)
             arrow_item = QGraphicsPathItem(geometry.arrowhead)
-            arrow_item.setPen(QPen(edge_color, 1.4))
-            arrow_item.setBrush(QBrush(edge_color))
+            arrow_pen = QPen(edge_color, 1.4)
+            arrow_brush = QBrush(edge_color)
+            arrow_item.setPen(arrow_pen)
+            arrow_item.setBrush(arrow_brush)
             arrow_item.setData(0, "edge_arrowhead")
             arrow_item.setData(1, edge.kind)
             arrow_item.setData(2, edge.source)
             arrow_item.setData(3, edge.target)
+            arrow_item.setData(8, edge_selection)
+            arrow_item.setData(10, arrow_pen)
+            arrow_item.setData(11, arrow_brush)
             arrow_item.setZValue(-1.0)
             self.graph_scene.addItem(arrow_item)
             label_text = self._display_edge_label(edge.kind, edge.label or "")
@@ -1095,6 +1396,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 label = self.graph_scene.addText(label_text)
                 self._scene_text_items.append(label)
                 label.setDefaultTextColor(edge_color)
+                label.setData(8, edge_selection)
+                label.setData(10, edge_color)
                 label_position = edge_label_position(
                     geometry.points,
                     (label.boundingRect().width(), label.boundingRect().height()),
@@ -1130,6 +1433,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._update_property_controls()
         if selected_pointer is not None:
             self.select_node(selected_pointer)
+        elif selected_edge is not None:
+            if not self.select_edge(selected_edge):
+                self._selected_edge = None
+                self._apply_edge_selection()
+        else:
+            self._apply_edge_selection()
 
     @staticmethod
     def _item_path(item: QGraphicsItem) -> QPainterPath:
@@ -1226,7 +1535,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
             display_id = None
         if not isinstance(selected, str):
             selected = display_id
-        if self.has_unapplied_property_fragment and (
+        if self._selected_edge is not None:
+            self._selected_edge = None
+            self._apply_edge_selection()
+        property_fragment_dirty = self.has_unapplied_property_fragment
+        terminal_message_dirty = self._terminal_message_dirty
+        if (property_fragment_dirty or terminal_message_dirty) and (
             selected != self._selected_pointer or display_id != self._selected_display_id
         ):
             self._restoring_selection = True
@@ -1237,7 +1551,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
             if prior is not None:
                 prior.setSelected(True)
             self._restoring_selection = False
-            self.status_label.setText(tr("Apply or discard the property fragment first"))
+            self.status_label.setText(
+                tr(
+                    "Apply or discard the property fragment first"
+                    if property_fragment_dirty
+                    else "Apply or discard the terminal message first"
+                )
+            )
             return
         self._selected_pointer = selected
         self._selected_display_id = display_id
@@ -1303,8 +1623,14 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._update_property_controls()
 
     def _toggle_loop(self, pointer: str) -> None:
-        if self.has_unapplied_property_fragment:
-            self.status_label.setText(tr("Apply or discard the property fragment first"))
+        if self.has_unapplied_property_fragment or self._terminal_message_dirty:
+            self.status_label.setText(
+                tr(
+                    "Apply or discard the property fragment first"
+                    if self.has_unapplied_property_fragment
+                    else "Apply or discard the terminal message first"
+                )
+            )
             return
         if pointer in self._expanded_loop_pointers:
             self._expanded_loop_pointers.remove(pointer)

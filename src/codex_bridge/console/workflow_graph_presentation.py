@@ -5,8 +5,16 @@ from dataclasses import dataclass
 from math import atan2, cos, hypot, pi, sin
 from typing import Literal
 
-from PySide6.QtCore import QPointF, QRectF
-from PySide6.QtGui import QPainterPath
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QBrush, QColor, QPainterPath, QPalette, QPen
+from PySide6.QtWidgets import (
+    QGraphicsEllipseItem,
+    QGraphicsPathItem,
+    QGraphicsScene,
+    QGraphicsSimpleTextItem,
+    QGraphicsTextItem,
+    QGraphicsView,
+)
 
 WorkflowNodeShape = Literal[
     "rectangle",
@@ -43,6 +51,205 @@ class WorkflowEdgeGeometry:
     points: tuple[QPointF, ...]
     start: QPointF
     end: QPointF
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowEdgeSelection:
+    """Stable identity for one rendered edge or a Switch common trunk."""
+
+    source: str
+    target: str
+    kind: str
+    label: str
+    occurrence: int
+
+    @property
+    def is_trunk(self) -> bool:
+        return self.kind == "switch_trunk"
+
+
+def workflow_edge_selection_identities(
+    edges: Sequence[tuple[str, str, str, str]],
+) -> tuple[WorkflowEdgeSelection, ...]:
+    """Identify repeated raw edges by their occurrence within the same tuple."""
+    occurrences: dict[tuple[str, str, str, str], int] = {}
+    identities: list[WorkflowEdgeSelection] = []
+    for source, target, kind, label in edges:
+        key = (source, target, kind, label)
+        occurrence = occurrences.get(key, 0)
+        occurrences[key] = occurrence + 1
+        identities.append(WorkflowEdgeSelection(source, target, kind, label, occurrence))
+    return tuple(identities)
+
+
+def workflow_edge_selection_at(
+    view: QGraphicsView,
+    viewport_position: QPoint,
+    edge_items: Sequence[QGraphicsPathItem],
+    trunk_items: Sequence[QGraphicsPathItem],
+    *,
+    hit_radius_px: float = 6.0,
+) -> WorkflowEdgeSelection | None:
+    """Hit-test edge lines and their labels/arrows in viewport pixels."""
+    scene = view.scene()
+    if not isinstance(scene, QGraphicsScene):
+        return None
+    point = view.mapToScene(viewport_position)
+    direct_hits = [
+        (
+            0
+            if item.data(0) in {"switch_split", "edge_arrowhead"}
+            or isinstance(item, (QGraphicsSimpleTextItem, QGraphicsTextItem))
+            else 1,
+            selection,
+        )
+        for item in scene.items(point)
+        if isinstance((selection := item.data(8)), WorkflowEdgeSelection)
+    ]
+    if direct_hits:
+        return min(
+            direct_hits,
+            key=lambda candidate: (
+                candidate[0],
+                *_workflow_edge_selection_sort_key(candidate[1]),
+            ),
+        )[1]
+
+    viewport_point = QPointF(viewport_position)
+    candidates: list[tuple[float, WorkflowEdgeSelection]] = []
+    for item in (*edge_items, *trunk_items):
+        selection = item.data(8)
+        points = item.data(6)
+        if not isinstance(selection, WorkflowEdgeSelection) or not isinstance(points, tuple):
+            continue
+        screen_points = [
+            QPointF(view.mapFromScene(QPointF(x, y)))
+            for x, y in points
+            if isinstance(x, (int, float)) and isinstance(y, (int, float))
+        ]
+        if len(screen_points) < 2:
+            continue
+        distance = min(
+            _distance_to_segment(viewport_point, start, end)
+            for start, end in zip(screen_points[:-1], screen_points[1:], strict=True)
+        )
+        if distance <= hit_radius_px:
+            candidates.append((distance, selection))
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda candidate: (
+            round(candidate[0], 6),
+            *_workflow_edge_selection_sort_key(candidate[1]),
+        ),
+    )[1]
+
+
+def apply_workflow_edge_selection(
+    view: QGraphicsView,
+    selected: WorkflowEdgeSelection | None,
+    endpoint_display_ids: set[str],
+) -> None:
+    """Paint edge selection with the active theme while preserving node fills."""
+    scene = view.scene()
+    if not isinstance(scene, QGraphicsScene):
+        return
+    highlight = view.palette().color(QPalette.ColorRole.Highlight)
+    for item in scene.items():
+        item_selection = item.data(8)
+        is_selected = selected is not None and item_selection == selected
+        if isinstance(item, QGraphicsPathItem):
+            base_pen = item.data(10)
+            if isinstance(base_pen, QPen):
+                pen = QPen(base_pen)
+                if is_selected:
+                    pen.setColor(highlight)
+                    pen.setWidthF(max(2.8, pen.widthF()))
+                item.setPen(pen)
+            base_brush = item.data(11)
+            if isinstance(base_brush, QBrush):
+                brush = QBrush(base_brush)
+                if is_selected and brush.style() != Qt.BrushStyle.NoBrush:
+                    brush.setColor(highlight)
+                item.setBrush(brush)
+        elif isinstance(item, QGraphicsEllipseItem):
+            base_pen = item.data(10)
+            if not isinstance(base_pen, QPen):
+                base_pen = item.pen()
+                item.setData(10, base_pen)
+            if isinstance(base_pen, QPen):
+                pen = QPen(base_pen)
+                if is_selected:
+                    pen.setColor(highlight)
+                    pen.setWidthF(max(2.4, pen.widthF()))
+                item.setPen(pen)
+            base_brush = item.data(11)
+            if not isinstance(base_brush, QBrush):
+                base_brush = item.brush()
+                item.setData(11, base_brush)
+            if isinstance(base_brush, QBrush):
+                brush = QBrush(base_brush)
+                if is_selected:
+                    brush.setColor(highlight)
+                item.setBrush(brush)
+        elif isinstance(item, QGraphicsSimpleTextItem):
+            base_brush = item.data(10)
+            if isinstance(base_brush, QBrush):
+                brush = QBrush(base_brush)
+                if is_selected:
+                    brush.setColor(highlight)
+                item.setBrush(brush)
+        elif isinstance(item, QGraphicsTextItem):
+            base_color = item.data(10)
+            if isinstance(base_color, QColor):
+                item.setDefaultTextColor(highlight if is_selected else base_color)
+
+        if isinstance(item.data(0), str) and item.data(0) in endpoint_display_ids:
+            set_endpoint_highlight = getattr(item, "set_edge_endpoint_highlight", None)
+            if callable(set_endpoint_highlight):
+                set_endpoint_highlight(True)
+            elif isinstance(item, QGraphicsEllipseItem):
+                base_pen = item.data(10)
+                if isinstance(base_pen, QPen):
+                    pen = QPen(base_pen)
+                    pen.setColor(highlight)
+                    pen.setWidthF(max(2.4, pen.widthF()))
+                    item.setPen(pen)
+        else:
+            set_endpoint_highlight = getattr(item, "set_edge_endpoint_highlight", None)
+            if callable(set_endpoint_highlight):
+                set_endpoint_highlight(False)
+
+
+def _workflow_edge_selection_sort_key(
+    selection: WorkflowEdgeSelection,
+) -> tuple[str, str, str, str, int]:
+    return (
+        selection.kind,
+        selection.source,
+        selection.target,
+        selection.label,
+        selection.occurrence,
+    )
+
+
+def _distance_to_segment(point: QPointF, start: QPointF, end: QPointF) -> float:
+    dx = end.x() - start.x()
+    dy = end.y() - start.y()
+    length_squared = dx * dx + dy * dy
+    if length_squared == 0.0:
+        return hypot(point.x() - start.x(), point.y() - start.y())
+    projection = max(
+        0.0,
+        min(
+            1.0,
+            ((point.x() - start.x()) * dx + (point.y() - start.y()) * dy) / length_squared,
+        ),
+    )
+    nearest_x = start.x() + projection * dx
+    nearest_y = start.y() + projection * dy
+    return hypot(point.x() - nearest_x, point.y() - nearest_y)
 
 
 @dataclass(frozen=True, slots=True)
