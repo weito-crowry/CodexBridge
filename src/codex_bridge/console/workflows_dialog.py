@@ -118,6 +118,14 @@ def _safe_state(value: object) -> str:
     return tr("Unknown")
 
 
+def _business_status_detail_label(value: object) -> str:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return tr("Business status: not set")
+    if isinstance(value, str):
+        return tr("Business status: {p0}", p0=tr(_display_identifier(value.strip().upper())))
+    return tr("Business status: {p0}", p0=tr("Unknown"))
+
+
 def _display_job_identifier(value: object) -> str:
     displayed = _display_identifier(value)
     if displayed == tr("Not available") or not _SAFE_JOB_IDENTIFIER.fullmatch(displayed):
@@ -227,6 +235,7 @@ class WorkflowManagementDialog(QDialog):
             for key in (
                 "workflow_id",
                 "status",
+                "business_status",
                 "created_at",
                 "updated_at",
                 "job_id",
@@ -239,6 +248,7 @@ class WorkflowManagementDialog(QDialog):
         for key, label in (
             ("workflow_id", tr("Workflow ID")),
             ("status", tr("Status")),
+            ("business_status", tr("Business status")),
             ("created_at", tr("Started")),
             ("updated_at", tr("Updated")),
             ("job_id", tr("Job ID")),
@@ -525,6 +535,7 @@ class WorkflowManagementDialog(QDialog):
         values = {
             "workflow_id": _display_identifier(detail.get("workflow_id")),
             "status": workflow_status_label(status, detail.get("business_status")),
+            "business_status": _business_status_detail_label(detail.get("business_status")),
             "created_at": _display_identifier(detail.get("created_at")),
             "updated_at": _display_identifier(detail.get("updated_at")),
             "job_id": _display_identifier(detail.get("job_id")),

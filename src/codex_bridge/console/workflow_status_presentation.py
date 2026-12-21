@@ -82,6 +82,14 @@ def workflow_run_status_presentation(
             )
         if business in _BUSINESS_SUCCESSES:
             return _presentation("success", "Success", "link", lifecycle, business)
+        if business is None:
+            return _presentation(
+                "success",
+                "Workflow completed (business status not set)",
+                "link",
+                lifecycle,
+                business_status_not_set=True,
+            )
         return _presentation("unverified", "Status not verified", "muted", lifecycle, business)
     if lifecycle in _LIFECYCLE_LABELS:
         return _presentation(
@@ -127,6 +135,8 @@ def _presentation(
     color_token: Literal["link", "error", "warning", "muted"],
     lifecycle: str | None = None,
     business: str | None = None,
+    *,
+    business_status_not_set: bool = False,
 ) -> WorkflowRunStatusPresentation:
     translated_label = tr(label)
     details = [translated_label]
@@ -134,6 +144,8 @@ def _presentation(
         details.append(tr("Workflow lifecycle: {p0}", p0=tr(lifecycle)))
     if business in _KNOWN_BUSINESS_STATUSES:
         details.append(tr("Business outcome: {p0}", p0=tr(business)))
+    elif business_status_not_set:
+        details.append(tr("Business status: not set"))
     return WorkflowRunStatusPresentation(
         state=state,
         label=translated_label,

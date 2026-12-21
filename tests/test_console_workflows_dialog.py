@@ -88,6 +88,11 @@ def test_workflow_summary_labels_unverified_status_instead_of_claiming_authority
         ("succeeded", "BLOCKED", ("Business failed", "業務失敗")),
         ("succeeded", "SUCCEEDED", ("Success", "成功")),
         ("succeeded", "READY_FOR_REVIEW", ("Success", "成功")),
+        (
+            "succeeded",
+            None,
+            ("Workflow completed (business status not set)", "ワークフローは正常終了"),
+        ),
         ("succeeded", "UNKNOWN", ("Status not verified", "状態は未検証です")),
         ("failed", "BLOCKED", ("Abnormal termination", "異常終了")),
         ("failed", None, ("Abnormal termination", "異常終了")),
@@ -122,7 +127,7 @@ def test_workflow_status_projection_matches_between_list_and_detail(
     dialog.close()
 
 
-def test_success_lifecycle_without_explicit_business_success_is_unverified() -> None:
+def test_missing_business_status_shows_lifecycle_success_only() -> None:
     _app()
     dialog = WorkflowManagementDialog()
     workflow_id = "workflow-business-unverified"
@@ -138,11 +143,33 @@ def test_success_lifecycle_without_explicit_business_success_is_unverified() -> 
 
     list_item = dialog.workflow_list.item(0)
     assert list_item is not None
-    assert any(label in list_item.text() for label in ("Status not verified", "状態は未検証です"))
+    assert "Workflow completed (business status not set)" in list_item.text()
+    assert "Workflow completed (business status not set)" in dialog.detail_labels["status"].text()
     assert any(
-        label in dialog.detail_labels["status"].text()
-        for label in ("Status not verified", "状態は未検証です")
+        label in dialog.detail_labels["business_status"].text()
+        for label in ("Business status: not set", "業務状態: 未設定")
     )
+    dialog.close()
+
+
+def test_unverified_success_without_business_status_remains_unverified() -> None:
+    _app()
+    dialog = WorkflowManagementDialog()
+    dialog.set_workflows(
+        [
+            {
+                "workflow_id": "workflow-unverified-success",
+                "status": "succeeded",
+                "business_status": None,
+                "status_verified": False,
+            }
+        ]
+    )
+
+    item = dialog.workflow_list.item(0)
+    assert item is not None
+    assert "Status not verified" in item.text()
+    assert "Workflow completed (business status not set)" not in item.text()
     dialog.close()
 
 
@@ -193,7 +220,7 @@ def test_workflow_management_dialog_updates_rows_by_id_without_clearing_selectio
 
     assert dialog.workflow_list.item(0) is items[0]
     assert dialog.workflow_list.item(1) is items[1]
-    assert "Status not verified" in items[0].text()
+    assert "Workflow completed (business status not set)" in items[0].text()
     assert "updated later" in items[0].text()
     assert items[1].text() == second_text
     assert dialog.selected_workflow_id == first_id

@@ -1035,7 +1035,7 @@ def test_workflow_controller_refreshes_only_changed_selected_row_and_keeps_visib
     controller.shutdown()
 
 
-def test_workflow_controller_does_not_share_or_apply_stale_detail_version(
+def test_workflow_controller_rejects_stale_version_but_accepts_matching_unversioned_run(
     managed_controller: ControllerFactory,
 ) -> None:
     _window, client, controller = managed_controller()
@@ -1069,15 +1069,78 @@ def test_workflow_controller_does_not_share_or_apply_stale_detail_version(
     client.succeed(list_call, 200, {"workflows": rows, "truncated": False})
     missing_version_call = client.calls[-1]
     assert missing_version_call[0] == "detail"
-    client.succeed(missing_version_call, 200, _detail("workflow-one", "failed"))
-    assert "failed" not in controller.dialog.detail_labels["status"].text().lower()
+    mismatched_run_detail = _detail("workflow-one", "failed")
+    mismatched_run_detail["run_id"] = "run-old"
+    client.succeed(missing_version_call, 200, mismatched_run_detail)
+    assert controller._detail is None
     assert controller._pending_detail_workflow_id == "workflow-one"
 
     controller._refresh_if_ready()
     list_call = client.calls[-1]
     assert list_call[0] == "list"
     client.succeed(list_call, 200, {"workflows": rows, "truncated": False})
-    assert client.calls[-1][0] == "detail"
+    missing_version_call = client.calls[-1]
+    assert missing_version_call[0] == "detail"
+    client.succeed(missing_version_call, 200, _detail("workflow-one", "failed"))
+    assert controller._detail is not None
+    assert controller._detail.status == "failed"
+    assert "Abnormal termination" in controller.dialog.detail_labels["status"].text()
+    assert "Abnormal termination" in controller.dialog.workflow_list.item(0).text()
+    assert controller._pending_detail_workflow_id is None
+    controller.shutdown()
+
+
+def test_workflow_controller_accepts_unversioned_detail_for_matching_terminal_run(
+    managed_controller: ControllerFactory,
+) -> None:
+    _window, client, controller = managed_controller()
+    workflow_id = "2d022c9e-f12f-49fc-bebb-71458ffa7a1f"
+    run_id = "run-a36683fb47ad47d790df48248840cbe3"
+    rows = [
+        {
+            "workflow_id": workflow_id,
+            "run_id": run_id,
+            "status": "unknown",
+            "status_verified": False,
+            "status_version": "summary-evidence-v1",
+            "created_at": "created",
+            "updated_at": "updated",
+        }
+    ]
+    client.succeed(client.calls[-1], 200, {"workflows": rows, "truncated": False})
+    detail_call = client.calls[-1]
+    assert detail_call[0] == "detail"
+    client.succeed(
+        detail_call,
+        200,
+        {
+            "workflow_id": workflow_id,
+            "run_id": run_id,
+            "status": "succeeded",
+            "created_at": "created",
+            "updated_at": "updated",
+            "worker_state": "completed",
+            "terminal": True,
+        },
+    )
+
+    assert controller._detail is not None
+    assert controller._detail.run_id == run_id
+    assert (
+        controller.dialog.detail_labels["status"].text()
+        == "Workflow completed (business status not set)"
+    )
+    assert controller.dialog.detail_labels["business_status"].text() == "Business status: not set"
+    assert (
+        "Workflow completed (business status not set)"
+        in controller.dialog.workflow_list.item(0).text()
+    )
+    assert controller._pending_detail_workflow_id is None
+    assert client.calls[-1][0] == "result"
+    result_call = client.calls[-1]
+    client.succeed(result_call, 200, {"result": {"branch": "enabled", "result": 14}})
+    assert "enabled" in controller.dialog.result_json.toPlainText()
+    assert "14" in controller.dialog.result_json.toPlainText()
     controller.shutdown()
 
 
