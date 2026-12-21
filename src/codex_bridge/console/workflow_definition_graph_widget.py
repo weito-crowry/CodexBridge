@@ -713,6 +713,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_property_row = -1
         self._selected_case_index = None
         self._selected_edge = selection
+        self.open_child_scope_button.setEnabled(False)
         self.property_list.clear()
         self.branch_list.clear()
         self.branch_panel.setVisible(False)
@@ -873,6 +874,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_property = None
         self._terminal_message_baseline = None
         self._terminal_message_configured = False
+        self.node_identity_label.setText(tr("Select a node"))
+        self.open_child_scope_button.setEnabled(False)
         self._show_terminal_message_editor(False)
         self._selected_case_index = None
         model = self.model
@@ -1436,9 +1439,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
         elif selected_edge is not None:
             if not self.select_edge(selected_edge):
                 self._selected_edge = None
-                self._apply_edge_selection()
+                self._selection_changed()
         else:
-            self._apply_edge_selection()
+            self._selection_changed()
 
     @staticmethod
     def _item_path(item: QGraphicsItem) -> QPainterPath:

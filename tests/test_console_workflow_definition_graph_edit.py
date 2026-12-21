@@ -1809,6 +1809,7 @@ def test_definition_edge_highlights_loop_display_endpoint() -> None:
     )
     assert widget.set_source(source)
     assert widget.model is not None
+    widget.set_read_only(False)
     loop = next(node for node in widget.model.nodes if node.name == "loop")
     before = next(node for node in widget.model.nodes if node.name == "before")
     edge = next(
@@ -1819,13 +1820,25 @@ def test_definition_edge_highlights_loop_display_endpoint() -> None:
         and item.data(1) == before.pointer
     )
     assert edge.data(9) == (before.pointer, f"@loop:{loop.pointer}:start")
+    assert widget.select_node(loop.pointer)
+    assert widget.open_child_scope_button.isEnabled()
     assert widget.select_edge(edge.data(8))
+    assert not widget.open_child_scope_button.isEnabled()
     assert widget._display_items[f"@loop:{loop.pointer}:start"]._edge_endpoint_highlight
     assert widget._display_items[before.pointer]._edge_endpoint_highlight
+    assert widget.select_node(loop.pointer)
+    assert widget.open_child_scope_button.isEnabled()
+    assert widget.select_edge(edge.data(8))
+    assert not widget.open_child_scope_button.isEnabled()
 
     assert loop.child_scope is not None
     widget.current_scope_pointer = loop.child_scope
     widget._rebuild()
+    assert widget._selected_edge is None
+    assert widget.node_identity_label.text() == tr("Select a node")
+    assert widget.property_editor.toPlainText() == ""
+    assert widget.property_editor.isReadOnly()
+    assert not widget.open_child_scope_button.isEnabled()
     child_edge = next(
         item
         for item in widget.graph_scene.items()
@@ -1834,6 +1847,12 @@ def test_definition_edge_highlights_loop_display_endpoint() -> None:
     assert widget.select_edge(child_edge.data(8))
     widget._go_up()
     assert widget._selected_edge is None
+    assert widget.node_identity_label.text() == tr("Select a node")
+    assert widget.property_editor.toPlainText() == ""
+    assert not widget.open_child_scope_button.isEnabled()
+    assert widget.select_node(before.pointer)
+    assert not widget.property_editor.isReadOnly()
+    assert widget.apply_button.isEnabled()
     widget.close()
 
 
