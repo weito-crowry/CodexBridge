@@ -60,16 +60,19 @@ from .workflow_definition_graph_model import (
 from .workflow_graph_presentation import (
     WORKFLOW_NODE_SHAPES,
     WorkflowEdgeGeometry,
+    WorkflowLoopDisplay,
     WorkflowNodeShape,
     centered_node_left,
     default_node_shape,
     edge_label_position,
+    loop_edge_display_endpoints,
     node_content_rect,
     node_shape_path,
     orthogonal_edge_geometry,
     readable_fit_scale,
     shape_port_point,
     switch_branch_geometry,
+    switch_parallel_branch_layout,
     switch_primary_edge_index,
     switch_two_branch_geometries,
     switch_vertex_branch_geometry,
@@ -744,10 +747,41 @@ class WorkflowDefinitionGraphWidget(QWidget):
             if nested is None:
                 return row, None
             last: QGraphicsItem | None = None
+            scope_switches = [
+                pointer
+                for pointer in nested.node_pointers
+                if pointer in node_map and node_map[pointer].operation == "switch"
+            ]
+            parallelizable = frozenset(
+                pointer
+                for pointer in nested.node_pointers
+                if pointer in node_map
+                and node_map[pointer].operation != "switch"
+                and not (
+                    mode_for(node_map[pointer]) is not None
+                    and scope_map.get(node_map[pointer].child_scope or "") is not None
+                )
+            )
+            node_centers, parallel_groups = switch_parallel_branch_layout(
+                nested.node_pointers,
+                [(edge.source, edge.target, edge.kind) for edge in model.edges],
+                scope_switches,
+                center_x=center_x,
+                parallelizable_node_ids=parallelizable,
+            )
+            group_by_start = {group[0]: group for group in parallel_groups}
+            active_group: tuple[str, ...] | None = None
+            active_group_row = row
             for pointer in nested.node_pointers:
                 node = node_map.get(pointer)
                 if node is None:
                     continue
+                if pointer in group_by_start:
+                    active_group = group_by_start[pointer]
+                    active_group_row = row
+                grouped = active_group is not None and pointer in active_group
+                placement_row = active_group_row if grouped else row
+                node_center_x = node_centers.get(pointer, center_x)
                 mode = mode_for(node)
                 child = scope_map.get(node.child_scope or "")
                 if mode is not None and child is not None:
@@ -760,8 +794,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
                         node,
                         start_id,
                         label_for(node),
-                        center_x,
-                        row * 114.0,
+                        node_center_x,
+                        placement_row * 114.0,
                         default_node_shape(node.operation, loop_mode=mode),
                         main=True,
                         expanded=expanded,
@@ -769,13 +803,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     loop_starts[node.pointer] = start
                     row += 1
                     if expanded:
-                        row, _ = add_scope(child.pointer, center_x, row)
+                        row, _ = add_scope(child.pointer, node_center_x, row)
                     end_id = f"@loop:{node.pointer}:end"
                     end_item = create_item(
                         node,
                         end_id,
                         label_for(node, ending=True),
-                        center_x,
+                        node_center_x,
                         row * 114.0,
                         default_node_shape(node.operation, loop_mode=mode, loop_end=True),
                         main=False,
@@ -789,8 +823,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
                         node,
                         node.pointer,
                         label_for(node),
-                        center_x,
-                        row * 114.0,
+                        node_center_x,
+                        placement_row * 114.0,
                         default_node_shape(node.operation, loop_mode=node.loop_mode),
                         main=True,
                     )
@@ -801,6 +835,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     node_height = last.boundingRect().height() if last is not None else 76.0
                     row_steps = max(1, int((node_height + required_gap + 113.0) // 114.0))
                     row = row - 1 + row_steps
+                if active_group is not None and pointer == active_group[-1]:
+                    row -= len(active_group) - 1
+                    active_group = None
             return row, last
 
         _row, last_outer = add_scope(scope.pointer, 0.0, 0)
@@ -974,53 +1011,32 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 split_item.setToolTip(tr("Switch branch point"))
                 self.graph_scene.addItem(split_item)
 
+        loop_displays = tuple(
+            WorkflowLoopDisplay(
+                pointer,
+                child_scope,
+                mode_for(node_map[pointer]) or "for",
+                pointer in self._expanded_loop_pointers,
+                scope_map[child_scope].node_pointers,
+            )
+            for pointer, child_scope in loop_scopes.items()
+            if pointer in loop_ends and pointer in node_map and child_scope in scope_map
+        )
         for edge_index, edge in enumerate(model.edges):
-            collapsed_loop_body = edge.kind == "loop_body" and edge.source in loop_starts
-            if (hidden(edge.source) or hidden(edge.target)) and not collapsed_loop_body:
+            source_id, target_id = loop_edge_display_endpoints(
+                edge.source, edge.target, edge.kind, loop_displays
+            )
+            if hidden(source_id) or hidden(target_id):
                 continue
-            source_id, target_id = edge.source, edge.target
             if edge_index in branch_routes:
                 geometry = branch_routes[edge_index]
             else:
                 if edge.kind in {"branch", "fallthrough"} and edge.source in switch_edges:
                     continue
                 if edge.kind == "scope_entry" and any(
-                    edge.source == f"@scope:{child}:entry" for child in expanded_scopes
+                    source_id == f"@scope:{child}:entry" for child in expanded_scopes
                 ):
                     continue
-                if edge.kind == "loop_body" and edge.source in loop_starts:
-                    child = scope_map[loop_scopes[edge.source]]
-                    source_id = f"@loop:{edge.source}:start"
-                    target_id = (
-                        child.node_pointers[0]
-                        if edge.source in self._expanded_loop_pointers and child.node_pointers
-                        else f"@loop:{edge.source}:end"
-                    )
-                else:
-                    for pointer, child_scope in loop_scopes.items():
-                        if pointer not in loop_ends:
-                            continue
-                        child_nodes = scope_map[child_scope].node_pointers
-                        if (
-                            edge.kind == "loop_repeat"
-                            and child_nodes
-                            and edge.source == child_nodes[-1]
-                            and edge.target == child_nodes[0]
-                        ):
-                            source_id = f"@loop:{pointer}:end"
-                            if mode_for(node_map[pointer]) in {"for", "while"}:
-                                target_id = f"@loop:{pointer}:start"
-                        if edge.source == f"@scope:{child_scope}:exit":
-                            source_id = f"@loop:{pointer}:end"
-                            if edge.kind == "loop_repeat" and mode_for(node_map[pointer]) in {
-                                "for",
-                                "while",
-                            }:
-                                target_id = f"@loop:{pointer}:start"
-                        if edge.target == f"@scope:{child_scope}:exit":
-                            target_id = f"@loop:{pointer}:end"
-                        if edge.target == f"@scope:{child_scope}:entry":
-                            target_id = f"@loop:{pointer}:start"
                 if source_id not in visible or target_id not in visible:
                     continue
                 geometry = self._edge_geometry(source_id, target_id, visible, edge.kind)

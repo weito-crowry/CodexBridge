@@ -40,6 +40,15 @@ class WorkflowEdgeGeometry:
     end: QPointF
 
 
+@dataclass(frozen=True, slots=True)
+class WorkflowLoopDisplay:
+    pointer: str
+    child_scope: str
+    mode: str
+    expanded: bool
+    child_node_ids: tuple[str, ...]
+
+
 def default_node_shape(
     operation: str,
     *,
@@ -68,6 +77,149 @@ def switch_primary_edge_index(edge_kinds: Sequence[str]) -> int | None:
     if not edge_kinds:
         return None
     return next((index for index, kind in enumerate(edge_kinds) if kind == "fallthrough"), 0)
+
+
+def switch_parallel_branch_layout(
+    node_ids: Sequence[str],
+    edges: Sequence[tuple[str, str, str]],
+    switch_ids: Sequence[str],
+    *,
+    center_x: float,
+    column_spacing: float = 320.0,
+    parallelizable_node_ids: frozenset[str] | None = None,
+) -> tuple[dict[str, float], tuple[tuple[str, ...], ...]]:
+    """Place direct Switch branches in columns only when the CFG has a real join.
+
+    The node tuples are presentation hints: every relationship is checked against
+    the supplied model edges, and no edge is created or removed by this helper.
+    """
+    node_order = {node_id: index for index, node_id in enumerate(node_ids)}
+    node_set = set(node_order)
+    switch_set = set(switch_ids)
+    outgoing: dict[str, list[tuple[str, str]]] = {}
+    adjacency: dict[str, list[str]] = {node_id: [] for node_id in node_ids}
+    for source, target, kind in edges:
+        if source in node_set and target in node_set:
+            outgoing.setdefault(source, []).append((target, kind))
+            if kind != "loop_repeat":
+                adjacency[source].append(target)
+
+    def reachable(start: str) -> set[str]:
+        found = {start}
+        pending = [start]
+        while pending:
+            current = pending.pop()
+            for target in adjacency[current]:
+                if target not in found:
+                    found.add(target)
+                    pending.append(target)
+        return found
+
+    centers: dict[str, float] = {}
+    groups: list[tuple[str, ...]] = []
+    assigned_targets: set[str] = set()
+    for switch_id in node_ids:
+        if switch_id not in switch_set:
+            continue
+        branch_edges = [
+            (target, kind)
+            for target, kind in outgoing.get(switch_id, ())
+            if kind in {"branch", "fallthrough"}
+        ]
+        unique_targets = tuple(dict.fromkeys(target for target, _kind in branch_edges))
+        if len(unique_targets) < 2:
+            continue
+        if parallelizable_node_ids is not None and any(
+            target not in parallelizable_node_ids for target in unique_targets
+        ):
+            continue
+
+        switch_order = node_order[switch_id]
+        target_orders = sorted(node_order[target] for target in unique_targets)
+        if (
+            target_orders[0] <= switch_order
+            or target_orders != list(range(target_orders[0], target_orders[-1] + 1))
+            or assigned_targets.intersection(unique_targets)
+        ):
+            continue
+
+        target_set = set(unique_targets)
+        reachable_by_target = {target: reachable(target) for target in unique_targets}
+        if any(
+            other in reachable_by_target[target]
+            for target in unique_targets
+            for other in target_set
+            if other != target
+        ):
+            continue
+
+        common = set.intersection(
+            *(reachable_by_target[target] - {target} for target in unique_targets)
+        )
+        last_branch_order = target_orders[-1]
+        if not any(node_order[candidate] > last_branch_order for candidate in common):
+            continue
+
+        primary_index = switch_primary_edge_index([kind for _target, kind in branch_edges])
+        if primary_index is None:
+            continue
+        primary_target = branch_edges[primary_index][0]
+        switch_center = centers.get(switch_id, center_x)
+        centers[primary_target] = switch_center
+        side_targets = [target for target in unique_targets if target != primary_target]
+        for side_index, target in enumerate(side_targets):
+            distance = column_spacing * (side_index // 2 + 1)
+            direction = 1.0 if side_index % 2 == 0 else -1.0
+            centers[target] = switch_center + direction * distance
+        groups.append(tuple(sorted(unique_targets, key=node_order.__getitem__)))
+        assigned_targets.update(unique_targets)
+
+    return centers, tuple(groups)
+
+
+def loop_edge_display_endpoints(
+    source: str,
+    target: str,
+    kind: str,
+    loops: Sequence[WorkflowLoopDisplay],
+) -> tuple[str, str]:
+    """Project real loop/scope edges onto the loop endpoint items that are shown."""
+    projected_source, projected_target = source, target
+    for loop in loops:
+        start_id = f"@loop:{loop.pointer}:start"
+        end_id = f"@loop:{loop.pointer}:end"
+        entry_id = f"@scope:{loop.child_scope}:entry"
+        exit_id = f"@scope:{loop.child_scope}:exit"
+
+        if kind == "loop_body" and source == loop.pointer:
+            projected_source = start_id
+            projected_target = (
+                loop.child_node_ids[0] if loop.expanded and loop.child_node_ids else end_id
+            )
+            continue
+
+        is_repeat_edge = kind == "loop_repeat" and (
+            source == exit_id
+            or (
+                loop.expanded
+                and loop.child_node_ids
+                and source == loop.child_node_ids[-1]
+                and target == loop.child_node_ids[0]
+            )
+        )
+        if is_repeat_edge:
+            projected_source = end_id
+            if not loop.expanded or loop.mode in {"for", "while"}:
+                projected_target = start_id
+        elif source == exit_id:
+            projected_source = end_id
+
+        if target == exit_id:
+            projected_target = end_id
+        elif target == entry_id:
+            projected_target = start_id
+
+    return projected_source, projected_target
 
 
 def node_shape_path(
