@@ -35,13 +35,14 @@ class ConsoleApplication:
         self.application = application_factory([sys.argv[0]])
         # Initialize localization before constructing the shared runtime or either view.
         # Keep this import local so importing the CLI entry point does not require Qt.
-        from ..i18n import initialize_language
+        from ..i18n import initialize_language, record_language_startup
 
-        initialize_language(appearance_settings)
+        resolved_language = initialize_language(appearance_settings)
+        self.ui_version = ui_version
+        record_language_startup(appearance_settings, resolved_language, ui_version)
         self.application.setStyle("Fusion")
         self.application.setWindowIcon(icon_factory())
         self.api_client = api_client_factory(config.base_url, self.application)
-        self.ui_version = ui_version
         self.main_window: Any | None = None
         self.runtime_controller: Any | None = None
         try:

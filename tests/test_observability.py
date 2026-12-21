@@ -128,6 +128,48 @@ def test_emit_writes_safe_jsonl_record(tmp_path) -> None:
     assert set(record) == {"timestamp", "event", "pid"}
 
 
+def test_console_language_startup_is_persisted_early_with_bounded_fields(tmp_path) -> None:
+    from codex_bridge.observability import ObservabilityLogger
+
+    log_path = tmp_path / "console-observability.jsonl"
+    observer = ObservabilityLogger(log_path)
+    observer.console_language_startup(
+        stored_language="ja-JP",
+        resolved_language="ja-JP",
+        settings_organization="CodexBridge",
+        settings_application="Console",
+        settings_format="NativeFormat",
+        settings_scope="UserScope",
+        ui_version="v2",
+        build_version="0.1.0",
+    )
+
+    record = json.loads(log_path.read_text(encoding="utf-8").strip())
+    assert record["event"] == "console.language.startup"
+    assert record["stored_language"] == "ja-JP"
+    assert record["resolved_language"] == "ja-JP"
+    assert record["settings_organization"] == "CodexBridge"
+    assert record["settings_application"] == "Console"
+    assert record["settings_format"] == "NativeFormat"
+    assert record["settings_scope"] == "UserScope"
+    assert record["ui_version"] == "v2"
+    assert record["build_version"] == "0.1.0"
+    assert isinstance(record["pid"], int)
+    assert isinstance(record["timestamp"], str)
+
+    observer.console_language_startup(
+        stored_language="private-setting-value",
+        resolved_language="ja-JP",
+        settings_organization="CodexBridge",
+        settings_application="Console",
+        settings_format="NativeFormat",
+        settings_scope="UserScope",
+        ui_version="v2",
+        build_version="0.1.0",
+    )
+    assert len(log_path.read_text(encoding="utf-8").splitlines()) == 1
+
+
 def test_workflow_ui_observability_uses_fixed_route_templates_and_request_ids(tmp_path) -> None:
     from codex_bridge.observability import ObservabilityLogger, workflow_ui_route_template
 

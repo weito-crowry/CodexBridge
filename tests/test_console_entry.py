@@ -2,13 +2,27 @@ from __future__ import annotations
 
 import builtins
 import importlib
+import json
 import signal
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from codex_bridge.console.common.ui_version import save_ui_version, strip_ui_version_arguments
+
+
+@pytest.fixture(autouse=True)
+def isolated_console_observer(tmp_path, monkeypatch):
+    from codex_bridge import observability
+    from codex_bridge.observability import ObservabilityLogger
+
+    entry = importlib.import_module("codex_bridge.console_entry")
+    observer = ObservabilityLogger(tmp_path / "console-observability.jsonl")
+    monkeypatch.setattr(observability, "_observer", observer)
+    monkeypatch.setattr(entry, "_load_console_observer", lambda: observer, raising=False)
+    return observer
 
 
 class FakeSettings:
@@ -41,6 +55,18 @@ def test_console_entry_import_does_not_import_pyside6() -> None:
     assert "PySide6" not in sys.modules
 
 
+def test_console_english_baseline_fixture_uses_tmp_ini_settings(tmp_path: Path) -> None:
+    from PySide6.QtCore import QSettings
+
+    from codex_bridge.console import main_window as main_window_module
+
+    settings = main_window_module.QSettings("CodexBridge", "Console")
+
+    assert settings.format() == QSettings.Format.IniFormat
+    assert settings.value("language") == "en"
+    assert Path(settings.fileName()).resolve().is_relative_to((tmp_path / "qsettings").resolve())
+
+
 def test_missing_console_extra_has_bounded_error(monkeypatch, capsys) -> None:
     entry = importlib.import_module("codex_bridge.console_entry")
 
@@ -59,7 +85,9 @@ def test_missing_console_extra_has_bounded_error(monkeypatch, capsys) -> None:
     assert "Traceback" not in captured.err
 
 
-def test_entrypoint_constructs_and_runs_gui_after_configuration(monkeypatch) -> None:
+def test_entrypoint_constructs_and_runs_gui_after_configuration(
+    monkeypatch, isolated_console_observer
+) -> None:
     entry = importlib.import_module("codex_bridge.console_entry")
     calls: list[object] = []
     app_instances: list[object] = []
@@ -68,7 +96,7 @@ def test_entrypoint_constructs_and_runs_gui_after_configuration(monkeypatch) -> 
     client = object()
     icon = object()
     runtime = object()
-    settings = FakeSettings({"console/ui_version": "v1"})
+    settings = FakeSettings({"console/ui_version": "v1", "language": "ja-JP"})
 
     class FakeApplication:
         def __init__(self, args) -> None:
@@ -116,6 +144,14 @@ def test_entrypoint_constructs_and_runs_gui_after_configuration(monkeypatch) -> 
         return client
 
     def create_runtime(config, api_client, *, parent) -> object:
+        startup_record = json.loads(
+            isolated_console_observer.log_path.read_text(encoding="utf-8").splitlines()[0]
+        )
+        assert startup_record["event"] == "console.language.startup"
+        assert startup_record["stored_language"] == "ja-JP"
+        assert startup_record["resolved_language"] == "ja-JP"
+        assert startup_record["ui_version"] == "v1"
+        assert startup_record["pid"] > 0
         calls.append(("runtime", config.port, api_client, parent))
         return runtime
 
