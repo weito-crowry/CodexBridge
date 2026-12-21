@@ -2,15 +2,23 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRectF, QSettings, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPalette
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QGraphicsPathItem, QGraphicsSimpleTextItem
+from PySide6.QtWidgets import (
+    QApplication,
+    QGraphicsPathItem,
+    QGraphicsScene,
+    QGraphicsSimpleTextItem,
+    QGraphicsView,
+)
 
 from codex_bridge.console.i18n import initialize_language, language, tr
 from codex_bridge.console.workflow_graph_presentation import (
+    WorkflowEdgeSelection,
     default_node_shape,
     shape_port_point,
+    workflow_edge_selection_at,
 )
 from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWidget
 
@@ -957,3 +965,321 @@ def test_execution_graph_renders_in_english_and_japanese_light_and_dark_themes(t
         settings.setValue("language", prior_language)
         initialize_language(settings, system_locale="en_US")
         app.setPalette(prior_palette)
+
+
+def _switch_snapshot(targets: tuple[str, ...] = ("one", "two", "three")) -> dict[str, Any]:
+    node_ids = {
+        target: f"/do/{index + 1}/{target}" for index, target in enumerate(dict.fromkeys(targets))
+    }
+    nodes = [
+        {
+            "node_id": "/do/0/choose",
+            "operation": "switch",
+            "parent_scope": "/do",
+            "order": 0,
+            "state": "unknown",
+            "completion_observed": False,
+            "executions": [],
+        }
+    ]
+    nodes.extend(
+        {
+            "node_id": node_id,
+            "operation": "set",
+            "parent_scope": "/do",
+            "order": index + 1,
+            "state": "unknown",
+            "completion_observed": False,
+            "executions": [],
+        }
+        for index, node_id in enumerate(node_ids.values())
+    )
+    edges = [
+        {
+            "source": "/do/0/choose",
+            "target": node_ids[target],
+            "kind": "branch",
+            "label": f"case-{index + 1}",
+        }
+        for index, target in enumerate(targets)
+    ]
+    return _snapshot(
+        nodes=nodes,
+        edges=edges,
+        counts={"nodes": len(nodes), "edges": len(edges), "executions": 0},
+    )
+
+
+def _edge_viewport_point(
+    widget: WorkflowExecutionGraphWidget,
+    item: QGraphicsPathItem,
+    *,
+    offset_px: float = 0.0,
+) -> QPoint:
+    points = item.data(6)
+    assert isinstance(points, tuple) and len(points) >= 2
+    segments = list(zip(points[:-1], points[1:], strict=True))
+    start, end = max(
+        segments,
+        key=lambda pair: (pair[1][0] - pair[0][0]) ** 2 + (pair[1][1] - pair[0][1]) ** 2,
+    )
+    first = widget.graph_view.mapFromScene(QPointF(*start))
+    second = widget.graph_view.mapFromScene(QPointF(*end))
+    dx = second.x() - first.x()
+    dy = second.y() - first.y()
+    length = max(1.0, (dx * dx + dy * dy) ** 0.5)
+    return QPoint(
+        round((first.x() + second.x()) / 2.0 - dy * offset_px / length),
+        round((first.y() + second.y()) / 2.0 + dx * offset_px / length),
+    )
+
+
+def _click_execution_edge(
+    widget: WorkflowExecutionGraphWidget,
+    item: QGraphicsPathItem,
+    *,
+    offset_px: float = 0.0,
+) -> None:
+    QTest.mouseClick(
+        widget.graph_view.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=_edge_viewport_point(widget, item, offset_px=offset_px),
+    )
+    QApplication.processEvents()
+
+
+def test_execution_edge_line_arrow_label_node_priority_and_escape() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    widget.resize(1000, 650)
+    assert widget.set_snapshot("workflow-one", _switch_snapshot())
+    widget.show()
+    QApplication.processEvents()
+    emitted: list[str] = []
+    widget.node_selected.connect(emitted.append)
+
+    edge = next(item for item in widget.edge_items if item.data(3) == "case-1")
+    identity = edge.data(8)
+    _click_execution_edge(widget, edge)
+    assert widget._selected_edge == identity
+    assert widget.selected_node_id is None
+    assert widget.node_list.currentRow() == -1
+    assert "case-1" in widget.detail_view.toPlainText()
+    assert "Not available" in widget.detail_view.toPlainText()
+    assert emitted == []
+    source = widget.node_items["/do/0/choose"]
+    target = widget.node_items["/do/1/one"]
+    other_target = widget.node_items["/do/2/two"]
+    assert source._edge_endpoint_highlight and target._edge_endpoint_highlight
+    assert not other_target._edge_endpoint_highlight
+
+    arrow = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem)
+        and item.data(0) == "edge_arrowhead"
+        and item.data(8) == identity
+    )
+    arrow_position = widget.graph_view.mapFromScene(arrow.sceneBoundingRect().center())
+    QTest.mouseClick(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=arrow_position)
+    assert widget._selected_edge == identity
+
+    label = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsSimpleTextItem) and item.data(8) == identity
+    )
+    label_position = widget.graph_view.mapFromScene(label.sceneBoundingRect().center())
+    QTest.mouseClick(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=label_position)
+    assert widget._selected_edge == identity
+    assert emitted == []
+
+    node_position = widget.graph_view.mapFromScene(source.sceneBoundingRect().center())
+    QTest.mouseClick(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=node_position)
+    assert widget.selected_node_id == "/do/0/choose"
+    assert widget._selected_edge is None
+    assert emitted == ["/do/0/choose"]
+
+    _click_execution_edge(widget, edge)
+    assert widget._selected_edge == identity
+    QTest.keyClick(widget.graph_view, Qt.Key.Key_Escape)
+    assert widget._selected_edge is None
+    assert widget.detail_view.toPlainText() == ""
+
+    assert widget.select_edge(identity)
+    blank_position = next(
+        QPoint(x, y)
+        for y in range(4, widget.graph_view.viewport().height(), 12)
+        for x in range(4, widget.graph_view.viewport().width(), 12)
+        if not widget._node_hit_at(QPoint(x, y)) and widget._edge_selection_at(QPoint(x, y)) is None
+    )
+    QTest.mouseClick(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=blank_position)
+    assert widget._selected_edge is None
+    widget.close()
+
+
+def test_execution_edge_hit_radius_is_zoom_independent_and_drag_does_not_select() -> None:
+    _app()
+    scene = QGraphicsScene()
+    scene.setSceneRect(QRectF(0.0, -100.0, 300.0, 200.0))
+    view = QGraphicsView(scene)
+    view.resize(640, 420)
+    first_identity = WorkflowEdgeSelection("a", "b", "sequence", "", 0)
+    second_identity = WorkflowEdgeSelection("z", "b", "sequence", "", 0)
+    path = QPainterPath(QPointF(0.0, 0.0))
+    path.lineTo(300.0, 0.0)
+    first = QGraphicsPathItem(path)
+    first.setData(6, ((0.0, 0.0), (300.0, 0.0)))
+    first.setData(8, first_identity)
+    scene.addItem(first)
+    second = QGraphicsPathItem(path)
+    second.setData(6, ((0.0, 0.0), (300.0, 0.0)))
+    second.setData(8, second_identity)
+    scene.addItem(second)
+    view.show()
+    QApplication.processEvents()
+    for factor in (0.55, 2.6):
+        view.resetTransform()
+        view.scale(factor, factor)
+        center = view.mapFromScene(QPointF(150.0, 0.0))
+        assert (
+            workflow_edge_selection_at(view, center + QPoint(0, 5), (first,), ()) == first_identity
+        )
+        assert workflow_edge_selection_at(view, center + QPoint(0, 7), (first,), ()) is None
+    center = view.mapFromScene(QPointF(150.0, 0.0))
+    assert workflow_edge_selection_at(view, center, (first, second), ()) == first_identity
+    label = QGraphicsSimpleTextItem("label")
+    label.setData(8, second_identity)
+    label.setPos(145.0, -6.0)
+    scene.addItem(label)
+    label_center = view.mapFromScene(label.sceneBoundingRect().center())
+    assert workflow_edge_selection_at(view, label_center, (first, second), ()) == second_identity
+    view.close()
+
+    widget = WorkflowExecutionGraphWidget()
+    widget.resize(1000, 650)
+    assert widget.set_snapshot("workflow-one", _switch_snapshot())
+    widget.show()
+    QApplication.processEvents()
+    edge = next(item for item in widget.edge_items if item.data(3) == "case-1")
+    widget._fit_initial_view()
+    _click_execution_edge(widget, edge)
+    selected = widget._selected_edge
+    start = _edge_viewport_point(widget, edge)
+    end = start + QPoint(48, 36)
+    QTest.mousePress(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=start)
+    QTest.mouseMove(widget.graph_view.viewport(), end, 80)
+    QTest.mouseRelease(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=end)
+    assert widget._selected_edge == selected
+    widget.close()
+
+
+def test_execution_switch_trunk_branches_duplicate_endpoints_and_refresh_identity() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    widget.resize(1000, 650)
+    snapshot = _switch_snapshot(("shared", "shared", "other"))
+    assert widget.set_snapshot("workflow-one", snapshot)
+    widget.show()
+    QApplication.processEvents()
+    trunk = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem) and item.data(0) == "switch_trunk"
+    )
+    _click_execution_edge(widget, trunk)
+    assert widget._selected_edge is not None and widget._selected_edge.is_trunk
+    assert "Switch branches" in widget.detail_view.toPlainText()
+    assert all(item._edge_endpoint_highlight for item in widget.node_items.values())
+
+    branch_edges = [item for item in widget.edge_items if item.data(0) == "branch"]
+    assert branch_edges[0].data(1) == branch_edges[1].data(1)
+    assert branch_edges[0].data(2) == branch_edges[1].data(2)
+    assert branch_edges[0].data(8) != branch_edges[1].data(8)
+    assert branch_edges[0].data(8).occurrence == 0
+    assert branch_edges[1].data(8).occurrence == 0
+    _click_execution_edge(widget, branch_edges[1])
+    assert widget._selected_edge == branch_edges[1].data(8)
+    assert widget.node_items["/do/1/shared"]._edge_endpoint_highlight
+    assert not widget.node_items["/do/2/other"]._edge_endpoint_highlight
+
+    refreshed = dict(snapshot)
+    refreshed["snapshot_version"] = "sha256:" + "2" * 64
+    assert widget.set_snapshot("workflow-one", refreshed)
+    assert widget._selected_edge == branch_edges[1].data(8)
+    other_run = dict(refreshed)
+    other_run["run_id"] = "run-two"
+    other_run["snapshot_version"] = "sha256:" + "3" * 64
+    assert widget.set_snapshot("workflow-one", other_run)
+    assert widget._selected_edge is None
+    widget.close()
+
+
+def test_execution_edge_selection_clears_when_loop_fold_hides_edge() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    before_id = "/do/0/before"
+    loop_id = "/do/1/loop"
+    child_scope = f"{loop_id}/do"
+    first_id = f"{child_scope}/0/first"
+    second_id = f"{child_scope}/1/second"
+    nodes = [
+        {
+            "node_id": before_id,
+            "operation": "set",
+            "parent_scope": "/do",
+            "order": 0,
+            "state": "unknown",
+            "completion_observed": False,
+            "executions": [],
+        },
+        {
+            "node_id": loop_id,
+            "operation": "for",
+            "parent_scope": "/do",
+            "order": 1,
+            "state": "unknown",
+            "completion_observed": False,
+            "child_scope": child_scope,
+            "executions": [],
+        },
+        *[
+            {
+                "node_id": node_id,
+                "operation": "set",
+                "parent_scope": child_scope,
+                "order": index,
+                "state": "unknown",
+                "completion_observed": False,
+                "executions": [],
+            }
+            for index, node_id in enumerate((first_id, second_id))
+        ],
+    ]
+    edges = [
+        {"source": before_id, "target": loop_id, "kind": "sequence"},
+        {"source": loop_id, "target": f"@scope:{child_scope}:entry", "kind": "loop_body"},
+        {"source": first_id, "target": second_id, "kind": "sequence"},
+        {"source": second_id, "target": loop_id, "kind": "loop_exit"},
+    ]
+    assert widget.set_snapshot(
+        "workflow-one",
+        _snapshot(
+            nodes=nodes,
+            edges=edges,
+            counts={"nodes": len(nodes), "edges": len(edges), "executions": 0},
+        ),
+    )
+    incoming_edge = next(item for item in widget.edge_items if item.data(1) == before_id)
+    assert incoming_edge.data(9) == (before_id, f"@loop:{loop_id}:start")
+    assert widget.select_edge(incoming_edge.data(8))
+    assert widget.node_items[before_id]._edge_endpoint_highlight
+    assert widget.node_items[loop_id]._edge_endpoint_highlight
+
+    widget._toggle_loop(loop_id)
+    child_edge = next(item for item in widget.edge_items if item.data(1) == first_id)
+    child_identity = child_edge.data(8)
+    assert widget.select_edge(child_identity)
+    widget._toggle_loop(loop_id)
+    assert widget._selected_edge is None
+    assert not any(item.data(8) == child_identity for item in widget.graph_scene.items())
