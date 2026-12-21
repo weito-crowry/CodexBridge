@@ -202,11 +202,6 @@ $defs:
         type: object
         title: TaskMetadata
         description: Holds additional information about the task.
-        properties:
-          display_name:
-            type: string
-            title: TaskDisplayName
-            description: A presentation-only name for the task node.
         additionalProperties: true
   task:
     title: Task
