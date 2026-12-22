@@ -1346,6 +1346,8 @@
   "YAML and contract": "YAML / contract",
   "Edit graph": "グラフ編集",
   "Arrange nodes": "ノードを整列",
+  "Undo layout": "レイアウトを元に戻す",
+  "Redo layout": "レイアウトをやり直す",
   "Align left": "左揃え",
   "Align horizontal center": "水平中央揃え",
   "Align right": "右揃え",

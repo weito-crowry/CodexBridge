@@ -4,9 +4,22 @@ from typing import Any, Literal
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSettings, Qt
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPalette, QWheelEvent
+from PySide6.QtGui import (
+    QColor,
+    QImage,
+    QMouseEvent,
+    QPainter,
+    QPalette,
+    QTextCursor,
+    QWheelEvent,
+)
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QGraphicsScene, QStyleOptionGraphicsItem, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QGraphicsScene,
+    QStyleOptionGraphicsItem,
+    QWidget,
+)
 
 from codex_bridge.console.appearance import theme_for_scheme
 from codex_bridge.console.workflow_definition_graph_widget import WorkflowDefinitionGraphWidget
@@ -260,6 +273,26 @@ def _make_arrangement_widget(tmp_path, settings_name: str) -> WorkflowDefinition
 def _select_layout_group(widget: WorkflowDefinitionGraphWidget, pointers: tuple[str, ...]) -> None:
     assert widget._replace_node_selection(set(pointers))
     assert widget._selected_node_pointers == set(pointers)
+
+
+def _move_layout_preview(
+    widget: WorkflowDefinitionGraphWidget, pointers: tuple[str, ...], delta: QPointF
+) -> tuple[dict[str, QPointF], dict[str, QPointF]]:
+    _select_layout_group(widget, pointers)
+    start_positions = widget._movable_selected_positions()
+    before_states = widget._capture_layout_preview_states(start_positions)
+    assert set(before_states) == set(start_positions)
+    widget._apply_layout_preview_delta(
+        start_positions,
+        pointers[0],
+        delta,
+        temporary_snap_disable=True,
+    )
+    widget._finish_layout_preview(before_states)
+    return (
+        {pointer: QPointF(state.position) for pointer, state in before_states.items()},
+        {pointer: QPointF(widget.node_items[pointer].pos()) for pointer in pointers},
+    )
 
 
 def _place_layout_nodes(
@@ -1003,6 +1036,348 @@ def test_definition_group_move_keeps_relative_positions_and_updates_edge_referen
     widget.close()
 
 
+def test_layout_history_groups_multiple_drag_moves_and_preserves_current_selection(
+    tmp_path,
+) -> None:
+    widget = _make_arrangement_widget(tmp_path, "layout-history-group-drag")
+    pointers = ("/do/0/choose", "/do/1/alpha")
+    _select_layout_group(widget, pointers)
+    before = {pointer: QPointF(widget.node_items[pointer].pos()) for pointer in pointers}
+    edge_index = next(
+        index
+        for index, edge in enumerate(widget.model.edges)
+        if edge.source == pointers[0] and edge.target == pointers[1]
+    )
+    edge = next(item for item in widget._edge_items if item.data(7) == edge_index)
+    route_before = tuple(edge.data(6))
+    view = widget.graph_view
+    start = view.mapFromScene(widget.node_items[pointers[0]].sceneBoundingRect().center())
+    positions = (start + QPoint(34, 18), start + QPoint(53, 32), start + QPoint(72, 44))
+
+    QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=start)
+    for position in positions:
+        _send_left_drag_move(view, position)
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=positions[-1])
+    _app().processEvents()
+
+    after = {pointer: QPointF(widget.node_items[pointer].pos()) for pointer in pointers}
+    route_after = tuple(edge.data(6))
+    assert after != before
+    assert route_after != route_before
+    assert len(widget._layout_undo_stack) == 1
+    assert not widget._layout_redo_stack
+    assert set(pointers).issubset(widget._layout_preview_positions)
+
+    _select_layout_group(widget, ("/do/2/beta",))
+    selected = set(widget._selected_node_pointers)
+    assert widget.undo_layout_preview()
+    assert {pointer: widget.node_items[pointer].pos() for pointer in pointers} == before
+    assert tuple(edge.data(6)) == route_before
+    assert widget._selected_node_pointers == selected
+    assert not set(pointers).intersection(widget._layout_preview_positions)
+
+    assert widget.redo_layout_preview()
+    assert {pointer: widget.node_items[pointer].pos() for pointer in pointers} == after
+    assert tuple(edge.data(6)) == route_after
+    assert set(pointers).issubset(widget._layout_preview_positions)
+    widget.close()
+
+
+def test_layout_history_discards_drag_that_returns_to_its_start_positions(tmp_path) -> None:
+    widget = _make_arrangement_widget(tmp_path, "layout-history-return-to-start")
+    pointer = "/do/0/choose"
+    _select_layout_group(widget, (pointer,))
+    item = widget.node_items[pointer]
+    before = QPointF(item.pos())
+    view = widget.graph_view
+    start = view.mapFromScene(item.sceneBoundingRect().center())
+    moved = start + QPoint(72, 44)
+
+    QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=start)
+    _send_left_drag_move(view, moved)
+    assert view._node_move_press_scene is not None
+    return_to_start = view.mapFromScene(view._node_move_press_scene)
+    _send_left_drag_move(view, return_to_start)
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=return_to_start)
+    _app().processEvents()
+
+    assert item.pos() == before
+    assert pointer not in widget._layout_preview_positions
+    assert not widget._layout_undo_stack
+    assert not widget._layout_redo_stack
+    widget.close()
+
+
+def test_layout_history_undoes_and_redoes_alignment_and_distribution(tmp_path) -> None:
+    widget = _make_arrangement_widget(tmp_path, "layout-history-alignment")
+    aligned_pointers = ("/do/0/choose", "/do/1/alpha")
+    _select_layout_group(widget, aligned_pointers)
+    before_alignment = {
+        pointer: QPointF(widget.node_items[pointer].pos()) for pointer in aligned_pointers
+    }
+
+    assert widget._apply_layout_arrangement("align_left")
+    after_alignment = {
+        pointer: QPointF(widget.node_items[pointer].pos()) for pointer in aligned_pointers
+    }
+    assert after_alignment != before_alignment
+    assert len(widget._layout_undo_stack) == 1
+    assert widget.undo_layout_preview()
+    assert {pointer: widget.node_items[pointer].pos() for pointer in aligned_pointers} == (
+        before_alignment
+    )
+    assert not set(aligned_pointers).intersection(widget._layout_preview_positions)
+    assert widget.redo_layout_preview()
+    assert {pointer: widget.node_items[pointer].pos() for pointer in aligned_pointers} == (
+        after_alignment
+    )
+
+    distribution_pointers = ("/do/1/alpha", "/do/2/beta", "/do/3/gamma")
+    _place_layout_nodes(
+        widget,
+        {
+            distribution_pointers[0]: (-300.0, 300.0),
+            distribution_pointers[1]: (20.0, 300.0),
+            distribution_pointers[2]: (500.0, 300.0),
+        },
+    )
+    for pointer in distribution_pointers:
+        widget._layout_preview_positions[pointer] = QPointF(widget.node_items[pointer].pos())
+    _select_layout_group(widget, distribution_pointers)
+    before_distribution = {
+        pointer: QPointF(widget.node_items[pointer].pos()) for pointer in distribution_pointers
+    }
+
+    assert widget._apply_layout_arrangement("distribute_horizontal")
+    after_distribution = {
+        pointer: QPointF(widget.node_items[pointer].pos()) for pointer in distribution_pointers
+    }
+    assert after_distribution != before_distribution
+    assert widget.undo_layout_preview()
+    assert {
+        pointer: widget.node_items[pointer].pos() for pointer in distribution_pointers
+    } == before_distribution
+    assert all(pointer in widget._layout_preview_positions for pointer in distribution_pointers)
+    assert widget.redo_layout_preview()
+    assert {
+        pointer: widget.node_items[pointer].pos() for pointer in distribution_pointers
+    } == after_distribution
+    widget.close()
+
+
+def test_layout_history_skips_noop_alignment_and_clears_redo_on_new_move(tmp_path) -> None:
+    widget = _make_arrangement_widget(tmp_path, "layout-history-noop-branch")
+    aligned_pointers = ("/do/0/choose", "/do/1/alpha")
+    _select_layout_group(widget, aligned_pointers)
+    positions_before = {
+        pointer: QPointF(widget.node_items[pointer].pos()) for pointer in aligned_pointers
+    }
+
+    assert not widget._apply_layout_arrangement("align_horizontal_center")
+    assert not widget._layout_undo_stack
+    assert not widget.layout_undo_button.isEnabled()
+    assert {
+        pointer: widget.node_items[pointer].pos() for pointer in aligned_pointers
+    } == positions_before
+
+    pointer = "/do/0/choose"
+    before, after = _move_layout_preview(widget, (pointer,), QPointF(20.0, 0.0))
+    assert after[pointer] != before[pointer]
+    assert widget.undo_layout_preview()
+    assert widget._layout_redo_stack
+
+    _select_layout_group(widget, aligned_pointers)
+    assert not widget._apply_layout_arrangement("align_horizontal_center")
+    assert widget._layout_redo_stack
+
+    _move_layout_preview(widget, (pointer,), QPointF(0.0, 20.0))
+    assert len(widget._layout_undo_stack) == 1
+    assert not widget._layout_redo_stack
+    assert not widget.redo_layout_preview()
+    widget.close()
+
+
+def test_layout_history_is_limited_to_the_latest_one_hundred_operations(tmp_path) -> None:
+    widget = _make_arrangement_widget(tmp_path, "layout-history-limit")
+    pointer = "/do/0/choose"
+    _select_layout_group(widget, (pointer,))
+    item = widget.node_items[pointer]
+    initial = QPointF(item.pos())
+
+    for _ in range(101):
+        start_positions = widget._movable_selected_positions()
+        before_states = widget._capture_layout_preview_states(start_positions)
+        target = {
+            pointer: QPointF(start_positions[pointer].x() + 20.0, start_positions[pointer].y())
+        }
+        assert widget._apply_layout_preview_positions(target)
+        widget._finish_layout_preview(before_states)
+
+    assert len(widget._layout_undo_stack) == 100
+    final = QPointF(item.pos())
+    for _ in range(100):
+        assert widget.undo_layout_preview()
+    assert item.pos() == QPointF(initial.x() + 20.0, initial.y())
+    assert len(widget._layout_redo_stack) == 100
+    for _ in range(100):
+        assert widget.redo_layout_preview()
+    assert item.pos() == final
+    widget.close()
+
+
+def test_layout_history_controls_are_gated_and_edit_exit_finishes_active_drag(tmp_path) -> None:
+    widget = _make_arrangement_widget(tmp_path, "layout-history-edit-gates")
+    pointer = "/do/0/choose"
+    _move_layout_preview(widget, (pointer,), QPointF(20.0, 0.0))
+    assert widget.layout_undo_button.isEnabled()
+    assert widget.layout_undo_shortcut.isEnabled()
+
+    widget.set_layout_editing_enabled(False)
+    assert widget._layout_undo_stack
+    assert not widget.layout_undo_button.isEnabled()
+    assert not widget.undo_layout_preview()
+    widget.set_layout_editing_enabled(True)
+    assert widget.layout_undo_button.isEnabled()
+
+    widget.set_read_only(True)
+    assert not widget.layout_undo_button.isEnabled()
+    assert not widget.undo_layout_preview()
+    widget.set_read_only(False)
+    assert widget.layout_undo_button.isEnabled()
+
+    widget._property_fragment_baseline = "baseline"
+    widget.property_editor.setPlainText("changed")
+    widget._update_property_controls()
+    assert widget.has_unapplied_property_fragment
+    assert not widget.layout_undo_button.isEnabled()
+    assert not widget.undo_layout_preview()
+    widget._property_fragment_baseline = widget.property_editor.toPlainText()
+    widget._update_property_controls()
+    assert widget.layout_undo_button.isEnabled()
+
+    item = widget.node_items[pointer]
+    view = widget.graph_view
+    start = view.mapFromScene(item.sceneBoundingRect().center())
+    end = start + QPoint(70, 42)
+    QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=start)
+    _send_left_drag_move(view, end)
+    assert view.node_move_gesture_active
+    assert not widget.layout_undo_button.isEnabled()
+    widget.set_layout_editing_enabled(False)
+    assert not view.node_move_gesture_active
+    assert len(widget._layout_undo_stack) == 2
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=end)
+    widget.set_layout_editing_enabled(True)
+    assert widget.layout_undo_button.isEnabled()
+    assert widget.undo_layout_preview()
+    widget.mark_source_stale()
+    assert not widget._layout_undo_stack
+    assert not widget._layout_redo_stack
+    assert not widget.layout_undo_button.isEnabled()
+    assert not widget.undo_layout_preview()
+    widget.close()
+
+
+@pytest.mark.parametrize("change", ("source", "shape", "scope"))
+def test_layout_history_is_invalidated_by_source_scope_or_shape_change(
+    tmp_path, change: str
+) -> None:
+    if change == "scope":
+        source = "\n".join(
+            (
+                "document: {dsl: 1.0.3, namespace: codexbridge, name: history, version: 1.0.0}",
+                "evaluate: {language: jq, mode: strict}",
+                "do:",
+                "  - loop:",
+                '      for: {in: "${ .items }", each: item}',
+                "      do:",
+                "        - child: {set: {value: one}}",
+                "  - after: {set: {value: done}}",
+                "",
+            )
+        )
+        pointer = "/do/1/after"
+    else:
+        source = _mixed_size_definition_source()
+        pointer = "/do/0/choose"
+    widget = WorkflowDefinitionGraphWidget(
+        navigation_settings=QSettings(
+            str(tmp_path / f"layout-history-invalidate-{change}.ini"), QSettings.Format.IniFormat
+        ),
+        presentation_mode="v2",
+    )
+    assert widget.set_source(source)
+    widget.resize(1_020, 700)
+    widget.show()
+    widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
+    _app().processEvents()
+    _move_layout_preview(widget, (pointer,), QPointF(20.0, 0.0))
+    assert widget._layout_undo_stack
+
+    if change == "source":
+        assert widget.set_source(source.replace("name: arrange", "name: arrange-updated"))
+    elif change == "shape":
+        widget.select_node(pointer)
+        index = widget.shape_preset_combo.findData("rounded_rectangle")
+        assert index >= 0
+        widget._shape_preset_changed(index)
+    else:
+        assert widget.select_node("/do/0/loop")
+        widget._open_selected_child_scope()
+        assert widget.current_scope_pointer != "/do"
+
+    assert not widget._layout_undo_stack
+    assert not widget._layout_redo_stack
+    assert not widget.layout_undo_button.isEnabled()
+    assert not widget.undo_layout_preview()
+    widget.close()
+
+
+def test_layout_history_shortcuts_are_graph_focus_scoped_and_support_both_redo_keys(
+    tmp_path,
+) -> None:
+    widget = _make_arrangement_widget(tmp_path, "layout-history-shortcuts")
+    pointer = "/do/0/choose"
+    before, after = _move_layout_preview(widget, (pointer,), QPointF(20.0, 0.0))
+    item = widget.node_items[pointer]
+
+    assert widget.select_node("/do/1/alpha")
+    property_item = next(
+        widget.property_list.item(index)
+        for index in range(widget.property_list.count())
+        if widget.property_list.item(index).data(Qt.ItemDataRole.UserRole) == ("set", "value")
+    )
+    widget.property_list.setCurrentItem(property_item)
+    property_editor = widget.property_editor
+    property_before = property_editor.toPlainText()
+    property_editor.moveCursor(QTextCursor.MoveOperation.End)
+    property_editor.insertPlainText(" ")
+    assert widget.has_unapplied_property_fragment
+    assert not widget.layout_undo_button.isEnabled()
+    property_editor.setFocus()
+    QTest.keyClick(property_editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    _app().processEvents()
+    assert property_editor.toPlainText() == property_before
+    assert not widget.has_unapplied_property_fragment
+    assert item.pos() == after[pointer]
+
+    widget.graph_view.setFocus()
+    QTest.keyClick(widget.graph_view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert item.pos() == before[pointer]
+    QTest.keyClick(widget.graph_view, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
+    assert item.pos() == after[pointer]
+    QTest.keyClick(widget.graph_view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert item.pos() == before[pointer]
+    QTest.keyClick(
+        widget.graph_view,
+        Qt.Key.Key_Z,
+        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+    )
+    assert item.pos() == after[pointer]
+    widget.close()
+
+
 @pytest.mark.parametrize(
     ("mode", "gesture"),
     (("select", "space-left"), ("hand", "left"), ("select", "middle")),
@@ -1626,6 +2001,27 @@ def test_definition_alignment_preview_updates_switch_edges_and_preserves_session
         assert set(widget._layout_preview_positions) == set(pointers)
         assert widget.model is not None and widget.model.source_yaml == source
         assert "session-only preview" in widget.status_label.text()
+
+        trunk_after = tuple(trunk.data(6))
+        split_after = split.sceneBoundingRect().center()
+        branch_after = tuple(branch.data(6))
+        arrow_after = arrow.sceneBoundingRect().center()
+        label_after = label.pos()
+        assert widget.undo_layout_preview()
+        assert tuple(trunk.data(6)) == trunk_before
+        assert split.sceneBoundingRect().center() == split_before
+        assert tuple(branch.data(6)) == branch_before
+        assert arrow.sceneBoundingRect().center() == arrow_before
+        assert label.pos() == label_before
+        assert widget._selected_node_pointers == set(pointers)
+
+        assert widget.redo_layout_preview()
+        assert tuple(trunk.data(6)) == trunk_after
+        assert split.sceneBoundingRect().center() == split_after
+        assert tuple(branch.data(6)) == branch_after
+        assert arrow.sceneBoundingRect().center() == arrow_after
+        assert label.pos() == label_after
+        assert widget._selected_node_pointers == set(pointers)
     finally:
         widget.close()
 

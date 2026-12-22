@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import yaml
@@ -10,11 +11,13 @@ from PySide6.QtGui import (
     QColor,
     QFontDatabase,
     QFontMetricsF,
+    QKeySequence,
     QMouseEvent,
     QPainter,
     QPainterPath,
     QPalette,
     QPen,
+    QShortcut,
     QTextCharFormat,
     QTextCursor,
 )
@@ -106,6 +109,19 @@ LayoutArrangement = Literal[
     "distribute_horizontal",
     "distribute_vertical",
 ]
+_LAYOUT_PREVIEW_HISTORY_LIMIT = 100
+
+
+@dataclass(frozen=True, slots=True)
+class _LayoutPreviewNodeState:
+    position: QPointF
+    has_override: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _LayoutPreviewHistoryEntry:
+    before: dict[str, _LayoutPreviewNodeState]
+    after: dict[str, _LayoutPreviewNodeState]
 
 
 def _set_plain_text_without_signal(editor: QPlainTextEdit, text: str) -> None:
@@ -139,14 +155,25 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         self._node_move_press_scene: QPointF | None = None
         self._node_move_pointer: str | None = None
         self._node_move_start_positions: dict[str, QPointF] = {}
+        self._node_move_start_preview_states: dict[str, _LayoutPreviewNodeState] = {}
         self._node_move_active = False
 
     def cancel_node_move_gesture(self) -> None:
+        owner = self._owner
+        if owner is not None and self._node_move_active and self._node_move_start_preview_states:
+            owner._finish_layout_preview(self._node_move_start_preview_states)
         self._node_move_press_position = None
         self._node_move_press_scene = None
         self._node_move_pointer = None
         self._node_move_start_positions.clear()
+        self._node_move_start_preview_states.clear()
         self._node_move_active = False
+        if owner is not None:
+            owner._sync_layout_history_controls()
+
+    @property
+    def node_move_gesture_active(self) -> bool:
+        return self._node_move_pointer is not None
 
     def fit_graph(self) -> None:
         scene = self.scene()
@@ -188,6 +215,7 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         self._node_move_press_scene = None
         self._node_move_pointer = None
         self._node_move_start_positions.clear()
+        self._node_move_start_preview_states.clear()
         self._node_move_active = False
 
         if (
@@ -218,10 +246,14 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
             positions = owner._movable_selected_positions()
             if self._node_move_pointer in positions:
                 self._node_move_start_positions = positions
+                self._node_move_start_preview_states = owner._capture_layout_preview_states(
+                    positions
+                )
             else:
                 self._node_move_press_position = None
                 self._node_move_press_scene = None
                 self._node_move_pointer = None
+            owner._sync_layout_history_controls()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if (
@@ -274,6 +306,7 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
             > QApplication.startDragDistance()
         )
         node_move_active = self._node_move_active
+        node_move_before_states = self._node_move_start_preview_states
         super().mouseReleaseEvent(event)
         if range_start is not None:
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
@@ -283,7 +316,7 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
                     selected.update(range_base)
                 owner._replace_node_selection(selected)
         elif node_move_active and owner is not None:
-            owner._finish_layout_preview()
+            owner._finish_layout_preview(node_move_before_states)
         self._range_selection_start = None
         self._range_selection_base.clear()
         self._range_selection_control = False
@@ -292,7 +325,10 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         self._node_move_press_scene = None
         self._node_move_pointer = None
         self._node_move_start_positions.clear()
+        self._node_move_start_preview_states.clear()
         self._node_move_active = False
+        if owner is not None:
+            owner._sync_layout_history_controls()
 
     def selection_bounds(self) -> QRectF | None:
         owner = self._owner
@@ -467,11 +503,17 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._switch_split_items: dict[str, QGraphicsEllipseItem] = {}
         self._layout_preview_positions: dict[str, QPointF] = {}
         self._layout_preview_changed = False
+        self._layout_undo_stack: list[_LayoutPreviewHistoryEntry] = []
+        self._layout_redo_stack: list[_LayoutPreviewHistoryEntry] = []
         self._expanded_loop_pointers: set[str] = set()
         self._shape_overrides: dict[str, WorkflowNodeShape] = {}
         self.edit_controls_panel: QWidget | None = None
         self.layout_arrangement_button: QToolButton | None = None
         self.layout_arrangement_actions: dict[LayoutArrangement, QAction] = {}
+        self.layout_undo_button: QToolButton | None = None
+        self.layout_redo_button: QToolButton | None = None
+        self.layout_undo_shortcut: QShortcut | None = None
+        self.layout_redo_shortcuts: list[QShortcut] = []
 
         root = QVBoxLayout(self)
         toolbar = QHBoxLayout()
@@ -578,6 +620,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             auto_fit_on_resize=presentation_mode == "v2",
         )
         self.graph_view._owner = self
+        self._install_layout_history_shortcuts()
         self.graph_navigation_toolbar = WorkflowGraphNavigationToolbar(
             self.graph_view,
             self,
@@ -713,7 +756,6 @@ class WorkflowDefinitionGraphWidget(QWidget):
         enabled = bool(enabled)
         if self._layout_editing_enabled and not enabled:
             self.graph_view.cancel_node_move_gesture()
-            self._finish_layout_preview()
         self._layout_editing_enabled = enabled
         snap_action = self.graph_navigation_toolbar.snap_action
         if snap_action is not None:
@@ -754,6 +796,44 @@ class WorkflowDefinitionGraphWidget(QWidget):
         button.setEnabled(False)
         toolbar.addWidget(button)
         self.layout_arrangement_button = button
+        self._add_layout_history_buttons(toolbar)
+
+    def _add_layout_history_buttons(self, toolbar: QHBoxLayout) -> None:
+        undo = QToolButton(self.edit_controls_panel)
+        undo.setObjectName("workflowDefinitionLayoutUndoButton")
+        undo.setText(tr("Undo layout"))
+        undo.setAccessibleName(tr("Undo layout"))
+        undo.setToolTip(tr("Undo layout"))
+        undo.setEnabled(False)
+        undo.clicked.connect(lambda _checked=False: self.undo_layout_preview())
+        toolbar.addWidget(undo)
+        self.layout_undo_button = undo
+
+        redo = QToolButton(self.edit_controls_panel)
+        redo.setObjectName("workflowDefinitionLayoutRedoButton")
+        redo.setText(tr("Redo layout"))
+        redo.setAccessibleName(tr("Redo layout"))
+        redo.setToolTip(tr("Redo layout"))
+        redo.setEnabled(False)
+        redo.clicked.connect(lambda _checked=False: self.redo_layout_preview())
+        toolbar.addWidget(redo)
+        self.layout_redo_button = redo
+
+    def _install_layout_history_shortcuts(self) -> None:
+        undo = QShortcut(QKeySequence("Ctrl+Z"), self.graph_view)
+        undo.setObjectName("workflowDefinitionLayoutUndoShortcut")
+        undo.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        undo.activated.connect(self.undo_layout_preview)
+        undo.setEnabled(False)
+        self.layout_undo_shortcut = undo
+
+        for sequence in ("Ctrl+Y", "Ctrl+Shift+Z"):
+            redo = QShortcut(QKeySequence(sequence), self.graph_view)
+            redo.setObjectName(f"workflowDefinitionLayoutRedoShortcut{sequence[-1]}")
+            redo.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            redo.activated.connect(self.redo_layout_preview)
+            redo.setEnabled(False)
+            self.layout_redo_shortcuts.append(redo)
 
     def _layout_preview_editable(self) -> bool:
         model = self.model
@@ -765,6 +845,125 @@ class WorkflowDefinitionGraphWidget(QWidget):
             and model is not None
             and model.error is None
         )
+
+    def _capture_layout_preview_states(
+        self, positions: dict[str, QPointF]
+    ) -> dict[str, _LayoutPreviewNodeState]:
+        states: dict[str, _LayoutPreviewNodeState] = {}
+        for pointer in positions:
+            item = self._movable_node_item(pointer)
+            if item is None:
+                return {}
+            states[pointer] = _LayoutPreviewNodeState(
+                QPointF(item.pos()), pointer in self._layout_preview_positions
+            )
+        return states
+
+    def _record_layout_preview_history(
+        self,
+        before: dict[str, _LayoutPreviewNodeState],
+        after: dict[str, _LayoutPreviewNodeState],
+    ) -> bool:
+        if not before or set(before) != set(after):
+            return False
+        if all(before[pointer].position == after[pointer].position for pointer in before):
+            for pointer, state in before.items():
+                if state.has_override:
+                    self._layout_preview_positions[pointer] = QPointF(state.position)
+                else:
+                    self._layout_preview_positions.pop(pointer, None)
+            return False
+
+        self._layout_undo_stack.append(_LayoutPreviewHistoryEntry(dict(before), dict(after)))
+        if len(self._layout_undo_stack) > _LAYOUT_PREVIEW_HISTORY_LIMIT:
+            del self._layout_undo_stack[
+                : len(self._layout_undo_stack) - _LAYOUT_PREVIEW_HISTORY_LIMIT
+            ]
+        self._layout_redo_stack.clear()
+        return True
+
+    def _invalidate_layout_history(self) -> None:
+        self._layout_undo_stack.clear()
+        self._layout_redo_stack.clear()
+        self._sync_layout_history_controls()
+
+    def _sync_layout_history_controls(self) -> None:
+        can_edit = self._layout_preview_editable() and not self.graph_view.node_move_gesture_active
+        can_undo = can_edit and bool(self._layout_undo_stack)
+        can_redo = can_edit and bool(self._layout_redo_stack)
+        if self.layout_undo_button is not None:
+            self.layout_undo_button.setEnabled(can_undo)
+        if self.layout_redo_button is not None:
+            self.layout_redo_button.setEnabled(can_redo)
+        if self.layout_undo_shortcut is not None:
+            self.layout_undo_shortcut.setEnabled(can_undo)
+        for shortcut in self.layout_redo_shortcuts:
+            shortcut.setEnabled(can_redo)
+
+    def _apply_layout_history_states(self, states: dict[str, _LayoutPreviewNodeState]) -> bool:
+        if (
+            not self._layout_preview_editable()
+            or self.graph_view.node_move_gesture_active
+            or not states
+        ):
+            return False
+        items: dict[str, _DefinitionGraphNodeItem] = {}
+        for pointer in states:
+            item = self._movable_node_item(pointer)
+            if item is None:
+                self._invalidate_layout_history()
+                return False
+            items[pointer] = item
+        if all(
+            items[pointer].pos() == state.position
+            and (pointer in self._layout_preview_positions) == state.has_override
+            for pointer, state in states.items()
+        ):
+            self._invalidate_layout_history()
+            return False
+
+        for pointer, state in states.items():
+            items[pointer].setPos(QPointF(state.position))
+            if state.has_override:
+                self._layout_preview_positions[pointer] = QPointF(state.position)
+            else:
+                self._layout_preview_positions.pop(pointer, None)
+        self._refresh_layout_preview_geometry()
+        self.status_label.setText(
+            tr("Node movement is a session-only preview; layout changes are not saved.")
+        )
+        self._sync_layout_arrangement_controls()
+        return True
+
+    def undo_layout_preview(self) -> bool:
+        if (
+            not self._layout_preview_editable()
+            or self.graph_view.node_move_gesture_active
+            or not self._layout_undo_stack
+        ):
+            return False
+        entry = self._layout_undo_stack[-1]
+        if not self._apply_layout_history_states(entry.before):
+            return False
+        self._layout_undo_stack.pop()
+        self._layout_redo_stack.append(entry)
+        self._sync_layout_history_controls()
+        return True
+
+    def redo_layout_preview(self) -> bool:
+        if (
+            not self._layout_preview_editable()
+            or self.graph_view.node_move_gesture_active
+            or not self._layout_redo_stack
+        ):
+            return False
+        entry = self._layout_redo_stack[-1]
+        if not self._apply_layout_history_states(entry.after):
+            return False
+        self._layout_redo_stack.pop()
+        self._layout_undo_stack.append(entry)
+        self._sync_layout_history_controls()
+        return True
 
     def _selected_movable_layout_positions(self) -> dict[str, QPointF]:
         selected_items = self.graph_scene.selectedItems()
@@ -865,6 +1064,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         return result
 
     def _sync_layout_arrangement_controls(self) -> None:
+        self._sync_layout_history_controls()
         button = self.layout_arrangement_button
         if button is None:
             return
@@ -894,9 +1094,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.status_label.setText(tr("Nodes cannot be evenly spaced without overlap"))
             self._sync_layout_arrangement_controls()
             return False
+        before_states = self._capture_layout_preview_states(start_positions)
+        if set(before_states) != set(start_positions):
+            return False
         if not self._apply_layout_preview_positions(target_positions):
             return False
-        self._finish_layout_preview()
+        self._finish_layout_preview(before_states)
         self._sync_layout_arrangement_controls()
         return True
 
@@ -916,6 +1119,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if self._terminal_message_dirty:
             self.status_label.setText(tr("Apply or discard the terminal message first"))
             return False
+        self.graph_view.cancel_node_move_gesture()
+        self._invalidate_layout_history()
         self._layout_preview_positions.clear()
         self._layout_preview_changed = False
         prior_scope = self.current_scope_pointer
@@ -951,7 +1156,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def mark_source_stale(self) -> None:
         self._stale = True
         self.graph_view.cancel_node_move_gesture()
-        self._finish_layout_preview()
+        self._invalidate_layout_history()
         self._sync_layout_editing_controls()
         self.status_label.setText(tr("Draft changed · refresh the graph view"))
         self.open_child_scope_button.setEnabled(False)
@@ -961,7 +1166,6 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._read_only = read_only
         if read_only:
             self.graph_view.cancel_node_move_gesture()
-            self._finish_layout_preview()
         self._sync_layout_editing_controls()
         self._update_property_controls()
 
@@ -971,6 +1175,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             snap_action.setEnabled(
                 self._layout_editing_enabled and not self._read_only and not self._stale
             )
+        self._sync_layout_history_controls()
 
     def select_node(self, pointer: str) -> bool:
         if self.has_unapplied_property_fragment and pointer != self._selected_pointer:
@@ -1165,12 +1370,27 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._sync_layout_arrangement_controls()
         return True
 
-    def _finish_layout_preview(self) -> None:
-        if self._layout_preview_changed:
+    def _finish_layout_preview(
+        self, before_states: dict[str, _LayoutPreviewNodeState] | None = None
+    ) -> None:
+        has_preview_change = self._layout_preview_changed
+        if before_states is not None and has_preview_change:
+            after_states = self._capture_layout_preview_states(
+                {pointer: state.position for pointer, state in before_states.items()}
+            )
+            if set(before_states) == set(after_states):
+                has_preview_change = self._record_layout_preview_history(
+                    before_states, after_states
+                )
+            else:
+                self._invalidate_layout_history()
+                has_preview_change = False
+        if has_preview_change:
             self.status_label.setText(
                 tr("Node movement is a session-only preview; layout changes are not saved.")
             )
-            self._layout_preview_changed = False
+        self._layout_preview_changed = False
+        self._sync_layout_history_controls()
 
     def _node_hit_at(self, position: QPoint) -> bool:
         point = self.graph_view.mapToScene(position)
@@ -1364,6 +1584,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         preserve_view: bool = False,
         selected_pointer: str | None = None,
     ) -> None:
+        self.graph_view.cancel_node_move_gesture()
+        self._invalidate_layout_history()
         selected_edge = self._selected_edge
         transform = self.graph_view.transform()
         horizontal = self.graph_view.horizontalScrollBar().value()
