@@ -124,6 +124,13 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         self._node_move_start_positions: dict[str, QPointF] = {}
         self._node_move_active = False
 
+    def cancel_node_move_gesture(self) -> None:
+        self._node_move_press_position = None
+        self._node_move_press_scene = None
+        self._node_move_pointer = None
+        self._node_move_start_positions.clear()
+        self._node_move_active = False
+
     def fit_graph(self) -> None:
         scene = self.scene()
         if scene is None:
@@ -173,7 +180,9 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
             and not self._space_pressed
         ):
             control = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
-            pointer = owner._movable_node_pointer_at(position)
+            pointer = (
+                owner._movable_node_pointer_at(position) if owner.layout_editing_enabled else None
+            )
             if pointer is not None:
                 self._node_move_press_position = position
                 self._node_move_press_scene = self.mapToScene(position)
@@ -205,6 +214,8 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
             and self._node_move_start_positions
             and event.buttons() & Qt.MouseButton.LeftButton
             and self.navigation_mode == "select"
+            and self._owner is not None
+            and self._owner.layout_editing_enabled
         ):
             position = event.position().toPoint()
             if (
@@ -340,11 +351,15 @@ class _DefinitionGraphNodeItem(QGraphicsObject):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setBrush(QBrush(QColor("#edf4fb")))
         outline = (
-            QApplication.palette().color(QPalette.ColorRole.Highlight)
-            if self._edge_endpoint_highlight and not self.isSelected()
-            else (QColor("#356e9a") if self.isSelected() else QColor("#3f6484"))
+            QApplication.palette().color(QPalette.ColorRole.LinkVisited)
+            if self.isSelected()
+            else (
+                QApplication.palette().color(QPalette.ColorRole.Highlight)
+                if self._edge_endpoint_highlight
+                else QColor("#3f6484")
+            )
         )
-        painter.setPen(QPen(outline, 2.0 if self.isSelected() else 1.4))
+        painter.setPen(QPen(outline, 4.0 if self.isSelected() else 1.4))
         painter.drawPath(self.shape())
 
     def set_edge_endpoint_highlight(self, enabled: bool) -> None:
@@ -413,6 +428,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.current_scope_pointer = "/do"
         self._read_only = True
         self._stale = False
+        self._layout_editing_enabled = False
         self._selected_pointer: str | None = None
         self._selected_display_id: str | None = None
         self._selected_node_pointers: set[str] = set()
@@ -547,6 +563,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self,
             settings=navigation_settings,
         )
+        if self.graph_navigation_toolbar.snap_action is not None:
+            self.graph_navigation_toolbar.snap_action.setEnabled(False)
         graph_controls_row.addWidget(self.graph_navigation_toolbar)
         if presentation_mode == "v2":
             self.graph_view.setMinimumSize(180, 40)
@@ -656,11 +674,30 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.node_details_toggle_button.setChecked(False)
         self.set_node_details_expanded(False)
         if self.edit_controls_panel is not None:
-            self.edit_controls_panel.setVisible(not enabled)
+            if enabled:
+                self.set_edit_controls_expanded(False)
+            else:
+                self.set_layout_editing_enabled(False)
+                self.edit_controls_panel.setVisible(True)
 
     def set_edit_controls_expanded(self, expanded: bool) -> None:
+        self.set_layout_editing_enabled(expanded)
         if self.edit_controls_panel is not None:
             self.edit_controls_panel.setVisible(expanded)
+
+    @property
+    def layout_editing_enabled(self) -> bool:
+        return self._layout_editing_enabled
+
+    def set_layout_editing_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self._layout_editing_enabled and not enabled:
+            self.graph_view.cancel_node_move_gesture()
+            self._finish_layout_preview()
+        self._layout_editing_enabled = enabled
+        snap_action = self.graph_navigation_toolbar.snap_action
+        if snap_action is not None:
+            snap_action.setEnabled(enabled and not self._read_only and not self._stale)
 
     def set_node_details_expanded(self, expanded: bool) -> None:
         self.properties_panel.setVisible(expanded)
@@ -683,6 +720,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         prior_scope = self.current_scope_pointer
         self.model = parse_workflow_definition_graph(source_yaml)
         self._stale = False
+        self._sync_layout_editing_controls()
         if self.model.error is not None:
             self.current_scope_pointer = "/do"
             if self.model.error == "empty_source":
@@ -711,13 +749,27 @@ class WorkflowDefinitionGraphWidget(QWidget):
 
     def mark_source_stale(self) -> None:
         self._stale = True
+        self.graph_view.cancel_node_move_gesture()
+        self._finish_layout_preview()
+        self._sync_layout_editing_controls()
         self.status_label.setText(tr("Draft changed · refresh the graph view"))
         self.open_child_scope_button.setEnabled(False)
         self._update_property_controls()
 
     def set_read_only(self, read_only: bool) -> None:
         self._read_only = read_only
+        if read_only:
+            self.graph_view.cancel_node_move_gesture()
+            self._finish_layout_preview()
+        self._sync_layout_editing_controls()
         self._update_property_controls()
+
+    def _sync_layout_editing_controls(self) -> None:
+        snap_action = self.graph_navigation_toolbar.snap_action
+        if snap_action is not None:
+            snap_action.setEnabled(
+                self._layout_editing_enabled and not self._read_only and not self._stale
+            )
 
     def select_node(self, pointer: str) -> bool:
         if self.has_unapplied_property_fragment and pointer != self._selected_pointer:
@@ -872,7 +924,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         temporary_snap_disable: bool,
     ) -> None:
         if (
-            self._read_only
+            not self._layout_editing_enabled
+            or self._read_only
             or self._stale
             or self.has_unapplied_property_fragment
             or anchor_pointer not in start_positions
@@ -880,10 +933,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
             return
         if self.graph_view.snap_enabled and not temporary_snap_disable:
             spacing = self.graph_view.grid_spacing
-            delta = QPointF(
-                snap_workflow_graph_coordinate(delta.x(), spacing),
-                snap_workflow_graph_coordinate(delta.y(), spacing),
+            anchor_position = start_positions[anchor_pointer]
+            target_position = QPointF(
+                snap_workflow_graph_coordinate(anchor_position.x() + delta.x(), spacing),
+                snap_workflow_graph_coordinate(anchor_position.y() + delta.y(), spacing),
             )
+            delta = target_position - anchor_position
         for pointer, start_position in start_positions.items():
             item = self._movable_node_item(pointer)
             if item is None:

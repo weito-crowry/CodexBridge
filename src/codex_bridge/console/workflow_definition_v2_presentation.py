@@ -134,6 +134,9 @@ class WorkflowDefinitionV2Presentation:
 
     def set_graph_edit_controls_expanded(self, expanded: bool) -> None:
         self._editor.graph_widget.set_edit_controls_expanded(expanded)
+        self.graph_edit_toggle_button.setText(
+            tr("Hide graph editing controls") if expanded else tr("Edit graph")
+        )
         label = tr("Hide graph editing controls") if expanded else tr("Show graph editing controls")
         self.graph_edit_toggle_button.setAccessibleName(label)
         self.graph_edit_toggle_button.setToolTip(label)
