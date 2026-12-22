@@ -39,6 +39,10 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import tr
+from .workflow_edge_diagnostics import (
+    record_workflow_edge_diagnostics,
+    schedule_post_event_loop_edge_diagnostics,
+)
 from .workflow_graph_presentation import (
     WorkflowEdgeGeometry,
     WorkflowEdgeSelection,
@@ -696,6 +700,14 @@ class _WorkflowGraphView(QGraphicsView):
         if 0.25 <= target_scale <= 3.5:
             self.scale(factor, factor)
             self._user_adjusted_zoom = True
+            owner = self._owner
+            if owner is not None:
+                record_workflow_edge_diagnostics(
+                    self,
+                    graph="execution",
+                    event="zoom",
+                    target=owner._selected_edge,
+                )
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -970,6 +982,33 @@ class WorkflowExecutionGraphWidget(QWidget):
         return workflow_edge_selection_at(self.graph_view, position, self._edge_items, trunks)
 
     def select_edge(self, selection: WorkflowEdgeSelection | None) -> bool:
+        target = selection if selection is not None else self._selected_edge
+        if target is not None:
+            record_workflow_edge_diagnostics(
+                self.graph_view,
+                graph="execution",
+                event="selection.before",
+                target=target,
+                include_all_edge_paths=True,
+            )
+        result = self._select_edge_impl(selection)
+        if target is not None:
+            record_workflow_edge_diagnostics(
+                self.graph_view,
+                graph="execution",
+                event="selection.after",
+                target=target,
+                include_all_edge_paths=True,
+            )
+            if result:
+                schedule_post_event_loop_edge_diagnostics(
+                    self.graph_view,
+                    graph="execution",
+                    target=target,
+                )
+        return result
+
+    def _select_edge_impl(self, selection: WorkflowEdgeSelection | None) -> bool:
         if selection is None:
             if self._selected_edge is None:
                 return False
@@ -1114,7 +1153,15 @@ class WorkflowExecutionGraphWidget(QWidget):
             return True
 
         different_run = self._workflow_id != next_workflow or self._run_id != next_run
+        previous_edge = self._selected_edge
         if different_run:
+            if previous_edge is not None:
+                record_workflow_edge_diagnostics(
+                    self.graph_view,
+                    graph="execution",
+                    event="run_change.before",
+                    target=previous_edge,
+                )
             self._reset_events()
             self._selected_node_id = None
             self._selected_edge = None
@@ -1161,6 +1208,13 @@ class WorkflowExecutionGraphWidget(QWidget):
         if self._selected_edge is not None:
             self._render_edge_selection()
         self._update_metadata()
+        if different_run and previous_edge is not None:
+            record_workflow_edge_diagnostics(
+                self.graph_view,
+                graph="execution",
+                event="run_change.after",
+                target=previous_edge,
+            )
         return True
 
     @staticmethod
@@ -1211,6 +1265,29 @@ class WorkflowExecutionGraphWidget(QWidget):
         )
 
     def _rebuild_graph(
+        self,
+        snapshot: Mapping[str, Any],
+        *,
+        preserve_view: bool = False,
+    ) -> None:
+        selected_edge = self._selected_edge
+        record_workflow_edge_diagnostics(
+            self.graph_view,
+            graph="execution",
+            event="rebuild.before",
+            target=selected_edge,
+        )
+        try:
+            self._rebuild_graph_impl(snapshot, preserve_view=preserve_view)
+        finally:
+            record_workflow_edge_diagnostics(
+                self.graph_view,
+                graph="execution",
+                event="rebuild.after",
+                target=selected_edge,
+            )
+
+    def _rebuild_graph_impl(
         self,
         snapshot: Mapping[str, Any],
         *,
@@ -1952,9 +2029,29 @@ class WorkflowExecutionGraphWidget(QWidget):
     def select_node(self, node_id: str | None) -> None:
         if node_id is not None and node_id not in self._node_records:
             return
-        if self._selected_edge is not None:
+        previous_edge = self._selected_edge
+        if previous_edge is not None:
+            record_workflow_edge_diagnostics(
+                self.graph_view,
+                graph="execution",
+                event="selection.before",
+                target=previous_edge,
+                include_all_edge_paths=True,
+            )
             self._selected_edge = None
             self._apply_edge_selection()
+            record_workflow_edge_diagnostics(
+                self.graph_view,
+                graph="execution",
+                event="selection.after",
+                target=previous_edge,
+                include_all_edge_paths=True,
+            )
+            schedule_post_event_loop_edge_diagnostics(
+                self.graph_view,
+                graph="execution",
+                target=previous_edge,
+            )
         if node_id is not None and node_id not in self._node_items and self._snapshot is not None:
             parent_scope = cast(str, self._node_records[node_id]["parent_scope"])
             newly_expanded = {

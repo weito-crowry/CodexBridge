@@ -61,6 +61,10 @@ from .workflow_definition_graph_model import (
     WorkflowGraphProperty,
     parse_workflow_definition_graph,
 )
+from .workflow_edge_diagnostics import (
+    record_workflow_edge_diagnostics,
+    schedule_post_event_loop_edge_diagnostics,
+)
 from .workflow_graph_presentation import (
     WORKFLOW_NODE_SHAPES,
     WorkflowEdgeGeometry,
@@ -133,6 +137,14 @@ class _DefinitionGraphView(QGraphicsView):
         factor = target / self._zoom
         self._zoom = target
         self.scale(factor, factor)
+        owner = self._owner
+        if owner is not None:
+            record_workflow_edge_diagnostics(
+                self,
+                graph="definition",
+                event="zoom",
+                target=owner._selected_edge,
+            )
 
     def fit_graph(self) -> None:
         rect = self.scene().itemsBoundingRect().adjusted(-35, -35, 35, 35)
@@ -597,6 +609,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if self._terminal_message_dirty:
             self.status_label.setText(tr("Apply or discard the terminal message first"))
             return False
+        prior_edge = self._selected_edge
+        record_workflow_edge_diagnostics(
+            self.graph_view,
+            graph="definition",
+            event="set_source.before",
+            target=prior_edge,
+        )
         prior_scope = self.current_scope_pointer
         self.model = parse_workflow_definition_graph(source_yaml)
         self._stale = False
@@ -623,6 +642,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_property_row = -1
         self._selected_case_index = None
         self._rebuild()
+        record_workflow_edge_diagnostics(
+            self.graph_view,
+            graph="definition",
+            event="set_source.after",
+            target=prior_edge,
+        )
         return True
 
     def mark_source_stale(self) -> None:
@@ -688,6 +713,30 @@ class WorkflowDefinitionGraphWidget(QWidget):
         return workflow_edge_selection_at(self.graph_view, position, edges, trunks)
 
     def select_edge(self, selection: WorkflowEdgeSelection) -> bool:
+        record_workflow_edge_diagnostics(
+            self.graph_view,
+            graph="definition",
+            event="selection.before",
+            target=selection,
+            include_all_edge_paths=True,
+        )
+        result = self._select_edge_impl(selection)
+        record_workflow_edge_diagnostics(
+            self.graph_view,
+            graph="definition",
+            event="selection.after",
+            target=selection,
+            include_all_edge_paths=True,
+        )
+        if result:
+            schedule_post_event_loop_edge_diagnostics(
+                self.graph_view,
+                graph="definition",
+                target=selection,
+            )
+        return result
+
+    def _select_edge_impl(self, selection: WorkflowEdgeSelection) -> bool:
         if self.has_unapplied_property_fragment:
             self.status_label.setText(tr("Apply or discard the property fragment first"))
             return False
@@ -725,8 +774,28 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def clear_edge_selection(self) -> None:
         if self._selected_edge is None:
             return
+        selection = self._selected_edge
+        record_workflow_edge_diagnostics(
+            self.graph_view,
+            graph="definition",
+            event="selection.before",
+            target=selection,
+            include_all_edge_paths=True,
+        )
         self._selected_edge = None
         self._apply_edge_selection()
+        record_workflow_edge_diagnostics(
+            self.graph_view,
+            graph="definition",
+            event="selection.after",
+            target=selection,
+            include_all_edge_paths=True,
+        )
+        schedule_post_event_loop_edge_diagnostics(
+            self.graph_view,
+            graph="definition",
+            target=selection,
+        )
         self._selection_changed()
 
     def _apply_edge_selection(self) -> None:
@@ -848,6 +917,32 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.property_editor.setReadOnly(True)
 
     def _rebuild(
+        self,
+        *,
+        preserve_view: bool = False,
+        selected_pointer: str | None = None,
+    ) -> None:
+        selected_edge = self._selected_edge
+        record_workflow_edge_diagnostics(
+            self.graph_view,
+            graph="definition",
+            event="rebuild.before",
+            target=selected_edge,
+        )
+        try:
+            self._rebuild_impl(
+                preserve_view=preserve_view,
+                selected_pointer=selected_pointer,
+            )
+        finally:
+            record_workflow_edge_diagnostics(
+                self.graph_view,
+                graph="definition",
+                event="rebuild.after",
+                target=selected_edge,
+            )
+
+    def _rebuild_impl(
         self,
         *,
         preserve_view: bool = False,
@@ -1539,8 +1634,28 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if not isinstance(selected, str):
             selected = display_id
         if self._selected_edge is not None:
+            selection = self._selected_edge
+            record_workflow_edge_diagnostics(
+                self.graph_view,
+                graph="definition",
+                event="selection.before",
+                target=selection,
+                include_all_edge_paths=True,
+            )
             self._selected_edge = None
             self._apply_edge_selection()
+            record_workflow_edge_diagnostics(
+                self.graph_view,
+                graph="definition",
+                event="selection.after",
+                target=selection,
+                include_all_edge_paths=True,
+            )
+            schedule_post_event_loop_edge_diagnostics(
+                self.graph_view,
+                graph="definition",
+                target=selection,
+            )
         property_fragment_dirty = self.has_unapplied_property_fragment
         terminal_message_dirty = self._terminal_message_dirty
         if (property_fragment_dirty or terminal_message_dirty) and (
