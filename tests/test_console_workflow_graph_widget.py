@@ -1189,6 +1189,9 @@ def test_execution_switch_trunk_branches_duplicate_endpoints_and_refresh_identit
     )
     _click_execution_edge(widget, trunk)
     assert widget._selected_edge is not None and widget._selected_edge.is_trunk
+    assert widget.graph_navigation_toolbar.fit_selection_button.isEnabled()
+    trunk_bounds = widget.graph_view.selection_bounds()
+    assert trunk_bounds is not None and trunk_bounds.contains(trunk.sceneBoundingRect())
     assert "Switch branches" in widget.detail_view.toPlainText()
     assert all(item._edge_endpoint_highlight for item in widget.node_items.values())
 

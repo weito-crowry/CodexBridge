@@ -2,7 +2,14 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QSplitter, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QLabel,
+    QPushButton,
+    QSplitter,
+    QWidget,
+)
 
 from codex_bridge.console.appearance import theme_for_scheme
 from codex_bridge.console.history_data import TimelineEntry
@@ -222,10 +229,18 @@ def test_definition_graph_resize_fit_is_v2_opt_in_and_preserves_manual_pan_zoom(
     _process_layout(application)
     assert v2.set_source(source)
     _process_layout(application)
-    initial_transform = v2.graph_view.transform()
+    fitted_graph_top = v2.graph_scene.itemsBoundingRect().adjusted(-35, -35, 35, 35).top()
+    initial_visible_top = (
+        v2.graph_view.mapToScene(v2.graph_view.viewport().rect()).boundingRect().top()
+    )
     v2.resize(1_000, 700)
     _process_layout(application)
-    assert v2.graph_view.transform() != initial_transform
+    resized_visible_top = (
+        v2.graph_view.mapToScene(v2.graph_view.viewport().rect()).boundingRect().top()
+    )
+    assert initial_visible_top > fitted_graph_top + 40
+    assert resized_visible_top < initial_visible_top - 40
+    assert abs(resized_visible_top - fitted_graph_top) < 20
 
     view = v2.graph_view
     view.zoom_by(1.5)
@@ -238,11 +253,14 @@ def test_definition_graph_resize_fit_is_v2_opt_in_and_preserves_manual_pan_zoom(
     _process_layout(application)
     after_pan = view.mapToScene(view.viewport().rect().center())
     assert after_pan != before_pan
-    assert view.horizontalScrollBar().value() > 0 or view.verticalScrollBar().value() > 0
+    assert view._user_adjusted_view
+    pan_center = after_pan
     v2.resize(1_100, 760)
     _process_layout(application)
     assert view.transform() == manual_transform
-    assert view.horizontalScrollBar().value() > 0 or view.verticalScrollBar().value() > 0
+    resized_center = view.mapToScene(view.viewport().rect().center())
+    assert abs(resized_center.x() - pan_center.x()) < 120
+    assert abs(resized_center.y() - pan_center.y()) < 120
     v2.close()
 
 
@@ -375,7 +393,7 @@ def test_workflow_execution_evidence_layout_defaults_to_v1_presentation() -> Non
     v2.close()
 
 
-def test_v2_definition_graph_fits_small_main_window_without_clipping() -> None:
+def test_v2_definition_graph_stays_in_small_main_window_and_scrolls_when_needed() -> None:
     from tests.test_console_composer_v2_layout import _close_fake_v2_window
     from tests.test_console_v2_main_window import (
         FakeSettings,
@@ -407,10 +425,14 @@ def test_v2_definition_graph_fits_small_main_window_without_clipping() -> None:
 
         graph_view = editor.graph_widget.graph_view
         assert graph_view.height() <= graph_view.parentWidget().height()
-        visible_graph = graph_view.mapFromScene(
-            editor.graph_widget.graph_scene.itemsBoundingRect()
-        ).boundingRect()
-        assert graph_view.viewport().rect().adjusted(-2, -2, 2, 2).contains(visible_graph)
+        graph_bounds = editor.graph_widget.graph_scene.itemsBoundingRect()
+        viewport = graph_view.viewport().rect()
+        if graph_bounds.height() * graph_view._minimum_zoom > viewport.height():
+            scroll_bar = graph_view.verticalScrollBar()
+            assert scroll_bar.maximum() > scroll_bar.minimum()
+        else:
+            visible_graph = graph_view.mapFromScene(graph_bounds).boundingRect()
+            assert viewport.adjusted(-2, -2, 2, 2).contains(visible_graph)
     finally:
         _close_fake_v2_window(window, runtime, application)
 

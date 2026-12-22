@@ -5,19 +5,16 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any, cast
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFontMetricsF,
-    QKeyEvent,
-    QMouseEvent,
     QPainter,
     QPainterPath,
     QPalette,
     QPen,
     QShowEvent,
-    QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -28,7 +25,6 @@ from PySide6.QtWidgets import (
     QGraphicsScene,
     QGraphicsSceneMouseEvent,
     QGraphicsSimpleTextItem,
-    QGraphicsView,
     QLabel,
     QListWidget,
     QListWidgetItem,
@@ -39,6 +35,11 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import tr
+from .workflow_graph_navigation import (
+    WorkflowGraphNavigationToolbar,
+    WorkflowGraphNavigationView,
+    union_workflow_graph_item_bounds,
+)
 from .workflow_graph_presentation import (
     WorkflowEdgeGeometry,
     WorkflowEdgeSelection,
@@ -681,74 +682,68 @@ class _WorkflowNodeItem(QGraphicsObject):
         super().mousePressEvent(event)
 
 
-class _WorkflowGraphView(QGraphicsView):
-    def __init__(self, scene: QGraphicsScene, parent: QWidget | None = None) -> None:
-        super().__init__(scene, parent)
-        self._user_adjusted_zoom = False
+class _WorkflowGraphView(WorkflowGraphNavigationView):
+    def __init__(
+        self,
+        scene: QGraphicsScene,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(scene, parent, minimum_zoom=0.25, maximum_zoom=3.5)
         self._owner: WorkflowExecutionGraphWidget | None = None
-        self._left_press_position: QPoint | None = None
-        self._left_dragged = False
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-    def zoom_by(self, factor: float) -> None:
-        current_scale = self.transform().m11()
-        target_scale = current_scale * factor
-        if 0.25 <= target_scale <= 3.5:
-            self.scale(factor, factor)
-            self._user_adjusted_zoom = True
-
-    def wheelEvent(self, event: QWheelEvent) -> None:
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
-            self.zoom_by(factor)
-            event.accept()
-            return
-        super().wheelEvent(event)
-
-    def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._left_press_position = event.position().toPoint()
-            self._left_dragged = False
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if self._left_press_position is not None:
-            if (
-                event.position().toPoint() - self._left_press_position
-            ).manhattanLength() > QApplication.startDragDistance():
-                self._left_dragged = True
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() != Qt.MouseButton.LeftButton:
-            super().mouseReleaseEvent(event)
-            return
-        position = event.position().toPoint()
-        was_click = (
-            self._left_press_position is not None
-            and not self._left_dragged
-            and (position - self._left_press_position).manhattanLength()
-            <= QApplication.startDragDistance()
-        )
-        self._left_press_position = None
-        self._left_dragged = False
+    def fit_graph(self) -> None:
         owner = self._owner
-        selection = owner._edge_selection_at(position) if was_click and owner else None
-        node_hit = owner._node_hit_at(position) if was_click and owner else True
-        super().mouseReleaseEvent(event)
-        if was_click and not node_hit and owner is not None:
-            if selection is not None:
-                owner.select_edge(selection)
-            else:
-                owner.select_node(None)
+        scene = self.scene()
+        if owner is None or scene is None:
+            return
+        bounds = scene.sceneRect()
+        if bounds.isEmpty():
+            return
+        viewport_width = max(self.viewport().width(), self.width(), 640)
+        viewport_height = max(self.viewport().height(), self.height(), 480)
+        scale = readable_fit_scale(bounds.width(), float(viewport_width))
+        self.reset_transform_to(scale, user_adjusted=False)
+        visible_height = viewport_height / scale
+        center_y = (
+            bounds.center().y()
+            if bounds.height() <= visible_height
+            else bounds.top() + visible_height / 2.0
+        )
+        self.centerOn(bounds.center().x(), center_y)
 
-    def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Escape and self._owner is not None:
-            if self._owner._selected_edge is not None:
-                self._owner.select_edge(None)
-                event.accept()
-                return
-        super().keyPressEvent(event)
+    def handle_selection_click(self, position: QPoint) -> None:
+        owner = self._owner
+        if owner is None or owner._node_hit_at(position):
+            return
+        selection = owner._edge_selection_at(position)
+        if selection is not None:
+            owner.select_edge(selection)
+        else:
+            owner.select_node(None)
+
+    def selection_bounds(self) -> QRectF | None:
+        owner = self._owner
+        if owner is None:
+            return None
+        selection = owner._selected_edge
+        if selection is not None:
+            return union_workflow_graph_item_bounds(
+                item for item in owner.graph_scene.items() if item.data(8) == selection
+            )
+        selected_id = owner._selected_node_id
+        if selected_id is None:
+            return None
+        item = (
+            owner._node_items.get(selected_id)
+            or owner._loop_end_items.get(selected_id)
+            or owner._virtual_node_items.get(selected_id)
+        )
+        return union_workflow_graph_item_bounds((item,)) if item is not None else None
+
+    def clear_selected_edge(self) -> bool:
+        owner = self._owner
+        return owner.select_edge(None) if owner is not None else False
 
 
 class WorkflowExecutionGraphWidget(QWidget):
@@ -756,7 +751,12 @@ class WorkflowExecutionGraphWidget(QWidget):
 
     node_selected = Signal(str)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        navigation_settings: QSettings | None = None,
+    ) -> None:
         super().__init__(parent)
         self._workflow_id: str | None = None
         self._run_id: str | None = None
@@ -809,9 +809,12 @@ class WorkflowExecutionGraphWidget(QWidget):
         self.graph_scene = QGraphicsScene(self)
         self.graph_view = _WorkflowGraphView(self.graph_scene, splitter)
         self.graph_view._owner = self
-        self.graph_view.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        self.graph_view.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-        self.graph_view.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.graph_navigation_toolbar = WorkflowGraphNavigationToolbar(
+            self.graph_view,
+            self,
+            settings=navigation_settings,
+        )
+        layout.addWidget(self.graph_navigation_toolbar)
         self.graph_view.setMinimumWidth(360)
         splitter.addWidget(self.graph_view)
 
@@ -997,6 +1000,7 @@ class WorkflowExecutionGraphWidget(QWidget):
             self.node_list.blockSignals(previous_signals_blocked)
         self._selected_edge = selection
         self._render_edge_selection()
+        self.graph_view.refresh_selection_availability()
         self.graph_view.setFocus(Qt.FocusReason.MouseFocusReason)
         return True
 
@@ -1133,7 +1137,7 @@ class WorkflowExecutionGraphWidget(QWidget):
         else:
             self._rebuild_graph(
                 normalized,
-                preserve_view=not different_run and self.graph_view._user_adjusted_zoom,
+                preserve_view=not different_run and self.graph_view._user_adjusted_view,
             )
         self._workflow_id = next_workflow
         self._run_id = next_run
@@ -1156,11 +1160,13 @@ class WorkflowExecutionGraphWidget(QWidget):
             self.graph_view.setTransform(old_transform)
             self.graph_view.horizontalScrollBar().setValue(old_horizontal)
             self.graph_view.verticalScrollBar().setValue(old_vertical)
+            self.graph_view.sync_zoom_state()
         self._sync_node_list()
         self._render_selected_node()
         if self._selected_edge is not None:
             self._render_edge_selection()
         self._update_metadata()
+        self.graph_view.refresh_selection_availability()
         return True
 
     @staticmethod
@@ -1219,7 +1225,7 @@ class WorkflowExecutionGraphWidget(QWidget):
         previous_transform = self.graph_view.transform()
         previous_horizontal = self.graph_view.horizontalScrollBar().value()
         previous_vertical = self.graph_view.verticalScrollBar().value()
-        previous_user_zoom = self.graph_view._user_adjusted_zoom
+        previous_user_zoom = self.graph_view._user_adjusted_view
         self._pending_initial_center_node_id = None
         self.graph_scene.clear()
         self._node_items.clear()
@@ -1798,9 +1804,10 @@ class WorkflowExecutionGraphWidget(QWidget):
         )
         if preserve_view:
             self.graph_view.setTransform(previous_transform)
-            self.graph_view._user_adjusted_zoom = previous_user_zoom
+            self.graph_view._user_adjusted_view = previous_user_zoom
             self.graph_view.horizontalScrollBar().setValue(previous_horizontal)
             self.graph_view.verticalScrollBar().setValue(previous_vertical)
+            self.graph_view.sync_zoom_state()
         else:
             self._fit_initial_view()
             if first_node_id is not None and not self.isVisible():
@@ -1813,9 +1820,7 @@ class WorkflowExecutionGraphWidget(QWidget):
         viewport_width = max(self.graph_view.viewport().width(), self.graph_view.width(), 640)
         viewport_height = max(self.graph_view.viewport().height(), self.graph_view.height(), 480)
         scale = readable_fit_scale(bounds.width(), float(viewport_width))
-        self.graph_view.resetTransform()
-        self.graph_view.scale(scale, scale)
-        self.graph_view._user_adjusted_zoom = False
+        self.graph_view.reset_transform_to(scale, user_adjusted=False)
         visible_height = viewport_height / scale
         center_y = (
             bounds.center().y()
@@ -1991,6 +1996,7 @@ class WorkflowExecutionGraphWidget(QWidget):
         finally:
             self.node_list.blockSignals(previous)
         self._render_selected_node()
+        self.graph_view.refresh_selection_availability()
         if node_id is not None and node_id != previous_selection:
             self.node_selected.emit(node_id)
 
@@ -2035,6 +2041,7 @@ class WorkflowExecutionGraphWidget(QWidget):
         if self._selected_edge is not None:
             self._render_edge_selection()
         self._update_metadata()
+        self.graph_view.refresh_selection_availability()
         if self._selected_edge is None and selected is not None and selected != previous_selection:
             self.node_selected.emit(selected)
 
@@ -2224,6 +2231,7 @@ class WorkflowExecutionGraphWidget(QWidget):
         self._collapsed_edge_count = 0
         self.metadata_label.setText(tr("Select a workflow to view its execution graph."))
         self.graph_status_label.clear()
+        self.graph_view.refresh_selection_availability()
 
     def _reset_events(self) -> None:
         self._events.clear()

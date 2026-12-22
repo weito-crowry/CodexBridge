@@ -1820,6 +1820,9 @@ def test_definition_edge_line_arrow_label_and_switch_trunk_selection() -> None:
     )
     _click_definition_edge(widget, trunk)
     assert widget._selected_edge is not None and widget._selected_edge.is_trunk
+    assert widget.graph_navigation_toolbar.fit_selection_button.isEnabled()
+    trunk_bounds = widget.graph_view.selection_bounds()
+    assert trunk_bounds is not None and trunk_bounds.contains(trunk.sceneBoundingRect())
     details = widget.property_editor.toPlainText()
     assert "alpha" in details and "beta" in details and "gamma" in details
     split = next(
