@@ -62,8 +62,10 @@ from .workflow_definition_graph_model import (
     parse_workflow_definition_graph,
 )
 from .workflow_edge_diagnostics import (
+    create_workflow_edge_path_item,
     record_workflow_edge_diagnostics,
     schedule_post_event_loop_edge_diagnostics,
+    track_workflow_edge_path_item,
 )
 from .workflow_graph_presentation import (
     WORKFLOW_NODE_SHAPES,
@@ -183,7 +185,20 @@ class _DefinitionGraphView(QGraphicsView):
         if event.button() == Qt.MouseButton.LeftButton:
             self._left_press_position = event.position().toPoint()
             self._left_dragged = False
+            record_workflow_edge_diagnostics(
+                self,
+                graph="definition",
+                event="mouse.press.before_base",
+                include_retained_edge_paths=True,
+            )
         super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            record_workflow_edge_diagnostics(
+                self,
+                graph="definition",
+                event="mouse.press.after_base",
+                include_retained_edge_paths=True,
+            )
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._pan_anchor is not None:
@@ -220,7 +235,21 @@ class _DefinitionGraphView(QGraphicsView):
             owner = self._owner
             selection = owner._edge_selection_at(position) if was_click and owner else None
             node_hit = owner._node_hit_at(position) if was_click and owner else True
+            record_workflow_edge_diagnostics(
+                self,
+                graph="definition",
+                event="mouse.release.before_base",
+                target=selection,
+                include_retained_edge_paths=True,
+            )
             super().mouseReleaseEvent(event)
+            record_workflow_edge_diagnostics(
+                self,
+                graph="definition",
+                event="mouse.release.after_base",
+                target=selection,
+                include_retained_edge_paths=True,
+            )
             if was_click and not node_hit and owner is not None:
                 if selection is not None:
                     owner.select_edge(selection)
@@ -1368,7 +1397,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
             if len(prepared_routes) >= 3:
                 stem = QPainterPath(trunk_start)
                 stem.lineTo(split_point)
-                stem_item = QGraphicsPathItem(stem)
+                stem_item = create_workflow_edge_path_item(
+                    self.graph_view,
+                    stem,
+                    graph="definition",
+                )
                 stem_color = QColor("#996c20")
                 stem_pen = QPen(stem_color, 1.8)
                 stem_brush = QBrush(Qt.BrushStyle.NoBrush)
@@ -1412,6 +1445,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 split_item.setData(11, split_item.brush())
                 split_item.setToolTip(tr("Switch branch point"))
                 self.graph_scene.addItem(split_item)
+                track_workflow_edge_path_item(self.graph_view, stem_item)
 
         loop_displays = tuple(
             WorkflowLoopDisplay(
@@ -1449,7 +1483,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 else QColor("#996c20")
             )
             edge_style = Qt.PenStyle.DashLine if "loop" in edge.kind else Qt.PenStyle.SolidLine
-            edge_item = QGraphicsPathItem(geometry.path)
+            edge_item = create_workflow_edge_path_item(
+                self.graph_view,
+                geometry.path,
+                graph="definition",
+            )
             edge_pen = QPen(edge_color, 1.4, edge_style)
             edge_brush = QBrush(Qt.BrushStyle.NoBrush)
             edge_item.setPen(edge_pen)
@@ -1475,6 +1513,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 tooltip += f" · {tr(edge.label)}"
             edge_item.setToolTip(tooltip)
             self.graph_scene.addItem(edge_item)
+            track_workflow_edge_path_item(self.graph_view, edge_item)
             arrow_item = QGraphicsPathItem(geometry.arrowhead)
             arrow_pen = QPen(edge_color, 1.4)
             arrow_brush = QBrush(edge_color)
