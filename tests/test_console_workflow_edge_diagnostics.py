@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import gc
 import json
+import weakref
 from typing import Any
 
 from PySide6.QtCore import Qt
@@ -454,4 +456,34 @@ def test_definition_edge_diagnostics_track_switch_trunk_and_branches(monkeypatch
     assert sum(identity["kind"] == "switch_trunk" for identity in identities) == 1
     assert sum(identity["kind"] == "branch" for identity in identities) == 3
     assert record["retained_scene_member_missing_from_index_count"] == 0
+    widget.close()
+
+
+def test_definition_graph_retains_edge_path_wrappers_until_rebuild(monkeypatch) -> None:
+    _app()
+    monkeypatch.setenv(diagnostics.DIAGNOSTICS_ENVIRONMENT_VARIABLE, "1")
+    widget = WorkflowDefinitionGraphWidget()
+    assert widget.set_source(_definition_switch_source())
+
+    paths = [item for item in _edge_paths(widget) if item.data(0) != "edge_arrowhead"]
+    assert len(paths) == len(widget._edge_items)
+    assert sum(item.data(8).is_trunk for item in paths) == 1
+    assert sum(item.data(8).kind == "branch" for item in paths) == 3
+    path_refs = [weakref.ref(item) for item in paths]
+    del paths
+    gc.collect()
+
+    retained = [item_ref() for item_ref in path_refs]
+    assert all(item is not None for item in retained)
+    assert all(item.scene() is widget.graph_scene for item in retained if item is not None)
+    assert all(
+        any(item is retained_item for retained_item in widget._edge_items)
+        for item in retained
+        if item is not None
+    )
+
+    assert widget.set_source(_DEFINITION_SOURCE)
+    rebuilt_paths = [item for item in _edge_paths(widget) if item.data(0) != "edge_arrowhead"]
+    assert len(rebuilt_paths) == len(widget._edge_items)
+    assert all(item.scene() is widget.graph_scene for item in widget._edge_items)
     widget.close()

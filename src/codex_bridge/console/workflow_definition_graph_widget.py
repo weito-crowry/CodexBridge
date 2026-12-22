@@ -386,6 +386,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         super().__init__(parent)
         self.model: WorkflowDefinitionGraph | None = None
         self._scene_text_items: list[QGraphicsTextItem] = []
+        self._edge_items: list[QGraphicsPathItem] = []
         self.current_scope_pointer = "/do"
         self._read_only = True
         self._stale = False
@@ -988,6 +989,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._restoring_selection = False
         self._selected_edge = selected_edge
         self._scene_text_items.clear()
+        self._edge_items.clear()
         self._node_items.clear()
         self._display_items.clear()
         self.property_list.clear()
@@ -1433,6 +1435,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 stem_item.setToolTip(tr("Switch common output"))
                 stem_item.setZValue(-1.1)
                 self.graph_scene.addItem(stem_item)
+                self._edge_items.append(stem_item)
                 split_item = QGraphicsEllipseItem(
                     QRectF(split_point.x() - 4.0, split_point.y() - 4.0, 8.0, 8.0)
                 )
@@ -1513,6 +1516,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 tooltip += f" · {tr(edge.label)}"
             edge_item.setToolTip(tooltip)
             self.graph_scene.addItem(edge_item)
+            self._edge_items.append(edge_item)
             track_workflow_edge_path_item(self.graph_view, edge_item)
             arrow_item = QGraphicsPathItem(geometry.arrowhead)
             arrow_pen = QPen(edge_color, 1.4)
