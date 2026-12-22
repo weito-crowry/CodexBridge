@@ -61,12 +61,6 @@ from .workflow_definition_graph_model import (
     WorkflowGraphProperty,
     parse_workflow_definition_graph,
 )
-from .workflow_edge_diagnostics import (
-    create_workflow_edge_path_item,
-    record_workflow_edge_diagnostics,
-    schedule_post_event_loop_edge_diagnostics,
-    track_workflow_edge_path_item,
-)
 from .workflow_graph_presentation import (
     WORKFLOW_NODE_SHAPES,
     WorkflowEdgeGeometry,
@@ -139,14 +133,6 @@ class _DefinitionGraphView(QGraphicsView):
         factor = target / self._zoom
         self._zoom = target
         self.scale(factor, factor)
-        owner = self._owner
-        if owner is not None:
-            record_workflow_edge_diagnostics(
-                self,
-                graph="definition",
-                event="zoom",
-                target=owner._selected_edge,
-            )
 
     def fit_graph(self) -> None:
         rect = self.scene().itemsBoundingRect().adjusted(-35, -35, 35, 35)
@@ -185,20 +171,7 @@ class _DefinitionGraphView(QGraphicsView):
         if event.button() == Qt.MouseButton.LeftButton:
             self._left_press_position = event.position().toPoint()
             self._left_dragged = False
-            record_workflow_edge_diagnostics(
-                self,
-                graph="definition",
-                event="mouse.press.before_base",
-                include_retained_edge_paths=True,
-            )
         super().mousePressEvent(event)
-        if event.button() == Qt.MouseButton.LeftButton:
-            record_workflow_edge_diagnostics(
-                self,
-                graph="definition",
-                event="mouse.press.after_base",
-                include_retained_edge_paths=True,
-            )
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._pan_anchor is not None:
@@ -235,21 +208,7 @@ class _DefinitionGraphView(QGraphicsView):
             owner = self._owner
             selection = owner._edge_selection_at(position) if was_click and owner else None
             node_hit = owner._node_hit_at(position) if was_click and owner else True
-            record_workflow_edge_diagnostics(
-                self,
-                graph="definition",
-                event="mouse.release.before_base",
-                target=selection,
-                include_retained_edge_paths=True,
-            )
             super().mouseReleaseEvent(event)
-            record_workflow_edge_diagnostics(
-                self,
-                graph="definition",
-                event="mouse.release.after_base",
-                target=selection,
-                include_retained_edge_paths=True,
-            )
             if was_click and not node_hit and owner is not None:
                 if selection is not None:
                     owner.select_edge(selection)
@@ -639,13 +598,6 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if self._terminal_message_dirty:
             self.status_label.setText(tr("Apply or discard the terminal message first"))
             return False
-        prior_edge = self._selected_edge
-        record_workflow_edge_diagnostics(
-            self.graph_view,
-            graph="definition",
-            event="set_source.before",
-            target=prior_edge,
-        )
         prior_scope = self.current_scope_pointer
         self.model = parse_workflow_definition_graph(source_yaml)
         self._stale = False
@@ -672,12 +624,6 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_property_row = -1
         self._selected_case_index = None
         self._rebuild()
-        record_workflow_edge_diagnostics(
-            self.graph_view,
-            graph="definition",
-            event="set_source.after",
-            target=prior_edge,
-        )
         return True
 
     def mark_source_stale(self) -> None:
@@ -743,30 +689,6 @@ class WorkflowDefinitionGraphWidget(QWidget):
         return workflow_edge_selection_at(self.graph_view, position, edges, trunks)
 
     def select_edge(self, selection: WorkflowEdgeSelection) -> bool:
-        record_workflow_edge_diagnostics(
-            self.graph_view,
-            graph="definition",
-            event="selection.before",
-            target=selection,
-            include_all_edge_paths=True,
-        )
-        result = self._select_edge_impl(selection)
-        record_workflow_edge_diagnostics(
-            self.graph_view,
-            graph="definition",
-            event="selection.after",
-            target=selection,
-            include_all_edge_paths=True,
-        )
-        if result:
-            schedule_post_event_loop_edge_diagnostics(
-                self.graph_view,
-                graph="definition",
-                target=selection,
-            )
-        return result
-
-    def _select_edge_impl(self, selection: WorkflowEdgeSelection) -> bool:
         if self.has_unapplied_property_fragment:
             self.status_label.setText(tr("Apply or discard the property fragment first"))
             return False
@@ -804,28 +726,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def clear_edge_selection(self) -> None:
         if self._selected_edge is None:
             return
-        selection = self._selected_edge
-        record_workflow_edge_diagnostics(
-            self.graph_view,
-            graph="definition",
-            event="selection.before",
-            target=selection,
-            include_all_edge_paths=True,
-        )
         self._selected_edge = None
         self._apply_edge_selection()
-        record_workflow_edge_diagnostics(
-            self.graph_view,
-            graph="definition",
-            event="selection.after",
-            target=selection,
-            include_all_edge_paths=True,
-        )
-        schedule_post_event_loop_edge_diagnostics(
-            self.graph_view,
-            graph="definition",
-            target=selection,
-        )
         self._selection_changed()
 
     def _apply_edge_selection(self) -> None:
@@ -947,32 +849,6 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.property_editor.setReadOnly(True)
 
     def _rebuild(
-        self,
-        *,
-        preserve_view: bool = False,
-        selected_pointer: str | None = None,
-    ) -> None:
-        selected_edge = self._selected_edge
-        record_workflow_edge_diagnostics(
-            self.graph_view,
-            graph="definition",
-            event="rebuild.before",
-            target=selected_edge,
-        )
-        try:
-            self._rebuild_impl(
-                preserve_view=preserve_view,
-                selected_pointer=selected_pointer,
-            )
-        finally:
-            record_workflow_edge_diagnostics(
-                self.graph_view,
-                graph="definition",
-                event="rebuild.after",
-                target=selected_edge,
-            )
-
-    def _rebuild_impl(
         self,
         *,
         preserve_view: bool = False,
@@ -1399,11 +1275,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             if len(prepared_routes) >= 3:
                 stem = QPainterPath(trunk_start)
                 stem.lineTo(split_point)
-                stem_item = create_workflow_edge_path_item(
-                    self.graph_view,
-                    stem,
-                    graph="definition",
-                )
+                stem_item = QGraphicsPathItem(stem)
                 stem_color = QColor("#996c20")
                 stem_pen = QPen(stem_color, 1.8)
                 stem_brush = QBrush(Qt.BrushStyle.NoBrush)
@@ -1448,7 +1320,6 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 split_item.setData(11, split_item.brush())
                 split_item.setToolTip(tr("Switch branch point"))
                 self.graph_scene.addItem(split_item)
-                track_workflow_edge_path_item(self.graph_view, stem_item)
 
         loop_displays = tuple(
             WorkflowLoopDisplay(
@@ -1486,11 +1357,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 else QColor("#996c20")
             )
             edge_style = Qt.PenStyle.DashLine if "loop" in edge.kind else Qt.PenStyle.SolidLine
-            edge_item = create_workflow_edge_path_item(
-                self.graph_view,
-                geometry.path,
-                graph="definition",
-            )
+            edge_item = QGraphicsPathItem(geometry.path)
             edge_pen = QPen(edge_color, 1.4, edge_style)
             edge_brush = QBrush(Qt.BrushStyle.NoBrush)
             edge_item.setPen(edge_pen)
@@ -1517,7 +1384,6 @@ class WorkflowDefinitionGraphWidget(QWidget):
             edge_item.setToolTip(tooltip)
             self.graph_scene.addItem(edge_item)
             self._edge_items.append(edge_item)
-            track_workflow_edge_path_item(self.graph_view, edge_item)
             arrow_item = QGraphicsPathItem(geometry.arrowhead)
             arrow_pen = QPen(edge_color, 1.4)
             arrow_brush = QBrush(edge_color)
@@ -1677,28 +1543,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if not isinstance(selected, str):
             selected = display_id
         if self._selected_edge is not None:
-            selection = self._selected_edge
-            record_workflow_edge_diagnostics(
-                self.graph_view,
-                graph="definition",
-                event="selection.before",
-                target=selection,
-                include_all_edge_paths=True,
-            )
             self._selected_edge = None
             self._apply_edge_selection()
-            record_workflow_edge_diagnostics(
-                self.graph_view,
-                graph="definition",
-                event="selection.after",
-                target=selection,
-                include_all_edge_paths=True,
-            )
-            schedule_post_event_loop_edge_diagnostics(
-                self.graph_view,
-                graph="definition",
-                target=selection,
-            )
         property_fragment_dirty = self.has_unapplied_property_fragment
         terminal_message_dirty = self._terminal_message_dirty
         if (property_fragment_dirty or terminal_message_dirty) and (

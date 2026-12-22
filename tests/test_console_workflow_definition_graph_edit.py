@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gc
+import weakref
 from collections import Counter
 from pathlib import Path
 
@@ -1692,6 +1694,58 @@ def _click_definition_edge(
         pos=_definition_edge_viewport_point(widget, item),
     )
     QApplication.processEvents()
+
+
+def test_definition_edge_path_references_survive_collection_and_rebuild() -> None:
+    _app()
+    widget = WorkflowDefinitionGraphWidget()
+    widget.resize(1000, 650)
+    source = _switch_source(
+        (("alpha", "shared", False), ("beta", "shared", False), ("gamma", "other", True))
+    )
+    assert widget.set_source(source)
+    widget.show()
+    QApplication.processEvents()
+
+    paths = [
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem)
+        and item.data(8) is not None
+        and item.data(0) != "edge_arrowhead"
+    ]
+    assert len(paths) == len(widget._edge_items)
+    trunk = next(item for item in paths if item.data(0) == "switch_trunk")
+    branch = next(item for item in paths if item.data(0) == "branch" and item.data(3) == "beta")
+    assert any(item is trunk for item in widget._edge_items)
+    identity = branch.data(8)
+    branch_ref = weakref.ref(branch)
+    del branch, paths
+    gc.collect()
+
+    branch = branch_ref()
+    assert branch is not None
+    assert branch.scene() is widget.graph_scene
+    assert any(item is branch for item in widget._edge_items)
+    _click_definition_edge(widget, branch)
+    assert widget._selected_edge == identity
+    assert branch.scene() is widget.graph_scene
+    assert branch.isVisible()
+
+    changed_source = source.replace("beta", "delta")
+    assert widget.set_source(changed_source)
+    assert widget._selected_edge is None
+    rebuilt_paths = [
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem)
+        and item.data(8) is not None
+        and item.data(0) != "edge_arrowhead"
+    ]
+    assert len(rebuilt_paths) == len(widget._edge_items)
+    assert all(item.scene() is widget.graph_scene for item in widget._edge_items)
+    assert all(item.data(8) != identity for item in widget._edge_items)
+    widget.close()
 
 
 def test_definition_edge_line_arrow_label_and_switch_trunk_selection() -> None:
