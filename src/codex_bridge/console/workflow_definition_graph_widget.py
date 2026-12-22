@@ -5,6 +5,7 @@ from typing import Any, Literal
 import yaml
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import (
+    QAction,
     QBrush,
     QColor,
     QFontDatabase,
@@ -33,10 +34,12 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -89,6 +92,17 @@ from .workflow_graph_presentation import (
     workflow_edge_selection_identities,
     workflow_node_display_label,
 )
+
+LayoutArrangement = Literal[
+    "align_left",
+    "align_horizontal_center",
+    "align_right",
+    "align_top",
+    "align_vertical_center",
+    "align_bottom",
+    "distribute_horizontal",
+    "distribute_vertical",
+]
 
 
 def _set_plain_text_without_signal(editor: QPlainTextEdit, text: str) -> None:
@@ -453,6 +467,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._expanded_loop_pointers: set[str] = set()
         self._shape_overrides: dict[str, WorkflowNodeShape] = {}
         self.edit_controls_panel: QWidget | None = None
+        self.layout_arrangement_button: QToolButton | None = None
+        self.layout_arrangement_actions: dict[LayoutArrangement, QAction] = {}
 
         root = QVBoxLayout(self)
         toolbar = QHBoxLayout()
@@ -537,6 +553,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.edit_controls_panel = QWidget(self)
             edit_controls_layout = QVBoxLayout(self.edit_controls_panel)
             edit_controls_layout.setContentsMargins(0, 0, 0, 0)
+            self._add_layout_arrangement_menu(structure_toolbar)
             edit_controls_layout.addLayout(structure_toolbar)
             edit_controls_layout.addLayout(continuation_toolbar)
             root.addWidget(self.edit_controls_panel)
@@ -698,6 +715,187 @@ class WorkflowDefinitionGraphWidget(QWidget):
         snap_action = self.graph_navigation_toolbar.snap_action
         if snap_action is not None:
             snap_action.setEnabled(enabled and not self._read_only and not self._stale)
+        self._sync_layout_arrangement_controls()
+
+    def _add_layout_arrangement_menu(self, toolbar: QHBoxLayout) -> None:
+        button = QToolButton(self.edit_controls_panel)
+        button.setObjectName("workflowDefinitionLayoutArrangementButton")
+        button.setText(tr("Arrange nodes"))
+        button.setAccessibleName(tr("Arrange nodes"))
+        button.setToolTip(tr("Arrange nodes"))
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(button)
+        operations: tuple[tuple[LayoutArrangement, str], ...] = (
+            ("align_left", "Align left"),
+            ("align_horizontal_center", "Align horizontal center"),
+            ("align_right", "Align right"),
+            ("align_top", "Align top"),
+            ("align_vertical_center", "Align vertical center"),
+            ("align_bottom", "Align bottom"),
+            ("distribute_horizontal", "Distribute horizontally"),
+            ("distribute_vertical", "Distribute vertically"),
+        )
+        for operation, label in operations:
+            if operation == "distribute_horizontal":
+                menu.addSeparator()
+            action = menu.addAction(tr(label))
+            action.setObjectName(
+                f"workflowDefinitionLayout{operation.title().replace('_', '')}Action"
+            )
+            action.setEnabled(False)
+            action.triggered.connect(
+                lambda _checked=False, current=operation: self._apply_layout_arrangement(current)
+            )
+            self.layout_arrangement_actions[operation] = action
+        button.setMenu(menu)
+        button.setEnabled(False)
+        toolbar.addWidget(button)
+        self.layout_arrangement_button = button
+
+    def _layout_preview_editable(self) -> bool:
+        model = self.model
+        return bool(
+            self._layout_editing_enabled
+            and not self._read_only
+            and not self._stale
+            and not self.has_unapplied_property_fragment
+            and model is not None
+            and model.error is None
+        )
+
+    def _selected_movable_layout_positions(self) -> dict[str, QPointF]:
+        selected_items = self.graph_scene.selectedItems()
+        if not self._layout_preview_editable() or len(selected_items) < 2:
+            return {}
+        positions = self._movable_selected_positions()
+        return positions if len(positions) == len(selected_items) else {}
+
+    def _layout_arrangement_positions(
+        self,
+        operation: LayoutArrangement,
+        start_positions: dict[str, QPointF],
+    ) -> dict[str, QPointF] | None:
+        if operation in {"distribute_horizontal", "distribute_vertical"}:
+            horizontal = operation == "distribute_horizontal"
+            ordered = sorted(
+                start_positions,
+                key=lambda pointer: (
+                    start_positions[pointer].x() if horizontal else start_positions[pointer].y(),
+                    pointer,
+                ),
+            )
+            if len(ordered) < 3:
+                return None
+            bounds = {
+                pointer: item.sceneBoundingRect()
+                for pointer in ordered
+                if (item := self._movable_node_item(pointer)) is not None
+            }
+            if len(bounds) != len(ordered):
+                return None
+            first_bounds = bounds[ordered[0]]
+            last_bounds = bounds[ordered[-1]]
+            if horizontal:
+                origin = first_bounds.left()
+                span = last_bounds.right() - origin
+                extents = sum(bounds[pointer].width() for pointer in ordered)
+            else:
+                origin = first_bounds.top()
+                span = last_bounds.bottom() - origin
+                extents = sum(bounds[pointer].height() for pointer in ordered)
+            free_space = span - extents
+            if free_space < 0.0:
+                return None
+            gap = free_space / (len(ordered) - 1)
+            distributed_positions = dict(start_positions)
+            cursor = origin
+            for index, pointer in enumerate(ordered):
+                item_bounds = bounds[pointer]
+                size = item_bounds.width() if horizontal else item_bounds.height()
+                if index not in {0, len(ordered) - 1}:
+                    current = start_positions[pointer]
+                    distributed_positions[pointer] = (
+                        QPointF(current.x() + cursor - item_bounds.left(), current.y())
+                        if horizontal
+                        else QPointF(current.x(), current.y() + cursor - item_bounds.top())
+                    )
+                cursor += size + gap
+            return distributed_positions
+
+        bounds = {
+            pointer: item.sceneBoundingRect()
+            for pointer in start_positions
+            if (item := self._movable_node_item(pointer)) is not None
+        }
+        if len(bounds) != len(start_positions):
+            return None
+        group_left = min(rect.left() for rect in bounds.values())
+        group_right = max(rect.right() for rect in bounds.values())
+        group_top = min(rect.top() for rect in bounds.values())
+        group_bottom = max(rect.bottom() for rect in bounds.values())
+        targets: dict[LayoutArrangement, tuple[bool, float]] = {
+            "align_left": (True, group_left),
+            "align_horizontal_center": (True, (group_left + group_right) / 2.0),
+            "align_right": (True, group_right),
+            "align_top": (False, group_top),
+            "align_vertical_center": (False, (group_top + group_bottom) / 2.0),
+            "align_bottom": (False, group_bottom),
+        }
+        horizontal, target = targets[operation]
+        result: dict[str, QPointF] = {}
+        for pointer, current in start_positions.items():
+            item_bounds = bounds[pointer]
+            if horizontal:
+                edge = {
+                    "align_left": item_bounds.left(),
+                    "align_horizontal_center": item_bounds.center().x(),
+                    "align_right": item_bounds.right(),
+                }[operation]
+                result[pointer] = QPointF(current.x() + target - edge, current.y())
+            else:
+                edge = {
+                    "align_top": item_bounds.top(),
+                    "align_vertical_center": item_bounds.center().y(),
+                    "align_bottom": item_bounds.bottom(),
+                }[operation]
+                result[pointer] = QPointF(current.x(), current.y() + target - edge)
+        return result
+
+    def _sync_layout_arrangement_controls(self) -> None:
+        button = self.layout_arrangement_button
+        if button is None:
+            return
+        positions = self._selected_movable_layout_positions()
+        for operation, action in self.layout_arrangement_actions.items():
+            enabled = len(positions) >= 2
+            if operation in {"distribute_horizontal", "distribute_vertical"}:
+                enabled = (
+                    enabled and self._layout_arrangement_positions(operation, positions) is not None
+                )
+            action.setEnabled(enabled)
+        button.setEnabled(
+            any(action.isEnabled() for action in self.layout_arrangement_actions.values())
+        )
+
+    def _apply_layout_arrangement(self, operation: LayoutArrangement) -> bool:
+        start_positions = self._selected_movable_layout_positions()
+        if len(start_positions) < 2:
+            return False
+        if (
+            operation in {"distribute_horizontal", "distribute_vertical"}
+            and len(start_positions) < 3
+        ):
+            return False
+        target_positions = self._layout_arrangement_positions(operation, start_positions)
+        if target_positions is None:
+            self.status_label.setText(tr("Nodes cannot be evenly spaced without overlap"))
+            self._sync_layout_arrangement_controls()
+            return False
+        if not self._apply_layout_preview_positions(target_positions):
+            return False
+        self._finish_layout_preview()
+        self._sync_layout_arrangement_controls()
+        return True
 
     def set_node_details_expanded(self, expanded: bool) -> None:
         self.properties_panel.setVisible(expanded)
@@ -923,13 +1121,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         *,
         temporary_snap_disable: bool,
     ) -> None:
-        if (
-            not self._layout_editing_enabled
-            or self._read_only
-            or self._stale
-            or self.has_unapplied_property_fragment
-            or anchor_pointer not in start_positions
-        ):
+        if not self._layout_preview_editable() or anchor_pointer not in start_positions:
             return
         if self.graph_view.snap_enabled and not temporary_snap_disable:
             spacing = self.graph_view.grid_spacing
@@ -939,15 +1131,36 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 snap_workflow_graph_coordinate(anchor_position.y() + delta.y(), spacing),
             )
             delta = target_position - anchor_position
-        for pointer, start_position in start_positions.items():
+        self._apply_layout_preview_positions(
+            {pointer: start_position + delta for pointer, start_position in start_positions.items()}
+        )
+
+    def _apply_layout_preview_positions(self, positions: dict[str, QPointF]) -> bool:
+        if not self._layout_preview_editable() or not positions:
+            return False
+        selected_items = self.graph_scene.selectedItems()
+        selected_positions = self._movable_selected_positions()
+        if (
+            len(selected_items) != len(positions)
+            or len(selected_positions) != len(selected_items)
+            or set(selected_positions) != set(positions)
+        ):
+            return False
+        items: dict[str, _DefinitionGraphNodeItem] = {}
+        for pointer in positions:
             item = self._movable_node_item(pointer)
             if item is None:
-                continue
-            position = start_position + delta
-            item.setPos(position)
+                return False
+            items[pointer] = item
+        if all(items[pointer].pos() == position for pointer, position in positions.items()):
+            return False
+        for pointer, position in positions.items():
+            items[pointer].setPos(QPointF(position))
             self._layout_preview_positions[pointer] = QPointF(position)
         self._layout_preview_changed = True
         self._refresh_layout_preview_geometry()
+        self._sync_layout_arrangement_controls()
+        return True
 
     def _finish_layout_preview(self) -> None:
         if self._layout_preview_changed:
@@ -1013,6 +1226,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._show_terminal_message_editor(False)
         self._render_edge_selection()
         self.graph_view.setFocus(Qt.FocusReason.MouseFocusReason)
+        self._sync_layout_arrangement_controls()
         return True
 
     def clear_edge_selection(self) -> None:
@@ -1747,6 +1961,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.graph_view.fit_graph()
         self.branch_panel.setVisible(False)
         self._sync_shape_controls()
+        self._sync_layout_arrangement_controls()
         self._update_property_controls()
         if selected_pointer is not None:
             self.select_node(selected_pointer)
@@ -2899,3 +3114,4 @@ class WorkflowDefinitionGraphWidget(QWidget):
             )
         )
         self._sync_shape_controls()
+        self._sync_layout_arrangement_controls()

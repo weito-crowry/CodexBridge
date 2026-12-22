@@ -72,6 +72,25 @@ def _definition_source() -> str:
     )
 
 
+def _mixed_size_definition_source() -> str:
+    return "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: arrange, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - choose:",
+            "      switch:",
+            '        - alpha: {when: "${ .route }", then: alpha}',
+            '        - beta: {when: "${ .route }", then: beta}',
+            "        - default: {then: gamma}",
+            "  - alpha: {set: {value: 1}}",
+            "  - beta: {set: {value: 2}}",
+            "  - gamma: {set: {value: 3}}",
+            "",
+        )
+    )
+
+
 def _execution_snapshot(*, run_id: str = "run-one", version: int = 1) -> dict[str, Any]:
     nodes = [
         {
@@ -126,6 +145,41 @@ def _make_widget(kind: GraphKind, settings: QSettings) -> QWidget:
     widget.show()
     _app().processEvents()
     return widget
+
+
+def _make_arrangement_widget(tmp_path, settings_name: str) -> WorkflowDefinitionGraphWidget:
+    _app()
+    widget = WorkflowDefinitionGraphWidget(
+        navigation_settings=QSettings(
+            str(tmp_path / f"{settings_name}.ini"), QSettings.Format.IniFormat
+        ),
+        presentation_mode="v2",
+    )
+    assert widget.set_source(_mixed_size_definition_source())
+    widget.resize(1_020, 700)
+    widget.show()
+    widget.set_read_only(False)
+    widget.set_edit_controls_expanded(True)
+    snap_action = widget.graph_navigation_toolbar.snap_action
+    assert snap_action is not None and snap_action.isEnabled()
+    snap_action.trigger()
+    assert snap_action.isChecked()
+    _app().processEvents()
+    return widget
+
+
+def _select_layout_group(widget: WorkflowDefinitionGraphWidget, pointers: tuple[str, ...]) -> None:
+    assert widget._replace_node_selection(set(pointers))
+    assert widget._selected_node_pointers == set(pointers)
+
+
+def _place_layout_nodes(
+    widget: WorkflowDefinitionGraphWidget, positions: dict[str, tuple[float, float]]
+) -> None:
+    for pointer, (x, y) in positions.items():
+        widget.node_items[pointer].setPos(QPointF(x, y))
+    widget._refresh_layout_preview_geometry()
+    widget._sync_layout_arrangement_controls()
 
 
 def _select_node(widget: QWidget, kind: GraphKind, node_id: str) -> None:
@@ -520,6 +574,7 @@ def test_graph_grid_defaults_persist_and_restore_without_execution_snap_control(
         assert settings.value(WORKFLOW_GRAPH_SNAP_ENABLED_KEY, type=bool)
     else:
         assert toolbar.snap_action is None
+        assert not hasattr(widget, "layout_arrangement_button")
 
     toolbar.grid_visible_action.trigger()
     toolbar.grid_spacing_actions[50].trigger()
@@ -903,22 +958,7 @@ def test_definition_pan_gestures_do_not_move_selected_node_group(
 
 def test_definition_switch_trunk_and_branch_geometry_follow_group_preview(tmp_path) -> None:
     _app()
-    source = "\n".join(
-        (
-            "document: {dsl: 1.0.3, namespace: codexbridge, name: move, version: 1.0.0}",
-            "evaluate: {language: jq, mode: strict}",
-            "do:",
-            "  - choose:",
-            "      switch:",
-            '        - alpha: {when: "${ .route }", then: alpha}',
-            '        - beta: {when: "${ .route }", then: beta}',
-            "        - default: {then: gamma}",
-            "  - alpha: {set: {value: 1}}",
-            "  - beta: {set: {value: 2}}",
-            "  - gamma: {set: {value: 3}}",
-            "",
-        )
-    )
+    source = _mixed_size_definition_source()
     widget = WorkflowDefinitionGraphWidget(
         navigation_settings=QSettings(
             str(tmp_path / "definition-switch-move.ini"), QSettings.Format.IniFormat
@@ -1074,6 +1114,433 @@ def test_definition_move_snaps_delta_independently_of_grid_and_alt(
     widget.close()
 
 
+@pytest.mark.parametrize(
+    ("operation", "axis", "edge"),
+    (
+        ("align_left", "horizontal", "left"),
+        ("align_horizontal_center", "horizontal", "center"),
+        ("align_right", "horizontal", "right"),
+        ("align_top", "vertical", "top"),
+        ("align_vertical_center", "vertical", "center"),
+        ("align_bottom", "vertical", "bottom"),
+    ),
+)
+def test_definition_layout_alignment_uses_group_scene_bounds_without_snap(
+    tmp_path, operation: str, axis: str, edge: str
+) -> None:
+    widget = _make_arrangement_widget(tmp_path, operation)
+    source = widget.model.source_yaml
+    pointers = ("/do/0/choose", "/do/1/alpha", "/do/2/beta")
+    try:
+        _select_layout_group(widget, pointers)
+        _place_layout_nodes(
+            widget,
+            {
+                "/do/0/choose": (-373.25, -87.5),
+                "/do/1/alpha": (-18.5, 145.25),
+                "/do/2/beta": (279.75, -219.25),
+            },
+        )
+        before_positions = {pointer: widget.node_items[pointer].pos() for pointer in pointers}
+        before_bounds = {
+            pointer: widget.node_items[pointer].sceneBoundingRect() for pointer in pointers
+        }
+        if axis == "horizontal":
+            values = {
+                "left": min(rect.left() for rect in before_bounds.values()),
+                "center": (
+                    min(rect.left() for rect in before_bounds.values())
+                    + max(rect.right() for rect in before_bounds.values())
+                )
+                / 2.0,
+                "right": max(rect.right() for rect in before_bounds.values()),
+            }
+        else:
+            values = {
+                "top": min(rect.top() for rect in before_bounds.values()),
+                "center": (
+                    min(rect.top() for rect in before_bounds.values())
+                    + max(rect.bottom() for rect in before_bounds.values())
+                )
+                / 2.0,
+                "bottom": max(rect.bottom() for rect in before_bounds.values()),
+            }
+        target = values[edge]
+        action = widget.layout_arrangement_actions[operation]
+        assert action.isEnabled()
+        action.trigger()
+
+        for pointer in pointers:
+            item = widget.node_items[pointer]
+            bounds = item.sceneBoundingRect()
+            if axis == "horizontal":
+                actual = {
+                    "left": bounds.left(),
+                    "center": bounds.center().x(),
+                    "right": bounds.right(),
+                }[edge]
+                assert item.pos().y() == pytest.approx(before_positions[pointer].y())
+            else:
+                actual = {
+                    "top": bounds.top(),
+                    "center": bounds.center().y(),
+                    "bottom": bounds.bottom(),
+                }[edge]
+                assert item.pos().x() == pytest.approx(before_positions[pointer].x())
+            assert actual == pytest.approx(target)
+        assert widget._selected_node_pointers == set(pointers)
+        assert set(widget._layout_preview_positions) == set(pointers)
+        assert widget.graph_view.snap_enabled
+        assert widget.model is not None and widget.model.source_yaml == source
+        assert "session-only preview" in widget.status_label.text()
+    finally:
+        widget.close()
+
+
+@pytest.mark.parametrize(
+    ("operation", "axis"),
+    (("distribute_horizontal", "horizontal"), ("distribute_vertical", "vertical")),
+)
+def test_definition_layout_distribution_uses_node_sizes_and_keeps_endpoints_fixed(
+    tmp_path, operation: str, axis: str
+) -> None:
+    widget = _make_arrangement_widget(tmp_path, operation)
+    source = widget.model.source_yaml
+    pointers = ("/do/0/choose", "/do/1/alpha", "/do/2/beta")
+    positions = (
+        {
+            "/do/0/choose": (-520.5, -121.25),
+            "/do/1/alpha": (-80.25, 93.5),
+            "/do/2/beta": (470.75, -207.5),
+        }
+        if axis == "horizontal"
+        else {
+            "/do/0/choose": (-241.5, -430.25),
+            "/do/1/alpha": (13.25, -35.5),
+            "/do/2/beta": (273.75, 360.5),
+        }
+    )
+    try:
+        _select_layout_group(widget, pointers)
+        _place_layout_nodes(widget, positions)
+        before_positions = {pointer: widget.node_items[pointer].pos() for pointer in pointers}
+        before_bounds = {
+            pointer: widget.node_items[pointer].sceneBoundingRect() for pointer in pointers
+        }
+        ordered = sorted(
+            pointers,
+            key=lambda pointer: (
+                before_positions[pointer].x()
+                if axis == "horizontal"
+                else before_positions[pointer].y(),
+                pointer,
+            ),
+        )
+        start_edge = (
+            before_bounds[ordered[0]].left()
+            if axis == "horizontal"
+            else before_bounds[ordered[0]].top()
+        )
+        end_edge = (
+            before_bounds[ordered[-1]].right()
+            if axis == "horizontal"
+            else before_bounds[ordered[-1]].bottom()
+        )
+        extents = sum(
+            before_bounds[pointer].width()
+            if axis == "horizontal"
+            else before_bounds[pointer].height()
+            for pointer in ordered
+        )
+        expected_gap = (end_edge - start_edge - extents) / (len(ordered) - 1)
+        assert expected_gap >= 0.0
+        action = widget.layout_arrangement_actions[operation]
+        assert action.isEnabled()
+        action.trigger()
+
+        after_bounds = {
+            pointer: widget.node_items[pointer].sceneBoundingRect() for pointer in pointers
+        }
+        gaps = [
+            (
+                after_bounds[right].left() - after_bounds[left].right()
+                if axis == "horizontal"
+                else after_bounds[right].top() - after_bounds[left].bottom()
+            )
+            for left, right in zip(ordered, ordered[1:], strict=False)
+        ]
+        assert gaps == pytest.approx([expected_gap] * (len(ordered) - 1))
+        assert widget.node_items[ordered[0]].pos() == before_positions[ordered[0]]
+        assert widget.node_items[ordered[-1]].pos() == before_positions[ordered[-1]]
+        for pointer in pointers:
+            if axis == "horizontal":
+                assert widget.node_items[pointer].pos().y() == pytest.approx(
+                    before_positions[pointer].y()
+                )
+            else:
+                assert widget.node_items[pointer].pos().x() == pytest.approx(
+                    before_positions[pointer].x()
+                )
+        assert widget._selected_node_pointers == set(pointers)
+        assert set(widget._layout_preview_positions) == set(pointers)
+        assert widget.graph_view.snap_enabled
+        assert widget.model is not None and widget.model.source_yaml == source
+    finally:
+        widget.close()
+
+
+@pytest.mark.parametrize("axis", ("horizontal", "vertical"))
+def test_definition_layout_distribution_uses_pointer_tie_break_for_equal_positions(
+    tmp_path, axis: str
+) -> None:
+    widget = _make_arrangement_widget(tmp_path, f"arrangement-tie-{axis}")
+    pointers = ("/do/0/choose", "/do/1/alpha", "/do/2/beta", "/do/3/gamma")
+    positions = (
+        {
+            "/do/0/choose": (-600.0, -200.0),
+            "/do/1/alpha": (0.0, 100.0),
+            "/do/2/beta": (0.0, -150.0),
+            "/do/3/gamma": (1_000.0, 40.0),
+        }
+        if axis == "horizontal"
+        else {
+            "/do/0/choose": (-200.0, -600.0),
+            "/do/1/alpha": (-100.0, 0.0),
+            "/do/2/beta": (100.0, 0.0),
+            "/do/3/gamma": (250.0, 1_000.0),
+        }
+    )
+    operation = "distribute_horizontal" if axis == "horizontal" else "distribute_vertical"
+    try:
+        _select_layout_group(widget, pointers)
+        _place_layout_nodes(widget, positions)
+        before = {pointer: widget.node_items[pointer].pos() for pointer in pointers}
+        before_bounds = {
+            pointer: widget.node_items[pointer].sceneBoundingRect() for pointer in pointers
+        }
+        ordered = sorted(
+            pointers,
+            key=lambda pointer: (
+                before[pointer].x() if axis == "horizontal" else before[pointer].y(),
+                pointer,
+            ),
+        )
+        assert ordered == [
+            "/do/0/choose",
+            "/do/1/alpha",
+            "/do/2/beta",
+            "/do/3/gamma",
+        ]
+        first_edge = (
+            before_bounds[ordered[0]].left()
+            if axis == "horizontal"
+            else before_bounds[ordered[0]].top()
+        )
+        last_edge = (
+            before_bounds[ordered[-1]].right()
+            if axis == "horizontal"
+            else before_bounds[ordered[-1]].bottom()
+        )
+        total_extent = sum(
+            before_bounds[pointer].width()
+            if axis == "horizontal"
+            else before_bounds[pointer].height()
+            for pointer in ordered
+        )
+        gap = (last_edge - first_edge - total_extent) / (len(ordered) - 1)
+        action = widget.layout_arrangement_actions[operation]
+        assert action.isEnabled()
+        action.trigger()
+
+        after = {pointer: widget.node_items[pointer].pos() for pointer in pointers}
+        after_bounds = {
+            pointer: widget.node_items[pointer].sceneBoundingRect() for pointer in pointers
+        }
+        assert after[ordered[0]] == before[ordered[0]]
+        assert after[ordered[-1]] == before[ordered[-1]]
+        assert (
+            after["/do/1/alpha"].x() < after["/do/2/beta"].x()
+            if axis == "horizontal"
+            else after["/do/1/alpha"].y() < after["/do/2/beta"].y()
+        )
+        actual_gaps = [
+            (
+                after_bounds[right].left() - after_bounds[left].right()
+                if axis == "horizontal"
+                else after_bounds[right].top() - after_bounds[left].bottom()
+            )
+            for left, right in zip(ordered, ordered[1:], strict=False)
+        ]
+        assert actual_gaps == pytest.approx([gap] * (len(ordered) - 1))
+    finally:
+        widget.close()
+
+
+def test_definition_layout_menu_tracks_selection_protection_and_negative_spacing(
+    tmp_path,
+) -> None:
+    widget = _make_arrangement_widget(tmp_path, "arrangement-availability")
+    pointers = ("/do/0/choose", "/do/1/alpha", "/do/2/beta")
+    try:
+        button = widget.layout_arrangement_button
+        assert button is not None
+        assert not button.isEnabled()
+        assert all(not action.isEnabled() for action in widget.layout_arrangement_actions.values())
+
+        _select_layout_group(widget, pointers[:1])
+        assert not button.isEnabled()
+        assert all(not action.isEnabled() for action in widget.layout_arrangement_actions.values())
+
+        _select_layout_group(widget, pointers[:2])
+        assert button.isEnabled()
+        assert all(
+            widget.layout_arrangement_actions[operation].isEnabled()
+            for operation in ("align_left", "align_horizontal_center", "align_right")
+        )
+        assert all(
+            not widget.layout_arrangement_actions[operation].isEnabled()
+            for operation in ("distribute_horizontal", "distribute_vertical")
+        )
+        widget.set_read_only(True)
+        assert not button.isEnabled()
+        widget.set_read_only(False)
+        assert button.isEnabled()
+        widget.mark_source_stale()
+        assert not button.isEnabled()
+
+        source = widget.model.source_yaml
+        assert widget.set_source(source)
+        assert not button.isEnabled()
+        widget.select_node("/do/1/alpha")
+        fragment = widget.property_editor.toPlainText()
+        widget.property_editor.setPlainText(fragment + " ")
+        assert widget.has_unapplied_property_fragment
+        assert not widget._layout_preview_editable()
+        assert not button.isEnabled()
+    finally:
+        widget.close()
+
+
+def test_definition_layout_distribution_disables_negative_gap_and_preserves_positions(
+    tmp_path,
+) -> None:
+    widget = _make_arrangement_widget(tmp_path, "arrangement-negative-gap")
+    pointers = ("/do/0/choose", "/do/1/alpha", "/do/2/beta")
+    try:
+        _select_layout_group(widget, pointers)
+        _place_layout_nodes(
+            widget,
+            {
+                "/do/0/choose": (-10.0, -20.0),
+                "/do/1/alpha": (5.0, 140.0),
+                "/do/2/beta": (30.0, 300.0),
+            },
+        )
+        before = {pointer: widget.node_items[pointer].pos() for pointer in pointers}
+        horizontal = widget.layout_arrangement_actions["distribute_horizontal"]
+        vertical = widget.layout_arrangement_actions["distribute_vertical"]
+        assert not horizontal.isEnabled()
+        assert vertical.isEnabled()
+        assert not widget._apply_layout_arrangement("distribute_horizontal")
+        assert {pointer: widget.node_items[pointer].pos() for pointer in pointers} == before
+        assert "without overlap" in widget.status_label.text()
+    finally:
+        widget.close()
+
+
+def test_definition_layout_arrangement_ignores_loop_virtual_node_in_mixed_selection(
+    tmp_path,
+) -> None:
+    _app()
+    widget = WorkflowDefinitionGraphWidget(
+        navigation_settings=QSettings(
+            str(tmp_path / "arrangement-loop-virtual.ini"), QSettings.Format.IniFormat
+        ),
+        presentation_mode="v2",
+    )
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: arrange, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            '  - repeat: {for: {in: "${ .items }", each: item}, '
+            'do: [{set: {value: "${ .item }"}}]}',
+            "  - finish: {set: {value: done}}",
+            "",
+        )
+    )
+    try:
+        assert widget.set_source(source)
+        widget.resize(1_020, 700)
+        widget.show()
+        widget.set_read_only(False)
+        widget.set_edit_controls_expanded(True)
+        _app().processEvents()
+        loop_item = widget.node_items["/do/0/repeat"]
+        finish_item = widget.node_items["/do/1/finish"]
+        assert widget._movable_node_item("/do/0/repeat") is None
+        loop_item.setSelected(True)
+        finish_item.setSelected(True)
+        _app().processEvents()
+        assert len(widget.graph_scene.selectedItems()) == 2
+        assert widget._movable_selected_positions() == {}
+        assert widget.layout_arrangement_button is not None
+        assert not widget.layout_arrangement_button.isEnabled()
+    finally:
+        widget.close()
+
+
+def test_definition_alignment_preview_updates_switch_edges_and_preserves_session_layout(
+    tmp_path,
+) -> None:
+    widget = _make_arrangement_widget(tmp_path, "arrangement-switch-geometry")
+    source = widget.model.source_yaml
+    pointers = ("/do/0/choose", "/do/1/alpha", "/do/2/beta")
+    try:
+        _select_layout_group(widget, pointers)
+        _place_layout_nodes(
+            widget,
+            {
+                "/do/0/choose": (120.0, -170.0),
+                "/do/1/alpha": (-240.0, 140.0),
+                "/do/2/beta": (310.0, 40.0),
+            },
+        )
+        trunk = widget._switch_trunk_items["/do/0/choose"]
+        split = widget._switch_split_items["/do/0/choose"]
+        branch_index = next(
+            index
+            for index, edge in enumerate(widget.model.edges)
+            if edge.source == "/do/0/choose" and edge.label == "beta"
+        )
+        branch = next(item for item in widget._edge_items if item.data(7) == branch_index)
+        arrow = widget._edge_arrow_items[branch_index]
+        label = widget._edge_label_items[branch_index]
+        trunk_before = tuple(trunk.data(6))
+        split_before = split.sceneBoundingRect().center()
+        branch_before = tuple(branch.data(6))
+        arrow_before = arrow.sceneBoundingRect().center()
+        label_before = label.pos()
+
+        widget.layout_arrangement_actions["align_left"].trigger()
+        _app().processEvents()
+
+        assert tuple(trunk.data(6)) != trunk_before
+        assert split.sceneBoundingRect().center() != split_before
+        assert tuple(branch.data(6)) != branch_before
+        assert arrow.sceneBoundingRect().center() != arrow_before
+        assert label.pos() != label_before
+        assert all(
+            item.scene() is widget.graph_scene for item in (trunk, split, branch, arrow, label)
+        )
+        assert widget._selected_node_pointers == set(pointers)
+        assert set(widget._layout_preview_positions) == set(pointers)
+        assert widget.model is not None and widget.model.source_yaml == source
+        assert "session-only preview" in widget.status_label.text()
+    finally:
+        widget.close()
+
+
 def test_v2_graph_edit_toggle_gates_movement_and_cancels_an_active_drag() -> None:
     application = _app()
     editor = WorkflowDefinitionEditorWidget(
@@ -1095,6 +1562,8 @@ def test_v2_graph_edit_toggle_gates_movement_and_cancels_an_active_drag() -> Non
     assert not widget.layout_editing_enabled
     assert widget.graph_navigation_toolbar.snap_action is not None
     assert not widget.graph_navigation_toolbar.snap_action.isEnabled()
+    assert widget.layout_arrangement_button is not None
+    assert not widget.layout_arrangement_button.isEnabled()
 
     _click_definition_node(widget, "/do/0/first")
     _click_definition_node(widget, "/do/1/second", Qt.KeyboardModifier.ControlModifier)
@@ -1111,6 +1580,9 @@ def test_v2_graph_edit_toggle_gates_movement_and_cancels_an_active_drag() -> Non
     presentation.graph_edit_toggle_button.click()
     assert widget.layout_editing_enabled
     assert widget.graph_navigation_toolbar.snap_action.isEnabled()
+    assert widget.layout_arrangement_button.isEnabled()
+    assert widget.layout_arrangement_actions["align_left"].isEnabled()
+    assert not widget.layout_arrangement_actions["distribute_horizontal"].isEnabled()
     assert widget._selected_node_pointers == {"/do/0/first", "/do/1/second"}
     start = widget.graph_view.mapFromScene(first.sceneBoundingRect().center())
     _drag_graph_view(widget.graph_view, start, start + QPoint(80, 55))
@@ -1126,6 +1598,8 @@ def test_v2_graph_edit_toggle_gates_movement_and_cancels_an_active_drag() -> Non
     presentation.graph_edit_toggle_button.setChecked(False)
     assert not widget.layout_editing_enabled
     assert not widget.graph_navigation_toolbar.snap_action.isEnabled()
+    assert not widget.layout_arrangement_button.isEnabled()
+    assert all(not action.isEnabled() for action in widget.layout_arrangement_actions.values())
     _send_left_drag_move(widget.graph_view, start + QPoint(115, 78))
     QTest.mouseRelease(
         widget.graph_view.viewport(),
