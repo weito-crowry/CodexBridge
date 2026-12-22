@@ -147,6 +147,95 @@ def _make_widget(kind: GraphKind, settings: QSettings) -> QWidget:
     return widget
 
 
+@pytest.mark.parametrize("kind", ("definition", "execution"))
+def test_initial_graph_layout_is_grid_aligned_and_independent_of_grid_settings(
+    tmp_path, kind: GraphKind
+) -> None:
+    _app()
+    baseline = _make_widget(
+        kind,
+        QSettings(str(tmp_path / f"{kind}-layout-default.ini"), QSettings.Format.IniFormat),
+    )
+    configured_settings = QSettings(
+        str(tmp_path / f"{kind}-layout-grid-settings.ini"), QSettings.Format.IniFormat
+    )
+    configured_settings.setValue(WORKFLOW_GRAPH_GRID_VISIBLE_KEY, True)
+    configured_settings.setValue(WORKFLOW_GRAPH_GRID_SPACING_KEY, 50)
+    configured_settings.setValue(WORKFLOW_GRAPH_SNAP_ENABLED_KEY, True)
+    configured = _make_widget(kind, configured_settings)
+
+    def layout_signature(widget: QWidget) -> dict[str, tuple[float, float, float, float]]:
+        if isinstance(widget, WorkflowDefinitionGraphWidget):
+            items = widget._display_items.values()
+        else:
+            assert isinstance(widget, WorkflowExecutionGraphWidget)
+            items = widget.node_items.values()
+        signature: dict[str, tuple[float, float, float, float]] = {}
+        for item in items:
+            position = item.pos()
+            bounds = item.boundingRect()
+            signature[str(item.data(0))] = (
+                position.x(),
+                position.y(),
+                bounds.width(),
+                bounds.height(),
+            )
+            assert position.x() % DEFAULT_WORKFLOW_GRAPH_GRID_SPACING == 0
+            assert position.y() % DEFAULT_WORKFLOW_GRAPH_GRID_SPACING == 0
+            assert bounds.width() % DEFAULT_WORKFLOW_GRAPH_GRID_SPACING == 0
+            assert bounds.height() % DEFAULT_WORKFLOW_GRAPH_GRID_SPACING == 0
+        return signature
+
+    baseline_signature = layout_signature(baseline)
+    configured_signature = layout_signature(configured)
+    assert baseline_signature == configured_signature
+    assert any(values[0] < 0 for values in baseline_signature.values())
+
+    toolbar = baseline.graph_navigation_toolbar
+    toolbar.grid_visible_action.trigger()
+    toolbar.grid_spacing_actions[50].trigger()
+    if kind == "definition":
+        assert isinstance(baseline, WorkflowDefinitionGraphWidget)
+        baseline.set_read_only(False)
+        baseline.set_layout_editing_enabled(True)
+        assert toolbar.snap_action is not None and toolbar.snap_action.isEnabled()
+        toolbar.snap_action.trigger()
+    _app().processEvents()
+    assert layout_signature(baseline) == baseline_signature
+
+    baseline.close()
+    configured.close()
+
+
+def test_definition_first_small_drag_does_not_correct_initial_layout_offset(tmp_path) -> None:
+    _app()
+    settings = QSettings(
+        str(tmp_path / "definition-first-grid-drag.ini"), QSettings.Format.IniFormat
+    )
+    settings.setValue(WORKFLOW_GRAPH_SNAP_ENABLED_KEY, True)
+    widget = _make_widget("definition", settings)
+    assert isinstance(widget, WorkflowDefinitionGraphWidget)
+    widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
+    item = widget.node_items["/do/0/first"]
+    before = QPointF(item.pos())
+    assert before.x() % DEFAULT_WORKFLOW_GRAPH_GRID_SPACING == 0
+    assert before.y() % DEFAULT_WORKFLOW_GRAPH_GRID_SPACING == 0
+    _select_node(widget, "definition", "/do/0/first")
+
+    widget._apply_layout_preview_delta(
+        {"/do/0/first": before},
+        "/do/0/first",
+        QPointF(3.0, -4.0),
+        temporary_snap_disable=False,
+    )
+
+    assert item.pos() == before
+    assert not widget._layout_preview_positions
+    assert not widget._layout_preview_changed
+    widget.close()
+
+
 def _make_arrangement_widget(tmp_path, settings_name: str) -> WorkflowDefinitionGraphWidget:
     _app()
     widget = WorkflowDefinitionGraphWidget(

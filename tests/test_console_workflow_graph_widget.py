@@ -671,6 +671,11 @@ def test_expanded_loop_modes_keep_repeat_and_zero_iteration_routes_on_shape_outl
         assert start.visual_shape == "loop_start"
         assert child_id not in widget.node_items
         widget._toggle_loop(outer_id)
+        for item in (*widget.node_items.values(), *widget._loop_end_items.values()):
+            assert item.pos().x() % 20 == 0
+            assert item.pos().y() % 20 == 0
+            assert item.boundingRect().width() % 20 == 0
+            assert item.boundingRect().height() % 20 == 0
 
         start = widget.node_items[outer_id]
         end = widget._loop_end_items[outer_id]

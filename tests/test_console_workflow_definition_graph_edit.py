@@ -607,6 +607,11 @@ def test_expanded_definition_loop_edges_attach_to_the_matching_loop_outlines() -
         widget._toggle_loop(pointer)
     assert f"@loop:{empty_for}:start" in widget._display_items
     assert f"@loop:{empty_for}:end" in widget._display_items
+    for item in widget._display_items.values():
+        assert item.pos().x() % 20 == 0
+        assert item.pos().y() % 20 == 0
+        assert item.boundingRect().width() % 20 == 0
+        assert item.boundingRect().height() % 20 == 0
 
     path_items = {
         (
@@ -1288,6 +1293,16 @@ def test_switch_route_shape_depends_on_visible_edge_count_in_both_graphs() -> No
         assert run_entry.sceneBoundingRect().bottom() < first_run.sceneBoundingRect().top()
         assert run_exit.sceneBoundingRect().top() > last_run.sceneBoundingRect().bottom()
         run_axis = first_run.sceneBoundingRect().center().x()
+        for real_items in (
+            tuple(definition._display_items.values()),
+            (*execution.node_items.values(), *execution._loop_end_items.values()),
+        ):
+            assert real_items
+            for item in real_items:
+                assert item.pos().x() % 20 == 0
+                assert item.pos().y() % 20 == 0
+                assert item.boundingRect().width() % 20 == 0
+                assert item.boundingRect().height() % 20 == 0
 
         definition_paths = [
             item

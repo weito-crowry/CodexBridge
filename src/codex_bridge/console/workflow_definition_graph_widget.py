@@ -74,7 +74,6 @@ from .workflow_graph_presentation import (
     WorkflowLoopDisplay,
     WorkflowNodeShape,
     apply_workflow_edge_selection,
-    centered_node_left,
     default_node_shape,
     edge_label_position,
     loop_edge_display_endpoints,
@@ -90,6 +89,10 @@ from .workflow_graph_presentation import (
     switch_vertex_branch_geometry,
     workflow_edge_selection_at,
     workflow_edge_selection_identities,
+    workflow_graph_layout_node_position,
+    workflow_graph_layout_node_size,
+    workflow_graph_layout_row_position,
+    workflow_graph_layout_row_steps,
     workflow_node_display_label,
 )
 
@@ -1467,7 +1470,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             expanded: bool | None = None,
         ) -> _DefinitionGraphNodeItem:
             shape = self._shape_overrides.get(display_id, shape)
-            width, height = size_for(shape)
+            width, height = workflow_graph_layout_node_size(*size_for(shape))
             mode = mode_for(node)
             child = scope_map.get(node.child_scope or "")
             tooltip = f"{node.operation} · {node.pointer}\n{tr('Internal task name')}: {node.name}"
@@ -1503,7 +1506,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             item.setPos(
                 preview_position
                 if preview_position is not None
-                else QPointF(centered_node_left(center_x, width), y)
+                else workflow_graph_layout_node_position(center_x, y, width)
             )
             self.graph_scene.addItem(item)
             self._display_items[display_id] = item
@@ -1597,7 +1600,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                         start_id,
                         label_for(node),
                         node_center_x,
-                        placement_row * 114.0,
+                        workflow_graph_layout_row_position(placement_row),
                         default_node_shape(node.operation, loop_mode=mode),
                         main=True,
                         expanded=expanded,
@@ -1612,7 +1615,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                         end_id,
                         label_for(node, ending=True),
                         node_center_x,
-                        row * 114.0,
+                        workflow_graph_layout_row_position(row),
                         default_node_shape(node.operation, loop_mode=mode, loop_end=True),
                         main=False,
                     )
@@ -1626,7 +1629,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                         node.pointer,
                         label_for(node),
                         node_center_x,
-                        placement_row * 114.0,
+                        workflow_graph_layout_row_position(placement_row),
                         default_node_shape(node.operation, loop_mode=node.loop_mode),
                         main=True,
                     )
@@ -1635,7 +1638,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 if branch_count:
                     required_gap = 64.0 + 14.0 * max(0, branch_count - 1)
                     node_height = last.boundingRect().height() if last is not None else 76.0
-                    row_steps = max(1, int((node_height + required_gap + 113.0) // 114.0))
+                    row_steps = workflow_graph_layout_row_steps(node_height, required_gap)
                     row = row - 1 + row_steps
                 if active_group is not None and pointer == active_group[-1]:
                     row -= len(active_group) - 1

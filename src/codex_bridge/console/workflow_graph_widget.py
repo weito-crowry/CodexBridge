@@ -46,7 +46,6 @@ from .workflow_graph_presentation import (
     WorkflowLoopDisplay,
     WorkflowNodeShape,
     apply_workflow_edge_selection,
-    centered_node_left,
     default_node_shape,
     edge_label_position,
     loop_edge_display_endpoints,
@@ -62,6 +61,10 @@ from .workflow_graph_presentation import (
     switch_vertex_branch_geometry,
     workflow_edge_selection_at,
     workflow_edge_selection_identities,
+    workflow_graph_layout_node_position,
+    workflow_graph_layout_node_size,
+    workflow_graph_layout_row_position,
+    workflow_graph_layout_row_steps,
     workflow_node_display_label,
 )
 
@@ -492,7 +495,9 @@ class _WorkflowNodeItem(QGraphicsObject):
             self.operation, loop_mode=self.loop_mode
         )
         self.is_loop_end = self.visual_shape == "loop_end"
-        self._width, self._height = self._dimensions(self.visual_shape)
+        self._width, self._height = workflow_graph_layout_node_size(
+            *self._dimensions(self.visual_shape)
+        )
         self.state = cast(str, node["state"])
         self.display_state_override: str | None = None
         self.observation_state: str | None = None
@@ -1344,7 +1349,9 @@ class WorkflowExecutionGraphWidget(QWidget):
             if loop_scope is not None:
                 child_count, summary, aggregate = loop_summary(node_id, loop_scope)
                 item.set_loop_summary(child_count, summary, aggregate)
-            item.setPos(centered_node_left(center_x, item.boundingRect().width()), y)
+            item.setPos(
+                workflow_graph_layout_node_position(center_x, y, item.boundingRect().width())
+            )
             self.graph_scene.addItem(item)
             visible[display_id or node_id] = item
             if display_id is None or display_id == node_id or display_id.endswith(":start"):
@@ -1413,7 +1420,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                     start_item = add_node(
                         node,
                         node_center_x,
-                        placement_row * 132.0 + 30.0,
+                        workflow_graph_layout_row_position(placement_row),
                         display_id=f"@loop:{node_id}:start",
                         expanded=expanded,
                     )
@@ -1426,22 +1433,25 @@ class WorkflowExecutionGraphWidget(QWidget):
                     end_item = add_node(
                         node,
                         node_center_x,
-                        current_row * 132.0 + 30.0,
+                        workflow_graph_layout_row_position(current_row),
                         display_id=f"@loop:{node_id}:end",
                         display_shape="loop_end",
                     )
                     last = end_item
                     current_row += 1
                     continue
-                item = add_node(node, node_center_x, placement_row * 132.0 + 30.0)
+                item = add_node(
+                    node,
+                    node_center_x,
+                    workflow_graph_layout_row_position(placement_row),
+                )
                 first = first or item
                 last = item
                 branch_count = switch_edge_counts.get(node_id, 0)
                 if branch_count:
                     source_height = item.boundingRect().height()
                     required_gap = 64.0 + 14.0 * max(0, branch_count - 1)
-                    row_steps = max(1, int((source_height + required_gap + 131.0) // 132.0))
-                    current_row += row_steps
+                    current_row += workflow_graph_layout_row_steps(source_height, required_gap)
                 else:
                     current_row += 1
                 if active_group is not None and node_id == active_group[-1]:
