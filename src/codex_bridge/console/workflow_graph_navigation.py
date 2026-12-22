@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from math import isfinite
+from math import ceil, floor, isfinite
 from typing import Literal
 
-from PySide6.QtCore import QPoint, QRectF, QSettings, Qt, Signal
-from PySide6.QtGui import QKeyEvent, QMouseEvent, QResizeEvent, QWheelEvent
+from PySide6.QtCore import QLineF, QPoint, QRect, QRectF, QSettings, Qt, Signal
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPalette,
+    QPen,
+    QResizeEvent,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -15,6 +25,7 @@ from PySide6.QtWidgets import (
     QGraphicsView,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QToolButton,
     QWidget,
 )
@@ -23,12 +34,34 @@ from .i18n import tr
 
 WorkflowGraphNavigationMode = Literal["select", "hand", "scroll"]
 WORKFLOW_GRAPH_NAVIGATION_MODE_KEY = "workflow/graph/navigation_mode"
+WORKFLOW_GRAPH_GRID_VISIBLE_KEY = "workflow/graph/grid_visible"
+WORKFLOW_GRAPH_GRID_SPACING_KEY = "workflow/graph/grid_spacing"
+WORKFLOW_GRAPH_SNAP_ENABLED_KEY = "workflow/graph/snap_enabled"
+WORKFLOW_GRAPH_GRID_SPACINGS = (10, 20, 50, 100)
+DEFAULT_WORKFLOW_GRAPH_GRID_SPACING = 20
 _NAVIGATION_MODES: tuple[WorkflowGraphNavigationMode, ...] = ("select", "hand", "scroll")
 _MODE_LABELS: tuple[tuple[WorkflowGraphNavigationMode, str], ...] = (
     ("select", "Select"),
     ("hand", "Hand"),
     ("scroll", "Scroll"),
 )
+
+
+def snap_workflow_graph_coordinate(coordinate: float, spacing: int) -> float:
+    """Snap a scene coordinate to the nearest supported grid interval."""
+    if spacing not in WORKFLOW_GRAPH_GRID_SPACINGS or not isfinite(coordinate):
+        return coordinate
+    return float(round(coordinate / spacing) * spacing)
+
+
+def workflow_graph_grid_render_spacing(spacing: int, zoom_level: float) -> int:
+    """Thin rendered grid lines at low zoom without changing the snap interval."""
+    if spacing not in WORKFLOW_GRAPH_GRID_SPACINGS:
+        spacing = DEFAULT_WORKFLOW_GRAPH_GRID_SPACING
+    if not isfinite(zoom_level) or zoom_level <= 0.0:
+        return spacing
+    interval_pixels = spacing * zoom_level
+    return spacing * max(1, ceil(10.0 / interval_pixels))
 
 
 class WorkflowGraphNavigationView(QGraphicsView):
@@ -51,6 +84,9 @@ class WorkflowGraphNavigationView(QGraphicsView):
         self._maximum_zoom = maximum_zoom
         self._auto_fit_on_resize = auto_fit_on_resize
         self._navigation_mode: WorkflowGraphNavigationMode = "select"
+        self._grid_visible = False
+        self._grid_spacing = DEFAULT_WORKFLOW_GRAPH_GRID_SPACING
+        self._snap_enabled = False
         self._user_adjusted_view = False
         self._space_pressed = False
         self._pan_button: Qt.MouseButton | None = None
@@ -70,6 +106,59 @@ class WorkflowGraphNavigationView(QGraphicsView):
     @property
     def zoom_level(self) -> float:
         return self.transform().m11()
+
+    @property
+    def grid_visible(self) -> bool:
+        return self._grid_visible
+
+    @property
+    def grid_spacing(self) -> int:
+        return self._grid_spacing
+
+    @property
+    def snap_enabled(self) -> bool:
+        return self._snap_enabled
+
+    def set_grid_visible(self, visible: bool) -> None:
+        if visible == self._grid_visible:
+            return
+        self._grid_visible = visible
+        self.viewport().update()
+
+    def set_grid_spacing(self, spacing: int) -> None:
+        if spacing not in WORKFLOW_GRAPH_GRID_SPACINGS or spacing == self._grid_spacing:
+            return
+        self._grid_spacing = spacing
+        if self._grid_visible:
+            self.viewport().update()
+
+    def set_snap_enabled(self, enabled: bool) -> None:
+        self._snap_enabled = enabled
+
+    def drawBackground(self, painter: QPainter, rect: QRect | QRectF) -> None:
+        super().drawBackground(painter, rect)
+        if not self._grid_visible:
+            return
+        scene_rect = QRectF(rect)
+        spacing = workflow_graph_grid_render_spacing(self._grid_spacing, self.zoom_level)
+        color = self.palette().color(QPalette.ColorRole.Mid)
+        color.setAlphaF(0.24)
+        pen = QPen(color)
+        pen.setCosmetic(True)
+
+        left = floor(scene_rect.left() / spacing) * spacing
+        top = floor(scene_rect.top() / spacing) * spacing
+        painter.save()
+        painter.setPen(pen)
+        x = float(left)
+        while x <= scene_rect.right() + spacing * 1e-9:
+            painter.drawLine(QLineF(x, scene_rect.top(), x, scene_rect.bottom()))
+            x += spacing
+        y = float(top)
+        while y <= scene_rect.bottom() + spacing * 1e-9:
+            painter.drawLine(QLineF(scene_rect.left(), y, scene_rect.right(), y))
+            y += spacing
+        painter.restore()
 
     def set_navigation_mode(self, mode: WorkflowGraphNavigationMode) -> None:
         if mode not in _NAVIGATION_MODES:
@@ -314,7 +403,7 @@ class WorkflowGraphNavigationView(QGraphicsView):
 
 
 class WorkflowGraphNavigationToolbar(QWidget):
-    """Mode, zoom, and fit controls shared by definition and execution graphs."""
+    """Navigation and optional grid controls shared by graph widgets."""
 
     def __init__(
         self,
@@ -322,6 +411,7 @@ class WorkflowGraphNavigationToolbar(QWidget):
         parent: QWidget | None = None,
         *,
         settings: QSettings | None = None,
+        show_snap_control: bool = True,
     ) -> None:
         super().__init__(parent)
         self.view = view
@@ -347,6 +437,31 @@ class WorkflowGraphNavigationToolbar(QWidget):
             button.clicked.connect(
                 lambda checked, current=mode: self._mode_clicked(current, checked)
             )
+
+        self.grid_button = self._tool_button("workflowGraphGridButton", "Grid", "▦")
+        self.grid_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.grid_menu = QMenu(self.grid_button)
+        self.grid_visible_action = self.grid_menu.addAction(tr("Show grid"))
+        self.grid_visible_action.setObjectName("workflowGraphGridVisibleAction")
+        self.grid_visible_action.setCheckable(True)
+        self.grid_spacing_menu = self.grid_menu.addMenu(tr("Grid spacing"))
+        self.grid_spacing_menu.setObjectName("workflowGraphGridSpacingMenu")
+        self._grid_spacing_group = QActionGroup(self.grid_spacing_menu)
+        self._grid_spacing_group.setExclusive(True)
+        self.grid_spacing_actions: dict[int, QAction] = {}
+        for spacing in WORKFLOW_GRAPH_GRID_SPACINGS:
+            action = self.grid_spacing_menu.addAction(str(spacing))
+            action.setCheckable(True)
+            self._grid_spacing_group.addAction(action)
+            self.grid_spacing_actions[spacing] = action
+        self.snap_action: QAction | None = None
+        if show_snap_control:
+            self.grid_menu.addSeparator()
+            self.snap_action = self.grid_menu.addAction(tr("Snap to grid"))
+            self.snap_action.setObjectName("workflowGraphSnapAction")
+            self.snap_action.setCheckable(True)
+        self.grid_button.setMenu(self.grid_menu)
+        layout.addWidget(self.grid_button)
 
         separator = QFrame(self)
         separator.setFrameShape(QFrame.Shape.VLine)
@@ -387,8 +502,38 @@ class WorkflowGraphNavigationToolbar(QWidget):
             if isinstance(saved_mode, str) and saved_mode in _NAVIGATION_MODES
             else "select"
         )
+        saved_grid_visible = bool(
+            self.settings.value(WORKFLOW_GRAPH_GRID_VISIBLE_KEY, False, type=bool)
+        )
+        saved_spacing_raw = self.settings.value(
+            WORKFLOW_GRAPH_GRID_SPACING_KEY, DEFAULT_WORKFLOW_GRAPH_GRID_SPACING
+        )
+        try:
+            saved_grid_spacing = int(str(saved_spacing_raw))
+        except (TypeError, ValueError):
+            saved_grid_spacing = DEFAULT_WORKFLOW_GRAPH_GRID_SPACING
+        if saved_grid_spacing not in WORKFLOW_GRAPH_GRID_SPACINGS:
+            saved_grid_spacing = DEFAULT_WORKFLOW_GRAPH_GRID_SPACING
+        saved_snap_enabled = bool(
+            self.settings.value(WORKFLOW_GRAPH_SNAP_ENABLED_KEY, False, type=bool)
+        )
+        self.view.set_grid_visible(saved_grid_visible)
+        self.view.set_grid_spacing(saved_grid_spacing)
+        self.view.set_snap_enabled(saved_snap_enabled)
+        self.grid_visible_action.setChecked(saved_grid_visible)
+        self.grid_spacing_actions[saved_grid_spacing].setChecked(True)
+        if self.snap_action is not None:
+            self.snap_action.setChecked(saved_snap_enabled)
+
         self.mode_buttons[saved_navigation_mode].setChecked(True)
         self.view.set_navigation_mode(saved_navigation_mode)
+        self.grid_visible_action.toggled.connect(self._grid_visibility_changed)
+        for spacing, action in self.grid_spacing_actions.items():
+            action.triggered.connect(
+                lambda _checked=False, current=spacing: self._grid_spacing_changed(current)
+            )
+        if self.snap_action is not None:
+            self.snap_action.toggled.connect(self._snap_changed)
         self.view.zoom_changed.connect(self._sync_zoom_label)
         self.view.selection_availability_changed.connect(self.fit_selection_button.setEnabled)
         self._sync_zoom_label(self.view.zoom_level)
@@ -409,6 +554,21 @@ class WorkflowGraphNavigationToolbar(QWidget):
         self.settings.setValue(self.settings_key, mode)
         self.settings.sync()
         self.view.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _grid_visibility_changed(self, visible: bool) -> None:
+        self.view.set_grid_visible(visible)
+        self.settings.setValue(WORKFLOW_GRAPH_GRID_VISIBLE_KEY, visible)
+        self.settings.sync()
+
+    def _grid_spacing_changed(self, spacing: int) -> None:
+        self.view.set_grid_spacing(spacing)
+        self.settings.setValue(WORKFLOW_GRAPH_GRID_SPACING_KEY, spacing)
+        self.settings.sync()
+
+    def _snap_changed(self, enabled: bool) -> None:
+        self.view.set_snap_enabled(enabled)
+        self.settings.setValue(WORKFLOW_GRAPH_SNAP_ENABLED_KEY, enabled)
+        self.settings.sync()
 
     def _sync_zoom_label(self, zoom_level: float) -> None:
         self.zoom_label.setText(f"{zoom_level * 100:.0f}%")

@@ -813,6 +813,7 @@ class WorkflowExecutionGraphWidget(QWidget):
             self.graph_view,
             self,
             settings=navigation_settings,
+            show_snap_control=False,
         )
         layout.addWidget(self.graph_navigation_toolbar)
         self.graph_view.setMinimumWidth(360)
