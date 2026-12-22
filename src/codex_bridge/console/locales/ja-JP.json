@@ -1134,6 +1134,8 @@
   "Show grid": "グリッドを表示",
   "Grid spacing": "グリッド間隔",
   "Snap to grid": "グリッドにスナップ",
+  "Multiple nodes selected · {p0}": "複数ノード選択中: {p0}件",
+  "Node movement is a session-only preview; layout changes are not saved.": "ノード移動はこのセッション内のプレビューで、レイアウト変更は保存されません。",
   "Connection source": "接続元",
   "Connection target": "接続先",
   "Condition": "条件",
