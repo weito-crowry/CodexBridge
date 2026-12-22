@@ -9,6 +9,7 @@ from PySide6.QtGui import (
     QColor,
     QFontDatabase,
     QFontMetricsF,
+    QMouseEvent,
     QPainter,
     QPainterPath,
     QPalette,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QGraphicsScene,
     QGraphicsSceneMouseEvent,
     QGraphicsTextItem,
+    QGraphicsView,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -59,6 +61,7 @@ from .workflow_definition_graph_model import (
 from .workflow_graph_navigation import (
     WorkflowGraphNavigationToolbar,
     WorkflowGraphNavigationView,
+    snap_workflow_graph_coordinate,
     union_workflow_graph_item_bounds,
 )
 from .workflow_graph_presentation import (
@@ -111,6 +114,15 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         )
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self._owner: WorkflowDefinitionGraphWidget | None = None
+        self._range_selection_start: QPoint | None = None
+        self._range_selection_base: set[str] = set()
+        self._range_selection_control = False
+        self._range_selection_dragged = False
+        self._node_move_press_position: QPoint | None = None
+        self._node_move_press_scene: QPointF | None = None
+        self._node_move_pointer: str | None = None
+        self._node_move_start_positions: dict[str, QPointF] = {}
+        self._node_move_active = False
 
     def fit_graph(self) -> None:
         scene = self.scene()
@@ -141,6 +153,119 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         else:
             owner.clear_edge_selection()
 
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        owner = self._owner
+        position = event.position().toPoint()
+        self._range_selection_start = None
+        self._range_selection_base.clear()
+        self._range_selection_control = False
+        self._range_selection_dragged = False
+        self._node_move_press_position = None
+        self._node_move_press_scene = None
+        self._node_move_pointer = None
+        self._node_move_start_positions.clear()
+        self._node_move_active = False
+
+        if (
+            owner is not None
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.navigation_mode == "select"
+            and not self._space_pressed
+        ):
+            control = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            pointer = owner._movable_node_pointer_at(position)
+            if pointer is not None:
+                self._node_move_press_position = position
+                self._node_move_press_scene = self.mapToScene(position)
+                self._node_move_pointer = pointer
+            elif not owner._node_hit_at(position) and owner._edge_selection_at(position) is None:
+                if not owner.has_unapplied_property_fragment:
+                    self._range_selection_start = position
+                    self._range_selection_base = (
+                        owner._movable_selected_pointers() if control else set()
+                    )
+                    self._range_selection_control = control
+                    self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
+
+        super().mousePressEvent(event)
+        if owner is not None and self._node_move_pointer is not None:
+            positions = owner._movable_selected_positions()
+            if self._node_move_pointer in positions:
+                self._node_move_start_positions = positions
+            else:
+                self._node_move_press_position = None
+                self._node_move_press_scene = None
+                self._node_move_pointer = None
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if (
+            self._node_move_pointer is not None
+            and self._node_move_press_position is not None
+            and self._node_move_press_scene is not None
+            and self._node_move_start_positions
+            and event.buttons() & Qt.MouseButton.LeftButton
+            and self.navigation_mode == "select"
+        ):
+            position = event.position().toPoint()
+            if (
+                not self._node_move_active
+                and (position - self._node_move_press_position).manhattanLength()
+                > QApplication.startDragDistance()
+            ):
+                self._node_move_active = True
+            if self._node_move_active and self._owner is not None:
+                delta = self.mapToScene(position) - self._node_move_press_scene
+                temporary_snap_disable = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+                self._owner._apply_layout_preview_delta(
+                    self._node_move_start_positions,
+                    self._node_move_pointer,
+                    delta,
+                    temporary_snap_disable=temporary_snap_disable,
+                )
+                event.accept()
+                return
+
+        if (
+            self._range_selection_start is not None
+            and event.buttons() & Qt.MouseButton.LeftButton
+            and not self._range_selection_dragged
+        ):
+            self._range_selection_dragged = (
+                event.position().toPoint() - self._range_selection_start
+            ).manhattanLength() > QApplication.startDragDistance()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        owner = self._owner
+        range_start = self._range_selection_start
+        range_base = set(self._range_selection_base)
+        range_control = self._range_selection_control
+        range_dragged = self._range_selection_dragged or (
+            range_start is not None
+            and (event.position().toPoint() - range_start).manhattanLength()
+            > QApplication.startDragDistance()
+        )
+        node_move_active = self._node_move_active
+        super().mouseReleaseEvent(event)
+        if range_start is not None:
+            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+            if owner is not None:
+                selected = owner._movable_pointers_from_selected_items() if range_dragged else set()
+                if range_control:
+                    selected.update(range_base)
+                owner._replace_node_selection(selected)
+        elif node_move_active and owner is not None:
+            owner._finish_layout_preview()
+        self._range_selection_start = None
+        self._range_selection_base.clear()
+        self._range_selection_control = False
+        self._range_selection_dragged = False
+        self._node_move_press_position = None
+        self._node_move_press_scene = None
+        self._node_move_pointer = None
+        self._node_move_start_positions.clear()
+        self._node_move_active = False
+
     def selection_bounds(self) -> QRectF | None:
         owner = self._owner
         if owner is None:
@@ -150,6 +275,9 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
             return union_workflow_graph_item_bounds(
                 item for item in owner.graph_scene.items() if item.data(8) == selection
             )
+        selected_items = owner.graph_scene.selectedItems()
+        if len(selected_items) > 1:
+            return union_workflow_graph_item_bounds(selected_items)
         selected_id = owner._selected_display_id or owner._selected_pointer
         item = owner._display_items.get(selected_id or "") or owner._node_items.get(
             owner._selected_pointer or ""
@@ -158,10 +286,7 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
 
     def clear_selected_edge(self) -> bool:
         owner = self._owner
-        if owner is None or owner._selected_edge is None:
-            return False
-        owner.clear_edge_selection()
-        return True
+        return owner.clear_graph_selection() if owner is not None else False
 
 
 class _DefinitionGraphNodeItem(QGraphicsObject):
@@ -290,6 +415,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._stale = False
         self._selected_pointer: str | None = None
         self._selected_display_id: str | None = None
+        self._selected_node_pointers: set[str] = set()
         self._selected_edge: WorkflowEdgeSelection | None = None
         self._selected_property: WorkflowGraphProperty | None = None
         self._property_fragment_baseline: str | None = None
@@ -301,6 +427,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._restoring_shape_selection = False
         self._node_items: dict[str, QGraphicsItem] = {}
         self._display_items: dict[str, _DefinitionGraphNodeItem] = {}
+        self._visible_items: dict[str, QGraphicsItem] = {}
+        self._edge_arrow_items: dict[int, QGraphicsPathItem] = {}
+        self._edge_label_items: dict[int, QGraphicsTextItem] = {}
+        self._switch_trunk_items: dict[str, QGraphicsPathItem] = {}
+        self._switch_split_items: dict[str, QGraphicsEllipseItem] = {}
+        self._layout_preview_positions: dict[str, QPointF] = {}
+        self._layout_preview_changed = False
         self._expanded_loop_pointers: set[str] = set()
         self._shape_overrides: dict[str, WorkflowNodeShape] = {}
         self.edit_controls_panel: QWidget | None = None
@@ -545,6 +678,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if self._terminal_message_dirty:
             self.status_label.setText(tr("Apply or discard the terminal message first"))
             return False
+        self._layout_preview_positions.clear()
+        self._layout_preview_changed = False
         prior_scope = self.current_scope_pointer
         self.model = parse_workflow_definition_graph(source_yaml)
         self._stale = False
@@ -564,6 +699,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 tr("Graph is partial · {p0}", p0=reason) if reason else tr("Graph view is ready")
             )
         self._selected_pointer = None
+        self._selected_node_pointers.clear()
         self._selected_edge = None
         self._selected_property = None
         self._property_fragment_baseline = None
@@ -613,6 +749,158 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def node_items(self) -> dict[str, QGraphicsItem]:
         return dict(self._node_items)
 
+    def _movable_node_item(self, pointer: str) -> _DefinitionGraphNodeItem | None:
+        model = self.model
+        item = self._node_items.get(pointer)
+        if (
+            model is None
+            or model.error is not None
+            or not isinstance(item, _DefinitionGraphNodeItem)
+            or item.pointer != pointer
+            or item.display_id.endswith((":start", ":end"))
+        ):
+            return None
+        try:
+            node = model.node(pointer)
+        except KeyError:
+            return None
+        if node.loop_mode is not None or node.operation in {
+            "for",
+            "while",
+            "repeat-until",
+        }:
+            return None
+        return item
+
+    def _movable_node_pointer_at(self, position: QPoint) -> str | None:
+        if self._read_only or self._stale or self.has_unapplied_property_fragment:
+            return None
+        point = self.graph_view.mapToScene(position)
+        for item in self.graph_scene.items(point):
+            current: QGraphicsItem | None = item
+            while current is not None:
+                if isinstance(current, _DefinitionGraphNodeItem):
+                    pointer = current.data(1)
+                    if isinstance(pointer, str) and self._movable_node_item(pointer) is current:
+                        return pointer
+                    break
+                current = current.parentItem()
+        return None
+
+    def _movable_pointers_from_selected_items(self) -> set[str]:
+        pointers: set[str] = set()
+        for item in self.graph_scene.selectedItems():
+            pointer = item.data(1)
+            if isinstance(pointer, str) and self._movable_node_item(pointer) is item:
+                pointers.add(pointer)
+        return pointers
+
+    def _movable_selected_pointers(self) -> set[str]:
+        return self._movable_pointers_from_selected_items()
+
+    def _movable_selected_positions(self) -> dict[str, QPointF]:
+        selected_items = self.graph_scene.selectedItems()
+        if not selected_items:
+            return {}
+        positions: dict[str, QPointF] = {}
+        for item in selected_items:
+            pointer = item.data(1)
+            if (
+                not isinstance(pointer, str)
+                or self._movable_node_item(pointer) is not item
+                or pointer in positions
+            ):
+                return {}
+            positions[pointer] = item.pos()
+        return positions
+
+    def _replace_node_selection(self, pointers: set[str]) -> bool:
+        if self.has_unapplied_property_fragment:
+            self.status_label.setText(
+                tr(
+                    "Apply or discard the property fragment first"
+                    if self._property_fragment_dirty
+                    else "Apply or discard the terminal message first"
+                )
+            )
+            return False
+        selected_items = {
+            pointer: item
+            for pointer in pointers
+            if (item := self._movable_node_item(pointer)) is not None
+        }
+        self._restoring_selection = True
+        try:
+            self.graph_scene.clearSelection()
+            for pointer in sorted(selected_items):
+                selected_items[pointer].setSelected(True)
+        finally:
+            self._restoring_selection = False
+        self._selected_edge = None
+        self._apply_edge_selection()
+        self._selection_changed()
+        return True
+
+    def clear_graph_selection(self) -> bool:
+        if self.has_unapplied_property_fragment:
+            self.status_label.setText(
+                tr(
+                    "Apply or discard the property fragment first"
+                    if self._property_fragment_dirty
+                    else "Apply or discard the terminal message first"
+                )
+            )
+            return False
+        if self._selected_edge is None and not self.graph_scene.selectedItems():
+            return False
+        self._restoring_selection = True
+        try:
+            self.graph_scene.clearSelection()
+        finally:
+            self._restoring_selection = False
+        self._selected_edge = None
+        self._apply_edge_selection()
+        self._selection_changed()
+        return True
+
+    def _apply_layout_preview_delta(
+        self,
+        start_positions: dict[str, QPointF],
+        anchor_pointer: str,
+        delta: QPointF,
+        *,
+        temporary_snap_disable: bool,
+    ) -> None:
+        if (
+            self._read_only
+            or self._stale
+            or self.has_unapplied_property_fragment
+            or anchor_pointer not in start_positions
+        ):
+            return
+        if self.graph_view.snap_enabled and not temporary_snap_disable:
+            spacing = self.graph_view.grid_spacing
+            delta = QPointF(
+                snap_workflow_graph_coordinate(delta.x(), spacing),
+                snap_workflow_graph_coordinate(delta.y(), spacing),
+            )
+        for pointer, start_position in start_positions.items():
+            item = self._movable_node_item(pointer)
+            if item is None:
+                continue
+            position = start_position + delta
+            item.setPos(position)
+            self._layout_preview_positions[pointer] = QPointF(position)
+        self._layout_preview_changed = True
+        self._refresh_layout_preview_geometry()
+
+    def _finish_layout_preview(self) -> None:
+        if self._layout_preview_changed:
+            self.status_label.setText(
+                tr("Node movement is a session-only preview; layout changes are not saved.")
+            )
+            self._layout_preview_changed = False
+
     def _node_hit_at(self, position: QPoint) -> bool:
         point = self.graph_view.mapToScene(position)
         known_nodes = (*self._node_items.values(), *self._display_items.values())
@@ -655,6 +943,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._restoring_selection = False
         self._selected_pointer = None
         self._selected_display_id = None
+        self._selected_node_pointers.clear()
         self._selected_property = None
         self._property_fragment_baseline = None
         self._terminal_message_baseline = None
@@ -815,6 +1104,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_edge = selected_edge
         self._scene_text_items.clear()
         self._edge_items.clear()
+        self._edge_arrow_items.clear()
+        self._edge_label_items.clear()
+        self._switch_trunk_items.clear()
+        self._switch_split_items.clear()
+        self._visible_items.clear()
         self._node_items.clear()
         self._display_items.clear()
         self.property_list.clear()
@@ -822,6 +1116,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         _set_plain_text_without_signal(self.property_editor, "")
         self._selected_pointer = None
         self._selected_display_id = None
+        self._selected_node_pointers.clear()
         self._selected_property = None
         self._terminal_message_baseline = None
         self._terminal_message_configured = False
@@ -935,7 +1230,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 expanded=expanded,
                 toggle=self._toggle_loop if expanded is not None else None,
             )
-            item.setPos(centered_node_left(center_x, width), y)
+            preview_position = self._layout_preview_positions.get(node.pointer) if main else None
+            item.setPos(
+                preview_position
+                if preview_position is not None
+                else QPointF(centered_node_left(center_x, width), y)
+            )
             self.graph_scene.addItem(item)
             self._display_items[display_id] = item
             visible[display_id] = item
@@ -1258,6 +1558,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 stem_item.setZValue(-1.1)
                 self.graph_scene.addItem(stem_item)
                 self._edge_items.append(stem_item)
+                self._switch_trunk_items[switch_id] = stem_item
                 split_item = QGraphicsEllipseItem(
                     QRectF(split_point.x() - 4.0, split_point.y() - 4.0, 8.0, 8.0)
                 )
@@ -1270,6 +1571,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 split_item.setData(11, split_item.brush())
                 split_item.setToolTip(tr("Switch branch point"))
                 self.graph_scene.addItem(split_item)
+                self._switch_split_items[switch_id] = split_item
 
         loop_displays = tuple(
             WorkflowLoopDisplay(
@@ -1348,6 +1650,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             arrow_item.setData(11, arrow_brush)
             arrow_item.setZValue(-1.0)
             self.graph_scene.addItem(arrow_item)
+            self._edge_arrow_items[edge_index] = arrow_item
             label_text = self._display_edge_label(edge.kind, edge.label or "")
             if label_text:
                 label = self.graph_scene.addText(label_text)
@@ -1370,6 +1673,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                         label.boundingRect().height(),
                     )
                 )
+                self._edge_label_items[edge_index] = label
 
         if not visible:
             label = self.graph_scene.addText(tr("This scope has no recognized tasks"))
@@ -1377,6 +1681,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.graph_scene.setSceneRect(
             self.graph_scene.itemsBoundingRect().adjusted(-25.0, -25.0, 25.0, 25.0)
         )
+        self._visible_items = visible
         if preserve_view:
             self.graph_view.setTransform(transform)
             self.graph_view._user_adjusted_view = True
@@ -1483,10 +1788,169 @@ class WorkflowDefinitionGraphWidget(QWidget):
             (start, QPointF(lane_x, start.y()), QPointF(lane_x, end.y()), end)
         )
 
+    def _refresh_layout_preview_geometry(self) -> None:
+        model = self.model
+        if model is None:
+            return
+        visible = self._visible_items
+        edge_items = {
+            index: item for item in self._edge_items if isinstance((index := item.data(7)), int)
+        }
+        node_map = {node.pointer: node for node in model.nodes}
+        switch_edges: dict[str, list[tuple[int, WorkflowGraphEdge]]] = {}
+        for edge_index, edge in enumerate(model.edges):
+            source_node = node_map.get(edge.source)
+            if (
+                edge_index in edge_items
+                and edge.kind in {"branch", "fallthrough"}
+                and source_node is not None
+                and source_node.operation == "switch"
+            ):
+                switch_edges.setdefault(edge.source, []).append((edge_index, edge))
+
+        branch_routes: dict[int, WorkflowEdgeGeometry] = {}
+        for switch_id, outgoing in switch_edges.items():
+            source_item = visible.get(switch_id)
+            if source_item is None:
+                continue
+            source_bounds = source_item.sceneBoundingRect()
+            source_path = self._item_path(source_item)
+            trunk_start = shape_port_point(source_path, source_bounds, "bottom")
+            split_point = QPointF(trunk_start.x(), trunk_start.y() + 22.0)
+            target_counts: dict[str, int] = {}
+            prepared: list[tuple[int, WorkflowGraphEdge, QGraphicsItem, int]] = []
+            for edge_index, edge in outgoing:
+                target_item = visible.get(edge.target)
+                if target_item is None:
+                    continue
+                target_rank = target_counts.get(edge.target, 0)
+                target_counts[edge.target] = target_rank + 1
+                prepared.append((edge_index, edge, target_item, target_rank))
+
+            obstacles_by_target = [
+                [
+                    item.sceneBoundingRect()
+                    for identity, item in visible.items()
+                    if identity not in {switch_id, edge.target}
+                ]
+                for _edge_index, edge, _target_item, _target_rank in prepared
+            ]
+            if len(prepared) == 1:
+                edge_index, edge, target_item, _target_rank = prepared[0]
+                geometry = switch_vertex_branch_geometry(
+                    source_path,
+                    source_bounds,
+                    self._item_path(target_item),
+                    target_item.sceneBoundingRect(),
+                    obstacles_by_target[0],
+                    source_port="bottom",
+                )
+                branch_routes[edge_index] = geometry
+            elif len(prepared) == 2:
+                primary_index = switch_primary_edge_index([edge.kind for _, edge, _, _ in prepared])
+                if primary_index is not None:
+                    geometries = switch_two_branch_geometries(
+                        source_path,
+                        source_bounds,
+                        [
+                            (self._item_path(target_item), target_item.sceneBoundingRect())
+                            for _edge_index, _edge, target_item, _target_rank in prepared
+                        ],
+                        obstacles_by_target,
+                        primary_index=primary_index,
+                    )
+                    branch_routes.update(
+                        (edge_index, geometry)
+                        for (edge_index, _edge, _target_item, _target_rank), geometry in zip(
+                            prepared, geometries, strict=True
+                        )
+                    )
+            elif len(prepared) >= 3:
+                for branch_order, (edge_index, edge, target_item, target_rank) in enumerate(
+                    prepared
+                ):
+                    branch_routes[edge_index] = switch_branch_geometry(
+                        split_point,
+                        source_bounds,
+                        self._item_path(target_item),
+                        target_item.sceneBoundingRect(),
+                        obstacles_by_target[branch_order],
+                        target_rank=target_rank,
+                        target_count=target_counts[edge.target],
+                        branch_order=branch_order,
+                    )
+                trunk = self._switch_trunk_items.get(switch_id)
+                if trunk is not None:
+                    path = QPainterPath(trunk_start)
+                    path.lineTo(split_point)
+                    trunk.setPath(path)
+                    trunk.setData(
+                        6,
+                        ((trunk_start.x(), trunk_start.y()), (split_point.x(), split_point.y())),
+                    )
+                split_item = self._switch_split_items.get(switch_id)
+                if split_item is not None:
+                    split_item.setRect(
+                        QRectF(split_point.x() - 4.0, split_point.y() - 4.0, 8.0, 8.0)
+                    )
+
+        node_obstacles = [item.sceneBoundingRect() for item in dict.fromkeys(visible.values())]
+        label_rects: list[QRectF] = []
+        for edge_index, edge in enumerate(model.edges):
+            edge_item = edge_items.get(edge_index)
+            if edge_item is None:
+                continue
+            edge_geometry = branch_routes.get(edge_index)
+            if edge_geometry is None:
+                endpoints = edge_item.data(9)
+                if (
+                    not isinstance(endpoints, tuple)
+                    or len(endpoints) != 2
+                    or not all(isinstance(value, str) for value in endpoints)
+                    or endpoints[0] not in visible
+                    or endpoints[1] not in visible
+                ):
+                    continue
+                edge_geometry = self._edge_geometry(endpoints[0], endpoints[1], visible, edge.kind)
+            edge_item.setPath(edge_geometry.path)
+            edge_item.setData(4, edge_geometry.start)
+            edge_item.setData(5, edge_geometry.end)
+            edge_item.setData(
+                6,
+                tuple((point.x(), point.y()) for point in edge_geometry.points),
+            )
+            arrow_item = self._edge_arrow_items.get(edge_index)
+            if arrow_item is not None:
+                arrow_item.setPath(edge_geometry.arrowhead)
+            label = self._edge_label_items.get(edge_index)
+            if label is not None:
+                label_position = edge_label_position(
+                    edge_geometry.points,
+                    (label.boundingRect().width(), label.boundingRect().height()),
+                    node_obstacles,
+                    label_rects,
+                )
+                label.setPos(label_position)
+                label_rects.append(
+                    QRectF(
+                        label_position.x(),
+                        label_position.y(),
+                        label.boundingRect().width(),
+                        label.boundingRect().height(),
+                    )
+                )
+
+        view_center = self.graph_view.mapToScene(self.graph_view.viewport().rect().center())
+        bounds = self.graph_scene.itemsBoundingRect().adjusted(-25.0, -25.0, 25.0, 25.0)
+        self.graph_scene.setSceneRect(self.graph_scene.sceneRect().united(bounds))
+        self.graph_view.centerOn(view_center)
+        self.graph_view.viewport().update()
+
     def _selection_changed(self) -> None:
         if self._restoring_selection:
             return
-        selected_item = next(iter(self.graph_scene.selectedItems()), None)
+        selected_items = self.graph_scene.selectedItems()
+        selected_item = selected_items[0] if selected_items else None
         display_id = selected_item.data(0) if selected_item is not None else None
         selected = selected_item.data(1) if selected_item is not None else None
         if not isinstance(display_id, str):
@@ -1499,14 +1963,24 @@ class WorkflowDefinitionGraphWidget(QWidget):
         property_fragment_dirty = self.has_unapplied_property_fragment
         terminal_message_dirty = self._terminal_message_dirty
         if (property_fragment_dirty or terminal_message_dirty) and (
-            selected != self._selected_pointer or display_id != self._selected_display_id
+            len(selected_items) != 1
+            or selected != self._selected_pointer
+            or display_id != self._selected_display_id
         ):
             self._restoring_selection = True
             self.graph_scene.clearSelection()
-            prior = self._display_items.get(self._selected_display_id or "") or self.node_items.get(
-                self._selected_pointer or ""
-            )
-            if prior is not None:
+            prior_items = [
+                self._node_items[pointer]
+                for pointer in sorted(self._selected_node_pointers)
+                if pointer in self._node_items
+            ]
+            if not prior_items:
+                prior = self._display_items.get(
+                    self._selected_display_id or ""
+                ) or self.node_items.get(self._selected_pointer or "")
+                if prior is not None:
+                    prior_items = [prior]
+            for prior in prior_items:
                 prior.setSelected(True)
             self._restoring_selection = False
             self.status_label.setText(
@@ -1518,8 +1992,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
             )
             self.graph_view.refresh_selection_availability()
             return
-        self._selected_pointer = selected
-        self._selected_display_id = display_id
+        self._selected_pointer = selected if len(selected_items) <= 1 else None
+        self._selected_display_id = display_id if len(selected_items) <= 1 else None
+        self._selected_node_pointers = {
+            pointer for item in selected_items if isinstance((pointer := item.data(1)), str)
+        }
         self._selected_property = None
         self._property_fragment_baseline = None
         self._terminal_message_baseline = None
@@ -1527,7 +2004,21 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.property_list.clear()
         _set_plain_text_without_signal(self.property_editor, "")
         model = self.model
+        if len(selected_items) > 1:
+            self.node_identity_label.setText(
+                tr("Multiple nodes selected · {p0}", p0=len(selected_items))
+            )
+            self.open_child_scope_button.setEnabled(False)
+            self.branch_list.clear()
+            self.branch_panel.setVisible(False)
+            self._terminal_message_configured = False
+            self._show_terminal_message_editor(False)
+            self._sync_shape_controls()
+            self._update_property_controls()
+            self.graph_view.refresh_selection_availability()
+            return
         if selected is None or model is None:
+            self._selected_node_pointers.clear()
             self.node_identity_label.setText(tr("Select a node"))
             self.open_child_scope_button.setEnabled(False)
             self._show_terminal_message_editor(False)
