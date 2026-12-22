@@ -4,11 +4,17 @@ from typing import Any, Literal
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSettings, Qt
-from PySide6.QtGui import QColor, QMouseEvent, QPalette, QWheelEvent
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPalette, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QGraphicsScene, QWidget
+from PySide6.QtWidgets import QApplication, QGraphicsScene, QStyleOptionGraphicsItem, QWidget
 
+from codex_bridge.console.appearance import theme_for_scheme
 from codex_bridge.console.workflow_definition_graph_widget import WorkflowDefinitionGraphWidget
+from codex_bridge.console.workflow_definition_session import DefinitionEditingSession
+from codex_bridge.console.workflow_definitions_dialog import (
+    WorkflowDefinitionEditorWidget,
+    WorkflowDefinitionListWidget,
+)
 from codex_bridge.console.workflow_graph_navigation import (
     DEFAULT_WORKFLOW_GRAPH_GRID_SPACING,
     WORKFLOW_GRAPH_GRID_SPACING_KEY,
@@ -28,6 +34,29 @@ GraphKind = Literal["definition", "execution"]
 def _app() -> QApplication:
     app = QApplication.instance()
     return app if app is not None else QApplication([])
+
+
+def _render_definition_node(item: Any) -> QImage:
+    bounds = item.boundingRect()
+    image = QImage(
+        int(bounds.width()) + 8,
+        int(bounds.height()) + 8,
+        QImage.Format.Format_ARGB32,
+    )
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.translate(4.0, 4.0)
+    item.paint(painter, QStyleOptionGraphicsItem())
+    painter.end()
+    return image
+
+
+def _count_image_color(image: QImage, color: QColor) -> int:
+    return sum(
+        image.pixelColor(x, y).rgba() == color.rgba()
+        for y in range(image.height())
+        for x in range(image.width())
+    )
 
 
 def _definition_source() -> str:
@@ -133,17 +162,25 @@ def _drag_graph_view(
     move_modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
 ) -> None:
     QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, press_modifiers, start)
-    move_event = QMouseEvent(
-        QEvent.Type.MouseMove,
-        QPointF(end),
-        QPointF(view.viewport().mapToGlobal(end)),
-        Qt.MouseButton.NoButton,
-        Qt.MouseButton.LeftButton,
-        move_modifiers,
-    )
-    QApplication.sendEvent(view.viewport(), move_event)
+    _send_left_drag_move(view, end, move_modifiers)
     QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=end)
     _app().processEvents()
+
+
+def _send_left_drag_move(
+    view: WorkflowGraphNavigationView,
+    position: QPoint,
+    modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
+) -> None:
+    move_event = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(position),
+        QPointF(view.viewport().mapToGlobal(position)),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.LeftButton,
+        modifiers,
+    )
+    QApplication.sendEvent(view.viewport(), move_event)
 
 
 def _node_position(widget: QWidget, kind: GraphKind, node_id: str) -> QPoint:
@@ -472,6 +509,10 @@ def test_graph_grid_defaults_persist_and_restore_without_execution_snap_control(
     assert (toolbar.snap_action is not None) is (kind == "definition")
     if kind == "definition":
         assert toolbar.snap_action is not None
+        assert not toolbar.snap_action.isEnabled()
+        widget.set_read_only(False)
+        widget.set_layout_editing_enabled(True)
+        assert toolbar.snap_action.isEnabled()
         toolbar.snap_action.trigger()
         assert view.snap_enabled
         assert not view.grid_visible
@@ -523,6 +564,8 @@ def test_grid_settings_do_not_change_scene_items_bounds_selection_or_zoom(
     toolbar.grid_spacing_actions[10].trigger()
     if kind == "definition":
         assert toolbar.snap_action is not None
+        widget.set_read_only(False)
+        widget.set_layout_editing_enabled(True)
         toolbar.snap_action.trigger()
     _app().processEvents()
 
@@ -675,6 +718,49 @@ def test_definition_ctrl_click_adds_and_removes_nodes_and_restores_single_editin
     widget.close()
 
 
+@pytest.mark.parametrize("scheme", ("light", "dark"))
+def test_definition_single_and_multi_selection_frames_are_clear_and_distinct_from_edge_endpoints(
+    tmp_path, scheme: str
+) -> None:
+    application = _app()
+    original_palette = application.palette()
+    application.setPalette(theme_for_scheme(scheme).make_palette())
+    widget = WorkflowDefinitionGraphWidget(
+        navigation_settings=QSettings(
+            str(tmp_path / f"selection-frame-{scheme}.ini"), QSettings.Format.IniFormat
+        )
+    )
+    try:
+        assert widget.set_source(_definition_source())
+        widget.resize(1_020, 700)
+        widget.show()
+        widget.set_read_only(False)
+        application.processEvents()
+        first = widget.node_items["/do/0/first"]
+        second = widget.node_items["/do/1/second"]
+
+        _click_definition_node(widget, "/do/0/first")
+        palette = application.palette()
+        selected_color = palette.color(QPalette.ColorRole.LinkVisited)
+        endpoint_color = palette.color(QPalette.ColorRole.Highlight)
+        single_selected_pixels = _count_image_color(_render_definition_node(first), selected_color)
+        assert single_selected_pixels > 0
+
+        _click_definition_node(widget, "/do/1/second", Qt.KeyboardModifier.ControlModifier)
+        multi_selected_pixels = _count_image_color(_render_definition_node(second), selected_color)
+        assert multi_selected_pixels > 0
+
+        edge_item = next(item for item in widget._edge_items if item.data(0) == "sequence")
+        assert widget.select_edge(edge_item.data(8))
+        endpoint_pixels = _count_image_color(_render_definition_node(first), endpoint_color)
+        assert endpoint_pixels > 0
+        assert _count_image_color(_render_definition_node(first), selected_color) == 0
+        assert single_selected_pixels > endpoint_pixels * 1.5
+    finally:
+        widget.close()
+        application.setPalette(original_palette)
+
+
 def test_definition_empty_drag_selects_movable_nodes_as_a_range(tmp_path) -> None:
     _app()
     widget = WorkflowDefinitionGraphWidget(
@@ -720,6 +806,7 @@ def test_definition_group_move_keeps_relative_positions_and_updates_edge_referen
     widget.resize(1_020, 700)
     widget.show()
     widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
     _app().processEvents()
     _click_definition_node(widget, "/do/0/first")
     _click_definition_node(widget, "/do/1/second", Qt.KeyboardModifier.ControlModifier)
@@ -789,6 +876,7 @@ def test_definition_pan_gestures_do_not_move_selected_node_group(
     widget.resize(1_020, 700)
     widget.show()
     widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
     _app().processEvents()
     _click_definition_node(widget, "/do/0/first")
     _click_definition_node(widget, "/do/1/second", Qt.KeyboardModifier.ControlModifier)
@@ -840,6 +928,7 @@ def test_definition_switch_trunk_and_branch_geometry_follow_group_preview(tmp_pa
     widget.resize(1_020, 700)
     widget.show()
     widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
     _app().processEvents()
     _click_definition_node(widget, "/do/0/choose")
     _click_definition_node(widget, "/do/1/alpha", Qt.KeyboardModifier.ControlModifier)
@@ -930,6 +1019,7 @@ def test_definition_move_snaps_delta_independently_of_grid_and_alt(
     widget.resize(1_020, 700)
     widget.show()
     widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
     _app().processEvents()
     toolbar = widget.graph_navigation_toolbar
     assert toolbar.snap_action is not None
@@ -937,20 +1027,28 @@ def test_definition_move_snaps_delta_independently_of_grid_and_alt(
         toolbar.snap_action.trigger()
     if grid_visible:
         toolbar.grid_visible_action.trigger()
+    first = widget.node_items["/do/0/first"]
+    second = widget.node_items["/do/1/second"]
+    first.setPos(QPointF(-103.0, 17.0))
+    second.setPos(QPointF(143.0, 131.0))
     _click_definition_node(widget, "/do/0/first")
-    item = widget.node_items["/do/0/first"]
-    before = item.pos()
-    start = widget.graph_view.mapFromScene(item.sceneBoundingRect().center())
+    _click_definition_node(widget, "/do/1/second", Qt.KeyboardModifier.ControlModifier)
+    first_before = first.pos()
+    second_before = second.pos()
+    relative_before = second_before - first_before
+    start = widget.graph_view.mapFromScene(first.sceneBoundingRect().center())
     end = start + QPoint(73, 47)
     raw_delta = widget.graph_view.mapToScene(end) - widget.graph_view.mapToScene(start)
-    expected = (
+    spacing = widget.graph_view.grid_spacing
+    expected_first = (
         QPointF(
-            round(raw_delta.x() / widget.graph_view.grid_spacing) * widget.graph_view.grid_spacing,
-            round(raw_delta.y() / widget.graph_view.grid_spacing) * widget.graph_view.grid_spacing,
+            round((first_before.x() + raw_delta.x()) / spacing) * spacing,
+            round((first_before.y() + raw_delta.y()) / spacing) * spacing,
         )
         if snap_enabled and not alt_held
-        else raw_delta
+        else first_before + raw_delta
     )
+    expected_delta = expected_first - first_before
 
     _drag_graph_view(
         widget.graph_view,
@@ -961,13 +1059,87 @@ def test_definition_move_snaps_delta_independently_of_grid_and_alt(
         ),
     )
 
-    actual = item.pos() - before
-    assert actual.x() == pytest.approx(expected.x(), abs=0.1)
-    assert actual.y() == pytest.approx(expected.y(), abs=0.1)
+    assert first.pos().x() == pytest.approx(expected_first.x(), abs=0.1)
+    assert first.pos().y() == pytest.approx(expected_first.y(), abs=0.1)
+    assert second.pos().x() == pytest.approx(second_before.x() + expected_delta.x(), abs=0.1)
+    assert second.pos().y() == pytest.approx(second_before.y() + expected_delta.y(), abs=0.1)
+    assert (second.pos() - first.pos()).x() == pytest.approx(relative_before.x(), abs=0.1)
+    assert (second.pos() - first.pos()).y() == pytest.approx(relative_before.y(), abs=0.1)
+    if snap_enabled and not alt_held:
+        assert first.pos().x() / spacing == pytest.approx(round(first.pos().x() / spacing))
+        assert first.pos().y() / spacing == pytest.approx(round(first.pos().y() / spacing))
     assert widget.graph_view.grid_visible is grid_visible
     assert widget.graph_view.snap_enabled is snap_enabled
     assert widget.model.source_yaml == _definition_source()
     widget.close()
+
+
+def test_v2_graph_edit_toggle_gates_movement_and_cancels_an_active_drag() -> None:
+    application = _app()
+    editor = WorkflowDefinitionEditorWidget(
+        session=DefinitionEditingSession(),
+        definition_list_widget=WorkflowDefinitionListWidget(),
+        default_tab="graph",
+        presentation_mode="v2",
+    )
+    editor.begin_new_draft()
+    source = _definition_source()
+    editor.yaml_editor.setPlainText(source)
+    widget = editor.graph_widget
+    assert widget.set_source(source)
+    editor.resize(1_020, 700)
+    editor.show()
+    application.processEvents()
+    presentation = editor.v2_presentation
+    assert presentation is not None
+    assert not widget.layout_editing_enabled
+    assert widget.graph_navigation_toolbar.snap_action is not None
+    assert not widget.graph_navigation_toolbar.snap_action.isEnabled()
+
+    _click_definition_node(widget, "/do/0/first")
+    _click_definition_node(widget, "/do/1/second", Qt.KeyboardModifier.ControlModifier)
+    first = widget.node_items["/do/0/first"]
+    second = widget.node_items["/do/1/second"]
+    first_before = first.pos()
+    second_before = second.pos()
+    start = widget.graph_view.mapFromScene(first.sceneBoundingRect().center())
+    _drag_graph_view(widget.graph_view, start, start + QPoint(80, 55))
+    assert first.pos() == first_before
+    assert second.pos() == second_before
+    assert widget._selected_node_pointers == {"/do/0/first", "/do/1/second"}
+
+    presentation.graph_edit_toggle_button.click()
+    assert widget.layout_editing_enabled
+    assert widget.graph_navigation_toolbar.snap_action.isEnabled()
+    assert widget._selected_node_pointers == {"/do/0/first", "/do/1/second"}
+    start = widget.graph_view.mapFromScene(first.sceneBoundingRect().center())
+    _drag_graph_view(widget.graph_view, start, start + QPoint(80, 55))
+    assert first.pos() != first_before
+    assert second.pos() != second_before
+    assert second.pos() - first.pos() == second_before - first_before
+
+    start = widget.graph_view.mapFromScene(first.sceneBoundingRect().center())
+    QTest.mousePress(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=start)
+    _send_left_drag_move(widget.graph_view, start + QPoint(45, 32))
+    interrupted_position = first.pos()
+    assert interrupted_position != first_before
+    presentation.graph_edit_toggle_button.setChecked(False)
+    assert not widget.layout_editing_enabled
+    assert not widget.graph_navigation_toolbar.snap_action.isEnabled()
+    _send_left_drag_move(widget.graph_view, start + QPoint(115, 78))
+    QTest.mouseRelease(
+        widget.graph_view.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=start + QPoint(115, 78),
+    )
+    assert first.pos() == interrupted_position
+    assert widget._selected_node_pointers == {"/do/0/first", "/do/1/second"}
+
+    start = widget.graph_view.mapFromScene(first.sceneBoundingRect().center())
+    _drag_graph_view(widget.graph_view, start, start + QPoint(80, 55))
+    assert first.pos() == interrupted_position
+    assert widget.model.source_yaml == source
+    editor.close()
 
 
 def test_definition_read_only_dirty_edits_and_loop_boundaries_block_node_movement(
@@ -992,6 +1164,7 @@ def test_definition_read_only_dirty_edits_and_loop_boundaries_block_node_movemen
     assert not widget._layout_preview_positions
 
     widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
     _click_definition_node(widget, "/do/0/first")
     fragment_text = widget.property_editor.toPlainText()
     widget.property_editor.setPlainText(fragment_text + " ")
