@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import atan2, cos, hypot, pi, sin
+from math import atan2, ceil, cos, hypot, pi, sin
 from typing import Literal
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
@@ -36,6 +36,9 @@ WORKFLOW_NODE_SHAPES: tuple[WorkflowNodeShape, ...] = (
     "loop_end",
 )
 _LOOP_MODES = frozenset({"for", "while", "repeat-until"})
+WORKFLOW_GRAPH_LAYOUT_GRID_SPACING = 20
+WORKFLOW_GRAPH_LAYOUT_ROW_SPACING = 140
+WORKFLOW_GRAPH_LAYOUT_COLUMN_SPACING = 320.0
 WorkflowPort = Literal["top", "bottom", "left", "right"]
 
 
@@ -284,6 +287,47 @@ def centered_node_left(center_x: float, width: float) -> float:
     return center_x - width / 2.0
 
 
+def workflow_graph_layout_dimension(required: float, *, centered: bool = False) -> float:
+    """Round a real node dimension up while keeping centered nodes on the layout grid."""
+    spacing = WORKFLOW_GRAPH_LAYOUT_GRID_SPACING * (2 if centered else 1)
+    return float(max(spacing, ceil(max(0.0, required) / spacing) * spacing))
+
+
+def workflow_graph_layout_node_size(width: float, height: float) -> tuple[float, float]:
+    """Return grid-aligned dimensions for a node centered on a grid-aligned axis."""
+    return (
+        workflow_graph_layout_dimension(width, centered=True),
+        workflow_graph_layout_dimension(height),
+    )
+
+
+def workflow_graph_layout_coordinate(coordinate: float) -> float:
+    """Round an automatic-layout coordinate to the standard 20-unit grid."""
+    spacing = WORKFLOW_GRAPH_LAYOUT_GRID_SPACING
+    return float(round(coordinate / spacing) * spacing)
+
+
+def workflow_graph_layout_node_position(center_x: float, top_y: float, width: float) -> QPointF:
+    """Place a real node on-grid without shifting its centered layout axis."""
+    center = workflow_graph_layout_coordinate(center_x)
+    aligned_width = workflow_graph_layout_dimension(width, centered=True)
+    return QPointF(
+        centered_node_left(center, aligned_width), workflow_graph_layout_coordinate(top_y)
+    )
+
+
+def workflow_graph_layout_row_position(row: int) -> float:
+    """Return an automatic-layout row origin on the standard grid."""
+    return float(row * WORKFLOW_GRAPH_LAYOUT_ROW_SPACING)
+
+
+def workflow_graph_layout_row_steps(node_height: float, required_gap: float) -> int:
+    """Find grid-spaced rows that preserve the minimum clear gap after a branch node."""
+    grid = WORKFLOW_GRAPH_LAYOUT_GRID_SPACING
+    aligned_gap = ceil(max(0.0, required_gap) / grid) * grid
+    return max(1, ceil((node_height + aligned_gap) / WORKFLOW_GRAPH_LAYOUT_ROW_SPACING))
+
+
 def switch_primary_edge_index(edge_kinds: Sequence[str]) -> int | None:
     """Prefer an existing fallthrough edge, otherwise keep model edge order."""
     if not edge_kinds:
@@ -297,7 +341,7 @@ def switch_parallel_branch_layout(
     switch_ids: Sequence[str],
     *,
     center_x: float,
-    column_spacing: float = 320.0,
+    column_spacing: float = WORKFLOW_GRAPH_LAYOUT_COLUMN_SPACING,
     parallelizable_node_ids: frozenset[str] | None = None,
 ) -> tuple[dict[str, float], tuple[tuple[str, ...], ...]]:
     """Place direct Switch branches in columns only when the CFG has a real join.

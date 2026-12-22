@@ -3,6 +3,8 @@ from __future__ import annotations
 from PySide6.QtCore import QPointF, QRectF
 
 from codex_bridge.console.workflow_graph_presentation import (
+    WORKFLOW_GRAPH_LAYOUT_GRID_SPACING,
+    WORKFLOW_GRAPH_LAYOUT_ROW_SPACING,
     WORKFLOW_NODE_SHAPES,
     centered_node_left,
     default_node_shape,
@@ -12,6 +14,10 @@ from codex_bridge.console.workflow_graph_presentation import (
     switch_parallel_branch_layout,
     switch_primary_edge_index,
     switch_two_branch_geometries,
+    workflow_graph_layout_node_position,
+    workflow_graph_layout_node_size,
+    workflow_graph_layout_row_position,
+    workflow_graph_layout_row_steps,
     workflow_node_display_label,
 )
 
@@ -72,6 +78,19 @@ def test_centered_node_positions_keep_different_widths_on_the_same_axis() -> Non
     assert all(
         abs(centered_node_left(center_x, width) + width / 2.0 - center_x) < 0.01 for width in widths
     )
+
+
+def test_initial_layout_dimensions_and_positions_use_the_standard_grid() -> None:
+    assert WORKFLOW_GRAPH_LAYOUT_GRID_SPACING == 20
+    assert WORKFLOW_GRAPH_LAYOUT_ROW_SPACING % WORKFLOW_GRAPH_LAYOUT_GRID_SPACING == 0
+    assert workflow_graph_layout_node_size(218.0, 76.0) == (240.0, 80.0)
+    assert workflow_graph_layout_node_size(276.0, 104.0) == (280.0, 120.0)
+
+    position = workflow_graph_layout_node_position(-320.0, -13.0, 280.0)
+    assert position == QPointF(-460.0, -20.0)
+    assert position.x() + 280.0 / 2.0 == -320.0
+    assert workflow_graph_layout_row_position(3) == 3 * WORKFLOW_GRAPH_LAYOUT_ROW_SPACING
+    assert workflow_graph_layout_row_steps(120.0, 64.0) == 2
 
 
 def test_switch_primary_edge_uses_existing_fallthrough_then_model_order() -> None:
