@@ -4,12 +4,22 @@ from typing import Any, Literal
 
 import pytest
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, Qt
-from PySide6.QtGui import QWheelEvent
+from PySide6.QtGui import QColor, QPalette, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QGraphicsScene, QWidget
 
 from codex_bridge.console.workflow_definition_graph_widget import WorkflowDefinitionGraphWidget
-from codex_bridge.console.workflow_graph_navigation import WORKFLOW_GRAPH_NAVIGATION_MODE_KEY
+from codex_bridge.console.workflow_graph_navigation import (
+    DEFAULT_WORKFLOW_GRAPH_GRID_SPACING,
+    WORKFLOW_GRAPH_GRID_SPACING_KEY,
+    WORKFLOW_GRAPH_GRID_SPACINGS,
+    WORKFLOW_GRAPH_GRID_VISIBLE_KEY,
+    WORKFLOW_GRAPH_NAVIGATION_MODE_KEY,
+    WORKFLOW_GRAPH_SNAP_ENABLED_KEY,
+    WorkflowGraphNavigationView,
+    snap_workflow_graph_coordinate,
+    workflow_graph_grid_render_spacing,
+)
 from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWidget
 
 GraphKind = Literal["definition", "execution"]
@@ -402,3 +412,174 @@ def test_execution_same_run_update_keeps_manual_zoom_selection_and_new_run_refit
     assert widget._selected_node_id is None
     assert not view._user_adjusted_view
     widget.close()
+
+
+@pytest.mark.parametrize("kind", ("definition", "execution"))
+def test_graph_grid_defaults_persist_and_restore_without_execution_snap_control(
+    tmp_path, kind: GraphKind
+) -> None:
+    _app()
+    settings_path = tmp_path / f"{kind}-grid-settings.ini"
+    settings = QSettings(str(settings_path), QSettings.Format.IniFormat)
+    widget = _make_widget(kind, settings)
+    toolbar = widget.graph_navigation_toolbar
+    view = widget.graph_view
+
+    assert not view.grid_visible
+    assert view.grid_spacing == DEFAULT_WORKFLOW_GRAPH_GRID_SPACING
+    assert not view.snap_enabled
+    assert not toolbar.grid_visible_action.isChecked()
+    assert tuple(toolbar.grid_spacing_actions) == WORKFLOW_GRAPH_GRID_SPACINGS
+    assert toolbar.grid_spacing_actions[DEFAULT_WORKFLOW_GRAPH_GRID_SPACING].isChecked()
+    assert (toolbar.snap_action is not None) is (kind == "definition")
+    if kind == "definition":
+        assert toolbar.snap_action is not None
+        toolbar.snap_action.trigger()
+        assert view.snap_enabled
+        assert not view.grid_visible
+        assert snap_workflow_graph_coordinate(26.0, view.grid_spacing) == 20.0
+        assert settings.value(WORKFLOW_GRAPH_SNAP_ENABLED_KEY, type=bool)
+    else:
+        assert toolbar.snap_action is None
+
+    toolbar.grid_visible_action.trigger()
+    toolbar.grid_spacing_actions[50].trigger()
+    assert view.grid_visible
+    assert view.grid_spacing == 50
+    assert settings.value(WORKFLOW_GRAPH_GRID_VISIBLE_KEY, type=bool)
+    assert settings.value(WORKFLOW_GRAPH_GRID_SPACING_KEY, type=int) == 50
+    widget.close()
+
+    restored_settings = QSettings(str(settings_path), QSettings.Format.IniFormat)
+    restored = _make_widget(kind, restored_settings)
+    assert restored.graph_view.grid_visible
+    assert restored.graph_view.grid_spacing == 50
+    assert restored.graph_view.snap_enabled is (kind == "definition")
+    assert (restored.graph_navigation_toolbar.snap_action is not None) is (kind == "definition")
+    restored.close()
+
+
+@pytest.mark.parametrize("kind", ("definition", "execution"))
+def test_grid_settings_do_not_change_scene_items_bounds_selection_or_zoom(
+    tmp_path, kind: GraphKind
+) -> None:
+    _app()
+    widget = _make_widget(
+        kind, QSettings(str(tmp_path / f"{kind}-grid-invariants.ini"), QSettings.Format.IniFormat)
+    )
+    _select_node(widget, kind, "/do/0/first")
+    view = widget.graph_view
+    scene = view.scene()
+    assert scene is not None
+    view.zoom_by(1.25)
+    item_count = len(scene.items())
+    scene_rect = scene.sceneRect()
+    scene_bounds = scene.itemsBoundingRect()
+    selection_bounds = view.selection_bounds()
+    zoom_level = view.zoom_level
+    horizontal_scroll = view.horizontalScrollBar().value()
+    vertical_scroll = view.verticalScrollBar().value()
+
+    toolbar = widget.graph_navigation_toolbar
+    toolbar.grid_visible_action.trigger()
+    toolbar.grid_spacing_actions[10].trigger()
+    if kind == "definition":
+        assert toolbar.snap_action is not None
+        toolbar.snap_action.trigger()
+    _app().processEvents()
+
+    assert len(scene.items()) == item_count
+    assert scene.sceneRect() == scene_rect
+    assert scene.itemsBoundingRect() == scene_bounds
+    assert view.selection_bounds() == selection_bounds
+    assert view.zoom_level == zoom_level
+    assert view.horizontalScrollBar().value() == horizontal_scroll
+    assert view.verticalScrollBar().value() == vertical_scroll
+    assert view.grid_visible and view.grid_spacing == 10
+    if kind == "definition":
+        assert isinstance(widget, WorkflowDefinitionGraphWidget)
+        assert widget._selected_pointer == "/do/0/first"
+    else:
+        assert isinstance(widget, WorkflowExecutionGraphWidget)
+        assert widget._selected_node_id == "/do/0/first"
+    widget.close()
+
+
+@pytest.mark.parametrize(
+    ("coordinate", "spacing", "expected"),
+    ((26.0, 10, 30.0), (-26.0, 10, -30.0), (31.0, 20, 40.0), (-31.0, 20, -40.0)),
+)
+def test_snap_coordinate_is_pure_and_handles_negative_scene_units(
+    coordinate: float, spacing: int, expected: float
+) -> None:
+    assert snap_workflow_graph_coordinate(coordinate, spacing) == expected
+    assert snap_workflow_graph_coordinate(coordinate, 15) == coordinate
+
+
+def test_grid_render_spacing_thins_only_drawing_interval() -> None:
+    assert workflow_graph_grid_render_spacing(10, 1.0) == 10
+    assert workflow_graph_grid_render_spacing(10, 0.25) == 40
+    assert workflow_graph_grid_render_spacing(20, 0.1) == 100
+    assert WORKFLOW_GRAPH_GRID_SPACINGS == (10, 20, 50, 100)
+
+
+@pytest.mark.parametrize("kind", ("definition", "execution"))
+def test_grid_settings_remain_compact_on_small_graph_widget(tmp_path, kind: GraphKind) -> None:
+    _app()
+    widget = _make_widget(
+        kind, QSettings(str(tmp_path / f"{kind}-small-grid.ini"), QSettings.Format.IniFormat)
+    )
+    widget.resize(620, 440)
+    _app().processEvents()
+    toolbar = widget.graph_navigation_toolbar
+
+    assert toolbar.grid_button.isVisible()
+    assert toolbar.grid_button.width() <= 40
+    assert toolbar.grid_button.menu() is toolbar.grid_menu
+    assert widget.graph_view.isVisible()
+    widget.close()
+
+
+@pytest.mark.parametrize("dark_theme", (False, True))
+def test_grid_background_draws_on_negative_scene_coordinates_for_both_themes(
+    dark_theme: bool,
+) -> None:
+    _app()
+    scene = QGraphicsScene()
+    scene.setSceneRect(QRectF(-1_000.0, -1_000.0, 2_000.0, 2_000.0))
+    view = WorkflowGraphNavigationView(scene, minimum_zoom=0.05, maximum_zoom=8.0)
+    view.resize(340, 300)
+    palette = QPalette()
+    if dark_theme:
+        palette.setColor(QPalette.ColorRole.Base, QColor("#202020"))
+        palette.setColor(QPalette.ColorRole.Window, QColor("#202020"))
+        palette.setColor(QPalette.ColorRole.Mid, QColor("#e0e0e0"))
+    else:
+        palette.setColor(QPalette.ColorRole.Base, QColor("#ffffff"))
+        palette.setColor(QPalette.ColorRole.Window, QColor("#ffffff"))
+        palette.setColor(QPalette.ColorRole.Mid, QColor("#404040"))
+    view.setPalette(palette)
+    view.set_grid_spacing(20)
+    view.set_grid_visible(True)
+    view.show()
+    view.reset_transform_to(1.0, user_adjusted=False)
+    view.centerOn(0.0, 0.0)
+    _app().processEvents()
+
+    image = view.viewport().grab().toImage()
+    line_point = view.mapFromScene(QPointF(-20.0, 5.0))
+    gap_point = view.mapFromScene(QPointF(-10.0, 5.0))
+    line_color = image.pixelColor(line_point)
+    gap_color = image.pixelColor(gap_point)
+    assert line_color != gap_color
+    assert (line_color.red() > gap_color.red()) is dark_theme
+
+    view.reset_transform_to(0.25, user_adjusted=True)
+    view.centerOn(50.0, -35.0)
+    _app().processEvents()
+    zoomed_image = view.viewport().grab().toImage()
+    zoomed_line = zoomed_image.pixelColor(view.mapFromScene(QPointF(-40.0, 5.0)))
+    zoomed_gap = zoomed_image.pixelColor(view.mapFromScene(QPointF(-20.0, 5.0)))
+    assert zoomed_line != zoomed_gap
+    assert scene.items() == []
+    view.close()
