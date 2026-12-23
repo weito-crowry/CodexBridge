@@ -2201,10 +2201,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     cast(float, saved_layout["x"]),
                     cast(float, saved_layout["y"]),
                 )
-                if main
-                and not self._layout_reset_all_preview
-                and node.scope_pointer == self.current_scope_pointer
-                and saved_layout is not None
+                if main and not self._layout_reset_all_preview and saved_layout is not None
                 else None
             )
             item.setPos(
