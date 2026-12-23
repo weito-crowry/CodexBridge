@@ -66,6 +66,98 @@ def _load_editable_graph(source: str) -> WorkflowDefinitionsDialog:
     return dialog
 
 
+def test_saved_layout_baseline_applies_by_scope_and_preview_undo_returns_to_baseline() -> None:
+    _app()
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - loop:",
+            '      for: {in: "${ .items }", each: item}',
+            "      do:",
+            "        - inside: {set: {value: 1}}",
+            "  - after: {set: {value: 2}}",
+        )
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    model = widget.model
+    assert model is not None and model.error is None
+    definition_id = dialog.current_definition_id
+    assert definition_id is not None
+    loop = next(node for node in model.nodes if node.name == "loop")
+    child = next(node for node in model.nodes if node.name == "inside")
+    after = next(node for node in model.nodes if node.name == "after")
+    child_scope = loop.child_scope
+    assert child_scope is not None and child.scope_pointer == child_scope
+    widget.select_node(loop.pointer)
+    before_transform = widget.graph_view.transform()
+
+    layout = {
+        "schema_version": 1,
+        "scopes": {
+            "/do": {
+                loop.pointer: {"x": 200, "y": 300, "shape": "diamond"},
+                after.pointer: {"x": 500, "y": 640},
+            },
+            child_scope: {child.pointer: {"x": -90, "y": 160, "shape": "hexagon"}},
+        },
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 1, layout) == "applied"
+    assert widget._selected_pointer == loop.pointer
+    assert widget.graph_view.transform() == before_transform
+    assert widget.node_items[loop.pointer].pos() == QPointF(200, 300)
+    assert widget.node_items[loop.pointer]._shape == "diamond"
+    assert widget.node_items[after.pointer].pos() == QPointF(500, 640)
+
+    widget.open_child_scope_button.click()
+    assert widget.current_scope_pointer == child_scope
+    assert widget.node_items[child.pointer].pos() == QPointF(-90, 160)
+    assert widget.node_items[child.pointer]._shape == "hexagon"
+    assert ("/do", loop.pointer) in widget._saved_layout_nodes
+    assert (child_scope, child.pointer) in widget._saved_layout_nodes
+
+    widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
+    assert widget.select_node(child.pointer)
+    baseline_position = widget.node_items[child.pointer].pos()
+    before = widget._capture_layout_preview_states({child.pointer: baseline_position})
+    preview_position = baseline_position + QPointF(40, 20)
+    assert widget._apply_layout_preview_positions({child.pointer: preview_position})
+    widget._finish_layout_preview(before)
+
+    assert widget.undo_layout_preview()
+    assert widget.node_items[child.pointer].pos() == baseline_position
+    assert child.pointer not in widget._layout_preview_positions
+    assert widget.redo_layout_preview()
+    assert widget.node_items[child.pointer].pos() == preview_position
+    dialog.force_close()
+
+
+def test_saved_layout_rejects_invalid_coordinates_and_shapes_without_partial_apply() -> None:
+    _app()
+    source = "document:\n  name: graph\ndo:\n  - first: {set: {value: 1}}\n"
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    model = widget.model
+    assert model is not None and model.error is None
+    node = model.nodes[0]
+    assert (
+        widget.apply_saved_layout_baseline(
+            "00000000-0000-4000-8000-000000000001",
+            1,
+            {
+                "schema_version": 1,
+                "scopes": {node.scope_pointer: {node.pointer: {"x": True, "y": 20}}},
+            },
+        )
+        == "invalid"
+    )
+    assert not widget._saved_layout_nodes
+    dialog.force_close()
+
+
 def test_add_node_is_one_undoable_source_preserving_edit() -> None:
     _app()
     source = "\n".join(

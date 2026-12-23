@@ -5,8 +5,10 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
+from codex_bridge.console.i18n import tr
 from codex_bridge.console.workflow_definitions_v1_adapter import WorkflowDefinitionsV1Adapter
 
 
@@ -42,6 +44,12 @@ class FakeDefinitionClient:
         self, definition_id: str, token: str, *, key: str, revision: int | None = None
     ) -> bool:
         self.calls.append(("detail", key, token, (definition_id, revision)))
+        return True
+
+    def get_control_workflow_definition_layout(
+        self, definition_id: str, revision: int, token: str, *, key: str
+    ) -> bool:
+        self.calls.append(("layout", key, token, (definition_id, revision)))
         return True
 
     def validate_control_workflow_definition(
@@ -137,6 +145,23 @@ def _detail(
     return payload
 
 
+def _layout(
+    definition_id: str,
+    definition_revision: int,
+    scopes: dict[str, object] | None = None,
+    *,
+    layout_revision: int = 0,
+) -> dict[str, object]:
+    return {
+        "definition_id": definition_id,
+        "definition_revision": definition_revision,
+        "layout_revision": layout_revision,
+        "created_at": None,
+        "schema_version": 1,
+        "layout": {"schema_version": 1, "scopes": {} if scopes is None else scopes},
+    }
+
+
 def _controller() -> tuple[FakeWindow, FakeDefinitionClient, WorkflowDefinitionsV1Adapter]:
     _app()
     window = FakeWindow()
@@ -184,6 +209,232 @@ def _load_one_definition(
     assert detail_call[0] == "detail"
     client.succeed(detail_call, 200, _detail(definition_id, revision))
     assert controller.dialog.current_definition_id == definition_id
+    layout_call = client.calls[-1]
+    assert layout_call[0] == "layout"
+    client.succeed(layout_call, 200, _layout(definition_id, revision))
+
+
+def test_controller_reads_and_applies_layout_for_exact_loaded_revision(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000014"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    client.succeed(
+        client.calls[-1],
+        200,
+        {"definitions": [_summary(definition_id, 3)], "next_cursor": None},
+    )
+    client.succeed(client.calls[-1], 200, _detail(definition_id, 3, source))
+
+    layout_call = client.calls[-1]
+    assert layout_call[0] == "layout"
+    assert layout_call[3] == (definition_id, 3)
+    client.succeed(
+        layout_call,
+        200,
+        _layout(
+            definition_id,
+            3,
+            {"/do": {"/do/0/first": {"x": -120, "y": 280, "shape": "ellipse"}}},
+            layout_revision=4,
+        ),
+    )
+
+    widget = controller.dialog.graph_widget
+    assert widget._saved_layout_definition_id == definition_id
+    assert widget._saved_layout_definition_revision == 3
+    assert widget.node_items["/do/0/first"].pos().x() == -120
+    assert widget.node_items["/do/0/first"].pos().y() == 280
+    assert widget.node_items["/do/0/first"]._shape == "ellipse"
+
+
+def test_controller_layout_revision_zero_keeps_automatic_layout_and_failure_is_nonblocking(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000015"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    client.succeed(
+        client.calls[-1],
+        200,
+        {"definitions": [_summary(definition_id, 1)], "next_cursor": None},
+    )
+    client.succeed(client.calls[-1], 200, _detail(definition_id, 1, source))
+    empty_layout_call = client.calls[-1]
+    assert empty_layout_call[0] == "layout"
+    client.succeed(empty_layout_call, 200, _layout(definition_id, 1))
+
+    widget = controller.dialog.graph_widget
+    automatic_position = widget.node_items["/do/0/first"].pos()
+    assert widget._saved_layout_definition_id == definition_id
+    assert not widget._saved_layout_nodes
+
+    controller.controller._select_latest()
+    detail_call = client.calls[-1]
+    assert detail_call[0] == "detail"
+    client.succeed(detail_call, 200, _detail(definition_id, 1, source))
+    layout_call = client.calls[-1]
+    assert layout_call[0] == "layout"
+    client.fail(layout_call, 503, "repository_unavailable")
+
+    assert controller.dialog.graph_widget.node_items["/do/0/first"].pos() == automatic_position
+    assert controller.dialog.status_label.text() == tr(
+        "Saved layout unavailable; showing automatic layout"
+    )
+    assert controller.dialog.run_saved_revision_button.isEnabled()
+
+
+def test_delayed_layout_response_does_not_replace_preview_or_dirty_source(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000016"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    client.succeed(
+        client.calls[-1],
+        200,
+        {"definitions": [_summary(definition_id, 1)], "next_cursor": None},
+    )
+    client.succeed(client.calls[-1], 200, _detail(definition_id, 1, source))
+    layout_call = client.calls[-1]
+    assert layout_call[0] == "layout"
+
+    widget = controller.dialog.graph_widget
+    pointer = "/do/0/first"
+    widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
+    assert widget.select_node(pointer)
+    before = widget._capture_layout_preview_states({pointer: widget.node_items[pointer].pos()})
+    preview_position = widget.node_items[pointer].pos() + QPointF(40, 20)
+    assert widget._apply_layout_preview_positions({pointer: preview_position})
+    widget._finish_layout_preview(before)
+    client.succeed(
+        layout_call,
+        200,
+        _layout(
+            definition_id,
+            1,
+            {"/do": {pointer: {"x": -400, "y": -200}}},
+            layout_revision=1,
+        ),
+    )
+    assert widget.node_items[pointer].pos() == preview_position
+    assert widget._saved_layout_definition_id is None
+
+    controller.dialog.latest_button.click()
+    detail_call = client.calls[-1]
+    client.succeed(detail_call, 200, _detail(definition_id, 1, source))
+    dirty_layout_call = client.calls[-1]
+    controller.dialog.yaml_editor.appendPlainText("# unsaved source")
+    assert controller.dialog.is_dirty
+    client.succeed(
+        dirty_layout_call,
+        200,
+        _layout(definition_id, 1, {"/do": {pointer: {"x": 900, "y": 800}}}, layout_revision=2),
+    )
+    assert widget._saved_layout_definition_id is None
+
+
+def test_layout_response_from_previous_revision_is_ignored_after_revision_switch(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000017"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    client.succeed(
+        client.calls[-1],
+        200,
+        {"definitions": [_summary(definition_id, 2)], "next_cursor": None},
+    )
+    client.succeed(client.calls[-1], 200, _detail(definition_id, 2, source))
+    old_layout_call = client.calls[-1]
+    assert old_layout_call[0] == "layout"
+
+    controller.dialog.revision_spin.setValue(1)
+    historical_detail_call = client.calls[-1]
+    assert historical_detail_call[0] == "detail"
+    assert historical_detail_call[3] == (definition_id, 1)
+    assert old_layout_call[1] in client.aborted
+    client.succeed(
+        old_layout_call,
+        200,
+        _layout(
+            definition_id,
+            2,
+            {"/do": {"/do/0/first": {"x": 800, "y": 800}}},
+            layout_revision=1,
+        ),
+    )
+    assert controller.dialog.graph_widget._saved_layout_definition_id is None
+
+    client.succeed(historical_detail_call, 200, _detail(definition_id, 1, source))
+    layout_call = client.calls[-1]
+    assert layout_call[0] == "layout"
+    assert layout_call[3] == (definition_id, 1)
+    client.succeed(
+        layout_call,
+        200,
+        _layout(
+            definition_id,
+            1,
+            {"/do": {"/do/0/first": {"x": -100, "y": 120}}},
+            layout_revision=2,
+        ),
+    )
+    assert controller.dialog.graph_widget._saved_layout_definition_revision == 1
+    assert controller.dialog.graph_widget.node_items["/do/0/first"].pos() == QPointF(-100, 120)
+
+
+def test_invalid_layout_payload_reports_fallback_without_blocking_saved_run(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000018"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    client.succeed(
+        client.calls[-1],
+        200,
+        {"definitions": [_summary(definition_id, 1)], "next_cursor": None},
+    )
+    client.succeed(client.calls[-1], 200, _detail(definition_id, 1, source))
+    layout_call = client.calls[-1]
+    invalid_payload = _layout(
+        definition_id,
+        1,
+        {"/do": {"/do/0/first": {"x": 500, "y": 600}}},
+        layout_revision=1,
+    )
+    invalid_layout = invalid_payload["layout"]
+    assert isinstance(invalid_layout, dict)
+    invalid_layout["schema_version"] = 2
+    client.succeed(layout_call, 200, invalid_payload)
+
+    assert controller.dialog.status_label.text() == tr(
+        "Saved layout unavailable; showing automatic layout"
+    )
+    assert controller.dialog.graph_widget._saved_layout_definition_id is None
+    assert controller.dialog.run_saved_revision_button.isEnabled()
 
 
 def test_definitions_controller_manual_paging_deduplicates_and_loads_exact_detail(

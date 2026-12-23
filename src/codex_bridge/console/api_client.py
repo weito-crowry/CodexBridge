@@ -525,6 +525,28 @@ class ApiClient(QObject):
             success_statuses=frozenset({200}),
         )
 
+    def get_control_workflow_definition_layout(
+        self,
+        definition_id: str,
+        revision: int,
+        token: str,
+        *,
+        key: str,
+    ) -> bool:
+        safe_id = self._workflow_path_id(definition_id)
+        if safe_id is None or type(revision) is not int or revision < 1:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "GET",
+            self._url(
+                f"/ui-api/control/workflow-definitions/{safe_id}/revisions/{revision}/layout"
+            ),
+            token,
+            key=key,
+            success_statuses=frozenset({200}),
+        )
+
     def update_control_workflow_definition_metadata(
         self,
         definition_id: str,

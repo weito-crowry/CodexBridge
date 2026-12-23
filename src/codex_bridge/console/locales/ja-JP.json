@@ -1281,6 +1281,7 @@
   "New definition draft": "新しい定義の編集中",
   "Not saved": "未保存",
   "Saved revision loaded": "保存済みrevisionを読み込みました",
+  "Saved layout unavailable; showing automatic layout": "保存済みレイアウトを取得できません。自動配置を表示します",
   "Summary not freshly verified": "一覧の情報は未検証です",
   "Latest revision verified": "最新revisionの内容を確認済み",
   "Verified": "検証済み",

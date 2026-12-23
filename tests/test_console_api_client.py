@@ -485,6 +485,50 @@ def test_api_client_gets_authenticated_bounded_graph_endpoints() -> None:
     assert successes == [("tasks", {"nodes": [], "edges": []}), ("events", {"events": []})]
 
 
+def test_api_client_gets_layout_for_exact_definition_revision() -> None:
+    _application()
+    payload = b'{"definition_id":"00000000-0000-4000-8000-000000000001"}'
+    reply = FakeReply(payload, status=200)
+    manager = FakeManager([reply])
+    client = ApiClient("http://127.0.0.1:18001", manager=manager)
+    successes: list[tuple[str, object]] = []
+    client.workflow_succeeded.connect(lambda key, _status, body: successes.append((key, body)))
+    token = "A" * 32
+
+    assert client.get_control_workflow_definition_layout(
+        "00000000-0000-4000-8000-000000000001", 7, token, key="layout"
+    )
+    request = manager.requests[0]
+    assert request.url().toString() == (
+        "http://127.0.0.1:18001/ui-api/control/workflow-definitions/"
+        "00000000-0000-4000-8000-000000000001/revisions/7/layout"
+    )
+    assert bytes(request.rawHeader("Authorization")) == f"Bearer {token}".encode()
+    assert bytes(request.rawHeader("Accept")) == b"application/json"
+    assert manager.post_bodies == []
+    reply.finished.emit()
+    assert successes == [("layout", {"definition_id": "00000000-0000-4000-8000-000000000001"})]
+
+
+def test_api_client_rejects_nonpositive_or_boolean_definition_layout_revision() -> None:
+    _application()
+    manager = FakeManager([])
+    client = ApiClient("http://127.0.0.1:18001", manager=manager)
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *failure: failures.append(failure))
+
+    for index, revision in enumerate((0, -1, True)):
+        assert not client.get_control_workflow_definition_layout(
+            "00000000-0000-4000-8000-000000000001",
+            revision,
+            "token",
+            key=f"invalid-layout-{index}",
+        )
+
+    assert manager.requests == []
+    assert [failure[2] for failure in failures] == ["invalid_request"] * 3
+
+
 def test_api_client_gets_and_updates_allowed_roots_with_control_bearer() -> None:
     _application()
     roots_payload = b'{"generation":1,"roots":[],"persistent_add_available":true}'

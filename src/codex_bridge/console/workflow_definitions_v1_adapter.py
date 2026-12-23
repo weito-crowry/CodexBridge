@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from typing import Literal
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QMessageBox, QWidget
@@ -116,6 +117,28 @@ class _WorkflowDefinitionsViewBinding(WorkflowDefinitionViewPort):
 
     def render_revision(self, payload: Mapping[str, object]) -> None:
         self.editor.render_revision(payload)
+
+    def capture_saved_layout_preview_generation(
+        self, definition_id: str, definition_revision: int
+    ) -> int | None:
+        return self.editor.capture_saved_layout_preview_generation(
+            definition_id, definition_revision
+        )
+
+    def apply_saved_layout(
+        self,
+        definition_id: str,
+        definition_revision: int,
+        layout: object,
+        *,
+        expected_preview_generation: int,
+    ) -> Literal["applied", "ignored", "invalid"]:
+        return self.editor.apply_saved_layout(
+            definition_id,
+            definition_revision,
+            layout,
+            expected_preview_generation=expected_preview_generation,
+        )
 
     def set_validation_result(self, payload: object, *, fingerprint: str) -> bool:
         return self.editor.set_validation_result(payload, fingerprint=fingerprint)
