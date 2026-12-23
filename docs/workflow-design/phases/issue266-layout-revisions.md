@@ -36,13 +36,16 @@ L2のendpoint拡張では、scope entry/exitとloop start/endを通常nodeと同
 
 ## L3 実行グラフへの適用
 
-- 実行画面はread-onlyのまま、既存`GET /layout`をexecution snapshotにpinnedされた正確な`definition_id`と`definition_revision`で呼び出す。run開始時のlayout revision pinは作らず、その定義revisionで現在最新のlayout snapshotを使う。
+- 実行画面はread-onlyのまま、既存`GET /layout`をexecution snapshotにpinnedされた正確な`definition_id`と`definition_revision`で呼び出す。このL3 sliceではrun開始時のlayout revision pinを作らず、その定義revisionで現在最新のlayout snapshotを使う。
 - rootはexecution snapshotのroot definition identityを使う。D6 childは現在選択中execution identityと、そのexecutionにpinnedされたdefinition identityを使う。同じdefinition revisionのexecution間でlayoutは共有する。identityが取れない場合、旧run、またはchildの保存graphがなく観測pointerへfallbackする表示には適用しない。latest definitionへのfallbackはしない。
+- loop候補を含むrootでは既存のexact definition graph GETで同一pinned definition revisionの静的構造を取得し、loop mode、子scope、loop edge routeを定義graphと揃える。取得に失敗した場合は既存の実行projection表示を保つ。通常のloop候補がないrootにはこの静的graph GETを行わない。
 - layout取得はrun/scope選択または画面再open/明示refreshに対して行い、通常のstatus/event pollingでは繰り返さない。controllerのepoch、選択generation、graph scope generation、実行identity、definition identityを照合し、遅延responseや認証切替後の結果を捨てる。child graph取得とevent pollingは継続する。
 - 座標とshapeはdefinition graphと同じv1 snapshot parserおよび表示scope lookupを使う。通常node、scope entry/exit、loop start/endを適用し、legacy loop pointerの値は所属scopeを直接表示するloop startに限ってfallbackする。expanded loop descendantは画面で直接表示されている最上位scopeのkeyでlookupし、child scopeを直接開いたgraphとは分離する。
 - 座標とshapeはedge構築前に適用する。未保存itemは従来の自動配置に残し、edge/label/switch/loopの接続はlayout後のnode geometryから計算する。取得失敗や不正responseはnon-blockingで自動配置へfallbackし、同一definition revisionの有効baselineがすでにあれば保持する。他identityのbaselineは流用しない。
 - V1実行graph snapshotにはexact pinned definition identityが含まれないため、L3 layoutを適用しない。既存V1表示を維持する。
 - 実行台帳、YAML、definition revision/hash/ETag/binding、DB schema、REST契約は変更しない。run開始時layout pin、L4以降のcarry-forward/flow direction/ports/display metadata/property UIは追加しない。
+
+承認済み方針変更・後続実装: ユーザーは実行開始時にLayout Revisionを固定することを希望している。root executionと各D6 child executionについて、それぞれの開始時にpinned definition ID/revisionに対応するLayout Revisionを固定し、revision 0も明示的に固定する。履歴表示は既存のexact layout GETで固定値を取得する。layout revisionが記録されていない旧runでは、同じpinned definition revisionの最新layoutをfallbackとして表示し、当時の配置ではないことを明示する。旧runの履歴に対する推測backfillは禁止する。この変更は今回のL3 loop projection修正へ混ぜず、永続化/APIを扱う独立PRとして、ChatGPTによる詳細設計と個別指示の後に実装する。
 
 ## L1 HTTP契約
 

@@ -41,6 +41,7 @@ from .workflow_execution_projection import (
     normalize_definition_graph,
     normalize_execution_events_page,
     normalize_execution_snapshot,
+    project_static_loop_edges,
 )
 from .workflow_graph_layout import WorkflowLayoutSnapshot, parse_workflow_layout_snapshot
 from .workflow_graph_widget import WorkflowExecutionGraphWidget, _safe_text
@@ -146,6 +147,9 @@ class WorkflowExecutionV2Widget(QWidget):
         self._selected_node_pointer: str | None = None
         self._selected_occurrence_identity: tuple[object, ...] | None = None
         self._child_graphs: OrderedDict[tuple[str, int], DefinitionStaticGraph | None] = (
+            OrderedDict()
+        )
+        self._root_graphs: OrderedDict[tuple[str, int], DefinitionStaticGraph | None] = (
             OrderedDict()
         )
         self._child_graph_pending: tuple[str, int] | None = None
@@ -387,6 +391,7 @@ class WorkflowExecutionV2Widget(QWidget):
             self._retry_pending = False
             self._reset_required = False
             self._child_graphs.clear()
+            self._root_graphs.clear()
             self._child_graph_pending = None
             self._current_graph_identity = None
         same_snapshot = (
@@ -482,6 +487,46 @@ class WorkflowExecutionV2Widget(QWidget):
         self._render_selected_graph()
         return True
 
+    def set_root_graph(self, definition_id: str, revision: int, payload: object) -> bool:
+        graph = normalize_definition_graph(definition_id, revision, payload)
+        identity = self.root_graph_request_identity
+        if graph is None or identity is None or identity[:2] != (definition_id, revision):
+            return False
+        key = (definition_id, revision)
+        self._root_graphs[key] = graph
+        self._root_graphs.move_to_end(key)
+        while len(self._root_graphs) > 16:
+            self._root_graphs.popitem(last=False)
+        self._render_selected_graph()
+        return True
+
+    def set_root_graph_unavailable(self, definition_id: str, revision: int) -> None:
+        identity = self.root_graph_request_identity
+        if identity is None or identity[:2] != (definition_id, revision):
+            return
+        key = (definition_id, revision)
+        self._root_graphs[key] = None
+        self._root_graphs.move_to_end(key)
+        while len(self._root_graphs) > 16:
+            self._root_graphs.popitem(last=False)
+        self._render_selected_graph()
+
+    def has_root_graph(self, definition_id: str, revision: int) -> bool:
+        key = (definition_id, revision)
+        return key in self._root_graphs and self._root_graphs[key] is not None
+
+    def is_root_graph_unavailable(self, definition_id: str, revision: int) -> bool:
+        key = (definition_id, revision)
+        return key in self._root_graphs and self._root_graphs[key] is None
+
+    def clear_root_graph_unavailable_cache(self) -> None:
+        for key in tuple(self._root_graphs):
+            if self._root_graphs[key] is None:
+                self._root_graphs.pop(key)
+
+    def clear_root_graph_cache(self) -> None:
+        self._root_graphs.clear()
+
     def set_child_graph_unavailable(self, definition_id: str, revision: int) -> None:
         self._child_graph_pending = None
         key = (definition_id, revision)
@@ -524,6 +569,7 @@ class WorkflowExecutionV2Widget(QWidget):
         self._selected_node_pointer = None
         self._selected_occurrence_identity = None
         self._child_graphs.clear()
+        self._root_graphs.clear()
         self._child_graph_pending = None
         self._current_graph_identity = None
         self.scope_tree.clear()
@@ -565,6 +611,35 @@ class WorkflowExecutionV2Widget(QWidget):
     def selected_scope_is_child(self) -> bool:
         scope = self._selected_scope()
         return scope is not None and scope.kind == "child"
+
+    @property
+    def root_graph_request_identity(self) -> tuple[str, int, str] | None:
+        snapshot = self._snapshot
+        if (
+            snapshot is None
+            or snapshot.root_definition_id is None
+            or type(snapshot.root_definition_revision) is not int
+            or snapshot.root_definition_revision < 1
+            or not any(
+                node.loop_mode in {"for", "while", "repeat-until"}
+                or node.operation in {"do", "for", "while", "repeat-until"}
+                for node in snapshot.nodes
+            )
+        ):
+            return None
+        scope = self._selected_scope()
+        if scope is not None and (
+            scope.kind != "root"
+            or scope.identity.execution_id != snapshot.run_id
+            or scope.identity.definition_id != snapshot.root_definition_id
+            or scope.identity.definition_revision != snapshot.root_definition_revision
+        ):
+            return None
+        return (
+            snapshot.root_definition_id,
+            snapshot.root_definition_revision,
+            snapshot.run_id,
+        )
 
     @property
     def layout_request_identity(self) -> tuple[str, int, str] | None:
@@ -990,6 +1065,9 @@ class WorkflowExecutionV2Widget(QWidget):
                 and snapshot.root_definition_revision >= 1
             ):
                 layout_identity_key = identity_key
+                saved_graph = self._root_graphs.get(identity_key)
+                if saved_graph is not None:
+                    nodes, edges = saved_graph.nodes, saved_graph.edges
             graph_version = snapshot.snapshot_version
         elif scope.kind == "child":
             identity_key = (scope.identity.definition_id, scope.identity.definition_revision)
@@ -1029,6 +1107,36 @@ class WorkflowExecutionV2Widget(QWidget):
         if saved_graph is None and scope is not None and scope.kind == "child" and not nodes:
             self._show_scope_pointers(scope.identity.execution_id)
             return
+        definition_nodes = (
+            {node.node_id: node for node in saved_graph.nodes} if saved_graph is not None else {}
+        )
+        adapter_nodes: list[dict[str, object]] = []
+        for node in nodes:
+            static_node = definition_nodes.get(node.node_id)
+            loop_mode = static_node.loop_mode if static_node is not None else node.loop_mode
+            adapter_node: dict[str, object] = {
+                "node_id": node.node_id,
+                "operation": node.operation,
+                "parent_scope": node.parent_scope,
+                "order": node.order,
+                "state": "unknown",
+                "completion_observed": False,
+                "executions": [],
+            }
+            if node.task_name is not None:
+                adapter_node["task_name"] = node.task_name
+            if node.definition_display_name is not None:
+                adapter_node["definition_display_name"] = node.definition_display_name
+            if loop_mode is not None:
+                adapter_node["loop_mode"] = loop_mode
+            if static_node is not None and static_node.child_scope is not None:
+                adapter_node["child_scope"] = static_node.child_scope
+            adapter_nodes.append(adapter_node)
+        projected_edges = (
+            project_static_loop_edges(saved_graph.nodes, saved_graph.edges)
+            if saved_graph is not None
+            else edges
+        )
         adapter = {
             "schema_version": 1,
             "workflow_id": self._workflow_id,
@@ -1039,36 +1147,30 @@ class WorkflowExecutionV2Widget(QWidget):
             "coverage_reason": snapshot.coverage_reason,
             "latest_event_id": snapshot.latest_event_id,
             "truncated": snapshot.truncated,
-            "nodes": [
-                {
-                    "node_id": node.node_id,
-                    "operation": node.operation,
-                    "parent_scope": node.parent_scope,
-                    "order": node.order,
-                    **({"task_name": node.task_name} if node.task_name is not None else {}),
-                    **(
-                        {"definition_display_name": node.definition_display_name}
-                        if node.definition_display_name is not None
-                        else {}
-                    ),
-                    "state": "unknown",
-                    "completion_observed": False,
-                    "executions": [],
-                }
-                for node in nodes
-            ],
+            "nodes": adapter_nodes,
             "edges": [
-                {"source": edge.source, "target": edge.target, "kind": edge.kind} for edge in edges
+                {
+                    "source": edge.source,
+                    "target": edge.target,
+                    "kind": edge.kind,
+                    **({"label": edge.label} if edge.label is not None else {}),
+                }
+                if saved_graph is not None
+                else {"source": edge.source, "target": edge.target, "kind": edge.kind}
+                for edge in projected_edges
             ],
             "counts": {
                 "nodes": len(nodes),
-                "edges": len(edges),
+                "edges": len(projected_edges),
                 "executions": 0,
             },
         }
         if graph_version is None:
             graph_version = self._graph_version_from_payload(adapter)
-            adapter["snapshot_version"] = graph_version
+        if saved_graph is not None and (scope is None or scope.kind == "root"):
+            version_data = repr((graph_version, self._graph_version(saved_graph))).encode("utf-8")
+            graph_version = "sha256:" + hashlib.sha256(version_data).hexdigest()
+        adapter["snapshot_version"] = graph_version
         layout = (
             self._execution_layouts.get(layout_identity_key)
             if layout_identity_key is not None

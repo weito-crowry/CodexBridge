@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Literal, cast
 
@@ -237,6 +237,8 @@ class StaticNode:
     order: int
     task_name: str | None = None
     definition_display_name: str | None = None
+    loop_mode: str | None = None
+    child_scope: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +246,7 @@ class StaticEdge:
     source: str
     target: str
     kind: str
+    label: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -837,7 +840,7 @@ def normalize_execution_events_page(
 def normalize_definition_graph(
     definition_id: str, revision: int, payload: object
 ) -> DefinitionStaticGraph | None:
-    """Keep only static definition graph fields; discard attributes and source values."""
+    """Keep allowlisted static fields; discard definition source values."""
     if (
         not _valid_definition_id(definition_id)
         or type(revision) is not int
@@ -862,9 +865,11 @@ def normalize_definition_graph(
         or len(edges_value) > MAX_STATIC_EDGES
     ):
         return None
-    nodes = _static_nodes(nodes_value)
+    nodes = _static_nodes(nodes_value, read_definition_loop_metadata=True)
     if nodes is None:
         return None
+    scope_owners = _definition_scope_owners(graph.get("scopes"), {node.node_id for node in nodes})
+    nodes = tuple(replace(node, child_scope=scope_owners.get(node.node_id)) for node in nodes)
     edges = _static_edges(edges_value, {item.node_id for item in nodes})
     if edges is None:
         return None
@@ -1317,7 +1322,9 @@ def _event_record(raw: object, run_id: str) -> ExecutionEvent | None:
     )
 
 
-def _static_nodes(value: list[Any]) -> tuple[StaticNode, ...] | None:
+def _static_nodes(
+    value: list[Any], *, read_definition_loop_metadata: bool = False
+) -> tuple[StaticNode, ...] | None:
     result: list[StaticNode] = []
     seen: set[str] = set()
     for raw in value:
@@ -1352,9 +1359,18 @@ def _static_nodes(value: list[Any]) -> tuple[StaticNode, ...] | None:
                 order,
                 cast(str | None, task_name),
                 cast(str | None, definition_display_name),
+                _definition_loop_mode(raw) if read_definition_loop_metadata else None,
             )
         )
     return tuple(result)
+
+
+def _definition_loop_mode(raw: Mapping[str, Any]) -> str | None:
+    attributes = raw.get("attributes")
+    metadata = attributes.get("metadata") if isinstance(attributes, Mapping) else None
+    loop = metadata.get("codexbridge-loop") if isinstance(metadata, Mapping) else None
+    mode = loop.get("mode") if isinstance(loop, Mapping) else None
+    return mode if isinstance(mode, str) and mode in _LOOP_MODES else None
 
 
 def _static_edges(value: list[Any], node_ids: set[str]) -> tuple[StaticEdge, ...] | None:
@@ -1365,6 +1381,7 @@ def _static_edges(value: list[Any], node_ids: set[str]) -> tuple[StaticEdge, ...
         source = raw.get("source")
         target = raw.get("target")
         kind = raw.get("kind")
+        label = raw.get("label")
         if (
             not _valid_graph_endpoint(source)
             or not _valid_graph_endpoint(target)
@@ -1372,10 +1389,114 @@ def _static_edges(value: list[Any], node_ids: set[str]) -> tuple[StaticEdge, ...
             or kind not in _EDGE_KINDS
             or (source not in node_ids and not _is_virtual_pointer(source))
             or (target not in node_ids and not _is_virtual_pointer(target))
+            or (
+                label is not None and (not isinstance(label, str) or not _bounded_text(label, 2048))
+            )
         ):
             return None
-        result.append(StaticEdge(cast(str, source), cast(str, target), kind))
+        result.append(StaticEdge(cast(str, source), cast(str, target), kind, label))
     return tuple(result)
+
+
+def _definition_scope_owners(value: object, node_ids: set[str]) -> dict[str, str]:
+    if not isinstance(value, list):
+        return {}
+    result: dict[str, str] = {}
+    for raw in value:
+        if not isinstance(raw, Mapping):
+            continue
+        scope_pointer = raw.get("scope_pointer")
+        owner_node = raw.get("owner_node")
+        if (
+            isinstance(scope_pointer, str)
+            and _valid_pointer(scope_pointer)
+            and isinstance(owner_node, str)
+            and owner_node in node_ids
+        ):
+            result[owner_node] = scope_pointer
+    return result
+
+
+def project_static_loop_edges(
+    nodes: Sequence[StaticNode], edges: Sequence[StaticEdge]
+) -> tuple[StaticEdge, ...]:
+    """Expand the generic static scope edges into the definition graph loop routes."""
+    loop_specs: list[tuple[StaticNode, str, str]] = []
+    for node in nodes:
+        mode = node.loop_mode if node.loop_mode in _LOOP_MODES else node.operation
+        if mode not in _LOOP_MODES:
+            continue
+        child_scope = node.child_scope
+        if child_scope is None:
+            entry_edge = next(
+                (
+                    edge
+                    for edge in edges
+                    if edge.source == node.node_id
+                    and edge.kind in {"scope_entry", "loop_body"}
+                    and edge.target.startswith("@scope:")
+                    and edge.target.endswith(":entry")
+                ),
+                None,
+            )
+            if entry_edge is not None:
+                child_scope = entry_edge.target.removeprefix("@scope:").removesuffix(":entry")
+        if child_scope is not None:
+            loop_specs.append((node, mode, child_scope))
+    if not loop_specs:
+        return tuple(edges)
+
+    loop_by_entry = {
+        (node.node_id, f"@scope:{child_scope}:entry"): (node, mode, child_scope)
+        for node, mode, child_scope in loop_specs
+    }
+    loop_by_exit = {
+        f"@scope:{child_scope}:exit": (node, mode, child_scope)
+        for node, mode, child_scope in loop_specs
+    }
+    projected: list[StaticEdge] = []
+    continuations: dict[str, list[StaticEdge]] = {scope: [] for _, _, scope in loop_specs}
+    for edge in edges:
+        loop_body = loop_by_entry.get((edge.source, edge.target))
+        if loop_body is not None and edge.kind == "scope_entry":
+            projected.append(StaticEdge(edge.source, edge.target, "loop_body", edge.label))
+            continue
+        loop_exit = loop_by_exit.get(edge.source)
+        if loop_exit is not None and edge.kind == "scope_return":
+            _node, mode, child_scope = loop_exit
+            continuations[child_scope].append(edge)
+            label = (
+                "until condition or limit" if mode == "repeat-until" else edge.label or "continue"
+            )
+            projected.append(StaticEdge(edge.source, edge.target, "loop_exit", label))
+            continue
+        projected.append(edge)
+
+    for node, mode, child_scope in loop_specs:
+        exit_id = f"@scope:{child_scope}:exit"
+        continuation_edges = continuations[child_scope]
+        body_nodes = sorted(
+            (item for item in nodes if item.parent_scope == child_scope),
+            key=lambda item: (item.order, item.node_id),
+        )
+        if body_nodes:
+            first_body = body_nodes[0].node_id
+            last_body = body_nodes[-1].node_id
+            projected.append(StaticEdge(last_body, first_body, "loop_repeat", "next iteration"))
+            projected.append(
+                StaticEdge(
+                    exit_id,
+                    first_body,
+                    "loop_repeat",
+                    "until condition is false" if mode == "repeat-until" else "repeat",
+                )
+            )
+        for continuation in continuation_edges:
+            if mode != "repeat-until":
+                projected.append(
+                    StaticEdge(node.node_id, continuation.target, "loop_exit", "zero iterations")
+                )
+    return tuple(projected)
 
 
 def _record_counts(
