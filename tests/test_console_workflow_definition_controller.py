@@ -488,6 +488,178 @@ def test_while_child_layout_drag_save_and_definition_reload_keep_both_scopes(
     assert widget.node_items[child_pointer].pos() == moved
 
 
+def test_direct_child_scope_layout_save_keeps_dragged_position_through_reload(
+    managed_controller: Any,
+) -> None:
+    _window, client, adapter = managed_controller()
+    sample_id = "00000000-0000-4000-8000-000000000071"
+    other_id = "00000000-0000-4000-8000-000000000072"
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: Sample-While, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - initialize-iteration: {set: {value: 0}}",
+            "  - while-loop:",
+            "      metadata:",
+            "        codexbridge-loop:",
+            "          version: 1",
+            "          mode: while",
+            '          condition: "${ $cbvars.workflow.iteration < 3 }"',
+            "          max_iterations: 3",
+            "      do:",
+            "        - increment-iteration: {set: {value: 1}}",
+            "  - result: {set: {value: 1}}",
+            "",
+        )
+    )
+    other_source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: Other, version: 1.0.0}\n"
+        "do:\n  - other: {set: {value: 1}}\n"
+    )
+    client.succeed(
+        client.calls[-1],
+        200,
+        {"definitions": [_summary(sample_id, 2), _summary(other_id, 1)], "next_cursor": None},
+    )
+    adapter.controller._select_definition(sample_id)
+    detail_call = client.calls[-1]
+    assert detail_call[0] == "detail"
+    client.succeed(detail_call, 200, _detail(sample_id, 2, source))
+    initial_layout_call = client.calls[-1]
+    assert initial_layout_call[0] == "layout"
+    child_scope = "/do/1/while-loop/do"
+    loop_pointer = "/do/1/while-loop"
+    child_pointer = f"{child_scope}/0/increment-iteration"
+    initial_scopes: dict[str, object] = {
+        "/do": {loop_pointer: {"x": 240.0, "y": 40.0}},
+        child_scope: {},
+    }
+    client.succeed(
+        initial_layout_call,
+        200,
+        _layout(sample_id, 2, initial_scopes, layout_revision=5),
+    )
+
+    widget = adapter.dialog.graph_widget
+    model = widget.model
+    assert model is not None and model.error is None
+    assert model.node(child_pointer).scope_pointer == child_scope
+    widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
+    widget.graph_view.set_snap_enabled(False)
+    assert widget.current_scope_pointer == "/do"
+    assert widget.select_node(loop_pointer)
+    widget.open_child_scope_button.click()
+    assert widget.current_scope_pointer == child_scope
+
+    adapter.dialog.draft_tabs.setCurrentWidget(widget)
+    adapter.dialog.show()
+    widget.resize(1_020, 700)
+    widget.show()
+    app = _app()
+    app.processEvents()
+
+    item = widget.node_items[child_pointer]
+    before = QPointF(item.pos())
+    view = widget.graph_view
+    view.centerOn(item.sceneBoundingRect().center())
+    app.processEvents()
+    start = view.mapFromScene(item.sceneBoundingRect().center())
+    end = view.mapFromScene(item.sceneBoundingRect().center() + QPointF(-120.0, 0.0))
+    QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=start)
+    move_event = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(end),
+        QPointF(view.viewport().mapToGlobal(end)),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    app.sendEvent(view.viewport(), move_event)
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=end)
+    app.processEvents()
+
+    moved = QPointF(widget.node_items[child_pointer].pos())
+    assert moved != before
+    assert widget.layout_preview_dirty
+    assert widget.current_scope_pointer == child_scope
+    moved_view_center = view.mapFromScene(
+        widget.node_items[child_pointer].sceneBoundingRect().center()
+    )
+    preview = widget.layout_preview_snapshot()
+    assert preview is not None
+    assert preview["scopes"][child_scope][child_pointer] == {"x": moved.x(), "y": moved.y()}
+
+    adapter.controller.save_layout()
+    save_call = client.calls[-1]
+    assert save_call[0] == "layout_save"
+    saved_definition_id, saved_revision, expected_layout_revision, saved_snapshot = save_call[3]
+    assert (saved_definition_id, saved_revision, expected_layout_revision) == (sample_id, 2, 5)
+    assert saved_snapshot == preview
+    client.succeed(
+        save_call,
+        200,
+        _layout(sample_id, 2, saved_snapshot["scopes"], layout_revision=6),
+    )
+
+    assert widget.saved_layout_revision == 6
+    assert not widget.layout_preview_dirty
+    assert widget.current_scope_pointer == child_scope
+    assert widget.node_items[child_pointer].pos() == moved
+    assert (
+        view.mapFromScene(widget.node_items[child_pointer].sceneBoundingRect().center())
+        == moved_view_center
+    )
+
+    widget.scope_up_button.click()
+    app.processEvents()
+    assert widget.current_scope_pointer == "/do"
+    widget._expanded_loop_pointers.add(loop_pointer)
+    widget._rebuild(preserve_view=False)
+    assert widget.node_items[child_pointer].pos() == moved
+    assert widget.select_node(loop_pointer)
+    widget.open_child_scope_button.click()
+    app.processEvents()
+    assert widget.current_scope_pointer == child_scope
+    assert widget.node_items[child_pointer].pos() == moved
+
+    adapter.controller._select_definition(other_id)
+    other_detail_call = client.calls[-1]
+    assert other_detail_call[0] == "detail"
+    client.succeed(other_detail_call, 200, _detail(other_id, 1, other_source))
+    other_layout_call = client.calls[-1]
+    assert other_layout_call[0] == "layout"
+    client.succeed(other_layout_call, 200, _layout(other_id, 1))
+    assert adapter.dialog.current_definition_id == other_id
+
+    adapter.controller._select_definition(sample_id)
+    reload_detail_call = client.calls[-1]
+    assert reload_detail_call[0] == "detail"
+    client.succeed(reload_detail_call, 200, _detail(sample_id, 2, source))
+    reload_layout_call = client.calls[-1]
+    assert reload_layout_call[0] == "layout"
+    client.succeed(
+        reload_layout_call,
+        200,
+        _layout(sample_id, 2, saved_snapshot["scopes"], layout_revision=6),
+    )
+    assert widget.saved_layout_revision == 6
+    assert widget._saved_layout_nodes[("/do", loop_pointer)] == {"x": 240.0, "y": 40.0}
+    assert widget._saved_layout_nodes[(child_scope, child_pointer)] == {
+        "x": moved.x(),
+        "y": moved.y(),
+    }
+    widget._expanded_loop_pointers.add(loop_pointer)
+    widget._rebuild(preserve_view=False)
+    assert widget.node_items[child_pointer].pos() == moved
+    assert widget.select_node(loop_pointer)
+    widget.open_child_scope_button.click()
+    app.processEvents()
+    assert widget.current_scope_pointer == child_scope
+    assert widget.node_items[child_pointer].pos() == moved
+
+
 def test_layout_conflict_requires_explicit_refresh_and_preserves_preview(
     managed_controller: Any,
 ) -> None:

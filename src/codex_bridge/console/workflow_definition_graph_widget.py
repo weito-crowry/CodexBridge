@@ -2051,6 +2051,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         transform = self.graph_view.transform()
         horizontal = self.graph_view.horizontalScrollBar().value()
         vertical = self.graph_view.verticalScrollBar().value()
+        prior_scene_rect = self.graph_scene.sceneRect()
         self._restoring_selection = True
         try:
             self.graph_scene.clear()
@@ -2655,9 +2656,10 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if not visible:
             label = self.graph_scene.addText(tr("This scope has no recognized tasks"))
             self._scene_text_items.append(label)
-        self.graph_scene.setSceneRect(
-            self.graph_scene.itemsBoundingRect().adjusted(-25.0, -25.0, 25.0, 25.0)
-        )
+        scene_rect = self.graph_scene.itemsBoundingRect().adjusted(-25.0, -25.0, 25.0, 25.0)
+        if preserve_view and not prior_scene_rect.isNull():
+            scene_rect = prior_scene_rect.united(scene_rect)
+        self.graph_scene.setSceneRect(scene_rect)
         self._visible_items = visible
         if preserve_view:
             self.graph_view.setTransform(transform)
