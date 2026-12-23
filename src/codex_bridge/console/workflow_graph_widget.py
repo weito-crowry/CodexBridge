@@ -1607,7 +1607,8 @@ class WorkflowExecutionGraphWidget(QWidget):
                 visible[virtual_id] = marker
                 label = QGraphicsSimpleTextItem(tr(side))
                 label.setBrush(QBrush(QApplication.palette().color(QPalette.ColorRole.Text)))
-                label.setPos(marker_x + 18.0, marker_y + 1.0)
+                label.setPos(marker.pos().x() + 18.0, marker.pos().y() + 1.0)
+                label.setData(0, virtual_id)
                 self.graph_scene.addItem(label)
                 label.setToolTip(marker.toolTip())
 

@@ -545,6 +545,7 @@ class WorkflowManagementController(QObject):
             return
         self._display_active = False
         self._timer.stop()
+        self._cancel_layout_request()
         request = self._inflight
         if request is not None and request.kind != "start":
             if request.kind == "list":
@@ -709,6 +710,7 @@ class WorkflowManagementController(QObject):
         self._layout_request_marker = None
         self._epoch += 1
         ready = snapshot[0]
+        self._cancel_layout_request()
         self._cancel_inflight(
             notify_start_outcome=True,
             retry_allowed=ready,
@@ -1943,7 +1945,6 @@ class WorkflowManagementController(QObject):
         notify_start_outcome: bool = False,
         retry_allowed: bool = False,
     ) -> None:
-        self._cancel_layout_request()
         request = self._inflight
         self._inflight = None
         if request is not None:
@@ -1967,6 +1968,7 @@ class WorkflowManagementController(QObject):
     def _cancel_layout_request(self) -> None:
         request = self._layout_inflight
         self._layout_inflight = None
+        self._layout_request_marker = None
         if request is not None:
             abort = getattr(self._client, "abort_workflow_request", None)
             if callable(abort):

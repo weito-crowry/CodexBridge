@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QPointF
+from PySide6.QtWidgets import QApplication, QGraphicsEllipseItem, QGraphicsSimpleTextItem
 
 from codex_bridge.console.workflow_execution_projection import (
     normalize_definition_graph,
@@ -14,6 +15,20 @@ from codex_bridge.console.workflow_execution_v2_widget import WorkflowExecutionV
 ROOT_DEFINITION_ID = "00000000-0000-4000-8000-000000000001"
 CHILD_DEFINITION_ID = "00000000-0000-4000-8000-000000000002"
 _SHA = "a" * 64
+
+
+def _assert_scope_label_follows_marker(widget: WorkflowExecutionV2Widget, virtual_id: str) -> None:
+    marker = next(
+        item
+        for item in widget.graph_widget.graph_scene.items()
+        if isinstance(item, QGraphicsEllipseItem) and item.data(0) == virtual_id
+    )
+    label = next(
+        item
+        for item in widget.graph_widget.graph_scene.items()
+        if isinstance(item, QGraphicsSimpleTextItem) and item.data(0) == virtual_id
+    )
+    assert label.pos() == QPointF(marker.pos().x() + 18.0, marker.pos().y() + 1.0)
 
 
 def _identity(
@@ -630,7 +645,12 @@ def test_execution_widget_applies_layout_only_to_exact_root_or_selected_child_gr
     widget.graph_widget.set_observation_states({"/do/0/work": "observed_completed"})
     root_layout = {
         "schema_version": 1,
-        "scopes": {"/do": {"/do/0/work": {"x": -210.0, "y": 330.0, "shape": "diamond"}}},
+        "scopes": {
+            "/do": {
+                "/do/0/work": {"x": -210.0, "y": 330.0, "shape": "diamond"},
+                "@scope:/do:entry": {"x": -480.0, "y": 250.0},
+            }
+        },
     }
 
     assert widget.set_execution_layout(ROOT_DEFINITION_ID, 1, 7, root_layout)
@@ -638,6 +658,7 @@ def test_execution_widget_applies_layout_only_to_exact_root_or_selected_child_gr
     assert root_node.pos().x() == -210.0 and root_node.pos().y() == 330.0
     assert root_node.visual_shape == "diamond"
     assert root_node.observation_state == "observed_completed"
+    _assert_scope_label_follows_marker(widget, "@scope:/do:entry")
 
     child_item = widget.scope_tree.topLevelItem(0).child(0).child(0)
     widget.scope_tree.setCurrentItem(child_item)
@@ -655,19 +676,59 @@ def test_execution_widget_applies_layout_only_to_exact_root_or_selected_child_gr
                     "parent_scope": "/do",
                 }
             ],
-            "edges": [],
+            "edges": [
+                {
+                    "source": "@scope:/do:entry",
+                    "target": "/do/0/work",
+                    "kind": "scope_entry",
+                },
+                {
+                    "source": "/do/0/work",
+                    "target": "@scope:/do:exit",
+                    "kind": "scope_exit",
+                },
+            ],
         },
     }
     assert widget.set_child_graph(CHILD_DEFINITION_ID, 1, child_graph)
     assert widget.layout_request_identity == (CHILD_DEFINITION_ID, 1, "child-01")
     child_layout = {
         "schema_version": 1,
-        "scopes": {"/do": {"/do/0/work": {"x": 510.0, "y": -120.0, "shape": "hexagon"}}},
+        "scopes": {
+            "/do": {
+                "/do/0/work": {"x": 510.0, "y": -120.0, "shape": "hexagon"},
+                "@scope:/do:entry": {"x": -720.0, "y": 140.0},
+                "@scope:/do:exit": {"x": 990.0, "y": 380.0},
+            }
+        },
     }
     assert widget.set_execution_layout(CHILD_DEFINITION_ID, 1, 3, child_layout)
     child_node = widget.graph_widget.node_items["/do/0/work"]
     assert child_node.pos().x() == 510.0 and child_node.pos().y() == -120.0
     assert child_node.visual_shape == "hexagon"
+    _assert_scope_label_follows_marker(widget, "@scope:/do:entry")
+    _assert_scope_label_follows_marker(widget, "@scope:/do:exit")
+    entry_marker = widget.graph_widget.virtual_node_items["@scope:/do:entry"]
+    exit_marker = widget.graph_widget.virtual_node_items["@scope:/do:exit"]
+    entry_edge = next(
+        item for item in widget.graph_widget.edge_items if item.data(1) == "@scope:/do:entry"
+    )
+    exit_edge = next(
+        item for item in widget.graph_widget.edge_items if item.data(2) == "@scope:/do:exit"
+    )
+    assert entry_marker.sceneBoundingRect().contains(entry_edge.data(4))
+    assert exit_marker.sceneBoundingRect().contains(exit_edge.data(5))
+
+    widget.scope_tree.setCurrentItem(widget.scope_tree.topLevelItem(0))
+    assert widget.graph_widget.virtual_node_items["@scope:/do:entry"].pos() == QPointF(
+        -480.0, 250.0
+    )
+    _assert_scope_label_follows_marker(widget, "@scope:/do:entry")
+    widget.scope_tree.setCurrentItem(child_item)
+    assert widget.graph_widget.virtual_node_items["@scope:/do:entry"].pos() == QPointF(
+        -720.0, 140.0
+    )
+    _assert_scope_label_follows_marker(widget, "@scope:/do:entry")
 
     widget.deleteLater()
     app.processEvents()

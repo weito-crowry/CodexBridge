@@ -887,6 +887,44 @@ def test_workflow_controller_cancels_pending_layout_on_auth_change(
     controller.shutdown()
 
 
+def test_workflow_controller_result_request_does_not_cancel_parallel_layout_get(
+    managed_controller: ControllerFactory,
+) -> None:
+    _window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-one"))
+    client.succeed(client.calls[-1], 200, _detail("workflow-one"))
+    controller.dialog.result_tabs.setCurrentIndex(1)
+    client.succeed(client.calls[-1], 200, _schema2_graph_snapshot())
+    event_call = _last_workflow_call(client, "task_events")
+    layout_call = _last_workflow_call(client, "definition_layout")
+
+    controller._request_result("workflow-one")
+    result_call = client.calls[-1]
+    assert result_call[0] == "result"
+    assert event_call[1] in client.aborted
+    assert layout_call[1] not in client.aborted
+    assert controller._layout_inflight is not None
+    assert controller._layout_inflight.key == layout_call[1]
+
+    client.succeed(
+        layout_call,
+        200,
+        {
+            "definition_id": "00000000-0000-4000-8000-000000000011",
+            "definition_revision": 2,
+            "layout_revision": 5,
+            "schema_version": 1,
+            "layout": {
+                "schema_version": 1,
+                "scopes": {"/do": {"/do/0/child": {"x": -420.0, "y": 280.0}}},
+            },
+        },
+    )
+    node = controller.dialog.graph_v2_widget.graph_widget.node_items["/do/0/child"]
+    assert node.pos() == QPointF(-420.0, 280.0)
+    controller.shutdown()
+
+
 def test_workflow_controller_does_not_request_a_saved_definition_graph_for_root_scope(
     managed_controller: ControllerFactory,
 ) -> None:
