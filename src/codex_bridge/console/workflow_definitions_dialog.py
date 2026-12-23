@@ -4,8 +4,8 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QFontDatabase, QTextCursor
+from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QFontDatabase, QHideEvent, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -80,6 +80,11 @@ class WorkflowDefinitionListWidget(QWidget):
         self._selected_definition_id: str | None = None
         self._suppress_changes = False
         self._title_only = title_only
+        self._selection_restore_generation = 0
+        self._pending_selection_restore: tuple[int, str | None] | None = None
+        self._selection_restore_timer = QTimer(self)
+        self._selection_restore_timer.setSingleShot(True)
+        self._selection_restore_timer.timeout.connect(self._restore_rejected_selection)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -152,6 +157,7 @@ class WorkflowDefinitionListWidget(QWidget):
         *,
         append: bool,
     ) -> None:
+        self._invalidate_selection_restore()
         selected_id = self._selected_definition_id
         self._suppress_changes = True
         blocker = QSignalBlocker(self.definition_list)
@@ -217,12 +223,51 @@ class WorkflowDefinitionListWidget(QWidget):
         self._suppress_changes = False
 
     def select_list_definition(self, definition_id: str | None) -> None:
+        self._invalidate_selection_restore()
         self._selected_definition_id = definition_id
         self._suppress_changes = True
         blocker = QSignalBlocker(self.definition_list)
         self._select_list_item(definition_id)
         del blocker
         self._suppress_changes = False
+
+    def _invalidate_selection_restore(self) -> None:
+        self._selection_restore_generation += 1
+        self._pending_selection_restore = None
+        self._selection_restore_timer.stop()
+
+    def _schedule_rejected_selection_restore(self, definition_id: str | None) -> None:
+        self._selection_restore_generation += 1
+        self._pending_selection_restore = (self._selection_restore_generation, definition_id)
+        self._selection_restore_timer.start(0)
+
+    def _restore_rejected_selection(self) -> None:
+        pending = self._pending_selection_restore
+        self._pending_selection_restore = None
+        if (
+            pending is None
+            or pending[0] != self._selection_restore_generation
+            or pending[1] != self._selected_definition_id
+            or not self.isVisible()
+        ):
+            return
+
+        blocker = QSignalBlocker(self.definition_list)
+        definition_id = pending[1]
+        if definition_id is None:
+            self.definition_list.clearSelection()
+            self.definition_list.setCurrentRow(-1)
+        else:
+            item = self._item_for_definition(definition_id)
+            if item is not None and not item.isHidden():
+                self.definition_list.setCurrentItem(
+                    item, QItemSelectionModel.SelectionFlag.ClearAndSelect
+                )
+        del blocker
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self._invalidate_selection_restore()
+        super().hideEvent(event)
 
     def _select_list_item(self, definition_id: str | None) -> None:
         for index in range(self.definition_list.count()):
@@ -260,6 +305,7 @@ class WorkflowDefinitionListWidget(QWidget):
         return query in searchable.casefold()
 
     def _apply_filter(self, _text: str = "") -> None:
+        self._invalidate_selection_restore()
         scroll = self.definition_list.verticalScrollBar().value()
         blocker = QSignalBlocker(self.definition_list)
         selected_item: QListWidgetItem | None = None
@@ -284,8 +330,11 @@ class WorkflowDefinitionListWidget(QWidget):
             return
         definition_id = current.data(Qt.ItemDataRole.UserRole)
         if isinstance(definition_id, str) and definition_id != self._selected_definition_id:
+            self._invalidate_selection_restore()
             self._selected_definition_id = definition_id
             self.definition_selected.emit(definition_id)
+            if self._selected_definition_id != definition_id:
+                self._schedule_rejected_selection_restore(self._selected_definition_id)
 
 
 class WorkflowDefinitionEditorWidget(QWidget):

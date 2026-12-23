@@ -8,7 +8,10 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QGraphicsPathItem, QMessageBox, QWidget
 
 from codex_bridge.console.i18n import tr
-from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
+from codex_bridge.console.workflow_definitions_dialog import (
+    WorkflowDefinitionListWidget,
+    WorkflowDefinitionsDialog,
+)
 
 
 def _app() -> QApplication:
@@ -69,6 +72,75 @@ def test_saved_definitions_dialog_lists_and_deduplicates_pages() -> None:
     assert dialog.load_more_button.isEnabled() is False
     assert dialog.definition_list.item(0).data(Qt.ItemDataRole.UserRole) == "definition-one"
     dialog.force_close()
+
+
+def test_rejected_list_selection_restore_is_invalidated_by_rebuild_and_hide() -> None:
+    app = _app()
+    definition_list = WorkflowDefinitionListWidget()
+    rows = [
+        {
+            "definition_id": definition_id,
+            "document_name": definition_id,
+            "latest_revision": 1,
+            "updated_at": "2026-12-01T00:00:00+00:00",
+        }
+        for definition_id in ("definition-one", "definition-two", "definition-three")
+    ]
+    definition_list.set_definition_rows(rows, None, append=False)
+    definition_list.select_list_definition("definition-one")
+    definition_list.show()
+    app.processEvents()
+
+    def reject_selection(_definition_id: str) -> None:
+        definition_list.select_list_definition("definition-one")
+
+    definition_list.definition_selected.connect(reject_selection)
+    second_item = definition_list._item_for_definition("definition-two")
+    assert second_item is not None
+    QTest.mouseClick(
+        definition_list.definition_list.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=definition_list.definition_list.visualItemRect(second_item).center(),
+    )
+    assert definition_list._selection_restore_timer.isActive()
+
+    definition_list.definition_selected.disconnect(reject_selection)
+    definition_list.set_definition_rows([rows[0], rows[2]], None, append=False)
+    third_item = definition_list._item_for_definition("definition-three")
+    assert third_item is not None
+    QTest.mouseClick(
+        definition_list.definition_list.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=definition_list.definition_list.visualItemRect(third_item).center(),
+    )
+    app.processEvents()
+
+    assert not definition_list._selection_restore_timer.isActive()
+    assert definition_list.selected_definition_id == "definition-three"
+    current_item = definition_list.definition_list.currentItem()
+    assert current_item is not None
+    assert current_item.data(Qt.ItemDataRole.UserRole) == "definition-three"
+    assert [
+        item.data(Qt.ItemDataRole.UserRole)
+        for item in definition_list.definition_list.selectedItems()
+    ] == ["definition-three"]
+
+    definition_list.select_list_definition("definition-one")
+    definition_list.definition_selected.connect(reject_selection)
+    definition_list.set_definition_rows(rows, None, append=False)
+    second_item = definition_list._item_for_definition("definition-two")
+    assert second_item is not None
+    QTest.mouseClick(
+        definition_list.definition_list.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=definition_list.definition_list.visualItemRect(second_item).center(),
+    )
+    assert definition_list._selection_restore_timer.isActive()
+    definition_list.hide()
+    assert not definition_list._selection_restore_timer.isActive()
+    app.processEvents()
+    assert definition_list.selected_definition_id == "definition-one"
+    definition_list.close()
 
 
 def test_saved_definitions_dialog_close_confirmation_and_force_close_contract(
