@@ -42,11 +42,13 @@ from .workflow_execution_projection import (
     normalize_execution_events_page,
     normalize_execution_snapshot,
 )
+from .workflow_graph_layout import WorkflowLayoutSnapshot, parse_workflow_layout_snapshot
 from .workflow_graph_widget import WorkflowExecutionGraphWidget, _safe_text
 
 _MAX_CACHED_EVENTS = 500
 _MAX_CACHED_EVENT_TEXT_BYTES = 192 * 1024
 _EVENT_TEXT_BYTES = 512
+_MAX_CACHED_LAYOUTS = 32
 
 
 class _ElidedWorkflowLabel(QLabel):
@@ -148,6 +150,9 @@ class WorkflowExecutionV2Widget(QWidget):
         )
         self._child_graph_pending: tuple[str, int] | None = None
         self._current_graph_identity: tuple[str, int] | None = None
+        self._execution_layouts: OrderedDict[tuple[str, int], WorkflowLayoutSnapshot] = (
+            OrderedDict()
+        )
 
         root = QVBoxLayout(self)
         metadata = QHBoxLayout()
@@ -561,6 +566,78 @@ class WorkflowExecutionV2Widget(QWidget):
         scope = self._selected_scope()
         return scope is not None and scope.kind == "child"
 
+    @property
+    def layout_request_identity(self) -> tuple[str, int, str] | None:
+        snapshot = self._snapshot
+        if snapshot is None:
+            return None
+        scope = self._selected_scope()
+        if scope is None:
+            if (
+                snapshot.root_definition_id is not None
+                and type(snapshot.root_definition_revision) is int
+                and snapshot.root_definition_revision >= 1
+            ):
+                return (
+                    snapshot.root_definition_id,
+                    snapshot.root_definition_revision,
+                    snapshot.run_id,
+                )
+            return None
+        identity = scope.identity
+        if scope.kind == "root":
+            if (
+                identity.execution_id == snapshot.run_id
+                and identity.definition_id == snapshot.root_definition_id
+                and identity.definition_revision == snapshot.root_definition_revision
+                and snapshot.root_definition_id is not None
+                and type(snapshot.root_definition_revision) is int
+                and snapshot.root_definition_revision >= 1
+            ):
+                return (identity.definition_id, identity.definition_revision, identity.execution_id)
+            return None
+        key = (identity.definition_id, identity.definition_revision)
+        if self._child_graphs.get(key) is None:
+            return None
+        return (identity.definition_id, identity.definition_revision, identity.execution_id)
+
+    def set_execution_layout(
+        self,
+        definition_id: str,
+        revision: int,
+        layout_revision: int,
+        payload: object,
+    ) -> bool:
+        if (
+            not isinstance(definition_id, str)
+            or not definition_id
+            or type(revision) is not int
+            or revision < 1
+            or type(layout_revision) is not int
+            or layout_revision < 0
+        ):
+            return False
+        layout = parse_workflow_layout_snapshot(payload)
+        if layout is None:
+            return False
+        key = (definition_id, revision)
+        self._execution_layouts[key] = layout
+        self._execution_layouts.move_to_end(key)
+        while len(self._execution_layouts) > _MAX_CACHED_LAYOUTS:
+            self._execution_layouts.popitem(last=False)
+        if self._current_graph_identity == key:
+            self.graph_widget.set_layout_baseline(key, layout)
+            self.graph_widget.set_layout_status(None)
+        return True
+
+    def set_execution_layout_unavailable(self, definition_id: str, revision: int) -> None:
+        key = (definition_id, revision)
+        if self._current_graph_identity != key or key in self._execution_layouts:
+            return
+        self.graph_widget.set_layout_status(
+            tr("Saved layout could not be loaded; automatic layout is shown.")
+        )
+
     def has_child_graph(self, definition_id: str, revision: int) -> bool:
         key = (definition_id, revision)
         return key in self._child_graphs and self._child_graphs[key] is not None
@@ -897,6 +974,7 @@ class WorkflowExecutionV2Widget(QWidget):
             return
         scope = self._selected_scope()
         identity_key: tuple[str, int] | None = None
+        layout_identity_key: tuple[str, int] | None = None
         saved_graph: DefinitionStaticGraph | None = None
         if scope is None or scope.kind == "root":
             nodes = snapshot.nodes
@@ -906,11 +984,18 @@ class WorkflowExecutionV2Widget(QWidget):
                 snapshot.root_definition_id or "",
                 snapshot.root_definition_revision or 0,
             )
+            if (
+                snapshot.root_definition_id is not None
+                and type(snapshot.root_definition_revision) is int
+                and snapshot.root_definition_revision >= 1
+            ):
+                layout_identity_key = identity_key
             graph_version = snapshot.snapshot_version
         elif scope.kind == "child":
             identity_key = (scope.identity.definition_id, scope.identity.definition_revision)
             saved_graph = self._child_graphs.get(identity_key)
             if saved_graph is None and not force_pointer_fallback:
+                self.graph_widget.set_layout_baseline(None, None)
                 unavailable = identity_key in self._child_graphs
                 self.pinned_revision_label.set_full_text(
                     tr(
@@ -925,6 +1010,7 @@ class WorkflowExecutionV2Widget(QWidget):
                 self._show_scope_pointers(scope.identity.execution_id)
                 return
             if saved_graph is None:
+                self.graph_widget.set_layout_baseline(None, None)
                 nodes = ()
                 edges = ()
                 graph_label = tr("Observed pointers · saved revision graph unavailable")
@@ -933,7 +1019,9 @@ class WorkflowExecutionV2Widget(QWidget):
                 nodes, edges = saved_graph.nodes, saved_graph.edges
                 graph_label = tr("Child saved revision graph · run-local source not reverified")
                 graph_version = self._graph_version(saved_graph)
+                layout_identity_key = identity_key
         else:
+            self.graph_widget.set_layout_baseline(None, None)
             nodes = ()
             edges = ()
             graph_label = tr("Observed pointers · saved revision graph unavailable")
@@ -981,6 +1069,12 @@ class WorkflowExecutionV2Widget(QWidget):
         if graph_version is None:
             graph_version = self._graph_version_from_payload(adapter)
             adapter["snapshot_version"] = graph_version
+        layout = (
+            self._execution_layouts.get(layout_identity_key)
+            if layout_identity_key is not None
+            else None
+        )
+        self.graph_widget.set_layout_baseline(layout_identity_key, layout)
         if not self.graph_widget.set_snapshot(self._workflow_id, adapter):
             self.set_error(tr("The pinned static graph could not be displayed."))
             return

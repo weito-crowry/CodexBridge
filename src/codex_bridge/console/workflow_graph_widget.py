@@ -35,6 +35,10 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import tr
+from .workflow_graph_layout import (
+    WorkflowLayoutSnapshot,
+    workflow_layout_entry_for_display,
+)
 from .workflow_graph_navigation import (
     WorkflowGraphNavigationToolbar,
     WorkflowGraphNavigationView,
@@ -767,6 +771,8 @@ class WorkflowExecutionGraphWidget(QWidget):
         self._run_id: str | None = None
         self._snapshot_version: str | None = None
         self._snapshot: dict[str, Any] | None = None
+        self._layout_identity: tuple[str, int] | None = None
+        self._layout_baseline: WorkflowLayoutSnapshot | None = None
         self._structure: (
             tuple[
                 tuple[tuple[str, str, int, str, str | None, str | None], ...],
@@ -879,6 +885,46 @@ class WorkflowExecutionGraphWidget(QWidget):
         for node_id, item in self._node_items.items():
             item.set_observation_state(self._observation_states.get(node_id))
         self._update_loop_summaries(self._node_records)
+
+    def set_layout_baseline(
+        self,
+        identity: tuple[str, int] | None,
+        baseline: WorkflowLayoutSnapshot | None,
+    ) -> None:
+        if identity is not None and (
+            not identity[0] or type(identity[1]) is not int or identity[1] < 1
+        ):
+            identity, baseline = None, None
+        if identity == self._layout_identity and baseline == self._layout_baseline:
+            return
+        identity_changed = identity != self._layout_identity
+        selected_node = self._selected_node_id
+        selected_edge = self._selected_edge
+        self._layout_identity = identity
+        self._layout_baseline = baseline
+        if identity_changed:
+            self.set_layout_status(None)
+        if self._snapshot is None:
+            return
+        self._rebuild_graph(self._snapshot, preserve_view=True)
+        self._selected_node_id = selected_node if selected_node in self._node_items else None
+        self._selected_edge = (
+            selected_edge
+            if selected_edge is not None and self._edge_selection_is_visible(selected_edge)
+            else None
+        )
+        if self._selected_edge is not None:
+            self._selected_node_id = None
+        for node_id, item in self._node_items.items():
+            item.setSelected(node_id == self._selected_node_id)
+        self._sync_node_list()
+        self._render_selected_node()
+        if self._selected_edge is not None:
+            self._render_edge_selection()
+        self.graph_view.refresh_selection_availability()
+
+    def set_layout_status(self, message: str | None) -> None:
+        self.graph_status_label.setText(message or "")
 
     def _loop_summary_values(
         self,
@@ -1331,18 +1377,35 @@ class WorkflowExecutionGraphWidget(QWidget):
             center_x: float,
             y: float,
             *,
+            display_scope: str,
             display_id: str | None = None,
             display_shape: WorkflowNodeShape | None = None,
             expanded: bool | None = None,
         ) -> _WorkflowNodeItem:
             node_id = cast(str, node["node_id"])
+            layout_entry = (
+                workflow_layout_entry_for_display(
+                    self._layout_baseline.entries,
+                    display_scope,
+                    display_id or node_id,
+                    node_pointer=node_id,
+                    node_scope=cast(str, node["parent_scope"]),
+                )
+                if self._layout_identity is not None and self._layout_baseline is not None
+                else None
+            )
+            saved_shape = (
+                cast(WorkflowNodeShape, layout_entry.shape)
+                if layout_entry is not None and layout_entry.has_shape
+                else display_shape
+            )
             item = _WorkflowNodeItem(
                 node,
                 self.select_node,
                 expanded=expanded,
                 toggle=self._toggle_loop if expanded is not None else None,
                 display_id=display_id,
-                display_shape=display_shape,
+                display_shape=saved_shape,
             )
             item.set_observation_state(self._observation_states.get(node_id))
             loop_scope = loop_scopes.get(node_id)
@@ -1350,7 +1413,9 @@ class WorkflowExecutionGraphWidget(QWidget):
                 child_count, summary, aggregate = loop_summary(node_id, loop_scope)
                 item.set_loop_summary(child_count, summary, aggregate)
             item.setPos(
-                workflow_graph_layout_node_position(center_x, y, item.boundingRect().width())
+                QPointF(layout_entry.x, layout_entry.y)
+                if layout_entry is not None
+                else workflow_graph_layout_node_position(center_x, y, item.boundingRect().width())
             )
             self.graph_scene.addItem(item)
             visible[display_id or node_id] = item
@@ -1367,7 +1432,7 @@ class WorkflowExecutionGraphWidget(QWidget):
             return display_id if isinstance(display_id, str) else endpoint_id
 
         def render_scope(
-            scope: str, center_x: float, current_row: int
+            scope: str, center_x: float, current_row: int, *, display_scope: str
         ) -> tuple[int, QGraphicsItem | None]:
             nonlocal display_limit, row, virtual_count
             if scope in visited_scopes or scope not in nodes_by_scope:
@@ -1421,6 +1486,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                         node,
                         node_center_x,
                         workflow_graph_layout_row_position(placement_row),
+                        display_scope=display_scope,
                         display_id=f"@loop:{node_id}:start",
                         expanded=expanded,
                     )
@@ -1428,12 +1494,16 @@ class WorkflowExecutionGraphWidget(QWidget):
                     current_row += 1
                     if expanded:
                         current_row, _child_last = render_scope(
-                            loop_scope, node_center_x, current_row
+                            loop_scope,
+                            node_center_x,
+                            current_row,
+                            display_scope=display_scope,
                         )
                     end_item = add_node(
                         node,
                         node_center_x,
                         workflow_graph_layout_row_position(current_row),
+                        display_scope=display_scope,
                         display_id=f"@loop:{node_id}:end",
                         display_shape="loop_end",
                     )
@@ -1444,6 +1514,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                     node,
                     node_center_x,
                     workflow_graph_layout_row_position(placement_row),
+                    display_scope=display_scope,
                 )
                 first = first or item
                 last = item
@@ -1467,13 +1538,13 @@ class WorkflowExecutionGraphWidget(QWidget):
             all_scopes - set(loop_scopes.values()), key=lambda value: (value.count("/"), value)
         )
         for scope in roots:
-            row, _last = render_scope(scope, 0.0, row + 1)
+            row, _last = render_scope(scope, 0.0, row + 1, display_scope=scope)
         for scope in sorted(
             all_scopes - visited_scopes, key=lambda value: (value.count("/"), value)
         ):
             if any(scope == hidden or scope.startswith(hidden + "/") for hidden in hidden_scopes):
                 continue
-            row, _last = render_scope(scope, 0.0, row + 1)
+            row, _last = render_scope(scope, 0.0, row + 1, display_scope=scope)
 
         def hidden_endpoint(endpoint: str) -> bool:
             for scope in hidden_scopes:
@@ -1517,10 +1588,18 @@ class WorkflowExecutionGraphWidget(QWidget):
                 ("exit", last_bounds.center().x() - 6.0, last_bounds.bottom() + 38.0),
             ):
                 virtual_id = f"@scope:{scope}:{side}"
+                layout_entry = (
+                    self._layout_baseline.entries.get((scope, virtual_id))
+                    if self._layout_identity is not None and self._layout_baseline is not None
+                    else None
+                )
                 marker = QGraphicsEllipseItem(QRectF(0.0, 0.0, 12.0, 12.0))
                 marker.setBrush(QBrush(QApplication.palette().color(QPalette.ColorRole.Highlight)))
                 marker.setPen(QPen(QApplication.palette().color(QPalette.ColorRole.Text), 1.0))
-                marker.setPos(marker_x, marker_y)
+                marker.setPos(
+                    layout_entry.x if layout_entry is not None else marker_x,
+                    layout_entry.y if layout_entry is not None else marker_y,
+                )
                 marker.setToolTip(f"{tr('Virtual scope point')}: {tr(side)}")
                 marker.setData(0, virtual_id)
                 self.graph_scene.addItem(marker)
@@ -2232,6 +2311,8 @@ class WorkflowExecutionGraphWidget(QWidget):
         self._snapshot_version = None
         self._snapshot = None
         self._structure = None
+        self._layout_identity = None
+        self._layout_baseline = None
         self._node_records.clear()
         self._reset_events()
         self._omitted_graph_count = 0

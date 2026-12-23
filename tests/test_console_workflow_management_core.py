@@ -746,6 +746,11 @@ def test_graph_cursor_schema_fallback_terminal_coverage_and_scope_staleness() ->
     )
     assert graph.applied_child_graphs == []
 
+    current_child_request = client.calls[-1]
+    assert current_child_request.kind == "child"
+    assert current_child_request.payload == ("other-def", 2)
+    controller._cancel_inflight()
+
     controller._graph_terminal_complete = False
     controller._request_graph_tasks()
     second_tasks_v2 = client.calls[-1]

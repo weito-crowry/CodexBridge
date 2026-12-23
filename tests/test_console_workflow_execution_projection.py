@@ -622,6 +622,113 @@ def test_execution_widget_drills_into_pinned_child_scope_and_keeps_pointer_ident
     app.processEvents()
 
 
+def test_execution_widget_applies_layout_only_to_exact_root_or_selected_child_graph() -> None:
+    app = QApplication.instance() or QApplication([])
+    widget = WorkflowExecutionV2Widget()
+    assert widget.set_snapshot("workflow-root", _snapshot_payload())
+    assert widget.layout_request_identity == (ROOT_DEFINITION_ID, 1, "run-01")
+    widget.graph_widget.set_observation_states({"/do/0/work": "observed_completed"})
+    root_layout = {
+        "schema_version": 1,
+        "scopes": {"/do": {"/do/0/work": {"x": -210.0, "y": 330.0, "shape": "diamond"}}},
+    }
+
+    assert widget.set_execution_layout(ROOT_DEFINITION_ID, 1, 7, root_layout)
+    root_node = widget.graph_widget.node_items["/do/0/work"]
+    assert root_node.pos().x() == -210.0 and root_node.pos().y() == 330.0
+    assert root_node.visual_shape == "diamond"
+    assert root_node.observation_state == "observed_completed"
+
+    child_item = widget.scope_tree.topLevelItem(0).child(0).child(0)
+    widget.scope_tree.setCurrentItem(child_item)
+    assert widget.layout_request_identity is None
+    child_graph = {
+        "definition_id": CHILD_DEFINITION_ID,
+        "revision": 1,
+        "graph": {
+            "schema_version": 1,
+            "nodes": [
+                {
+                    "node_id": "/do/0/work",
+                    "operation": "call",
+                    "order": 0,
+                    "parent_scope": "/do",
+                }
+            ],
+            "edges": [],
+        },
+    }
+    assert widget.set_child_graph(CHILD_DEFINITION_ID, 1, child_graph)
+    assert widget.layout_request_identity == (CHILD_DEFINITION_ID, 1, "child-01")
+    child_layout = {
+        "schema_version": 1,
+        "scopes": {"/do": {"/do/0/work": {"x": 510.0, "y": -120.0, "shape": "hexagon"}}},
+    }
+    assert widget.set_execution_layout(CHILD_DEFINITION_ID, 1, 3, child_layout)
+    child_node = widget.graph_widget.node_items["/do/0/work"]
+    assert child_node.pos().x() == 510.0 and child_node.pos().y() == -120.0
+    assert child_node.visual_shape == "hexagon"
+
+    widget.deleteLater()
+    app.processEvents()
+
+
+def test_execution_widget_reuses_layout_for_another_run_of_the_same_definition_revision() -> None:
+    app = QApplication.instance() or QApplication([])
+    widget = WorkflowExecutionV2Widget()
+    first = _snapshot_payload()
+    assert widget.set_snapshot("workflow-root", first)
+    layout = {
+        "schema_version": 1,
+        "scopes": {"/do": {"/do/0/work": {"x": 765.0, "y": -345.0}}},
+    }
+    assert widget.set_execution_layout(ROOT_DEFINITION_ID, 1, 4, layout)
+
+    second = deepcopy(first)
+
+    def replace_run_id(value: object) -> None:
+        if isinstance(value, dict):
+            for key, item in tuple(value.items()):
+                if item == "run-01":
+                    value[key] = "run-02"
+                else:
+                    replace_run_id(item)
+        elif isinstance(value, list):
+            for item in value:
+                replace_run_id(item)
+
+    replace_run_id(second)
+    assert widget.set_snapshot("workflow-root", second)
+    assert widget.layout_request_identity == (ROOT_DEFINITION_ID, 1, "run-02")
+    assert widget.graph_widget.node_items["/do/0/work"].pos().x() == 765.0
+    assert widget.graph_widget.node_items["/do/0/work"].pos().y() == -345.0
+
+    widget.deleteLater()
+    app.processEvents()
+
+
+def test_execution_widget_does_not_apply_layout_without_exact_root_identity() -> None:
+    app = QApplication.instance() or QApplication([])
+    payload = _snapshot_payload()
+    payload["root_definition_id"] = None
+    payload["root_definition_revision"] = None
+    widget = WorkflowExecutionV2Widget()
+    assert widget.set_snapshot("workflow-root", payload)
+    assert widget.layout_request_identity is None
+    automatic_position = widget.graph_widget.node_items["/do/0/work"].pos()
+
+    assert widget.set_execution_layout(
+        ROOT_DEFINITION_ID,
+        1,
+        4,
+        {"schema_version": 1, "scopes": {"/do": {"/do/0/work": {"x": 9000, "y": 8000}}}},
+    )
+
+    assert widget.graph_widget.node_items["/do/0/work"].pos() == automatic_position
+    widget.deleteLater()
+    app.processEvents()
+
+
 def test_execution_widget_defaults_to_latest_attempt_in_wire_order() -> None:
     app = QApplication.instance() or QApplication([])
     payload = _snapshot_payload()

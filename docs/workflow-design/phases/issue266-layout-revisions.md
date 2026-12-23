@@ -9,8 +9,8 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | Phase | 範囲 | 状態 |
 | --- | --- | --- |
 | L1 | 独立SQLite snapshot store、座標とshapeのv1 payload、CAS、履歴・exact read REST API | 実装済み |
-| L2 | 座標とshapeの保存・復元・reset | L2-A read/apply、L2-B save/discard/resetに加え、scope/loop endpointと表示scope別配置を実装 |
-| L3 | 実行グラフとのlayout共有 | 後続 |
+| L2 | 座標とshapeの保存・復元・reset | L2-A read/apply、L2-B save/discard/resetに加え、scope/loop endpointと表示scope別配置を実装。PR #351反映後のBridge/Console再起動を経た実機受入はユーザー報告でOK |
+| L3 | 実行グラフとのlayout共有 | 実装済み（このslice） |
 | L4 | definition revision作成時の明確なnode対応だけを引き継ぐ処理。過去layoutは維持し、未対応nodeは自動配置へ委ねる | 後続 |
 | L5 | Workflow単位の`flow_direction`。座標とは独立し、座標移動では変更しない | 後続 |
 | L6 | node-local custom portsとedge endpoint override | 後続 |
@@ -18,6 +18,8 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | L8 | 型別property UI | 後続 |
 
 L2-Aは保存済みdefinition revisionに結び付いたlayoutを読み取り、正確なlayout revisionと取得済み状態を定義グラフの表示baselineとして保持する。取得中にpreviewやnode-move gestureが変わった応答は適用せず、現在のpreviewを保つ。L2-BはGraph Editから全scope snapshotをCAS保存し、baselineへの変更破棄と空snapshotへの自動配置resetを提供する。競合または保存結果不明のときはpreviewを保持し、明示的にbaselineを再取得してから保存できる。layout previewの差分はdefinition YAMLのdirty状態と独立して扱う。
+
+L2実機受入記録: PR #351反映後にユーザーがBridgeとConsoleを再起動し、L2を実機確認してOKと報告した。個別操作のチェックリストやruntime logはこの記録では追加確認していない。
 
 L2のendpoint拡張では、scope entry/exitとloop start/endを通常nodeと同じdrag、snap、selection、history、CAS保存経路で扱う。表示中scopeにあるvirtual endpointは`@scope:{scope_pointer}:entry`、`@scope:{scope_pointer}:exit`、loop表示点は`@loop:{loop_pointer}:start`、`@loop:{loop_pointer}:end`をlayout keyとして使う。scope markerは座標のみを保存する。loop表示点は通常のpreset shapeを保存できる。
 
@@ -31,6 +33,16 @@ L2のendpoint拡張では、scope entry/exitとloop start/endを通常nodeと同
 - 「変更破棄」はbaselineへ戻す。「自動レイアウトに戻す」は全scopeの座標・shape overrideを空にするpreviewであり、明示保存までは永続化しない。
 - 保存中はlayout編集と保存・破棄・resetを止める。409または応答不明時はpreviewを残してbaseline再取得を要求し、GET成功後にユーザーが明示再試行する。自動retryや競合上書きは行わない。
 - 保存成功時はresponse identity、schema、revision、snapshotを検証してbaselineを更新し、previewとUndo/Redo履歴を初期化する。選択とpan/zoomを保つ。
+
+## L3 実行グラフへの適用
+
+- 実行画面はread-onlyのまま、既存`GET /layout`をexecution snapshotにpinnedされた正確な`definition_id`と`definition_revision`で呼び出す。run開始時のlayout revision pinは作らず、その定義revisionで現在最新のlayout snapshotを使う。
+- rootはexecution snapshotのroot definition identityを使う。D6 childは現在選択中execution identityと、そのexecutionにpinnedされたdefinition identityを使う。同じdefinition revisionのexecution間でlayoutは共有する。identityが取れない場合、旧run、またはchildの保存graphがなく観測pointerへfallbackする表示には適用しない。latest definitionへのfallbackはしない。
+- layout取得はrun/scope選択または画面再open/明示refreshに対して行い、通常のstatus/event pollingでは繰り返さない。controllerのepoch、選択generation、graph scope generation、実行identity、definition identityを照合し、遅延responseや認証切替後の結果を捨てる。child graph取得とevent pollingは継続する。
+- 座標とshapeはdefinition graphと同じv1 snapshot parserおよび表示scope lookupを使う。通常node、scope entry/exit、loop start/endを適用し、legacy loop pointerの値は所属scopeを直接表示するloop startに限ってfallbackする。expanded loop descendantは画面で直接表示されている最上位scopeのkeyでlookupし、child scopeを直接開いたgraphとは分離する。
+- 座標とshapeはedge構築前に適用する。未保存itemは従来の自動配置に残し、edge/label/switch/loopの接続はlayout後のnode geometryから計算する。取得失敗や不正responseはnon-blockingで自動配置へfallbackし、同一definition revisionの有効baselineがすでにあれば保持する。他identityのbaselineは流用しない。
+- V1実行graph snapshotにはexact pinned definition identityが含まれないため、L3 layoutを適用しない。既存V1表示を維持する。
+- 実行台帳、YAML、definition revision/hash/ETag/binding、DB schema、REST契約は変更しない。run開始時layout pin、L4以降のcarry-forward/flow direction/ports/display metadata/property UIは追加しない。
 
 ## L1 HTTP契約
 

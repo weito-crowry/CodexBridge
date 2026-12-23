@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
 from PySide6.QtCore import QObject, QTimer
 
@@ -249,6 +249,9 @@ class WorkflowGraphPort(Protocol):
     @property
     def selected_scope_is_child(self) -> bool: ...
 
+    @property
+    def layout_request_identity(self) -> tuple[str, int, str] | None: ...
+
     def event_cursor(self, projection_version: int) -> int: ...
 
     def has_child_graph(self, definition_id: str, revision: int) -> bool: ...
@@ -277,6 +280,12 @@ class WorkflowGraphPort(Protocol):
     def set_child_graph(self, definition_id: str, revision: int, payload: object) -> bool: ...
 
     def set_child_graph_unavailable(self, definition_id: str, revision: int) -> None: ...
+
+    def set_execution_layout(
+        self, definition_id: str, revision: int, layout_revision: int, layout: object
+    ) -> bool: ...
+
+    def set_execution_layout_unavailable(self, definition_id: str, revision: int) -> None: ...
 
     def set_stale(self, projection_version: int, message: str) -> None: ...
 
@@ -374,6 +383,10 @@ class WorkflowManagementClient(Protocol):
         self, definition_id: str, revision: int, token: str, *, key: str
     ) -> bool: ...
 
+    def get_control_workflow_definition_layout(
+        self, definition_id: str, revision: int, token: str, *, key: str
+    ) -> bool: ...
+
     def post_control_workflow(
         self, token: str, payload: Mapping[str, object], *, key: str
     ) -> bool: ...
@@ -397,6 +410,7 @@ class _WorkflowRequest:
     after_id: int | None = None
     definition_id: str | None = None
     definition_revision: int | None = None
+    execution_id: str | None = None
     graph_scope_generation: int | None = None
 
 
@@ -452,6 +466,9 @@ class WorkflowManagementController(QObject):
         self._graph_projection_version = 2
         self._graph_scope_generation = 0
         self._graph_scope_identity: object | None = None
+        self._layout_inflight: _WorkflowRequest | None = None
+        self._layout_request_marker: tuple[str, int, int, str, int, str] | None = None
+        self._applying_graph_snapshot = False
         self._graph_terminal_complete = False
         self._graph_terminal_run_id: str | None = None
         self._shutdown = False
@@ -518,6 +535,7 @@ class WorkflowManagementController(QObject):
         if self._shutdown:
             return
         self._display_active = True
+        self._layout_request_marker = None
         self._connect_client_signals()
         self.notify_readiness_changed()
         self._refresh_active(reset_authentication_block=False)
@@ -688,6 +706,7 @@ class WorkflowManagementController(QObject):
         old_token = self._availability[1]
         cancelled_request = self._inflight
         self._availability = snapshot
+        self._layout_request_marker = None
         self._epoch += 1
         ready = snapshot[0]
         self._cancel_inflight(
@@ -733,6 +752,8 @@ class WorkflowManagementController(QObject):
             self._request_list()
 
     def refresh(self) -> None:
+        self._layout_request_marker = None
+        self._cancel_layout_request()
         self._refresh_active(reset_authentication_block=True)
 
     def _refresh_active(self, *, reset_authentication_block: bool) -> None:
@@ -958,6 +979,8 @@ class WorkflowManagementController(QObject):
     def _on_graph_visibility_changed(self, active: bool) -> None:
         if not active:
             self._graph_scope_generation += 1
+            self._layout_request_marker = None
+            self._cancel_layout_request()
             if self._inflight is not None and self._inflight.kind in {
                 "tasks",
                 "task_events",
@@ -1046,6 +1069,13 @@ class WorkflowManagementController(QObject):
             return
         if self._inflight is not None:
             if self._inflight.kind == "child_graph":
+                if (
+                    self._inflight.workflow_id == self._selected_workflow_id
+                    and self._inflight.definition_id == definition_id
+                    and self._inflight.definition_revision == revision
+                    and self._inflight.graph_scope_generation == self._graph_scope_generation
+                ):
+                    return
                 self._cancel_inflight()
             else:
                 return
@@ -1062,16 +1092,68 @@ class WorkflowManagementController(QObject):
             graph_scope_generation=self._graph_scope_generation,
         )
 
+    def _request_selected_execution_layout(self) -> bool:
+        if (
+            self._graph_projection_version != 2
+            or self._selected_workflow_id is None
+            or not self._graph.active
+            or not self._can_request()
+            or self._layout_inflight is not None
+        ):
+            return False
+        identity = getattr(self._graph, "layout_request_identity", None)
+        if (
+            not isinstance(identity, tuple)
+            or len(identity) != 3
+            or not isinstance(identity[0], str)
+            or not identity[0]
+            or type(identity[1]) is not int
+            or identity[1] < 1
+            or not isinstance(identity[2], str)
+            or not identity[2]
+        ):
+            return False
+        marker = (
+            self._selected_workflow_id,
+            self._selection_generation,
+            self._graph_scope_generation,
+            identity[0],
+            identity[1],
+            identity[2],
+        )
+        if marker == self._layout_request_marker:
+            return False
+        method = getattr(self._client, "get_control_workflow_definition_layout", None)
+        if not callable(method):
+            return False
+        self._layout_request_marker = marker
+        self._send_request(
+            "layout",
+            self._selected_workflow_id,
+            lambda key, token: method(identity[0], identity[1], token, key=key),
+            definition_id=identity[0],
+            definition_revision=identity[1],
+            execution_id=identity[2],
+            graph_scope_generation=self._graph_scope_generation,
+        )
+        return True
+
     def _on_execution_scope_changed(self, _identity: object) -> None:
-        if _identity != self._graph_scope_identity:
-            self._graph.clear_child_graph_unavailable_cache()
-            self._graph_scope_identity = _identity
+        if _identity == self._graph_scope_identity:
+            return
+        self._graph.clear_child_graph_unavailable_cache()
+        self._graph_scope_identity = _identity
         self._graph_scope_generation += 1
+        self._layout_request_marker = None
+        self._cancel_layout_request()
         if self._inflight is not None and self._inflight.kind == "child_graph":
             self._cancel_inflight()
             clear_pending = getattr(self._graph, "clear_child_graph_pending", None)
             if callable(clear_pending):
                 clear_pending()
+        if not self._applying_graph_snapshot:
+            self._request_selected_execution_layout()
+            self._request_selected_child_graph()
 
     def _request_selected_child_graph(self) -> None:
         if not self._graph.selected_scope_is_child:
@@ -1088,6 +1170,7 @@ class WorkflowManagementController(QObject):
             self._request_graph_events(workflow_id)
 
     def _reset_graph_state(self, *, clear_widget: bool) -> None:
+        self._cancel_layout_request()
         self._graph_event_cursor = 0
         self._graph_run_id = None
         self._graph_projection_version = 2
@@ -1109,6 +1192,7 @@ class WorkflowManagementController(QObject):
         after_id: int | None = None,
         definition_id: str | None = None,
         definition_revision: int | None = None,
+        execution_id: str | None = None,
         graph_scope_generation: int | None = None,
     ) -> None:
         token = self._availability[1]
@@ -1127,13 +1211,24 @@ class WorkflowManagementController(QObject):
             after_id=after_id,
             definition_id=definition_id,
             definition_revision=definition_revision,
+            execution_id=execution_id,
             graph_scope_generation=graph_scope_generation,
         )
-        self._inflight = request
+        layout_request = kind == "layout"
+        if layout_request:
+            self._layout_inflight = request
+        else:
+            self._inflight = request
         self._update_buttons()
         accepted = send(key, token)
-        if not accepted and self._inflight == request:
-            self._inflight = None
+        request_is_inflight = (
+            self._layout_inflight == request if layout_request else self._inflight == request
+        )
+        if not accepted and request_is_inflight:
+            if layout_request:
+                self._layout_inflight = None
+            else:
+                self._inflight = None
             message = workflow_error_message("invalid_request")
             if kind == "detail" and workflow_id is not None:
                 if self._view_flag("retry_failed_detail_on_list_poll"):
@@ -1150,6 +1245,11 @@ class WorkflowManagementController(QObject):
                 if definition_id is not None and definition_revision is not None:
                     self._graph.set_child_graph_unavailable(definition_id, definition_revision)
                 self._graph.set_stale(2, message)
+            elif kind == "layout":
+                if definition_id is not None and definition_revision is not None:
+                    unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
+                    if callable(unavailable):
+                        unavailable(definition_id, definition_revision)
             else:
                 self._set_message(message)
             if kind == "list":
@@ -1182,8 +1282,11 @@ class WorkflowManagementController(QObject):
             return self._active_start_dialog is not None
         if not self._display_active or self._definitions_block_run_management():
             return False
-        if request.kind in {"detail", "result", "tasks", "task_events", "child_graph"}:
-            if request.kind in {"tasks", "task_events", "child_graph"} and not self._graph.active:
+        if request.kind in {"detail", "result", "tasks", "task_events", "child_graph", "layout"}:
+            if (
+                request.kind in {"tasks", "task_events", "child_graph", "layout"}
+                and not self._graph.active
+            ):
                 return False
             if request.kind == "child_graph":
                 identity = self._graph.selected_scope_identity
@@ -1195,6 +1298,18 @@ class WorkflowManagementController(QObject):
                     and (identity.definition_id, identity.definition_revision)
                     == (request.definition_id, request.definition_revision)
                 )
+            if request.kind == "layout":
+                return (
+                    request.selection_generation == self._selection_generation
+                    and request.workflow_id == self._selected_workflow_id
+                    and request.graph_scope_generation == self._graph_scope_generation
+                    and getattr(self._graph, "layout_request_identity", None)
+                    == (
+                        request.definition_id,
+                        request.definition_revision,
+                        request.execution_id,
+                    )
+                )
             return (
                 request.selection_generation == self._selection_generation
                 and request.workflow_id == self._selected_workflow_id
@@ -1202,12 +1317,23 @@ class WorkflowManagementController(QObject):
         return True
 
     def _on_workflow_succeeded(self, key: str, status_code: int, payload: object) -> None:
+        layout_request = self._layout_inflight
+        if layout_request is not None and layout_request.key == key:
+            self._layout_inflight = None
+            self._update_buttons()
+            if self._request_is_current(layout_request):
+                self._apply_execution_layout(layout_request, payload)
+            return
         request = self._inflight
         if request is None or request.key != key:
             return
         self._inflight = None
         self._update_buttons()
         if not self._request_is_current(request):
+            if request.kind == "layout":
+                self._request_selected_execution_layout()
+                if self._inflight is None:
+                    self._request_selected_child_graph()
             return
         if request.kind == "list":
             self._apply_workflow_list(payload)
@@ -1221,8 +1347,12 @@ class WorkflowManagementController(QObject):
             self._apply_workflow_task_events(request, payload)
         elif request.kind == "child_graph":
             self._apply_child_graph(request, payload)
+        elif request.kind == "layout":
+            self._apply_execution_layout(request, payload)
         elif request.kind == "start":
             self._apply_start_response(payload)
+        if self._graph.active:
+            self._request_selected_execution_layout()
         if self._inflight is None and self._graph.active:
             self._request_selected_child_graph()
 
@@ -1413,7 +1543,11 @@ class WorkflowManagementController(QObject):
             return
         schema_version = payload.get("schema_version")
         if request.projection_version == 2 and schema_version == 2:
-            snapshot = self._graph.set_snapshot(workflow_id, payload, 2)
+            self._applying_graph_snapshot = True
+            try:
+                snapshot = self._graph.set_snapshot(workflow_id, payload, 2)
+            finally:
+                self._applying_graph_snapshot = False
             if snapshot is None:
                 return
             self._graph.show_schema(2)
@@ -1491,6 +1625,46 @@ class WorkflowManagementController(QObject):
         if self._inflight is None and request.workflow_id is not None:
             self._request_graph_events(request.workflow_id)
 
+    def _apply_execution_layout(self, request: _WorkflowRequest, payload: object) -> None:
+        definition_id = request.definition_id
+        revision = request.definition_revision
+        if definition_id is None or revision is None:
+            return
+        if (
+            not isinstance(payload, Mapping)
+            or payload.get("definition_id") != definition_id
+            or type(payload.get("definition_revision")) is not int
+            or payload.get("definition_revision") != revision
+            or type(payload.get("layout_revision")) is not int
+            or type(payload.get("schema_version")) is not int
+            or payload.get("schema_version") != 1
+            or not isinstance(payload.get("layout"), Mapping)
+        ):
+            unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
+            if callable(unavailable):
+                unavailable(definition_id, revision)
+            return
+        layout_revision = cast(int, payload["layout_revision"])
+        if layout_revision < 0:
+            unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
+            if callable(unavailable):
+                unavailable(definition_id, revision)
+            return
+        apply_layout = getattr(self._graph, "set_execution_layout", None)
+        applied = bool(
+            callable(apply_layout)
+            and apply_layout(
+                definition_id,
+                revision,
+                layout_revision,
+                payload["layout"],
+            )
+        )
+        if not applied:
+            unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
+            if callable(unavailable):
+                unavailable(definition_id, revision)
+
     def _fall_back_to_schema1(self, workflow_id: str | None) -> None:
         if self._graph_projection_version != 2 or workflow_id is None:
             return
@@ -1502,12 +1676,27 @@ class WorkflowManagementController(QObject):
         self._request_graph_tasks()
 
     def _on_workflow_failed(self, key: str, status_code: int, code: str) -> None:
+        layout_request = self._layout_inflight
+        if layout_request is not None and layout_request.key == key:
+            self._layout_inflight = None
+            if self._request_is_current(layout_request):
+                definition_id = layout_request.definition_id
+                revision = layout_request.definition_revision
+                unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
+                if definition_id is not None and revision is not None and callable(unavailable):
+                    unavailable(definition_id, revision)
+            self._update_buttons()
+            return
         request = self._inflight
         if request is None or request.key != key:
             return
         self._inflight = None
         if not self._request_is_current(request):
             self._update_buttons()
+            if request.kind == "layout":
+                self._request_selected_execution_layout()
+                if self._inflight is None:
+                    self._request_selected_child_graph()
             return
         if code == "forbidden" or status_code == 403:
             self._auth_blocked_token = request.token
@@ -1535,6 +1724,11 @@ class WorkflowManagementController(QObject):
             self._graph.set_stale(2, message)
             if request.workflow_id is not None and self._inflight is None:
                 self._request_graph_events(request.workflow_id)
+        elif request.kind == "layout":
+            if request.definition_id is not None and request.definition_revision is not None:
+                unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
+                if callable(unavailable):
+                    unavailable(request.definition_id, request.definition_revision)
         elif request.kind == "detail" and isinstance(request.workflow_id, str):
             if self._view_flag("retry_failed_detail_on_list_poll"):
                 self._pending_detail_workflow_id = request.workflow_id
@@ -1610,6 +1804,8 @@ class WorkflowManagementController(QObject):
     def definitions_opened(self) -> None:
         self._view.set_saved_definitions_open(True)
         self._timer.stop()
+        self._layout_request_marker = None
+        self._cancel_layout_request()
         if self._inflight is not None and self._inflight.kind != "start":
             if self._inflight.kind in {"detail", "result"}:
                 self._pending_detail_workflow_id = self._inflight.workflow_id
@@ -1620,6 +1816,8 @@ class WorkflowManagementController(QObject):
     def definitions_closed(self) -> None:
         self._view.set_saved_definitions_open(False)
         self._sync_timer()
+        self._request_selected_execution_layout()
+        self._request_selected_child_graph()
         self._update_buttons()
         if self._list_refresh_pending and self._display_active:
             self._request_list()
@@ -1745,6 +1943,7 @@ class WorkflowManagementController(QObject):
         notify_start_outcome: bool = False,
         retry_allowed: bool = False,
     ) -> None:
+        self._cancel_layout_request()
         request = self._inflight
         self._inflight = None
         if request is not None:
@@ -1764,3 +1963,11 @@ class WorkflowManagementController(QObject):
                 self._start_outcome = "unknown"
                 self._start_retry_available = retry_allowed
                 self._set_message(tr("Workflow start result is unknown"))
+
+    def _cancel_layout_request(self) -> None:
+        request = self._layout_inflight
+        self._layout_inflight = None
+        if request is not None:
+            abort = getattr(self._client, "abort_workflow_request", None)
+            if callable(abort):
+                abort(request.key)

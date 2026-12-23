@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, cast, overload
@@ -65,6 +64,10 @@ from .workflow_definition_graph_model import (
     WorkflowGraphNode,
     WorkflowGraphProperty,
     parse_workflow_definition_graph,
+)
+from .workflow_graph_layout import (
+    parse_workflow_layout_snapshot,
+    workflow_layout_entry_for_display,
 )
 from .workflow_graph_navigation import (
     WorkflowGraphNavigationToolbar,
@@ -1118,19 +1121,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
     ) -> dict[str, object] | None:
         if self._layout_reset_all_preview:
             return None
-        saved = self._saved_layout_nodes.get((display_scope, display_id))
-        if saved is not None:
-            return saved
-        legacy_pointer = self._legacy_loop_start_pointer(display_id)
-        if (
-            legacy_pointer is not None
-            and display_id.endswith(":start")
-            and node is not None
-            and node.pointer == legacy_pointer
-            and node.scope_pointer == display_scope
-        ):
-            return self._saved_layout_nodes.get((display_scope, legacy_pointer))
-        return None
+        return workflow_layout_entry_for_display(
+            self._saved_layout_nodes,
+            display_scope,
+            display_id,
+            node_pointer=None if node is None else node.pointer,
+            node_scope=None if node is None else node.scope_pointer,
+        )
 
     def _layout_item_position(
         self,
@@ -1663,74 +1660,28 @@ class WorkflowDefinitionGraphWidget(QWidget):
             or layout_revision < 0
             or model is None
             or model.error is not None
-            or not isinstance(layout, dict)
-            or set(layout) != {"schema_version", "scopes"}
-            or type(layout.get("schema_version")) is not int
-            or layout.get("schema_version") != 1
-            or not isinstance(layout.get("scopes"), dict)
         ):
             return "invalid"
 
+        parsed_layout = parse_workflow_layout_snapshot(layout)
+        if parsed_layout is None:
+            return "invalid"
         scopes = _layout_display_items_by_scope(model)
         node_map = {node.pointer: node for node in model.nodes}
         normalized: dict[tuple[str, str], dict[str, object]] = {}
-        raw_scopes = layout["scopes"]
-        for scope_pointer, raw_nodes in raw_scopes.items():
-            if (
-                not isinstance(scope_pointer, str)
-                or scope_pointer not in scopes
-                or not isinstance(raw_nodes, dict)
+        for (scope_pointer, node_pointer), entry in parsed_layout.entries.items():
+            if scope_pointer not in scopes or node_pointer not in scopes[scope_pointer]:
+                return "invalid"
+            model_pointer = self._layout_node_pointer_for_display_id(node_pointer)
+            node = node_map.get(model_pointer or "")
+            if (node is None and not node_pointer.startswith("@scope:")) or (
+                entry.has_shape and (node is None or node_pointer.startswith("@scope:"))
             ):
                 return "invalid"
-            if any(
-                self._legacy_loop_start_pointer(display_id) in raw_nodes
-                for display_id in raw_nodes
-                if isinstance(display_id, str)
-                and self._legacy_loop_start_pointer(display_id) is not None
-            ):
-                return "invalid"
-            for node_pointer, raw_value in raw_nodes.items():
-                if (
-                    not isinstance(node_pointer, str)
-                    or node_pointer not in scopes[scope_pointer]
-                    or not isinstance(raw_value, dict)
-                    or set(raw_value) - {"x", "y", "shape"}
-                    or not {"x", "y"} <= set(raw_value)
-                ):
-                    return "invalid"
-                model_pointer = self._layout_node_pointer_for_display_id(node_pointer)
-                node = node_map.get(model_pointer or "")
-                x = raw_value.get("x")
-                y = raw_value.get("y")
-                if (
-                    (node is None and not node_pointer.startswith("@scope:"))
-                    or type(x) not in {int, float}
-                    or type(y) not in {int, float}
-                ):
-                    return "invalid"
-                try:
-                    position = QPointF(float(cast(int | float, x)), float(cast(int | float, y)))
-                except (OverflowError, ValueError):
-                    return "invalid"
-                if (
-                    not math.isfinite(position.x())
-                    or not math.isfinite(position.y())
-                    or abs(position.x()) > 10_000_000
-                    or abs(position.y()) > 10_000_000
-                ):
-                    return "invalid"
-                normalized_value: dict[str, object] = {"x": position.x(), "y": position.y()}
-                if "shape" in raw_value:
-                    shape = raw_value["shape"]
-                    if (
-                        node is None
-                        or node_pointer.startswith("@scope:")
-                        or not isinstance(shape, str)
-                        or shape not in WORKFLOW_NODE_SHAPES
-                    ):
-                        return "invalid"
-                    normalized_value["shape"] = shape
-                normalized[(scope_pointer, node_pointer)] = normalized_value
+            normalized_value: dict[str, object] = {"x": entry.x, "y": entry.y}
+            if entry.has_shape:
+                normalized_value["shape"] = entry.shape
+            normalized[(scope_pointer, node_pointer)] = normalized_value
 
         prior_nodes = self._saved_layout_nodes
         prior_identity = (
