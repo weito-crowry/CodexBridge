@@ -65,6 +65,12 @@ class DefinitionMetadataConflict(DefinitionMutationConflict):
     code = "metadata_conflict"
 
 
+class DefinitionLayoutConflict(DefinitionError):
+    """The saved definition layout changed since it was read."""
+
+    code = "layout_conflict"
+
+
 class DefinitionRepositoryUnavailable(DefinitionError):
     """The definition schema or persistent store is unavailable."""
 

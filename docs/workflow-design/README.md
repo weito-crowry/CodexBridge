@@ -29,6 +29,7 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 
 | 文書 | 状態 | 内容 |
 | --- | --- | --- |
+| [Issue #266 L1: 独立したグラフLayout Revision](phases/issue266-layout-revisions.md) | L1 store/APIを実装。L2–L8は後続 | v1 payload、exact graph pointer検証、immutable SQLite history、独立CAS REST契約 |
 | [基本仕様 v0.2](requirements.md) | 合意済み | Workflowの構造、修正反復、判定、変数、契約、実行履歴、操作面 |
 | [現行実装とターゲット構成](architecture.md) | 現状記録 / 将来構成案 | OWS、DBOS、保存定義、request ledger、MCP、Consoleの現状と拡張境界 |
 | [Workflow性能改善 P0–P5B](phases/workflow-perf-P5B-operational-acceptance.md) | #241 close済み（限定scope）。関連open issueは個別追跡 | 計測、限定改善、P5-A総合テストとP5-B実運用限定受入の入口。formal D1–D7設計承認を意味しない |

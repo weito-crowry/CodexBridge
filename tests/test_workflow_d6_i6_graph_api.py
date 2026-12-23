@@ -254,3 +254,57 @@ async def test_authenticated_d6_graph_routes_project_saved_i6_recipes(tmp_path: 
             f"{_BASE}/{pure_id}/graph?revision=1", headers=_auth()
         )
     assert runtime_disabled.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_d6_layout_routes_use_pinned_definition_revision_and_separate_store(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "d6-layout-state"
+    store = StrictWorkflowDefinitionStore(state_root)
+    store.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=store)
+    child = repository.create_d6(
+        mutation_request_id="d6-layout-child",
+        source_yaml=_recipe_source("pure", "child.yaml"),
+        max_live_codex_jobs=1,
+        contract=_recipe_contract("pure", "child-contract.json"),
+    )
+    root = repository.create_d6(
+        mutation_request_id="d6-layout-root",
+        source_yaml=_recipe_source("pure", "root.yaml", child_id=child.definition_id),
+        max_live_codex_jobs=1,
+        contract=_recipe_contract("pure", "root-contract.json"),
+    )
+    definition_snapshot = _definition_row_snapshot(state_root)
+    app = _app(tmp_path, repository, enable_d6=True)
+    base = f"{_BASE}/{root.definition_id}/revisions/1"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 2345)),
+        base_url="http://localhost",
+    ) as client:
+        graph = await client.get(f"{_BASE}/{root.definition_id}/graph?revision=1", headers=_auth())
+        node = graph.json()["graph"]["nodes"][0]
+        layout = {
+            "schema_version": 1,
+            "scopes": {node["parent_scope"]: {node["node_id"]: {"x": 40, "y": -80}}},
+        }
+        saved = await client.put(
+            base + "/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 0, "layout": layout},
+        )
+        exact = await client.get(base + "/layouts/1", headers=_auth())
+        empty = await client.get(base + "/layouts/0", headers=_auth())
+        missing_definition_revision = await client.get(
+            f"{_BASE}/{root.definition_id}/revisions/2/layout", headers=_auth()
+        )
+
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["layout_revision"] == 1
+    assert exact.status_code == 200 and exact.json()["definition_revision"] == 1
+    assert empty.status_code == 200 and empty.json()["layout_revision"] == 0
+    assert missing_definition_revision.status_code == 404
+    assert _definition_row_snapshot(state_root) == definition_snapshot
+    assert (state_root / "definition_layouts.sqlite").is_file()
