@@ -129,6 +129,7 @@ class _WorkflowDefinitionsViewBinding(WorkflowDefinitionViewPort):
         self,
         definition_id: str,
         definition_revision: int,
+        layout_revision: int,
         layout: object,
         *,
         expected_preview_generation: int,
@@ -136,8 +137,67 @@ class _WorkflowDefinitionsViewBinding(WorkflowDefinitionViewPort):
         return self.editor.apply_saved_layout(
             definition_id,
             definition_revision,
+            layout_revision,
             layout,
             expected_preview_generation=expected_preview_generation,
+        )
+
+    @property
+    def has_unsaved_changes(self) -> bool:
+        return self.editor.has_unsaved_changes
+
+    @property
+    def layout_baseline_loaded(self) -> bool:
+        return self.editor.layout_baseline_loaded
+
+    @property
+    def layout_baseline_revision(self) -> int | None:
+        return self.editor.layout_baseline_revision
+
+    @property
+    def layout_editing_enabled(self) -> bool:
+        return self.editor.layout_editing_enabled
+
+    @property
+    def layout_source_eligible(self) -> bool:
+        return self.editor.layout_source_eligible
+
+    @property
+    def layout_gesture_active(self) -> bool:
+        return self.editor.layout_gesture_active
+
+    @property
+    def layout_save_in_flight(self) -> bool:
+        return self.editor.layout_save_in_flight
+
+    @property
+    def layout_refresh_required(self) -> bool:
+        return self.editor.layout_refresh_required
+
+    @property
+    def layout_preview_generation(self) -> int:
+        return self.editor.layout_preview_generation
+
+    def layout_preview_snapshot(self) -> dict[str, object] | None:
+        return self.editor.layout_preview_snapshot()
+
+    def discard_layout_preview(self) -> bool:
+        return self.editor.discard_layout_preview()
+
+    def commit_saved_layout_preview(self) -> None:
+        self.editor.commit_saved_layout_preview()
+
+    def set_saved_layout_request_state(
+        self,
+        *,
+        loading: bool | None = None,
+        saving: bool | None = None,
+        refresh_required: bool | None = None,
+    ) -> None:
+        self.editor.set_saved_layout_request_state(
+            loading=loading,
+            saving=saving,
+            refresh_required=refresh_required,
         )
 
     def set_validation_result(self, payload: object, *, fingerprint: str) -> bool:
@@ -365,6 +425,8 @@ class WorkflowDefinitionsV1Adapter(QObject):
         dialog.reload_requested.connect(controller._reload_selected)
         dialog.validate_requested.connect(controller._validate_draft)
         dialog.save_requested.connect(controller._save_draft)
+        dialog.layout_save_requested.connect(controller.save_layout)
+        dialog.layout_refresh_requested.connect(controller.refresh_layout)
         dialog.retry_requested.connect(controller._retry_pending_mutation)
         dialog.discard_pending_requested.connect(controller._discard_pending_mutation)
         dialog.close_requested.connect(controller.on_close_confirmed)
@@ -730,6 +792,9 @@ class WorkflowDefinitionsV2Adapter(QObject):
         if not self._controller.is_open:
             return True
         controller = self._controller
+        if controller._inflight is not None and controller._inflight.kind == "layout_save":
+            self._editor.set_status(tr("Wait for layout save to finish before closing."))
+            return False
         pending_mutation = controller._pending_mutation
         approved_mutation_id = (
             pending_mutation.mutation_id if pending_mutation is not None else None
@@ -739,13 +804,13 @@ class WorkflowDefinitionsV2Adapter(QObject):
                 return False
 
         draft_generation = self._session.draft_generation
-        discard_draft = self._session.is_dirty
+        discard_draft = self._editor.has_unsaved_changes
         if discard_draft:
             answer = QMessageBox.question(
                 self._editor,
                 tr("Discard unsaved definition"),
                 tr(
-                    "Discard the unsaved definition draft before {p0}?",
+                    "Discard unsaved definition and layout changes before {p0}?",
                     p0=tr("closing the Console"),
                 ),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -782,7 +847,7 @@ class WorkflowDefinitionsV2Adapter(QObject):
 
         if (
             discard_draft
-            and self._session.is_dirty
+            and self._editor.has_unsaved_changes
             and self._session.draft_generation == draft_generation
         ):
             controller.on_close_confirmed()
@@ -799,6 +864,8 @@ class WorkflowDefinitionsV2Adapter(QObject):
         self._editor.reload_requested.connect(controller._reload_selected)
         self._editor.validate_requested.connect(controller._validate_draft)
         self._editor.save_requested.connect(controller._save_draft)
+        self._editor.layout_save_requested.connect(controller.save_layout)
+        self._editor.layout_refresh_requested.connect(controller.refresh_layout)
         self._editor.run_saved_revision_requested.connect(controller._open_saved_run_dialog)
         self._editor.retry_requested.connect(controller._retry_pending_mutation)
         self._editor.discard_pending_requested.connect(controller._discard_pending_mutation)

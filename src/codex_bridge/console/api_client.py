@@ -547,6 +547,38 @@ class ApiClient(QObject):
             success_statuses=frozenset({200}),
         )
 
+    def put_control_workflow_definition_layout(
+        self,
+        definition_id: str,
+        revision: int,
+        token: str,
+        *,
+        expected_layout_revision: int,
+        layout: Mapping[str, object],
+        key: str,
+    ) -> bool:
+        safe_id = self._workflow_path_id(definition_id)
+        if (
+            safe_id is None
+            or type(revision) is not int
+            or revision < 1
+            or type(expected_layout_revision) is not int
+            or expected_layout_revision < 0
+            or not isinstance(layout, Mapping)
+        ):
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "PUT",
+            self._url(
+                f"/ui-api/control/workflow-definitions/{safe_id}/revisions/{revision}/layout"
+            ),
+            token,
+            key=key,
+            payload={"expected_layout_revision": expected_layout_revision, "layout": layout},
+            success_statuses=frozenset({200}),
+        )
+
     def update_control_workflow_definition_metadata(
         self,
         definition_id: str,

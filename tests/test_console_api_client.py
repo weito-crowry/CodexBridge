@@ -57,6 +57,7 @@ class FakeManager:
         self.replies = replies
         self.requests: list[Any] = []
         self.post_bodies: list[bytes] = []
+        self.put_bodies: list[bytes] = []
 
     def get(self, request: Any) -> FakeReply:
         self.requests.append(request)
@@ -65,6 +66,11 @@ class FakeManager:
     def post(self, request: Any, body: bytes) -> FakeReply:
         self.requests.append(request)
         self.post_bodies.append(body)
+        return self.replies.pop(0)
+
+    def put(self, request: Any, body: bytes) -> FakeReply:
+        self.requests.append(request)
+        self.put_bodies.append(body)
         return self.replies.pop(0)
 
 
@@ -523,6 +529,67 @@ def test_api_client_rejects_nonpositive_or_boolean_definition_layout_revision() 
             revision,
             "token",
             key=f"invalid-layout-{index}",
+        )
+
+    assert manager.requests == []
+    assert [failure[2] for failure in failures] == ["invalid_request"] * 3
+
+
+def test_api_client_puts_layout_with_expected_layout_revision() -> None:
+    _application()
+    response = {
+        "definition_id": "00000000-0000-4000-8000-000000000001",
+        "definition_revision": 7,
+        "layout_revision": 3,
+        "schema_version": 1,
+        "layout": {"schema_version": 1, "scopes": {"/do": {"/do/0/first": {"x": 20, "y": 40}}}},
+    }
+    reply = FakeReply(json.dumps(response).encode(), status=200)
+    manager = FakeManager([reply])
+    client = ApiClient("http://127.0.0.1:18001", manager=manager)
+    successes: list[tuple[str, object]] = []
+    client.workflow_succeeded.connect(lambda key, _status, body: successes.append((key, body)))
+    token = "A" * 32
+    layout = {"schema_version": 1, "scopes": {"/do": {"/do/0/first": {"x": 20.0, "y": 40.0}}}}
+
+    assert client.put_control_workflow_definition_layout(
+        "00000000-0000-4000-8000-000000000001",
+        7,
+        token,
+        expected_layout_revision=2,
+        layout=layout,
+        key="layout-save",
+    )
+    request = manager.requests[0]
+    assert request.url().toString() == (
+        "http://127.0.0.1:18001/ui-api/control/workflow-definitions/"
+        "00000000-0000-4000-8000-000000000001/revisions/7/layout"
+    )
+    assert bytes(request.rawHeader("Authorization")) == f"Bearer {token}".encode()
+    assert bytes(request.rawHeader("Accept")) == b"application/json"
+    assert json.loads(manager.put_bodies[0]) == {
+        "expected_layout_revision": 2,
+        "layout": layout,
+    }
+    reply.finished.emit()
+    assert successes == [("layout-save", response)]
+
+
+def test_api_client_rejects_invalid_layout_put_revisions_without_request() -> None:
+    _application()
+    manager = FakeManager([])
+    client = ApiClient("http://127.0.0.1:18001", manager=manager)
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *failure: failures.append(failure))
+
+    for index, (revision, expected) in enumerate(((0, 0), (1, -1), (1, True))):
+        assert not client.put_control_workflow_definition_layout(
+            "00000000-0000-4000-8000-000000000001",
+            revision,
+            "token",
+            expected_layout_revision=expected,
+            layout={"schema_version": 1, "scopes": {}},
+            key=f"invalid-layout-put-{index}",
         )
 
     assert manager.requests == []

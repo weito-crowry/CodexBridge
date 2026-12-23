@@ -171,6 +171,7 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         self._node_move_active = False
         if owner is not None:
             owner._sync_layout_history_controls()
+            owner._sync_layout_persistence_controls()
 
     @property
     def node_move_gesture_active(self) -> bool:
@@ -255,6 +256,8 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
                 self._node_move_press_scene = None
                 self._node_move_pointer = None
             owner._sync_layout_history_controls()
+        if owner is not None:
+            owner._sync_layout_persistence_controls()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if (
@@ -330,6 +333,7 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         self._node_move_active = False
         if owner is not None:
             owner._sync_layout_history_controls()
+            owner._sync_layout_persistence_controls()
 
     def selection_bounds(self) -> QRectF | None:
         owner = self._owner
@@ -465,6 +469,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
     structure_edit_requested = Signal(str, object, str)
     draft_changed = Signal()
     draft_state_changed = Signal()
+    layout_save_requested = Signal()
+    layout_refresh_requested = Signal()
+    layout_preview_state_changed = Signal()
     refresh_requested = Signal()
     yaml_fallback_requested = Signal()
 
@@ -506,15 +513,28 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._saved_layout_nodes: dict[tuple[str, str], dict[str, object]] = {}
         self._saved_layout_definition_id: str | None = None
         self._saved_layout_definition_revision: int | None = None
+        self._saved_layout_loaded = False
+        self._saved_layout_revision: int | None = None
+        self._layout_reset_all_preview = False
+        self._shape_preview_positions: dict[str, QPointF] = {}
+        self._layout_source_eligible = False
+        self._layout_load_in_flight = False
+        self._layout_save_in_flight = False
+        self._layout_refresh_required = False
         self._layout_preview_generation = 0
         self._layout_preview_changed = False
         self._layout_undo_stack: list[_LayoutPreviewHistoryEntry] = []
         self._layout_redo_stack: list[_LayoutPreviewHistoryEntry] = []
         self._expanded_loop_pointers: set[str] = set()
-        self._shape_overrides: dict[str, WorkflowNodeShape] = {}
+        self._shape_overrides: dict[str, WorkflowNodeShape | None] = {}
         self.edit_controls_panel: QWidget | None = None
         self.layout_arrangement_button: QToolButton | None = None
         self.layout_arrangement_actions: dict[LayoutArrangement, QAction] = {}
+        self.layout_persistence_button: QToolButton | None = None
+        self.layout_save_action: QAction | None = None
+        self.layout_discard_action: QAction | None = None
+        self.layout_reset_action: QAction | None = None
+        self.layout_refresh_action: QAction | None = None
         self.layout_undo_button: QToolButton | None = None
         self.layout_redo_button: QToolButton | None = None
         self.layout_undo_shortcut: QShortcut | None = None
@@ -543,7 +563,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         for shape in WORKFLOW_NODE_SHAPES:
             self.shape_preset_combo.addItem(shape_labels[shape], shape)
         self.shape_preset_combo.currentIndexChanged.connect(self._shape_preset_changed)
-        self.reset_shape_button = QPushButton(tr("Reset shape"), self)
+        self.reset_shape_button = QPushButton(tr("Restore saved shape"), self)
         self.reset_shape_button.clicked.connect(self._reset_selected_shape)
         self.refresh_button = QPushButton(tr("Refresh graph"), self)
         self.refresh_button.clicked.connect(self.refresh_requested.emit)
@@ -764,8 +784,15 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._layout_editing_enabled = enabled
         snap_action = self.graph_navigation_toolbar.snap_action
         if snap_action is not None:
-            snap_action.setEnabled(enabled and not self._read_only and not self._stale)
+            snap_action.setEnabled(
+                enabled
+                and not self._read_only
+                and not self._stale
+                and not self._layout_save_in_flight
+            )
         self._sync_layout_arrangement_controls()
+        self._sync_layout_persistence_controls()
+        self._sync_shape_controls()
 
     def _add_layout_arrangement_menu(self, toolbar: QHBoxLayout) -> None:
         button = QToolButton(self.edit_controls_panel)
@@ -802,6 +829,45 @@ class WorkflowDefinitionGraphWidget(QWidget):
         toolbar.addWidget(button)
         self.layout_arrangement_button = button
         self._add_layout_history_buttons(toolbar)
+        self._add_layout_persistence_menu(toolbar)
+
+    def _add_layout_persistence_menu(self, toolbar: QHBoxLayout) -> None:
+        button = QToolButton(self.edit_controls_panel)
+        button.setObjectName("workflowDefinitionLayoutChangesButton")
+        button.setText(tr("Layout changes"))
+        button.setAccessibleName(tr("Layout changes"))
+        button.setToolTip(tr("Layout changes"))
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(button)
+        self.layout_save_action = menu.addAction(tr("Save layout"))
+        self.layout_save_action.setObjectName("workflowDefinitionLayoutSaveAction")
+        self.layout_save_action.setEnabled(False)
+        self.layout_save_action.triggered.connect(
+            lambda _checked=False: self.layout_save_requested.emit()
+        )
+        self.layout_discard_action = menu.addAction(tr("Discard layout changes"))
+        self.layout_discard_action.setObjectName("workflowDefinitionLayoutDiscardAction")
+        self.layout_discard_action.setEnabled(False)
+        self.layout_discard_action.triggered.connect(
+            lambda _checked=False: self.discard_layout_preview()
+        )
+        self.layout_reset_action = menu.addAction(tr("Reset to automatic layout"))
+        self.layout_reset_action.setObjectName("workflowDefinitionLayoutResetAction")
+        self.layout_reset_action.setEnabled(False)
+        self.layout_reset_action.triggered.connect(
+            lambda _checked=False: self.reset_layout_preview()
+        )
+        menu.addSeparator()
+        self.layout_refresh_action = menu.addAction(tr("Refresh saved layout baseline"))
+        self.layout_refresh_action.setObjectName("workflowDefinitionLayoutRefreshAction")
+        self.layout_refresh_action.setEnabled(False)
+        self.layout_refresh_action.triggered.connect(
+            lambda _checked=False: self.layout_refresh_requested.emit()
+        )
+        button.setMenu(menu)
+        button.setEnabled(False)
+        toolbar.addWidget(button)
+        self.layout_persistence_button = button
 
     def _add_layout_history_buttons(self, toolbar: QHBoxLayout) -> None:
         undo = QToolButton(self.edit_controls_panel)
@@ -846,10 +912,231 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._layout_editing_enabled
             and not self._read_only
             and not self._stale
+            and not self._layout_save_in_flight
             and not self.has_unapplied_property_fragment
             and model is not None
             and model.error is None
         )
+
+    @property
+    def layout_source_eligible(self) -> bool:
+        return self._layout_source_eligible
+
+    @property
+    def saved_layout_loaded(self) -> bool:
+        return self._saved_layout_loaded
+
+    @property
+    def saved_layout_revision(self) -> int | None:
+        return self._saved_layout_revision if self._saved_layout_loaded else None
+
+    @property
+    def layout_preview_dirty(self) -> bool:
+        snapshot = self.layout_preview_snapshot()
+        if snapshot is None:
+            return bool(
+                self._layout_reset_all_preview
+                or self._layout_preview_positions
+                or self._shape_overrides
+            )
+        return snapshot != self._saved_layout_snapshot()
+
+    def set_layout_source_eligible(self, eligible: bool) -> None:
+        self._layout_source_eligible = bool(eligible)
+        self._sync_layout_persistence_controls()
+        self._sync_shape_controls()
+
+    def set_saved_layout_request_state(
+        self,
+        *,
+        loading: bool | None = None,
+        saving: bool | None = None,
+        refresh_required: bool | None = None,
+    ) -> None:
+        if loading is not None:
+            self._layout_load_in_flight = loading
+        if saving is not None:
+            self._layout_save_in_flight = saving
+        if refresh_required is not None:
+            self._layout_refresh_required = refresh_required
+        self._sync_layout_editing_controls()
+        self._sync_shape_controls()
+
+    def _sync_layout_persistence_controls(self) -> None:
+        if self.layout_persistence_button is None:
+            return
+        busy = self._layout_load_in_flight or self._layout_save_in_flight
+        can_edit_layout = bool(
+            self._layout_source_eligible
+            and self._layout_preview_editable()
+            and self._saved_layout_loaded
+            and not self._layout_refresh_required
+            and not self._layout_load_in_flight
+            and not self.graph_view.node_move_gesture_active
+        )
+        dirty = self.layout_preview_dirty
+        can_refresh = bool(
+            self._layout_source_eligible
+            and not busy
+            and not self.graph_view.node_move_gesture_active
+        )
+        if self.layout_save_action is not None:
+            self.layout_save_action.setEnabled(can_edit_layout and dirty)
+        if self.layout_discard_action is not None:
+            self.layout_discard_action.setEnabled(can_edit_layout and dirty)
+        if self.layout_reset_action is not None:
+            self.layout_reset_action.setEnabled(
+                can_edit_layout and not self._layout_reset_all_preview
+            )
+        if self.layout_refresh_action is not None:
+            self.layout_refresh_action.setEnabled(can_refresh)
+        unsaved = tr("Layout changes · unsaved") if dirty else tr("Layout changes")
+        self.layout_persistence_button.setText(unsaved)
+        self.layout_persistence_button.setAccessibleName(unsaved)
+        self.layout_persistence_button.setToolTip(
+            tr("Layout preview has unsaved changes") if dirty else tr("Layout changes")
+        )
+        self.layout_persistence_button.setEnabled(
+            can_refresh or (can_edit_layout and (dirty or not self._layout_reset_all_preview))
+        )
+
+    def _saved_layout_snapshot(self) -> dict[str, object]:
+        scopes: dict[str, dict[str, dict[str, object]]] = {}
+        for (scope_pointer, node_pointer), value in self._saved_layout_nodes.items():
+            scopes.setdefault(scope_pointer, {})[node_pointer] = dict(value)
+        return {
+            "schema_version": 1,
+            "scopes": {
+                scope_pointer: {node_pointer: nodes[node_pointer] for node_pointer in sorted(nodes)}
+                for scope_pointer, nodes in sorted(scopes.items())
+            },
+        }
+
+    def layout_preview_snapshot(self) -> dict[str, object] | None:
+        if not self._saved_layout_loaded:
+            return None
+        node_map = {node.pointer: node for node in self.model.nodes} if self.model else {}
+        scopes: dict[str, dict[str, dict[str, object]]] = {}
+        if not self._layout_reset_all_preview:
+            baseline = self._saved_layout_snapshot()
+            raw_scopes = baseline.get("scopes")
+            if isinstance(raw_scopes, dict):
+                scopes = {
+                    scope_pointer: {
+                        node_pointer: dict(value)
+                        for node_pointer, value in nodes.items()
+                        if isinstance(value, dict)
+                    }
+                    for scope_pointer, nodes in raw_scopes.items()
+                    if isinstance(scope_pointer, str) and isinstance(nodes, dict)
+                }
+
+        for pointer, position in self._layout_preview_positions.items():
+            node = node_map.get(pointer)
+            if node is None:
+                continue
+            entry = scopes.setdefault(node.scope_pointer, {}).setdefault(
+                pointer, {"x": position.x(), "y": position.y()}
+            )
+            entry["x"] = position.x()
+            entry["y"] = position.y()
+
+        for display_id, shape in self._shape_overrides.items():
+            shape_pointer = self._layout_node_pointer_for_display_id(display_id)
+            node = node_map.get(shape_pointer or "")
+            if node is None:
+                continue
+            shape_entry = scopes.setdefault(node.scope_pointer, {}).get(node.pointer)
+            shape_position = self._layout_preview_positions.get(node.pointer)
+            if shape_position is None:
+                shape_position = self._shape_preview_positions.get(display_id)
+            if shape_entry is None:
+                if shape_position is None:
+                    continue
+                shape_entry = {"x": shape_position.x(), "y": shape_position.y()}
+                scopes[node.scope_pointer][node.pointer] = shape_entry
+            if shape is None:
+                shape_entry.pop("shape", None)
+            else:
+                shape_entry["shape"] = shape
+
+        return {
+            "schema_version": 1,
+            "scopes": {
+                scope_pointer: {node_pointer: nodes[node_pointer] for node_pointer in sorted(nodes)}
+                for scope_pointer, nodes in sorted(scopes.items())
+                if nodes
+            },
+        }
+
+    def _layout_node_pointer_for_display_id(self, display_id: str) -> str | None:
+        if self.model is None:
+            return None
+        node_pointers = {node.pointer for node in self.model.nodes}
+        if display_id in node_pointers:
+            return display_id
+        if display_id.startswith("@loop:") and display_id.endswith(":start"):
+            pointer = display_id[len("@loop:") : -len(":start")]
+            return pointer if pointer in node_pointers else None
+        return None
+
+    def discard_layout_preview(self) -> bool:
+        changed = bool(
+            self._layout_reset_all_preview
+            or self._layout_preview_positions
+            or self._shape_overrides
+        )
+        if not changed:
+            return False
+        self._layout_reset_all_preview = False
+        self._layout_preview_positions.clear()
+        self._shape_overrides.clear()
+        self._shape_preview_positions.clear()
+        self._layout_preview_changed = False
+        self._layout_preview_generation += 1
+        self._invalidate_layout_history()
+        self._rebuild_preserving_layout_selection()
+        self.status_label.setText(tr("Layout changes discarded"))
+        self._sync_layout_persistence_controls()
+        self.layout_preview_state_changed.emit()
+        return True
+
+    def reset_layout_preview(self) -> bool:
+        if self._layout_reset_all_preview or not self._saved_layout_loaded:
+            return False
+        self._layout_reset_all_preview = True
+        self._layout_preview_positions.clear()
+        self._shape_overrides.clear()
+        self._shape_preview_positions.clear()
+        self._layout_preview_changed = False
+        self._layout_preview_generation += 1
+        self._invalidate_layout_history()
+        self._rebuild_preserving_layout_selection()
+        self.status_label.setText(tr("Automatic layout is a preview; save to keep it."))
+        self._sync_layout_persistence_controls()
+        self.layout_preview_state_changed.emit()
+        return True
+
+    def commit_saved_layout_preview(self) -> None:
+        self._layout_reset_all_preview = False
+        self._layout_preview_positions.clear()
+        self._shape_overrides.clear()
+        self._shape_preview_positions.clear()
+        self._layout_preview_changed = False
+        self._layout_preview_generation += 1
+        self._invalidate_layout_history()
+        self._rebuild_preserving_layout_selection()
+        self._sync_layout_persistence_controls()
+        self.layout_preview_state_changed.emit()
+
+    def _rebuild_preserving_layout_selection(self) -> None:
+        selected_nodes = self._movable_pointers_from_selected_items()
+        selected_pointer = self._selected_pointer
+        if len(selected_nodes) == 1:
+            selected_pointer = next(iter(selected_nodes))
+        self._rebuild(preserve_view=True, selected_pointer=selected_pointer)
+        if len(selected_nodes) > 1:
+            self._replace_node_selection(selected_nodes)
 
     def _capture_layout_preview_states(
         self, positions: dict[str, QPointF]
@@ -939,6 +1226,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
             tr("Node movement is a session-only preview; layout changes are not saved.")
         )
         self._sync_layout_arrangement_controls()
+        self._sync_layout_persistence_controls()
+        self.layout_preview_state_changed.emit()
         return True
 
     def undo_layout_preview(self) -> bool:
@@ -1131,6 +1420,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.graph_view.cancel_node_move_gesture()
         self._invalidate_layout_history()
         self._layout_preview_positions.clear()
+        self._shape_overrides.clear()
+        self._shape_preview_positions.clear()
+        self._layout_reset_all_preview = False
         self._layout_preview_changed = False
         prior_scope = self.current_scope_pointer
         self.model = parse_workflow_definition_graph(source_yaml)
@@ -1177,6 +1469,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if read_only:
             self.graph_view.cancel_node_move_gesture()
         self._sync_layout_editing_controls()
+        self._sync_layout_persistence_controls()
         self._update_property_controls()
 
     @property
@@ -1185,7 +1478,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
 
     def clear_saved_layout_baseline(self) -> None:
         had_baseline = (
-            bool(self._saved_layout_nodes) or self._saved_layout_definition_id is not None
+            self._saved_layout_loaded
+            or bool(self._saved_layout_nodes)
+            or self._saved_layout_definition_id is not None
         )
         self._layout_preview_generation += 1
         self._clear_saved_layout_baseline()
@@ -1203,16 +1498,23 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._rebuild(preserve_view=True, selected_pointer=selected_pointer)
             if len(selected_nodes) > 1:
                 self._replace_node_selection(selected_nodes)
+        self._sync_layout_persistence_controls()
+        self.layout_preview_state_changed.emit()
 
     def _clear_saved_layout_baseline(self) -> None:
         self._saved_layout_nodes.clear()
         self._saved_layout_definition_id = None
         self._saved_layout_definition_revision = None
+        self._saved_layout_loaded = False
+        self._saved_layout_revision = None
+        self._layout_load_in_flight = False
+        self._layout_refresh_required = False
 
     def apply_saved_layout_baseline(
         self,
         definition_id: str,
         definition_revision: int,
+        layout_revision: int,
         layout: object,
     ) -> Literal["applied", "invalid"]:
         model = self.model
@@ -1221,6 +1523,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
             or not definition_id
             or type(definition_revision) is not int
             or definition_revision < 1
+            or type(layout_revision) is not int
+            or layout_revision < 0
             or model is None
             or model.error is not None
             or not isinstance(layout, dict)
@@ -1284,9 +1588,21 @@ class WorkflowDefinitionGraphWidget(QWidget):
         prior_identity = (
             self._saved_layout_definition_id,
             self._saved_layout_definition_revision,
+            self._saved_layout_revision,
         )
-        if prior_identity == (definition_id, definition_revision) and prior_nodes == normalized:
+        if prior_identity == (definition_id, definition_revision, layout_revision) and (
+            prior_nodes == normalized
+        ):
+            self._saved_layout_loaded = True
+            self._layout_load_in_flight = False
+            self._layout_refresh_required = False
+            self._sync_layout_persistence_controls()
             return "applied"
+        if self._saved_layout_loaded and (
+            prior_identity != (definition_id, definition_revision, layout_revision)
+            or prior_nodes != normalized
+        ):
+            self._invalidate_layout_history()
         selected_nodes = self._movable_pointers_from_selected_items()
         selected_pointer = self._selected_pointer
         if len(selected_nodes) == 1:
@@ -1294,18 +1610,28 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._saved_layout_nodes = normalized
         self._saved_layout_definition_id = definition_id
         self._saved_layout_definition_revision = definition_revision
+        self._saved_layout_loaded = True
+        self._saved_layout_revision = layout_revision
+        self._layout_load_in_flight = False
+        self._layout_refresh_required = False
         self._rebuild(preserve_view=True, selected_pointer=selected_pointer)
         if len(selected_nodes) > 1:
             self._replace_node_selection(selected_nodes)
+        self._sync_layout_persistence_controls()
+        self.layout_preview_state_changed.emit()
         return "applied"
 
     def _sync_layout_editing_controls(self) -> None:
         snap_action = self.graph_navigation_toolbar.snap_action
         if snap_action is not None:
             snap_action.setEnabled(
-                self._layout_editing_enabled and not self._read_only and not self._stale
+                self._layout_editing_enabled
+                and not self._read_only
+                and not self._stale
+                and not self._layout_save_in_flight
             )
         self._sync_layout_history_controls()
+        self._sync_layout_persistence_controls()
 
     def select_node(self, pointer: str) -> bool:
         if self.has_unapplied_property_fragment and pointer != self._selected_pointer:
@@ -1361,7 +1687,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         return item
 
     def _movable_node_pointer_at(self, position: QPoint) -> str | None:
-        if self._read_only or self._stale or self.has_unapplied_property_fragment:
+        if not self._layout_preview_editable():
             return None
         point = self.graph_view.mapToScene(position)
         for item in self.graph_scene.items(point):
@@ -1499,6 +1825,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._layout_preview_changed = True
         self._refresh_layout_preview_geometry()
         self._sync_layout_arrangement_controls()
+        self._sync_layout_persistence_controls()
+        self.layout_preview_state_changed.emit()
         return True
 
     def _finish_layout_preview(
@@ -1522,6 +1850,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
             )
         self._layout_preview_changed = False
         self._sync_layout_history_controls()
+        self._sync_layout_persistence_controls()
+        self.layout_preview_state_changed.emit()
 
     def _node_hit_at(self, position: QPoint) -> bool:
         point = self.graph_view.mapToScene(position)
@@ -1822,12 +2152,17 @@ class WorkflowDefinitionGraphWidget(QWidget):
             main: bool,
             expanded: bool | None = None,
         ) -> _DefinitionGraphNodeItem:
-            saved_layout = self._saved_layout_nodes.get((node.scope_pointer, node.pointer))
-            saved_shape = saved_layout.get("shape") if main and saved_layout is not None else None
-            shape = self._shape_overrides.get(
-                display_id,
-                saved_shape if isinstance(saved_shape, str) else shape,
+            saved_layout = (
+                self._saved_layout_nodes.get((node.scope_pointer, node.pointer))
+                if main and not self._layout_reset_all_preview
+                else None
             )
+            automatic_shape = shape
+            saved_shape = saved_layout.get("shape") if saved_layout is not None else None
+            shape = saved_shape if isinstance(saved_shape, str) else automatic_shape
+            if display_id in self._shape_overrides:
+                preview_shape = self._shape_overrides[display_id]
+                shape = preview_shape if preview_shape is not None else automatic_shape
             width, height = workflow_graph_layout_node_size(*size_for(shape))
             mode = mode_for(node)
             child = scope_map.get(node.child_scope or "")
@@ -1867,6 +2202,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     cast(float, saved_layout["y"]),
                 )
                 if main
+                and not self._layout_reset_all_preview
                 and node.scope_pointer == self.current_scope_pointer
                 and saved_layout is not None
                 else None
@@ -2751,17 +3087,38 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.status_label.setText(tr("Apply or discard the property fragment first"))
             self._sync_shape_controls()
             return
-        if item is None or self._read_only or self._stale:
+        if (
+            item is None
+            or self._read_only
+            or self._stale
+            or self._layout_save_in_flight
+            or self.has_unapplied_property_fragment
+            or self._layout_node_pointer_for_display_id(display_id or "") is None
+        ):
             return
         value = self.shape_preset_combo.itemData(index)
-        prior_override = self._shape_overrides.get(display_id or "")
-        if isinstance(value, str) and value in WORKFLOW_NODE_SHAPES:
-            self._shape_overrides[display_id or ""] = value
-        else:
-            self._shape_overrides.pop(display_id or "", None)
-        if prior_override != self._shape_overrides.get(display_id or ""):
-            self._layout_preview_generation += 1
         selected_display_id = display_id or ""
+        prior_present = selected_display_id in self._shape_overrides
+        prior_override = self._shape_overrides.get(selected_display_id)
+        saved_shape = self._saved_shape_for_display(selected_display_id)
+        if isinstance(value, str) and value in WORKFLOW_NODE_SHAPES:
+            if value == saved_shape and not self._layout_reset_all_preview:
+                self._shape_overrides.pop(selected_display_id, None)
+                self._shape_preview_positions.pop(selected_display_id, None)
+            else:
+                self._shape_overrides[selected_display_id] = value
+                self._shape_preview_positions[selected_display_id] = QPointF(item.pos())
+        else:
+            if saved_shape is not None and not self._layout_reset_all_preview:
+                self._shape_overrides[selected_display_id] = None
+                self._shape_preview_positions[selected_display_id] = QPointF(item.pos())
+            else:
+                self._shape_overrides.pop(selected_display_id, None)
+                self._shape_preview_positions.pop(selected_display_id, None)
+        current_present = selected_display_id in self._shape_overrides
+        current_override = self._shape_overrides.get(selected_display_id)
+        if prior_present != current_present or prior_override != current_override:
+            self._layout_preview_generation += 1
         self._rebuild(preserve_view=True)
         self._select_display_item(selected_display_id)
 
@@ -2769,7 +3126,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
         display_id = self._selected_display_id
         if display_id is None or self.has_unapplied_property_fragment:
             return
-        if self._shape_overrides.pop(display_id, None) is not None:
+        if display_id in self._shape_overrides:
+            self._shape_overrides.pop(display_id)
+            self._shape_preview_positions.pop(display_id, None)
             self._layout_preview_generation += 1
         self._rebuild(preserve_view=True)
         self._select_display_item(display_id)
@@ -2784,6 +3143,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
             node = self.model.node(item.pointer)
         except KeyError:
             return None
+        if self._layout_reset_all_preview:
+            return None
         saved = self._saved_layout_nodes.get((node.scope_pointer, node.pointer))
         shape = saved.get("shape") if saved is not None else None
         return shape if isinstance(shape, str) and shape in WORKFLOW_NODE_SHAPES else None
@@ -2795,17 +3156,28 @@ class WorkflowDefinitionGraphWidget(QWidget):
             item is not None
             and not self._read_only
             and not self._stale
+            and not self._layout_save_in_flight
+            and not self.graph_view.node_move_gesture_active
             and not self.has_unapplied_property_fragment
+            and self._layout_node_pointer_for_display_id(display_id or "") is not None
         )
         blocker = QSignalBlocker(self.shape_preset_combo)
+        preview_present = (display_id or "") in self._shape_overrides
         preview_override = self._shape_overrides.get(display_id or "")
-        shown_shape = preview_override or self._saved_shape_for_display(display_id)
+        shown_shape = (
+            preview_override if preview_present else self._saved_shape_for_display(display_id)
+        )
         self.shape_preset_combo.setCurrentIndex(
             self.shape_preset_combo.findData(shown_shape if shown_shape is not None else "")
         )
         del blocker
         self.shape_preset_combo.setEnabled(bool(editable))
-        self.reset_shape_button.setEnabled(bool(editable and preview_override is not None))
+        self.reset_shape_button.setText(
+            tr("Restore saved shape")
+            if self._saved_shape_for_display(display_id) is not None
+            else tr("Use automatic shape")
+        )
+        self.reset_shape_button.setEnabled(bool(editable and preview_present))
 
     def _property_selection_changed(
         self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
