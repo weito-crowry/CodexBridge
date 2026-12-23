@@ -298,6 +298,8 @@ class WorkflowDefinitionEditorWidget(QWidget):
     save_requested = Signal()
     retry_requested = Signal()
     discard_pending_requested = Signal()
+    layout_save_requested = Signal()
+    layout_refresh_requested = Signal()
     close_requested = Signal()
     run_saved_revision_requested = Signal()
     metadata_update_requested = Signal(object)
@@ -442,6 +444,9 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self.graph_widget.structure_edit_requested.connect(self._apply_graph_structure_edit)
         self.graph_widget.draft_changed.connect(self._graph_draft_state_changed)
         self.graph_widget.draft_state_changed.connect(self._graph_draft_state_changed)
+        self.graph_widget.layout_save_requested.connect(self.layout_save_requested)
+        self.graph_widget.layout_refresh_requested.connect(self.layout_refresh_requested)
+        self.graph_widget.layout_preview_state_changed.connect(self._graph_layout_state_changed)
         self._graph_refresh_timer = QTimer(self)
         self._graph_refresh_timer.setSingleShot(True)
         self._graph_refresh_timer.setInterval(160)
@@ -690,6 +695,64 @@ class WorkflowDefinitionEditorWidget(QWidget):
         return self._session.is_dirty
 
     @property
+    def has_unsaved_changes(self) -> bool:
+        return self.is_dirty or self.graph_widget.layout_preview_dirty
+
+    @property
+    def layout_baseline_loaded(self) -> bool:
+        return self.graph_widget.saved_layout_loaded
+
+    @property
+    def layout_baseline_revision(self) -> int | None:
+        return self.graph_widget.saved_layout_revision
+
+    @property
+    def layout_editing_enabled(self) -> bool:
+        return self.graph_widget.layout_editing_enabled
+
+    @property
+    def layout_source_eligible(self) -> bool:
+        return self.graph_widget.layout_source_eligible
+
+    @property
+    def layout_gesture_active(self) -> bool:
+        return self.graph_widget.graph_view.node_move_gesture_active
+
+    @property
+    def layout_save_in_flight(self) -> bool:
+        return self.graph_widget._layout_save_in_flight
+
+    @property
+    def layout_refresh_required(self) -> bool:
+        return self.graph_widget._layout_refresh_required
+
+    @property
+    def layout_preview_generation(self) -> int:
+        return self.graph_widget.layout_preview_generation
+
+    def layout_preview_snapshot(self) -> dict[str, object] | None:
+        return self.graph_widget.layout_preview_snapshot()
+
+    def discard_layout_preview(self) -> bool:
+        return self.graph_widget.discard_layout_preview()
+
+    def commit_saved_layout_preview(self) -> None:
+        self.graph_widget.commit_saved_layout_preview()
+
+    def set_saved_layout_request_state(
+        self,
+        *,
+        loading: bool | None = None,
+        saving: bool | None = None,
+        refresh_required: bool | None = None,
+    ) -> None:
+        self.graph_widget.set_saved_layout_request_state(
+            loading=loading,
+            saving=saving,
+            refresh_required=refresh_required,
+        )
+
+    @property
     def mutation_locked(self) -> bool:
         return self._session.mutation_locked
 
@@ -842,21 +905,22 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self._suppress_changes = False
 
     def has_discardable_draft(self) -> bool:
-        return self.is_dirty
+        return self.has_unsaved_changes
 
     def confirm_discard(self, action: str) -> bool:
-        if not self.is_dirty:
+        if not self.has_unsaved_changes:
             return True
         answer = QMessageBox.question(
             self,
             tr("Discard unsaved definition"),
-            tr("Discard the unsaved definition draft before {p0}?", p0=action),
+            tr("Discard unsaved definition and layout changes before {p0}?", p0=action),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return False
         self.graph_widget.clear_unapplied_property_fragment()
+        self.graph_widget.discard_layout_preview()
         self._update_editor_state()
         return True
 
@@ -866,6 +930,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
 
     def render_discarded_draft(self) -> None:
         self.graph_widget.clear_unapplied_property_fragment()
+        self.graph_widget.discard_layout_preview()
         if self._session.draft_kind == "none":
             self._clear_editor()
             self.definition_id_label.setText(tr("Not available"))
@@ -983,6 +1048,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
             or self._session.is_dirty
             or self.graph_widget.has_unapplied_property_fragment
             or self.graph_widget._terminal_message_dirty
+            or self.graph_widget.graph_view.node_move_gesture_active
         ):
             return None
         source = self.yaml_editor.toPlainText()
@@ -996,6 +1062,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self,
         definition_id: str,
         definition_revision: int,
+        layout_revision: int,
         layout: object,
         *,
         expected_preview_generation: int,
@@ -1019,6 +1086,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
         return self.graph_widget.apply_saved_layout_baseline(
             definition_id,
             definition_revision,
+            layout_revision,
             layout,
         )
 
@@ -1050,6 +1118,9 @@ class WorkflowDefinitionEditorWidget(QWidget):
 
     def _graph_draft_state_changed(self) -> None:
         self._session.set_graph_fragment_pending(self.graph_widget.has_unapplied_property_fragment)
+        self._update_editor_state()
+
+    def _graph_layout_state_changed(self) -> None:
         self._update_editor_state()
 
     def _graph_is_visible(self) -> bool:
@@ -1418,6 +1489,18 @@ class WorkflowDefinitionEditorWidget(QWidget):
             and not self._definition_busy
             and not self._saved_start_busy
         )
+        layout_source_eligible = (
+            self._draft_kind == "loaded"
+            and self._session.current_definition_id is not None
+            and self._session.selected_revision >= 1
+            and self._session.definition_sync_state == "ready"
+            and not self._session.is_dirty
+            and not self._definition_busy
+            and not self._saved_start_busy
+            and not self.graph_widget.has_unapplied_property_fragment
+            and not self.graph_widget._terminal_message_dirty
+            and not self.graph_widget._stale
+        )
         self.yaml_editor.setReadOnly(not editable)
         self.job_count_spin.setEnabled(editable)
         self.contract_checkbox.setEnabled(editable and not self._contract_is_saved)
@@ -1461,6 +1544,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
             and not self._saved_start_busy
         )
         self.run_saved_revision_button.setEnabled(self._can_start_saved_revision())
+        self.graph_widget.set_layout_source_eligible(layout_source_eligible)
         self.graph_widget.set_read_only(not editable)
         if self._graph_is_visible():
             model = self.graph_widget.model
@@ -1473,6 +1557,9 @@ class WorkflowDefinitionEditorWidget(QWidget):
         action: str = "closing this dialog",
         confirm_discard: Callable[[str], bool] | None = None,
     ) -> bool:
+        if self.graph_widget._layout_save_in_flight:
+            self.set_status(tr("Wait for layout save to finish before closing."))
+            return False
         if self.mutation_in_flight:
             answer = QMessageBox.question(
                 self,
@@ -1484,9 +1571,9 @@ class WorkflowDefinitionEditorWidget(QWidget):
             if answer != QMessageBox.StandardButton.Yes:
                 return False
             self.close_requested.emit()
-        elif self.is_dirty and not (confirm_discard or self.confirm_discard)(tr(action)):
+        elif self.has_unsaved_changes and not (confirm_discard or self.confirm_discard)(tr(action)):
             return False
-        elif self.is_dirty:
+        elif self.has_unsaved_changes:
             self.close_requested.emit()
         return True
 
@@ -1518,6 +1605,8 @@ class WorkflowDefinitionsDialog(QDialog):
     save_requested = Signal()
     retry_requested = Signal()
     discard_pending_requested = Signal()
+    layout_save_requested = Signal()
+    layout_refresh_requested = Signal()
     close_requested = Signal()
     run_saved_revision_requested = Signal()
 
@@ -1572,6 +1661,8 @@ class WorkflowDefinitionsDialog(QDialog):
             (self.editor.save_requested, self.save_requested),
             (self.editor.retry_requested, self.retry_requested),
             (self.editor.discard_pending_requested, self.discard_pending_requested),
+            (self.editor.layout_save_requested, self.layout_save_requested),
+            (self.editor.layout_refresh_requested, self.layout_refresh_requested),
             (self.editor.close_requested, self.close_requested),
             (self.editor.run_saved_revision_requested, self.run_saved_revision_requested),
         ):

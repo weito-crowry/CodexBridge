@@ -104,7 +104,7 @@ def test_saved_layout_baseline_applies_by_scope_and_preview_undo_returns_to_base
             child_scope: {child.pointer: {"x": -90, "y": 160, "shape": "hexagon"}},
         },
     }
-    assert widget.apply_saved_layout_baseline(definition_id, 1, layout) == "applied"
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 0, layout) == "applied"
     assert widget._selected_pointer == loop.pointer
     assert widget.graph_view.transform() == before_transform
     assert widget.node_items[loop.pointer].pos() == QPointF(200, 300)
@@ -147,6 +147,7 @@ def test_saved_layout_rejects_invalid_coordinates_and_shapes_without_partial_app
         widget.apply_saved_layout_baseline(
             "00000000-0000-4000-8000-000000000001",
             1,
+            0,
             {
                 "schema_version": 1,
                 "scopes": {node.scope_pointer: {node.pointer: {"x": True, "y": 20}}},
@@ -156,6 +157,148 @@ def test_saved_layout_rejects_invalid_coordinates_and_shapes_without_partial_app
     )
     assert not widget._saved_layout_nodes
     dialog.force_close()
+
+
+def test_layout_preview_shape_auto_restore_discard_and_reset_are_distinct() -> None:
+    _app()
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - loop:",
+            '      for: {in: "${ .items }", each: item}',
+            "      do:",
+            "        - inside: {set: {value: 1}}",
+        )
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    model = widget.model
+    assert model is not None and model.error is None
+    loop = next(node for node in model.nodes if node.name == "loop")
+    child = next(node for node in model.nodes if node.name == "inside")
+    assert child.scope_pointer == loop.child_scope
+    definition_id = dialog.current_definition_id
+    assert definition_id is not None
+    baseline = {
+        "schema_version": 1,
+        "scopes": {
+            "/do": {loop.pointer: {"x": 180, "y": 240, "shape": "diamond"}},
+            child.scope_pointer: {child.pointer: {"x": -120, "y": 360, "shape": "hexagon"}},
+        },
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 8, baseline) == "applied"
+    widget.set_layout_editing_enabled(True)
+    assert widget.select_node(loop.pointer)
+    loop_display_id = widget._selected_display_id
+    assert loop_display_id is not None
+    baseline_position = widget.node_items[loop.pointer].pos()
+    automatic_index = widget.shape_preset_combo.findData("")
+    widget.shape_preset_combo.setCurrentIndex(automatic_index)
+
+    automatic_snapshot = widget.layout_preview_snapshot()
+    assert automatic_snapshot is not None
+    automatic_scopes = automatic_snapshot["scopes"]
+    assert automatic_scopes["/do"][loop.pointer] == {
+        "x": baseline_position.x(),
+        "y": baseline_position.y(),
+    }
+    assert automatic_scopes[child.scope_pointer][child.pointer] == {
+        "x": -120.0,
+        "y": 360.0,
+        "shape": "hexagon",
+    }
+    assert widget.layout_preview_dirty
+    assert widget._shape_overrides[loop_display_id] is None
+    widget.reset_shape_button.click()
+    assert not widget.layout_preview_dirty
+    assert loop_display_id not in widget._shape_overrides
+
+    widget.shape_preset_combo.setCurrentIndex(automatic_index)
+    assert widget.reset_layout_preview()
+    reset_snapshot = widget.layout_preview_snapshot()
+    assert reset_snapshot == {"schema_version": 1, "scopes": {}}
+    assert widget.layout_preview_dirty
+    assert widget.discard_layout_preview()
+    assert widget.layout_preview_snapshot() == widget._saved_layout_snapshot()
+    assert widget.saved_layout_revision == 8
+    assert widget._selected_pointer == loop.pointer
+    dialog.force_close()
+
+
+def test_shape_only_preview_snapshot_includes_current_real_node_coordinates() -> None:
+    _app()
+    dialog = _load_editable_graph("document:\n  name: graph\ndo:\n  - first: {set: {value: 1}}\n")
+    widget = dialog.graph_widget
+    pointer = "/do/0/first"
+    definition_id = dialog.current_definition_id
+    assert definition_id is not None
+    assert (
+        widget.apply_saved_layout_baseline(definition_id, 1, 0, {"schema_version": 1, "scopes": {}})
+        == "applied"
+    )
+    widget.set_layout_editing_enabled(True)
+    assert widget.select_node(pointer)
+    current_position = widget.node_items[pointer].pos()
+    widget.shape_preset_combo.setCurrentIndex(widget.shape_preset_combo.findData("ellipse"))
+
+    snapshot = widget.layout_preview_snapshot()
+    assert snapshot is not None
+    assert snapshot["scopes"]["/do"][pointer] == {
+        "x": current_position.x(),
+        "y": current_position.y(),
+        "shape": "ellipse",
+    }
+    dialog.force_close()
+
+
+def test_v2_layout_toolbar_exposes_save_discard_reset_and_busy_state() -> None:
+    _app()
+    widget = WorkflowDefinitionGraphWidget(presentation_mode="v2")
+    source = "document:\n  name: graph\ndo:\n  - first: {set: {value: 1}}\n"
+    assert widget.set_source(source)
+    widget.set_read_only(False)
+    widget.set_layout_source_eligible(True)
+    pointer = "/do/0/first"
+    baseline = {
+        "schema_version": 1,
+        "scopes": {"/do": {pointer: {"x": 120, "y": 240, "shape": "ellipse"}}},
+    }
+    assert (
+        widget.apply_saved_layout_baseline("00000000-0000-4000-8000-000000000099", 1, 3, baseline)
+        == "applied"
+    )
+    widget.set_layout_editing_enabled(True)
+    assert widget.layout_persistence_button is not None
+    assert widget.layout_save_action is not None
+    assert widget.layout_discard_action is not None
+    assert widget.layout_reset_action is not None
+    assert widget.layout_refresh_action is not None
+    assert not widget.layout_save_action.isEnabled()
+    assert widget.layout_reset_action.isEnabled()
+
+    assert widget.reset_layout_preview()
+    assert widget.layout_preview_dirty
+    assert widget.layout_save_action.isEnabled()
+    assert widget.layout_discard_action.isEnabled()
+    assert not widget.layout_reset_action.isEnabled()
+    save_requests: list[None] = []
+    widget.layout_save_requested.connect(lambda: save_requests.append(None))
+    widget.layout_save_action.trigger()
+    assert save_requests == [None]
+    widget.set_saved_layout_request_state(saving=True)
+    assert not widget._layout_preview_editable()
+    assert not widget.layout_save_action.isEnabled()
+    assert not widget.layout_discard_action.isEnabled()
+    assert not widget.layout_reset_action.isEnabled()
+    assert not widget.layout_refresh_action.isEnabled()
+
+    widget.set_saved_layout_request_state(saving=False)
+    widget.discard_layout_preview()
+    assert not widget.layout_preview_dirty
+    assert widget.saved_layout_revision == 3
+    widget.close()
 
 
 def test_add_node_is_one_undoable_source_preserving_edit() -> None:

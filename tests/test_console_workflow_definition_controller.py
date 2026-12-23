@@ -5,7 +5,8 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from codex_bridge.console.i18n import tr
@@ -50,6 +51,26 @@ class FakeDefinitionClient:
         self, definition_id: str, revision: int, token: str, *, key: str
     ) -> bool:
         self.calls.append(("layout", key, token, (definition_id, revision)))
+        return True
+
+    def put_control_workflow_definition_layout(
+        self,
+        definition_id: str,
+        revision: int,
+        token: str,
+        *,
+        expected_layout_revision: int,
+        layout: object,
+        key: str,
+    ) -> bool:
+        self.calls.append(
+            (
+                "layout_save",
+                key,
+                token,
+                (definition_id, revision, expected_layout_revision, layout),
+            )
+        )
         return True
 
     def validate_control_workflow_definition(
@@ -199,6 +220,7 @@ def _load_one_definition(
     *,
     definition_id: str,
     revision: int = 2,
+    source: str = "document:\n  name: Recipe\n",
 ) -> None:
     list_call = client.calls[-1]
     assert list_call[0] == "list"
@@ -207,7 +229,7 @@ def _load_one_definition(
     )
     detail_call = client.calls[-1]
     assert detail_call[0] == "detail"
-    client.succeed(detail_call, 200, _detail(definition_id, revision))
+    client.succeed(detail_call, 200, _detail(definition_id, revision, source))
     assert controller.dialog.current_definition_id == definition_id
     layout_call = client.calls[-1]
     assert layout_call[0] == "layout"
@@ -248,9 +270,264 @@ def test_controller_reads_and_applies_layout_for_exact_loaded_revision(
     widget = controller.dialog.graph_widget
     assert widget._saved_layout_definition_id == definition_id
     assert widget._saved_layout_definition_revision == 3
+    assert widget.saved_layout_loaded
+    assert widget.saved_layout_revision == 4
     assert widget.node_items["/do/0/first"].pos().x() == -120
     assert widget.node_items["/do/0/first"].pos().y() == 280
     assert widget.node_items["/do/0/first"]._shape == "ellipse"
+
+
+def test_controller_saves_full_layout_snapshot_with_exact_cas_and_commits_preview(
+    managed_controller: Any,
+) -> None:
+    _window, client, adapter = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000051"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    _load_one_definition(client, adapter, definition_id=definition_id, revision=1, source=source)
+    widget = adapter.dialog.graph_widget
+    pointer = "/do/0/first"
+    widget.set_layout_editing_enabled(True)
+    assert widget.layout_source_eligible
+    assert widget.saved_layout_loaded and widget.saved_layout_revision == 0
+    assert widget.select_node(pointer)
+    before = widget._capture_layout_preview_states({pointer: widget.node_items[pointer].pos()})
+    preview_position = widget.node_items[pointer].pos() + QPointF(160, 80)
+    assert widget._apply_layout_preview_positions({pointer: preview_position})
+    widget._finish_layout_preview(before)
+    assert widget.layout_preview_dirty
+
+    adapter.controller.save_layout()
+    save_call = client.calls[-1]
+    assert save_call[0] == "layout_save"
+    saved_definition_id, saved_definition_revision, expected, snapshot = save_call[3]
+    assert (saved_definition_id, saved_definition_revision, expected) == (definition_id, 1, 0)
+    assert snapshot == {
+        "schema_version": 1,
+        "scopes": {"/do": {pointer: {"x": preview_position.x(), "y": preview_position.y()}}},
+    }
+    assert widget.layout_editing_enabled
+    assert widget._layout_save_in_flight
+    assert not widget._layout_preview_editable()
+
+    client.succeed(
+        save_call,
+        200,
+        _layout(definition_id, 1, snapshot["scopes"], layout_revision=1),
+    )
+
+    assert widget.saved_layout_revision == 1
+    assert not widget.layout_preview_dirty
+    assert not widget._layout_undo_stack and not widget._layout_redo_stack
+    assert widget._selected_pointer == pointer
+    assert widget.node_items[pointer].pos() == preview_position
+    assert not widget._layout_save_in_flight
+
+
+def test_layout_conflict_requires_explicit_refresh_and_preserves_preview(
+    managed_controller: Any,
+) -> None:
+    _window, client, adapter = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000052"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    _load_one_definition(client, adapter, definition_id=definition_id, revision=1, source=source)
+    widget = adapter.dialog.graph_widget
+    pointer = "/do/0/first"
+    widget.set_layout_editing_enabled(True)
+    assert widget.select_node(pointer)
+    before = widget._capture_layout_preview_states({pointer: widget.node_items[pointer].pos()})
+    preview_position = widget.node_items[pointer].pos() + QPointF(-180, 100)
+    assert widget._apply_layout_preview_positions({pointer: preview_position})
+    widget._finish_layout_preview(before)
+
+    adapter.controller.save_layout()
+    save_call = client.calls[-1]
+    assert save_call[0] == "layout_save"
+    client.fail(save_call, 409, "layout_conflict")
+    put_count = sum(call[0] == "layout_save" for call in client.calls)
+    assert widget.layout_preview_dirty
+    assert widget.node_items[pointer].pos() == preview_position
+    assert adapter.dialog.editor.layout_refresh_required
+    assert adapter.dialog.status_label.text() == tr(
+        "Saved layout changed elsewhere; refresh before saving again"
+    )
+
+    adapter.controller.save_layout()
+    assert sum(call[0] == "layout_save" for call in client.calls) == put_count
+
+    adapter.controller.refresh_layout()
+    refresh_call = client.calls[-1]
+    assert refresh_call[0] == "layout"
+    client.succeed(refresh_call, 200, _layout(definition_id, 1, layout_revision=1))
+    assert widget.saved_layout_revision == 1
+    assert not adapter.dialog.editor.layout_refresh_required
+    assert widget.layout_preview_dirty
+    assert widget.node_items[pointer].pos() == preview_position
+
+    adapter.controller.save_layout()
+    retry_call = client.calls[-1]
+    assert retry_call[0] == "layout_save"
+    assert retry_call[3][2] == 1
+
+
+def test_unknown_layout_save_requires_get_before_explicit_retry(managed_controller: Any) -> None:
+    _window, client, adapter = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000053"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    _load_one_definition(client, adapter, definition_id=definition_id, revision=1, source=source)
+    widget = adapter.dialog.graph_widget
+    pointer = "/do/0/first"
+    widget.set_layout_editing_enabled(True)
+    assert widget.select_node(pointer)
+    before = widget._capture_layout_preview_states({pointer: widget.node_items[pointer].pos()})
+    preview_position = widget.node_items[pointer].pos() + QPointF(60, 40)
+    assert widget._apply_layout_preview_positions({pointer: preview_position})
+    widget._finish_layout_preview(before)
+
+    adapter.controller.save_layout()
+    save_call = client.calls[-1]
+    client.fail(save_call, 503, "repository_unavailable")
+    put_count = sum(call[0] == "layout_save" for call in client.calls)
+    assert widget.layout_preview_dirty
+    assert adapter.dialog.editor.layout_refresh_required
+    assert adapter.dialog.status_label.text() == tr(
+        "Saved layout save result is unknown; refresh before retrying"
+    )
+
+    adapter.controller.save_layout()
+    assert sum(call[0] == "layout_save" for call in client.calls) == put_count
+    adapter.controller.refresh_layout()
+    refresh_call = client.calls[-1]
+    assert refresh_call[0] == "layout"
+    client.succeed(refresh_call, 200, _layout(definition_id, 1, layout_revision=1))
+    assert not adapter.dialog.editor.layout_refresh_required
+    assert widget.layout_preview_dirty
+
+
+def test_layout_noop_save_is_not_sent_and_dirty_preview_prompts_before_definition_switch(
+    managed_controller: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _window, client, adapter = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000055"
+    other_id = "00000000-0000-4000-8000-000000000056"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    client.succeed(
+        client.calls[-1],
+        200,
+        {
+            "definitions": [_summary(definition_id, 1), _summary(other_id, 1)],
+            "next_cursor": None,
+        },
+    )
+    client.succeed(client.calls[-1], 200, _detail(definition_id, 1, source))
+    client.succeed(client.calls[-1], 200, _layout(definition_id, 1))
+    widget = adapter.dialog.graph_widget
+    widget.set_layout_editing_enabled(True)
+    adapter.controller.save_layout()
+    assert not any(call[0] == "layout_save" for call in client.calls)
+
+    pointer = "/do/0/first"
+    assert widget.select_node(pointer)
+    before = widget._capture_layout_preview_states({pointer: widget.node_items[pointer].pos()})
+    position = widget.node_items[pointer].pos() + QPointF(100, -60)
+    assert widget._apply_layout_preview_positions({pointer: position})
+    widget._finish_layout_preview(before)
+    prompts: list[str] = []
+    monkeypatch.setattr(
+        adapter.dialog,
+        "confirm_discard",
+        lambda action: prompts.append(action) or False,
+    )
+    call_count = len(client.calls)
+    adapter.controller._select_definition(other_id)
+
+    assert prompts == [tr("changing definitions")]
+    assert adapter.dialog.current_definition_id == definition_id
+    assert widget.layout_preview_dirty
+    assert len(client.calls) == call_count
+
+
+def test_invalid_layout_save_response_keeps_preview_and_requires_refresh(
+    managed_controller: Any,
+) -> None:
+    _window, client, adapter = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000057"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    _load_one_definition(client, adapter, definition_id=definition_id, revision=1, source=source)
+    widget = adapter.dialog.graph_widget
+    widget.set_layout_editing_enabled(True)
+    pointer = "/do/0/first"
+    assert widget.select_node(pointer)
+    before = widget._capture_layout_preview_states({pointer: widget.node_items[pointer].pos()})
+    position = widget.node_items[pointer].pos() + QPointF(80, 100)
+    assert widget._apply_layout_preview_positions({pointer: position})
+    widget._finish_layout_preview(before)
+    adapter.controller.save_layout()
+    save_call = client.calls[-1]
+    assert save_call[0] == "layout_save"
+    other_definition_id = "00000000-0000-4000-8000-000000000058"
+    client.succeed(
+        save_call,
+        200,
+        _layout(other_definition_id, 1, layout_revision=1),
+    )
+
+    assert widget.layout_preview_dirty
+    assert widget.node_items[pointer].pos() == position
+    assert widget.saved_layout_revision == 0
+    assert adapter.dialog.editor.layout_refresh_required
+    assert adapter.dialog.current_definition_id == definition_id
+    assert other_definition_id != definition_id
+
+
+def test_dirty_definition_source_blocks_layout_save_without_clearing_preview(
+    managed_controller: Any,
+) -> None:
+    _window, client, adapter = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000059"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    _load_one_definition(client, adapter, definition_id=definition_id, revision=1, source=source)
+    widget = adapter.dialog.graph_widget
+    widget.set_layout_editing_enabled(True)
+    pointer = "/do/0/first"
+    assert widget.select_node(pointer)
+    before = widget._capture_layout_preview_states({pointer: widget.node_items[pointer].pos()})
+    position = widget.node_items[pointer].pos() + QPointF(-40, 120)
+    assert widget._apply_layout_preview_positions({pointer: position})
+    widget._finish_layout_preview(before)
+    adapter.dialog.yaml_editor.appendPlainText("# uncommitted definition source")
+
+    call_count = len(client.calls)
+    adapter.controller.save_layout()
+
+    assert len(client.calls) == call_count
+    assert widget.layout_preview_dirty
+    assert not adapter.dialog.editor.layout_source_eligible
+    assert adapter.dialog.status_label.text() == tr("Save layout only for a clean saved definition")
 
 
 def test_controller_layout_failure_keeps_current_preview_and_is_nonblocking(
@@ -297,8 +574,10 @@ def test_controller_layout_failure_keeps_current_preview_and_is_nonblocking(
 
     assert widget.node_items["/do/0/first"].pos() == preview_position
     assert widget.node_items["/do/0/first"].pos() != automatic_position
+    assert not widget.saved_layout_loaded
+    assert widget.saved_layout_revision is None
     assert controller.dialog.status_label.text() == tr(
-        "Saved layout unavailable; current layout is unchanged"
+        "Saved layout is unavailable; the current preview is unchanged"
     )
     assert controller.dialog.run_saved_revision_button.isEnabled()
 
@@ -343,6 +622,8 @@ def test_delayed_layout_response_does_not_replace_preview_or_dirty_source(
     )
     assert widget.node_items[pointer].pos() == preview_position
     assert widget._saved_layout_definition_id is None
+    assert not widget.saved_layout_loaded
+    assert widget.saved_layout_revision is None
 
     controller.dialog.latest_button.click()
     detail_call = client.calls[-1]
@@ -356,6 +637,47 @@ def test_delayed_layout_response_does_not_replace_preview_or_dirty_source(
         _layout(definition_id, 1, {"/do": {pointer: {"x": 900, "y": 800}}}, layout_revision=2),
     )
     assert widget._saved_layout_definition_id is None
+
+
+def test_layout_response_after_move_press_before_move_keeps_active_gesture(
+    managed_controller: Any,
+) -> None:
+    _window, client, adapter = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000054"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    client.succeed(
+        client.calls[-1],
+        200,
+        {"definitions": [_summary(definition_id, 1)], "next_cursor": None},
+    )
+    client.succeed(client.calls[-1], 200, _detail(definition_id, 1, source))
+    layout_call = client.calls[-1]
+    assert layout_call[0] == "layout"
+    widget = adapter.dialog.graph_widget
+    pointer = "/do/0/first"
+    widget.set_layout_editing_enabled(True)
+    item = widget.node_items[pointer]
+    position = widget.graph_view.mapFromScene(item.mapToScene(item.boundingRect().center()))
+    QTest.mousePress(widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(position))
+    assert widget.graph_view.node_move_gesture_active
+
+    client.succeed(
+        layout_call,
+        200,
+        _layout(definition_id, 1, {"/do": {pointer: {"x": -400, "y": -200}}}, layout_revision=1),
+    )
+
+    assert widget._saved_layout_definition_id is None
+    assert widget.graph_view.node_move_gesture_active
+    QTest.mouseRelease(
+        widget.graph_view.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(position)
+    )
+    assert not widget.graph_view.node_move_gesture_active
+    assert widget._layout_refresh_required
 
 
 def test_layout_response_from_previous_revision_is_ignored_after_revision_switch(
@@ -441,7 +763,7 @@ def test_invalid_layout_payload_reports_fallback_without_blocking_saved_run(
     client.succeed(layout_call, 200, invalid_payload)
 
     assert controller.dialog.status_label.text() == tr(
-        "Saved layout unavailable; current layout is unchanged"
+        "Saved layout is unavailable; the current preview is unchanged"
     )
     assert controller.dialog.graph_widget._saved_layout_definition_id is None
     assert controller.dialog.run_saved_revision_button.isEnabled()

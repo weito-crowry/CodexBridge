@@ -9,7 +9,7 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | Phase | 範囲 | 状態 |
 | --- | --- | --- |
 | L1 | 独立SQLite snapshot store、座標とshapeのv1 payload、CAS、履歴・exact read REST API | 実装済み |
-| L2 | 座標とshapeの保存・復元・reset | L2-A read/applyは今回実装。L2-B save/resetは後続 |
+| L2 | 座標とshapeの保存・復元・reset | L2-A read/applyとL2-B save/discard/resetを実装 |
 | L3 | 実行グラフとのlayout共有 | 後続 |
 | L4 | definition revision作成時の明確なnode対応だけを引き継ぐ処理。過去layoutは維持し、未対応nodeは自動配置へ委ねる | 後続 |
 | L5 | Workflow単位の`flow_direction`。座標とは独立し、座標移動では変更しない | 後続 |
@@ -17,7 +17,16 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | L7 | 表示名および属性ラベル等の表示専用metadata | 後続 |
 | L8 | 型別property UI | 後続 |
 
-L2-Aは保存済みdefinition revisionに結び付いたlayoutを読み取り、定義グラフの表示baselineとして復元する。既存のsession-only previewがある場合はpreviewを優先する。L2-BでGraph Editの保存・resetを接続する。以降のPhase順は承認済みロードマップを維持し、実装sliceを理由に並べ替えない。Issueおよび関連TaskHubコメントで追加された表示名、port、flow direction、property UIの要件はそれぞれのPhaseで接続する。L1のshapeは既存preset enumのみを扱い、仮想graph要素、edge、自由なportは保存しない。
+L2-Aは保存済みdefinition revisionに結び付いたlayoutを読み取り、正確なlayout revisionと取得済み状態を定義グラフの表示baselineとして保持する。取得中にpreviewやnode-move gestureが変わった応答は適用せず、現在のpreviewを保つ。L2-BはGraph Editから全scope snapshotをCAS保存し、baselineへの変更破棄と空snapshotへの自動配置resetを提供する。競合または保存結果不明のときはpreviewを保持し、明示的にbaselineを再取得してから保存できる。layout previewの差分はdefinition YAMLのdirty状態と独立して扱う。以降のPhase順は承認済みロードマップを維持し、実装sliceを理由に並べ替えない。Issueおよび関連TaskHubコメントで追加された表示名、port、flow direction、property UIの要件はそれぞれのPhaseで接続する。L1のshapeは既存preset enumのみを扱い、仮想graph要素、edge、自由なportは保存しない。
+
+### L2-B Console操作
+
+- Console clientは`PUT /layout`に`expected_layout_revision`と完全な`layout` snapshotを送る。保存対象は正確なloaded definition ID/revisionとlayout baseline revisionに結び付く。
+- 保存可能なのはcleanな保存済みdefinitionのGraph Edit previewで、baseline取得済み、previewに実差分があり、node-move gestureがない場合だけ。shape-only差分は実nodeの現在座標もsnapshotへ含める。
+- 保存snapshotはbaselineの未表示scopeも引き継ぐ。shapeの自動presetへの変更はsaved shape overrideの削除として保存し、保存済みshapeへの復元はpreview overrideを取り消す。
+- 「変更破棄」はbaselineへ戻す。「自動レイアウトに戻す」は全scopeの座標・shape overrideを空にするpreviewであり、明示保存までは永続化しない。
+- 保存中はlayout編集と保存・破棄・resetを止める。409または応答不明時はpreviewを残してbaseline再取得を要求し、GET成功後にユーザーが明示再試行する。自動retryや競合上書きは行わない。
+- 保存成功時はresponse identity、schema、revision、snapshotを検証してbaselineを更新し、previewとUndo/Redo履歴を初期化する。選択とpan/zoomを保つ。
 
 ## L1 HTTP契約
 
