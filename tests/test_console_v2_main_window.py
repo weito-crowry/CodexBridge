@@ -351,6 +351,24 @@ def _v2_definition_detail(
     }
 
 
+def _succeed_v2_definition_layout(client: FakeClient, definition_id: str, revision: int) -> None:
+    layout_call = client.workflow_definition_calls[-1]
+    assert layout_call[0] == "layout"
+    assert layout_call[3] == (definition_id, revision)
+    client.workflow_succeeded.emit(
+        layout_call[1],
+        200,
+        {
+            "definition_id": definition_id,
+            "definition_revision": revision,
+            "layout_revision": 0,
+            "created_at": None,
+            "schema_version": 1,
+            "layout": {"schema_version": 1, "scopes": {}},
+        },
+    )
+
+
 def _load_v2_saved_revision(
     window: Any,
     client: FakeClient,
@@ -395,6 +413,7 @@ def _load_v2_saved_revision(
         }
     )
     client.workflow_succeeded.emit(latest[1], 200, latest_payload)
+    _succeed_v2_definition_layout(client, definition_id, latest_revision)
     if selected_revision != latest_revision:
         editor = window._workflow_feature.definition_editor
         editor.revision_spin.setValue(selected_revision)
@@ -417,6 +436,7 @@ def _load_v2_saved_revision(
             }
         )
         client.workflow_succeeded.emit(historical[1], 200, historical_payload)
+        _succeed_v2_definition_layout(client, definition_id, selected_revision)
 
 
 def _open_v2_workflow_runs(window: Any) -> Any:
@@ -4363,6 +4383,7 @@ do:
         200,
         _v2_definition_detail(definition_id, source=source, etag=saved_etag),
     )
+    _succeed_v2_definition_layout(client, definition_id, 1)
     editor = window._workflow_feature.definition_adapter.editor
     edited = source.replace("value: before", "value: after")
     editor.yaml_editor.setPlainText(edited)
