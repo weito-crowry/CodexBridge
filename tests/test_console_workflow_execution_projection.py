@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+import pytest
 from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import QApplication, QGraphicsEllipseItem, QGraphicsSimpleTextItem
 
@@ -9,6 +10,7 @@ from codex_bridge.console.workflow_execution_projection import (
     normalize_definition_graph,
     normalize_execution_events_page,
     normalize_execution_snapshot,
+    project_static_loop_edges,
 )
 from codex_bridge.console.workflow_execution_v2_widget import WorkflowExecutionV2Widget
 
@@ -80,6 +82,7 @@ def _snapshot_payload() -> dict[str, object]:
         "iteration_vector": [0],
         "invocation_sha256": _SHA,
     }
+
     scopes = [
         {**root, "kind": "root", "state": None},
         {
@@ -224,6 +227,179 @@ def _snapshot_payload() -> dict[str, object]:
             "edges": {"total": 1, "returned": 1, "truncated": False},
         },
     }
+
+
+def _sample_while_r2_static_graph(mode: str = "while") -> dict[str, object]:
+    loop_pointer = "/do/1/while-loop"
+    loop_scope = f"{loop_pointer}/do"
+    loop_metadata = {"version": 1, "mode": mode}
+    return {
+        "definition_id": ROOT_DEFINITION_ID,
+        "revision": 2,
+        "graph": {
+            "schema_version": 1,
+            "metadata": {},
+            "nodes": [
+                {
+                    "node_id": "/do/0/initialize-iteration",
+                    "operation": "call",
+                    "task_name": "initialize-iteration",
+                    "parent_scope": "/do",
+                    "order": 0,
+                },
+                {
+                    "node_id": loop_pointer,
+                    "operation": "do",
+                    "task_name": "while-loop",
+                    "parent_scope": "/do",
+                    "order": 1,
+                    "attributes": {"metadata": {"codexbridge-loop": loop_metadata}},
+                },
+                {
+                    "node_id": f"{loop_scope}/0/increment-iteration",
+                    "operation": "call",
+                    "task_name": "increment-iteration",
+                    "parent_scope": loop_scope,
+                    "order": 0,
+                },
+                {
+                    "node_id": "/do/2/result",
+                    "operation": "set",
+                    "task_name": "result",
+                    "parent_scope": "/do",
+                    "order": 2,
+                },
+                {
+                    "node_id": "/do/3/preserve-result-after-child",
+                    "operation": "call",
+                    "task_name": "preserve-result-after-child",
+                    "parent_scope": "/do",
+                    "order": 3,
+                },
+            ],
+            "edges": [
+                {
+                    "source": "@scope:/do:entry",
+                    "target": "/do/0/initialize-iteration",
+                    "kind": "scope_entry",
+                },
+                {
+                    "source": "/do/0/initialize-iteration",
+                    "target": loop_pointer,
+                    "kind": "sequence",
+                },
+                {
+                    "source": loop_pointer,
+                    "target": f"@scope:{loop_scope}:entry",
+                    "kind": "scope_entry",
+                },
+                {
+                    "source": f"@scope:{loop_scope}:exit",
+                    "target": "/do/2/result",
+                    "kind": "scope_return",
+                },
+                {
+                    "source": f"@scope:{loop_scope}:entry",
+                    "target": f"{loop_scope}/0/increment-iteration",
+                    "kind": "scope_entry",
+                },
+                {
+                    "source": f"{loop_scope}/0/increment-iteration",
+                    "target": f"@scope:{loop_scope}:exit",
+                    "kind": "scope_exit",
+                },
+                {
+                    "source": "/do/2/result",
+                    "target": "/do/3/preserve-result-after-child",
+                    "kind": "sequence",
+                },
+                {
+                    "source": "/do/3/preserve-result-after-child",
+                    "target": "@scope:/do:exit",
+                    "kind": "scope_exit",
+                },
+            ],
+            "scopes": [
+                {
+                    "scope_pointer": "/do",
+                    "parent_scope": None,
+                    "owner_node": None,
+                    "child_task_ids": [
+                        "/do/0/initialize-iteration",
+                        loop_pointer,
+                        "/do/2/result",
+                        "/do/3/preserve-result-after-child",
+                    ],
+                    "entry_node": "@scope:/do:entry",
+                    "exit_node": "@scope:/do:exit",
+                },
+                {
+                    "scope_pointer": loop_scope,
+                    "parent_scope": "/do",
+                    "owner_node": loop_pointer,
+                    "child_task_ids": [f"{loop_scope}/0/increment-iteration"],
+                    "entry_node": f"@scope:{loop_scope}:entry",
+                    "exit_node": f"@scope:{loop_scope}:exit",
+                },
+            ],
+            "static_task_count": 5,
+        },
+    }
+
+
+def _sample_while_r2_execution_snapshot() -> dict[str, object]:
+    payload = deepcopy(_snapshot_payload())
+    payload["root_definition_revision"] = 2
+
+    def update_root_revision(value: object) -> None:
+        if isinstance(value, dict):
+            if (
+                value.get("execution_id") == "run-01"
+                and value.get("definition_id") == ROOT_DEFINITION_ID
+            ):
+                value["definition_revision"] = 2
+            for item in value.values():
+                update_root_revision(item)
+        elif isinstance(value, list):
+            for item in value:
+                update_root_revision(item)
+
+    update_root_revision(payload)
+    loop_pointer = "/do/1/while-loop"
+    loop_scope = f"{loop_pointer}/do"
+    pointers = (
+        ("/do/0/initialize-iteration", "call", "/do", 0, "initialize-iteration"),
+        (loop_pointer, "do", "/do", 1, "while-loop"),
+        (f"{loop_scope}/0/increment-iteration", "call", loop_scope, 0, "increment-iteration"),
+        ("/do/2/result", "set", "/do", 2, "result"),
+        ("/do/3/preserve-result-after-child", "call", "/do", 3, "preserve-result-after-child"),
+    )
+    payload["nodes"] = [
+        {
+            "node_id": pointer,
+            "operation": operation,
+            "task_name": task_name,
+            "parent_scope": parent_scope,
+            "order": order,
+            "state": "unknown",
+            "completion_observed": False,
+            "executions": [],
+        }
+        for pointer, operation, parent_scope, order, task_name in pointers
+    ]
+    static_payload = _sample_while_r2_static_graph()
+    static_graph = static_payload["graph"]
+    assert isinstance(static_graph, dict)
+    static_edges = static_graph["edges"]
+    assert isinstance(static_edges, list)
+    payload["edges"] = deepcopy(static_edges)
+    payload["counts"] = {"nodes": 5, "edges": 8, "executions": 0}
+    payload["snapshot_version"] = "sha256:" + "b" * 64
+    record_counts = payload["record_counts"]
+    assert isinstance(record_counts, dict)
+    record_counts["nodes"] = {"total": 5, "returned": 5, "truncated": False}
+    record_counts["edges"] = {"total": 8, "returned": 8, "truncated": False}
+    return payload
 
 
 def _event_page(*, cursor: int = 0) -> dict[str, object]:
@@ -515,7 +691,16 @@ def test_child_graph_normalization_uses_only_allowlisted_static_fields() -> None
                     "definition_display_name": "子workflowを呼び出す 🌾",
                     "order": 0,
                     "parent_scope": "/do",
-                    "attributes": {"with": {"prompt": "do not retain"}},
+                    "attributes": {
+                        "with": {"prompt": "do not retain"},
+                        "metadata": {
+                            "codexbridge-loop": {
+                                "version": 1,
+                                "mode": "while",
+                                "condition": "do not retain",
+                            }
+                        },
+                    },
                 }
             ],
             "edges": [],
@@ -529,8 +714,118 @@ def test_child_graph_normalization_uses_only_allowlisted_static_fields() -> None
     assert graph.nodes[0].operation == "call"
     assert graph.nodes[0].task_name == "internal_child"
     assert graph.nodes[0].definition_display_name == "子workflowを呼び出す 🌾"
+    assert graph.nodes[0].loop_mode == "while"
     assert "do not retain" not in repr(graph)
     assert normalize_definition_graph(CHILD_DEFINITION_ID, 2, payload) is None
+
+
+@pytest.mark.parametrize("mode", ["for", "while", "repeat-until"])
+def test_static_loop_projection_matches_loop_mode_routes(mode: str) -> None:
+    payload = _sample_while_r2_static_graph(mode)
+    graph = normalize_definition_graph(ROOT_DEFINITION_ID, 2, payload)
+
+    assert graph is not None
+    loop_pointer = "/do/1/while-loop"
+    loop_scope = f"{loop_pointer}/do"
+    increment_pointer = f"{loop_scope}/0/increment-iteration"
+    loop_node = next(node for node in graph.nodes if node.node_id == loop_pointer)
+    assert loop_node.loop_mode == mode
+    assert loop_node.child_scope == loop_scope
+
+    projected = project_static_loop_edges(graph.nodes, graph.edges)
+    edge_rows = {(edge.source, edge.target, edge.kind, edge.label) for edge in projected}
+    assert (
+        loop_pointer,
+        f"@scope:{loop_scope}:entry",
+        "loop_body",
+        None,
+    ) in edge_rows
+    assert (
+        increment_pointer,
+        increment_pointer,
+        "loop_repeat",
+        "next iteration",
+    ) in edge_rows
+    assert (
+        f"@scope:{loop_scope}:exit",
+        f"{loop_scope}/0/increment-iteration",
+        "loop_repeat",
+        "until condition is false" if mode == "repeat-until" else "repeat",
+    ) in edge_rows
+    assert (
+        f"@scope:{loop_scope}:exit",
+        "/do/2/result",
+        "loop_exit",
+        "until condition or limit" if mode == "repeat-until" else "continue",
+    ) in edge_rows
+    zero_iteration_edge = (
+        loop_pointer,
+        "/do/2/result",
+        "loop_exit",
+        "zero iterations",
+    )
+    assert (zero_iteration_edge in edge_rows) is (mode != "repeat-until")
+    assert not any(
+        edge.source == loop_pointer
+        and edge.target == f"@scope:{loop_scope}:entry"
+        and edge.kind == "scope_entry"
+        for edge in projected
+    )
+
+
+def test_execution_widget_uses_exact_pinned_root_loop_projection_and_layout() -> None:
+    app = QApplication.instance() or QApplication([])
+    widget = WorkflowExecutionV2Widget()
+    snapshot = _sample_while_r2_execution_snapshot()
+    assert widget.set_snapshot("workflow-root", snapshot)
+
+    loop_pointer = "/do/1/while-loop"
+    loop_scope = f"{loop_pointer}/do"
+    increment_pointer = f"{loop_scope}/0/increment-iteration"
+    loop_item = widget.graph_widget.node_items[loop_pointer]
+    assert loop_item.loop_mode is None
+    assert not widget.graph_widget._loop_end_items
+
+    layout = {
+        "schema_version": 1,
+        "scopes": {
+            "/do": {
+                f"@loop:{loop_pointer}:start": {
+                    "x": -600,
+                    "y": 80,
+                    "shape": "loop_start",
+                },
+                f"@loop:{loop_pointer}:end": {
+                    "x": -560,
+                    "y": 720,
+                    "shape": "loop_end",
+                },
+                increment_pointer: {"x": -180, "y": 420, "shape": "diamond"},
+            }
+        },
+    }
+    assert widget.set_execution_layout(ROOT_DEFINITION_ID, 2, 4, layout)
+    assert widget.set_root_graph(ROOT_DEFINITION_ID, 2, _sample_while_r2_static_graph("while"))
+
+    start_item = widget.graph_widget.node_items[loop_pointer]
+    end_item = widget.graph_widget._loop_end_items[loop_pointer]
+    assert start_item.loop_mode == "while"
+    assert start_item.visual_shape == "loop_start"
+    assert start_item.pos() == QPointF(-600.0, 80.0)
+    assert end_item.visual_shape == "loop_end"
+    assert end_item.pos() == QPointF(-560.0, 720.0)
+    widget.graph_widget._toggle_loop(loop_pointer)
+    assert increment_pointer in widget.graph_widget.node_items
+    increment_item = widget.graph_widget.node_items[increment_pointer]
+    assert increment_item.visual_shape == "diamond"
+    assert increment_item.pos() == QPointF(-180.0, 420.0)
+    widget.graph_widget.set_observation_states({increment_pointer: "observed_completed"})
+    assert increment_item.observation_state == "observed_completed"
+    edge_kinds = {item.data(0) for item in widget.graph_widget.edge_items}
+    assert {"loop_body", "loop_repeat", "loop_exit"} <= edge_kinds
+
+    widget.deleteLater()
+    app.processEvents()
 
 
 def test_definition_graph_alias_fields_are_optional_but_type_checked() -> None:

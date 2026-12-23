@@ -75,7 +75,8 @@ class FakeWorkflowClient:
     def get_control_workflow_definition_graph(
         self, definition_id: str, revision: int, token: str, *, key: str
     ) -> bool:
-        self.calls.append(("child_graph", key, token, (definition_id, revision)))
+        kind = "root_graph" if ":root_graph:" in key else "child_graph"
+        self.calls.append((kind, key, token, (definition_id, revision)))
         return True
 
     def post_control_workflow(self, token: str, payload: object, *, key: str) -> bool:
@@ -623,7 +624,7 @@ def test_workflow_controller_loads_pinned_layout_once_and_ignores_late_scope_res
     root_events_call = _last_workflow_call(client, "task_events")
     assert root_events_call[0] == "task_events"
     client.succeed(root_events_call, 200, _schema2_empty_events())
-    layout_call = client.calls[-1]
+    layout_call = _last_workflow_call(client, "definition_layout")
     assert layout_call[0] == "definition_layout"
     assert layout_call[3] == ("00000000-0000-4000-8000-000000000011", 2)
 
@@ -770,7 +771,7 @@ def test_workflow_controller_layout_failure_or_invalid_response_keeps_graph_avai
     events_call = _last_workflow_call(client, "task_events")
     assert events_call[0] == "task_events"
     client.succeed(events_call, 200, _schema2_empty_events())
-    layout_call = client.calls[-1]
+    layout_call = _last_workflow_call(client, "definition_layout")
     assert layout_call[0] == "definition_layout"
 
     if malformed:
@@ -925,7 +926,7 @@ def test_workflow_controller_result_request_does_not_cancel_parallel_layout_get(
     controller.shutdown()
 
 
-def test_workflow_controller_does_not_request_a_saved_definition_graph_for_root_scope(
+def test_workflow_controller_requests_the_exact_pinned_root_definition_graph(
     managed_controller: ControllerFactory,
 ) -> None:
     _window, client, controller = managed_controller()
@@ -934,20 +935,46 @@ def test_workflow_controller_does_not_request_a_saved_definition_graph_for_root_
     controller.dialog.result_tabs.setCurrentIndex(1)
     tasks_call = client.calls[-1]
     assert tasks_call[0] == "tasks"
-    client.succeed(tasks_call, 200, _schema2_graph_snapshot())
+    root_snapshot = _schema2_graph_snapshot()
+    root_nodes = root_snapshot["nodes"]
+    assert isinstance(root_nodes, list) and isinstance(root_nodes[0], dict)
+    root_nodes[0]["operation"] = "do"
+    client.succeed(tasks_call, 200, root_snapshot)
 
     events_call = _last_workflow_call(client, "task_events")
     assert events_call[0] == "task_events"
     client.succeed(events_call, 200, _schema2_empty_events())
 
-    layout_call = client.calls[-1]
-    assert layout_call[0] == "definition_layout"
+    layout_call = _last_workflow_call(client, "definition_layout")
     client.succeed(
         layout_call,
         200,
         _layout_response("00000000-0000-4000-8000-000000000011", 2),
     )
 
+    root_graph_call = _last_workflow_call(client, "root_graph")
+    assert root_graph_call[3] == ("00000000-0000-4000-8000-000000000011", 2)
+    client.succeed(
+        root_graph_call,
+        200,
+        {
+            "definition_id": "00000000-0000-4000-8000-000000000011",
+            "revision": 2,
+            "graph": {
+                "schema_version": 1,
+                "nodes": [
+                    {
+                        "node_id": "/do/0/child",
+                        "operation": "call",
+                        "order": 0,
+                        "parent_scope": "/do",
+                    }
+                ],
+                "edges": [],
+            },
+        },
+    )
+    assert "/do/0/child" in controller.dialog.graph_v2_widget.graph_widget.node_items
     assert not any(call[0] == "child_graph" for call in client.calls)
     controller.shutdown()
 

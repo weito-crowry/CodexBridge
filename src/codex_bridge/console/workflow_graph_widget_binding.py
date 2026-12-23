@@ -42,6 +42,10 @@ class WorkflowGraphWidgetBinding:
         return self._current.selected_scope_identity
 
     @property
+    def root_graph_request_identity(self) -> tuple[str, int, str] | None:
+        return self._current.root_graph_request_identity
+
+    @property
     def selected_scope_is_child(self) -> bool:
         return self._current.selected_scope_is_child
 
@@ -60,6 +64,15 @@ class WorkflowGraphWidgetBinding:
 
     def clear_child_graph_unavailable_cache(self) -> None:
         self._current.clear_child_graph_unavailable_cache()
+
+    def has_root_graph(self, definition_id: str, revision: int) -> bool:
+        return self._current.has_root_graph(definition_id, revision)
+
+    def is_root_graph_unavailable(self, definition_id: str, revision: int) -> bool:
+        return self._current.is_root_graph_unavailable(definition_id, revision)
+
+    def clear_root_graph_unavailable_cache(self) -> None:
+        self._current.clear_root_graph_unavailable_cache()
 
     def clear_child_graph_cache(self) -> None:
         self._current.clear_child_graph_cache()
@@ -134,6 +147,12 @@ class WorkflowGraphWidgetBinding:
 
     def set_child_graph_unavailable(self, definition_id: str, revision: int) -> None:
         self._current.set_child_graph_unavailable(definition_id, revision)
+
+    def set_root_graph(self, definition_id: str, revision: int, payload: object) -> bool:
+        return self._current.set_root_graph(definition_id, revision, payload)
+
+    def set_root_graph_unavailable(self, definition_id: str, revision: int) -> None:
+        self._current.set_root_graph_unavailable(definition_id, revision)
 
     def set_execution_layout(
         self,
