@@ -1581,6 +1581,7 @@
   "Layout save is still in progress": "レイアウトを保存しています",
   "Saving layout…": "レイアウトを保存しています…",
   "Saved layout is unavailable; the current preview is unchanged": "保存済みレイアウトを利用できません。現在のプレビューは維持しています",
+  "Saved layout could not be loaded; automatic layout is shown.": "保存済みレイアウトを読み込めなかったため、自動配置を表示しています。",
   "Saved layout could not be saved; preview is unchanged": "レイアウトを保存できませんでした。プレビューは維持しています",
   "Saved layout could not be refreshed for this definition revision": "この定義revisionの保存済みレイアウトを再取得できません",
   "Load the saved layout baseline before saving layout changes": "レイアウト変更を保存する前に保存済みレイアウトを読み込んでください",

@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
+    QGraphicsEllipseItem,
     QGraphicsPathItem,
     QGraphicsScene,
     QGraphicsSimpleTextItem,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from codex_bridge.console.i18n import initialize_language, language, tr
+from codex_bridge.console.workflow_graph_layout import parse_workflow_layout_snapshot
 from codex_bridge.console.workflow_graph_presentation import (
     WorkflowEdgeSelection,
     default_node_shape,
@@ -26,6 +28,23 @@ from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWid
 def _app() -> QApplication:
     app = QApplication.instance()
     return app if app is not None else QApplication([])
+
+
+def _assert_scope_label_follows_marker(
+    widget: WorkflowExecutionGraphWidget, virtual_id: str
+) -> QGraphicsEllipseItem:
+    marker = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsEllipseItem) and item.data(0) == virtual_id
+    )
+    label = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsSimpleTextItem) and item.data(0) == virtual_id
+    )
+    assert label.pos() == QPointF(marker.pos().x() + 18.0, marker.pos().y() + 1.0)
+    return marker
 
 
 def _snapshot(**overrides: Any) -> dict[str, Any]:
@@ -290,7 +309,142 @@ def test_graph_draws_virtual_scope_edges_and_keeps_unknown_distinct() -> None:
     )
     assert len(widget.edge_items) == 3
     assert len(widget.virtual_node_items) == 2
+    for virtual_id in widget.virtual_node_items:
+        _assert_scope_label_follows_marker(widget, virtual_id)
     assert len(widget.graph_scene.items()) <= 2048
+
+
+def test_execution_graph_applies_saved_positions_and_shapes_before_building_edges() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    assert widget.set_snapshot("workflow-one", _snapshot())
+    layout = parse_workflow_layout_snapshot(
+        {
+            "schema_version": 1,
+            "scopes": {
+                "/do/0": {
+                    "/do/0/loop": {"x": -320.0, "y": 240.0, "shape": "diamond"},
+                    "@scope:/do/0:entry": {"x": -500.0, "y": 80.0},
+                    "@scope:/do/0:exit": {"x": -30.0, "y": 420.0},
+                }
+            },
+        }
+    )
+    assert layout is not None
+    widget.set_observation_states({"/do/0/loop": "observed_completed"})
+    widget.graph_view.reset_transform_to(1.35, user_adjusted=True)
+    transform_before = widget.graph_view.transform()
+    widget.select_node("/do/0/loop")
+
+    widget.set_layout_baseline(("definition-one", 1), layout)
+
+    node = widget.node_items["/do/0/loop"]
+    assert node.pos() == QPointF(-320.0, 240.0)
+    assert node.visual_shape == "diamond"
+    assert node.observation_state == "observed_completed"
+    assert node.isSelected()
+    assert widget.graph_view.transform() == transform_before
+    assert widget.virtual_node_items["@scope:/do/0:entry"].pos() == QPointF(-500.0, 80.0)
+    assert widget.virtual_node_items["@scope:/do/0:exit"].pos() == QPointF(-30.0, 420.0)
+    entry_marker = _assert_scope_label_follows_marker(widget, "@scope:/do/0:entry")
+    exit_marker = _assert_scope_label_follows_marker(widget, "@scope:/do/0:exit")
+    entry_edge = next(item for item in widget.edge_items if item.data(1) == "@scope:/do/0:entry")
+    exit_edge = next(item for item in widget.edge_items if item.data(2) == "@scope:/do/0:exit")
+    assert entry_marker.sceneBoundingRect().contains(entry_edge.data(4))
+    assert exit_marker.sceneBoundingRect().contains(exit_edge.data(5))
+    endpoint = entry_edge.data(5)
+    assert isinstance(endpoint, QPointF)
+    assert node.sceneBoundingRect().contains(endpoint)
+
+    next_layout = parse_workflow_layout_snapshot(
+        {
+            "schema_version": 1,
+            "scopes": {
+                "/do/0": {
+                    "/do/0/loop": {"x": 80.0, "y": 160.0},
+                    "@scope:/do/0:entry": {"x": 760.0, "y": -230.0},
+                    "@scope:/do/0:exit": {"x": 1180.0, "y": 540.0},
+                }
+            },
+        }
+    )
+    assert next_layout is not None
+    widget.set_layout_baseline(("definition-one", 2), next_layout)
+    assert widget.virtual_node_items["@scope:/do/0:entry"].pos() == QPointF(760.0, -230.0)
+    assert widget.virtual_node_items["@scope:/do/0:exit"].pos() == QPointF(1180.0, 540.0)
+    _assert_scope_label_follows_marker(widget, "@scope:/do/0:entry")
+    _assert_scope_label_follows_marker(widget, "@scope:/do/0:exit")
+
+
+def test_scope_marker_labels_follow_saved_endpoints_through_loop_toggle() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    outer_id = "/do/0/outer"
+    snapshot = _loop_snapshot(nested=True)
+    assert widget.set_snapshot("workflow-one", snapshot)
+    layout = parse_workflow_layout_snapshot(
+        {
+            "schema_version": 1,
+            "scopes": {
+                "/do": {
+                    "@scope:/do:entry": {"x": -760.0, "y": 120.0},
+                    "@scope:/do:exit": {"x": 1540.0, "y": 940.0},
+                }
+            },
+        }
+    )
+    assert layout is not None
+    widget.set_layout_baseline(("definition-one", 1), layout)
+
+    for expanded in (False, True, False, True):
+        if expanded:
+            widget._toggle_loop(outer_id)
+            widget._toggle_loop(f"{outer_id}/do/0/inner")
+        else:
+            if outer_id in widget._expanded_loop_ids:
+                widget._toggle_loop(outer_id)
+        entry_marker = _assert_scope_label_follows_marker(widget, "@scope:/do:entry")
+        exit_marker = _assert_scope_label_follows_marker(widget, "@scope:/do:exit")
+        assert entry_marker.pos() == QPointF(-760.0, 120.0)
+        assert exit_marker.pos() == QPointF(1540.0, 940.0)
+
+
+def test_expanded_loop_descendants_use_the_visible_root_scope_layout_key() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    snapshot = _loop_snapshot(nested=True)
+    assert widget.set_snapshot("workflow-one", snapshot)
+    root_scope = "/do"
+    outer_id = "/do/0/outer"
+    outer_scope = f"{outer_id}/do"
+    inner_id = f"{outer_scope}/0/inner"
+    leaf_id = f"{inner_id}/do/0/leaf"
+    layout = parse_workflow_layout_snapshot(
+        {
+            "schema_version": 1,
+            "scopes": {
+                root_scope: {
+                    f"@loop:{outer_id}:start": {"x": 120.0, "y": 60.0, "shape": "hexagon"},
+                    leaf_id: {"x": 480.0, "y": 520.0},
+                },
+                outer_scope: {leaf_id: {"x": 900.0, "y": 900.0}},
+            },
+        }
+    )
+    assert layout is not None
+    widget.set_layout_baseline(("definition-one", 1), layout)
+
+    widget._toggle_loop(outer_id)
+    widget._toggle_loop(inner_id)
+
+    assert widget.node_items[outer_id].pos() == QPointF(120.0, 60.0)
+    assert widget.node_items[outer_id].visual_shape == "hexagon"
+    assert widget.node_items[leaf_id].pos() == QPointF(480.0, 520.0)
+    assert widget.node_items[leaf_id].pos() != QPointF(900.0, 900.0)
+    widget._toggle_loop(outer_id)
+    assert leaf_id not in widget.node_items
+    widget._toggle_loop(outer_id)
+    assert widget.node_items[leaf_id].pos() == QPointF(480.0, 520.0)
 
 
 def test_execution_graph_node_text_contrasts_in_light_and_dark_themes() -> None:

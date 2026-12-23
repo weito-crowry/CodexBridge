@@ -45,6 +45,10 @@ class WorkflowGraphWidgetBinding:
     def selected_scope_is_child(self) -> bool:
         return self._current.selected_scope_is_child
 
+    @property
+    def layout_request_identity(self) -> tuple[str, int, str] | None:
+        return self._current.layout_request_identity
+
     def event_cursor(self, projection_version: int) -> int:
         return self._current.event_cursor if projection_version == 2 else self._legacy.event_cursor
 
@@ -130,6 +134,18 @@ class WorkflowGraphWidgetBinding:
 
     def set_child_graph_unavailable(self, definition_id: str, revision: int) -> None:
         self._current.set_child_graph_unavailable(definition_id, revision)
+
+    def set_execution_layout(
+        self,
+        definition_id: str,
+        revision: int,
+        layout_revision: int,
+        layout: object,
+    ) -> bool:
+        return self._current.set_execution_layout(definition_id, revision, layout_revision, layout)
+
+    def set_execution_layout_unavailable(self, definition_id: str, revision: int) -> None:
+        self._current.set_execution_layout_unavailable(definition_id, revision)
 
     def set_stale(self, projection_version: int, message: str) -> None:
         if projection_version == 2:
