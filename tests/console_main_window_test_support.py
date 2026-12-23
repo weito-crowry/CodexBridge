@@ -102,6 +102,12 @@ class FakeClient:
         self.workflow_definition_calls.append(("detail", key, token, (definition_id, revision)))
         return True
 
+    def get_control_workflow_definition_layout(
+        self, definition_id: str, revision: int, token: str, *, key: str
+    ) -> bool:
+        self.workflow_definition_calls.append(("layout", key, token, (definition_id, revision)))
+        return True
+
     def validate_control_workflow_definition(
         self, token: str, payload: Mapping[str, object], *, key: str
     ) -> bool:

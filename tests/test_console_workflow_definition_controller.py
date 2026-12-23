@@ -454,13 +454,111 @@ def test_layout_noop_save_is_not_sent_and_dirty_preview_prompts_before_definitio
         "confirm_discard",
         lambda action: prompts.append(action) or False,
     )
+    definition_list = adapter.dialog.definition_list_widget
+    other_item = definition_list._item_for_definition(other_id)
+    assert other_item is not None
+    adapter.dialog.show()
     call_count = len(client.calls)
-    adapter.controller._select_definition(other_id)
+    QTest.mouseClick(
+        definition_list.definition_list.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=definition_list.definition_list.visualItemRect(other_item).center(),
+    )
+    _app().processEvents()
 
     assert prompts == [tr("changing definitions")]
     assert adapter.dialog.current_definition_id == definition_id
     assert widget.layout_preview_dirty
+    assert definition_list.selected_definition_id == definition_id
+    current_item = definition_list.definition_list.currentItem()
+    assert current_item is not None
+    assert current_item.data(Qt.ItemDataRole.UserRole) == definition_id
+    assert [
+        item.data(Qt.ItemDataRole.UserRole)
+        for item in definition_list.definition_list.selectedItems()
+    ] == [definition_id]
     assert len(client.calls) == call_count
+
+
+def test_accepted_switch_after_cancel_keeps_new_selection_and_does_not_apply_stale_restore(
+    managed_controller: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _window, client, adapter = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000060"
+    cancelled_id = "00000000-0000-4000-8000-000000000061"
+    accepted_id = "00000000-0000-4000-8000-000000000062"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    list_call = client.calls[-1]
+    client.succeed(
+        list_call,
+        200,
+        {
+            "definitions": [
+                _summary(definition_id, 1),
+                _summary(cancelled_id, 1),
+                _summary(accepted_id, 1),
+            ],
+            "next_cursor": None,
+        },
+    )
+    detail_call = client.calls[-1]
+    assert detail_call[0] == "detail"
+    client.succeed(detail_call, 200, _detail(definition_id, 1, source))
+    layout_call = client.calls[-1]
+    assert layout_call[0] == "layout"
+    client.succeed(layout_call, 200, _layout(definition_id, 1))
+
+    widget = adapter.dialog.graph_widget
+    widget.set_layout_editing_enabled(True)
+    pointer = "/do/0/first"
+    assert widget.select_node(pointer)
+    before = widget._capture_layout_preview_states({pointer: widget.node_items[pointer].pos()})
+    position = widget.node_items[pointer].pos() + QPointF(100, 80)
+    assert widget._apply_layout_preview_positions({pointer: position})
+    widget._finish_layout_preview(before)
+
+    confirm_results = iter((False, True))
+    monkeypatch.setattr(
+        adapter.dialog,
+        "confirm_discard",
+        lambda _action: next(confirm_results),
+    )
+    definition_list = adapter.dialog.definition_list_widget
+    cancelled_item = definition_list._item_for_definition(cancelled_id)
+    accepted_item = definition_list._item_for_definition(accepted_id)
+    assert cancelled_item is not None and accepted_item is not None
+    adapter.dialog.show()
+
+    QTest.mouseClick(
+        definition_list.definition_list.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=definition_list.definition_list.visualItemRect(cancelled_item).center(),
+    )
+    assert definition_list._selection_restore_timer.isActive()
+    QTest.mouseClick(
+        definition_list.definition_list.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=definition_list.definition_list.visualItemRect(accepted_item).center(),
+    )
+    _app().processEvents()
+
+    current_item = definition_list.definition_list.currentItem()
+    assert current_item is not None
+    assert current_item.data(Qt.ItemDataRole.UserRole) == accepted_id
+    assert [
+        item.data(Qt.ItemDataRole.UserRole)
+        for item in definition_list.definition_list.selectedItems()
+    ] == [accepted_id]
+    assert definition_list.selected_definition_id == accepted_id
+    assert not widget.layout_preview_dirty
+    detail_calls = [call for call in client.calls if call[0] == "detail"]
+    assert len(detail_calls) == 2
+    assert detail_calls[-1][3] == (accepted_id, None)
 
 
 def test_invalid_layout_save_response_keeps_preview_and_requires_refresh(
