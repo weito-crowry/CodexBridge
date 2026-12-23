@@ -6,6 +6,7 @@ import ntpath
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, cast
 
 from starlette.requests import Request
@@ -29,9 +30,15 @@ from .definition_contract import (
     compiled_contract_for_revision,
     validate_definition_source,
 )
+from .definition_layouts import (
+    DefinitionLayoutPage,
+    DefinitionLayoutRevision,
+    WorkflowDefinitionLayoutStore,
+)
 from .definitions import (
     DefinitionError,
     DefinitionInvalid,
+    DefinitionLayoutConflict,
     DefinitionMetadataConflict,
     DefinitionMutationConflict,
     DefinitionNotFound,
@@ -575,6 +582,118 @@ def create_workflow_definition_routes(
         except Exception:
             return _internal_error()
 
+    async def get_layout(request: Request) -> Response:
+        forbidden = authorize_request(request)
+        if forbidden is not None:
+            return forbidden
+        if repository is None:
+            return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
+        try:
+            _strict_query(request, set())
+            result = await asyncio.to_thread(
+                _get_definition_layout,
+                repository,
+                request.path_params["definition_id"],
+                _parse_path_revision(request.path_params["revision"]),
+                None,
+                enable_d6=enable_d6,
+            )
+            return _bounded_json_response(_layout_revision_json(result))
+        except DefinitionError as error:
+            return _definition_error(error)
+        except Exception:
+            return _internal_error()
+
+    async def get_layout_revision(request: Request) -> Response:
+        forbidden = authorize_request(request)
+        if forbidden is not None:
+            return forbidden
+        if repository is None:
+            return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
+        try:
+            _strict_query(request, set())
+            result = await asyncio.to_thread(
+                _get_definition_layout,
+                repository,
+                request.path_params["definition_id"],
+                _parse_path_revision(request.path_params["revision"]),
+                _parse_nonnegative_path_revision(request.path_params["layout_revision"]),
+                enable_d6=enable_d6,
+            )
+            return _bounded_json_response(_layout_revision_json(result))
+        except DefinitionError as error:
+            return _definition_error(error)
+        except Exception:
+            return _internal_error()
+
+    async def list_layout_revisions(request: Request) -> Response:
+        forbidden = authorize_request(request)
+        if forbidden is not None:
+            return forbidden
+        if repository is None:
+            return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
+        try:
+            query = _strict_query(request, {"limit", "cursor"})
+            limit = _parse_positive_query_integer(query.get("limit", "50"), maximum=100)
+            cursor = _parse_positive_query_integer(query["cursor"]) if "cursor" in query else None
+            page = await asyncio.to_thread(
+                _list_definition_layouts,
+                repository,
+                request.path_params["definition_id"],
+                _parse_path_revision(request.path_params["revision"]),
+                limit,
+                cursor,
+                enable_d6=enable_d6,
+            )
+            return _bounded_json_response(
+                {
+                    "definition_id": request.path_params["definition_id"],
+                    "definition_revision": _parse_path_revision(request.path_params["revision"]),
+                    "layouts": [_layout_revision_json(item) for item in page.items],
+                    "limit": limit,
+                    "next_cursor": page.next_cursor,
+                }
+            )
+        except DefinitionError as error:
+            return _definition_error(error)
+        except Exception:
+            return _internal_error()
+
+    async def save_layout(request: Request) -> Response:
+        forbidden = authorize_request(request)
+        if forbidden is not None:
+            return forbidden
+        if repository is None:
+            return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
+        try:
+            _strict_query(request, set())
+            payload = await _request_json(request)
+            if set(payload) != {"expected_layout_revision", "layout"}:
+                raise DefinitionInvalid("workflow definition layout fields are invalid")
+            expected_layout_revision = payload["expected_layout_revision"]
+            if type(expected_layout_revision) is not int or expected_layout_revision < 0:
+                raise DefinitionInvalid("workflow definition layout revision is invalid")
+            result = await asyncio.to_thread(
+                _save_definition_layout,
+                repository,
+                request.path_params["definition_id"],
+                _parse_path_revision(request.path_params["revision"]),
+                expected_layout_revision,
+                payload["layout"],
+                enable_d6=enable_d6,
+            )
+            return _bounded_json_response(_layout_revision_json(result))
+        except WorkflowPayloadTooLarge:
+            return _payload_too_large()
+        except WorkflowRequestError:
+            return _invalid_error()
+        except _PayloadTooLarge:
+            return _payload_too_large()
+        except DefinitionError as error:
+            return _definition_error(error)
+        except Exception:
+            return _internal_error()
+
     # Keep the static validation path ahead of the dynamic definition ID route.
     return [
         Route("/ui-api/control/workflow-projects", list_projects, methods=["GET"]),
@@ -608,6 +727,26 @@ def create_workflow_definition_routes(
         Route(
             "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}",
             get_revision,
+            methods=["GET"],
+        ),
+        Route(
+            "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}/layout",
+            get_layout,
+            methods=["GET"],
+        ),
+        Route(
+            "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}/layout",
+            save_layout,
+            methods=["PUT"],
+        ),
+        Route(
+            "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}/layouts",
+            list_layout_revisions,
+            methods=["GET"],
+        ),
+        Route(
+            "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}/layouts/{layout_revision}",
+            get_layout_revision,
             methods=["GET"],
         ),
         Route(
@@ -881,6 +1020,114 @@ def _project_definition_graph(
     return revision, graph
 
 
+def _get_definition_layout(
+    repository: WorkflowDefinitionRepository,
+    definition_id: str,
+    definition_revision: int,
+    layout_revision: int | None,
+    *,
+    enable_d6: bool,
+) -> DefinitionLayoutRevision:
+    revision, graph = _project_definition_graph(
+        repository, definition_id, definition_revision, enable_d6=enable_d6
+    )
+    return _layout_store(repository).get(
+        revision.definition_id,
+        revision.revision,
+        layout_revision=layout_revision,
+        valid_nodes_by_scope=_layout_nodes_by_scope(graph),
+    )
+
+
+def _list_definition_layouts(
+    repository: WorkflowDefinitionRepository,
+    definition_id: str,
+    definition_revision: int,
+    limit: int,
+    cursor: int | None,
+    *,
+    enable_d6: bool,
+) -> DefinitionLayoutPage:
+    revision, graph = _project_definition_graph(
+        repository, definition_id, definition_revision, enable_d6=enable_d6
+    )
+    return _layout_store(repository).list_history(
+        revision.definition_id,
+        revision.revision,
+        limit=limit,
+        cursor=cursor,
+        valid_nodes_by_scope=_layout_nodes_by_scope(graph),
+    )
+
+
+def _save_definition_layout(
+    repository: WorkflowDefinitionRepository,
+    definition_id: str,
+    definition_revision: int,
+    expected_layout_revision: int,
+    layout: object,
+    *,
+    enable_d6: bool,
+) -> DefinitionLayoutRevision:
+    revision, graph = _project_definition_graph(
+        repository, definition_id, definition_revision, enable_d6=enable_d6
+    )
+    return _layout_store(repository).save(
+        revision.definition_id,
+        revision.revision,
+        expected_layout_revision=expected_layout_revision,
+        layout=layout,
+        valid_nodes_by_scope=_layout_nodes_by_scope(graph),
+    )
+
+
+def _layout_store(repository: WorkflowDefinitionRepository) -> WorkflowDefinitionLayoutStore:
+    state_root = getattr(repository, "_state_root", None)
+    if not isinstance(state_root, os.PathLike):
+        raise DefinitionRepositoryUnavailable("workflow definition layout storage is unavailable")
+    return WorkflowDefinitionLayoutStore(Path(cast(os.PathLike[str], state_root)))
+
+
+def _layout_nodes_by_scope(graph: Mapping[str, Any]) -> dict[str, set[str]]:
+    raw_scopes = graph.get("scopes")
+    raw_nodes = graph.get("nodes")
+    if not isinstance(raw_scopes, list) or not isinstance(raw_nodes, list):
+        raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
+    result: dict[str, set[str]] = {}
+    for scope in raw_scopes:
+        if not isinstance(scope, Mapping):
+            raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
+        pointer = scope.get("scope_pointer")
+        if not isinstance(pointer, str) or not pointer or pointer in result:
+            raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
+        result[pointer] = set()
+    for node in raw_nodes:
+        if not isinstance(node, Mapping):
+            raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
+        pointer = node.get("node_id")
+        scope_pointer = node.get("parent_scope")
+        if (
+            not isinstance(pointer, str)
+            or not pointer
+            or not isinstance(scope_pointer, str)
+            or scope_pointer not in result
+        ):
+            raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
+        result[scope_pointer].add(pointer)
+    return result
+
+
+def _layout_revision_json(revision: DefinitionLayoutRevision) -> dict[str, Any]:
+    return {
+        "definition_id": revision.definition_id,
+        "definition_revision": revision.definition_revision,
+        "layout_revision": revision.layout_revision,
+        "created_at": revision.created_at,
+        "schema_version": revision.schema_version,
+        "layout": revision.layout,
+    }
+
+
 def _definition_revision_for_etag(
     repository: WorkflowDefinitionRepository,
     definition_id: str,
@@ -968,6 +1215,15 @@ def _parse_optional_boolean(value: str) -> bool:
 
 def _parse_path_revision(value: str) -> int:
     return _parse_positive_query_integer(value)
+
+
+def _parse_nonnegative_path_revision(value: str) -> int:
+    if not value or len(value) > 19 or not value.isascii() or not value.isdecimal():
+        raise DefinitionInvalid("workflow definition layout revision is invalid")
+    parsed = int(value)
+    if str(parsed) != value:
+        raise DefinitionInvalid("workflow definition layout revision is invalid")
+    return parsed
 
 
 def _summary_json(summary: DefinitionSummary, *, include_contract: bool = False) -> dict[str, Any]:
@@ -1134,6 +1390,8 @@ def _definition_error(error: DefinitionError) -> JSONResponse:
         return JSONResponse({"error": "invalid"}, status_code=400)
     if isinstance(error, DefinitionNotFound):
         return JSONResponse({"error": "not_found"}, status_code=404)
+    if isinstance(error, DefinitionLayoutConflict):
+        return JSONResponse({"error": "layout_conflict"}, status_code=409)
     if isinstance(error, DefinitionMetadataConflict):
         return JSONResponse({"error": "metadata_conflict"}, status_code=409)
     if isinstance(error, DefinitionMutationConflict):

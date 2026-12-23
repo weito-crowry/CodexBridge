@@ -16,25 +16,12 @@ from PySide6.QtWidgets import (
     QGraphicsView,
 )
 
-WorkflowNodeShape = Literal[
-    "rectangle",
-    "rounded_rectangle",
-    "diamond",
-    "ellipse",
-    "hexagon",
-    "loop_start",
-    "loop_end",
-]
+from ..workflows.layout_types import WORKFLOW_NODE_SHAPES as _WORKFLOW_NODE_SHAPES
+from ..workflows.layout_types import WorkflowNodeShape as _WorkflowNodeShape
 
-WORKFLOW_NODE_SHAPES: tuple[WorkflowNodeShape, ...] = (
-    "rectangle",
-    "rounded_rectangle",
-    "diamond",
-    "ellipse",
-    "hexagon",
-    "loop_start",
-    "loop_end",
-)
+WORKFLOW_NODE_SHAPES = _WORKFLOW_NODE_SHAPES
+WorkflowNodeShape = _WorkflowNodeShape
+
 _LOOP_MODES = frozenset({"for", "while", "repeat-until"})
 WORKFLOW_GRAPH_LAYOUT_GRID_SPACING = 20
 WORKFLOW_GRAPH_LAYOUT_ROW_SPACING = 140
