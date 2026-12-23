@@ -94,6 +94,12 @@ class FakeWorkflowClient:
         self.calls.append(("definition_detail", key, token, (definition_id, revision)))
         return True
 
+    def get_control_workflow_definition_layout(
+        self, definition_id: str, revision: int, token: str, *, key: str
+    ) -> bool:
+        self.calls.append(("definition_layout", key, token, (definition_id, revision)))
+        return True
+
     def validate_control_workflow_definition(
         self, token: str, payload: object, *, key: str
     ) -> bool:
@@ -1635,6 +1641,20 @@ def test_saved_run_acceptance_closes_definitions_and_selects_the_new_workflow(
             "created_at": "2026-12-01T00:00:00+00:00",
             "source_sha256": "a" * 64,
             "canonical_sha256": "b" * 64,
+        },
+    )
+    layout_call = client.calls[-1]
+    assert layout_call[0] == "definition_layout"
+    assert layout_call[3] == (definition_id, 1)
+    client.succeed(
+        layout_call,
+        200,
+        {
+            "definition_id": definition_id,
+            "definition_revision": 1,
+            "layout_revision": 0,
+            "schema_version": 1,
+            "layout": {"schema_version": 1, "scopes": {}},
         },
     )
     definitions = controller._definitions_controller

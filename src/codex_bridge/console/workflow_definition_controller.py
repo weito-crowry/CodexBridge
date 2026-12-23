@@ -711,7 +711,7 @@ class WorkflowDefinitionController(QObject):
                 self._view.set_definition_busy(False)
                 self._set_detail_response_failure("invalid_request", request)
             elif kind == "layout":
-                self._view.set_status(tr("Saved layout unavailable; showing automatic layout"))
+                self._view.set_status(tr("Saved layout unavailable; current layout is unchanged"))
             else:
                 self._view.set_status(workflow_definition_error_message("invalid_request"))
 
@@ -1347,7 +1347,7 @@ class WorkflowDefinitionController(QObject):
 
     def _apply_layout_response(self, request: _DefinitionRequest, payload: object) -> None:
         if not isinstance(payload, Mapping):
-            self._view.set_status(tr("Saved layout unavailable; showing automatic layout"))
+            self._view.set_status(tr("Saved layout unavailable; current layout is unchanged"))
             return
         raw_layout_revision = payload.get("layout_revision")
         if (
@@ -1363,7 +1363,7 @@ class WorkflowDefinitionController(QObject):
             or payload.get("schema_version") != 1
             or not isinstance(payload.get("layout"), Mapping)
         ):
-            self._view.set_status(tr("Saved layout unavailable; showing automatic layout"))
+            self._view.set_status(tr("Saved layout unavailable; current layout is unchanged"))
             return
         result = self._view.apply_saved_layout(
             request.definition_id,
@@ -1372,7 +1372,7 @@ class WorkflowDefinitionController(QObject):
             expected_preview_generation=request.layout_preview_generation,
         )
         if result == "invalid":
-            self._view.set_status(tr("Saved layout unavailable; showing automatic layout"))
+            self._view.set_status(tr("Saved layout unavailable; current layout is unchanged"))
 
     def _set_detail_response_failure(
         self, code: str, request: _DefinitionRequest | None = None
@@ -1559,7 +1559,7 @@ class WorkflowDefinitionController(QObject):
                     self._set_detail_response_failure(code, request)
                 self._update_saved_run_availability()
             elif request.kind == "layout":
-                self._view.set_status(tr("Saved layout unavailable; showing automatic layout"))
+                self._view.set_status(tr("Saved layout unavailable; current layout is unchanged"))
                 self._update_saved_run_availability()
             else:
                 self._view.set_status(workflow_definition_error_message(code))

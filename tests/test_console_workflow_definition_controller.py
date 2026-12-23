@@ -253,7 +253,7 @@ def test_controller_reads_and_applies_layout_for_exact_loaded_revision(
     assert widget.node_items["/do/0/first"]._shape == "ellipse"
 
 
-def test_controller_layout_revision_zero_keeps_automatic_layout_and_failure_is_nonblocking(
+def test_controller_layout_failure_keeps_current_preview_and_is_nonblocking(
     managed_controller: Any,
 ) -> None:
     _window, client, controller = managed_controller()
@@ -284,11 +284,21 @@ def test_controller_layout_revision_zero_keeps_automatic_layout_and_failure_is_n
     client.succeed(detail_call, 200, _detail(definition_id, 1, source))
     layout_call = client.calls[-1]
     assert layout_call[0] == "layout"
+    widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
+    assert widget.select_node("/do/0/first")
+    preview_position = QPointF(700, 900)
+    before = widget._capture_layout_preview_states(
+        {"/do/0/first": widget.node_items["/do/0/first"].pos()}
+    )
+    assert widget._apply_layout_preview_positions({"/do/0/first": preview_position})
+    widget._finish_layout_preview(before)
     client.fail(layout_call, 503, "repository_unavailable")
 
-    assert controller.dialog.graph_widget.node_items["/do/0/first"].pos() == automatic_position
+    assert widget.node_items["/do/0/first"].pos() == preview_position
+    assert widget.node_items["/do/0/first"].pos() != automatic_position
     assert controller.dialog.status_label.text() == tr(
-        "Saved layout unavailable; showing automatic layout"
+        "Saved layout unavailable; current layout is unchanged"
     )
     assert controller.dialog.run_saved_revision_button.isEnabled()
 
@@ -431,7 +441,7 @@ def test_invalid_layout_payload_reports_fallback_without_blocking_saved_run(
     client.succeed(layout_call, 200, invalid_payload)
 
     assert controller.dialog.status_label.text() == tr(
-        "Saved layout unavailable; showing automatic layout"
+        "Saved layout unavailable; current layout is unchanged"
     )
     assert controller.dialog.graph_widget._saved_layout_definition_id is None
     assert controller.dialog.run_saved_revision_button.isEnabled()
