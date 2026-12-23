@@ -3025,17 +3025,16 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 if marker is None or node_item is None:
                     continue
                 identity = (scope.pointer, marker_id)
-                if identity in self._layout_preview_positions or (
-                    self._saved_layout_entry_for_display_id(scope.pointer, marker_id) is not None
+                if identity not in self._layout_preview_positions and (
+                    self._saved_layout_entry_for_display_id(scope.pointer, marker_id) is None
                 ):
-                    continue
-                node_bounds = node_item.sceneBoundingRect()
-                marker.setPos(
-                    node_bounds.center().x() - 8.0,
-                    node_bounds.top() + vertical_offset
-                    if suffix == "entry"
-                    else node_bounds.bottom() + vertical_offset,
-                )
+                    node_bounds = node_item.sceneBoundingRect()
+                    marker.setPos(
+                        node_bounds.center().x() - 8.0,
+                        node_bounds.top() + vertical_offset
+                        if suffix == "entry"
+                        else node_bounds.bottom() + vertical_offset,
+                    )
                 label = next(
                     (
                         item

@@ -1050,6 +1050,13 @@ def test_layout_history_groups_multiple_drag_moves_and_preserves_current_selecti
     pointers = ("/do/0/choose", "/do/1/alpha")
     _select_layout_group(widget, pointers)
     before = {pointer: QPointF(widget.node_items[pointer].pos()) for pointer in pointers}
+    endpoint_ids = ("@scope:/do:entry", "@scope:/do:exit")
+    endpoint_layout_ids = {
+        (widget.current_scope_pointer, display_id) for display_id in endpoint_ids
+    }
+    endpoints_before = {
+        display_id: QPointF(widget._visible_items[display_id].pos()) for display_id in endpoint_ids
+    }
     edge_index = next(
         index
         for index, edge in enumerate(widget.model.edges)
@@ -1075,6 +1082,10 @@ def test_layout_history_groups_multiple_drag_moves_and_preserves_current_selecti
     assert not widget._layout_redo_stack
     scoped_pointers = {(widget.current_scope_pointer, pointer) for pointer in pointers}
     assert scoped_pointers.issubset(widget._layout_preview_positions)
+    assert endpoint_layout_ids.issubset(widget._layout_preview_positions)
+    endpoints_after = {
+        display_id: QPointF(widget._visible_items[display_id].pos()) for display_id in endpoint_ids
+    }
 
     _select_layout_group(widget, ("/do/2/beta",))
     selected = set(widget._selected_node_pointers)
@@ -1083,11 +1094,19 @@ def test_layout_history_groups_multiple_drag_moves_and_preserves_current_selecti
     assert tuple(edge.data(6)) == route_before
     assert widget._selected_node_pointers == selected
     assert not scoped_pointers.intersection(widget._layout_preview_positions)
+    assert not endpoint_layout_ids.intersection(widget._layout_preview_positions)
+    assert {
+        display_id: widget._visible_items[display_id].pos() for display_id in endpoint_ids
+    } == endpoints_before
 
     assert widget.redo_layout_preview()
     assert {pointer: widget.node_items[pointer].pos() for pointer in pointers} == after
     assert tuple(edge.data(6)) == route_after
     assert scoped_pointers.issubset(widget._layout_preview_positions)
+    assert endpoint_layout_ids.issubset(widget._layout_preview_positions)
+    assert {
+        display_id: widget._visible_items[display_id].pos() for display_id in endpoint_ids
+    } == endpoints_after
     widget.close()
 
 

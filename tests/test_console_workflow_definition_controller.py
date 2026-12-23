@@ -169,6 +169,15 @@ def _drag_layout_item(
     app.processEvents()
 
 
+def _assert_scope_marker_labels_follow(widget: Any, display_ids: tuple[str, ...]) -> None:
+    for display_id in display_ids:
+        marker = widget._visible_items[display_id]
+        label = next(
+            item for item in widget._scene_text_items if item.data(0) == f"{display_id}:label"
+        )
+        assert label.pos() == QPointF(marker.x() + 20.0, marker.y() + 1.0)
+
+
 def _summary(definition_id: str, revision: int = 2) -> dict[str, object]:
     return {
         "definition_id": definition_id,
@@ -567,6 +576,7 @@ def test_while_child_layout_drag_save_and_definition_reload_keep_both_scopes(
     assert widget.current_scope_pointer == "/do"
     assert widget.node_items[child_pointer].pos() == moved
     assert widget.node_items[child_pointer]._shape == "diamond"
+    _assert_scope_marker_labels_follow(widget, ("@scope:/do:entry", "@scope:/do:exit"))
     assert widget.select_node(loop_pointer)
     widget.open_child_scope_button.click()
     app.processEvents()
@@ -817,6 +827,7 @@ def test_scope_and_loop_endpoints_move_independently_and_persist_with_history(
     loop = next(node for node in model.nodes if node.name == "loop")
     entry_id = "@scope:/do:entry"
     exit_id = "@scope:/do:exit"
+    scope_marker_ids = (entry_id, exit_id)
     start_id = f"@loop:{loop.pointer}:start"
     end_id = f"@loop:{loop.pointer}:end"
     original = {
@@ -833,12 +844,23 @@ def test_scope_and_loop_endpoints_move_independently_and_persist_with_history(
     assert widget._visible_items[exit_id].pos() == original[exit_id] + scope_delta
     assert widget._visible_items[start_id].pos() == original[start_id]
     assert widget._visible_items[end_id].pos() == original[end_id]
+    _assert_scope_marker_labels_follow(widget, scope_marker_ids)
     assert widget.undo_layout_preview()
     assert widget._visible_items[entry_id].pos() == original[entry_id]
     assert widget._visible_items[exit_id].pos() == original[exit_id]
+    _assert_scope_marker_labels_follow(widget, scope_marker_ids)
+    assert all(
+        (widget.current_scope_pointer, display_id) not in widget._layout_preview_positions
+        for display_id in scope_marker_ids
+    )
     assert widget.redo_layout_preview()
     assert widget._visible_items[entry_id].pos() == original[entry_id] + scope_delta
     assert widget._visible_items[exit_id].pos() == original[exit_id] + scope_delta
+    _assert_scope_marker_labels_follow(widget, scope_marker_ids)
+    assert all(
+        (widget.current_scope_pointer, display_id) in widget._layout_preview_positions
+        for display_id in scope_marker_ids
+    )
 
     start_delta = QPointF(160.0, 120.0)
     _drag_layout_item(widget, start_id, start_delta)
@@ -884,6 +906,10 @@ def test_scope_and_loop_endpoints_move_independently_and_persist_with_history(
         (end_id, moved_end),
     ):
         assert widget._visible_items[display_id].pos() == position
+    _assert_scope_marker_labels_follow(widget, scope_marker_ids)
+
+    widget._rebuild(preserve_view=True)
+    _assert_scope_marker_labels_follow(widget, scope_marker_ids)
 
     assert widget.reset_layout_preview()
     assert widget.layout_preview_dirty
@@ -898,6 +924,7 @@ def test_scope_and_loop_endpoints_move_independently_and_persist_with_history(
         (end_id, moved_end),
     ):
         assert widget._visible_items[display_id].pos() == position
+    _assert_scope_marker_labels_follow(widget, scope_marker_ids)
 
 
 def test_layout_conflict_requires_explicit_refresh_and_preserves_preview(
