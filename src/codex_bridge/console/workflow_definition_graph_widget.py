@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, overload
 
 import yaml
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, QSignalBlocker, Qt, Signal
@@ -110,7 +111,40 @@ LayoutArrangement = Literal[
     "distribute_horizontal",
     "distribute_vertical",
 ]
+LayoutItemIdentity = tuple[str, str]
 _LAYOUT_PREVIEW_HISTORY_LIMIT = 100
+
+
+def _layout_display_items_by_scope(
+    model: WorkflowDefinitionGraph,
+) -> dict[str, set[str]]:
+    scope_map = {scope.pointer: scope for scope in model.scopes}
+    node_map = {node.pointer: node for node in model.nodes}
+    loop_modes = {"for", "while", "repeat-until"}
+
+    def loop_descendants(scope_pointer: str) -> set[str]:
+        scope = scope_map[scope_pointer]
+        visible = set(scope.node_pointers)
+        for pointer in scope.node_pointers:
+            node = node_map.get(pointer)
+            if (
+                node is None
+                or node.child_scope not in scope_map
+                or not (node.loop_mode in loop_modes or node.operation in loop_modes)
+            ):
+                continue
+            visible.update({f"@loop:{pointer}:start", f"@loop:{pointer}:end"})
+            visible.update(loop_descendants(node.child_scope))
+        return visible
+
+    result: dict[str, set[str]] = {}
+    for scope_pointer, scope in scope_map.items():
+        visible = loop_descendants(scope_pointer)
+        if scope.node_pointers:
+            visible.add(f"@scope:{scope_pointer}:entry")
+            visible.add(f"@scope:{scope_pointer}:exit")
+        result[scope_pointer] = visible
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,8 +155,8 @@ class _LayoutPreviewNodeState:
 
 @dataclass(frozen=True, slots=True)
 class _LayoutPreviewHistoryEntry:
-    before: dict[str, _LayoutPreviewNodeState]
-    after: dict[str, _LayoutPreviewNodeState]
+    before: dict[LayoutItemIdentity, _LayoutPreviewNodeState]
+    after: dict[LayoutItemIdentity, _LayoutPreviewNodeState]
 
 
 def _set_plain_text_without_signal(editor: QPlainTextEdit, text: str) -> None:
@@ -154,9 +188,9 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         self._range_selection_dragged = False
         self._node_move_press_position: QPoint | None = None
         self._node_move_press_scene: QPointF | None = None
-        self._node_move_pointer: str | None = None
-        self._node_move_start_positions: dict[str, QPointF] = {}
-        self._node_move_start_preview_states: dict[str, _LayoutPreviewNodeState] = {}
+        self._node_move_pointer: LayoutItemIdentity | None = None
+        self._node_move_start_positions: dict[LayoutItemIdentity, QPointF] = {}
+        self._node_move_start_preview_states: dict[LayoutItemIdentity, _LayoutPreviewNodeState] = {}
         self._node_move_active = False
 
     def cancel_node_move_gesture(self) -> None:
@@ -503,20 +537,20 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._restoring_selection = False
         self._restoring_shape_selection = False
         self._node_items: dict[str, QGraphicsItem] = {}
-        self._display_items: dict[str, _DefinitionGraphNodeItem] = {}
+        self._display_items: dict[str, QGraphicsItem] = {}
         self._visible_items: dict[str, QGraphicsItem] = {}
         self._edge_arrow_items: dict[int, QGraphicsPathItem] = {}
         self._edge_label_items: dict[int, QGraphicsTextItem] = {}
         self._switch_trunk_items: dict[str, QGraphicsPathItem] = {}
         self._switch_split_items: dict[str, QGraphicsEllipseItem] = {}
-        self._layout_preview_positions: dict[str, QPointF] = {}
+        self._layout_preview_positions: dict[LayoutItemIdentity, QPointF] = {}
         self._saved_layout_nodes: dict[tuple[str, str], dict[str, object]] = {}
         self._saved_layout_definition_id: str | None = None
         self._saved_layout_definition_revision: int | None = None
         self._saved_layout_loaded = False
         self._saved_layout_revision: int | None = None
         self._layout_reset_all_preview = False
-        self._shape_preview_positions: dict[str, QPointF] = {}
+        self._shape_preview_positions: dict[LayoutItemIdentity, QPointF] = {}
         self._layout_source_eligible = False
         self._layout_load_in_flight = False
         self._layout_save_in_flight = False
@@ -526,7 +560,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._layout_undo_stack: list[_LayoutPreviewHistoryEntry] = []
         self._layout_redo_stack: list[_LayoutPreviewHistoryEntry] = []
         self._expanded_loop_pointers: set[str] = set()
-        self._shape_overrides: dict[str, WorkflowNodeShape | None] = {}
+        self._shape_overrides: dict[LayoutItemIdentity, WorkflowNodeShape | None] = {}
         self.edit_controls_panel: QWidget | None = None
         self.layout_arrangement_button: QToolButton | None = None
         self.layout_arrangement_actions: dict[LayoutArrangement, QAction] = {}
@@ -1015,7 +1049,6 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def layout_preview_snapshot(self) -> dict[str, object] | None:
         if not self._saved_layout_loaded:
             return None
-        node_map = {node.pointer: node for node in self.model.nodes} if self.model else {}
         scopes: dict[str, dict[str, dict[str, object]]] = {}
         if not self._layout_reset_all_preview:
             baseline = self._saved_layout_snapshot()
@@ -1031,34 +1064,36 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     if isinstance(scope_pointer, str) and isinstance(nodes, dict)
                 }
 
-        for pointer, position in self._layout_preview_positions.items():
-            node = node_map.get(pointer)
-            if node is None:
-                continue
-            entry = scopes.setdefault(node.scope_pointer, {}).setdefault(
-                pointer, {"x": position.x(), "y": position.y()}
+        for (display_scope, display_id), position in self._layout_preview_positions.items():
+            entry = scopes.setdefault(display_scope, {}).setdefault(
+                display_id, {"x": position.x(), "y": position.y()}
             )
             entry["x"] = position.x()
             entry["y"] = position.y()
 
-        for display_id, shape in self._shape_overrides.items():
-            shape_pointer = self._layout_node_pointer_for_display_id(display_id)
-            node = node_map.get(shape_pointer or "")
-            if node is None:
+        for (display_scope, display_id), shape in self._shape_overrides.items():
+            if self._layout_node_pointer_for_display_id(display_id) is None:
                 continue
-            shape_entry = scopes.setdefault(node.scope_pointer, {}).get(node.pointer)
-            shape_position = self._layout_preview_positions.get(node.pointer)
+            shape_entry = scopes.setdefault(display_scope, {}).get(display_id)
+            identity = (display_scope, display_id)
+            shape_position = self._layout_preview_positions.get(identity)
             if shape_position is None:
-                shape_position = self._shape_preview_positions.get(display_id)
+                shape_position = self._shape_preview_positions.get(identity)
             if shape_entry is None:
                 if shape_position is None:
                     continue
                 shape_entry = {"x": shape_position.x(), "y": shape_position.y()}
-                scopes[node.scope_pointer][node.pointer] = shape_entry
+                scopes[display_scope][display_id] = shape_entry
             if shape is None:
                 shape_entry.pop("shape", None)
             else:
                 shape_entry["shape"] = shape
+
+        for nodes in scopes.values():
+            for display_id in tuple(nodes):
+                legacy_loop_pointer = self._legacy_loop_start_pointer(display_id)
+                if legacy_loop_pointer is not None and legacy_loop_pointer in nodes:
+                    nodes.pop(legacy_loop_pointer)
 
         return {
             "schema_version": 1,
@@ -1069,14 +1104,64 @@ class WorkflowDefinitionGraphWidget(QWidget):
             },
         }
 
+    @staticmethod
+    def _legacy_loop_start_pointer(display_id: str) -> str | None:
+        if display_id.startswith("@loop:") and display_id.endswith(":start"):
+            return display_id[len("@loop:") : -len(":start")]
+        return None
+
+    def _saved_layout_entry_for_display_id(
+        self,
+        display_scope: str,
+        display_id: str,
+        node: WorkflowGraphNode | None = None,
+    ) -> dict[str, object] | None:
+        if self._layout_reset_all_preview:
+            return None
+        saved = self._saved_layout_nodes.get((display_scope, display_id))
+        if saved is not None:
+            return saved
+        legacy_pointer = self._legacy_loop_start_pointer(display_id)
+        if (
+            legacy_pointer is not None
+            and display_id.endswith(":start")
+            and node is not None
+            and node.pointer == legacy_pointer
+            and node.scope_pointer == display_scope
+        ):
+            return self._saved_layout_nodes.get((display_scope, legacy_pointer))
+        return None
+
+    def _layout_item_position(
+        self,
+        display_scope: str,
+        display_id: str,
+        default_position: QPointF,
+        node: WorkflowGraphNode | None = None,
+    ) -> QPointF:
+        identity = (display_scope, display_id)
+        preview = self._layout_preview_positions.get(identity)
+        if preview is not None:
+            return QPointF(preview)
+        saved = self._saved_layout_entry_for_display_id(display_scope, display_id, node)
+        if saved is None:
+            return QPointF(default_position)
+        x = saved.get("x")
+        y = saved.get("y")
+        if type(x) not in {int, float} or type(y) not in {int, float}:
+            return QPointF(default_position)
+        return QPointF(float(cast(int | float, x)), float(cast(int | float, y)))
+
     def _layout_node_pointer_for_display_id(self, display_id: str) -> str | None:
         if self.model is None:
             return None
         node_pointers = {node.pointer for node in self.model.nodes}
         if display_id in node_pointers:
             return display_id
-        if display_id.startswith("@loop:") and display_id.endswith(":start"):
+        if display_id.startswith("@loop:") and display_id.endswith((":start", ":end")):
             pointer = display_id[len("@loop:") : -len(":start")]
+            if display_id.endswith(":end"):
+                pointer = display_id[len("@loop:") : -len(":end")]
             return pointer if pointer in node_pointers else None
         return None
 
@@ -1132,38 +1217,66 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def _rebuild_preserving_layout_selection(self) -> None:
         selected_nodes = self._movable_pointers_from_selected_items()
         selected_pointer = self._selected_pointer
+        selected_display_id = self._selected_display_id
         if len(selected_nodes) == 1:
-            selected_pointer = next(iter(selected_nodes))
-        self._rebuild(preserve_view=True, selected_pointer=selected_pointer)
+            selected_display_id = next(iter(selected_nodes))
+            selected_item = self._display_items.get(selected_display_id)
+            pointer = selected_item.data(1) if selected_item is not None else None
+            selected_pointer = pointer if isinstance(pointer, str) else None
+        self._rebuild(
+            preserve_view=True,
+            selected_pointer=selected_pointer,
+            selected_display_id=selected_display_id,
+        )
         if len(selected_nodes) > 1:
             self._replace_node_selection(selected_nodes)
 
+    @overload
+    def _capture_layout_preview_states(
+        self, positions: dict[LayoutItemIdentity, QPointF]
+    ) -> dict[LayoutItemIdentity, _LayoutPreviewNodeState]: ...
+
+    @overload
     def _capture_layout_preview_states(
         self, positions: dict[str, QPointF]
-    ) -> dict[str, _LayoutPreviewNodeState]:
-        states: dict[str, _LayoutPreviewNodeState] = {}
-        for pointer in positions:
-            item = self._movable_node_item(pointer)
+    ) -> dict[LayoutItemIdentity, _LayoutPreviewNodeState]: ...
+
+    def _capture_layout_preview_states(
+        self, positions: Mapping[Any, QPointF]
+    ) -> dict[LayoutItemIdentity, _LayoutPreviewNodeState]:
+        identities = {
+            identity if isinstance(identity, tuple) else (self.current_scope_pointer, identity)
+            for identity in positions
+        }
+        if identities:
+            identities.update(
+                (self.current_scope_pointer, display_id)
+                for display_id in self._visible_items
+                if display_id.startswith(("@scope:", "@loop:"))
+            )
+        states: dict[LayoutItemIdentity, _LayoutPreviewNodeState] = {}
+        for identity in identities:
+            item = self._movable_node_item(identity)
             if item is None:
                 return {}
-            states[pointer] = _LayoutPreviewNodeState(
-                QPointF(item.pos()), pointer in self._layout_preview_positions
+            states[identity] = _LayoutPreviewNodeState(
+                QPointF(item.pos()), identity in self._layout_preview_positions
             )
         return states
 
     def _record_layout_preview_history(
         self,
-        before: dict[str, _LayoutPreviewNodeState],
-        after: dict[str, _LayoutPreviewNodeState],
+        before: dict[LayoutItemIdentity, _LayoutPreviewNodeState],
+        after: dict[LayoutItemIdentity, _LayoutPreviewNodeState],
     ) -> bool:
         if not before or set(before) != set(after):
             return False
-        if all(before[pointer].position == after[pointer].position for pointer in before):
-            for pointer, state in before.items():
+        if all(before[identity].position == after[identity].position for identity in before):
+            for identity, state in before.items():
                 if state.has_override:
-                    self._layout_preview_positions[pointer] = QPointF(state.position)
+                    self._layout_preview_positions[identity] = QPointF(state.position)
                 else:
-                    self._layout_preview_positions.pop(pointer, None)
+                    self._layout_preview_positions.pop(identity, None)
             return False
 
         self._layout_undo_stack.append(_LayoutPreviewHistoryEntry(dict(before), dict(after)))
@@ -1192,36 +1305,51 @@ class WorkflowDefinitionGraphWidget(QWidget):
         for shortcut in self.layout_redo_shortcuts:
             shortcut.setEnabled(can_redo)
 
-    def _apply_layout_history_states(self, states: dict[str, _LayoutPreviewNodeState]) -> bool:
+    def _apply_layout_history_states(
+        self, states: dict[LayoutItemIdentity, _LayoutPreviewNodeState]
+    ) -> bool:
         if (
             not self._layout_preview_editable()
             or self.graph_view.node_move_gesture_active
             or not states
         ):
             return False
-        items: dict[str, _DefinitionGraphNodeItem] = {}
-        for pointer in states:
-            item = self._movable_node_item(pointer)
-            if item is None:
+        valid_items_by_scope = (
+            _layout_display_items_by_scope(self.model) if self.model is not None else {}
+        )
+        for identity in states:
+            if identity[1] not in valid_items_by_scope.get(identity[0], set()):
                 self._invalidate_layout_history()
                 return False
-            items[pointer] = item
-        if all(
-            items[pointer].pos() == state.position
-            and (pointer in self._layout_preview_positions) == state.has_override
-            for pointer, state in states.items()
-        ):
+        changed = False
+        for identity, state in states.items():
+            item = self._movable_node_item(identity)
+            current_position = (
+                item.pos() if item is not None else self._layout_preview_positions.get(identity)
+            )
+            if (
+                current_position != state.position
+                or (identity in self._layout_preview_positions) != state.has_override
+            ):
+                changed = True
+                break
+        if not changed:
             self._invalidate_layout_history()
             return False
 
-        for pointer, state in states.items():
-            items[pointer].setPos(QPointF(state.position))
+        refresh_visible_geometry = False
+        for identity, state in states.items():
+            item = self._movable_node_item(identity)
+            if item is not None:
+                item.setPos(QPointF(state.position))
+                refresh_visible_geometry = True
             if state.has_override:
-                self._layout_preview_positions[pointer] = QPointF(state.position)
+                self._layout_preview_positions[identity] = QPointF(state.position)
             else:
-                self._layout_preview_positions.pop(pointer, None)
+                self._layout_preview_positions.pop(identity, None)
         self._layout_preview_generation += 1
-        self._refresh_layout_preview_geometry()
+        if refresh_visible_geometry:
+            self._refresh_layout_preview_geometry()
         self.status_label.setText(
             tr("Node movement is a session-only preview; layout changes are not saved.")
         )
@@ -1260,7 +1388,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._sync_layout_history_controls()
         return True
 
-    def _selected_movable_layout_positions(self) -> dict[str, QPointF]:
+    def _selected_movable_layout_positions(self) -> dict[LayoutItemIdentity, QPointF]:
         selected_items = self.graph_scene.selectedItems()
         if not self._layout_preview_editable() or len(selected_items) < 2:
             return {}
@@ -1270,8 +1398,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def _layout_arrangement_positions(
         self,
         operation: LayoutArrangement,
-        start_positions: dict[str, QPointF],
-    ) -> dict[str, QPointF] | None:
+        start_positions: dict[LayoutItemIdentity, QPointF],
+    ) -> dict[LayoutItemIdentity, QPointF] | None:
         if operation in {"distribute_horizontal", "distribute_vertical"}:
             horizontal = operation == "distribute_horizontal"
             ordered = sorted(
@@ -1339,7 +1467,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             "align_bottom": (False, group_bottom),
         }
         horizontal, target = targets[operation]
-        result: dict[str, QPointF] = {}
+        result: dict[LayoutItemIdentity, QPointF] = {}
         for pointer, current in start_positions.items():
             item_bounds = bounds[pointer]
             if horizontal:
@@ -1390,7 +1518,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._sync_layout_arrangement_controls()
             return False
         before_states = self._capture_layout_preview_states(start_positions)
-        if set(before_states) != set(start_positions):
+        if not set(start_positions).issubset(before_states):
             return False
         if not self._apply_layout_preview_positions(target_positions):
             return False
@@ -1493,9 +1621,17 @@ class WorkflowDefinitionGraphWidget(QWidget):
         ):
             selected_nodes = self._movable_pointers_from_selected_items()
             selected_pointer = self._selected_pointer
+            selected_display_id = self._selected_display_id
             if len(selected_nodes) == 1:
-                selected_pointer = next(iter(selected_nodes))
-            self._rebuild(preserve_view=True, selected_pointer=selected_pointer)
+                selected_display_id = next(iter(selected_nodes))
+                selected_item = self._display_items.get(selected_display_id)
+                pointer = selected_item.data(1) if selected_item is not None else None
+                selected_pointer = pointer if isinstance(pointer, str) else None
+            self._rebuild(
+                preserve_view=True,
+                selected_pointer=selected_pointer,
+                selected_display_id=selected_display_id,
+            )
             if len(selected_nodes) > 1:
                 self._replace_node_selection(selected_nodes)
         self._sync_layout_persistence_controls()
@@ -1535,7 +1671,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         ):
             return "invalid"
 
-        scopes = {scope.pointer: set(scope.node_pointers) for scope in model.scopes}
+        scopes = _layout_display_items_by_scope(model)
         node_map = {node.pointer: node for node in model.nodes}
         normalized: dict[tuple[str, str], dict[str, object]] = {}
         raw_scopes = layout["scopes"]
@@ -1544,6 +1680,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 not isinstance(scope_pointer, str)
                 or scope_pointer not in scopes
                 or not isinstance(raw_nodes, dict)
+            ):
+                return "invalid"
+            if any(
+                self._legacy_loop_start_pointer(display_id) in raw_nodes
+                for display_id in raw_nodes
+                if isinstance(display_id, str)
+                and self._legacy_loop_start_pointer(display_id) is not None
             ):
                 return "invalid"
             for node_pointer, raw_value in raw_nodes.items():
@@ -1555,12 +1698,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     or not {"x", "y"} <= set(raw_value)
                 ):
                     return "invalid"
-                node = node_map.get(node_pointer)
+                model_pointer = self._layout_node_pointer_for_display_id(node_pointer)
+                node = node_map.get(model_pointer or "")
                 x = raw_value.get("x")
                 y = raw_value.get("y")
                 if (
-                    node is None
-                    or node.scope_pointer != scope_pointer
+                    (node is None and not node_pointer.startswith("@scope:"))
                     or type(x) not in {int, float}
                     or type(y) not in {int, float}
                 ):
@@ -1579,7 +1722,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 normalized_value: dict[str, object] = {"x": position.x(), "y": position.y()}
                 if "shape" in raw_value:
                     shape = raw_value["shape"]
-                    if not isinstance(shape, str) or shape not in WORKFLOW_NODE_SHAPES:
+                    if (
+                        node is None
+                        or node_pointer.startswith("@scope:")
+                        or not isinstance(shape, str)
+                        or shape not in WORKFLOW_NODE_SHAPES
+                    ):
                         return "invalid"
                     normalized_value["shape"] = shape
                 normalized[(scope_pointer, node_pointer)] = normalized_value
@@ -1605,8 +1753,14 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._invalidate_layout_history()
         selected_nodes = self._movable_pointers_from_selected_items()
         selected_pointer = self._selected_pointer
+        selected_display_id = self._selected_display_id
         if len(selected_nodes) == 1:
-            selected_pointer = next(iter(selected_nodes))
+            selected_display_id = next(iter(selected_nodes))
+            selected_item = self._display_items.get(selected_display_id)
+            selected_pointer_value = selected_item.data(1) if selected_item is not None else None
+            selected_pointer = (
+                selected_pointer_value if isinstance(selected_pointer_value, str) else None
+            )
         self._saved_layout_nodes = normalized
         self._saved_layout_definition_id = definition_id
         self._saved_layout_definition_revision = definition_revision
@@ -1614,7 +1768,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._saved_layout_revision = layout_revision
         self._layout_load_in_flight = False
         self._layout_refresh_required = False
-        self._rebuild(preserve_view=True, selected_pointer=selected_pointer)
+        self._rebuild(
+            preserve_view=True,
+            selected_pointer=selected_pointer,
+            selected_display_id=selected_display_id,
+        )
         if len(selected_nodes) > 1:
             self._replace_node_selection(selected_nodes)
         self._sync_layout_persistence_controls()
@@ -1663,40 +1821,59 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def node_items(self) -> dict[str, QGraphicsItem]:
         return dict(self._node_items)
 
-    def _movable_node_item(self, pointer: str) -> _DefinitionGraphNodeItem | None:
+    def _movable_node_item(self, identity: LayoutItemIdentity | str) -> QGraphicsItem | None:
         model = self.model
-        item = self._node_items.get(pointer)
+        if isinstance(identity, str):
+            identity = (self.current_scope_pointer, identity)
+        display_scope, display_id = identity
+        item = self._visible_items.get(display_id)
         if (
-            model is None
+            display_scope != self.current_scope_pointer
+            or model is None
             or model.error is not None
-            or not isinstance(item, _DefinitionGraphNodeItem)
-            or item.pointer != pointer
-            or item.display_id.endswith((":start", ":end"))
+            or item is None
+            or item.data(0) != display_id
+            or not item.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
         ):
+            return None
+        if display_id.startswith("@scope:"):
+            return (
+                item
+                if display_id
+                in {
+                    f"@scope:{display_scope}:entry",
+                    f"@scope:{display_scope}:exit",
+                }
+                else None
+            )
+
+        pointer = self._layout_node_pointer_for_display_id(display_id)
+        if pointer is None:
             return None
         try:
             node = model.node(pointer)
         except KeyError:
             return None
-        if node.loop_mode is not None or node.operation in {
-            "for",
-            "while",
-            "repeat-until",
-        }:
+        if display_id.startswith("@loop:"):
+            if node.loop_mode is None and node.operation not in {"for", "while", "repeat-until"}:
+                return None
+        elif node.pointer != display_id:
             return None
         return item
 
-    def _movable_node_pointer_at(self, position: QPoint) -> str | None:
+    def _movable_node_pointer_at(self, position: QPoint) -> LayoutItemIdentity | None:
         if not self._layout_preview_editable():
             return None
         point = self.graph_view.mapToScene(position)
         for item in self.graph_scene.items(point):
             current: QGraphicsItem | None = item
             while current is not None:
+                display_id = current.data(0)
+                if isinstance(display_id, str):
+                    identity = (self.current_scope_pointer, display_id)
+                    if self._movable_node_item(identity) is current:
+                        return identity
                 if isinstance(current, _DefinitionGraphNodeItem):
-                    pointer = current.data(1)
-                    if isinstance(pointer, str) and self._movable_node_item(pointer) is current:
-                        return pointer
                     break
                 current = current.parentItem()
         return None
@@ -1704,28 +1881,34 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def _movable_pointers_from_selected_items(self) -> set[str]:
         pointers: set[str] = set()
         for item in self.graph_scene.selectedItems():
-            pointer = item.data(1)
-            if isinstance(pointer, str) and self._movable_node_item(pointer) is item:
-                pointers.add(pointer)
+            display_id = item.data(0)
+            if (
+                isinstance(display_id, str)
+                and self._movable_node_item((self.current_scope_pointer, display_id)) is item
+            ):
+                pointers.add(display_id)
         return pointers
 
     def _movable_selected_pointers(self) -> set[str]:
         return self._movable_pointers_from_selected_items()
 
-    def _movable_selected_positions(self) -> dict[str, QPointF]:
+    def _movable_selected_positions(self) -> dict[LayoutItemIdentity, QPointF]:
         selected_items = self.graph_scene.selectedItems()
         if not selected_items:
             return {}
-        positions: dict[str, QPointF] = {}
+        positions: dict[LayoutItemIdentity, QPointF] = {}
         for item in selected_items:
-            pointer = item.data(1)
+            display_id = item.data(0)
+            identity = (
+                (self.current_scope_pointer, display_id) if isinstance(display_id, str) else None
+            )
             if (
-                not isinstance(pointer, str)
-                or self._movable_node_item(pointer) is not item
-                or pointer in positions
+                identity is None
+                or self._movable_node_item(identity) is not item
+                or identity in positions
             ):
                 return {}
-            positions[pointer] = item.pos()
+            positions[identity] = item.pos()
         return positions
 
     def _replace_node_selection(self, pointers: set[str]) -> bool:
@@ -1741,7 +1924,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         selected_items = {
             pointer: item
             for pointer in pointers
-            if (item := self._movable_node_item(pointer)) is not None
+            if (item := self._movable_node_item((self.current_scope_pointer, pointer))) is not None
         }
         self._restoring_selection = True
         try:
@@ -1779,8 +1962,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
 
     def _apply_layout_preview_delta(
         self,
-        start_positions: dict[str, QPointF],
-        anchor_pointer: str,
+        start_positions: dict[LayoutItemIdentity, QPointF],
+        anchor_pointer: LayoutItemIdentity,
         delta: QPointF,
         *,
         temporary_snap_disable: bool,
@@ -1799,28 +1982,45 @@ class WorkflowDefinitionGraphWidget(QWidget):
             {pointer: start_position + delta for pointer, start_position in start_positions.items()}
         )
 
-    def _apply_layout_preview_positions(self, positions: dict[str, QPointF]) -> bool:
+    @overload
+    def _apply_layout_preview_positions(
+        self, positions: dict[LayoutItemIdentity, QPointF]
+    ) -> bool: ...
+
+    @overload
+    def _apply_layout_preview_positions(self, positions: dict[str, QPointF]) -> bool: ...
+
+    def _apply_layout_preview_positions(self, positions: Mapping[Any, QPointF]) -> bool:
         if not self._layout_preview_editable() or not positions:
             return False
+        scoped_positions: dict[LayoutItemIdentity, QPointF] = {}
+        for identity, position in positions.items():
+            scoped_identity = (
+                identity if isinstance(identity, tuple) else (self.current_scope_pointer, identity)
+            )
+            scoped_positions[scoped_identity] = position
         selected_items = self.graph_scene.selectedItems()
         selected_positions = self._movable_selected_positions()
         if (
-            len(selected_items) != len(positions)
+            len(selected_items) != len(scoped_positions)
             or len(selected_positions) != len(selected_items)
-            or set(selected_positions) != set(positions)
+            or set(selected_positions) != set(scoped_positions)
         ):
             return False
-        items: dict[str, _DefinitionGraphNodeItem] = {}
-        for pointer in positions:
-            item = self._movable_node_item(pointer)
+        items: dict[LayoutItemIdentity, QGraphicsItem] = {}
+        for identity in scoped_positions:
+            item = self._movable_node_item(identity)
             if item is None:
                 return False
-            items[pointer] = item
-        if all(items[pointer].pos() == position for pointer, position in positions.items()):
+            items[identity] = item
+        if all(
+            items[identity].pos() == position for identity, position in scoped_positions.items()
+        ):
             return False
-        for pointer, position in positions.items():
-            items[pointer].setPos(QPointF(position))
-            self._layout_preview_positions[pointer] = QPointF(position)
+        self._pin_visible_endpoint_positions()
+        for identity, position in scoped_positions.items():
+            items[identity].setPos(QPointF(position))
+            self._layout_preview_positions[identity] = QPointF(position)
         self._layout_preview_generation += 1
         self._layout_preview_changed = True
         self._refresh_layout_preview_geometry()
@@ -1829,13 +2029,23 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.layout_preview_state_changed.emit()
         return True
 
+    def _pin_visible_endpoint_positions(self) -> None:
+        display_scope = self.current_scope_pointer
+        for display_id, item in self._visible_items.items():
+            if not display_id.startswith(("@scope:", "@loop:")):
+                continue
+            identity = (display_scope, display_id)
+            if identity not in self._layout_preview_positions:
+                self._layout_preview_positions[identity] = QPointF(item.pos())
+
     def _finish_layout_preview(
-        self, before_states: dict[str, _LayoutPreviewNodeState] | None = None
+        self,
+        before_states: dict[LayoutItemIdentity, _LayoutPreviewNodeState] | None = None,
     ) -> None:
         has_preview_change = self._layout_preview_changed
         if before_states is not None and has_preview_change:
             after_states = self._capture_layout_preview_states(
-                {pointer: state.position for pointer, state in before_states.items()}
+                {identity: state.position for identity, state in before_states.items()}
             )
             if set(before_states) == set(after_states):
                 has_preview_change = self._record_layout_preview_history(
@@ -2044,6 +2254,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         *,
         preserve_view: bool = False,
         selected_pointer: str | None = None,
+        selected_display_id: str | None = None,
     ) -> None:
         self.graph_view.cancel_node_move_gesture()
         self._invalidate_layout_history()
@@ -2153,16 +2364,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
             main: bool,
             expanded: bool | None = None,
         ) -> _DefinitionGraphNodeItem:
-            saved_layout = (
-                self._saved_layout_nodes.get((node.scope_pointer, node.pointer))
-                if main and not self._layout_reset_all_preview
-                else None
-            )
+            identity = (scope.pointer, display_id)
+            saved_layout = self._saved_layout_entry_for_display_id(scope.pointer, display_id, node)
             automatic_shape = shape
             saved_shape = saved_layout.get("shape") if saved_layout is not None else None
             shape = saved_shape if isinstance(saved_shape, str) else automatic_shape
-            if display_id in self._shape_overrides:
-                preview_shape = self._shape_overrides[display_id]
+            if identity in self._shape_overrides:
+                preview_shape = self._shape_overrides[identity]
                 shape = preview_shape if preview_shape is not None else automatic_shape
             width, height = workflow_graph_layout_node_size(*size_for(shape))
             mode = mode_for(node)
@@ -2196,22 +2404,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 expanded=expanded,
                 toggle=self._toggle_loop if expanded is not None else None,
             )
-            preview_position = self._layout_preview_positions.get(node.pointer) if main else None
-            saved_position = (
-                QPointF(
-                    cast(float, saved_layout["x"]),
-                    cast(float, saved_layout["y"]),
-                )
-                if main and not self._layout_reset_all_preview and saved_layout is not None
-                else None
-            )
             item.setPos(
-                preview_position
-                if preview_position is not None
-                else (
-                    saved_position
-                    if saved_position is not None
-                    else workflow_graph_layout_node_position(center_x, y, width)
+                self._layout_item_position(
+                    scope.pointer,
+                    display_id,
+                    workflow_graph_layout_node_position(center_x, y, width),
+                    node,
                 )
             )
             self.graph_scene.addItem(item)
@@ -2366,21 +2564,36 @@ class WorkflowDefinitionGraphWidget(QWidget):
             entry.setBrush(brush)
             entry.setData(0, entry_id)
             entry.setData(1, entry_id)
+            entry.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
             first_bounds = first_outer.sceneBoundingRect()
-            entry.setPos(first_bounds.center().x() - 8.0, first_bounds.top() - 48.0)
+            entry.setPos(
+                self._layout_item_position(
+                    scope.pointer,
+                    entry_id,
+                    QPointF(first_bounds.center().x() - 8.0, first_bounds.top() - 48.0),
+                )
+            )
             self.graph_scene.addItem(entry)
+            self._display_items[entry_id] = entry
             visible[entry_id] = entry
             exit_item = QGraphicsEllipseItem(0.0, 0.0, 16.0, 16.0)
             exit_item.setPen(pen)
             exit_item.setBrush(brush)
+            exit_item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
+            exit_item.setData(0, exit_id)
+            exit_item.setData(1, exit_id)
             if scope.pointer == "/do":
-                exit_item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
-                exit_item.setData(0, exit_id)
-                exit_item.setData(1, exit_id)
                 self._node_items[exit_id] = exit_item
             last_bounds = last_outer.sceneBoundingRect()
-            exit_item.setPos(last_bounds.center().x() - 8.0, last_bounds.bottom() + 34.0)
+            exit_item.setPos(
+                self._layout_item_position(
+                    scope.pointer,
+                    exit_id,
+                    QPointF(last_bounds.center().x() - 8.0, last_bounds.bottom() + 34.0),
+                )
+            )
             self.graph_scene.addItem(exit_item)
+            self._display_items[exit_id] = exit_item
             visible[exit_id] = exit_item
             for marker_id, title, marker in (
                 (entry_id, tr("Entry"), entry),
@@ -2677,7 +2890,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._sync_shape_controls()
         self._sync_layout_arrangement_controls()
         self._update_property_controls()
-        if selected_pointer is not None:
+        if selected_display_id is not None and selected_display_id in self._display_items:
+            self._select_display_item(selected_display_id)
+        elif selected_pointer is not None:
             self.select_node(selected_pointer)
         elif selected_edge is not None:
             if not self.select_edge(selected_edge):
@@ -2809,13 +3024,17 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 marker = visible.get(marker_id)
                 if marker is None or node_item is None:
                     continue
-                node_bounds = node_item.sceneBoundingRect()
-                marker.setPos(
-                    node_bounds.center().x() - 8.0,
-                    node_bounds.top() + vertical_offset
-                    if suffix == "entry"
-                    else node_bounds.bottom() + vertical_offset,
-                )
+                identity = (scope.pointer, marker_id)
+                if identity not in self._layout_preview_positions and (
+                    self._saved_layout_entry_for_display_id(scope.pointer, marker_id) is None
+                ):
+                    node_bounds = node_item.sceneBoundingRect()
+                    marker.setPos(
+                        node_bounds.center().x() - 8.0,
+                        node_bounds.top() + vertical_offset
+                        if suffix == "entry"
+                        else node_bounds.bottom() + vertical_offset,
+                    )
                 label = next(
                     (
                         item
@@ -2999,9 +3218,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._restoring_selection = True
             self.graph_scene.clearSelection()
             prior_items = [
-                self._node_items[pointer]
-                for pointer in sorted(self._selected_node_pointers)
-                if pointer in self._node_items
+                self._display_items[display_id]
+                for display_id in sorted(self._selected_node_pointers)
+                if display_id in self._display_items
             ]
             if not prior_items:
                 prior = self._display_items.get(
@@ -3024,7 +3243,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_pointer = selected if len(selected_items) <= 1 else None
         self._selected_display_id = display_id if len(selected_items) <= 1 else None
         self._selected_node_pointers = {
-            pointer for item in selected_items if isinstance((pointer := item.data(1)), str)
+            item_id for item in selected_items if isinstance((item_id := item.data(0)), str)
         }
         self._selected_property = None
         self._property_fragment_baseline = None
@@ -3074,6 +3293,17 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     )
                 )
                 self._terminal_message_baseline = ("", "{}\n")
+            self._sync_shape_controls()
+            self._update_property_controls()
+            self.graph_view.refresh_selection_availability()
+            return
+        if display_id is not None and display_id.startswith("@scope:"):
+            endpoint = tr("Entry") if display_id.endswith(":entry") else tr("Exit")
+            self.node_identity_label.setText(f"{endpoint} · {self.current_scope_pointer}")
+            self.open_child_scope_button.setEnabled(False)
+            self.branch_list.clear()
+            self.branch_panel.setVisible(False)
+            self._show_terminal_message_editor(False)
             self._sync_shape_controls()
             self._update_property_controls()
             self.graph_view.refresh_selection_availability()
@@ -3146,25 +3376,26 @@ class WorkflowDefinitionGraphWidget(QWidget):
             return
         value = self.shape_preset_combo.itemData(index)
         selected_display_id = display_id or ""
-        prior_present = selected_display_id in self._shape_overrides
-        prior_override = self._shape_overrides.get(selected_display_id)
+        identity = (self.current_scope_pointer, selected_display_id)
+        prior_present = identity in self._shape_overrides
+        prior_override = self._shape_overrides.get(identity)
         saved_shape = self._saved_shape_for_display(selected_display_id)
         if isinstance(value, str) and value in WORKFLOW_NODE_SHAPES:
             if value == saved_shape and not self._layout_reset_all_preview:
-                self._shape_overrides.pop(selected_display_id, None)
-                self._shape_preview_positions.pop(selected_display_id, None)
+                self._shape_overrides.pop(identity, None)
+                self._shape_preview_positions.pop(identity, None)
             else:
-                self._shape_overrides[selected_display_id] = value
-                self._shape_preview_positions[selected_display_id] = QPointF(item.pos())
+                self._shape_overrides[identity] = value
+                self._shape_preview_positions[identity] = QPointF(item.pos())
         else:
             if saved_shape is not None and not self._layout_reset_all_preview:
-                self._shape_overrides[selected_display_id] = None
-                self._shape_preview_positions[selected_display_id] = QPointF(item.pos())
+                self._shape_overrides[identity] = None
+                self._shape_preview_positions[identity] = QPointF(item.pos())
             else:
-                self._shape_overrides.pop(selected_display_id, None)
-                self._shape_preview_positions.pop(selected_display_id, None)
-        current_present = selected_display_id in self._shape_overrides
-        current_override = self._shape_overrides.get(selected_display_id)
+                self._shape_overrides.pop(identity, None)
+                self._shape_preview_positions.pop(identity, None)
+        current_present = identity in self._shape_overrides
+        current_override = self._shape_overrides.get(identity)
         if prior_present != current_present or prior_override != current_override:
             self._layout_preview_generation += 1
         self._rebuild(preserve_view=True)
@@ -3174,9 +3405,10 @@ class WorkflowDefinitionGraphWidget(QWidget):
         display_id = self._selected_display_id
         if display_id is None or self.has_unapplied_property_fragment:
             return
-        if display_id in self._shape_overrides:
-            self._shape_overrides.pop(display_id)
-            self._shape_preview_positions.pop(display_id, None)
+        identity = (self.current_scope_pointer, display_id)
+        if identity in self._shape_overrides:
+            self._shape_overrides.pop(identity)
+            self._shape_preview_positions.pop(identity, None)
             self._layout_preview_generation += 1
         self._rebuild(preserve_view=True)
         self._select_display_item(display_id)
@@ -3185,15 +3417,20 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if display_id is None or self.model is None:
             return None
         item = self._display_items.get(display_id)
-        if item is None or display_id not in {item.pointer, f"@loop:{item.pointer}:start"}:
+        if item is None:
             return None
-        try:
-            node = self.model.node(item.pointer)
-        except KeyError:
+        pointer = self._layout_node_pointer_for_display_id(display_id)
+        if pointer is None:
             return None
         if self._layout_reset_all_preview:
             return None
-        saved = self._saved_layout_nodes.get((node.scope_pointer, node.pointer))
+        try:
+            node = self.model.node(pointer)
+        except KeyError:
+            return None
+        saved = self._saved_layout_entry_for_display_id(
+            self.current_scope_pointer, display_id, node
+        )
         shape = saved.get("shape") if saved is not None else None
         return shape if isinstance(shape, str) and shape in WORKFLOW_NODE_SHAPES else None
 
@@ -3210,8 +3447,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
             and self._layout_node_pointer_for_display_id(display_id or "") is not None
         )
         blocker = QSignalBlocker(self.shape_preset_combo)
-        preview_present = (display_id or "") in self._shape_overrides
-        preview_override = self._shape_overrides.get(display_id or "")
+        identity = (self.current_scope_pointer, display_id or "")
+        preview_present = identity in self._shape_overrides
+        preview_override = self._shape_overrides.get(identity)
         shown_shape = (
             preview_override if preview_present else self._saved_shape_for_display(display_id)
         )

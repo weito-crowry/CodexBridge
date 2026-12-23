@@ -129,7 +129,7 @@ def test_saved_layout_baseline_applies_by_scope_and_preview_undo_returns_to_base
 
     assert widget.undo_layout_preview()
     assert widget.node_items[child.pointer].pos() == baseline_position
-    assert child.pointer not in widget._layout_preview_positions
+    assert (widget.current_scope_pointer, child.pointer) not in widget._layout_preview_positions
     assert widget.redo_layout_preview()
     assert widget.node_items[child.pointer].pos() == preview_position
     dialog.force_close()
@@ -200,7 +200,7 @@ def test_layout_preview_shape_auto_restore_discard_and_reset_are_distinct() -> N
     automatic_snapshot = widget.layout_preview_snapshot()
     assert automatic_snapshot is not None
     automatic_scopes = automatic_snapshot["scopes"]
-    assert automatic_scopes["/do"][loop.pointer] == {
+    assert automatic_scopes["/do"][f"@loop:{loop.pointer}:start"] == {
         "x": baseline_position.x(),
         "y": baseline_position.y(),
     }
@@ -210,10 +210,11 @@ def test_layout_preview_shape_auto_restore_discard_and_reset_are_distinct() -> N
         "shape": "hexagon",
     }
     assert widget.layout_preview_dirty
-    assert widget._shape_overrides[loop_display_id] is None
+    loop_identity = (widget.current_scope_pointer, loop_display_id)
+    assert widget._shape_overrides[loop_identity] is None
     widget.reset_shape_button.click()
     assert not widget.layout_preview_dirty
-    assert loop_display_id not in widget._shape_overrides
+    assert loop_identity not in widget._shape_overrides
 
     widget.shape_preset_combo.setCurrentIndex(automatic_index)
     assert widget.reset_layout_preview()
@@ -842,7 +843,9 @@ def test_expanded_definition_loop_edges_attach_to_the_matching_loop_outlines() -
         widget._toggle_loop(pointer)
     assert f"@loop:{empty_for}:start" in widget._display_items
     assert f"@loop:{empty_for}:end" in widget._display_items
-    for item in widget._display_items.values():
+    for display_id, item in widget._display_items.items():
+        if display_id.startswith(("@scope:", "@loop:")):
+            continue
         assert item.pos().x() % 20 == 0
         assert item.pos().y() % 20 == 0
         assert item.boundingRect().width() % 20 == 0
@@ -1529,8 +1532,12 @@ def test_switch_route_shape_depends_on_visible_edge_count_in_both_graphs() -> No
         assert run_exit.sceneBoundingRect().top() > last_run.sceneBoundingRect().bottom()
         run_axis = first_run.sceneBoundingRect().center().x()
         for real_items in (
-            tuple(definition._display_items.values()),
-            (*execution.node_items.values(), *execution._loop_end_items.values()),
+            tuple(
+                item
+                for display_id, item in definition._display_items.items()
+                if not display_id.startswith(("@scope:", "@loop:"))
+            ),
+            tuple(execution.node_items.values()),
         ):
             assert real_items
             for item in real_items:

@@ -1093,14 +1093,22 @@ def _layout_nodes_by_scope(graph: Mapping[str, Any]) -> dict[str, set[str]]:
     raw_nodes = graph.get("nodes")
     if not isinstance(raw_scopes, list) or not isinstance(raw_nodes, list):
         raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
-    result: dict[str, set[str]] = {}
+    scopes: dict[str, Mapping[str, Any]] = {}
     for scope in raw_scopes:
         if not isinstance(scope, Mapping):
             raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
         pointer = scope.get("scope_pointer")
-        if not isinstance(pointer, str) or not pointer or pointer in result:
+        if not isinstance(pointer, str) or not pointer or pointer in scopes:
             raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
-        result[pointer] = set()
+        if (
+            scope.get("entry_node") != f"@scope:{pointer}:entry"
+            or scope.get("exit_node") != f"@scope:{pointer}:exit"
+        ):
+            raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
+        scopes[pointer] = scope
+
+    direct_nodes: dict[str, set[str]] = {pointer: set() for pointer in scopes}
+    node_values: dict[str, Mapping[str, Any]] = {}
     for node in raw_nodes:
         if not isinstance(node, Mapping):
             raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
@@ -1110,11 +1118,73 @@ def _layout_nodes_by_scope(graph: Mapping[str, Any]) -> dict[str, set[str]]:
             not isinstance(pointer, str)
             or not pointer
             or not isinstance(scope_pointer, str)
-            or scope_pointer not in result
+            or scope_pointer not in scopes
+            or pointer in node_values
         ):
             raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
-        result[scope_pointer].add(pointer)
+        direct_nodes[scope_pointer].add(pointer)
+        node_values[pointer] = node
+
+    loop_children: dict[tuple[str, str], str] = {}
+    for pointer, scope in scopes.items():
+        parent_scope = scope.get("parent_scope")
+        owner_node = scope.get("owner_node")
+        if parent_scope is None and owner_node is None:
+            continue
+        if (
+            not isinstance(parent_scope, str)
+            or parent_scope not in scopes
+            or not isinstance(owner_node, str)
+            or owner_node not in direct_nodes[parent_scope]
+        ):
+            raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
+        owner = node_values[owner_node]
+        if _layout_loop_mode(owner):
+            key = (parent_scope, owner_node)
+            if key in loop_children:
+                raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
+            loop_children[key] = pointer
+
+    def add_loop_descendants(scope_pointer: str) -> set[str]:
+        visible = set(direct_nodes[scope_pointer])
+        for node_pointer in direct_nodes[scope_pointer]:
+            child_scope = loop_children.get((scope_pointer, node_pointer))
+            if child_scope is None:
+                continue
+            visible.update(
+                {
+                    f"@loop:{node_pointer}:start",
+                    f"@loop:{node_pointer}:end",
+                }
+            )
+            visible.update(add_loop_descendants(child_scope))
+        return visible
+
+    result: dict[str, set[str]] = {}
+    for scope_pointer, scope in scopes.items():
+        visible = add_loop_descendants(scope_pointer)
+        if direct_nodes[scope_pointer]:
+            visible.add(cast(str, scope["entry_node"]))
+            visible.add(cast(str, scope["exit_node"]))
+        result[scope_pointer] = visible
     return result
+
+
+def _layout_loop_mode(node: Mapping[str, Any]) -> bool:
+    if node.get("operation") == "for":
+        return True
+    attributes = node.get("attributes")
+    if not isinstance(attributes, Mapping):
+        return False
+    metadata = attributes.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return False
+    loop = metadata.get("codexbridge-loop")
+    return isinstance(loop, Mapping) and loop.get("mode") in {
+        "for",
+        "while",
+        "repeat-until",
+    }
 
 
 def _layout_revision_json(revision: DefinitionLayoutRevision) -> dict[str, Any]:

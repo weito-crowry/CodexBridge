@@ -456,6 +456,8 @@ def _canonicalize_layout(
                 raise DefinitionInvalid("workflow definition layout node is invalid")
             if not {"x", "y"} <= set(node_value):
                 raise DefinitionInvalid("workflow definition layout coordinates are invalid")
+            if node_pointer.startswith("@scope:") and "shape" in node_value:
+                raise DefinitionInvalid("workflow definition layout shape is invalid")
             x = _coordinate(node_value["x"])
             y = _coordinate(node_value["y"])
             normalized: dict[str, Any] = {"x": x, "y": y}
@@ -465,6 +467,11 @@ def _canonicalize_layout(
                     raise DefinitionInvalid("workflow definition layout shape is invalid")
                 normalized["shape"] = shape
             nodes[node_pointer] = normalized
+        for node_pointer in tuple(nodes):
+            if node_pointer.startswith("@loop:") and node_pointer.endswith(":start"):
+                legacy_pointer = node_pointer[len("@loop:") : -len(":start")]
+                if legacy_pointer in nodes:
+                    raise DefinitionInvalid("workflow definition layout has duplicate loop start")
         scopes[scope_pointer] = nodes
     return {"schema_version": 1, "scopes": scopes}
 

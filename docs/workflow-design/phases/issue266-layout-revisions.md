@@ -9,7 +9,7 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | Phase | 範囲 | 状態 |
 | --- | --- | --- |
 | L1 | 独立SQLite snapshot store、座標とshapeのv1 payload、CAS、履歴・exact read REST API | 実装済み |
-| L2 | 座標とshapeの保存・復元・reset | L2-A read/applyとL2-B save/discard/resetを実装 |
+| L2 | 座標とshapeの保存・復元・reset | L2-A read/apply、L2-B save/discard/resetに加え、scope/loop endpointと表示scope別配置を実装 |
 | L3 | 実行グラフとのlayout共有 | 後続 |
 | L4 | definition revision作成時の明確なnode対応だけを引き継ぐ処理。過去layoutは維持し、未対応nodeは自動配置へ委ねる | 後続 |
 | L5 | Workflow単位の`flow_direction`。座標とは独立し、座標移動では変更しない | 後続 |
@@ -17,7 +17,11 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | L7 | 表示名および属性ラベル等の表示専用metadata | 後続 |
 | L8 | 型別property UI | 後続 |
 
-L2-Aは保存済みdefinition revisionに結び付いたlayoutを読み取り、正確なlayout revisionと取得済み状態を定義グラフの表示baselineとして保持する。取得中にpreviewやnode-move gestureが変わった応答は適用せず、現在のpreviewを保つ。L2-BはGraph Editから全scope snapshotをCAS保存し、baselineへの変更破棄と空snapshotへの自動配置resetを提供する。競合または保存結果不明のときはpreviewを保持し、明示的にbaselineを再取得してから保存できる。layout previewの差分はdefinition YAMLのdirty状態と独立して扱う。以降のPhase順は承認済みロードマップを維持し、実装sliceを理由に並べ替えない。Issueおよび関連TaskHubコメントで追加された表示名、port、flow direction、property UIの要件はそれぞれのPhaseで接続する。L1のshapeは既存preset enumのみを扱い、仮想graph要素、edge、自由なportは保存しない。
+L2-Aは保存済みdefinition revisionに結び付いたlayoutを読み取り、正確なlayout revisionと取得済み状態を定義グラフの表示baselineとして保持する。取得中にpreviewやnode-move gestureが変わった応答は適用せず、現在のpreviewを保つ。L2-BはGraph Editから全scope snapshotをCAS保存し、baselineへの変更破棄と空snapshotへの自動配置resetを提供する。競合または保存結果不明のときはpreviewを保持し、明示的にbaselineを再取得してから保存できる。layout previewの差分はdefinition YAMLのdirty状態と独立して扱う。
+
+L2のendpoint拡張では、scope entry/exitとloop start/endを通常nodeと同じdrag、snap、selection、history、CAS保存経路で扱う。表示中scopeにあるvirtual endpointは`@scope:{scope_pointer}:entry`、`@scope:{scope_pointer}:exit`、loop表示点は`@loop:{loop_pointer}:start`、`@loop:{loop_pointer}:end`をlayout keyとして使う。scope markerは座標のみを保存する。loop表示点は通常のpreset shapeを保存できる。
+
+同じnode pointerが親scopeの展開loop内と子scopeの直接表示の両方に現れる場合、layoutは表示scope pointerで分離する。親展開viewで見えるloop descendantは親scope keyに保存し、子scopeを直接開いたviewは子scope keyに保存する。親側の移動は子側へ、子側の移動は親側へ引き継がない。初回自動配置のendpoint位置はnode移動時にpreviewへ固定し、保存後の再構築でnodeに追従して相対配置を変えない。以降のPhase順は承認済みロードマップを維持し、実装sliceを理由に並べ替えない。Issueおよび関連TaskHubコメントで追加された表示名、port、flow direction、property UIの要件はそれぞれのPhaseで接続する。
 
 ### L2-B Console操作
 
@@ -52,7 +56,7 @@ PUT bodyは必須fieldが`expected_layout_revision`と`layout`のみ。期待rev
 }
 ```
 
-`scopes`は完全snapshotで、PUTに含めない既存scope/node overrideは削除される。scope pointerとnode pointerは、指定definition revisionを既存のGUI非依存graph projectorで投影した実scope/nodeと照合する。entry/exit等の仮想nodeは受け付けない。node valueは`x`,`y`必須、`shape`任意で未知fieldを拒否する。座標はboolを除く有限int/float、絶対値10,000,000以下。shapeは既存presetの`rectangle`、`rounded_rectangle`、`diamond`、`ellipse`、`hexagon`、`loop_start`、`loop_end`。
+`scopes`は完全snapshotで、PUTに含めない既存scope/node overrideは削除される。各scope keyは表示scope pointerであり、value keyはそのviewで実際に表示可能なnode/endpoint identityと照合する。既存v1の実node pointer形式はそのnodeの所属scopeを直接表示するとき引き続き有効。親viewにはloop expansionで表示可能なdescendantだけを許可し、別scopeのentry/exitや実在しないloop endpoint、任意IDは拒否する。virtual scope entry/exitのvalueは`x`,`y`のみとする。loop start/endの個別display IDは独立した位置とshapeを持つ。既存の`{loop_pointer: {x,y,shape?}}`は所属scope表示におけるloop startのlegacy保存値として読み込み、明示的な`@loop:{loop_pointer}:start`と同じsnapshot内に重ねて保存することは拒否する。編集後のsnapshotは個別display IDを使う。node valueは`x`,`y`必須で未知fieldを拒否する。座標はboolを除く有限int/float、絶対値10,000,000以下。shapeは既存presetの`rectangle`、`rounded_rectangle`、`diamond`、`ellipse`、`hexagon`、`loop_start`、`loop_end`。
 
 - `400 invalid`: body、pointer、shape、座標、queryが不正。
 - `404 not_found`: definition/revision/layout revisionが存在しない。revision指定は正確なrepository getterを使い、latestへfallbackしない。
@@ -73,7 +77,7 @@ no-op PUTもBEGIN IMMEDIATE内でexpected revisionを確認し、内容一致時
 - revision 0は未保存の空layoutで、DB rowを持たない。保存revisionは1から増加し、同一内容はCAS後no-op。
 - layout writeは`BEGIN IMMEDIATE`で最新revisionを照合し、WAL/FULL同期を使う。state rootとdatabase pathのsymlink/junctionを拒否し、transaction失敗時はrollbackしてconnectionを閉じる。
 
-`definition_layouts.sqlite`以外のDB、definition hash/ETag/binding、YAML、contract、MCP、Console、実行画面、port、flow directionをこのPhaseで変更しない。APIのD6投影は既存のenable flagとexact D6 revision getter経路を使う。
+`definition_layouts.sqlite`のtable、`user_version=1`、snapshot envelopeは変更しない。schema v1の`scopes` key domainを、GUI非依存graph projectorで検証した表示scope/endpoint IDへ拡張する。旧scope/node pointer payloadは読込み可能で、既存layout rowsのmigrationは不要。definition hash/ETag/binding、YAML、contract、MCP、実行画面、port、flow directionはこのPhaseで変更しない。APIのD6投影は既存のenable flagとexact D6 revision getter経路を使う。
 
 ## L1検証対象
 
