@@ -179,7 +179,11 @@ def test_initial_graph_layout_is_grid_aligned_and_independent_of_grid_settings(
 
     def layout_signature(widget: QWidget) -> dict[str, tuple[float, float, float, float]]:
         if isinstance(widget, WorkflowDefinitionGraphWidget):
-            items = widget._display_items.values()
+            items = tuple(
+                item
+                for display_id, item in widget._display_items.items()
+                if not display_id.startswith(("@scope:", "@loop:"))
+            )
         else:
             assert isinstance(widget, WorkflowExecutionGraphWidget)
             items = widget.node_items.values()
@@ -281,16 +285,19 @@ def _move_layout_preview(
     _select_layout_group(widget, pointers)
     start_positions = widget._movable_selected_positions()
     before_states = widget._capture_layout_preview_states(start_positions)
-    assert set(before_states) == set(start_positions)
+    assert set(start_positions).issubset(before_states)
     widget._apply_layout_preview_delta(
         start_positions,
-        pointers[0],
+        (widget.current_scope_pointer, pointers[0]),
         delta,
         temporary_snap_disable=True,
     )
     widget._finish_layout_preview(before_states)
     return (
-        {pointer: QPointF(state.position) for pointer, state in before_states.items()},
+        {
+            pointer: QPointF(before_states[(widget.current_scope_pointer, pointer)].position)
+            for pointer in pointers
+        },
         {pointer: QPointF(widget.node_items[pointer].pos()) for pointer in pointers},
     )
 
@@ -1066,7 +1073,8 @@ def test_layout_history_groups_multiple_drag_moves_and_preserves_current_selecti
     assert route_after != route_before
     assert len(widget._layout_undo_stack) == 1
     assert not widget._layout_redo_stack
-    assert set(pointers).issubset(widget._layout_preview_positions)
+    scoped_pointers = {(widget.current_scope_pointer, pointer) for pointer in pointers}
+    assert scoped_pointers.issubset(widget._layout_preview_positions)
 
     _select_layout_group(widget, ("/do/2/beta",))
     selected = set(widget._selected_node_pointers)
@@ -1074,12 +1082,12 @@ def test_layout_history_groups_multiple_drag_moves_and_preserves_current_selecti
     assert {pointer: widget.node_items[pointer].pos() for pointer in pointers} == before
     assert tuple(edge.data(6)) == route_before
     assert widget._selected_node_pointers == selected
-    assert not set(pointers).intersection(widget._layout_preview_positions)
+    assert not scoped_pointers.intersection(widget._layout_preview_positions)
 
     assert widget.redo_layout_preview()
     assert {pointer: widget.node_items[pointer].pos() for pointer in pointers} == after
     assert tuple(edge.data(6)) == route_after
-    assert set(pointers).issubset(widget._layout_preview_positions)
+    assert scoped_pointers.issubset(widget._layout_preview_positions)
     widget.close()
 
 
@@ -1102,7 +1110,7 @@ def test_layout_history_discards_drag_that_returns_to_its_start_positions(tmp_pa
     _app().processEvents()
 
     assert item.pos() == before
-    assert pointer not in widget._layout_preview_positions
+    assert (widget.current_scope_pointer, pointer) not in widget._layout_preview_positions
     assert not widget._layout_undo_stack
     assert not widget._layout_redo_stack
     widget.close()
@@ -1126,7 +1134,9 @@ def test_layout_history_undoes_and_redoes_alignment_and_distribution(tmp_path) -
     assert {pointer: widget.node_items[pointer].pos() for pointer in aligned_pointers} == (
         before_alignment
     )
-    assert not set(aligned_pointers).intersection(widget._layout_preview_positions)
+    assert not {
+        (widget.current_scope_pointer, pointer) for pointer in aligned_pointers
+    }.intersection(widget._layout_preview_positions)
     assert widget.redo_layout_preview()
     assert {pointer: widget.node_items[pointer].pos() for pointer in aligned_pointers} == (
         after_alignment
@@ -1142,7 +1152,8 @@ def test_layout_history_undoes_and_redoes_alignment_and_distribution(tmp_path) -
         },
     )
     for pointer in distribution_pointers:
-        widget._layout_preview_positions[pointer] = QPointF(widget.node_items[pointer].pos())
+        identity = (widget.current_scope_pointer, pointer)
+        widget._layout_preview_positions[identity] = QPointF(widget.node_items[pointer].pos())
     _select_layout_group(widget, distribution_pointers)
     before_distribution = {
         pointer: QPointF(widget.node_items[pointer].pos()) for pointer in distribution_pointers
@@ -1157,7 +1168,10 @@ def test_layout_history_undoes_and_redoes_alignment_and_distribution(tmp_path) -
     assert {
         pointer: widget.node_items[pointer].pos() for pointer in distribution_pointers
     } == before_distribution
-    assert all(pointer in widget._layout_preview_positions for pointer in distribution_pointers)
+    assert all(
+        (widget.current_scope_pointer, pointer) in widget._layout_preview_positions
+        for pointer in distribution_pointers
+    )
     assert widget.redo_layout_preview()
     assert {
         pointer: widget.node_items[pointer].pos() for pointer in distribution_pointers
@@ -1207,8 +1221,12 @@ def test_layout_history_is_limited_to_the_latest_one_hundred_operations(tmp_path
     for _ in range(101):
         start_positions = widget._movable_selected_positions()
         before_states = widget._capture_layout_preview_states(start_positions)
+        identity = (widget.current_scope_pointer, pointer)
         target = {
-            pointer: QPointF(start_positions[pointer].x() + 20.0, start_positions[pointer].y())
+            identity: QPointF(
+                start_positions[identity].x() + 20.0,
+                start_positions[identity].y(),
+            )
         }
         assert widget._apply_layout_preview_positions(target)
         widget._finish_layout_preview(before_states)
@@ -1653,7 +1671,9 @@ def test_definition_layout_alignment_uses_group_scene_bounds_without_snap(
                 assert item.pos().x() == pytest.approx(before_positions[pointer].x())
             assert actual == pytest.approx(target)
         assert widget._selected_node_pointers == set(pointers)
-        assert set(widget._layout_preview_positions) == set(pointers)
+        assert {(widget.current_scope_pointer, pointer) for pointer in pointers}.issubset(
+            widget._layout_preview_positions
+        )
         assert widget.graph_view.snap_enabled
         assert widget.model is not None and widget.model.source_yaml == source
         assert "session-only preview" in widget.status_label.text()
@@ -1746,7 +1766,9 @@ def test_definition_layout_distribution_uses_node_sizes_and_keeps_endpoints_fixe
                     before_positions[pointer].x()
                 )
         assert widget._selected_node_pointers == set(pointers)
-        assert set(widget._layout_preview_positions) == set(pointers)
+        assert {(widget.current_scope_pointer, pointer) for pointer in pointers}.issubset(
+            widget._layout_preview_positions
+        )
         assert widget.graph_view.snap_enabled
         assert widget.model is not None and widget.model.source_yaml == source
     finally:
@@ -1912,7 +1934,7 @@ def test_definition_layout_distribution_disables_negative_gap_and_preserves_posi
         widget.close()
 
 
-def test_definition_layout_arrangement_ignores_loop_virtual_node_in_mixed_selection(
+def test_definition_layout_arrangement_accepts_loop_endpoint_in_mixed_selection(
     tmp_path,
 ) -> None:
     _app()
@@ -1947,9 +1969,12 @@ def test_definition_layout_arrangement_ignores_loop_virtual_node_in_mixed_select
         finish_item.setSelected(True)
         _app().processEvents()
         assert len(widget.graph_scene.selectedItems()) == 2
-        assert widget._movable_selected_positions() == {}
+        assert set(widget._movable_selected_positions()) == {
+            ("/do", "@loop:/do/0/repeat:start"),
+            ("/do", "/do/1/finish"),
+        }
         assert widget.layout_arrangement_button is not None
-        assert not widget.layout_arrangement_button.isEnabled()
+        assert widget.layout_arrangement_button.isEnabled()
     finally:
         widget.close()
 
@@ -1998,7 +2023,9 @@ def test_definition_alignment_preview_updates_switch_edges_and_preserves_session
             item.scene() is widget.graph_scene for item in (trunk, split, branch, arrow, label)
         )
         assert widget._selected_node_pointers == set(pointers)
-        assert set(widget._layout_preview_positions) == set(pointers)
+        assert {(widget.current_scope_pointer, pointer) for pointer in pointers}.issubset(
+            widget._layout_preview_positions
+        )
         assert widget.model is not None and widget.model.source_yaml == source
         assert "session-only preview" in widget.status_label.text()
 
@@ -2152,5 +2179,5 @@ def test_definition_read_only_dirty_edits_and_loop_boundaries_block_node_movemen
     assert widget.set_source(loop_source)
     widget.set_read_only(False)
     assert widget._movable_node_item("/do/0/repeat") is None
-    assert widget._movable_node_item("@scope:/do:exit") is None
+    assert widget._movable_node_item("@scope:/do:exit") is not None
     widget.close()

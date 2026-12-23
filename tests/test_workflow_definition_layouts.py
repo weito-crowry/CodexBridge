@@ -9,6 +9,7 @@ import httpx2 as httpx
 import pytest
 from starlette.applications import Starlette
 
+import codex_bridge.workflows.definition_api as definition_api
 import codex_bridge.workflows.definition_layouts as layout_module
 from codex_bridge.workflows.definition_api import create_workflow_definition_routes
 from codex_bridge.workflows.definition_layouts import WorkflowDefinitionLayoutStore
@@ -390,9 +391,18 @@ async def test_layout_http_is_authenticated_revision_pinned_and_separate_from_de
         node = graph.json()["graph"]["nodes"][0]
         scope = node["parent_scope"]
         pointer = node["node_id"]
+        displayed_scope = next(
+            item for item in graph.json()["graph"]["scopes"] if item["scope_pointer"] == scope
+        )
         replacement = {
             "schema_version": 1,
-            "scopes": {scope: {pointer: {"x": -25, "y": 30, "shape": "diamond"}}},
+            "scopes": {
+                scope: {
+                    pointer: {"x": -25, "y": 30, "shape": "diamond"},
+                    displayed_scope["entry_node"]: {"x": -100, "y": -60},
+                    displayed_scope["exit_node"]: {"x": 160, "y": 220},
+                }
+            },
         }
         created = await client.put(
             base + "/layout",
@@ -413,6 +423,17 @@ async def test_layout_http_is_authenticated_revision_pinned_and_separate_from_de
             headers=_auth(),
             json={"layout": replacement},
         )
+        arbitrary_endpoint = await client.put(
+            base + "/layout",
+            headers=_auth(),
+            json={
+                "expected_layout_revision": 1,
+                "layout": {
+                    "schema_version": 1,
+                    "scopes": {scope: {"@scope:/do/not-a-real-scope:entry": {"x": 0, "y": 0}}},
+                },
+            },
+        )
         too_many = await client.get(base + "/layouts?limit=101", headers=_auth())
 
     assert unauthorized.status_code in {401, 403}
@@ -428,11 +449,16 @@ async def test_layout_http_is_authenticated_revision_pinned_and_separate_from_de
         "y": 30.0,
         "shape": "diamond",
     }
+    assert created.json()["layout"]["scopes"][scope][displayed_scope["entry_node"]] == {
+        "x": -100.0,
+        "y": -60.0,
+    }
     assert explicit.json()["layout_revision"] == 1
     assert initial.json()["layout_revision"] == 0
     assert history.json()["layouts"][0]["layout_revision"] == 1
     assert stale.status_code == 409 and stale.json() == {"error": "layout_conflict"}
     assert invalid.status_code == 400
+    assert arbitrary_endpoint.status_code == 400
     assert too_many.status_code == 400
     current = repository.get(saved.definition_id, 1)
     assert current.etag == saved.etag
@@ -440,6 +466,248 @@ async def test_layout_http_is_authenticated_revision_pinned_and_separate_from_de
     assert current.canonical_sha256 == saved.canonical_sha256
     assert source_db.read_bytes() == definition_db_before
     assert (state_root / "definition_layouts.sqlite").is_file()
+
+
+def test_layout_api_scope_membership_is_view_scoped_and_loop_descendants_are_valid() -> None:
+    loop_pointer = "/do/0/loop"
+    child_scope_pointer = f"{loop_pointer}/do"
+    child_pointer = f"{child_scope_pointer}/0/child"
+    graph = {
+        "scopes": [
+            {
+                "scope_pointer": "/do",
+                "parent_scope": None,
+                "owner_node": None,
+                "child_task_ids": [loop_pointer, "/do/1/after"],
+                "entry_node": "@scope:/do:entry",
+                "exit_node": "@scope:/do:exit",
+            },
+            {
+                "scope_pointer": child_scope_pointer,
+                "parent_scope": "/do",
+                "owner_node": loop_pointer,
+                "child_task_ids": [child_pointer],
+                "entry_node": f"@scope:{child_scope_pointer}:entry",
+                "exit_node": f"@scope:{child_scope_pointer}:exit",
+            },
+        ],
+        "nodes": [
+            {
+                "node_id": loop_pointer,
+                "parent_scope": "/do",
+                "operation": "for",
+                "attributes": {},
+            },
+            {
+                "node_id": "/do/1/after",
+                "parent_scope": "/do",
+                "operation": "set",
+                "attributes": {},
+            },
+            {
+                "node_id": child_pointer,
+                "parent_scope": child_scope_pointer,
+                "operation": "set",
+                "attributes": {},
+            },
+        ],
+    }
+
+    valid_nodes = definition_api._layout_nodes_by_scope(graph)
+
+    assert valid_nodes["/do"] == {
+        loop_pointer,
+        "/do/1/after",
+        "@scope:/do:entry",
+        "@scope:/do:exit",
+        f"@loop:{loop_pointer}:start",
+        f"@loop:{loop_pointer}:end",
+        child_pointer,
+    }
+    assert valid_nodes[child_scope_pointer] == {
+        child_pointer,
+        f"@scope:{child_scope_pointer}:entry",
+        f"@scope:{child_scope_pointer}:exit",
+    }
+    assert f"@scope:{child_scope_pointer}:entry" not in valid_nodes["/do"]
+    valid_layout = {
+        "schema_version": 1,
+        "scopes": {
+            "/do": {
+                f"@loop:{loop_pointer}:start": {"x": 20, "y": 40, "shape": "loop_start"},
+                child_pointer: {"x": 60, "y": 80, "shape": "diamond"},
+            },
+            child_scope_pointer: {child_pointer: {"x": 500, "y": 260, "shape": "ellipse"}},
+        },
+    }
+    assert (
+        layout_module._canonicalize_layout(valid_layout, valid_nodes)["scopes"]["/do"][
+            child_pointer
+        ]["shape"]
+        == "diamond"
+    )
+    with pytest.raises(DefinitionInvalid):
+        layout_module._canonicalize_layout(
+            {
+                "schema_version": 1,
+                "scopes": {"/do": {f"@loop:{'/do/1/after'}:start": {"x": 0, "y": 0}}},
+            },
+            valid_nodes,
+        )
+    with pytest.raises(DefinitionInvalid):
+        layout_module._canonicalize_layout(
+            {
+                "schema_version": 1,
+                "scopes": {
+                    "/do": {
+                        loop_pointer: {"x": 0, "y": 0},
+                        f"@loop:{loop_pointer}:start": {"x": 20, "y": 0},
+                    }
+                },
+            },
+            valid_nodes,
+        )
+    with pytest.raises(DefinitionInvalid):
+        layout_module._canonicalize_layout(
+            {
+                "schema_version": 1,
+                "scopes": {"/do": {"@scope:/do:entry": {"x": 0, "y": 0, "shape": "ellipse"}}},
+            },
+            valid_nodes,
+        )
+    with pytest.raises(DefinitionInvalid):
+        layout_module._canonicalize_layout(
+            {
+                "schema_version": 1,
+                "scopes": {"/do": {f"@scope:{child_scope_pointer}:entry": {"x": 0, "y": 0}}},
+            },
+            valid_nodes,
+        )
+
+
+@pytest.mark.asyncio
+async def test_layout_http_saves_loop_endpoints_and_view_scoped_descendant_nodes(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "workflow-state"
+    repository = WorkflowDefinitionRepository(state_root)
+    source = (
+        _workflow_yaml()
+        .replace("fixed-codex-job", "layout-loop")
+        .replace(
+            "do:\n  - calculate:",
+            "\n".join(
+                (
+                    "do:",
+                    "  - loop:",
+                    '      for: {each: item, in: "${ .items }"}',
+                    "      do:",
+                    "        - child: {set: {value: 1}}",
+                    "  - calculate:",
+                )
+            ),
+        )
+    )
+    saved = repository.create(
+        mutation_request_id="layout-loop-endpoints",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+    )
+    base = f"/ui-api/control/workflow-definitions/{saved.definition_id}/revisions/1"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_routes(repository)), base_url="http://localhost"
+    ) as client:
+        graph_response = await client.get(
+            f"/ui-api/control/workflow-definitions/{saved.definition_id}/graph?revision=1",
+            headers=_auth(),
+        )
+        graph = graph_response.json()["graph"]
+        root_scope = next(scope for scope in graph["scopes"] if scope["scope_pointer"] == "/do")
+        child_scope = next(scope for scope in graph["scopes"] if scope["scope_pointer"] != "/do")
+        loop_pointer = child_scope["owner_node"]
+        child_pointer = child_scope["child_task_ids"][0]
+        call_pointer = next(
+            node["node_id"] for node in graph["nodes"] if node["operation"] == "call"
+        )
+        snapshot = {
+            "schema_version": 1,
+            "scopes": {
+                "/do": {
+                    root_scope["entry_node"]: {"x": -80, "y": -120},
+                    root_scope["exit_node"]: {"x": 420, "y": 520},
+                    f"@loop:{loop_pointer}:start": {
+                        "x": 100,
+                        "y": 40,
+                        "shape": "loop_start",
+                    },
+                    f"@loop:{loop_pointer}:end": {"x": 220, "y": 280, "shape": "loop_end"},
+                    child_pointer: {"x": 60, "y": 180, "shape": "diamond"},
+                },
+                child_scope["scope_pointer"]: {
+                    child_scope["entry_node"]: {"x": -20, "y": -60},
+                    child_scope["exit_node"]: {"x": 300, "y": 360},
+                    child_pointer: {"x": 500, "y": 260, "shape": "ellipse"},
+                },
+            },
+        }
+        created = await client.put(
+            base + "/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 0, "layout": snapshot},
+        )
+        legacy_snapshot = {
+            "schema_version": 1,
+            "scopes": {"/do": {loop_pointer: {"x": 140, "y": 80}}},
+        }
+        legacy_saved = await client.put(
+            base + "/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 1, "layout": legacy_snapshot},
+        )
+        legacy_readback = await client.get(base + "/layout", headers=_auth())
+        non_loop_endpoint = await client.put(
+            base + "/layout",
+            headers=_auth(),
+            json={
+                "expected_layout_revision": 2,
+                "layout": {
+                    "schema_version": 1,
+                    "scopes": {"/do": {f"@loop:{call_pointer}:start": {"x": 0, "y": 0}}},
+                },
+            },
+        )
+        child_scope_endpoint_in_parent = await client.put(
+            base + "/layout",
+            headers=_auth(),
+            json={
+                "expected_layout_revision": 2,
+                "layout": {
+                    "schema_version": 1,
+                    "scopes": {"/do": {child_scope["entry_node"]: {"x": 0, "y": 0}}},
+                },
+            },
+        )
+
+    assert graph_response.status_code == 200
+    assert created.status_code == 200
+    assert created.json()["layout"]["scopes"]["/do"][child_pointer] == {
+        "x": 60.0,
+        "y": 180.0,
+        "shape": "diamond",
+    }
+    assert created.json()["layout"]["scopes"][child_scope["scope_pointer"]][child_pointer] == {
+        "x": 500.0,
+        "y": 260.0,
+        "shape": "ellipse",
+    }
+    assert legacy_saved.status_code == 200
+    assert legacy_readback.json()["layout"]["scopes"]["/do"][loop_pointer] == {
+        "x": 140.0,
+        "y": 80.0,
+    }
+    assert non_loop_endpoint.status_code == 400
+    assert child_scope_endpoint_in_parent.status_code == 400
 
 
 @pytest.mark.asyncio
