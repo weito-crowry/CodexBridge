@@ -8,16 +8,16 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 
 | Phase | 範囲 | 状態 |
 | --- | --- | --- |
-| L1 | 独立SQLite snapshot store、座標とshapeのv1 payload、CAS、履歴・exact read REST API | **今回実装** |
-| L2 | 保存定義グラフへのexact layout read/apply。layoutなし・read failure時は既定自動配置を使い、編集・runを妨げない | 後続 |
-| L3 | Graph Edit操作からのsnapshot保存、CAS conflict後の再読込・再試行導線 | 後続 |
+| L1 | 独立SQLite snapshot store、座標とshapeのv1 payload、CAS、履歴・exact read REST API | 実装済み |
+| L2 | 座標とshapeの保存・復元・reset | L2-A read/applyは今回実装。L2-B save/resetは後続 |
+| L3 | 実行グラフとのlayout共有 | 後続 |
 | L4 | definition revision作成時の明確なnode対応だけを引き継ぐ処理。過去layoutは維持し、未対応nodeは自動配置へ委ねる | 後続 |
-| L5 | 表示名および属性ラベル等の表示専用metadata | 後続 |
+| L5 | Workflow単位の`flow_direction`。座標とは独立し、座標移動では変更しない | 後続 |
 | L6 | node-local custom portsとedge endpoint override | 後続 |
-| L7 | Workflow単位の`flow_direction`。座標とは独立し、座標移動では変更しない | 後続 |
-| L8 | 実行画面ではpinned definition revisionに対応するlayoutを表示し、定義/実行の共通表示面を統合受入。run開始時にlayout snapshotを固定する要件は含めない | 後続 |
+| L7 | 表示名および属性ラベル等の表示専用metadata | 後続 |
+| L8 | 型別property UI | 後続 |
 
-L2以降はこのsliceでは接続しない。Issueおよび関連TaskHubコメントで追加された表示名、port、flow direction、property UIの要件は、後続Phaseで個別に接続する。L1のshapeは既存preset enumのみを扱い、仮想graph要素、edge、自由なportは保存しない。
+L2-Aは保存済みdefinition revisionに結び付いたlayoutを読み取り、定義グラフの表示baselineとして復元する。既存のsession-only previewがある場合はpreviewを優先する。L2-BでGraph Editの保存・resetを接続する。以降のPhase順は承認済みロードマップを維持し、実装sliceを理由に並べ替えない。Issueおよび関連TaskHubコメントで追加された表示名、port、flow direction、property UIの要件はそれぞれのPhaseで接続する。L1のshapeは既存preset enumのみを扱い、仮想graph要素、edge、自由なportは保存しない。
 
 ## L1 HTTP契約
 

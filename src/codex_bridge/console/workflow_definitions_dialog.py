@@ -768,6 +768,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
         definition_id = state.current_definition_id
         if definition_id is None:
             return
+        self.graph_widget.clear_saved_layout_baseline()
         self._suppress_changes = True
         self.definition_id_label.setText(definition_id)
         self.latest_revision_label.setText(str(state.latest_revision))
@@ -972,6 +973,54 @@ class WorkflowDefinitionEditorWidget(QWidget):
 
     def set_request_status(self, text: str) -> None:
         self.set_status(text)
+
+    def capture_saved_layout_preview_generation(
+        self, definition_id: str, definition_revision: int
+    ) -> int | None:
+        if (
+            self._session.current_definition_id != definition_id
+            or self._session.selected_revision != definition_revision
+            or self._session.is_dirty
+            or self.graph_widget.has_unapplied_property_fragment
+            or self.graph_widget._terminal_message_dirty
+        ):
+            return None
+        source = self.yaml_editor.toPlainText()
+        model = self.graph_widget.model
+        if model is None or model.source_yaml != source or self.graph_widget._stale:
+            if not self.graph_widget.set_source(source):
+                return None
+        return self.graph_widget.layout_preview_generation
+
+    def apply_saved_layout(
+        self,
+        definition_id: str,
+        definition_revision: int,
+        layout: object,
+        *,
+        expected_preview_generation: int,
+    ) -> Literal["applied", "ignored", "invalid"]:
+        if (
+            self._session.current_definition_id != definition_id
+            or self._session.selected_revision != definition_revision
+            or self._session.is_dirty
+            or self.graph_widget.has_unapplied_property_fragment
+            or self.graph_widget._terminal_message_dirty
+            or self.graph_widget._stale
+            or self.graph_widget.graph_view.node_move_gesture_active
+            or self.graph_widget.layout_preview_generation != expected_preview_generation
+        ):
+            return "ignored"
+        if (
+            self.graph_widget.model is None
+            or self.graph_widget.model.source_yaml != self.yaml_editor.toPlainText()
+        ):
+            return "ignored"
+        return self.graph_widget.apply_saved_layout_baseline(
+            definition_id,
+            definition_revision,
+            layout,
+        )
 
     def _revision_changed(self, revision: int) -> None:
         if (
@@ -1321,6 +1370,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self._update_editor_state()
 
     def _clear_editor(self) -> None:
+        self.graph_widget.clear_saved_layout_baseline()
         self.yaml_editor.clear()
         self.job_count_spin.setValue(1)
         self.contract_checkbox.setChecked(False)

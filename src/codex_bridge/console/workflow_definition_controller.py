@@ -56,6 +56,7 @@ class _DefinitionRequest:
     etag: str | None = None
     mutation_id: str | None = None
     draft_generation: int | None = None
+    layout_preview_generation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,19 @@ class WorkflowDefinitionViewPort(Protocol):
     def clear_unapplied_graph_fragment(self) -> None: ...
 
     def render_revision(self, payload: Mapping[str, object]) -> None: ...
+
+    def capture_saved_layout_preview_generation(
+        self, definition_id: str, definition_revision: int
+    ) -> int | None: ...
+
+    def apply_saved_layout(
+        self,
+        definition_id: str,
+        definition_revision: int,
+        layout: object,
+        *,
+        expected_preview_generation: int,
+    ) -> Literal["applied", "ignored", "invalid"]: ...
 
     def render_validation_result(self, payload: object) -> None: ...
 
@@ -329,7 +343,7 @@ class WorkflowDefinitionController(QObject):
             return
         self._view_active = False
         request = self._inflight
-        if request is not None and request.kind in {"list", "detail", "validate"}:
+        if request is not None and request.kind in {"list", "detail", "validate", "layout"}:
             self._cancel_inflight(preserve_read_intent=True)
 
     def refresh(self) -> None:
@@ -364,9 +378,13 @@ class WorkflowDefinitionController(QObject):
             or not self._view_active
             or self._next_cursor is None
             or self._pending_mutation is not None
-            or self._inflight is not None
         ):
             return
+        if self._inflight is not None:
+            if self._inflight.kind == "layout":
+                self._cancel_inflight()
+            else:
+                return
         self._request_list(append=True, cursor=self._next_cursor)
 
     def set_project_filter(self, project_id: str | None, *, unassigned: bool = False) -> bool:
@@ -395,7 +413,12 @@ class WorkflowDefinitionController(QObject):
         self._view.set_definition_rows((), None, append=False)
         self._update_saved_run_availability()
         self.definition_cleared.emit()
-        if self._inflight is not None and self._inflight.kind in {"list", "detail", "validate"}:
+        if self._inflight is not None and self._inflight.kind in {
+            "list",
+            "detail",
+            "validate",
+            "layout",
+        }:
             self._cancel_inflight(preserve_read_intent=False)
         if self._session_alive and self._view_active and self._availability[0]:
             self._request_list(append=False, cursor=None)
@@ -458,7 +481,7 @@ class WorkflowDefinitionController(QObject):
             and self._session_alive
             and selection_matches_loaded_definition
             and self._saved_run_start_allowed()
-            and (self._inflight is None or self._inflight.kind in {"list", "validate"})
+            and (self._inflight is None or self._inflight.kind in {"list", "validate", "layout"})
         )
         busy = self._saved_run_start_active()
         self._session.set_saved_run_availability(bridge_ready=can_start, busy=busy)
@@ -592,7 +615,7 @@ class WorkflowDefinitionController(QObject):
             self._abandon_pending_revision_sync()
             return False
         if self._inflight is not None:
-            if self._inflight.kind in {"list", "detail", "validate"}:
+            if self._inflight.kind in {"list", "detail", "validate", "layout"}:
                 self._cancel_inflight(preserve_read_intent=False)
             else:
                 return False
@@ -626,6 +649,7 @@ class WorkflowDefinitionController(QObject):
         etag: str | None = None,
         mutation_id: str | None = None,
         append: bool = False,
+        layout_preview_generation: int | None = None,
     ) -> None:
         if self._saved_run_start_active():
             return
@@ -637,11 +661,10 @@ class WorkflowDefinitionController(QObject):
             self._view.set_status(tr("Bridge unavailable"))
             return
         if self._inflight is not None:
-            if kind in {"detail", "validate"} and self._inflight.kind in {
-                "list",
-                "detail",
-                "validate",
-            }:
+            if self._inflight.kind == "layout" or (
+                kind in {"detail", "validate"}
+                and self._inflight.kind in {"list", "detail", "validate"}
+            ):
                 self._cancel_inflight()
             else:
                 self._view.set_status(tr("A saved definition request is already in progress"))
@@ -667,14 +690,16 @@ class WorkflowDefinitionController(QObject):
             payload=copy.deepcopy(payload) if payload is not None else None,
             etag=etag,
             mutation_id=mutation_id,
+            layout_preview_generation=layout_preview_generation,
         )
         self._inflight = request
         if kind in {"create", "update"}:
             self._session.set_mutation_state("in_flight")
             self._view.set_mutation_state(in_flight=True)
-        self._view.set_status(
-            tr("Loading saved definitions…") if kind == "list" else tr("Loading saved revision…")
-        )
+        if kind == "list":
+            self._view.set_status(tr("Loading saved definitions…"))
+        elif kind != "layout":
+            self._view.set_status(tr("Loading saved revision…"))
         accepted = send(key, token)
         if not accepted and self._inflight == request:
             self._inflight = None
@@ -685,6 +710,8 @@ class WorkflowDefinitionController(QObject):
                 self._session.set_definition_busy(False)
                 self._view.set_definition_busy(False)
                 self._set_detail_response_failure("invalid_request", request)
+            elif kind == "layout":
+                self._view.set_status(tr("Saved layout unavailable; current layout is unchanged"))
             else:
                 self._view.set_status(workflow_definition_error_message("invalid_request"))
 
@@ -864,7 +891,7 @@ class WorkflowDefinitionController(QObject):
             self._view.set_status(tr("Bridge unavailable"))
             return
         if self._inflight is not None:
-            if self._inflight.kind in {"list", "validate"}:
+            if self._inflight.kind in {"list", "validate", "layout"}:
                 self._cancel_inflight()
             else:
                 self._view.set_status(tr("A saved definition request is already in progress"))
@@ -892,7 +919,7 @@ class WorkflowDefinitionController(QObject):
             run_dialog.set_failure("invalid_request")
             return
         if self._inflight is not None:
-            if self._inflight.kind in {"list", "validate"}:
+            if self._inflight.kind in {"list", "validate", "layout"}:
                 self._cancel_inflight()
             else:
                 run_dialog.set_failure("invalid_request")
@@ -948,7 +975,7 @@ class WorkflowDefinitionController(QObject):
                 run_dialog.set_failure("bridge_not_ready")
             return
         if self._inflight is not None:
-            if self._inflight.kind in {"list", "validate"}:
+            if self._inflight.kind in {"list", "validate", "layout"}:
                 self._cancel_inflight()
             else:
                 run_dialog.set_unknown(
@@ -1020,7 +1047,7 @@ class WorkflowDefinitionController(QObject):
         ):
             return
         if self._inflight is not None:
-            if self._inflight.kind in {"list", "detail", "validate"}:
+            if self._inflight.kind in {"list", "detail", "validate", "layout"}:
                 self._cancel_inflight()
             else:
                 return
@@ -1163,6 +1190,8 @@ class WorkflowDefinitionController(QObject):
                 self._view.set_definition_busy(False)
             self._apply_detail_response(request, payload)
             self._update_saved_run_availability()
+        elif request.kind == "layout":
+            self._apply_layout_response(request, payload)
         elif request.kind == "validate":
             self._session.apply_validation_response(payload, fingerprint=request.fingerprint or "")
             self._view.render_validation_result(payload)
@@ -1285,6 +1314,65 @@ class WorkflowDefinitionController(QObject):
         self._view.set_status(
             tr("Definition saved") if saved_after_mutation else tr("Saved revision loaded")
         )
+        if not self._session.is_dirty:
+            self._request_layout(request.definition_id, selected)
+
+    def _request_layout(self, definition_id: str, revision: int) -> None:
+        if (
+            type(revision) is not int
+            or revision < 1
+            or self._session.is_dirty
+            or self._session.current_definition_id != definition_id
+            or self._session.selected_revision != revision
+        ):
+            return
+        preview_generation = self._view.capture_saved_layout_preview_generation(
+            definition_id, revision
+        )
+        if type(preview_generation) is not int:
+            return
+        self._send_request(
+            "layout",
+            definition_id=definition_id,
+            revision=revision,
+            draft_generation=self._session.draft_generation,
+            layout_preview_generation=preview_generation,
+            send=lambda key, token: self._client.get_control_workflow_definition_layout(
+                definition_id,
+                revision,
+                token,
+                key=key,
+            ),
+        )
+
+    def _apply_layout_response(self, request: _DefinitionRequest, payload: object) -> None:
+        if not isinstance(payload, Mapping):
+            self._view.set_status(tr("Saved layout unavailable; current layout is unchanged"))
+            return
+        raw_layout_revision = payload.get("layout_revision")
+        if (
+            request.definition_id is None
+            or request.revision is None
+            or request.layout_preview_generation is None
+            or payload.get("definition_id") != request.definition_id
+            or type(payload.get("definition_revision")) is not int
+            or payload.get("definition_revision") != request.revision
+            or type(raw_layout_revision) is not int
+            or raw_layout_revision < 0
+            or type(payload.get("schema_version")) is not int
+            or payload.get("schema_version") != 1
+            or not isinstance(payload.get("layout"), Mapping)
+        ):
+            self._view.set_status(tr("Saved layout unavailable; current layout is unchanged"))
+            return
+        result = self._view.apply_saved_layout(
+            request.definition_id,
+            request.revision,
+            payload["layout"],
+            expected_preview_generation=request.layout_preview_generation,
+        )
+        if result == "invalid":
+            self._view.set_status(tr("Saved layout unavailable; current layout is unchanged"))
 
     def _set_detail_response_failure(
         self, code: str, request: _DefinitionRequest | None = None
@@ -1470,6 +1558,9 @@ class WorkflowDefinitionController(QObject):
                     self._view.set_definition_busy(False)
                     self._set_detail_response_failure(code, request)
                 self._update_saved_run_availability()
+            elif request.kind == "layout":
+                self._view.set_status(tr("Saved layout unavailable; current layout is unchanged"))
+                self._update_saved_run_availability()
             else:
                 self._view.set_status(workflow_definition_error_message(code))
 
@@ -1488,7 +1579,7 @@ class WorkflowDefinitionController(QObject):
             or request.epoch != self._epoch
         ):
             return False
-        if request.kind in {"detail", "validate"}:
+        if request.kind in {"detail", "validate", "layout"}:
             if request.selection_generation != self._selection_generation:
                 return False
             if request.kind == "detail":
@@ -1501,6 +1592,14 @@ class WorkflowDefinitionController(QObject):
                         and request.definition_id == self._session.current_definition_id
                     )
                 return request.draft_generation == self._session.draft_generation
+            if request.kind == "layout":
+                return (
+                    request.definition_id == self._selected_definition_id
+                    and request.definition_id == self._session.current_definition_id
+                    and request.revision == self._session.selected_revision
+                    and request.draft_generation == self._session.draft_generation
+                    and not self._session.is_dirty
+                )
             return True
         if request.kind == "saved_start":
             return (
