@@ -11,6 +11,7 @@ import pytest
 
 from codex_bridge.workflows import service as workflow_service_module
 from codex_bridge.workflows.definitions import WorkflowDefinitionRepository
+from codex_bridge.workflows.execution_layout_pins import WorkflowExecutionLayoutPinStore
 from codex_bridge.workflows.service import (
     WorkflowRequestConflict,
     WorkflowRequestError,
@@ -62,6 +63,16 @@ async def test_saved_execution_commits_source_mapping_and_replays_fixed_revision
 
     assert (replayed.workflow_id, replayed.run_id) == (accepted.workflow_id, accepted.run_id)
     assert len(manager.start_calls) == 1
+    pin_store = WorkflowExecutionLayoutPinStore(manager.state_root)
+    pin_identity = {
+        "execution_id": accepted.run_id,
+        "workflow_id": accepted.workflow_id,
+        "definition_id": saved.definition_id,
+        "definition_revision": saved.revision,
+    }
+    pin = pin_store.get(**pin_identity)
+    assert pin is not None
+    assert pin.layout_revision == 0
     with sqlite3.connect(state_root := manager.state_root / "requests.sqlite") as connection:
         request = connection.execute(
             "SELECT run_id FROM workflow_requests WHERE client_request_id = ?",
@@ -83,6 +94,9 @@ async def test_saved_execution_commits_source_mapping_and_replays_fixed_revision
     replayed_after_restart = await restarted.start_saved_workflow(**arguments)
     assert replayed_after_restart.run_id == accepted.run_id
     assert restarted_manager.start_calls == []
+    pin_after_restart = pin_store.get(**pin_identity)
+    assert pin_after_restart is not None
+    assert pin_after_restart.layout_revision == 0
 
 
 @pytest.mark.asyncio

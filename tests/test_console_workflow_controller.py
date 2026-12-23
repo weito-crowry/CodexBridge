@@ -8,6 +8,7 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QPointF, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
+from codex_bridge.console.i18n import tr
 from codex_bridge.console.workflow_controller import WorkflowRunSummary
 from codex_bridge.console.workflow_management_v1_adapter import (
     WorkflowManagementV1Adapter as WorkflowManagementController,
@@ -99,6 +100,25 @@ class FakeWorkflowClient:
         self, definition_id: str, revision: int, token: str, *, key: str
     ) -> bool:
         self.calls.append(("definition_layout", key, token, (definition_id, revision)))
+        return True
+
+    def get_control_workflow_definition_layout_revision(
+        self,
+        definition_id: str,
+        revision: int,
+        layout_revision: int,
+        token: str,
+        *,
+        key: str,
+    ) -> bool:
+        self.calls.append(
+            (
+                "definition_layout_revision",
+                key,
+                token,
+                (definition_id, revision, layout_revision),
+            )
+        )
         return True
 
     def validate_control_workflow_definition(
@@ -756,6 +776,110 @@ def test_workflow_controller_loads_pinned_layout_once_and_ignores_late_scope_res
     assert refreshed_layout[0] == "definition_layout"
     assert refreshed_layout[3] == ("00000000-0000-4000-8000-000000000012", 4)
     assert len([call for call in client.calls if call[0] == "definition_layout"]) > 2
+    controller.shutdown()
+
+
+def test_workflow_controller_uses_each_execution_exact_layout_pin(
+    managed_controller: ControllerFactory,
+) -> None:
+    _window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-one"))
+    client.succeed(client.calls[-1], 200, _detail("workflow-one"))
+    controller.dialog.result_tabs.setCurrentIndex(1)
+    snapshot = _schema2_graph_snapshot()
+    scopes = snapshot["execution_scopes"]
+    assert isinstance(scopes, list)
+    scopes[0]["layout_pin"] = {"state": "pinned", "layout_revision": 0}
+    scopes[1]["layout_pin"] = {"state": "pinned", "layout_revision": 5}
+    client.succeed(client.calls[-1], 200, snapshot)
+    root_events = _last_workflow_call(client, "task_events")
+    client.succeed(root_events, 200, _schema2_empty_events())
+
+    root_layout = _last_workflow_call(client, "definition_layout_revision")
+    assert root_layout[3] == ("00000000-0000-4000-8000-000000000011", 2, 0)
+    assert not [call for call in client.calls if call[0] == "definition_layout"]
+    client.succeed(
+        root_layout,
+        200,
+        {
+            "definition_id": "00000000-0000-4000-8000-000000000011",
+            "definition_revision": 2,
+            "layout_revision": 0,
+            "schema_version": 1,
+            "layout": {"schema_version": 1, "scopes": {}},
+        },
+    )
+
+    child_item = controller.dialog.graph_v2_widget.scope_tree.topLevelItem(0).child(0).child(0)
+    controller.dialog.graph_v2_widget.scope_tree.setCurrentItem(child_item)
+    child_graph_call = _last_workflow_call(client, "child_graph")
+    client.succeed(
+        child_graph_call,
+        200,
+        {
+            "definition_id": "00000000-0000-4000-8000-000000000012",
+            "revision": 4,
+            "graph": {
+                "schema_version": 1,
+                "nodes": [
+                    {
+                        "node_id": "/do/0/child-work",
+                        "operation": "call",
+                        "order": 0,
+                        "parent_scope": "/do",
+                    }
+                ],
+                "edges": [],
+            },
+        },
+    )
+
+    child_layout = _last_workflow_call(client, "definition_layout_revision")
+    assert child_layout[3] == ("00000000-0000-4000-8000-000000000012", 4, 5)
+    assert child_layout[1] != root_layout[1]
+    client.succeed(
+        child_layout,
+        200,
+        {
+            "definition_id": "00000000-0000-4000-8000-000000000012",
+            "definition_revision": 4,
+            "layout_revision": 5,
+            "schema_version": 1,
+            "layout": {
+                "schema_version": 1,
+                "scopes": {"/do": {"/do/0/child-work": {"x": -500, "y": 250}}},
+            },
+        },
+    )
+    child_node = controller.dialog.graph_v2_widget.graph_widget.node_items["/do/0/child-work"]
+    assert child_node.pos().x() == -500.0
+    assert child_node.pos().y() == 250.0
+    controller.shutdown()
+
+
+def test_workflow_controller_does_not_latest_fallback_for_unavailable_execution_pin(
+    managed_controller: ControllerFactory,
+) -> None:
+    _window, client, controller = managed_controller()
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-one"))
+    client.succeed(client.calls[-1], 200, _detail("workflow-one"))
+    controller.dialog.result_tabs.setCurrentIndex(1)
+    snapshot = _schema2_graph_snapshot()
+    scopes = snapshot["execution_scopes"]
+    assert isinstance(scopes, list)
+    scopes[0]["layout_pin"] = {"state": "unavailable"}
+    client.succeed(client.calls[-1], 200, snapshot)
+    root_events = _last_workflow_call(client, "task_events")
+    client.succeed(root_events, 200, _schema2_empty_events())
+
+    assert not [
+        call
+        for call in client.calls
+        if call[0] in {"definition_layout", "definition_layout_revision"}
+    ]
+    assert controller.dialog.graph_v2_widget.graph_widget.graph_status_label.text() == tr(
+        "Layout revision was unavailable when this execution started; automatic layout is shown."
+    )
     controller.shutdown()
 
 

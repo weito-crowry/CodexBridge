@@ -23,9 +23,14 @@ from codex_bridge.workflows.d6_execution_projection import (
     project_d6_events_v2,
     project_d6_tasks_v2,
 )
+from codex_bridge.workflows.definition_layouts import WorkflowDefinitionLayoutStore
+from codex_bridge.workflows.execution_layout_pins import WorkflowExecutionLayoutPinStore
 from codex_bridge.workflows.monitoring import build_workflow_status
 from codex_bridge.workflows.service import WorkflowSnapshot
-from codex_bridge.workflows.task_projection import _attach_snapshot_version
+from codex_bridge.workflows.task_projection import (
+    _attach_execution_layout_pins,
+    _attach_snapshot_version,
+)
 
 
 def _identity() -> D6ExecutionIdentityV1:
@@ -164,6 +169,77 @@ def _evidence(*, barrier: int | None = None) -> D6ExecutionEvidenceV1:
         coverage_reason="node_lifecycle_not_projected",
         node_observations=journal,
     )
+
+
+def test_v2_projection_keeps_zero_and_child_layout_pins_separate_from_legacy_missing(
+    tmp_path,
+) -> None:
+    definition_id = "00000000-0000-4000-8000-000000000211"
+    state_root = tmp_path / "state"
+    pin_store = WorkflowExecutionLayoutPinStore(state_root)
+    assert (
+        pin_store.pin_latest(
+            execution_id="run-root",
+            workflow_id="workflow-root",
+            definition_id=definition_id,
+            definition_revision=3,
+        ).layout_revision
+        == 0
+    )
+    layout_store = WorkflowDefinitionLayoutStore(state_root)
+    layout_store.save(
+        definition_id,
+        3,
+        expected_layout_revision=0,
+        layout={
+            "schema_version": 1,
+            "scopes": {"/do": {"/do/0/work": {"x": 20, "y": 40}}},
+        },
+        valid_nodes_by_scope={"/do": {"/do/0/work"}},
+    )
+    assert (
+        pin_store.pin_latest(
+            execution_id="child-run",
+            workflow_id="workflow-child",
+            definition_id=definition_id,
+            definition_revision=3,
+        ).layout_revision
+        == 1
+    )
+    projected = {
+        "execution_scopes": [
+            {
+                "execution_id": "run-root",
+                "workflow_id": "workflow-root",
+                "definition_id": definition_id,
+                "definition_revision": 3,
+            },
+            {
+                "execution_id": "child-run",
+                "workflow_id": "workflow-child",
+                "definition_id": definition_id,
+                "definition_revision": 3,
+            },
+            {
+                "execution_id": "legacy-run",
+                "workflow_id": "workflow-legacy",
+                "definition_id": definition_id,
+                "definition_revision": 3,
+            },
+        ]
+    }
+
+    result = _attach_execution_layout_pins(projected, state_root)
+
+    assert result["execution_scopes"][0]["layout_pin"] == {
+        "state": "pinned",
+        "layout_revision": 0,
+    }
+    assert result["execution_scopes"][1]["layout_pin"] == {
+        "state": "pinned",
+        "layout_revision": 1,
+    }
+    assert "layout_pin" not in result["execution_scopes"][2]
 
 
 def test_d6_tasks_v2_projects_occurrences_without_claiming_authoritative_node_state() -> None:

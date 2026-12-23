@@ -20,6 +20,7 @@ from .d6_execution_evidence import (
     D6ExecutionIdentityV1,
     D6NodeExecutionIdentityV1,
 )
+from .execution_layout_pins import WorkflowExecutionLayoutPinStore
 from .graph import project_workflow_graph
 from .service import (
     _MAX_RUN_FILE_BYTES,
@@ -274,6 +275,7 @@ def project_workflow_tasks(
                 evidence=strict_v2_evidence,
                 diagnostics=diagnostics,
             )
+            projected = _attach_execution_layout_pins(projected, state_root)
             return _attach_snapshot_version(projected, snapshot, None, ())
         static_projection = _project_strict_static_tasks(
             base,
@@ -307,6 +309,7 @@ def project_workflow_tasks(
                 evidence=evidence,
                 diagnostics=diagnostics,
             )
+            projected = _attach_execution_layout_pins(projected, state_root)
             return _attach_snapshot_version(projected, snapshot, None, ())
         return static_projection
 
@@ -2304,3 +2307,41 @@ def _d6_evidence_matches_source(evidence: Any, row: _RequestRow, manifest: Any) 
         and identity.definition_id == manifest.definition_id
         and identity.definition_revision == manifest.definition_revision
     )
+
+
+def _attach_execution_layout_pins(projected: dict[str, Any], state_root: Path) -> dict[str, Any]:
+    scopes = projected.get("execution_scopes")
+    if not isinstance(scopes, list):
+        return projected
+    store = WorkflowExecutionLayoutPinStore(state_root)
+    for scope in scopes:
+        if not isinstance(scope, dict):
+            continue
+        execution_id = scope.get("execution_id")
+        workflow_id = scope.get("workflow_id")
+        definition_id = scope.get("definition_id")
+        definition_revision = scope.get("definition_revision")
+        if (
+            not isinstance(execution_id, str)
+            or not isinstance(workflow_id, str)
+            or not isinstance(definition_id, str)
+            or type(definition_revision) is not int
+        ):
+            continue
+        try:
+            pin = store.get(
+                execution_id=execution_id,
+                workflow_id=workflow_id,
+                definition_id=definition_id,
+                definition_revision=definition_revision,
+            )
+        except Exception:
+            scope["layout_pin"] = {"state": "unavailable"}
+            continue
+        if pin is None:
+            continue
+        value: dict[str, object] = {"state": pin.state}
+        if pin.state == "pinned" and pin.layout_revision is not None:
+            value["layout_revision"] = pin.layout_revision
+        scope["layout_pin"] = value
+    return projected

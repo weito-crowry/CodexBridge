@@ -45,6 +45,7 @@ from .d6_variable_runtime import (
     configure_d6_variable_durable_hooks,
     open_d6_root_variable_runtime,
 )
+from .execution_layout_pins import WorkflowExecutionLayoutPinStore
 from .interpreter import (
     D6AgentActionHandler,
     D6ChildCallHandler,
@@ -989,6 +990,15 @@ def _execute_d6_native_root_body(
         if DBOS.workflow_id != manifest.workflow_id:
             raise D6NativeExecutionError()
         root = Path(root_directory).resolve(strict=True)
+        try:
+            WorkflowExecutionLayoutPinStore(root.parent).pin_latest(
+                execution_id=manifest.run_id,
+                workflow_id=manifest.workflow_id,
+                definition_id=manifest.definition_id,
+                definition_revision=manifest.definition_revision,
+            )
+        except Exception:
+            pass
         _check_workflow_parent(root, manifest.workflow_id, None)
         ledger = _ledger(snapshot)
         revision = snapshot.revision(manifest.definition_id, manifest.definition_revision)
@@ -1171,6 +1181,15 @@ def execute_d6_native_child_workflow(
             if parent_record.binding != parent:
                 raise D6NativeExecutionError()
         root = Path(root_directory).resolve(strict=True)
+        try:
+            WorkflowExecutionLayoutPinStore(root.parent).pin_latest(
+                execution_id=binding.child_execution_id,
+                workflow_id=binding.child_workflow_id,
+                definition_id=binding.child_definition_id,
+                definition_revision=binding.child_definition_revision,
+            )
+        except Exception:
+            pass
         _check_workflow_parent(root, workflow_id, binding.parent_workflow_id)
         revision = snapshot.revision(binding.child_definition_id, binding.child_definition_revision)
         contract = revision.contract

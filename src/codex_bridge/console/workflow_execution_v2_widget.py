@@ -34,6 +34,8 @@ from .workflow_execution_projection import (
     ExecutionEvent,
     ExecutionEventPage,
     ExecutionIdentity,
+    ExecutionLayoutPin,
+    ExecutionLayoutRequestIdentity,
     ExecutionScope,
     NodeOccurrence,
     WorkflowDiagnostic,
@@ -154,9 +156,9 @@ class WorkflowExecutionV2Widget(QWidget):
         )
         self._child_graph_pending: tuple[str, int] | None = None
         self._current_graph_identity: tuple[str, int] | None = None
-        self._execution_layouts: OrderedDict[tuple[str, int], WorkflowLayoutSnapshot] = (
-            OrderedDict()
-        )
+        self._execution_layouts: OrderedDict[
+            ExecutionLayoutRequestIdentity, WorkflowLayoutSnapshot
+        ] = OrderedDict()
 
         root = QVBoxLayout(self)
         metadata = QHBoxLayout()
@@ -642,7 +644,7 @@ class WorkflowExecutionV2Widget(QWidget):
         )
 
     @property
-    def layout_request_identity(self) -> tuple[str, int, str] | None:
+    def layout_request_identity(self) -> ExecutionLayoutRequestIdentity | None:
         snapshot = self._snapshot
         if snapshot is None:
             return None
@@ -653,10 +655,13 @@ class WorkflowExecutionV2Widget(QWidget):
                 and type(snapshot.root_definition_revision) is int
                 and snapshot.root_definition_revision >= 1
             ):
-                return (
+                root_scope = next((item for item in snapshot.scopes if item.kind == "root"), None)
+                pin = None if root_scope is None else root_scope.layout_pin
+                return _layout_request_identity(
                     snapshot.root_definition_id,
                     snapshot.root_definition_revision,
                     snapshot.run_id,
+                    pin,
                 )
             return None
         identity = scope.identity
@@ -669,49 +674,71 @@ class WorkflowExecutionV2Widget(QWidget):
                 and type(snapshot.root_definition_revision) is int
                 and snapshot.root_definition_revision >= 1
             ):
-                return (identity.definition_id, identity.definition_revision, identity.execution_id)
+                return _layout_request_identity(
+                    identity.definition_id,
+                    identity.definition_revision,
+                    identity.execution_id,
+                    scope.layout_pin,
+                )
             return None
-        key = (identity.definition_id, identity.definition_revision)
-        if self._child_graphs.get(key) is None:
+        graph_key = (identity.definition_id, identity.definition_revision)
+        if self._child_graphs.get(graph_key) is None:
             return None
-        return (identity.definition_id, identity.definition_revision, identity.execution_id)
+        return _layout_request_identity(
+            identity.definition_id,
+            identity.definition_revision,
+            identity.execution_id,
+            scope.layout_pin,
+        )
 
     def set_execution_layout(
         self,
-        definition_id: str,
-        revision: int,
+        identity: ExecutionLayoutRequestIdentity,
         layout_revision: int,
         payload: object,
     ) -> bool:
         if (
-            not isinstance(definition_id, str)
-            or not definition_id
-            or type(revision) is not int
-            or revision < 1
+            not isinstance(identity, ExecutionLayoutRequestIdentity)
             or type(layout_revision) is not int
             or layout_revision < 0
+            or (identity.source == "pinned" and layout_revision != identity.layout_revision)
         ):
             return False
         layout = parse_workflow_layout_snapshot(payload)
         if layout is None:
             return False
-        key = (definition_id, revision)
-        self._execution_layouts[key] = layout
-        self._execution_layouts.move_to_end(key)
+        self._execution_layouts[identity] = layout
+        self._execution_layouts.move_to_end(identity)
         while len(self._execution_layouts) > _MAX_CACHED_LAYOUTS:
             self._execution_layouts.popitem(last=False)
-        if self._current_graph_identity == key:
-            self.graph_widget.set_layout_baseline(key, layout)
-            self.graph_widget.set_layout_status(None)
+        graph_key = (identity.definition_id, identity.definition_revision)
+        if self._current_graph_identity == graph_key and self.layout_request_identity == identity:
+            self.graph_widget.set_layout_baseline(graph_key, layout)
+            self.graph_widget.set_layout_status(
+                _legacy_layout_pin_status() if identity.source == "legacy_latest" else None
+            )
         return True
 
-    def set_execution_layout_unavailable(self, definition_id: str, revision: int) -> None:
-        key = (definition_id, revision)
-        if self._current_graph_identity != key or key in self._execution_layouts:
+    def set_execution_layout_unavailable(self, identity: ExecutionLayoutRequestIdentity) -> None:
+        graph_key = (identity.definition_id, identity.definition_revision)
+        if (
+            self._current_graph_identity != graph_key
+            or self.layout_request_identity != identity
+            or identity in self._execution_layouts
+        ):
             return
-        self.graph_widget.set_layout_status(
-            tr("Saved layout could not be loaded; automatic layout is shown.")
-        )
+        status = {
+            "pinned": tr("Pinned layout revision could not be loaded; automatic layout is shown."),
+            "legacy_latest": tr(
+                "The latest layout could not be loaded for this older execution; "
+                "automatic layout is shown."
+            ),
+            "unavailable": tr(
+                "Layout revision was unavailable when this execution started; "
+                "automatic layout is shown."
+            ),
+        }[identity.source]
+        self.graph_widget.set_layout_status(status)
 
     def has_child_graph(self, definition_id: str, revision: int) -> bool:
         key = (definition_id, revision)
@@ -1171,12 +1198,19 @@ class WorkflowExecutionV2Widget(QWidget):
             version_data = repr((graph_version, self._graph_version(saved_graph))).encode("utf-8")
             graph_version = "sha256:" + hashlib.sha256(version_data).hexdigest()
         adapter["snapshot_version"] = graph_version
+        layout_request_identity = self.layout_request_identity
         layout = (
-            self._execution_layouts.get(layout_identity_key)
-            if layout_identity_key is not None
+            self._execution_layouts.get(layout_request_identity)
+            if layout_identity_key is not None and layout_request_identity is not None
             else None
         )
         self.graph_widget.set_layout_baseline(layout_identity_key, layout)
+        self.graph_widget.set_layout_status(
+            _legacy_layout_pin_status()
+            if layout_request_identity is not None
+            and layout_request_identity.source == "legacy_latest"
+            else None
+        )
         if not self.graph_widget.set_snapshot(self._workflow_id, adapter):
             self.set_error(tr("The pinned static graph could not be displayed."))
             return
@@ -1649,3 +1683,39 @@ def _event_text(event: ExecutionEvent) -> str:
     if len(encoded) <= _EVENT_TEXT_BYTES:
         return text
     return encoded[: _EVENT_TEXT_BYTES - 3].decode("utf-8", errors="ignore") + "…"
+
+
+def _layout_request_identity(
+    definition_id: str,
+    definition_revision: int,
+    execution_id: str,
+    pin: ExecutionLayoutPin | None,
+) -> ExecutionLayoutRequestIdentity:
+    if pin is None:
+        return ExecutionLayoutRequestIdentity(
+            definition_id,
+            definition_revision,
+            execution_id,
+            "legacy_latest",
+        )
+    if pin.state == "pinned" and type(pin.layout_revision) is int:
+        return ExecutionLayoutRequestIdentity(
+            definition_id,
+            definition_revision,
+            execution_id,
+            "pinned",
+            pin.layout_revision,
+        )
+    return ExecutionLayoutRequestIdentity(
+        definition_id,
+        definition_revision,
+        execution_id,
+        "unavailable",
+    )
+
+
+def _legacy_layout_pin_status() -> str:
+    return tr(
+        "This older execution has no saved layout revision; the latest layout may be shown, "
+        "not the historical layout."
+    )

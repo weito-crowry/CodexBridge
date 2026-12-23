@@ -219,6 +219,21 @@ class ExecutionIdentity:
 
 
 @dataclass(frozen=True, slots=True)
+class ExecutionLayoutPin:
+    state: Literal["pinned", "unavailable"]
+    layout_revision: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionLayoutRequestIdentity:
+    definition_id: str
+    definition_revision: int
+    execution_id: str
+    source: Literal["pinned", "legacy_latest", "unavailable"]
+    layout_revision: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ParentLink:
     execution_id: str
     workflow_id: str
@@ -258,6 +273,7 @@ class ExecutionScope:
     receipt_created_at: str | None
     parent: ParentLink | None
     native_status: str | None = None
+    layout_pin: ExecutionLayoutPin | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -892,6 +908,7 @@ def _execution_scopes(
         state = raw.get("state")
         if identity is None or not isinstance(kind, str) or kind not in {"root", "child"}:
             return None
+        layout_pin = _execution_layout_pin(raw)
         if identity.execution_id in seen:
             return None
         seen.add(identity.execution_id)
@@ -940,9 +957,31 @@ def _execution_scopes(
                 receipt_at,
                 cast(ParentLink | None, parent),
                 native_status,
+                layout_pin,
             )
         )
     return tuple(result)
+
+
+def _execution_layout_pin(raw: Mapping[str, Any]) -> ExecutionLayoutPin | None:
+    if "layout_pin" not in raw:
+        return None
+    value = raw.get("layout_pin")
+    if (
+        isinstance(value, Mapping)
+        and value.get("state") == "pinned"
+        and set(value) == {"state", "layout_revision"}
+        and type(value.get("layout_revision")) is int
+        and 0 <= cast(int, value.get("layout_revision")) <= MAX_INT
+    ):
+        return ExecutionLayoutPin("pinned", cast(int, value.get("layout_revision")))
+    if (
+        isinstance(value, Mapping)
+        and value.get("state") == "unavailable"
+        and set(value) == {"state"}
+    ):
+        return ExecutionLayoutPin("unavailable")
+    return ExecutionLayoutPin("unavailable")
 
 
 def _execution_attempts(
