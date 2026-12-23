@@ -2382,9 +2382,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
             exit_item.setPos(last_bounds.center().x() - 8.0, last_bounds.bottom() + 34.0)
             self.graph_scene.addItem(exit_item)
             visible[exit_id] = exit_item
-            for title, marker in ((tr("Entry"), entry), (tr("Exit"), exit_item)):
+            for marker_id, title, marker in (
+                (entry_id, tr("Entry"), entry),
+                (exit_id, tr("Exit"), exit_item),
+            ):
                 label = self.graph_scene.addText(title)
                 self._scene_text_items.append(label)
+                label.setData(0, f"{marker_id}:label")
                 label.setPos(marker.x() + 20.0, marker.y() + 1.0)
                 label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
@@ -2777,6 +2781,51 @@ class WorkflowDefinitionGraphWidget(QWidget):
             index: item for item in self._edge_items if isinstance((index := item.data(7)), int)
         }
         node_map = {node.pointer: node for node in model.nodes}
+        scope = next(
+            (item for item in model.scopes if item.pointer == self.current_scope_pointer), None
+        )
+        if scope is not None:
+            first_outer = next(
+                (
+                    self._node_items[pointer]
+                    for pointer in scope.node_pointers
+                    if pointer in self._node_items
+                ),
+                None,
+            )
+            last_outer = next(
+                (
+                    self._node_items[pointer]
+                    for pointer in reversed(scope.node_pointers)
+                    if pointer in self._node_items
+                ),
+                None,
+            )
+            for suffix, node_item, vertical_offset in (
+                ("entry", first_outer, -48.0),
+                ("exit", last_outer, 34.0),
+            ):
+                marker_id = f"@scope:{scope.pointer}:{suffix}"
+                marker = visible.get(marker_id)
+                if marker is None or node_item is None:
+                    continue
+                node_bounds = node_item.sceneBoundingRect()
+                marker.setPos(
+                    node_bounds.center().x() - 8.0,
+                    node_bounds.top() + vertical_offset
+                    if suffix == "entry"
+                    else node_bounds.bottom() + vertical_offset,
+                )
+                label = next(
+                    (
+                        item
+                        for item in self._scene_text_items
+                        if item.data(0) == f"{marker_id}:label"
+                    ),
+                    None,
+                )
+                if label is not None:
+                    label.setPos(marker.x() + 20.0, marker.y() + 1.0)
         switch_edges: dict[str, list[tuple[int, WorkflowGraphEdge]]] = {}
         for edge_index, edge in enumerate(model.edges):
             source_node = node_map.get(edge.source)

@@ -563,6 +563,26 @@ def test_direct_child_scope_layout_save_keeps_dragged_position_through_reload(
     item = widget.node_items[child_pointer]
     before = QPointF(item.pos())
     view = widget.graph_view
+    entry_id = f"@scope:{child_scope}:entry"
+    exit_id = f"@scope:{child_scope}:exit"
+
+    def boundary_geometry() -> dict[str, QPointF]:
+        entry_item = widget._visible_items.get(entry_id)
+        exit_item = widget._visible_items.get(exit_id)
+        assert entry_item is not None
+        assert exit_item is not None
+        node_center = widget.node_items[child_pointer].sceneBoundingRect().center()
+        entry_center = entry_item.sceneBoundingRect().center()
+        exit_center = exit_item.sceneBoundingRect().center()
+        return {
+            "node": node_center,
+            "entry": entry_center,
+            "exit": exit_center,
+            "entry_relative": entry_center - node_center,
+            "exit_relative": exit_center - node_center,
+        }
+
+    geometry_before_drag = boundary_geometry()
     view.centerOn(item.sceneBoundingRect().center())
     app.processEvents()
     start = view.mapFromScene(item.sceneBoundingRect().center())
@@ -584,6 +604,13 @@ def test_direct_child_scope_layout_save_keeps_dragged_position_through_reload(
     assert moved != before
     assert widget.layout_preview_dirty
     assert widget.current_scope_pointer == child_scope
+    geometry_after_drag = boundary_geometry()
+    assert geometry_after_drag["entry_relative"] == geometry_before_drag["entry_relative"] and (
+        geometry_after_drag["exit_relative"] == geometry_before_drag["exit_relative"]
+    ), (
+        "scope entry/exit scene geometry changed relative to the child node during drag: "
+        f"before={geometry_before_drag}, after={geometry_after_drag}"
+    )
     moved_view_center = view.mapFromScene(
         widget.node_items[child_pointer].sceneBoundingRect().center()
     )
@@ -611,6 +638,15 @@ def test_direct_child_scope_layout_save_keeps_dragged_position_through_reload(
         view.mapFromScene(widget.node_items[child_pointer].sceneBoundingRect().center())
         == moved_view_center
     )
+    geometry_after_save = boundary_geometry()
+    assert geometry_after_save == geometry_after_drag
+
+    widget.refresh()
+    app.processEvents()
+    assert widget.current_scope_pointer == child_scope
+    assert widget.node_items[child_pointer].pos() == moved
+    geometry_after_graph_update = boundary_geometry()
+    assert geometry_after_graph_update == geometry_after_save
 
     widget.scope_up_button.click()
     app.processEvents()
@@ -623,6 +659,8 @@ def test_direct_child_scope_layout_save_keeps_dragged_position_through_reload(
     app.processEvents()
     assert widget.current_scope_pointer == child_scope
     assert widget.node_items[child_pointer].pos() == moved
+    geometry_after_scope_switch = boundary_geometry()
+    assert geometry_after_scope_switch == geometry_after_graph_update
 
     adapter.controller._select_definition(other_id)
     other_detail_call = client.calls[-1]
@@ -658,6 +696,8 @@ def test_direct_child_scope_layout_save_keeps_dragged_position_through_reload(
     app.processEvents()
     assert widget.current_scope_pointer == child_scope
     assert widget.node_items[child_pointer].pos() == moved
+    geometry_after_definition_reload = boundary_geometry()
+    assert geometry_after_definition_reload == geometry_after_graph_update
 
 
 def test_layout_conflict_requires_explicit_refresh_and_preserves_preview(
