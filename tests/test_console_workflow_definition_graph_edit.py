@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 from codex_bridge.console.i18n import initialize_language, language, tr
 from codex_bridge.console.workflow_definition_graph_model import (
     WorkflowDefinitionGraph,
+    WorkflowGraphNode,
     parse_workflow_definition_graph,
 )
 from codex_bridge.console.workflow_definition_graph_widget import WorkflowDefinitionGraphWidget
@@ -64,6 +65,59 @@ def _load_editable_graph(source: str) -> WorkflowDefinitionsDialog:
     dialog.draft_tabs.setCurrentWidget(dialog.graph_widget)
     _app().processEvents()
     return dialog
+
+
+def _sample_while_source(max_iterations: int = 3) -> str:
+    return "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: Sample-While, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - initialize-iteration: {set: {value: 0}}",
+            "  - while-loop:",
+            "      metadata:",
+            "        codexbridge-loop:",
+            "          version: 1",
+            "          mode: while",
+            '          condition: "${ $cbvars.workflow.iteration < 4 }"',
+            f"          max_iterations: {max_iterations}",
+            "      do:",
+            "        - increment-iteration: {set: {value: 1}}",
+            "  - result: {set: {value: 1}}",
+            "",
+        )
+    )
+
+
+def _simple_graph_source(tasks: list[str]) -> str:
+    lines = [
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}",
+        "evaluate: {language: jq, mode: strict}",
+        "do:",
+    ]
+    lines.extend(f"  - {task}" for task in tasks)
+    return "\n".join(lines) + "\n"
+
+
+def _apply_graph_property(
+    dialog: WorkflowDefinitionsDialog,
+    *,
+    node_pointer: str,
+    property_path: tuple[str | int, ...],
+    fragment: str,
+) -> None:
+    widget = dialog.graph_widget
+    assert widget.select_node(node_pointer)
+    property_item = next(
+        widget.property_list.item(index)
+        for index in range(widget.property_list.count())
+        if widget.property_list.item(index).data(Qt.ItemDataRole.UserRole) == property_path
+    )
+    widget.property_list.setCurrentItem(property_item)
+    widget.property_editor.setPlainText(fragment)
+    assert widget.has_unapplied_property_fragment
+    widget.apply_button.click()
+    QApplication.processEvents()
 
 
 def test_saved_layout_baseline_applies_by_scope_and_preview_undo_returns_to_baseline() -> None:
@@ -132,6 +186,264 @@ def test_saved_layout_baseline_applies_by_scope_and_preview_undo_returns_to_base
     assert (widget.current_scope_pointer, child.pointer) not in widget._layout_preview_positions
     assert widget.redo_layout_preview()
     assert widget.node_items[child.pointer].pos() == preview_position
+    dialog.force_close()
+
+
+def test_property_draft_reprojection_preserves_parent_child_and_endpoint_layout() -> None:
+    _app()
+    dialog = _load_editable_graph(_sample_while_source())
+    widget = dialog.graph_widget
+    model = widget.model
+    assert model is not None and model.error is None
+    loop = next(node for node in model.nodes if node.name == "while-loop")
+    child = next(node for node in model.nodes if node.name == "increment-iteration")
+    child_scope = loop.child_scope
+    assert child_scope is not None and child.scope_pointer == child_scope
+    loop_start = f"@loop:{loop.pointer}:start"
+    loop_end = f"@loop:{loop.pointer}:end"
+    root_child_position = QPointF(460, 300)
+    direct_child_position = QPointF(-340, 560)
+    baseline = {
+        "schema_version": 1,
+        "scopes": {
+            "/do": {
+                "@scope:/do:entry": {"x": -260, "y": -120},
+                "@scope:/do:exit": {"x": 760, "y": 920},
+                loop_start: {"x": 240, "y": 80, "shape": "diamond"},
+                loop_end: {"x": 360, "y": 740, "shape": "hexagon"},
+                child.pointer: {
+                    "x": root_child_position.x(),
+                    "y": root_child_position.y(),
+                    "shape": "ellipse",
+                },
+            },
+            child_scope: {
+                f"@scope:{child_scope}:entry": {"x": -520, "y": 40},
+                f"@scope:{child_scope}:exit": {"x": -100, "y": 760},
+                child.pointer: {
+                    "x": direct_child_position.x(),
+                    "y": direct_child_position.y(),
+                    "shape": "rounded_rectangle",
+                },
+            },
+        },
+    }
+    definition_id = dialog.current_definition_id
+    assert definition_id is not None
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 5, baseline) == "applied"
+    widget._expanded_loop_pointers.add(loop.pointer)
+    widget._rebuild(preserve_view=True)
+    assert widget._display_items[loop_start].pos() == QPointF(240, 80)
+    assert widget._display_items[loop_end].pos() == QPointF(360, 740)
+    assert widget._display_items[child.pointer].pos() == root_child_position
+    saved_snapshot = widget._saved_layout_snapshot()
+
+    _apply_graph_property(
+        dialog,
+        node_pointer=loop.pointer,
+        property_path=("metadata", "codexbridge-loop", "max_iterations"),
+        fragment="4",
+    )
+
+    assert "max_iterations: 4" in dialog.yaml_editor.toPlainText()
+    assert dialog.is_dirty
+    assert widget.saved_layout_loaded and widget.saved_layout_revision == 5
+    assert widget._draft_layout_projection_active
+    assert not widget.layout_source_eligible
+    assert widget.layout_preview_snapshot() == saved_snapshot
+    assert widget._display_items[loop_start].pos() == QPointF(240, 80)
+    assert widget._display_items[loop_start]._shape == "diamond"
+    assert widget._display_items[loop_end].pos() == QPointF(360, 740)
+    assert widget._display_items[loop_end]._shape == "hexagon"
+    assert widget._display_items[child.pointer].pos() == root_child_position
+    assert widget._display_items[child.pointer]._shape == "ellipse"
+
+    widget.current_scope_pointer = child_scope
+    widget._rebuild(preserve_view=True)
+    assert widget._display_items[child.pointer].pos() == direct_child_position
+    assert widget._display_items[child.pointer]._shape == "rounded_rectangle"
+    assert widget._display_items[f"@scope:{child_scope}:entry"].pos() == QPointF(-520, 40)
+    assert widget._display_items[f"@scope:{child_scope}:exit"].pos() == QPointF(-100, 760)
+    assert widget._draft_layout_entries[("/do", child.pointer)]["x"] == root_child_position.x()
+    assert (
+        widget._draft_layout_entries[(child_scope, child.pointer)]["x"] == direct_child_position.x()
+    )
+
+    new_baseline = {
+        "schema_version": 1,
+        "scopes": {
+            "/do": {loop_start: {"x": 900, "y": 180}},
+            child_scope: {child.pointer: {"x": -900, "y": 280}},
+        },
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 2, 1, new_baseline) == "applied"
+    assert not widget._draft_layout_projection_active
+    assert widget.saved_layout_revision == 1
+    widget.current_scope_pointer = "/do"
+    widget._rebuild(preserve_view=True)
+    assert widget._display_items[loop_start].pos() == QPointF(900, 180)
+    widget.current_scope_pointer = child_scope
+    widget._rebuild(preserve_view=True)
+    assert widget._display_items[child.pointer].pos() == QPointF(-900, 280)
+    dialog.force_close()
+
+
+def test_yaml_draft_reprojection_keeps_semantic_layout_and_excludes_changed_items() -> None:
+    _app()
+    source = _simple_graph_source(
+        [
+            "alpha: {set: {value: 1}}",
+            "beta: {set: {value: 2}}",
+            "rename-me: {set: {value: 3}}",
+            "type-change: {set: {value: 4}}",
+            "ambiguous: {set: {value: 5}}",
+            "removed: {set: {value: 6}}",
+        ]
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    model = widget.model
+    assert model is not None and model.error is None
+    definition_id = dialog.current_definition_id
+    assert definition_id is not None
+    baseline_positions = {
+        node.name: QPointF(-7000 - index * 300, 7100 + index * 250)
+        for index, node in enumerate(model.nodes)
+    }
+    baseline = {
+        "schema_version": 1,
+        "scopes": {
+            "/do": {
+                node.pointer: {
+                    "x": baseline_positions[node.name].x(),
+                    "y": baseline_positions[node.name].y(),
+                    "shape": "ellipse",
+                }
+                for node in model.nodes
+            }
+        },
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 4, baseline) == "applied"
+
+    changed_source = _simple_graph_source(
+        [
+            "beta: {set: {value: 22}}",
+            "rename-me-new: {set: {value: 3}}",
+            "type-change: {call: {workflow: other}}",
+            "ambiguous: {set: {value: 51}}",
+            "ambiguous: {set: {value: 52}}",
+            "added: {set: {value: 7}}",
+            "alpha: {set: {value: 1}}",
+        ]
+    )
+    dialog.yaml_editor.setPlainText(changed_source)
+    dialog._graph_refresh_timer.stop()
+    dialog._refresh_graph_if_visible()
+
+    changed_model = widget.model
+    assert changed_model is not None and changed_model.error is None
+    nodes_by_name: dict[str, list[WorkflowGraphNode]] = {}
+    for node in changed_model.nodes:
+        nodes_by_name.setdefault(node.name, []).append(node)
+    beta = nodes_by_name["beta"][0]
+    assert widget._display_items[beta.pointer].pos() == baseline_positions["beta"]
+    assert widget._display_items[beta.pointer]._shape == "ellipse"
+    assert (
+        widget._display_items[nodes_by_name["alpha"][0].pointer].pos()
+        == baseline_positions["alpha"]
+    )
+    for changed_name in ("rename-me-new", "type-change", "added"):
+        changed_position = widget._display_items[nodes_by_name[changed_name][0].pointer].pos()
+        assert all(changed_position != prior for prior in baseline_positions.values())
+    assert len(nodes_by_name["ambiguous"]) == 2
+    assert all(
+        all(
+            widget._display_items[node.pointer].pos() != prior
+            for prior in baseline_positions.values()
+        )
+        for node in nodes_by_name["ambiguous"]
+    )
+    assert all(node.name != "removed" for node in changed_model.nodes)
+    assert widget.saved_layout_loaded and widget.saved_layout_revision == 4
+    assert widget._draft_layout_projection_active
+    assert not widget.layout_source_eligible
+    assert widget.layout_preview_snapshot() == widget._saved_layout_snapshot()
+    dialog.force_close()
+
+
+def test_existing_layout_preview_survives_draft_reprojection_and_can_be_discarded() -> None:
+    _app()
+    source = _simple_graph_source(["first: {set: {value: 1}}"])
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    pointer = "/do/0/first"
+    definition_id = dialog.current_definition_id
+    assert definition_id is not None
+    baseline = {
+        "schema_version": 1,
+        "scopes": {"/do": {pointer: {"x": 180, "y": 260, "shape": "diamond"}}},
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 3, baseline) == "applied"
+    widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
+    assert widget.select_node(pointer)
+    before = widget._capture_layout_preview_states({pointer: QPointF(180, 260)})
+    preview_position = QPointF(520, 640)
+    assert widget._apply_layout_preview_positions({pointer: preview_position})
+    widget._finish_layout_preview(before)
+
+    changed_source = source.replace("value: 1", "value: 2")
+    dialog.yaml_editor.setPlainText(changed_source)
+    dialog._graph_refresh_timer.stop()
+    dialog._refresh_graph_if_visible()
+    assert widget._display_items[pointer].pos() == preview_position
+    assert widget.layout_preview_dirty
+    assert widget._draft_layout_preview_dirty
+    assert widget.saved_layout_revision == 3
+
+    assert dialog.discard_layout_preview()
+    assert widget._display_items[pointer].pos() == QPointF(180, 260)
+    assert not widget.layout_preview_dirty
+    assert not widget._draft_layout_preview_dirty
+    assert widget.saved_layout_loaded and widget.saved_layout_revision == 3
+
+    dialog.discard_draft()
+    dialog._refresh_graph_if_visible()
+    assert widget.model is not None and widget.model.source_yaml == source
+    assert not widget._draft_layout_projection_active
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 3, baseline) == "applied"
+    assert widget._display_items[pointer].pos() == QPointF(180, 260)
+    dialog.force_close()
+
+
+def test_invalid_yaml_intermediate_keeps_layout_for_next_valid_draft() -> None:
+    _app()
+    source = _simple_graph_source(["first: {set: {value: 1}}"])
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    pointer = "/do/0/first"
+    definition_id = dialog.current_definition_id
+    assert definition_id is not None
+    baseline = {
+        "schema_version": 1,
+        "scopes": {"/do": {pointer: {"x": 340, "y": -220, "shape": "ellipse"}}},
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 2, baseline) == "applied"
+
+    dialog.yaml_editor.setPlainText("document: {name: graph}\ndo: [\n")
+    dialog._graph_refresh_timer.stop()
+    dialog._refresh_graph_if_visible()
+    assert widget.model is not None and widget.model.error is not None
+    assert widget.saved_layout_loaded and widget.saved_layout_revision == 2
+
+    corrected_source = source.replace("value: 1", "value: 2")
+    dialog.yaml_editor.setPlainText(corrected_source)
+    dialog._graph_refresh_timer.stop()
+    dialog._refresh_graph_if_visible()
+    assert widget.model is not None and widget.model.error is None
+    assert widget._display_items[pointer].pos() == QPointF(340, -220)
+    assert widget._display_items[pointer]._shape == "ellipse"
+    assert widget.saved_layout_loaded and widget.saved_layout_revision == 2
     dialog.force_close()
 
 

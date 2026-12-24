@@ -777,6 +777,19 @@ class WorkflowDefinitionEditorWidget(QWidget):
     def layout_refresh_required(self) -> bool:
         return self.graph_widget._layout_refresh_required
 
+    def _current_layout_source_identity(self) -> tuple[str, int] | None:
+        definition_id = self._session.current_definition_id
+        revision = self._session.selected_revision
+        if (
+            self._draft_kind == "loaded"
+            and isinstance(definition_id, str)
+            and definition_id
+            and type(revision) is int
+            and revision > 0
+        ):
+            return definition_id, revision
+        return None
+
     @property
     def layout_preview_generation(self) -> int:
         return self.graph_widget.layout_preview_generation
@@ -1017,6 +1030,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self.render_discarded_draft()
 
     def render_discarded_draft(self) -> None:
+        self.graph_widget.clear_draft_layout_projection()
         self.graph_widget.clear_unapplied_property_fragment()
         self.graph_widget.discard_layout_preview()
         if self._session.draft_kind == "none":
@@ -1142,7 +1156,10 @@ class WorkflowDefinitionEditorWidget(QWidget):
         source = self.yaml_editor.toPlainText()
         model = self.graph_widget.model
         if model is None or model.source_yaml != source or self.graph_widget._stale:
-            if not self.graph_widget.set_source(source):
+            if not self.graph_widget.set_source(
+                source,
+                layout_source_identity=self._current_layout_source_identity(),
+            ):
                 return None
         return self.graph_widget.layout_preview_generation
 
@@ -1241,7 +1258,10 @@ class WorkflowDefinitionEditorWidget(QWidget):
         source = self.yaml_editor.toPlainText()
         model = self.graph_widget.model
         if model is None or model.source_yaml != source:
-            self.graph_widget.set_source(source)
+            self.graph_widget.set_source(
+                source,
+                layout_source_identity=self._current_layout_source_identity(),
+            )
         self.graph_widget.set_read_only(
             self._draft_kind == "none"
             or self._selected_revision_read_only
@@ -1484,7 +1504,10 @@ class WorkflowDefinitionEditorWidget(QWidget):
             self.graph_widget.status_label.setText(tr("Graph edit could not be applied exactly"))
             return False
         self._graph_refresh_timer.stop()
-        if not self.graph_widget.set_source(candidate):
+        if not self.graph_widget.set_source(
+            candidate,
+            layout_source_identity=self._current_layout_source_identity(),
+        ):
             self.graph_widget.mark_source_stale()
             return False
         updated_model = self.graph_widget.model

@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..workflows.definition_layout_carry_forward import carry_forward_definition_layout
 from .i18n import tr
 from .workflow_definition_graph_edit import (
     build_task_fragment,
@@ -115,6 +116,7 @@ LayoutArrangement = Literal[
     "distribute_vertical",
 ]
 LayoutItemIdentity = tuple[str, str]
+LayoutSourceIdentity = tuple[str, int]
 _LAYOUT_PREVIEW_HISTORY_LIMIT = 100
 
 
@@ -148,6 +150,31 @@ def _layout_display_items_by_scope(
             visible.add(f"@scope:{scope_pointer}:exit")
         result[scope_pointer] = visible
     return result
+
+
+def _layout_identity_graph(model: WorkflowDefinitionGraph) -> dict[str, object]:
+    nodes: list[dict[str, object]] = []
+    for node in model.nodes:
+        projected: dict[str, object] = {
+            "node_id": node.pointer,
+            "task_name": node.name,
+            "operation": node.operation,
+            "parent_scope": node.scope_pointer,
+        }
+        if node.loop_mode is not None:
+            projected["attributes"] = {"metadata": {"codexbridge-loop": {"mode": node.loop_mode}}}
+        nodes.append(projected)
+    return {
+        "nodes": nodes,
+        "scopes": [
+            {
+                "scope_pointer": scope.pointer,
+                "parent_scope": scope.parent_pointer,
+                "owner_node": scope.owner_node,
+            }
+            for scope in model.scopes
+        ],
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -547,6 +574,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._switch_trunk_items: dict[str, QGraphicsPathItem] = {}
         self._switch_split_items: dict[str, QGraphicsEllipseItem] = {}
         self._layout_preview_positions: dict[LayoutItemIdentity, QPointF] = {}
+        self._draft_layout_entries: dict[LayoutItemIdentity, dict[str, object]] = {}
+        self._draft_layout_baseline_entries: dict[LayoutItemIdentity, dict[str, object]] = {}
+        self._draft_layout_projection_active = False
+        self._draft_layout_preview_dirty = False
+        self._layout_source_identity: LayoutSourceIdentity | None = None
+        self._layout_source_model: WorkflowDefinitionGraph | None = None
         self._saved_layout_nodes: dict[tuple[str, str], dict[str, object]] = {}
         self._saved_layout_definition_id: str | None = None
         self._saved_layout_definition_revision: int | None = None
@@ -970,6 +1003,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
     @property
     def layout_preview_dirty(self) -> bool:
         snapshot = self.layout_preview_snapshot()
+        if self._draft_layout_projection_active and (
+            self._draft_layout_preview_dirty
+            or self._layout_preview_positions
+            or self._shape_overrides
+        ):
+            return True
         if snapshot is None:
             return bool(
                 self._layout_reset_all_preview
@@ -1129,6 +1168,18 @@ class WorkflowDefinitionGraphWidget(QWidget):
             node_scope=None if node is None else node.scope_pointer,
         )
 
+    def _layout_entry_for_display_id(
+        self,
+        display_scope: str,
+        display_id: str,
+        node: WorkflowGraphNode | None = None,
+    ) -> dict[str, object] | None:
+        if self._layout_reset_all_preview:
+            return None
+        if self._draft_layout_projection_active:
+            return self._draft_layout_entries.get((display_scope, display_id))
+        return self._saved_layout_entry_for_display_id(display_scope, display_id, node)
+
     def _layout_item_position(
         self,
         display_scope: str,
@@ -1140,7 +1191,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         preview = self._layout_preview_positions.get(identity)
         if preview is not None:
             return QPointF(preview)
-        saved = self._saved_layout_entry_for_display_id(display_scope, display_id, node)
+        saved = self._layout_entry_for_display_id(display_scope, display_id, node)
         if saved is None:
             return QPointF(default_position)
         x = saved.get("x")
@@ -1167,6 +1218,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._layout_reset_all_preview
             or self._layout_preview_positions
             or self._shape_overrides
+            or self._draft_layout_preview_dirty
         )
         if not changed:
             return False
@@ -1174,6 +1226,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._layout_preview_positions.clear()
         self._shape_overrides.clear()
         self._shape_preview_positions.clear()
+        if self._draft_layout_projection_active:
+            self._draft_layout_entries = {
+                identity: dict(entry)
+                for identity, entry in self._draft_layout_baseline_entries.items()
+            }
+            self._draft_layout_preview_dirty = False
         self._layout_preview_changed = False
         self._layout_preview_generation += 1
         self._invalidate_layout_history()
@@ -1187,6 +1245,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if self._layout_reset_all_preview or not self._saved_layout_loaded:
             return False
         self._layout_reset_all_preview = True
+        self._draft_layout_entries.clear()
         self._layout_preview_positions.clear()
         self._shape_overrides.clear()
         self._shape_preview_positions.clear()
@@ -1532,15 +1591,74 @@ class WorkflowDefinitionGraphWidget(QWidget):
             available = max(600, self.splitter.width())
             self.splitter.setSizes([round(available * 0.68), round(available * 0.32)])
 
-    def set_source(self, source_yaml: str) -> bool:
+    def set_source(
+        self,
+        source_yaml: str,
+        *,
+        layout_source_identity: LayoutSourceIdentity | None = None,
+    ) -> bool:
         if self.has_unapplied_property_fragment:
             self.status_label.setText(tr("Apply or discard the property fragment first"))
             return False
         if self._terminal_message_dirty:
             self.status_label.setText(tr("Apply or discard the terminal message first"))
             return False
-        if self.model is None or self.model.source_yaml != source_yaml:
+        previous_model = self.model
+        source_changed = previous_model is None or previous_model.source_yaml != source_yaml
+        if not source_changed and layout_source_identity is None:
+            layout_source_identity = self._layout_source_identity
+        previous_layout_model = self._layout_source_model
+        previous_layout_preview_dirty = self.layout_preview_dirty if source_changed else False
+        can_carry_layout = bool(
+            source_changed
+            and previous_layout_model is not None
+            and previous_layout_model.error is None
+            and layout_source_identity is not None
+            and layout_source_identity == self._layout_source_identity
+        )
+        source_layout = self._draft_layout_snapshot_for_reprojection() if can_carry_layout else None
+        baseline_layout = (
+            self._draft_layout_baseline_snapshot_for_reprojection() if can_carry_layout else None
+        )
+        next_model = parse_workflow_definition_graph(source_yaml)
+        carried_entries: dict[LayoutItemIdentity, dict[str, object]] = {}
+        carried_baseline_entries: dict[LayoutItemIdentity, dict[str, object]] = {}
+        if can_carry_layout and previous_layout_model is not None and source_layout is not None:
+            if next_model.error is None:
+                carried_entries = self._carry_forward_draft_layout_entries(
+                    source_layout, previous_layout_model, next_model
+                )
+                if baseline_layout is not None:
+                    carried_baseline_entries = self._carry_forward_draft_layout_entries(
+                        baseline_layout, previous_layout_model, next_model
+                    )
+            else:
+                carried_entries = self._flatten_draft_layout_snapshot(source_layout)
+                if baseline_layout is not None:
+                    carried_baseline_entries = self._flatten_draft_layout_snapshot(baseline_layout)
+
+        if source_changed and can_carry_layout:
+            self._draft_layout_entries = carried_entries
+            self._draft_layout_baseline_entries = carried_baseline_entries
+            self._draft_layout_projection_active = True
+            self._draft_layout_preview_dirty = previous_layout_preview_dirty
+        elif source_changed:
             self._clear_saved_layout_baseline()
+            self._draft_layout_entries.clear()
+            self._draft_layout_baseline_entries.clear()
+            self._draft_layout_projection_active = False
+            self._draft_layout_preview_dirty = False
+        elif layout_source_identity != self._layout_source_identity:
+            self._clear_saved_layout_baseline()
+            self._draft_layout_entries.clear()
+            self._draft_layout_baseline_entries.clear()
+            self._draft_layout_projection_active = False
+            self._draft_layout_preview_dirty = False
+        self._layout_source_identity = layout_source_identity
+        if next_model.error is None:
+            self._layout_source_model = next_model
+        elif not can_carry_layout:
+            self._layout_source_model = None
         self._layout_preview_generation += 1
         self.graph_view.cancel_node_move_gesture()
         self._invalidate_layout_history()
@@ -1550,7 +1668,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._layout_reset_all_preview = False
         self._layout_preview_changed = False
         prior_scope = self.current_scope_pointer
-        self.model = parse_workflow_definition_graph(source_yaml)
+        self.model = next_model
         self._stale = False
         self._sync_layout_editing_controls()
         if self.model.error is not None:
@@ -1578,6 +1696,124 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._selected_case_index = None
         self._rebuild()
         return True
+
+    def _carry_forward_draft_layout_entries(
+        self,
+        source_layout: Mapping[str, object],
+        previous_model: WorkflowDefinitionGraph,
+        next_model: WorkflowDefinitionGraph,
+    ) -> dict[LayoutItemIdentity, dict[str, object]]:
+        try:
+            carried = carry_forward_definition_layout(
+                source_layout,
+                _layout_identity_graph(previous_model),
+                _layout_identity_graph(next_model),
+                previous_nodes_by_scope=_layout_display_items_by_scope(previous_model),
+                new_nodes_by_scope=_layout_display_items_by_scope(next_model),
+            )
+        except (TypeError, ValueError):
+            return {}
+        entries: dict[LayoutItemIdentity, dict[str, object]] = {}
+        raw_scopes = carried.get("scopes")
+        if isinstance(raw_scopes, Mapping):
+            for scope_pointer, raw_entries in raw_scopes.items():
+                if not isinstance(scope_pointer, str) or not isinstance(raw_entries, Mapping):
+                    continue
+                for display_id, raw_entry in raw_entries.items():
+                    if isinstance(display_id, str) and isinstance(raw_entry, Mapping):
+                        entries[(scope_pointer, display_id)] = dict(raw_entry)
+        return entries
+
+    @staticmethod
+    def _flatten_draft_layout_snapshot(
+        layout: Mapping[str, object],
+    ) -> dict[LayoutItemIdentity, dict[str, object]]:
+        entries: dict[LayoutItemIdentity, dict[str, object]] = {}
+        raw_scopes = layout.get("scopes")
+        if not isinstance(raw_scopes, Mapping):
+            return entries
+        for scope_pointer, raw_entries in raw_scopes.items():
+            if not isinstance(scope_pointer, str) or not isinstance(raw_entries, Mapping):
+                continue
+            for display_id, entry in raw_entries.items():
+                if isinstance(display_id, str) and isinstance(entry, Mapping):
+                    entries[(scope_pointer, display_id)] = dict(entry)
+        return entries
+
+    def _draft_layout_baseline_snapshot_for_reprojection(self) -> dict[str, object]:
+        if self._draft_layout_projection_active:
+            scopes: dict[str, dict[str, dict[str, object]]] = {}
+            for (scope_pointer, display_id), entry in self._draft_layout_baseline_entries.items():
+                scopes.setdefault(scope_pointer, {})[display_id] = dict(entry)
+            return {"schema_version": 1, "scopes": scopes}
+        if self._saved_layout_loaded:
+            return self._saved_layout_snapshot()
+        return {"schema_version": 1, "scopes": {}}
+
+    def _draft_layout_snapshot_for_reprojection(self) -> dict[str, object]:
+        scopes: dict[str, dict[str, dict[str, object]]] = {}
+        if self._layout_reset_all_preview:
+            return {"schema_version": 1, "scopes": scopes}
+
+        if self._draft_layout_projection_active:
+            for (scope_pointer, display_id), entry in self._draft_layout_entries.items():
+                scopes.setdefault(scope_pointer, {})[display_id] = dict(entry)
+        elif self._saved_layout_loaded:
+            snapshot = self.layout_preview_snapshot()
+            raw_scopes = snapshot.get("scopes") if snapshot is not None else None
+            if isinstance(raw_scopes, Mapping):
+                for scope_pointer, raw_entries in raw_scopes.items():
+                    if not isinstance(scope_pointer, str) or not isinstance(raw_entries, Mapping):
+                        continue
+                    scopes[scope_pointer] = {
+                        display_id: dict(raw_entry)
+                        for display_id, raw_entry in raw_entries.items()
+                        if isinstance(display_id, str) and isinstance(raw_entry, Mapping)
+                    }
+        else:
+            for (scope_pointer, display_id), entry in self._draft_layout_entries.items():
+                scopes.setdefault(scope_pointer, {})[display_id] = dict(entry)
+
+        model = self.model
+        if model is not None and model.error is None:
+            visible_scope = scopes.setdefault(self.current_scope_pointer, {})
+            for display_id, item in self._display_items.items():
+                entry = visible_scope.setdefault(display_id, {})
+                entry["x"] = item.pos().x()
+                entry["y"] = item.pos().y()
+                shape = getattr(item, "_shape", None)
+                if isinstance(shape, str) and shape in WORKFLOW_NODE_SHAPES:
+                    entry["shape"] = shape
+
+        for identity, position in self._layout_preview_positions.items():
+            entry = scopes.setdefault(identity[0], {}).setdefault(identity[1], {})
+            entry["x"] = position.x()
+            entry["y"] = position.y()
+
+        for identity, shape in self._shape_overrides.items():
+            shape_entry = scopes.setdefault(identity[0], {}).get(identity[1])
+            preview_position = self._layout_preview_positions.get(identity)
+            if preview_position is None:
+                preview_position = self._shape_preview_positions.get(identity)
+            if shape_entry is None:
+                if preview_position is None:
+                    continue
+                shape_entry = {"x": preview_position.x(), "y": preview_position.y()}
+                scopes[identity[0]][identity[1]] = shape_entry
+            if shape is None:
+                shape_entry.pop("shape", None)
+            else:
+                shape_entry["shape"] = shape
+
+        return {"schema_version": 1, "scopes": scopes}
+
+    def clear_draft_layout_projection(self) -> None:
+        self._draft_layout_entries.clear()
+        self._draft_layout_baseline_entries.clear()
+        self._draft_layout_projection_active = False
+        self._draft_layout_preview_dirty = False
+        self._layout_source_identity = None
+        self._layout_source_model = None
 
     def mark_source_stale(self) -> None:
         self._layout_preview_generation += 1
@@ -1608,6 +1844,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             or self._saved_layout_definition_id is not None
         )
         self._layout_preview_generation += 1
+        self.clear_draft_layout_projection()
         self._clear_saved_layout_baseline()
         if (
             had_baseline
@@ -1712,6 +1949,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
             selected_pointer = (
                 selected_pointer_value if isinstance(selected_pointer_value, str) else None
             )
+        self.clear_draft_layout_projection()
+        self._layout_source_identity = (definition_id, definition_revision)
+        self._layout_source_model = model
         self._saved_layout_nodes = normalized
         self._saved_layout_definition_id = definition_id
         self._saved_layout_definition_revision = definition_revision
@@ -2316,7 +2556,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             expanded: bool | None = None,
         ) -> _DefinitionGraphNodeItem:
             identity = (scope.pointer, display_id)
-            saved_layout = self._saved_layout_entry_for_display_id(scope.pointer, display_id, node)
+            saved_layout = self._layout_entry_for_display_id(scope.pointer, display_id, node)
             automatic_shape = shape
             saved_shape = saved_layout.get("shape") if saved_layout is not None else None
             shape = saved_shape if isinstance(saved_shape, str) else automatic_shape
@@ -3379,9 +3619,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             node = self.model.node(pointer)
         except KeyError:
             return None
-        saved = self._saved_layout_entry_for_display_id(
-            self.current_scope_pointer, display_id, node
-        )
+        saved = self._layout_entry_for_display_id(self.current_scope_pointer, display_id, node)
         shape = saved.get("shape") if saved is not None else None
         return shape if isinstance(shape, str) and shape in WORKFLOW_NODE_SHAPES else None
 
