@@ -470,11 +470,21 @@ do:
     editor._refresh_graph_if_visible()
     QTest.qWait(150)
     widget = editor.graph_widget
+    presentation = editor.v2_presentation
+    assert presentation is not None
+    edit_button = presentation.graph_edit_toggle_button
     pointer = "/do/0/update"
-    widget.set_layout_editing_enabled(True)
 
     assert editor._selected_revision_read_only
     assert widget._read_only
+    assert not edit_button.isEnabled()
+    assert not edit_button.isChecked()
+    assert not widget.layout_editing_enabled
+    edit_button.click()
+    edit_button.setChecked(True)
+    presentation.set_graph_edit_controls_expanded(True)
+    assert not edit_button.isChecked()
+    assert not widget.layout_editing_enabled
     assert widget.layout_source_eligible
     assert widget.layout_refresh_action is not None
     assert widget.layout_refresh_action.isEnabled()
@@ -569,8 +579,41 @@ do:
     assert not editor._selected_revision_read_only
     assert not widget._read_only
     assert not editor.yaml_editor.isReadOnly()
+    assert edit_button.isEnabled()
+    assert not edit_button.isChecked()
+    assert not widget.layout_editing_enabled
     assert widget.layout_source_eligible
+    assert not widget._layout_preview_editable()
+    edit_button.click()
+    assert edit_button.isChecked()
+    assert widget.layout_editing_enabled
     assert widget._layout_preview_editable()
+
+    historical_payload = _revision_payload(definition_id, 1)
+    historical_payload["source_yaml"] = source
+    assert editor.load_revision(
+        historical_payload,
+        definition_id=definition_id,
+        latest_revision=2,
+        selected_revision=1,
+    )
+    app.processEvents()
+    assert editor._selected_revision_read_only
+    assert not edit_button.isEnabled()
+    assert not edit_button.isChecked()
+    assert not widget.layout_editing_enabled
+
+    assert editor.load_revision(
+        latest_payload,
+        definition_id=definition_id,
+        latest_revision=2,
+        selected_revision=2,
+    )
+    app.processEvents()
+    assert not editor._selected_revision_read_only
+    assert edit_button.isEnabled()
+    assert not edit_button.isChecked()
+    assert not widget.layout_editing_enabled
     editor._graph_refresh_timer.stop()
     editor.close()
 
