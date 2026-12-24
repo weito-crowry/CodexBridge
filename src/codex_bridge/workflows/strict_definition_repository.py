@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from .contracts import CompiledContract
@@ -21,6 +22,7 @@ from .definitions import (
     WorkflowContractRequired,
     WorkflowContractUnavailable,
     WorkflowDefinitionRepository,
+    _require_latest_revision_for_write,
 )
 from .strict_definitions import StrictDefinitionRevision, StrictWorkflowDefinitionStore
 
@@ -43,6 +45,13 @@ class StrictWorkflowDefinitionRepository(WorkflowDefinitionRepository):
     ) -> None:
         super().__init__(state_root)
         self._strict_store = store or StrictWorkflowDefinitionStore(state_root)
+
+    @contextmanager
+    def latest_revision_write_guard(self, definition_id: str, revision: int) -> Iterator[None]:
+        """Use the v2 store's existing SQLite writer boundary for the check and write."""
+        with self._strict_store._write_transaction() as connection:
+            _require_latest_revision_for_write(connection, definition_id, revision)
+            yield
 
     def validate(
         self,

@@ -2831,6 +2831,7 @@ def test_definition_edge_selection_keeps_dirty_property_and_terminal_message() -
         )
     )
     assert widget.set_source(source)
+    widget.set_read_only(False)
     widget.resize(1000, 650)
     widget.show()
     QApplication.processEvents()

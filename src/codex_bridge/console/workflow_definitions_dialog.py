@@ -1214,6 +1214,16 @@ class WorkflowDefinitionEditorWidget(QWidget):
     def _draft_changed(self, *_args: object) -> None:
         if self._suppress_changes:
             return
+        if self._selected_revision_read_only:
+            value = self._session.draft
+            self._suppress_changes = True
+            self.yaml_editor.setPlainText(value.source_yaml)
+            self.job_count_spin.setValue(value.max_live_codex_jobs)
+            self.contract_checkbox.setChecked(value.has_contract)
+            self.contract_editor.setPlainText(value.contract_json)
+            self._suppress_changes = False
+            self._update_editor_state()
+            return
         self._session.set_draft(self._draft_value_from_controls())
         self._session.set_graph_fragment_pending(self.graph_widget.has_unapplied_property_fragment)
         if self.validation_label.text().startswith(tr("Validated")):
@@ -1278,9 +1288,10 @@ class WorkflowDefinitionEditorWidget(QWidget):
         fragment: str,
         expected_source: str,
     ) -> None:
+        if self._selected_revision_read_only:
+            return
         if (
             self.graph_widget.model is None
-            or self._selected_revision_read_only
             or self.mutation_locked
             or self._definition_busy
             or self._session.definition_sync_state != "ready"
@@ -1315,13 +1326,14 @@ class WorkflowDefinitionEditorWidget(QWidget):
             and self.graph_widget._terminal_message_dirty
             and not self.graph_widget._property_fragment_dirty
         )
+        if self._selected_revision_read_only:
+            return
         if (
             model is None
             or not isinstance(raw_payload, Mapping)
             or model.source_yaml != expected_source
             or current_source != expected_source
             or (self.graph_widget.has_unapplied_property_fragment and not terminal_edit_with_draft)
-            or self._selected_revision_read_only
             or self.mutation_locked
             or self._definition_busy
             or self._session.definition_sync_state != "ready"
@@ -1472,6 +1484,8 @@ class WorkflowDefinitionEditorWidget(QWidget):
     def _apply_source_candidate(
         self, expected_source: str, candidate: str, selected_pointer: str | None
     ) -> bool:
+        if self._selected_revision_read_only:
+            return False
         if self.yaml_editor.toPlainText() != expected_source:
             self.graph_widget.mark_source_stale()
             return False
