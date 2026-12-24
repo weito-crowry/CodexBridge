@@ -367,6 +367,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self._session = session
         self._definition_list_widget = definition_list_widget
         self._saved_run_start_enabled = saved_run_start_enabled
+        self._saved_run_controller_reason: str | None = None
         self._presentation_mode = presentation_mode
         self.v2_presentation: WorkflowDefinitionV2Presentation | None = None
         self._suppress_changes = False
@@ -925,7 +926,10 @@ class WorkflowDefinitionEditorWidget(QWidget):
         _ = busy
         self._update_editor_state()
 
-    def set_saved_run_availability(self, *, bridge_ready: bool, busy: bool) -> None:
+    def set_saved_run_availability(
+        self, *, bridge_ready: bool, busy: bool, reason: str | None = None
+    ) -> None:
+        self._saved_run_controller_reason = reason
         self._session.set_saved_run_availability(bridge_ready=bridge_ready, busy=busy)
         self.render_saved_run_availability(bridge_ready=bridge_ready, busy=busy)
 
@@ -938,14 +942,48 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self._session.set_draft(self._draft_value_from_controls())
         return self._session.saved_run_revision()
 
-    def _can_start_saved_revision(self) -> bool:
+    def saved_run_availability_reason(self) -> str | None:
+        if self._saved_run_controller_reason is not None:
+            return self._saved_run_reason_message(self._saved_run_controller_reason)
+        if not self._saved_run_start_enabled:
+            return tr("Saved revision execution is disabled")
         snapshot = self._session.snapshot()
-        return (
-            self._saved_run_start_enabled
-            and snapshot.can_start_saved_run
-            and self._draft_value_from_controls() == snapshot.draft
-            and not self.graph_widget.has_unapplied_property_fragment
-        )
+        if snapshot.saved_run_unavailable_reason is not None:
+            return self._saved_run_reason_message(snapshot.saved_run_unavailable_reason)
+        if self._draft_value_from_controls() != snapshot.draft:
+            return tr("The definition editor has unapplied changes")
+        if self.graph_widget.has_unapplied_property_fragment:
+            return tr("Apply or discard pending graph changes before running")
+        return None
+
+    def _saved_run_reason_message(self, reason: str) -> str:
+        messages = {
+            "bridge_unavailable": "Bridge unavailable",
+            "authentication_unavailable": "Bridge authentication is unavailable",
+            "definitions_view_inactive": (
+                "Open the Workflow definitions view to run a saved revision"
+            ),
+            "definition_session_closed": "The definition editing session is closed",
+            "definition_selection_mismatch": "Select the saved definition that is currently loaded",
+            "pending_saved_run": (
+                "Resolve or explicitly discard the pending saved run before starting another."
+            ),
+            "definition_mutation_pending": "Save or resolve the pending definition change first",
+            "definition_request_in_progress": "Wait for the saved definition request to finish",
+            "definition_validation_in_progress": "Wait for definition validation to finish",
+            "saved_run_start_blocked": (
+                "Another workflow start is unresolved; resolve it before starting this revision."
+            ),
+            "definition_not_loaded": "Load a saved definition revision before running it",
+            "revision_unavailable": "The selected saved revision has no usable identity",
+            "draft_dirty": "Save or discard draft changes before running the saved revision",
+            "mutation_locked": "Resolve the pending definition save before running",
+            "definition_loading": "Wait for the saved revision to finish loading",
+            "definition_sync_pending": "Wait for definition synchronization to finish",
+            "definition_sync_failed": "Refresh the definition before running it",
+            "saved_run_in_progress": "A saved revision run is already in progress",
+        }
+        return tr(messages.get(reason, "Saved revision execution is unavailable"))
 
     def restore_revision_selector(self) -> None:
         self._suppress_changes = True
@@ -1592,7 +1630,9 @@ class WorkflowDefinitionEditorWidget(QWidget):
             and not self._definition_busy
             and not self._saved_start_busy
         )
-        self.run_saved_revision_button.setEnabled(self._can_start_saved_revision())
+        saved_run_reason = self.saved_run_availability_reason()
+        self.run_saved_revision_button.setEnabled(saved_run_reason is None)
+        self.run_saved_revision_button.setToolTip(saved_run_reason or "")
         self.graph_widget.set_layout_source_eligible(layout_source_eligible)
         self.graph_widget.set_read_only(not editable)
         if self._graph_is_visible():

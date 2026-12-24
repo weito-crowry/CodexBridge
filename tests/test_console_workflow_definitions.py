@@ -251,6 +251,9 @@ def test_saved_revision_run_button_requires_clean_loaded_revision_and_ready_brid
     definition_id = "00000000-0000-4000-8000-000000000001"
     dialog.set_saved_run_availability(bridge_ready=True, busy=False)
     assert not dialog.run_saved_revision_button.isEnabled()
+    assert dialog.run_saved_revision_button.toolTip() == tr(
+        "Load a saved definition revision before running it"
+    )
     assert dialog.load_revision(
         _revision_payload(definition_id, 2),
         definition_id=definition_id,
@@ -258,19 +261,52 @@ def test_saved_revision_run_button_requires_clean_loaded_revision_and_ready_brid
         selected_revision=2,
     )
     assert dialog.run_saved_revision_button.isEnabled()
+    assert dialog.run_saved_revision_button.toolTip() == ""
+    dialog.set_saved_run_availability(
+        bridge_ready=True,
+        busy=False,
+        reason="definition_selection_mismatch",
+    )
+    assert not dialog.run_saved_revision_button.isEnabled()
+    assert dialog.run_saved_revision_button.toolTip() == tr(
+        "Select the saved definition that is currently loaded"
+    )
+    dialog.set_saved_run_availability(bridge_ready=True, busy=False)
+    assert dialog.run_saved_revision_button.isEnabled()
     dialog.yaml_editor.appendPlainText("# draft")
     assert dialog.is_dirty
     assert not dialog.run_saved_revision_button.isEnabled()
+    assert dialog.run_saved_revision_button.toolTip() == tr(
+        "Save or discard draft changes before running the saved revision"
+    )
     dialog.yaml_editor.setPlainText("document:\n  name: original\n")
     assert dialog.run_saved_revision_button.isEnabled()
     dialog.set_definition_busy(True)
     assert not dialog.run_saved_revision_button.isEnabled()
+    assert dialog.run_saved_revision_button.toolTip() == tr(
+        "Wait for the saved revision to finish loading"
+    )
     dialog.set_definition_busy(False)
     dialog.set_mutation_state(in_flight=True)
     assert not dialog.run_saved_revision_button.isEnabled()
+    assert dialog.run_saved_revision_button.toolTip() == tr(
+        "Resolve the pending definition save before running"
+    )
     dialog.clear_mutation_state()
     dialog.set_saved_run_availability(bridge_ready=False, busy=False)
     assert not dialog.run_saved_revision_button.isEnabled()
+    assert dialog.run_saved_revision_button.toolTip() == tr("Bridge unavailable")
+    dialog.set_saved_run_availability(
+        bridge_ready=False,
+        busy=False,
+        reason="authentication_unavailable",
+    )
+    assert dialog.run_saved_revision_button.toolTip() == tr("Bridge authentication is unavailable")
+    dialog.set_saved_run_availability(bridge_ready=True, busy=True)
+    assert not dialog.run_saved_revision_button.isEnabled()
+    assert dialog.run_saved_revision_button.toolTip() == tr(
+        "A saved revision run is already in progress"
+    )
     dialog.force_close()
 
 
@@ -408,6 +444,43 @@ def test_graph_editor_translation_keys_exist_in_japanese_locale() -> None:
     assert locale["Graph editor"] == "グラフ編集"
     assert locale["Apply property to YAML"] == "propertyをYAMLへ適用"
     assert locale["Open child scope"] == "子scopeを開く"
+    assert locale["Validating saved definition…"] == "保存済み定義を検証中…"
+    assert locale["Definition validation succeeded"] == "定義の検証に成功しました"
+    assert locale["Bridge authentication is unavailable"] == "Bridgeの認証を利用できません"
+    assert (
+        locale["Save or discard draft changes before running the saved revision"]
+        == "保存済みrevisionを実行する前にdraft変更を保存または破棄してください"
+    )
+    assert all(
+        key in locale
+        for key in (
+            "Creating workflow definition…",
+            "Saving workflow definition…",
+            "Starting saved revision…",
+            "Definition validation completed with errors",
+            "Definition validation response was invalid",
+            "Definition validation failed: {p0}",
+            "Validation was interrupted",
+            "Saved revision run accepted",
+            "Saved revision run failed: {p0}",
+            "Saved revision execution is disabled",
+            "The definition editor has unapplied changes",
+            "Apply or discard pending graph changes before running",
+            "Open the Workflow definitions view to run a saved revision",
+            "The definition editing session is closed",
+            "Select the saved definition that is currently loaded",
+            "Wait for the saved definition request to finish",
+            "Wait for definition validation to finish",
+            "Load a saved definition revision before running it",
+            "The selected saved revision has no usable identity",
+            "Resolve the pending definition save before running",
+            "Wait for the saved revision to finish loading",
+            "Wait for definition synchronization to finish",
+            "Refresh the definition before running it",
+            "A saved revision run is already in progress",
+            "Saved revision execution is unavailable",
+        )
+    )
 
 
 def test_empty_new_draft_shows_yaml_prompt_in_graph_tab() -> None:

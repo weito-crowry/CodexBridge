@@ -79,8 +79,17 @@ class _WorkflowDefinitionsViewBinding(WorkflowDefinitionViewPort):
     def set_definition_busy(self, busy: bool) -> None:
         self.editor.render_definition_busy(busy)
 
-    def set_saved_run_availability(self, *, bridge_ready: bool, busy: bool) -> None:
-        self.editor.render_saved_run_availability(bridge_ready=bridge_ready, busy=busy)
+    def set_saved_run_availability(
+        self, *, bridge_ready: bool, busy: bool, reason: str | None = None
+    ) -> None:
+        self.editor.set_saved_run_availability(
+            bridge_ready=bridge_ready,
+            busy=busy,
+            reason=reason,
+        )
+
+    def saved_run_availability_reason(self) -> str | None:
+        return self.editor.saved_run_availability_reason()
 
     def restore_revision_selector(self) -> None:
         self.editor.restore_revision_selector()
