@@ -118,7 +118,7 @@ L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の�
 
 ### L5着手前のIssue #869受入記録
 
-- TaskHub #869 report #2175（2026-12-24）には、PR #363同期・Console再起動後のユーザー実機確認としてSample-While r2/最新r3のGraph Edit入口無効化を記録した。最新revisionへの復帰はユーザー報告と自動回帰テストに基づき、画像確認はない。TaskHub #869はreview_pendingで維持する。
+- TaskHub #869 report #2175（2026-12-24）には、PR #363同期・Console再起動後のユーザー実機確認としてSample-While r2/最新r3のGraph Edit入口無効化を記録した。最新revisionへの復帰はユーザー報告と自動回帰テストに基づき、画像確認はない。TaskHub #869はユーザー受入報告を反映してdoneになった。
 - これは過去revisionの編集入口に対する受入であり、今回のL5 direction UI/実行表示の実機受入とは別である。
 
 ## L1 HTTP契約

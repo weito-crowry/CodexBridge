@@ -1039,6 +1039,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def _flow_direction_controls_editable(self) -> bool:
         return bool(
             self._layout_editing_enabled
+            and self._layout_source_eligible
             and self._flow_direction_loaded
             and not self._flow_direction_loading
             and not self._flow_direction_saving
@@ -1484,8 +1485,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
         shape_identities.update(
             identity for identity, shape in self._shape_overrides.items() if shape is not None
         )
+        has_saved_coordinates = any(
+            type(entry.get("x")) in {int, float} and type(entry.get("y")) in {int, float}
+            for entry in self._saved_layout_nodes.values()
+        )
         if (
             not shape_identities
+            and not has_saved_coordinates
             and not self._layout_preview_positions
             and not self._shape_overrides
         ):

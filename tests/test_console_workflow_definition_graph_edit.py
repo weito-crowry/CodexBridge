@@ -927,6 +927,38 @@ def test_explicit_flow_relayout_preserves_shapes_and_supports_undo_redo() -> Non
     dialog.force_close()
 
 
+def test_flow_direction_controls_require_eligible_source_without_layout_baseline() -> None:
+    _app()
+    widget = WorkflowDefinitionGraphWidget(presentation_mode="v2")
+    assert widget.set_source("document:\n  name: graph\ndo:\n  - first: {set: {value: 1}}\n")
+    assert widget.flow_direction_combo is not None
+    assert widget.flow_direction_save_button is not None
+    widget.set_read_only(False)
+    widget.set_layout_editing_enabled(True)
+    widget.set_flow_direction_state("top_to_bottom", 0, loaded=True)
+    assert not widget.saved_layout_loaded
+
+    requests: list[tuple[str, int]] = []
+    widget.flow_direction_save_requested.connect(
+        lambda direction, version: requests.append((direction, version))
+    )
+    widget.flow_direction_combo.setCurrentIndex(
+        widget.flow_direction_combo.findData("left_to_right")
+    )
+    assert not widget.flow_direction_combo.isEnabled()
+    assert not widget.flow_direction_save_button.isEnabled()
+
+    widget.set_layout_source_eligible(True)
+    assert widget.flow_direction_combo.isEnabled()
+    assert widget.flow_direction_save_button.isEnabled()
+    widget.set_layout_source_eligible(False)
+    assert not widget.flow_direction_combo.isEnabled()
+    assert not widget.flow_direction_save_button.isEnabled()
+    widget.flow_direction_save_button.click()
+    assert requests == []
+    widget.close()
+
+
 def test_flow_direction_controls_are_graph_edit_only_and_save_explicitly() -> None:
     _app()
     widget = WorkflowDefinitionGraphWidget(presentation_mode="v2")
