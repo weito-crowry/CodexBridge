@@ -214,6 +214,30 @@ async def test_http_and_mcp_share_one_repository_for_create_get_update_history_a
         )
     assert created.status_code == 201
     definition_id = created.json()["definition_id"]
+    async with httpx.AsyncClient(
+        transport=_http_transport(ui_app), base_url="http://localhost"
+    ) as client:
+        graph = await client.get(
+            f"{_HTTP_BASE}/{definition_id}/graph?revision=1",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+        )
+        node = graph.json()["graph"]["nodes"][0]
+        layout_saved = await client.put(
+            f"{_HTTP_BASE}/{definition_id}/revisions/1/layout",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+            json={
+                "expected_layout_revision": 0,
+                "layout": {
+                    "schema_version": 1,
+                    "scopes": {
+                        node["parent_scope"]: {
+                            node["node_id"]: {"x": 120, "y": 340, "shape": "diamond"}
+                        }
+                    },
+                },
+            },
+        )
+    assert graph.status_code == layout_saved.status_code == 200
 
     async with _mcp_client(mcp_app) as client:
         catalog = await client.list_tools()
@@ -284,11 +308,16 @@ async def test_http_and_mcp_share_one_repository_for_create_get_update_history_a
             f"{_HTTP_BASE}/{definition_id}/graph?revision=1",
             headers={"authorization": f"Bearer {_TOKEN}"},
         )
+        carried_layout = await client.get(
+            f"{_HTTP_BASE}/{definition_id}/revisions/2/layout",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+        )
 
     assert (
         history.status_code
         == graph.status_code
         == graph_revision_one.status_code
+        == carried_layout.status_code
         == mcp_created_detail.status_code
         == 200
     )
@@ -297,6 +326,11 @@ async def test_http_and_mcp_share_one_repository_for_create_get_update_history_a
     assert graph.json()["revision"] == 2
     assert graph.json() == projected_latest.structured_content
     assert graph_revision_one.json() == projected.structured_content
+    assert carried_layout.json()["layout_revision"] == 1
+    carried_node = graph.json()["graph"]["nodes"][0]
+    assert carried_layout.json()["layout"]["scopes"][carried_node["parent_scope"]][
+        carried_node["node_id"]
+    ] == {"x": 120.0, "y": 340.0, "shape": "diamond"}
     assert graph.headers["etag"] == graph.json()["etag"]
     assert graph_revision_one.headers["etag"] == graph_revision_one.json()["etag"]
     assert "private-shared-prompt-two" in graph.text
@@ -725,6 +759,27 @@ async def test_d6_definition_mcp_management_matches_enabled_http_contract(tmp_pa
             headers=d6_graph._auth(),
         )
 
+        d6_graph_revision_one = await http.get(
+            f"{_HTTP_BASE}/{definition_id}/graph?revision=1",
+            headers=d6_graph._auth(),
+        )
+        d6_node = d6_graph_revision_one.json()["graph"]["nodes"][0]
+        d6_layout_saved = await http.put(
+            f"{_HTTP_BASE}/{definition_id}/revisions/1/layout",
+            headers=d6_graph._auth(),
+            json={
+                "expected_layout_revision": 0,
+                "layout": {
+                    "schema_version": 1,
+                    "scopes": {
+                        d6_node["parent_scope"]: {
+                            d6_node["node_id"]: {"x": 210, "y": -90, "shape": "diamond"}
+                        }
+                    },
+                },
+            },
+        )
+
         pure_source_v2 = pure_source.replace("name: d6-i6-pure-root-v1", "name: d6-i6-pure-root-v2")
         pure_contract_v2 = d6_graph._recipe_contract("pure", "root-contract.json")
         update_mutation = {
@@ -755,6 +810,14 @@ async def test_d6_definition_mcp_management_matches_enabled_http_contract(tmp_pa
         )
         http_latest_v2 = await http.get(
             f"{_HTTP_BASE}/{definition_id}",
+            headers=d6_graph._auth(),
+        )
+        d6_layout_v2 = await http.get(
+            f"{_HTTP_BASE}/{definition_id}/revisions/2/layout",
+            headers=d6_graph._auth(),
+        )
+        d6_graph_v2 = await http.get(
+            f"{_HTTP_BASE}/{definition_id}/graph?revision=2",
             headers=d6_graph._auth(),
         )
 
@@ -818,6 +881,12 @@ async def test_d6_definition_mcp_management_matches_enabled_http_contract(tmp_pa
     assert mcp_updated.structured_content == http_replayed_update.json()
     assert http_replayed_update.status_code == 200
     assert mcp_latest_v2.structured_content == http_latest_v2.json()
+    assert d6_graph_revision_one.status_code == d6_layout_saved.status_code == 200
+    assert d6_layout_v2.status_code == 200 and d6_layout_v2.json()["layout_revision"] == 1
+    d6_v2_node = d6_graph_v2.json()["graph"]["nodes"][0]
+    assert d6_layout_v2.json()["layout"]["scopes"][d6_v2_node["parent_scope"]][
+        d6_v2_node["node_id"]
+    ]
     assert mcp_downgraded_source.structured_content == {"error": "workflow_definition_invalid"}
     assert http_replayed_downgrade.status_code == 400
     assert http_replayed_downgrade.json() == {"error": "invalid"}

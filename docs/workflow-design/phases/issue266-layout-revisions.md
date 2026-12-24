@@ -11,7 +11,7 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | L1 | 独立SQLite snapshot store、座標とshapeのv1 payload、CAS、履歴・exact read REST API | 実装済み |
 | L2 | 座標とshapeの保存・復元・reset | L2-A read/apply、L2-B save/discard/resetに加え、scope/loop endpointと表示scope別配置を実装。PR #351反映後のBridge/Console再起動を経た実機受入はユーザー報告でOK |
 | L3 | 実行グラフとのlayout共有 | L3-Aはユーザー報告5/5 PASS（Codex再観測なし）。L3-Bは自動テスト済み、Sample-While r2の限定した実機確認はユーザー報告PASS。D6独立pinと旧履歴の追加実機確認は未確認 |
-| L4 | definition revision作成時の明確なnode対応だけを引き継ぐ処理。過去layoutは維持し、未対応nodeは自動配置へ委ねる | 後続 |
+| L4 | 成功したdefinition revision作成時に、明確に対応するnodeとvirtual endpointの最新layoutを新revisionへ一度だけ引き継ぐ | 実装PR作成中 |
 | L5 | Workflow単位の`flow_direction`。座標とは独立し、座標移動では変更しない | 後続 |
 | L6 | node-local custom portsとedge endpoint override | 後続 |
 | L7 | 表示名および属性ラベル等の表示専用metadata | 後続 |
@@ -76,6 +76,15 @@ L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の�
 - pin未記録の旧履歴がlatest layoutへfallbackする表示、および実行当時の配置ではない旨の追加実機確認は未確認。
 - L4には未着手。
 - したがって、上記ユーザー報告を全L3-Bケースの実機受入完了とは扱わない。
+
+## L4 definition revision layout carry-forward
+
+- REST、MCP、Consoleのdefinition更新が通る共通revision作成経路で、definition更新commit後にだけ前revisionの最新layoutを読み取る。初回作成、no-op、definition更新失敗では呼び出さない。layout処理の前に新revisionのlayoutを書かない。
+- 対応は旧新のprojected graphを使う。node identityは親からの論理scope owner task名・operation・正規loop-modeの連鎖に当該task名・operation・正規loop-modeを加えた組で、一意に対応する場合だけ引き継ぐ。正規loop-modeは`for`、`while`、`repeat-until`または非loopを区別する。pointer、配列index、順番はidentityに使わないため、並べ替え、parameter変更、display name変更は位置を保つ。task名変更、operation変更、loop-mode変更、scope移動、曖昧候補、追加・削除nodeは引き継がず自動配置に任せる。
+- 表示scopeもowner連鎖の一意一致で対応付ける。同じdescendant nodeが親のexpanded loop表示と直接child表示にある場合は別々のscope snapshot entryとして扱う。scope entry/exitとloop start/endは対応するscopeまたはloop ownerに従い、legacy loop owner pointerはsourceとtargetの両方に同じloop startが存在する場合に限り保持する。
+- コピーsnapshotはtarget graphのlayout API membershipとshape制約で検証し、対応しないscope/node/endpointや無効shapeは除く。コピー結果が空ならlayout revisionを作らない。空でない場合はtarget `layout_revision=0`をexpected値とするCASで新revision 1を作る。既存target layoutは上書きしない。旧layout snapshotとexecution layout pinは変更しない。
+- graph projection、source layout read、mapping、target CAS writeの失敗は診断warningを記録し、definition updateを成功のまま返す。そのdefinition revisionへの後続自動retryやbackfillは行わない。layout store schemaやdefinition revision/hash/ETag/API応答契約は変更しない。
+- L4はdefinition更新APIを通す自動テストで、並べ替えとparameter変更、削除/追加、rename/type change/曖昧候補、scope/loop endpoint、no-op/失敗、target CAS競合、layout失敗後の非阻害と再試行なしを確認する。実機dogfoodは行わない。
 
 ## L1 HTTP契約
 
