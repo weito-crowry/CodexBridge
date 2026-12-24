@@ -1607,6 +1607,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
         source_changed = previous_model is None or previous_model.source_yaml != source_yaml
         if not source_changed and layout_source_identity is None:
             layout_source_identity = self._layout_source_identity
+        previous_scope = self.current_scope_pointer
+        previous_selection = set(self._selected_node_pointers)
+        if self._selected_display_id is not None:
+            previous_selection.add(self._selected_display_id)
+        previous_property_path = (
+            self._selected_property.path if self._selected_property is not None else None
+        )
         previous_layout_model = self._layout_source_model
         previous_layout_preview_dirty = self.layout_preview_dirty if source_changed else False
         can_carry_layout = bool(
@@ -1621,6 +1628,57 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._draft_layout_baseline_snapshot_for_reprojection() if can_carry_layout else None
         )
         next_model = parse_workflow_definition_graph(source_yaml)
+        preserve_reprojected_view = bool(
+            previous_model is not None
+            and previous_model.error is None
+            and next_model.error is None
+            and layout_source_identity is not None
+            and layout_source_identity == self._layout_source_identity
+        )
+        reprojected_scope = previous_scope
+        reprojected_selection: dict[str, str] = {}
+        reprojected_expanded_loops: set[str] = set()
+        reprojected_property_path: tuple[str | int, ...] | None = None
+        if preserve_reprojected_view and previous_model is not None:
+            reprojected_scope, reprojected_selection, reprojected_expanded_loops = (
+                self._map_reprojected_view_state(
+                    previous_model,
+                    next_model,
+                    previous_scope,
+                    previous_selection,
+                    self._expanded_loop_pointers,
+                )
+            )
+            old_single_selection = self._selected_display_id
+            if old_single_selection is None and len(previous_selection) == 1:
+                old_single_selection = next(iter(previous_selection))
+            mapped_single_selection = reprojected_selection.get(old_single_selection or "")
+            if previous_property_path is not None and mapped_single_selection is not None:
+                mapped_node_pointer = mapped_single_selection
+                if mapped_single_selection.startswith("@loop:"):
+                    suffix = next(
+                        (
+                            value
+                            for value in (":start", ":end")
+                            if mapped_single_selection.endswith(value)
+                        ),
+                        None,
+                    )
+                    mapped_node_pointer = (
+                        mapped_single_selection[len("@loop:") : -len(suffix)]
+                        if suffix is not None
+                        else ""
+                    )
+                mapped_node = next(
+                    (node for node in next_model.nodes if node.pointer == mapped_node_pointer),
+                    None,
+                )
+                if (
+                    mapped_node is not None
+                    and sum(prop.path == previous_property_path for prop in mapped_node.properties)
+                    == 1
+                ):
+                    reprojected_property_path = previous_property_path
         carried_entries: dict[LayoutItemIdentity, dict[str, object]] = {}
         carried_baseline_entries: dict[LayoutItemIdentity, dict[str, object]] = {}
         if can_carry_layout and previous_layout_model is not None and source_layout is not None:
@@ -1667,7 +1725,6 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._shape_preview_positions.clear()
         self._layout_reset_all_preview = False
         self._layout_preview_changed = False
-        prior_scope = self.current_scope_pointer
         self.model = next_model
         self._stale = False
         self._sync_layout_editing_controls()
@@ -1678,10 +1735,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
             else:
                 self.status_label.setText(tr("Graph fallback required · {p0}", p0=self.model.error))
         else:
-            if not any(scope.pointer == prior_scope for scope in self.model.scopes):
+            if preserve_reprojected_view:
+                self.current_scope_pointer = reprojected_scope
+                self._expanded_loop_pointers = reprojected_expanded_loops
+            elif not any(scope.pointer == previous_scope for scope in self.model.scopes):
                 self.current_scope_pointer = "/do"
             else:
-                self.current_scope_pointer = prior_scope
+                self.current_scope_pointer = previous_scope
             reason = ", ".join(self.model.reasons)
             self.status_label.setText(
                 tr("Graph is partial · {p0}", p0=reason) if reason else tr("Graph view is ready")
@@ -1694,7 +1754,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._terminal_message_baseline = None
         self._selected_property_row = -1
         self._selected_case_index = None
-        self._rebuild()
+        self._rebuild(
+            preserve_view=preserve_reprojected_view,
+            selected_display_ids=(
+                set(reprojected_selection.values()) if preserve_reprojected_view else None
+            ),
+            selected_property_path=reprojected_property_path,
+        )
         return True
 
     def _carry_forward_draft_layout_entries(
@@ -1723,6 +1789,139 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     if isinstance(display_id, str) and isinstance(raw_entry, Mapping):
                         entries[(scope_pointer, display_id)] = dict(raw_entry)
         return entries
+
+    def _map_reprojected_view_state(
+        self,
+        previous_model: WorkflowDefinitionGraph,
+        next_model: WorkflowDefinitionGraph,
+        current_scope: str,
+        selected_display_ids: set[str],
+        expanded_loop_pointers: set[str],
+    ) -> tuple[str, dict[str, str], set[str]]:
+        root_scope = next(
+            (scope.pointer for scope in next_model.scopes if scope.parent_pointer is None), "/do"
+        )
+        previous_members = _layout_display_items_by_scope(previous_model)
+        next_members = _layout_display_items_by_scope(next_model)
+        if current_scope not in previous_members:
+            return root_scope, {}, set()
+
+        scope_entry_id = f"@scope:{current_scope}:entry"
+        current_members = set(previous_members[current_scope])
+        current_entries: dict[str, dict[str, object]] = {scope_entry_id: {"x": 0, "y": 0}}
+        selection_tokens: dict[str, int] = {}
+        next_token = 0
+        for display_id in sorted(selected_display_ids):
+            if display_id not in current_members:
+                continue
+            if display_id == scope_entry_id:
+                selection_tokens[display_id] = 0
+                continue
+            next_token += 1
+            current_entries[display_id] = {"x": next_token, "y": 0}
+            selection_tokens[display_id] = next_token
+
+        previous_scope_members = {
+            pointer: set(items) for pointer, items in previous_members.items()
+        }
+        previous_scope_members[current_scope].add(scope_entry_id)
+        next_scope_members = {pointer: set(items) for pointer, items in next_members.items()}
+        for scope_pointer in next_scope_members:
+            next_scope_members[scope_pointer].add(f"@scope:{scope_pointer}:entry")
+        try:
+            carried_current = carry_forward_definition_layout(
+                {"schema_version": 1, "scopes": {current_scope: current_entries}},
+                _layout_identity_graph(previous_model),
+                _layout_identity_graph(next_model),
+                previous_nodes_by_scope=previous_scope_members,
+                new_nodes_by_scope=next_scope_members,
+            )
+        except (TypeError, ValueError):
+            carried_current = {"schema_version": 1, "scopes": {}}
+
+        raw_current_scopes = carried_current.get("scopes")
+        if not isinstance(raw_current_scopes, Mapping) or len(raw_current_scopes) != 1:
+            mapped_scope = root_scope
+            mapped_selection: dict[str, str] = {}
+        else:
+            raw_scope_pointer, raw_entries = next(iter(raw_current_scopes.items()))
+            if not isinstance(raw_scope_pointer, str) or not isinstance(raw_entries, Mapping):
+                mapped_scope = root_scope
+                mapped_selection = {}
+            else:
+                mapped_scope = raw_scope_pointer
+                mapped_selection = {}
+                for old_display_id, token in selection_tokens.items():
+                    if token == 0:
+                        scope_entry_display_id = f"@scope:{mapped_scope}:entry"
+                        if scope_entry_display_id in raw_entries:
+                            mapped_selection[old_display_id] = scope_entry_display_id
+                        continue
+                    mapped_display_id = next(
+                        (
+                            display_id
+                            for display_id, entry in raw_entries.items()
+                            if isinstance(display_id, str)
+                            and isinstance(entry, Mapping)
+                            and entry.get("x") == token
+                            and entry.get("y") == 0
+                        ),
+                        None,
+                    )
+                    if mapped_display_id is not None:
+                        mapped_selection[old_display_id] = mapped_display_id
+
+        loop_entries_by_scope: dict[str, dict[str, dict[str, object]]] = {}
+        for scope_pointer, members in previous_members.items():
+            loop_entries: dict[str, dict[str, object]] = {}
+            for loop_pointer in expanded_loop_pointers:
+                display_id = f"@loop:{loop_pointer}:start"
+                if display_id in members:
+                    loop_entries[display_id] = {"x": 0, "y": 0}
+            if loop_entries:
+                loop_entries_by_scope[scope_pointer] = loop_entries
+        mapped_expanded_loops: set[str] = set()
+        if loop_entries_by_scope:
+            try:
+                carried_loops = carry_forward_definition_layout(
+                    {"schema_version": 1, "scopes": loop_entries_by_scope},
+                    _layout_identity_graph(previous_model),
+                    _layout_identity_graph(next_model),
+                    previous_nodes_by_scope=previous_members,
+                    new_nodes_by_scope=next_members,
+                )
+            except (TypeError, ValueError):
+                carried_loops = {"schema_version": 1, "scopes": {}}
+            raw_loop_scopes = carried_loops.get("scopes")
+            if isinstance(raw_loop_scopes, Mapping):
+                for raw_entries in raw_loop_scopes.values():
+                    if not isinstance(raw_entries, Mapping):
+                        continue
+                    for display_id in raw_entries:
+                        if (
+                            isinstance(display_id, str)
+                            and display_id.startswith("@loop:")
+                            and display_id.endswith(":start")
+                        ):
+                            mapped_expanded_loops.add(display_id[len("@loop:") : -len(":start")])
+        return mapped_scope, mapped_selection, mapped_expanded_loops
+
+    def _restore_property_path(self, path: tuple[str | int, ...] | None) -> None:
+        if path is None:
+            return
+        matching_rows = [
+            row
+            for row in range(self.property_list.count())
+            if self.property_list.item(row).data(Qt.ItemDataRole.UserRole) == path
+        ]
+        if len(matching_rows) != 1:
+            return
+        row = matching_rows[0]
+        item = self.property_list.item(row)
+        self._restoring_selection = True
+        self.property_list.setCurrentRow(row)
+        self._restoring_selection = False
+        self._property_selection_changed(item, None)
 
     @staticmethod
     def _flatten_draft_layout_snapshot(
@@ -2001,10 +2200,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
         elif self.has_unapplied_property_fragment:
             self.status_label.setText(tr("Apply or discard the property fragment first"))
 
-    def clear_unapplied_property_fragment(self) -> None:
-        self._selected_property = None
+    def clear_unapplied_property_fragment(self, *, preserve_selection: bool = False) -> None:
+        if not preserve_selection:
+            self._selected_property = None
+            self._selected_property_row = -1
         self._property_fragment_baseline = None
-        self._selected_property_row = -1
         _set_plain_text_without_signal(self.property_editor, "")
         self._update_property_controls()
 
@@ -2446,11 +2646,14 @@ class WorkflowDefinitionGraphWidget(QWidget):
         preserve_view: bool = False,
         selected_pointer: str | None = None,
         selected_display_id: str | None = None,
+        selected_display_ids: set[str] | None = None,
+        selected_property_path: tuple[str | int, ...] | None = None,
     ) -> None:
         self.graph_view.cancel_node_move_gesture()
         self._invalidate_layout_history()
         selected_edge = self._selected_edge
         transform = self.graph_view.transform()
+        user_adjusted_view = self.graph_view._user_adjusted_view
         horizontal = self.graph_view.horizontalScrollBar().value()
         vertical = self.graph_view.verticalScrollBar().value()
         prior_scene_rect = self.graph_scene.sceneRect()
@@ -3071,7 +3274,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._visible_items = visible
         if preserve_view:
             self.graph_view.setTransform(transform)
-            self.graph_view._user_adjusted_view = True
+            self.graph_view._user_adjusted_view = user_adjusted_view
             self.graph_view.horizontalScrollBar().setValue(horizontal)
             self.graph_view.verticalScrollBar().setValue(vertical)
             self.graph_view.sync_zoom_state()
@@ -3081,8 +3284,18 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._sync_shape_controls()
         self._sync_layout_arrangement_controls()
         self._update_property_controls()
-        if selected_display_id is not None and selected_display_id in self._display_items:
+        if selected_display_ids is not None:
+            visible_selection = selected_display_ids.intersection(self._display_items)
+            if len(visible_selection) == 1:
+                self._select_display_item(next(iter(visible_selection)))
+                self._restore_property_path(selected_property_path)
+            elif len(visible_selection) > 1:
+                self._replace_node_selection(visible_selection)
+            else:
+                self._selection_changed()
+        elif selected_display_id is not None and selected_display_id in self._display_items:
             self._select_display_item(selected_display_id)
+            self._restore_property_path(selected_property_path)
         elif selected_pointer is not None:
             self.select_node(selected_pointer)
         elif selected_edge is not None:

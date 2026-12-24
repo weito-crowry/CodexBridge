@@ -120,6 +120,30 @@ def _apply_graph_property(
     QApplication.processEvents()
 
 
+def _set_user_adjusted_graph_view(widget: WorkflowDefinitionGraphWidget) -> tuple[object, int, int]:
+    view = widget.graph_view
+    view.reset_transform_to(1.37, user_adjusted=True)
+    QApplication.processEvents()
+    horizontal = view.horizontalScrollBar()
+    vertical = view.verticalScrollBar()
+    horizontal.setValue((horizontal.minimum() + horizontal.maximum()) // 2)
+    vertical.setValue((vertical.minimum() + vertical.maximum()) // 2)
+    return view.transform(), horizontal.value(), vertical.value()
+
+
+def _assert_graph_view_preserved(
+    widget: WorkflowDefinitionGraphWidget,
+    state: tuple[object, int, int],
+    *,
+    user_adjusted: bool = True,
+) -> None:
+    transform, horizontal, vertical = state
+    assert widget.graph_view.transform() == transform
+    assert widget.graph_view.horizontalScrollBar().value() == horizontal
+    assert widget.graph_view.verticalScrollBar().value() == vertical
+    assert widget.graph_view._user_adjusted_view is user_adjusted
+
+
 def test_saved_layout_baseline_applies_by_scope_and_preview_undo_returns_to_baseline() -> None:
     _app()
     source = "\n".join(
@@ -288,6 +312,164 @@ def test_property_draft_reprojection_preserves_parent_child_and_endpoint_layout(
     dialog.force_close()
 
 
+def test_property_apply_preserves_user_view_and_selected_property_path() -> None:
+    _app()
+    dialog = _load_editable_graph(_sample_while_source())
+    widget = dialog.graph_widget
+    model = widget.model
+    definition_id = dialog.current_definition_id
+    assert model is not None and model.error is None
+    assert definition_id is not None
+    loop = next(node for node in model.nodes if node.name == "while-loop")
+    assert (
+        widget.apply_saved_layout_baseline(definition_id, 1, 0, {"schema_version": 1, "scopes": {}})
+        == "applied"
+    )
+    view_state = _set_user_adjusted_graph_view(widget)
+    property_path = ("metadata", "codexbridge-loop", "max_iterations")
+
+    _apply_graph_property(
+        dialog,
+        node_pointer=loop.pointer,
+        property_path=property_path,
+        fragment="4",
+    )
+
+    assert "max_iterations: 4" in dialog.yaml_editor.toPlainText()
+    assert widget._selected_pointer == loop.pointer
+    assert widget._selected_display_id == f"@loop:{loop.pointer}:start"
+    assert widget._selected_property is not None
+    assert widget._selected_property.path == property_path
+    assert widget.property_editor.toPlainText() == "4"
+    assert not widget.has_unapplied_property_fragment
+    _assert_graph_view_preserved(widget, view_state)
+    dialog.force_close()
+
+
+def test_yaml_reprojection_preserves_child_scope_loop_selection_property_and_view() -> None:
+    _app()
+    source = _sample_while_source()
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    model = widget.model
+    definition_id = dialog.current_definition_id
+    assert model is not None and model.error is None
+    assert definition_id is not None
+    loop = next(node for node in model.nodes if node.name == "while-loop")
+    child = next(node for node in model.nodes if node.name == "increment-iteration")
+    child_scope = loop.child_scope
+    assert child_scope is not None
+    assert (
+        widget.apply_saved_layout_baseline(definition_id, 1, 0, {"schema_version": 1, "scopes": {}})
+        == "applied"
+    )
+
+    widget._toggle_loop(loop.pointer)
+    assert loop.pointer in widget._expanded_loop_pointers
+    assert widget.select_node(loop.pointer)
+    assert widget.open_child_scope_button.isEnabled()
+    widget.open_child_scope_button.click()
+    assert widget.current_scope_pointer == child_scope
+    assert widget.select_node(child.pointer)
+    property_path = child.properties[0].path
+    property_item = next(
+        widget.property_list.item(index)
+        for index in range(widget.property_list.count())
+        if widget.property_list.item(index).data(Qt.ItemDataRole.UserRole) == property_path
+    )
+    widget.property_list.setCurrentItem(property_item)
+    view_state = _set_user_adjusted_graph_view(widget)
+
+    changed_source = source.replace(
+        "do:\n  - initialize-iteration",
+        "do:\n  - before-loop: {set: {value: -1}}\n  - initialize-iteration",
+        1,
+    )
+    assert changed_source != source
+    dialog.yaml_editor.setPlainText(changed_source)
+    dialog._graph_refresh_timer.stop()
+    dialog._refresh_graph_if_visible()
+
+    changed_model = widget.model
+    assert changed_model is not None and changed_model.error is None
+    changed_loop = next(node for node in changed_model.nodes if node.name == "while-loop")
+    changed_child = next(node for node in changed_model.nodes if node.name == "increment-iteration")
+    changed_scope = changed_loop.child_scope
+    assert changed_scope is not None and changed_child.scope_pointer == changed_scope
+    assert changed_scope != child_scope
+    assert widget.current_scope_pointer == changed_scope
+    assert changed_loop.pointer in widget._expanded_loop_pointers
+    assert widget._selected_pointer == changed_child.pointer
+    assert widget._selected_display_id == changed_child.pointer
+    assert widget._selected_property is not None
+    assert widget._selected_property.path == property_path
+    _assert_graph_view_preserved(widget, view_state)
+
+    widget.current_scope_pointer = "/do"
+    widget._rebuild(preserve_view=True)
+    assert f"@loop:{changed_loop.pointer}:start" in widget._display_items
+    dialog.force_close()
+
+
+def test_reprojection_preserves_virtual_endpoint_and_removed_scope_returns_to_root() -> None:
+    _app()
+    source = _sample_while_source()
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    model = widget.model
+    definition_id = dialog.current_definition_id
+    assert model is not None and model.error is None
+    assert definition_id is not None
+    assert (
+        widget.apply_saved_layout_baseline(definition_id, 1, 0, {"schema_version": 1, "scopes": {}})
+        == "applied"
+    )
+    loop = next(node for node in model.nodes if node.name == "while-loop")
+    initial_scope = loop.child_scope
+    assert initial_scope is not None
+    assert widget.select_node(loop.pointer)
+    assert widget.open_child_scope_button.isEnabled()
+    widget.open_child_scope_button.click()
+    entry_display_id = f"@scope:{initial_scope}:entry"
+    assert entry_display_id in widget._display_items
+    widget._select_display_item(entry_display_id)
+    assert widget._selected_display_id == entry_display_id
+    view_state = _set_user_adjusted_graph_view(widget)
+
+    reordered_source = source.replace(
+        "do:\n  - initialize-iteration",
+        "do:\n  - before-loop: {set: {value: -1}}\n  - initialize-iteration",
+        1,
+    )
+    dialog.yaml_editor.setPlainText(reordered_source)
+    dialog._graph_refresh_timer.stop()
+    dialog._refresh_graph_if_visible()
+    changed_model = widget.model
+    assert changed_model is not None and changed_model.error is None
+    changed_loop = next(node for node in changed_model.nodes if node.name == "while-loop")
+    changed_scope = changed_loop.child_scope
+    assert changed_scope is not None and changed_scope != initial_scope
+    assert widget.current_scope_pointer == changed_scope
+    assert widget._selected_display_id == f"@scope:{changed_scope}:entry"
+    _assert_graph_view_preserved(widget, view_state)
+
+    loop_removed_source = _simple_graph_source(
+        [
+            "initialize-iteration: {set: {value: 0}}",
+            "result: {set: {value: 1}}",
+        ]
+    )
+    dialog.yaml_editor.setPlainText(loop_removed_source)
+    dialog._graph_refresh_timer.stop()
+    dialog._refresh_graph_if_visible()
+    assert widget.model is not None and widget.model.error is None
+    assert widget.current_scope_pointer == "/do"
+    assert widget._selected_display_id is None
+    assert not widget._selected_node_pointers
+    _assert_graph_view_preserved(widget, view_state)
+    dialog.force_close()
+
+
 def test_yaml_draft_reprojection_keeps_semantic_layout_and_excludes_changed_items() -> None:
     _app()
     source = _simple_graph_source(
@@ -371,6 +553,120 @@ def test_yaml_draft_reprojection_keeps_semantic_layout_and_excludes_changed_item
     dialog.force_close()
 
 
+def test_reprojected_multi_selection_uses_semantics_and_clears_ambiguous_changes() -> None:
+    _app()
+    source = _simple_graph_source(
+        [
+            "alpha: {set: {value: 1}}",
+            "beta: {set: {value: 2}}",
+            "gamma: {set: {value: 3}}",
+            "ambiguous: {set: {value: 4}}",
+        ]
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    model = widget.model
+    definition_id = dialog.current_definition_id
+    assert model is not None and model.error is None
+    assert definition_id is not None
+    assert (
+        widget.apply_saved_layout_baseline(definition_id, 1, 0, {"schema_version": 1, "scopes": {}})
+        == "applied"
+    )
+    prior = {node.name: node.pointer for node in model.nodes}
+    assert widget._replace_node_selection({prior["alpha"], prior["beta"], prior["ambiguous"]})
+    view_state = _set_user_adjusted_graph_view(widget)
+
+    reordered_source = _simple_graph_source(
+        [
+            "gamma: {set: {value: 3}}",
+            "ambiguous: {set: {value: 4}}",
+            "alpha: {set: {value: 1}}",
+            "beta: {set: {value: 2}}",
+        ]
+    )
+    dialog.yaml_editor.setPlainText(reordered_source)
+    dialog._graph_refresh_timer.stop()
+    dialog._refresh_graph_if_visible()
+    reordered_model = widget.model
+    assert reordered_model is not None and reordered_model.error is None
+    current = {node.name: node.pointer for node in reordered_model.nodes}
+    assert widget._selected_node_pointers == {
+        current["alpha"],
+        current["beta"],
+        current["ambiguous"],
+    }
+    _assert_graph_view_preserved(widget, view_state)
+
+    changed_source = _simple_graph_source(
+        [
+            "gamma: {set: {value: 3}}",
+            "alpha: {call: {workflow: alpha}}",
+            "beta-renamed: {set: {value: 2}}",
+            "ambiguous: {set: {value: 4}}",
+            "ambiguous: {set: {value: 5}}",
+        ]
+    )
+    dialog.yaml_editor.setPlainText(changed_source)
+    dialog._graph_refresh_timer.stop()
+    dialog._refresh_graph_if_visible()
+    assert not widget._selected_node_pointers
+    assert widget._selected_display_id is None
+    assert widget._selected_pointer is None
+
+    changed_model = widget.model
+    assert changed_model is not None and changed_model.error is None
+    gamma = next(node for node in changed_model.nodes if node.name == "gamma")
+    assert widget.select_node(gamma.pointer)
+    deleted_source = _simple_graph_source(
+        [
+            "alpha: {call: {workflow: alpha}}",
+            "beta-renamed: {set: {value: 2}}",
+            "ambiguous: {set: {value: 4}}",
+            "ambiguous: {set: {value: 5}}",
+        ]
+    )
+    dialog.yaml_editor.setPlainText(deleted_source)
+    dialog._graph_refresh_timer.stop()
+    dialog._refresh_graph_if_visible()
+    assert not widget._selected_node_pointers
+    assert widget._selected_pointer is None
+    _assert_graph_view_preserved(widget, view_state)
+    dialog.force_close()
+
+
+def test_reprojection_different_revision_fits_but_same_revision_keeps_explicit_fit_state() -> None:
+    _app()
+    source = _simple_graph_source(["first: {set: {value: 1}}", "second: {set: {value: 2}}"])
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    definition_id = dialog.current_definition_id
+    assert definition_id is not None
+    assert (
+        widget.apply_saved_layout_baseline(definition_id, 1, 0, {"schema_version": 1, "scopes": {}})
+        == "applied"
+    )
+    first_model = widget.model
+    assert first_model is not None and first_model.error is None
+    first_pointer = next(node.pointer for node in first_model.nodes if node.name == "first")
+    assert widget.select_node(first_pointer)
+    _set_user_adjusted_graph_view(widget)
+
+    second_source = source.replace("value: 1", "value: 10")
+    assert widget.set_source(second_source, layout_source_identity=(definition_id, 2))
+    assert widget._selected_pointer is None
+    assert not widget.graph_view._user_adjusted_view
+
+    widget.graph_view.fit_graph()
+    fit_transform = widget.graph_view.transform()
+    assert not widget.graph_view._user_adjusted_view
+    third_source = second_source.replace("value: 10", "value: 11")
+    assert widget.set_source(third_source, layout_source_identity=(definition_id, 2))
+    assert widget.graph_view.transform() == fit_transform
+    assert not widget.graph_view._user_adjusted_view
+    dialog.force_close()
+
+
 def test_existing_layout_preview_survives_draft_reprojection_and_can_be_discarded() -> None:
     _app()
     source = _simple_graph_source(["first: {set: {value: 1}}"])
@@ -429,12 +725,14 @@ def test_invalid_yaml_intermediate_keeps_layout_for_next_valid_draft() -> None:
         "scopes": {"/do": {pointer: {"x": 340, "y": -220, "shape": "ellipse"}}},
     }
     assert widget.apply_saved_layout_baseline(definition_id, 1, 2, baseline) == "applied"
+    assert widget.select_node(pointer)
 
     dialog.yaml_editor.setPlainText("document: {name: graph}\ndo: [\n")
     dialog._graph_refresh_timer.stop()
     dialog._refresh_graph_if_visible()
     assert widget.model is not None and widget.model.error is not None
     assert widget.saved_layout_loaded and widget.saved_layout_revision == 2
+    assert widget._selected_pointer is None
 
     corrected_source = source.replace("value: 1", "value: 2")
     dialog.yaml_editor.setPlainText(corrected_source)
@@ -444,6 +742,7 @@ def test_invalid_yaml_intermediate_keeps_layout_for_next_valid_draft() -> None:
     assert widget._display_items[pointer].pos() == QPointF(340, -220)
     assert widget._display_items[pointer]._shape == "ellipse"
     assert widget.saved_layout_loaded and widget.saved_layout_revision == 2
+    assert widget._selected_pointer is None
     dialog.force_close()
 
 

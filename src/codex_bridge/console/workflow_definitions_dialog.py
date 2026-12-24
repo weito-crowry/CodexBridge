@@ -1302,8 +1302,8 @@ class WorkflowDefinitionEditorWidget(QWidget):
                 tr("Property was not applied · {p0}", p0=result.error or "invalid edit")
             )
             return
-        self.graph_widget.clear_unapplied_property_fragment()
-        self._apply_source_candidate(expected_source, result.source, node_pointer)
+        self.graph_widget.clear_unapplied_property_fragment(preserve_selection=True)
+        self._apply_source_candidate(expected_source, result.source, None)
 
     def _apply_graph_structure_edit(
         self, action: str, raw_payload: object, expected_source: str
@@ -1512,12 +1512,23 @@ class WorkflowDefinitionEditorWidget(QWidget):
             return False
         updated_model = self.graph_widget.model
         if selected_pointer is not None:
-            if updated_model is not None and selected_pointer in {
-                scope.pointer for scope in updated_model.scopes
-            }:
-                self.graph_widget.current_scope_pointer = selected_pointer
-                self.graph_widget.refresh()
-            else:
+            scope_pointers = (
+                {scope.pointer for scope in updated_model.scopes}
+                if updated_model is not None and updated_model.error is None
+                else set()
+            )
+            if selected_pointer in scope_pointers:
+                if self.graph_widget.current_scope_pointer != selected_pointer:
+                    self.graph_widget.current_scope_pointer = selected_pointer
+                    self.graph_widget._rebuild(preserve_view=True)
+            elif selected_pointer in self.graph_widget._display_items:
+                if self.graph_widget._selected_display_id != selected_pointer:
+                    self.graph_widget._select_display_item(selected_pointer)
+            elif (
+                updated_model is not None
+                and selected_pointer in self.graph_widget.node_items
+                and self.graph_widget._selected_pointer != selected_pointer
+            ):
                 self.graph_widget.select_node(selected_pointer)
         self.graph_widget.set_read_only(
             self._draft_kind == "none"
