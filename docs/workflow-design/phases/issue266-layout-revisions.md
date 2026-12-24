@@ -10,7 +10,7 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | --- | --- | --- |
 | L1 | 独立SQLite snapshot store、座標とshapeのv1 payload、CAS、履歴・exact read REST API | 実装済み |
 | L2 | 座標とshapeの保存・復元・reset | L2-A read/apply、L2-B save/discard/resetに加え、scope/loop endpointと表示scope別配置を実装。PR #351反映後のBridge/Console再起動を経た実機受入はユーザー報告でOK |
-| L3 | 実行グラフとのlayout共有 | 実装済み（このslice） |
+| L3 | 実行グラフとのlayout共有 | L3-A実機受入はユーザー報告5/5 PASS（Codex再観測なし）、L3-B実装・検証済み |
 | L4 | definition revision作成時の明確なnode対応だけを引き継ぐ処理。過去layoutは維持し、未対応nodeは自動配置へ委ねる | 後続 |
 | L5 | Workflow単位の`flow_direction`。座標とは独立し、座標移動では変更しない | 後続 |
 | L6 | node-local custom portsとedge endpoint override | 後続 |
@@ -34,18 +34,26 @@ L2のendpoint拡張では、scope entry/exitとloop start/endを通常nodeと同
 - 保存中はlayout編集と保存・破棄・resetを止める。409または応答不明時はpreviewを残してbaseline再取得を要求し、GET成功後にユーザーが明示再試行する。自動retryや競合上書きは行わない。
 - 保存成功時はresponse identity、schema、revision、snapshotを検証してbaselineを更新し、previewとUndo/Redo履歴を初期化する。選択とpan/zoomを保つ。
 
-## L3 実行グラフへの適用
+## L3-A 実行グラフへの適用
 
-- 実行画面はread-onlyのまま、既存`GET /layout`をexecution snapshotにpinnedされた正確な`definition_id`と`definition_revision`で呼び出す。このL3 sliceではrun開始時のlayout revision pinを作らず、その定義revisionで現在最新のlayout snapshotを使う。
+- 実行画面はread-onlyのまま、既存`GET /layout`をexecution snapshotにpinnedされた正確な`definition_id`と`definition_revision`で呼び出す。L3-Aではrun開始時layout revision pinを作らず、その定義revisionで現在最新のlayout snapshotを使った。
 - rootはexecution snapshotのroot definition identityを使う。D6 childは現在選択中execution identityと、そのexecutionにpinnedされたdefinition identityを使う。同じdefinition revisionのexecution間でlayoutは共有する。identityが取れない場合、旧run、またはchildの保存graphがなく観測pointerへfallbackする表示には適用しない。latest definitionへのfallbackはしない。
 - loop候補を含むrootでは既存のexact definition graph GETで同一pinned definition revisionの静的構造を取得し、loop mode、子scope、loop edge routeを定義graphと揃える。取得に失敗した場合は既存の実行projection表示を保つ。通常のloop候補がないrootにはこの静的graph GETを行わない。
 - layout取得はrun/scope選択または画面再open/明示refreshに対して行い、通常のstatus/event pollingでは繰り返さない。controllerのepoch、選択generation、graph scope generation、実行identity、definition identityを照合し、遅延responseや認証切替後の結果を捨てる。child graph取得とevent pollingは継続する。
 - 座標とshapeはdefinition graphと同じv1 snapshot parserおよび表示scope lookupを使う。通常node、scope entry/exit、loop start/endを適用し、legacy loop pointerの値は所属scopeを直接表示するloop startに限ってfallbackする。expanded loop descendantは画面で直接表示されている最上位scopeのkeyでlookupし、child scopeを直接開いたgraphとは分離する。
 - 座標とshapeはedge構築前に適用する。未保存itemは従来の自動配置に残し、edge/label/switch/loopの接続はlayout後のnode geometryから計算する。取得失敗や不正responseはnon-blockingで自動配置へfallbackし、同一definition revisionの有効baselineがすでにあれば保持する。他identityのbaselineは流用しない。
 - V1実行graph snapshotにはexact pinned definition identityが含まれないため、L3 layoutを適用しない。既存V1表示を維持する。
-- 実行台帳、YAML、definition revision/hash/ETag/binding、DB schema、REST契約は変更しない。run開始時layout pin、L4以降のcarry-forward/flow direction/ports/display metadata/property UIは追加しない。
+- L3-A実機受入: ユーザー報告で5/5 PASS。Codexによる再観測は行っていない。
 
-承認済み方針変更・後続実装: ユーザーは実行開始時にLayout Revisionを固定することを希望している。root executionと各D6 child executionについて、それぞれの開始時にpinned definition ID/revisionに対応するLayout Revisionを固定し、revision 0も明示的に固定する。履歴表示は既存のexact layout GETで固定値を取得する。layout revisionが記録されていない旧runでは、同じpinned definition revisionの最新layoutをfallbackとして表示し、当時の配置ではないことを明示する。旧runの履歴に対する推測backfillは禁止する。この変更は今回のL3 loop projection修正へ混ぜず、永続化/APIを扱う独立PRとして、ChatGPTによる詳細設計と個別指示の後に実装する。
+## L3-B execution Layout Revision pin
+
+- rootおよび各D6 child executionは、開始時に正確なpinned definition ID/revisionに対応する最新Layout Revisionを一度読み取る。`pin_latest`は既存rowがあれば返し、再開・再試行・reconciliation・再起動で再取得しない。childは親pinを使わずchild execution identityでpinする。
+- `workflow_execution_layout_pins.sqlite`は表示専用DBで、`user_version=1`、execution/workflow/definition identity、`pin_state`、layout revision、作成時刻を保持する。`pinned`のrevision 0は明示値。read failureは`unavailable`として保存し、業務実行を止めない。過去executionへのbackfillはしない。
+- V2 execution snapshotは各root/child scopeにoptionalな`layout_pin`を返す。`pinned`は既存exact `GET /layouts/{layout_revision}`を使用し、revision 0は空snapshotを読む。pin fieldのないexecutionはlatest `GET /layout`へfallbackし、当時の配置ではない旨を表示する。通常これは旧runだが、pin DBへの書込み自体ができずrowが残らない新規runも区別できない。明示unavailableやexact GET失敗でlatestへfallbackしない。
+- request/cache identityにはdefinition ID/revision、pinned revisionまたはlegacy-latest/unavailable state、選択execution identityを含める。遅延responseを捨て、同一definition revisionの別run/childが異なるpinを持てるよう分離する。
+- 既存L3-A loop graph/overlayを維持する。実行台帳、YAML、definition revision/hash/ETag/binding、既存definition DB、DBOS schema、definition REST契約は変更しない。L4以降は追加しない。
+
+L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の場合はその値をpinし、後日保存されたrevisionへ進めない。layout storeの読取失敗はpin DBに`unavailable`として保存し、Consoleにも開始時取得不能と表示する。pin DB自体の作成・書込みに失敗した場合は実行を続けるため、unavailable rowを永続化できない。pin DBが欠落中、または書込み失敗後も読取可能で該当rowがない場合、後のreadでは旧runのpin欠落と区別できず、latest layoutを表示することがある。この場合は「保存済みrevisionなし・最新表示は実行当時とは限らない」とConsoleに表示する。既存pin DBを読み取れない場合は明示unavailableを表示する。いずれもpin永続化の保証にはならず、自動retryや履歴backfillは行わない。
 
 ## L1 HTTP契約
 

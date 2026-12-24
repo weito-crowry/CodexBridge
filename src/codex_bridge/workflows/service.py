@@ -43,6 +43,7 @@ from .contracts import (
 )
 from .definitions import DefinitionRepositoryUnavailable, WorkflowDefinitionRepository
 from .diagnostic_log import append_lifecycle_event, read_lifecycle_events
+from .execution_layout_pins import WorkflowExecutionLayoutPinStore
 from .manager import (
     WorkflowManagerError,
     WorkflowWorkerStatus,
@@ -1092,6 +1093,13 @@ class WorkflowService:
                 workflow_id=row.workflow_id,
                 request_digest=row.request_digest,
             )
+            _pin_execution_layout(
+                self._state_root,
+                execution_id=row.run_id,
+                workflow_id=row.workflow_id,
+                definition_id=prepared.definition_id,
+                definition_revision=prepared.revision,
+            )
             diagnostic = WorkflowStartupDiagnostic(
                 row.workflow_id,
                 row.run_id,
@@ -1399,6 +1407,13 @@ class WorkflowService:
             run_id=row.run_id,
             workflow_id=row.workflow_id,
             request_digest=row.request_digest,
+        )
+        _pin_execution_layout(
+            self._state_root,
+            execution_id=row.run_id,
+            workflow_id=row.workflow_id,
+            definition_id=prepared.definition_id,
+            definition_revision=prepared.revision,
         )
         diagnostic = WorkflowStartupDiagnostic(
             row.workflow_id,
@@ -1745,6 +1760,14 @@ class WorkflowService:
     ) -> WorkflowSnapshot:
         starting_state_persisted = False
         try:
+            if prepared.saved_reference is not None:
+                _pin_execution_layout(
+                    self._state_root,
+                    execution_id=row.run_id,
+                    workflow_id=row.workflow_id,
+                    definition_id=prepared.saved_reference.definition_id,
+                    definition_revision=prepared.saved_reference.revision,
+                )
             diagnostic.begin(WorkflowStartupStage.STARTING_STATE_PERSISTED)
             await self._transition_state(
                 row.run_id,
@@ -7494,3 +7517,23 @@ def _definition_contains_codex_job(value: object) -> bool:
 
 def _definition_contains_agent(value: object) -> bool:
     return definition_has_call_target(value, "codexbridge-agent")
+
+
+def _pin_execution_layout(
+    state_root: Path,
+    *,
+    execution_id: str,
+    workflow_id: str,
+    definition_id: str,
+    definition_revision: int,
+) -> None:
+    """Record one display-only layout choice without affecting run admission."""
+    try:
+        WorkflowExecutionLayoutPinStore(state_root).pin_latest(
+            execution_id=execution_id,
+            workflow_id=workflow_id,
+            definition_id=definition_id,
+            definition_revision=definition_revision,
+        )
+    except Exception:
+        return

@@ -160,6 +160,46 @@ def test_workflow_summary_keeps_qt_timeout_as_timeout() -> None:
     assert failures == [("list", 0, "timeout")]
 
 
+def test_workflow_client_gets_exact_layout_revision_zero() -> None:
+    _app()
+    reply = FakeReply(b'{"layout_revision":0}', 200)
+    manager = FakeManager([reply])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    successes: list[tuple[str, int, object]] = []
+    client.workflow_succeeded.connect(lambda *args: successes.append(args))
+
+    assert client.get_control_workflow_definition_layout_revision(
+        "00000000-0000-4000-8000-000000000011",
+        2,
+        0,
+        "safe-token",
+        key="layout",
+    )
+    assert manager.requests[0].url().path() == (
+        "/ui-api/control/workflow-definitions/00000000-0000-4000-8000-000000000011/"
+        "revisions/2/layouts/0"
+    )
+    reply.finished.emit()
+    assert successes and successes[0][0] == "layout"
+
+
+@pytest.mark.parametrize("layout_revision", [-1, True])
+def test_workflow_client_rejects_invalid_exact_layout_revision(layout_revision: object) -> None:
+    _app()
+    client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([]))
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+
+    assert not client.get_control_workflow_definition_layout_revision(
+        "00000000-0000-4000-8000-000000000011",
+        2,
+        layout_revision,  # type: ignore[arg-type]
+        "safe-token",
+        key="layout-invalid",
+    )
+    assert failures == [("layout-invalid", 0, "invalid_request")]
+
+
 def test_workflow_client_logs_safe_correlatable_request_outcomes(tmp_path) -> None:
     from codex_bridge.observability import ObservabilityLogger
 

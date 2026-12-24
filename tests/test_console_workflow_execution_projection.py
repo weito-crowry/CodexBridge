@@ -6,7 +6,9 @@ import pytest
 from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import QApplication, QGraphicsEllipseItem, QGraphicsSimpleTextItem
 
+from codex_bridge.console.i18n import tr
 from codex_bridge.console.workflow_execution_projection import (
+    ExecutionLayoutRequestIdentity,
     normalize_definition_graph,
     normalize_execution_events_page,
     normalize_execution_snapshot,
@@ -227,6 +229,18 @@ def _snapshot_payload() -> dict[str, object]:
             "edges": {"total": 1, "returned": 1, "truncated": False},
         },
     }
+
+
+def _replace_snapshot_run_id(value: object, old_id: str, new_id: str) -> None:
+    if isinstance(value, dict):
+        for key, item in tuple(value.items()):
+            if item == old_id:
+                value[key] = new_id
+            else:
+                _replace_snapshot_run_id(item, old_id, new_id)
+    elif isinstance(value, list):
+        for item in value:
+            _replace_snapshot_run_id(item, old_id, new_id)
 
 
 def _sample_while_r2_static_graph(mode: str = "while") -> dict[str, object]:
@@ -804,7 +818,9 @@ def test_execution_widget_uses_exact_pinned_root_loop_projection_and_layout() ->
             }
         },
     }
-    assert widget.set_execution_layout(ROOT_DEFINITION_ID, 2, 4, layout)
+    layout_identity = widget.layout_request_identity
+    assert layout_identity is not None
+    assert widget.set_execution_layout(layout_identity, 4, layout)
     assert widget.set_root_graph(ROOT_DEFINITION_ID, 2, _sample_while_r2_static_graph("while"))
 
     start_item = widget.graph_widget.node_items[loop_pointer]
@@ -936,7 +952,8 @@ def test_execution_widget_applies_layout_only_to_exact_root_or_selected_child_gr
     app = QApplication.instance() or QApplication([])
     widget = WorkflowExecutionV2Widget()
     assert widget.set_snapshot("workflow-root", _snapshot_payload())
-    assert widget.layout_request_identity == (ROOT_DEFINITION_ID, 1, "run-01")
+    root_identity = ExecutionLayoutRequestIdentity(ROOT_DEFINITION_ID, 1, "run-01", "legacy_latest")
+    assert widget.layout_request_identity == root_identity
     widget.graph_widget.set_observation_states({"/do/0/work": "observed_completed"})
     root_layout = {
         "schema_version": 1,
@@ -948,7 +965,11 @@ def test_execution_widget_applies_layout_only_to_exact_root_or_selected_child_gr
         },
     }
 
-    assert widget.set_execution_layout(ROOT_DEFINITION_ID, 1, 7, root_layout)
+    assert widget.set_execution_layout(root_identity, 7, root_layout)
+    assert widget.graph_widget.graph_status_label.text() == tr(
+        "No saved layout revision is available for this execution; the latest layout may be "
+        "shown, not the historical layout."
+    )
     root_node = widget.graph_widget.node_items["/do/0/work"]
     assert root_node.pos().x() == -210.0 and root_node.pos().y() == 330.0
     assert root_node.visual_shape == "diamond"
@@ -986,7 +1007,10 @@ def test_execution_widget_applies_layout_only_to_exact_root_or_selected_child_gr
         },
     }
     assert widget.set_child_graph(CHILD_DEFINITION_ID, 1, child_graph)
-    assert widget.layout_request_identity == (CHILD_DEFINITION_ID, 1, "child-01")
+    child_identity = ExecutionLayoutRequestIdentity(
+        CHILD_DEFINITION_ID, 1, "child-01", "legacy_latest"
+    )
+    assert widget.layout_request_identity == child_identity
     child_layout = {
         "schema_version": 1,
         "scopes": {
@@ -997,7 +1021,7 @@ def test_execution_widget_applies_layout_only_to_exact_root_or_selected_child_gr
             }
         },
     }
-    assert widget.set_execution_layout(CHILD_DEFINITION_ID, 1, 3, child_layout)
+    assert widget.set_execution_layout(child_identity, 3, child_layout)
     child_node = widget.graph_widget.node_items["/do/0/work"]
     assert child_node.pos().x() == 510.0 and child_node.pos().y() == -120.0
     assert child_node.visual_shape == "hexagon"
@@ -1029,7 +1053,7 @@ def test_execution_widget_applies_layout_only_to_exact_root_or_selected_child_gr
     app.processEvents()
 
 
-def test_execution_widget_reuses_layout_for_another_run_of_the_same_definition_revision() -> None:
+def test_execution_widget_does_not_reuse_layout_across_execution_identities() -> None:
     app = QApplication.instance() or QApplication([])
     widget = WorkflowExecutionV2Widget()
     first = _snapshot_payload()
@@ -1038,7 +1062,10 @@ def test_execution_widget_reuses_layout_for_another_run_of_the_same_definition_r
         "schema_version": 1,
         "scopes": {"/do": {"/do/0/work": {"x": 765.0, "y": -345.0}}},
     }
-    assert widget.set_execution_layout(ROOT_DEFINITION_ID, 1, 4, layout)
+    first_identity = widget.layout_request_identity
+    assert first_identity is not None
+    assert widget.set_execution_layout(first_identity, 4, layout)
+    assert widget.graph_widget.node_items["/do/0/work"].pos().x() == 765.0
 
     second = deepcopy(first)
 
@@ -1055,9 +1082,47 @@ def test_execution_widget_reuses_layout_for_another_run_of_the_same_definition_r
 
     replace_run_id(second)
     assert widget.set_snapshot("workflow-root", second)
-    assert widget.layout_request_identity == (ROOT_DEFINITION_ID, 1, "run-02")
-    assert widget.graph_widget.node_items["/do/0/work"].pos().x() == 765.0
-    assert widget.graph_widget.node_items["/do/0/work"].pos().y() == -345.0
+    second_identity = ExecutionLayoutRequestIdentity(
+        ROOT_DEFINITION_ID, 1, "run-02", "legacy_latest"
+    )
+    assert widget.layout_request_identity == second_identity
+    assert widget.graph_widget.node_items["/do/0/work"].pos() != QPointF(765.0, -345.0)
+
+    widget.deleteLater()
+    app.processEvents()
+
+
+def test_execution_widget_separates_same_definition_runs_with_different_layout_pins() -> None:
+    app = QApplication.instance() or QApplication([])
+    first = _snapshot_payload()
+    first_scopes = first["execution_scopes"]
+    assert isinstance(first_scopes, list)
+    first_scopes[0]["layout_pin"] = {"state": "pinned", "layout_revision": 4}
+    widget = WorkflowExecutionV2Widget()
+    assert widget.set_snapshot("workflow-root", first)
+    first_identity = ExecutionLayoutRequestIdentity(ROOT_DEFINITION_ID, 1, "run-01", "pinned", 4)
+    first_layout = {
+        "schema_version": 1,
+        "scopes": {"/do": {"/do/0/work": {"x": 765, "y": -345}}},
+    }
+    assert widget.set_execution_layout(first_identity, 4, first_layout)
+    assert widget.graph_widget.node_items["/do/0/work"].pos() == QPointF(765.0, -345.0)
+
+    second = deepcopy(first)
+    _replace_snapshot_run_id(second, "run-01", "run-02")
+    second_scopes = second["execution_scopes"]
+    assert isinstance(second_scopes, list)
+    second_scopes[0]["layout_pin"] = {"state": "pinned", "layout_revision": 5}
+    assert widget.set_snapshot("workflow-root", second)
+    second_identity = ExecutionLayoutRequestIdentity(ROOT_DEFINITION_ID, 1, "run-02", "pinned", 5)
+    assert widget.layout_request_identity == second_identity
+    assert widget.graph_widget.node_items["/do/0/work"].pos() != QPointF(765.0, -345.0)
+    assert widget.set_execution_layout(
+        second_identity,
+        5,
+        {"schema_version": 1, "scopes": {"/do": {"/do/0/work": {"x": -100, "y": 260}}}},
+    )
+    assert widget.graph_widget.node_items["/do/0/work"].pos() == QPointF(-100.0, 260.0)
 
     widget.deleteLater()
     app.processEvents()
@@ -1074,13 +1139,57 @@ def test_execution_widget_does_not_apply_layout_without_exact_root_identity() ->
     automatic_position = widget.graph_widget.node_items["/do/0/work"].pos()
 
     assert widget.set_execution_layout(
-        ROOT_DEFINITION_ID,
-        1,
+        ExecutionLayoutRequestIdentity(ROOT_DEFINITION_ID, 1, "run-01", "legacy_latest"),
         4,
         {"schema_version": 1, "scopes": {"/do": {"/do/0/work": {"x": 9000, "y": 8000}}}},
     )
 
     assert widget.graph_widget.node_items["/do/0/work"].pos() == automatic_position
+    widget.deleteLater()
+    app.processEvents()
+
+
+def test_execution_layout_pin_states_distinguish_zero_legacy_and_unavailable() -> None:
+    app = QApplication.instance() or QApplication([])
+    pinned_payload = _snapshot_payload()
+    pinned_scopes = pinned_payload["execution_scopes"]
+    assert isinstance(pinned_scopes, list)
+    pinned_scopes[0]["layout_pin"] = {"state": "pinned", "layout_revision": 0}
+    widget = WorkflowExecutionV2Widget()
+    assert widget.set_snapshot("workflow-root", pinned_payload)
+    pinned_identity = ExecutionLayoutRequestIdentity(ROOT_DEFINITION_ID, 1, "run-01", "pinned", 0)
+    assert widget.layout_request_identity == pinned_identity
+    assert not widget.set_execution_layout(
+        pinned_identity,
+        1,
+        {"schema_version": 1, "scopes": {}},
+    )
+    assert widget.set_execution_layout(
+        pinned_identity,
+        0,
+        {"schema_version": 1, "scopes": {}},
+    )
+
+    unavailable_payload = _snapshot_payload()
+    unavailable_scopes = unavailable_payload["execution_scopes"]
+    assert isinstance(unavailable_scopes, list)
+    unavailable_scopes[0]["layout_pin"] = {"state": "unavailable"}
+    assert widget.set_snapshot("workflow-root", unavailable_payload)
+    unavailable_identity = ExecutionLayoutRequestIdentity(
+        ROOT_DEFINITION_ID, 1, "run-01", "unavailable"
+    )
+    assert widget.layout_request_identity == unavailable_identity
+    widget.set_execution_layout_unavailable(unavailable_identity)
+    assert widget.graph_widget.graph_status_label.text() == tr(
+        "Layout revision was unavailable when this execution started; automatic layout is shown."
+    )
+
+    legacy_payload = _snapshot_payload()
+    assert widget.set_snapshot("workflow-root", legacy_payload)
+    assert widget.layout_request_identity == ExecutionLayoutRequestIdentity(
+        ROOT_DEFINITION_ID, 1, "run-01", "legacy_latest"
+    )
+
     widget.deleteLater()
     app.processEvents()
 

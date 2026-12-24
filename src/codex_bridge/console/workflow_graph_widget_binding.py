@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 from .i18n import tr
 from .workflow_controller import WorkflowGraphEvents, WorkflowGraphSnapshot
-from .workflow_execution_projection import ExecutionIdentity
+from .workflow_execution_projection import ExecutionIdentity, ExecutionLayoutRequestIdentity
 from .workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from .workflow_graph_widget import WorkflowExecutionGraphWidget
 
@@ -50,7 +50,7 @@ class WorkflowGraphWidgetBinding:
         return self._current.selected_scope_is_child
 
     @property
-    def layout_request_identity(self) -> tuple[str, int, str] | None:
+    def layout_request_identity(self) -> ExecutionLayoutRequestIdentity | None:
         return self._current.layout_request_identity
 
     def event_cursor(self, projection_version: int) -> int:
@@ -156,15 +156,14 @@ class WorkflowGraphWidgetBinding:
 
     def set_execution_layout(
         self,
-        definition_id: str,
-        revision: int,
+        identity: ExecutionLayoutRequestIdentity,
         layout_revision: int,
         layout: object,
     ) -> bool:
-        return self._current.set_execution_layout(definition_id, revision, layout_revision, layout)
+        return self._current.set_execution_layout(identity, layout_revision, layout)
 
-    def set_execution_layout_unavailable(self, definition_id: str, revision: int) -> None:
-        self._current.set_execution_layout_unavailable(definition_id, revision)
+    def set_execution_layout_unavailable(self, identity: ExecutionLayoutRequestIdentity) -> None:
+        self._current.set_execution_layout_unavailable(identity)
 
     def set_stale(self, projection_version: int, message: str) -> None:
         if projection_version == 2:

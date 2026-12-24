@@ -134,6 +134,37 @@ class WorkflowDefinitionLayoutStore:
         finally:
             connection.close()
 
+    def latest_revision_number(self, definition_id: str, definition_revision: int) -> int:
+        """Read the latest layout revision without loading or creating the layout database."""
+        canonical_id = _validate_definition_id(definition_id)
+        _validate_revision(definition_revision)
+        database = self._database_path(create=False)
+        if database is None or not database.exists():
+            return 0
+        self._check_database_file(database)
+        connection = self._connect_read(database)
+        try:
+            self._check_schema(connection)
+            row = connection.execute(
+                f"SELECT MAX(layout_revision) FROM {_TABLE} "
+                "WHERE definition_id = ? AND definition_revision = ?",
+                (canonical_id, definition_revision),
+            ).fetchone()
+            revision = 0 if row is None or row[0] is None else row[0]
+            if type(revision) is not int or revision < 0:
+                raise DefinitionRepositoryUnavailable(
+                    "workflow definition layout storage is unavailable"
+                )
+            return revision
+        except DefinitionRepositoryUnavailable:
+            raise
+        except Exception:
+            raise DefinitionRepositoryUnavailable(
+                "workflow definition layout storage is unavailable"
+            ) from None
+        finally:
+            connection.close()
+
     def list_history(
         self,
         definition_id: str,

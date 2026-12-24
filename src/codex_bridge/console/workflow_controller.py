@@ -8,7 +8,7 @@ from typing import Any, Literal, Protocol, cast
 from PySide6.QtCore import QObject, QTimer
 
 from .i18n import tr
-from .workflow_execution_projection import ExecutionIdentity
+from .workflow_execution_projection import ExecutionIdentity, ExecutionLayoutRequestIdentity
 from .workflow_messages import workflow_error_message
 
 WorkflowScalar = str | int | float | bool | None
@@ -253,7 +253,7 @@ class WorkflowGraphPort(Protocol):
     def selected_scope_is_child(self) -> bool: ...
 
     @property
-    def layout_request_identity(self) -> tuple[str, int, str] | None: ...
+    def layout_request_identity(self) -> ExecutionLayoutRequestIdentity | None: ...
 
     def event_cursor(self, projection_version: int) -> int: ...
 
@@ -295,10 +295,15 @@ class WorkflowGraphPort(Protocol):
     def clear_root_graph_unavailable_cache(self) -> None: ...
 
     def set_execution_layout(
-        self, definition_id: str, revision: int, layout_revision: int, layout: object
+        self,
+        identity: ExecutionLayoutRequestIdentity,
+        layout_revision: int,
+        layout: object,
     ) -> bool: ...
 
-    def set_execution_layout_unavailable(self, definition_id: str, revision: int) -> None: ...
+    def set_execution_layout_unavailable(
+        self, identity: ExecutionLayoutRequestIdentity
+    ) -> None: ...
 
     def set_stale(self, projection_version: int, message: str) -> None: ...
 
@@ -400,6 +405,10 @@ class WorkflowManagementClient(Protocol):
         self, definition_id: str, revision: int, token: str, *, key: str
     ) -> bool: ...
 
+    def get_control_workflow_definition_layout_revision(
+        self, definition_id: str, revision: int, layout_revision: int, token: str, *, key: str
+    ) -> bool: ...
+
     def post_control_workflow(
         self, token: str, payload: Mapping[str, object], *, key: str
     ) -> bool: ...
@@ -425,6 +434,7 @@ class _WorkflowRequest:
     definition_revision: int | None = None
     execution_id: str | None = None
     graph_scope_generation: int | None = None
+    layout_identity: ExecutionLayoutRequestIdentity | None = None
 
 
 class WorkflowManagementController(QObject):
@@ -480,7 +490,9 @@ class WorkflowManagementController(QObject):
         self._graph_scope_generation = 0
         self._graph_scope_identity: object | None = None
         self._layout_inflight: _WorkflowRequest | None = None
-        self._layout_request_marker: tuple[str, int, int, str, int, str] | None = None
+        self._layout_request_marker: tuple[str, int, int, ExecutionLayoutRequestIdentity] | None = (
+            None
+        )
         self._applying_graph_snapshot = False
         self._graph_terminal_complete = False
         self._graph_terminal_run_id: str | None = None
@@ -1123,39 +1135,65 @@ class WorkflowManagementController(QObject):
         ):
             return False
         identity = getattr(self._graph, "layout_request_identity", None)
-        if (
-            not isinstance(identity, tuple)
-            or len(identity) != 3
-            or not isinstance(identity[0], str)
-            or not identity[0]
-            or type(identity[1]) is not int
-            or identity[1] < 1
-            or not isinstance(identity[2], str)
-            or not identity[2]
-        ):
+        if not isinstance(identity, ExecutionLayoutRequestIdentity):
             return False
         marker = (
             self._selected_workflow_id,
             self._selection_generation,
             self._graph_scope_generation,
-            identity[0],
-            identity[1],
-            identity[2],
+            identity,
         )
         if marker == self._layout_request_marker:
             return False
-        method = getattr(self._client, "get_control_workflow_definition_layout", None)
-        if not callable(method):
-            return False
         self._layout_request_marker = marker
+        if identity.source == "unavailable":
+            unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
+            if callable(unavailable):
+                unavailable(identity)
+            return False
+        if identity.source == "pinned":
+            method = getattr(self._client, "get_control_workflow_definition_layout_revision", None)
+            if not callable(method) or identity.layout_revision is None:
+                unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
+                if callable(unavailable):
+                    unavailable(identity)
+                return False
+            layout_method = cast(Callable[..., bool], method)
+
+            def send(key: str, token: str) -> bool:
+                return layout_method(
+                    identity.definition_id,
+                    identity.definition_revision,
+                    identity.layout_revision,
+                    token,
+                    key=key,
+                )
+        else:
+            method = getattr(self._client, "get_control_workflow_definition_layout", None)
+            if not callable(method):
+                unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
+                if callable(unavailable):
+                    unavailable(identity)
+                return False
+            layout_method = cast(Callable[..., bool], method)
+
+            def send(key: str, token: str) -> bool:
+                return layout_method(
+                    identity.definition_id,
+                    identity.definition_revision,
+                    token,
+                    key=key,
+                )
+
         self._send_request(
             "layout",
             self._selected_workflow_id,
-            lambda key, token: method(identity[0], identity[1], token, key=key),
-            definition_id=identity[0],
-            definition_revision=identity[1],
-            execution_id=identity[2],
+            send,
+            definition_id=identity.definition_id,
+            definition_revision=identity.definition_revision,
+            execution_id=identity.execution_id,
             graph_scope_generation=self._graph_scope_generation,
+            layout_identity=identity,
         )
         return True
 
@@ -1269,6 +1307,7 @@ class WorkflowManagementController(QObject):
         definition_revision: int | None = None,
         execution_id: str | None = None,
         graph_scope_generation: int | None = None,
+        layout_identity: ExecutionLayoutRequestIdentity | None = None,
     ) -> None:
         token = self._availability[1]
         if not isinstance(token, str) or not token.strip() or not self._can_request():
@@ -1288,6 +1327,7 @@ class WorkflowManagementController(QObject):
             definition_revision=definition_revision,
             execution_id=execution_id,
             graph_scope_generation=graph_scope_generation,
+            layout_identity=layout_identity,
         )
         layout_request = kind == "layout"
         if layout_request:
@@ -1325,10 +1365,10 @@ class WorkflowManagementController(QObject):
                     self._graph.set_root_graph_unavailable(definition_id, definition_revision)
                 self._graph.set_stale(2, message)
             elif kind == "layout":
-                if definition_id is not None and definition_revision is not None:
+                if layout_identity is not None:
                     unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
                     if callable(unavailable):
-                        unavailable(definition_id, definition_revision)
+                        unavailable(layout_identity)
             else:
                 self._set_message(message)
             if kind == "list":
@@ -1403,11 +1443,7 @@ class WorkflowManagementController(QObject):
                     and request.workflow_id == self._selected_workflow_id
                     and request.graph_scope_generation == self._graph_scope_generation
                     and getattr(self._graph, "layout_request_identity", None)
-                    == (
-                        request.definition_id,
-                        request.definition_revision,
-                        request.execution_id,
-                    )
+                    == request.layout_identity
                 )
             return (
                 request.selection_generation == self._selection_generation
@@ -1737,36 +1773,37 @@ class WorkflowManagementController(QObject):
             self._request_graph_events(request.workflow_id)
 
     def _apply_execution_layout(self, request: _WorkflowRequest, payload: object) -> None:
-        definition_id = request.definition_id
-        revision = request.definition_revision
-        if definition_id is None or revision is None:
+        identity = request.layout_identity
+        if identity is None:
             return
         if (
             not isinstance(payload, Mapping)
-            or payload.get("definition_id") != definition_id
+            or payload.get("definition_id") != identity.definition_id
             or type(payload.get("definition_revision")) is not int
-            or payload.get("definition_revision") != revision
-            or type(payload.get("layout_revision")) is not int
+            or payload.get("definition_revision") != identity.definition_revision
             or type(payload.get("schema_version")) is not int
             or payload.get("schema_version") != 1
             or not isinstance(payload.get("layout"), Mapping)
         ):
             unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
             if callable(unavailable):
-                unavailable(definition_id, revision)
+                unavailable(identity)
             return
-        layout_revision = cast(int, payload["layout_revision"])
-        if layout_revision < 0:
+        layout_revision = payload.get("layout_revision")
+        if (
+            type(layout_revision) is not int
+            or layout_revision < 0
+            or (identity.source == "pinned" and layout_revision != identity.layout_revision)
+        ):
             unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
             if callable(unavailable):
-                unavailable(definition_id, revision)
+                unavailable(identity)
             return
         apply_layout = getattr(self._graph, "set_execution_layout", None)
         applied = bool(
             callable(apply_layout)
             and apply_layout(
-                definition_id,
-                revision,
+                identity,
                 layout_revision,
                 payload["layout"],
             )
@@ -1774,7 +1811,7 @@ class WorkflowManagementController(QObject):
         if not applied:
             unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
             if callable(unavailable):
-                unavailable(definition_id, revision)
+                unavailable(identity)
 
     def _fall_back_to_schema1(self, workflow_id: str | None) -> None:
         if self._graph_projection_version != 2 or workflow_id is None:
@@ -1791,11 +1828,9 @@ class WorkflowManagementController(QObject):
         if layout_request is not None and layout_request.key == key:
             self._layout_inflight = None
             if self._request_is_current(layout_request):
-                definition_id = layout_request.definition_id
-                revision = layout_request.definition_revision
                 unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
-                if definition_id is not None and revision is not None and callable(unavailable):
-                    unavailable(definition_id, revision)
+                if layout_request.layout_identity is not None and callable(unavailable):
+                    unavailable(layout_request.layout_identity)
             self._update_buttons()
             return
         request = self._inflight
@@ -1844,10 +1879,10 @@ class WorkflowManagementController(QObject):
             if request.workflow_id is not None and self._inflight is None:
                 self._request_graph_events(request.workflow_id)
         elif request.kind == "layout":
-            if request.definition_id is not None and request.definition_revision is not None:
+            if request.layout_identity is not None:
                 unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
                 if callable(unavailable):
-                    unavailable(request.definition_id, request.definition_revision)
+                    unavailable(request.layout_identity)
         elif request.kind == "detail" and isinstance(request.workflow_id, str):
             if self._view_flag("retry_failed_detail_on_list_poll"):
                 self._pending_detail_workflow_id = request.workflow_id
