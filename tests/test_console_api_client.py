@@ -596,6 +596,68 @@ def test_api_client_rejects_invalid_layout_put_revisions_without_request() -> No
     assert [failure[2] for failure in failures] == ["invalid_request"] * 3
 
 
+def test_api_client_gets_and_updates_definition_flow_direction() -> None:
+    _application()
+    response = {
+        "definition_id": "00000000-0000-4000-8000-000000000001",
+        "flow_direction": "left_to_right",
+        "version": 1,
+        "updated_at": "2026-12-24T00:00:00Z",
+    }
+    get_reply = FakeReply(json.dumps(response).encode(), status=200)
+    put_reply = FakeReply(json.dumps(response).encode(), status=200)
+    manager = FakeManager([get_reply, put_reply])
+    client = ApiClient("http://127.0.0.1:18001", manager=manager)
+    successes: list[tuple[str, object]] = []
+    client.workflow_succeeded.connect(lambda key, _status, body: successes.append((key, body)))
+    token = "A" * 32
+    definition_id = response["definition_id"]
+
+    assert client.get_control_workflow_definition_flow_direction(
+        definition_id, token, key="flow-get"
+    )
+    assert client.put_control_workflow_definition_flow_direction(
+        definition_id,
+        token,
+        expected_version=0,
+        flow_direction="left_to_right",
+        key="flow-put",
+    )
+
+    get_request, put_request = manager.requests
+    expected_url = (
+        f"http://127.0.0.1:18001/ui-api/control/workflow-definitions/{definition_id}/flow-direction"
+    )
+    assert get_request.url().toString() == put_request.url().toString() == expected_url
+    assert bytes(get_request.rawHeader("Authorization")) == f"Bearer {token}".encode()
+    assert bytes(put_request.rawHeader("Content-Type")) == b"application/json"
+    assert json.loads(manager.put_bodies[0]) == {
+        "expected_version": 0,
+        "flow_direction": "left_to_right",
+    }
+    for reply in (get_reply, put_reply):
+        reply.finished.emit()
+    assert [key for key, _payload in successes] == ["flow-get", "flow-put"]
+
+
+def test_api_client_rejects_internal_bottom_to_top_flow_direction_write() -> None:
+    _application()
+    manager = FakeManager([])
+    client = ApiClient("http://127.0.0.1:18001", manager=manager)
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_failed.connect(lambda *failure: failures.append(failure))
+
+    assert not client.put_control_workflow_definition_flow_direction(
+        "00000000-0000-4000-8000-000000000001",
+        "token",
+        expected_version=0,
+        flow_direction="bottom_to_top",
+        key="flow-invalid",
+    )
+    assert manager.requests == []
+    assert failures == [("flow-invalid", 0, "invalid_request")]
+
+
 def test_api_client_gets_and_updates_allowed_roots_with_control_bearer() -> None:
     _application()
     roots_payload = b'{"generation":1,"roots":[],"persistent_add_available":true}'

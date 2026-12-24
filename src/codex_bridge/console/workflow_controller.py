@@ -305,6 +305,12 @@ class WorkflowGraphPort(Protocol):
         self, identity: ExecutionLayoutRequestIdentity
     ) -> None: ...
 
+    def set_execution_flow_direction(
+        self, identity: ExecutionIdentity, flow_direction: str
+    ) -> bool: ...
+
+    def set_execution_flow_direction_unavailable(self, identity: ExecutionIdentity) -> None: ...
+
     def set_stale(self, projection_version: int, message: str) -> None: ...
 
     def set_error(self, projection_version: int, message: str) -> None: ...
@@ -435,6 +441,7 @@ class _WorkflowRequest:
     execution_id: str | None = None
     graph_scope_generation: int | None = None
     layout_identity: ExecutionLayoutRequestIdentity | None = None
+    flow_direction_identity: ExecutionIdentity | None = None
 
 
 class WorkflowManagementController(QObject):
@@ -493,6 +500,8 @@ class WorkflowManagementController(QObject):
         self._layout_request_marker: tuple[str, int, int, ExecutionLayoutRequestIdentity] | None = (
             None
         )
+        self._flow_direction_inflight: _WorkflowRequest | None = None
+        self._flow_direction_request_marker: tuple[str, int, int, ExecutionIdentity] | None = None
         self._applying_graph_snapshot = False
         self._graph_terminal_complete = False
         self._graph_terminal_run_id: str | None = None
@@ -561,6 +570,7 @@ class WorkflowManagementController(QObject):
             return
         self._display_active = True
         self._layout_request_marker = None
+        self._flow_direction_request_marker = None
         self._connect_client_signals()
         self.notify_readiness_changed()
         self._refresh_active(reset_authentication_block=False)
@@ -570,6 +580,8 @@ class WorkflowManagementController(QObject):
             return
         self._display_active = False
         self._timer.stop()
+        self._flow_direction_request_marker = None
+        self._cancel_flow_direction_request()
         self._cancel_layout_request()
         request = self._inflight
         if request is not None and request.kind != "start":
@@ -733,8 +745,10 @@ class WorkflowManagementController(QObject):
         cancelled_request = self._inflight
         self._availability = snapshot
         self._layout_request_marker = None
+        self._flow_direction_request_marker = None
         self._epoch += 1
         ready = snapshot[0]
+        self._cancel_flow_direction_request()
         self._cancel_layout_request()
         self._cancel_inflight(
             notify_start_outcome=True,
@@ -780,6 +794,8 @@ class WorkflowManagementController(QObject):
 
     def refresh(self) -> None:
         self._layout_request_marker = None
+        self._flow_direction_request_marker = None
+        self._cancel_flow_direction_request()
         self._cancel_layout_request()
         self._refresh_active(reset_authentication_block=True)
 
@@ -1126,6 +1142,7 @@ class WorkflowManagementController(QObject):
         )
 
     def _request_selected_execution_layout(self) -> bool:
+        self._request_selected_execution_flow_direction()
         if (
             self._graph_projection_version != 2
             or self._selected_workflow_id is None
@@ -1197,6 +1214,45 @@ class WorkflowManagementController(QObject):
         )
         return True
 
+    def _request_selected_execution_flow_direction(self) -> bool:
+        if (
+            self._graph_projection_version != 2
+            or self._selected_workflow_id is None
+            or not self._graph.active
+            or not self._can_request()
+            or self._flow_direction_inflight is not None
+        ):
+            return False
+        identity = self._graph.selected_scope_identity
+        if not isinstance(identity, ExecutionIdentity):
+            return False
+        marker = (
+            self._selected_workflow_id,
+            self._selection_generation,
+            self._graph_scope_generation,
+            identity,
+        )
+        if marker == self._flow_direction_request_marker:
+            return False
+        self._flow_direction_request_marker = marker
+        method = getattr(self._client, "get_control_workflow_definition_flow_direction", None)
+        if not callable(method):
+            unavailable = getattr(self._graph, "set_execution_flow_direction_unavailable", None)
+            if callable(unavailable):
+                unavailable(identity)
+            return False
+        self._send_request(
+            "flow_direction",
+            self._selected_workflow_id,
+            lambda key, token: method(identity.definition_id, token, key=key),
+            definition_id=identity.definition_id,
+            definition_revision=identity.definition_revision,
+            execution_id=identity.execution_id,
+            graph_scope_generation=self._graph_scope_generation,
+            flow_direction_identity=identity,
+        )
+        return True
+
     def _on_execution_scope_changed(self, _identity: object) -> None:
         if _identity == self._graph_scope_identity:
             return
@@ -1205,6 +1261,8 @@ class WorkflowManagementController(QObject):
         self._graph_scope_identity = _identity
         self._graph_scope_generation += 1
         self._layout_request_marker = None
+        self._flow_direction_request_marker = None
+        self._cancel_flow_direction_request()
         self._cancel_layout_request()
         if self._inflight is not None and self._inflight.kind in {"child_graph", "root_graph"}:
             cancelled_kind = self._inflight.kind
@@ -1284,6 +1342,8 @@ class WorkflowManagementController(QObject):
 
     def _reset_graph_state(self, *, clear_widget: bool) -> None:
         self._cancel_layout_request()
+        self._cancel_flow_direction_request()
+        self._flow_direction_request_marker = None
         self._graph_event_cursor = 0
         self._graph_run_id = None
         self._graph_projection_version = 2
@@ -1308,6 +1368,7 @@ class WorkflowManagementController(QObject):
         execution_id: str | None = None,
         graph_scope_generation: int | None = None,
         layout_identity: ExecutionLayoutRequestIdentity | None = None,
+        flow_direction_identity: ExecutionIdentity | None = None,
     ) -> None:
         token = self._availability[1]
         if not isinstance(token, str) or not token.strip() or not self._can_request():
@@ -1328,20 +1389,32 @@ class WorkflowManagementController(QObject):
             execution_id=execution_id,
             graph_scope_generation=graph_scope_generation,
             layout_identity=layout_identity,
+            flow_direction_identity=flow_direction_identity,
         )
         layout_request = kind == "layout"
+        flow_direction_request = kind == "flow_direction"
         if layout_request:
             self._layout_inflight = request
+        elif flow_direction_request:
+            self._flow_direction_inflight = request
         else:
             self._inflight = request
         self._update_buttons()
         accepted = send(key, token)
         request_is_inflight = (
-            self._layout_inflight == request if layout_request else self._inflight == request
+            self._layout_inflight == request
+            if layout_request
+            else (
+                self._flow_direction_inflight == request
+                if flow_direction_request
+                else self._inflight == request
+            )
         )
         if not accepted and request_is_inflight:
             if layout_request:
                 self._layout_inflight = None
+            elif flow_direction_request:
+                self._flow_direction_inflight = None
             else:
                 self._inflight = None
             message = workflow_error_message("invalid_request")
@@ -1369,6 +1442,10 @@ class WorkflowManagementController(QObject):
                     unavailable = getattr(self._graph, "set_execution_layout_unavailable", None)
                     if callable(unavailable):
                         unavailable(layout_identity)
+            elif kind == "flow_direction" and flow_direction_identity is not None:
+                unavailable = getattr(self._graph, "set_execution_flow_direction_unavailable", None)
+                if callable(unavailable):
+                    unavailable(flow_direction_identity)
             else:
                 self._set_message(message)
             if kind == "list":
@@ -1409,9 +1486,18 @@ class WorkflowManagementController(QObject):
             "child_graph",
             "root_graph",
             "layout",
+            "flow_direction",
         }:
             if (
-                request.kind in {"tasks", "task_events", "child_graph", "root_graph", "layout"}
+                request.kind
+                in {
+                    "tasks",
+                    "task_events",
+                    "child_graph",
+                    "root_graph",
+                    "layout",
+                    "flow_direction",
+                }
                 and not self._graph.active
             ):
                 return False
@@ -1445,6 +1531,13 @@ class WorkflowManagementController(QObject):
                     and getattr(self._graph, "layout_request_identity", None)
                     == request.layout_identity
                 )
+            if request.kind == "flow_direction":
+                return (
+                    request.selection_generation == self._selection_generation
+                    and request.workflow_id == self._selected_workflow_id
+                    and request.graph_scope_generation == self._graph_scope_generation
+                    and self._graph.selected_scope_identity == request.flow_direction_identity
+                )
             return (
                 request.selection_generation == self._selection_generation
                 and request.workflow_id == self._selected_workflow_id
@@ -1452,6 +1545,13 @@ class WorkflowManagementController(QObject):
         return True
 
     def _on_workflow_succeeded(self, key: str, status_code: int, payload: object) -> None:
+        flow_direction_request = self._flow_direction_inflight
+        if flow_direction_request is not None and flow_direction_request.key == key:
+            self._flow_direction_inflight = None
+            self._update_buttons()
+            if self._request_is_current(flow_direction_request):
+                self._apply_execution_flow_direction(flow_direction_request, payload)
+            return
         layout_request = self._layout_inflight
         if layout_request is not None and layout_request.key == key:
             self._layout_inflight = None
@@ -1813,6 +1913,25 @@ class WorkflowManagementController(QObject):
             if callable(unavailable):
                 unavailable(identity)
 
+    def _apply_execution_flow_direction(self, request: _WorkflowRequest, payload: object) -> None:
+        identity = request.flow_direction_identity
+        if identity is None:
+            return
+        direction = payload.get("flow_direction") if isinstance(payload, Mapping) else None
+        valid = (
+            isinstance(payload, Mapping)
+            and payload.get("definition_id") == identity.definition_id
+            and type(payload.get("version")) is int
+            and payload["version"] >= 0
+            and isinstance(direction, str)
+            and direction in {"top_to_bottom", "left_to_right", "right_to_left", "bottom_to_top"}
+        )
+        apply_direction = getattr(self._graph, "set_execution_flow_direction", None)
+        if not valid or not callable(apply_direction) or not apply_direction(identity, direction):
+            unavailable = getattr(self._graph, "set_execution_flow_direction_unavailable", None)
+            if callable(unavailable):
+                unavailable(identity)
+
     def _fall_back_to_schema1(self, workflow_id: str | None) -> None:
         if self._graph_projection_version != 2 or workflow_id is None:
             return
@@ -1824,6 +1943,17 @@ class WorkflowManagementController(QObject):
         self._request_graph_tasks()
 
     def _on_workflow_failed(self, key: str, status_code: int, code: str) -> None:
+        flow_direction_request = self._flow_direction_inflight
+        if flow_direction_request is not None and flow_direction_request.key == key:
+            self._flow_direction_inflight = None
+            if self._request_is_current(flow_direction_request):
+                unavailable = getattr(self._graph, "set_execution_flow_direction_unavailable", None)
+                if flow_direction_request.flow_direction_identity is not None and callable(
+                    unavailable
+                ):
+                    unavailable(flow_direction_request.flow_direction_identity)
+            self._update_buttons()
+            return
         layout_request = self._layout_inflight
         if layout_request is not None and layout_request.key == key:
             self._layout_inflight = None
@@ -1960,6 +2090,8 @@ class WorkflowManagementController(QObject):
         self._view.set_saved_definitions_open(True)
         self._timer.stop()
         self._layout_request_marker = None
+        self._flow_direction_request_marker = None
+        self._cancel_flow_direction_request()
         self._cancel_layout_request()
         if self._inflight is not None and self._inflight.kind != "start":
             if self._inflight.kind in {"detail", "result"}:
@@ -2123,6 +2255,14 @@ class WorkflowManagementController(QObject):
         request = self._layout_inflight
         self._layout_inflight = None
         self._layout_request_marker = None
+        if request is not None:
+            abort = getattr(self._client, "abort_workflow_request", None)
+            if callable(abort):
+                abort(request.key)
+
+    def _cancel_flow_direction_request(self) -> None:
+        request = self._flow_direction_inflight
+        self._flow_direction_inflight = None
         if request is not None:
             abort = getattr(self._client, "abort_workflow_request", None)
             if callable(abort):

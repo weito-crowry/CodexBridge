@@ -609,6 +609,53 @@ class ApiClient(QObject):
             success_statuses=frozenset({200}),
         )
 
+    def get_control_workflow_definition_flow_direction(
+        self,
+        definition_id: str,
+        token: str,
+        *,
+        key: str,
+    ) -> bool:
+        safe_id = self._workflow_path_id(definition_id)
+        if safe_id is None:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "GET",
+            self._url(f"/ui-api/control/workflow-definitions/{safe_id}/flow-direction"),
+            token,
+            key=key,
+            success_statuses=frozenset({200}),
+        )
+
+    def put_control_workflow_definition_flow_direction(
+        self,
+        definition_id: str,
+        token: str,
+        *,
+        expected_version: int,
+        flow_direction: str,
+        key: str,
+    ) -> bool:
+        safe_id = self._workflow_path_id(definition_id)
+        if (
+            safe_id is None
+            or type(expected_version) is not int
+            or expected_version < 0
+            or not isinstance(flow_direction, str)
+            or flow_direction not in {"top_to_bottom", "left_to_right", "right_to_left"}
+        ):
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "PUT",
+            self._url(f"/ui-api/control/workflow-definitions/{safe_id}/flow-direction"),
+            token,
+            key=key,
+            payload={"expected_version": expected_version, "flow_direction": flow_direction},
+            success_statuses=frozenset({200}),
+        )
+
     def update_control_workflow_definition_metadata(
         self,
         definition_id: str,

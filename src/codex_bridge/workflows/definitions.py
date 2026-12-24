@@ -65,6 +65,12 @@ class DefinitionMetadataConflict(DefinitionMutationConflict):
     code = "metadata_conflict"
 
 
+class DefinitionFlowDirectionConflict(DefinitionMutationConflict):
+    """The display flow direction was updated since it was read."""
+
+    code = "flow_direction_conflict"
+
+
 class DefinitionLayoutConflict(DefinitionError):
     """The saved definition layout changed since it was read."""
 
@@ -529,6 +535,38 @@ class WorkflowDefinitionRepository:
             canonical_id,
             project_id=project_id,
             title=title,
+            expected_version=expected_version,
+        )
+
+    def get_flow_direction(self, definition_id: str) -> Any:
+        canonical_id = _validate_definition_id(definition_id)
+        self.get(canonical_id)
+        from .definition_flow_direction import WorkflowDefinitionFlowDirectionStore
+
+        root = self._resolve_state_root(create=False)
+        if root is None:
+            raise DefinitionNotFound("workflow definition was not found")
+        return WorkflowDefinitionFlowDirectionStore(root).get(canonical_id)
+
+    def update_flow_direction(
+        self,
+        definition_id: str,
+        *,
+        flow_direction: str,
+        expected_version: int,
+    ) -> Any:
+        canonical_id = _validate_definition_id(definition_id)
+        self.get(canonical_id)
+        from .definition_flow_direction import WorkflowDefinitionFlowDirectionStore
+
+        root = self._resolve_state_root(create=True)
+        if root is None:
+            raise DefinitionRepositoryUnavailable(
+                "workflow definition flow direction is unavailable"
+            )
+        return WorkflowDefinitionFlowDirectionStore(root).update(
+            canonical_id,
+            flow_direction=flow_direction,  # type: ignore[arg-type]
             expected_version=expected_version,
         )
 

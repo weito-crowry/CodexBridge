@@ -47,6 +47,7 @@ from .workflow_graph_navigation import (
 from .workflow_graph_presentation import (
     WorkflowEdgeGeometry,
     WorkflowEdgeSelection,
+    WorkflowFlowDirection,
     WorkflowLoopDisplay,
     WorkflowNodeShape,
     apply_workflow_edge_selection,
@@ -65,10 +66,15 @@ from .workflow_graph_presentation import (
     switch_vertex_branch_geometry,
     workflow_edge_selection_at,
     workflow_edge_selection_identities,
+    workflow_flow_edge_geometry,
+    workflow_flow_switch_branch_geometries,
+    workflow_graph_flow_direction_position,
     workflow_graph_layout_node_position,
     workflow_graph_layout_node_size,
     workflow_graph_layout_row_position,
     workflow_graph_layout_row_steps,
+    workflow_graph_scope_endpoint_position,
+    workflow_graph_scope_label_position,
     workflow_node_display_label,
 )
 
@@ -488,6 +494,7 @@ class _WorkflowNodeItem(QGraphicsObject):
         toggle: Any = None,
         display_id: str | None = None,
         display_shape: WorkflowNodeShape | None = None,
+        flow_direction: WorkflowFlowDirection = "top_to_bottom",
     ) -> None:
         super().__init__()
         self.node_id = cast(str, node["node_id"])
@@ -498,6 +505,7 @@ class _WorkflowNodeItem(QGraphicsObject):
         self.visual_shape: WorkflowNodeShape = display_shape or default_node_shape(
             self.operation, loop_mode=self.loop_mode
         )
+        self._flow_direction = flow_direction
         self.is_loop_end = self.visual_shape == "loop_end"
         self._width, self._height = workflow_graph_layout_node_size(
             *self._dimensions(self.visual_shape)
@@ -541,7 +549,7 @@ class _WorkflowNodeItem(QGraphicsObject):
         return QRectF(0.0, 0.0, self._width, self._height)
 
     def shape(self) -> QPainterPath:
-        return node_shape_path(self.visual_shape, self._width, self._height)
+        return node_shape_path(self.visual_shape, self._width, self._height, self._flow_direction)
 
     def paint(self, painter: QPainter, _option: object, _widget: QWidget | None = None) -> None:
         palette = QApplication.palette()
@@ -773,6 +781,8 @@ class WorkflowExecutionGraphWidget(QWidget):
         self._snapshot: dict[str, Any] | None = None
         self._layout_identity: tuple[str, int] | None = None
         self._layout_baseline: WorkflowLayoutSnapshot | None = None
+        self._flow_direction_definition_id: str | None = None
+        self._flow_direction: WorkflowFlowDirection = "top_to_bottom"
         self._structure: (
             tuple[
                 tuple[tuple[str, str, int, str, str | None, str | None], ...],
@@ -925,6 +935,44 @@ class WorkflowExecutionGraphWidget(QWidget):
 
     def set_layout_status(self, message: str | None) -> None:
         self.graph_status_label.setText(message or "")
+
+    def set_flow_direction_for_definition(
+        self, definition_id: str | None, flow_direction: str
+    ) -> None:
+        if flow_direction not in {
+            "top_to_bottom",
+            "left_to_right",
+            "right_to_left",
+            "bottom_to_top",
+        }:
+            return
+        next_direction = cast(WorkflowFlowDirection, flow_direction)
+        if definition_id is None:
+            next_direction = "top_to_bottom"
+        changed = (
+            definition_id != self._flow_direction_definition_id
+            or next_direction != self._flow_direction
+        )
+        self._flow_direction_definition_id = definition_id
+        self._flow_direction = next_direction
+        if changed and self._snapshot is not None:
+            selected_node = self._selected_node_id
+            selected_edge = self._selected_edge
+            self._rebuild_graph(self._snapshot, preserve_view=True)
+            self._selected_node_id = selected_node if selected_node in self._node_items else None
+            self._selected_edge = (
+                selected_edge
+                if selected_edge is not None and self._edge_selection_is_visible(selected_edge)
+                else None
+            )
+            if self._selected_edge is not None:
+                self._selected_node_id = None
+            for node_id, item in self._node_items.items():
+                item.setSelected(node_id == self._selected_node_id)
+            self._sync_node_list()
+            self._render_selected_node()
+            if self._selected_edge is not None:
+                self._render_edge_selection()
 
     def _loop_summary_values(
         self,
@@ -1406,16 +1454,23 @@ class WorkflowExecutionGraphWidget(QWidget):
                 toggle=self._toggle_loop if expanded is not None else None,
                 display_id=display_id,
                 display_shape=saved_shape,
+                flow_direction=self._flow_direction,
             )
             item.set_observation_state(self._observation_states.get(node_id))
             loop_scope = loop_scopes.get(node_id)
             if loop_scope is not None:
                 child_count, summary, aggregate = loop_summary(node_id, loop_scope)
                 item.set_loop_summary(child_count, summary, aggregate)
+            automatic_position = workflow_graph_flow_direction_position(
+                workflow_graph_layout_node_position(center_x, y, item.boundingRect().width()),
+                item.boundingRect().width(),
+                item.boundingRect().height(),
+                self._flow_direction,
+            )
             item.setPos(
                 QPointF(layout_entry.x, layout_entry.y)
                 if layout_entry is not None
-                else workflow_graph_layout_node_position(center_x, y, item.boundingRect().width())
+                else automatic_position
             )
             self.graph_scene.addItem(item)
             visible[display_id or node_id] = item
@@ -1583,10 +1638,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                 continue
             virtual_count += 2
             first_bounds, last_bounds = first.sceneBoundingRect(), last.sceneBoundingRect()
-            for side, marker_x, marker_y in (
-                ("entry", first_bounds.center().x() - 6.0, first_bounds.top() - 54.0),
-                ("exit", last_bounds.center().x() - 6.0, last_bounds.bottom() + 38.0),
-            ):
+            for side, endpoint_bounds in (("entry", first_bounds), ("exit", last_bounds)):
                 virtual_id = f"@scope:{scope}:{side}"
                 layout_entry = (
                     self._layout_baseline.entries.get((scope, virtual_id))
@@ -1597,8 +1649,14 @@ class WorkflowExecutionGraphWidget(QWidget):
                 marker.setBrush(QBrush(QApplication.palette().color(QPalette.ColorRole.Highlight)))
                 marker.setPen(QPen(QApplication.palette().color(QPalette.ColorRole.Text), 1.0))
                 marker.setPos(
-                    layout_entry.x if layout_entry is not None else marker_x,
-                    layout_entry.y if layout_entry is not None else marker_y,
+                    QPointF(layout_entry.x, layout_entry.y)
+                    if layout_entry is not None
+                    else workflow_graph_scope_endpoint_position(
+                        endpoint_bounds,
+                        self._flow_direction,
+                        is_entry=side == "entry",
+                        marker_size=12.0,
+                    )
                 )
                 marker.setToolTip(f"{tr('Virtual scope point')}: {tr(side)}")
                 marker.setData(0, virtual_id)
@@ -1607,7 +1665,15 @@ class WorkflowExecutionGraphWidget(QWidget):
                 visible[virtual_id] = marker
                 label = QGraphicsSimpleTextItem(tr(side))
                 label.setBrush(QBrush(QApplication.palette().color(QPalette.ColorRole.Text)))
-                label.setPos(marker.pos().x() + 18.0, marker.pos().y() + 1.0)
+                label.setPos(
+                    workflow_graph_scope_label_position(
+                        marker.pos(),
+                        (label.boundingRect().width(), label.boundingRect().height()),
+                        self._flow_direction,
+                        marker_size=12.0,
+                        label_gap=6.0,
+                    )
+                )
                 label.setData(0, virtual_id)
                 self.graph_scene.addItem(label)
                 label.setToolTip(marker.toolTip())
@@ -1672,7 +1738,22 @@ class WorkflowExecutionGraphWidget(QWidget):
                 ]
                 for _edge_index, edge, _target_item, _target_rank in prepared
             ]
-            if len(prepared) == 1:
+            if self._flow_direction != "top_to_bottom":
+                trunk_start, split_point, geometries = workflow_flow_switch_branch_geometries(
+                    source_path,
+                    source_bounds,
+                    [
+                        (self._item_path(target_item), target_item.sceneBoundingRect())
+                        for _edge_index, _edge, target_item, _target_rank in prepared
+                    ],
+                    self._flow_direction,
+                    shared_trunk=len(prepared) >= 3,
+                )
+                prepared_routes = [
+                    (entry[0], entry[1], geometry)
+                    for entry, geometry in zip(prepared, geometries, strict=True)
+                ]
+            elif len(prepared) == 1:
                 edge_index, edge, target_item, _target_rank = prepared[0]
                 geometry = switch_vertex_branch_geometry(
                     source_path,
@@ -1947,6 +2028,15 @@ class WorkflowExecutionGraphWidget(QWidget):
         target_bounds = target_item.sceneBoundingRect()
         source_path = self._item_path(source_item)
         target_path = self._item_path(target_item)
+        if self._flow_direction != "top_to_bottom":
+            return workflow_flow_edge_geometry(
+                source_path,
+                source_bounds,
+                target_path,
+                target_bounds,
+                self._flow_direction,
+                kind=kind,
+            )
         if kind == "loop_repeat":
             start = shape_port_point(source_path, source_bounds, "left")
             end = shape_port_point(target_path, target_bounds, "left")

@@ -165,6 +165,14 @@ class WorkflowGraphWidgetBinding:
     def set_execution_layout_unavailable(self, identity: ExecutionLayoutRequestIdentity) -> None:
         self._current.set_execution_layout_unavailable(identity)
 
+    def set_execution_flow_direction(
+        self, identity: ExecutionIdentity, flow_direction: str
+    ) -> bool:
+        return self._current.set_execution_flow_direction(identity, flow_direction)
+
+    def set_execution_flow_direction_unavailable(self, identity: ExecutionIdentity) -> None:
+        self._current.set_execution_flow_direction_unavailable(identity)
+
     def set_stale(self, projection_version: int, message: str) -> None:
         if projection_version == 2:
             self._current.set_stale(message)

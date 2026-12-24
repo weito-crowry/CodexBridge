@@ -39,6 +39,7 @@ from .definition_layouts import (
 )
 from .definitions import (
     DefinitionError,
+    DefinitionFlowDirectionConflict,
     DefinitionInvalid,
     DefinitionLayoutConflict,
     DefinitionMetadataConflict,
@@ -456,6 +457,57 @@ def create_workflow_definition_routes(
         except Exception:
             return _internal_error()
 
+    async def get_definition_flow_direction(request: Request) -> Response:
+        forbidden = authorize_request(request)
+        if forbidden is not None:
+            return forbidden
+        if repository is None:
+            return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
+        try:
+            _strict_query(request, set())
+            direction = await asyncio.to_thread(
+                repository.get_flow_direction,
+                request.path_params["definition_id"],
+            )
+            return _bounded_json_response(_flow_direction_json(direction))
+        except DefinitionError as error:
+            return _definition_error(error)
+        except Exception:
+            return _internal_error()
+
+    async def update_definition_flow_direction(request: Request) -> Response:
+        forbidden = authorize_request(request)
+        if forbidden is not None:
+            return forbidden
+        if repository is None:
+            return _definition_error(DefinitionRepositoryUnavailable("repository unavailable"))
+        try:
+            payload = await _request_json(request)
+            if set(payload) != {"flow_direction", "expected_version"}:
+                raise DefinitionInvalid("workflow definition flow direction request is invalid")
+            flow_direction = payload.get("flow_direction")
+            expected_version = payload.get("expected_version")
+            if (
+                not isinstance(flow_direction, str)
+                or flow_direction not in {"top_to_bottom", "left_to_right", "right_to_left"}
+                or type(expected_version) is not int
+                or expected_version < 0
+            ):
+                raise DefinitionInvalid("workflow definition flow direction request is invalid")
+            direction = await asyncio.to_thread(
+                repository.update_flow_direction,
+                request.path_params["definition_id"],
+                flow_direction=flow_direction,
+                expected_version=expected_version,
+            )
+            return _bounded_json_response(_flow_direction_json(direction))
+        except DefinitionError as error:
+            return _definition_error(error)
+        except ValueError:
+            return _invalid_error()
+        except Exception:
+            return _internal_error()
+
     async def get_revision(request: Request) -> Response:
         forbidden = authorize_request(request)
         if forbidden is not None:
@@ -727,6 +779,16 @@ def create_workflow_definition_routes(
             "/ui-api/control/workflow-definitions/{definition_id}/metadata",
             update_definition_metadata,
             methods=["PATCH"],
+        ),
+        Route(
+            "/ui-api/control/workflow-definitions/{definition_id}/flow-direction",
+            get_definition_flow_direction,
+            methods=["GET"],
+        ),
+        Route(
+            "/ui-api/control/workflow-definitions/{definition_id}/flow-direction",
+            update_definition_flow_direction,
+            methods=["PUT"],
         ),
         Route(
             "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}",
@@ -1468,6 +1530,15 @@ def _metadata_json(metadata: Any) -> dict[str, Any]:
     }
 
 
+def _flow_direction_json(direction: Any) -> dict[str, Any]:
+    return {
+        "definition_id": direction.definition_id,
+        "flow_direction": direction.flow_direction,
+        "version": direction.version,
+        "updated_at": direction.updated_at,
+    }
+
+
 def _revision_metadata(
     revision: DefinitionRevision, *, include_contract: bool = False
 ) -> dict[str, Any]:
@@ -1535,6 +1606,8 @@ def _bounded_json_response(
 
 
 def _definition_error(error: DefinitionError) -> JSONResponse:
+    if isinstance(error, DefinitionFlowDirectionConflict):
+        return JSONResponse({"error": "flow_direction_conflict"}, status_code=409)
     if isinstance(error, WorkflowContractInvalid):
         return JSONResponse({"error": "workflow_contract_invalid"}, status_code=400)
     if isinstance(error, WorkflowContractRequired):

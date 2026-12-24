@@ -14,10 +14,15 @@ from codex_bridge.console.workflow_graph_presentation import (
     switch_parallel_branch_layout,
     switch_primary_edge_index,
     switch_two_branch_geometries,
+    workflow_flow_edge_geometry,
+    workflow_flow_switch_branch_geometries,
+    workflow_graph_flow_direction_position,
     workflow_graph_layout_node_position,
     workflow_graph_layout_node_size,
     workflow_graph_layout_row_position,
     workflow_graph_layout_row_steps,
+    workflow_graph_scope_endpoint_position,
+    workflow_graph_scope_label_position,
     workflow_node_display_label,
 )
 
@@ -91,6 +96,101 @@ def test_initial_layout_dimensions_and_positions_use_the_standard_grid() -> None
     assert position.x() + 280.0 / 2.0 == -320.0
     assert workflow_graph_layout_row_position(3) == 3 * WORKFLOW_GRAPH_LAYOUT_ROW_SPACING
     assert workflow_graph_layout_row_steps(120.0, 64.0) == 2
+
+
+def test_flow_direction_transforms_auto_positions_and_scope_markers_only() -> None:
+    position = QPointF(-100.0, 280.0)
+    horizontal = workflow_graph_flow_direction_position(position, 220.0, 80.0, "left_to_right")
+    reverse = workflow_graph_flow_direction_position(position, 220.0, 80.0, "right_to_left")
+    bottom = workflow_graph_flow_direction_position(position, 220.0, 80.0, "bottom_to_top")
+
+    expected_horizontal_y = position.x() + (220.0 - 80.0) / 2.0
+    assert horizontal.y() == expected_horizontal_y
+    assert reverse.y() == expected_horizontal_y
+    assert horizontal.x() > 0.0
+    assert reverse.x() < 0.0
+    assert bottom.x() == position.x()
+    assert bottom.y() < 0.0
+    assert (
+        workflow_graph_flow_direction_position(position, 220.0, 80.0, "top_to_bottom") == position
+    )
+
+    bounds = QRectF(100.0, 200.0, 220.0, 80.0)
+    assert (
+        workflow_graph_scope_endpoint_position(bounds, "left_to_right", is_entry=True).x()
+        < bounds.left()
+    )
+    assert (
+        workflow_graph_scope_endpoint_position(bounds, "right_to_left", is_entry=True).x()
+        > bounds.right()
+    )
+    assert (
+        workflow_graph_scope_endpoint_position(bounds, "bottom_to_top", is_entry=True).y()
+        > bounds.bottom()
+    )
+    marker = QPointF(20.0, 30.0)
+    rtl_label = workflow_graph_scope_label_position(marker, (40.0, 16.0), "right_to_left")
+    assert rtl_label.x() < marker.x()
+
+
+def test_loop_marker_shapes_orient_with_flow_without_rotating_the_node() -> None:
+    directions = ("top_to_bottom", "left_to_right", "right_to_left", "bottom_to_top")
+    for shape in ("loop_start", "loop_end"):
+        paths = {
+            direction: node_shape_path(shape, 220.0, 80.0, direction) for direction in directions
+        }
+        assert all(path.boundingRect() == QRectF(1.0, 1.0, 218.0, 78.0) for path in paths.values())
+        assert len(
+            {
+                tuple(
+                    (path.elementAt(index).x, path.elementAt(index).y)
+                    for index in range(path.elementCount())
+                )
+                for path in paths.values()
+            }
+        ) == len(directions)
+
+
+def test_flow_edges_connect_directional_outline_ports_and_stay_orthogonal() -> None:
+    source_path = node_shape_path("rounded_rectangle", 180.0, 80.0)
+    target_path = node_shape_path("diamond", 180.0, 80.0)
+    cases = (
+        ("top_to_bottom", QRectF(0.0, 0.0, 180.0, 80.0), QRectF(0.0, 160.0, 180.0, 80.0)),
+        ("left_to_right", QRectF(0.0, 0.0, 180.0, 80.0), QRectF(260.0, 0.0, 180.0, 80.0)),
+        ("right_to_left", QRectF(260.0, 0.0, 180.0, 80.0), QRectF(0.0, 0.0, 180.0, 80.0)),
+        ("bottom_to_top", QRectF(0.0, 160.0, 180.0, 80.0), QRectF(0.0, 0.0, 180.0, 80.0)),
+    )
+    for direction, source_bounds, target_bounds in cases:
+        geometry = workflow_flow_edge_geometry(
+            source_path, source_bounds, target_path, target_bounds, direction
+        )
+        assert source_path.contains(geometry.start - source_bounds.topLeft())
+        assert target_path.contains(geometry.end - target_bounds.topLeft())
+        assert all(
+            abs(start.x() - end.x()) < 0.01 or abs(start.y() - end.y()) < 0.01
+            for start, end in zip(geometry.points, geometry.points[1:], strict=False)
+        )
+
+
+def test_switch_trunk_and_branches_follow_horizontal_flow() -> None:
+    source_path = node_shape_path("diamond", 180.0, 80.0)
+    target_path = node_shape_path("rounded_rectangle", 180.0, 80.0)
+    source_bounds = QRectF(0.0, 0.0, 180.0, 80.0)
+    target_bounds = (
+        QRectF(300.0, -120.0, 180.0, 80.0),
+        QRectF(300.0, 0.0, 180.0, 80.0),
+        QRectF(300.0, 120.0, 180.0, 80.0),
+    )
+    trunk, split, branches = workflow_flow_switch_branch_geometries(
+        source_path,
+        source_bounds,
+        tuple((target_path, bounds) for bounds in target_bounds),
+        "left_to_right",
+        shared_trunk=True,
+    )
+    assert split.x() > trunk.x()
+    assert len(branches) == 3
+    assert all(branch.start == split for branch in branches)
 
 
 def test_switch_primary_edge_uses_existing_fallthrough_then_model_order() -> None:

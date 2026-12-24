@@ -839,6 +839,127 @@ def test_layout_preview_shape_auto_restore_discard_and_reset_are_distinct() -> N
     dialog.force_close()
 
 
+def test_flow_direction_reflows_only_automatic_positions_and_routes_edges() -> None:
+    _app()
+    source = (
+        "document:\n  name: graph\ndo:\n"
+        "  - first: {set: {value: 1}}\n  - second: {set: {value: 2}}\n"
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    first, second = (node.pointer for node in widget.model.nodes)  # type: ignore[union-attr]
+    baseline_position = QPointF(880.0, -240.0)
+    baseline = {
+        "schema_version": 1,
+        "scopes": {"/do": {first: {"x": 880, "y": -240, "shape": "diamond"}}},
+    }
+    assert (
+        widget.apply_saved_layout_baseline(dialog.current_definition_id or "", 1, 2, baseline)
+        == "applied"
+    )
+    widget.set_layout_editing_enabled(True)
+    initial_automatic_position = QPointF(widget._display_items[second].pos())
+
+    widget.set_flow_direction_state("left_to_right", 1)
+    manual_item = widget._display_items[first]
+    automatic_item = widget._display_items[second]
+    assert manual_item.pos() == baseline_position
+    assert automatic_item.pos() != initial_automatic_position
+    edge = next(item for item in widget._edge_items if item.data(1) == first)
+    points = edge.data(6)
+    assert isinstance(points, tuple)
+    assert manual_item.shape().contains(
+        QPointF(points[0][0] - manual_item.pos().x(), points[0][1] - manual_item.pos().y())
+    )
+
+    widget.set_flow_direction_state("right_to_left", 2)
+    manual_item = widget._display_items[first]
+    assert manual_item.pos() == baseline_position
+    edge = next(item for item in widget._edge_items if item.data(1) == first)
+    points = edge.data(6)
+    assert isinstance(points, tuple)
+    assert manual_item.shape().contains(
+        QPointF(points[0][0] - manual_item.pos().x(), points[0][1] - manual_item.pos().y())
+    )
+    dialog.force_close()
+
+
+def test_explicit_flow_relayout_preserves_shapes_and_supports_undo_redo() -> None:
+    _app()
+    source = (
+        "document:\n  name: graph\ndo:\n"
+        "  - first: {set: {value: 1}}\n  - second: {set: {value: 2}}\n"
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    pointer = widget.model.nodes[0].pointer  # type: ignore[union-attr]
+    baseline = {
+        "schema_version": 1,
+        "scopes": {"/do": {pointer: {"x": 880, "y": -240, "shape": "diamond"}}},
+    }
+    assert (
+        widget.apply_saved_layout_baseline(dialog.current_definition_id or "", 1, 2, baseline)
+        == "applied"
+    )
+    widget.set_layout_editing_enabled(True)
+    widget.set_flow_direction_state("left_to_right", 1)
+    assert widget.select_node(pointer)
+    saved_position = QPointF(widget._display_items[pointer].pos())
+
+    assert widget.reset_layout_coordinates_preview()
+    reset_position = QPointF(widget._display_items[pointer].pos())
+    assert reset_position != saved_position
+    assert widget.layout_preview_dirty
+    preview = widget.layout_preview_snapshot()
+    assert preview is not None
+    entry = preview["scopes"]["/do"][pointer]  # type: ignore[index]
+    assert entry["shape"] == "diamond"
+    assert (entry["x"], entry["y"]) == (reset_position.x(), reset_position.y())
+    assert widget.undo_layout_preview()
+    assert widget._display_items[pointer].pos() == saved_position
+    assert widget.layout_preview_snapshot() == baseline
+    assert widget.redo_layout_preview()
+    assert widget._display_items[pointer].pos() == reset_position
+    assert widget.layout_preview_snapshot() == preview
+    assert widget.discard_layout_preview()
+    assert not widget.layout_preview_dirty
+    assert widget._display_items[pointer].pos() == saved_position
+    dialog.force_close()
+
+
+def test_flow_direction_controls_are_graph_edit_only_and_save_explicitly() -> None:
+    _app()
+    widget = WorkflowDefinitionGraphWidget(presentation_mode="v2")
+    assert widget.set_source("document:\n  name: graph\ndo:\n  - first: {set: {value: 1}}\n")
+    assert widget.flow_direction_combo is not None
+    assert widget.flow_direction_save_button is not None
+    assert [
+        widget.flow_direction_combo.itemData(index)
+        for index in range(widget.flow_direction_combo.count())
+    ] == ["top_to_bottom", "left_to_right", "right_to_left"]
+    widget.set_read_only(False)
+    widget.set_layout_source_eligible(True)
+    widget.set_flow_direction_state("top_to_bottom", 0, loaded=True)
+    widget.set_layout_editing_enabled(True)
+    requests: list[tuple[str, int]] = []
+    widget.flow_direction_save_requested.connect(
+        lambda direction, version: requests.append((direction, version))
+    )
+    widget.flow_direction_combo.setCurrentIndex(
+        widget.flow_direction_combo.findData("left_to_right")
+    )
+    assert widget.flow_direction_save_button.isEnabled()
+    widget.flow_direction_save_button.click()
+    assert requests == [("left_to_right", 0)]
+    widget.set_flow_direction_state("top_to_bottom", 0, loaded=True, saving=True, apply=False)
+    assert not widget.flow_direction_combo.isEnabled()
+    widget.set_flow_direction_save_failed()
+    assert widget.flow_direction_combo.currentData() == "top_to_bottom"
+    widget.set_read_only(True)
+    assert not widget.flow_direction_combo.isEnabled()
+    widget.close()
+
+
 def test_shape_only_preview_snapshot_includes_current_real_node_coordinates() -> None:
     _app()
     dialog = _load_editable_graph("document:\n  name: graph\ndo:\n  - first: {set: {value: 1}}\n")
