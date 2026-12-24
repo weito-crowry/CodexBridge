@@ -288,7 +288,7 @@ def workflow_ui_route_template(path: object, method: object) -> str | None:
             return "/ui-api/control/workflow-definitions/{definition_id}"
         if len(parts) == 5:
             suffix = parts[4]
-            if suffix in {"runs", "metadata", "graph"}:
+            if suffix in {"runs", "metadata", "graph", "flow-direction"}:
                 return f"/ui-api/control/workflow-definitions/{{definition_id}}/{suffix}"
         if len(parts) == 6 and parts[4] == "revisions":
             return "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}"

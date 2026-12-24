@@ -183,6 +183,14 @@ def test_workflow_ui_observability_uses_fixed_route_templates_and_request_ids(tm
         )
         == "/ui-api/control/workflow-definitions/{definition_id}/graph"
     )
+    for method in ("GET", "PUT"):
+        assert (
+            workflow_ui_route_template(
+                "/ui-api/control/workflow-definitions/private-definition-id/flow-direction",
+                method,
+            )
+            == "/ui-api/control/workflow-definitions/{definition_id}/flow-direction"
+        )
     assert (
         workflow_ui_route_template("/ui-api/control/workflow-definitions/validate", "POST")
         == "/ui-api/control/workflow-definitions/validate"
