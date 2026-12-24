@@ -80,6 +80,7 @@ from .workflow_graph_presentation import (
     WORKFLOW_NODE_SHAPES,
     WorkflowEdgeGeometry,
     WorkflowEdgeSelection,
+    WorkflowFlowDirection,
     WorkflowLoopDisplay,
     WorkflowNodeShape,
     apply_workflow_edge_selection,
@@ -98,10 +99,15 @@ from .workflow_graph_presentation import (
     switch_vertex_branch_geometry,
     workflow_edge_selection_at,
     workflow_edge_selection_identities,
+    workflow_flow_edge_geometry,
+    workflow_flow_switch_branch_geometries,
+    workflow_graph_flow_direction_position,
     workflow_graph_layout_node_position,
     workflow_graph_layout_node_size,
     workflow_graph_layout_row_position,
     workflow_graph_layout_row_steps,
+    workflow_graph_scope_endpoint_position,
+    workflow_graph_scope_label_position,
     workflow_node_display_label,
 )
 
@@ -187,6 +193,10 @@ class _LayoutPreviewNodeState:
 class _LayoutPreviewHistoryEntry:
     before: dict[LayoutItemIdentity, _LayoutPreviewNodeState]
     after: dict[LayoutItemIdentity, _LayoutPreviewNodeState]
+    before_positions: dict[LayoutItemIdentity, QPointF] | None = None
+    after_positions: dict[LayoutItemIdentity, QPointF] | None = None
+    before_reset_coordinates: bool = False
+    after_reset_coordinates: bool = False
 
 
 def _set_plain_text_without_signal(editor: QPlainTextEdit, text: str) -> None:
@@ -435,6 +445,7 @@ class _DefinitionGraphNodeItem(QGraphicsObject):
         width: float,
         height: float,
         *,
+        flow_direction: WorkflowFlowDirection = "top_to_bottom",
         expanded: bool | None = None,
         toggle: Any = None,
     ) -> None:
@@ -444,6 +455,7 @@ class _DefinitionGraphNodeItem(QGraphicsObject):
         self._shape = shape
         self._width = width
         self._height = height
+        self._flow_direction = flow_direction
         self._toggle = toggle
         self._full_label = label
         self._edge_endpoint_highlight = False
@@ -469,7 +481,7 @@ class _DefinitionGraphNodeItem(QGraphicsObject):
         return QRectF(0.0, 0.0, self._width, self._height)
 
     def shape(self) -> QPainterPath:
-        return node_shape_path(self._shape, self._width, self._height)
+        return node_shape_path(self._shape, self._width, self._height, self._flow_direction)
 
     def paint(self, painter: QPainter, _option: object, _widget: QWidget | None = None) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -537,6 +549,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
     draft_state_changed = Signal()
     layout_save_requested = Signal()
     layout_refresh_requested = Signal()
+    flow_direction_save_requested = Signal(str, int)
     layout_preview_state_changed = Signal()
     refresh_requested = Signal()
     yaml_fallback_requested = Signal()
@@ -588,6 +601,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._saved_layout_loaded = False
         self._saved_layout_revision: int | None = None
         self._layout_reset_all_preview = False
+        self._layout_reset_coordinates_preview = False
         self._shape_preview_positions: dict[LayoutItemIdentity, QPointF] = {}
         self._layout_source_eligible = False
         self._layout_load_in_flight = False
@@ -599,6 +613,16 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._layout_redo_stack: list[_LayoutPreviewHistoryEntry] = []
         self._expanded_loop_pointers: set[str] = set()
         self._shape_overrides: dict[LayoutItemIdentity, WorkflowNodeShape | None] = {}
+        self._flow_direction: WorkflowFlowDirection = "top_to_bottom"
+        self._flow_direction_version = 0
+        self._flow_direction_loaded = False
+        self._flow_direction_loading = False
+        self._flow_direction_saving = False
+        self.flow_direction_combo: QComboBox | None = None
+        self.flow_direction_save_button: QPushButton | None = None
+        self.flow_direction_status_label: QLabel | None = None
+        self.flow_direction_labels: dict[WorkflowFlowDirection, str] = {}
+        self.layout_flow_reset_action: QAction | None = None
         self.edit_controls_panel: QWidget | None = None
         self.layout_arrangement_button: QToolButton | None = None
         self.layout_arrangement_actions: dict[LayoutArrangement, QAction] = {}
@@ -696,6 +720,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             edit_controls_layout = QVBoxLayout(self.edit_controls_panel)
             edit_controls_layout.setContentsMargins(0, 0, 0, 0)
             self._add_layout_arrangement_menu(structure_toolbar)
+            self._add_flow_direction_controls(structure_toolbar)
             edit_controls_layout.addLayout(structure_toolbar)
             edit_controls_layout.addLayout(continuation_toolbar)
             root.addWidget(self.edit_controls_panel)
@@ -865,6 +890,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._sync_layout_arrangement_controls()
         self._sync_layout_persistence_controls()
         self._sync_shape_controls()
+        self._sync_flow_direction_controls()
 
     def _add_layout_arrangement_menu(self, toolbar: QHBoxLayout) -> None:
         button = QToolButton(self.edit_controls_panel)
@@ -903,6 +929,32 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._add_layout_history_buttons(toolbar)
         self._add_layout_persistence_menu(toolbar)
 
+    def _add_flow_direction_controls(self, toolbar: QHBoxLayout) -> None:
+        combo = QComboBox(self.edit_controls_panel)
+        combo.setObjectName("workflowDefinitionFlowDirectionCombo")
+        self.flow_direction_labels = {
+            "top_to_bottom": tr("Top to bottom"),
+            "left_to_right": tr("Left to right"),
+            "right_to_left": tr("Right to left"),
+        }
+        for direction in ("top_to_bottom", "left_to_right", "right_to_left"):
+            combo.addItem(self.flow_direction_labels[direction], direction)
+        combo.setToolTip(tr("Graph flow direction"))
+        combo.currentIndexChanged.connect(self._flow_direction_selection_changed)
+        toolbar.addWidget(combo)
+        save = QPushButton(tr("Save flow direction"), self.edit_controls_panel)
+        save.setObjectName("workflowDefinitionFlowDirectionSaveButton")
+        save.clicked.connect(self._save_selected_flow_direction)
+        toolbar.addWidget(save)
+        status = QLabel("", self.edit_controls_panel)
+        status.setObjectName("workflowDefinitionFlowDirectionStatus")
+        status.setWordWrap(True)
+        toolbar.addWidget(status, 1)
+        self.flow_direction_combo = combo
+        self.flow_direction_save_button = save
+        self.flow_direction_status_label = status
+        self._sync_flow_direction_controls()
+
     def _add_layout_persistence_menu(self, toolbar: QHBoxLayout) -> None:
         button = QToolButton(self.edit_controls_panel)
         button.setObjectName("workflowDefinitionLayoutChangesButton")
@@ -928,6 +980,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.layout_reset_action.setEnabled(False)
         self.layout_reset_action.triggered.connect(
             lambda _checked=False: self.reset_layout_preview()
+        )
+        self.layout_flow_reset_action = menu.addAction(tr("Re-layout in saved flow direction"))
+        self.layout_flow_reset_action.setObjectName("workflowDefinitionFlowRelayoutAction")
+        self.layout_flow_reset_action.setEnabled(False)
+        self.layout_flow_reset_action.triggered.connect(
+            lambda _checked=False: self.reset_layout_coordinates_preview()
         )
         menu.addSeparator()
         self.layout_refresh_action = menu.addAction(tr("Refresh saved layout baseline"))
@@ -978,6 +1036,110 @@ class WorkflowDefinitionGraphWidget(QWidget):
             redo.setEnabled(False)
             self.layout_redo_shortcuts.append(redo)
 
+    def _flow_direction_controls_editable(self) -> bool:
+        return bool(
+            self._layout_editing_enabled
+            and self._layout_source_eligible
+            and self._flow_direction_loaded
+            and not self._flow_direction_loading
+            and not self._flow_direction_saving
+            and not self._read_only
+            and not self._stale
+            and not self._layout_save_in_flight
+            and not self.graph_view.node_move_gesture_active
+            and self.model is not None
+            and self.model.error is None
+        )
+
+    def _sync_flow_direction_controls(self) -> None:
+        if self.flow_direction_combo is None or self.flow_direction_save_button is None:
+            return
+        enabled = self._flow_direction_controls_editable()
+        self.flow_direction_combo.setEnabled(enabled)
+        selected = self.flow_direction_combo.currentData()
+        self.flow_direction_save_button.setEnabled(
+            enabled and selected in self.flow_direction_labels and selected != self._flow_direction
+        )
+
+    def _flow_direction_selection_changed(self, _index: int) -> None:
+        self._sync_flow_direction_controls()
+
+    def _save_selected_flow_direction(self) -> None:
+        if not self._flow_direction_controls_editable() or self.flow_direction_combo is None:
+            return
+        direction = self.flow_direction_combo.currentData()
+        if direction not in {"top_to_bottom", "left_to_right", "right_to_left"}:
+            return
+        if direction == self._flow_direction:
+            return
+        self._flow_direction_saving = True
+        if self.flow_direction_status_label is not None:
+            self.flow_direction_status_label.setText(tr("Saving flow direction…"))
+        self._sync_flow_direction_controls()
+        self.flow_direction_save_requested.emit(direction, self._flow_direction_version)
+
+    def set_flow_direction_state(
+        self,
+        direction: str,
+        version: int,
+        *,
+        loaded: bool = True,
+        loading: bool = False,
+        saving: bool = False,
+        apply: bool = True,
+    ) -> None:
+        if direction not in {"top_to_bottom", "left_to_right", "right_to_left", "bottom_to_top"}:
+            return
+        if type(version) is not int or version < 0:
+            return
+        changed = direction != self._flow_direction
+        self._flow_direction = cast(WorkflowFlowDirection, direction)
+        self._flow_direction_version = version
+        self._flow_direction_loaded = loaded
+        self._flow_direction_loading = loading
+        self._flow_direction_saving = saving
+        if self.flow_direction_combo is not None:
+            blocker = QSignalBlocker(self.flow_direction_combo)
+            index = self.flow_direction_combo.findData(direction)
+            self.flow_direction_combo.setCurrentIndex(index)
+            del blocker
+        if changed and apply and self.model is not None:
+            self._rebuild_preserving_layout_selection()
+        if self.flow_direction_status_label is not None:
+            self.flow_direction_status_label.setText(
+                tr("Loading saved flow direction…")
+                if loading
+                else ""
+                if loaded and direction != "bottom_to_top"
+                else tr("This saved flow direction cannot be edited in this version.")
+                if loaded
+                else tr("Saved flow direction is unavailable.")
+            )
+        self._sync_flow_direction_controls()
+
+    def set_flow_direction_loading(self, loading: bool) -> None:
+        self._flow_direction_loading = bool(loading)
+        if self.flow_direction_status_label is not None:
+            self.flow_direction_status_label.setText(
+                tr("Loading saved flow direction…") if loading else ""
+            )
+        self._sync_flow_direction_controls()
+
+    def set_flow_direction_save_failed(self) -> None:
+        self._flow_direction_saving = False
+        if self.flow_direction_status_label is not None:
+            self.flow_direction_status_label.setText(tr("Flow direction was not saved."))
+        if self.flow_direction_combo is not None:
+            blocker = QSignalBlocker(self.flow_direction_combo)
+            index = self.flow_direction_combo.findData(self._flow_direction)
+            self.flow_direction_combo.setCurrentIndex(index if index >= 0 else 0)
+            del blocker
+        self._sync_flow_direction_controls()
+
+    @property
+    def flow_direction(self) -> WorkflowFlowDirection:
+        return self._flow_direction
+
     def _layout_preview_editable(self) -> bool:
         model = self.model
         return bool(
@@ -1014,6 +1176,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if snapshot is None:
             return bool(
                 self._layout_reset_all_preview
+                or self._layout_reset_coordinates_preview
                 or self._layout_preview_positions
                 or self._shape_overrides
             )
@@ -1023,6 +1186,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._layout_source_eligible = bool(eligible)
         self._sync_layout_persistence_controls()
         self._sync_shape_controls()
+        self._sync_flow_direction_controls()
 
     def set_saved_layout_request_state(
         self,
@@ -1039,6 +1203,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._layout_refresh_required = refresh_required
         self._sync_layout_editing_controls()
         self._sync_shape_controls()
+        self._sync_flow_direction_controls()
 
     def _sync_layout_persistence_controls(self) -> None:
         if self.layout_persistence_button is None:
@@ -1066,6 +1231,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.layout_reset_action.setEnabled(
                 can_edit_layout and not self._layout_reset_all_preview
             )
+        if self.layout_flow_reset_action is not None:
+            self.layout_flow_reset_action.setEnabled(
+                can_edit_layout
+                and not self._layout_reset_all_preview
+                and not self._layout_reset_coordinates_preview
+            )
         if self.layout_refresh_action is not None:
             self.layout_refresh_action.setEnabled(can_refresh)
         unsaved = tr("Layout changes · unsaved") if dirty else tr("Layout changes")
@@ -1077,6 +1248,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.layout_persistence_button.setEnabled(
             can_refresh or (can_edit_layout and (dirty or not self._layout_reset_all_preview))
         )
+        self._sync_flow_direction_controls()
 
     def _saved_layout_snapshot(self) -> dict[str, object]:
         scopes: dict[str, dict[str, dict[str, object]]] = {}
@@ -1094,7 +1266,28 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if not self._saved_layout_loaded:
             return None
         scopes: dict[str, dict[str, dict[str, object]]] = {}
-        if not self._layout_reset_all_preview:
+        if self._layout_reset_coordinates_preview:
+            shapes: dict[LayoutItemIdentity, str] = {
+                identity: cast(str, entry["shape"])
+                for identity, entry in self._saved_layout_nodes.items()
+                if isinstance(entry.get("shape"), str)
+            }
+            for identity, shape in self._shape_overrides.items():
+                if shape is None:
+                    shapes.pop(identity, None)
+                else:
+                    shapes[identity] = shape
+            for identity, shape_name in shapes.items():
+                position = self._shape_preview_positions.get(identity)
+                if position is None:
+                    position = self._layout_preview_positions.get(identity)
+                if position is not None:
+                    scopes.setdefault(identity[0], {})[identity[1]] = {
+                        "x": position.x(),
+                        "y": position.y(),
+                        "shape": shape_name,
+                    }
+        elif not self._layout_reset_all_preview:
             baseline = self._saved_layout_snapshot()
             raw_scopes = baseline.get("scopes")
             if isinstance(raw_scopes, dict):
@@ -1188,18 +1381,24 @@ class WorkflowDefinitionGraphWidget(QWidget):
         display_id: str,
         default_position: QPointF,
         node: WorkflowGraphNode | None = None,
+        *,
+        width: float = 16.0,
+        height: float = 16.0,
     ) -> QPointF:
+        auto_position = workflow_graph_flow_direction_position(
+            default_position, width, height, self._flow_direction
+        )
         identity = (display_scope, display_id)
         preview = self._layout_preview_positions.get(identity)
         if preview is not None:
             return QPointF(preview)
         saved = self._layout_entry_for_display_id(display_scope, display_id, node)
-        if saved is None:
-            return QPointF(default_position)
+        if saved is None or self._layout_reset_coordinates_preview:
+            return auto_position
         x = saved.get("x")
         y = saved.get("y")
         if type(x) not in {int, float} or type(y) not in {int, float}:
-            return QPointF(default_position)
+            return auto_position
         return QPointF(float(cast(int | float, x)), float(cast(int | float, y)))
 
     def _layout_node_pointer_for_display_id(self, display_id: str) -> str | None:
@@ -1220,6 +1419,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             return False
         changed = bool(
             self._layout_reset_all_preview
+            or self._layout_reset_coordinates_preview
             or self._layout_preview_positions
             or self._shape_overrides
             or self._draft_layout_preview_dirty
@@ -1227,6 +1427,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if not changed:
             return False
         self._layout_reset_all_preview = False
+        self._layout_reset_coordinates_preview = False
         self._layout_preview_positions.clear()
         self._shape_overrides.clear()
         self._shape_preview_positions.clear()
@@ -1253,6 +1454,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         ):
             return False
         self._layout_reset_all_preview = True
+        self._layout_reset_coordinates_preview = False
         self._draft_layout_entries.clear()
         self._layout_preview_positions.clear()
         self._shape_overrides.clear()
@@ -1266,8 +1468,121 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.layout_preview_state_changed.emit()
         return True
 
+    def reset_layout_coordinates_preview(self) -> bool:
+        """Reset all position overrides while retaining saved and preview shapes."""
+        if (
+            not self._layout_preview_editable()
+            or not self._saved_layout_loaded
+            or self._layout_reset_all_preview
+            or self._layout_reset_coordinates_preview
+        ):
+            return False
+        shape_identities = {
+            identity
+            for identity, entry in self._saved_layout_nodes.items()
+            if isinstance(entry.get("shape"), str)
+        }
+        shape_identities.update(
+            identity for identity, shape in self._shape_overrides.items() if shape is not None
+        )
+        has_saved_coordinates = any(
+            type(entry.get("x")) in {int, float} and type(entry.get("y")) in {int, float}
+            for entry in self._saved_layout_nodes.values()
+        )
+        if (
+            not shape_identities
+            and not has_saved_coordinates
+            and not self._layout_preview_positions
+            and not self._shape_overrides
+        ):
+            return False
+
+        before_positions = {
+            identity: QPointF(position)
+            for identity, position in self._layout_preview_positions.items()
+        }
+        previous_scope = self.current_scope_pointer
+        previous_expanded = set(self._expanded_loop_pointers)
+        selected_nodes = self._movable_pointers_from_selected_items()
+        selected_pointer = self._selected_pointer
+        selected_display_id = self._selected_display_id
+        selected_property_path = (
+            self._selected_property.path if self._selected_property is not None else None
+        )
+        selected_edge = self._selected_edge
+        transform = self.graph_view.transform()
+        horizontal = self.graph_view.horizontalScrollBar().value()
+        vertical = self.graph_view.verticalScrollBar().value()
+
+        self._layout_reset_coordinates_preview = True
+        self._layout_preview_positions.clear()
+        self._shape_preview_positions.clear()
+        self._expanded_loop_pointers = (
+            {node.pointer for node in self.model.nodes if node.loop_mode is not None}
+            if self.model is not None
+            else set()
+        )
+        generated: dict[LayoutItemIdentity, QPointF] = {}
+        try:
+            if self.model is not None:
+                for scope in self.model.scopes:
+                    targets = {
+                        display_id
+                        for display_scope, display_id in shape_identities
+                        if display_scope == scope.pointer
+                    }
+                    if not targets:
+                        continue
+                    self.current_scope_pointer = scope.pointer
+                    self._rebuild(preserve_view=True)
+                    for display_id in targets:
+                        item = self._display_items.get(display_id)
+                        if item is not None:
+                            generated[(scope.pointer, display_id)] = QPointF(item.pos())
+        finally:
+            self.current_scope_pointer = previous_scope
+            self._expanded_loop_pointers = previous_expanded
+            self._shape_preview_positions = generated
+            self._rebuild(
+                preserve_view=True,
+                selected_pointer=selected_pointer,
+                selected_display_id=selected_display_id,
+                selected_display_ids=selected_nodes if len(selected_nodes) > 1 else None,
+                selected_property_path=selected_property_path,
+            )
+            if selected_edge is not None and not selected_nodes:
+                self.select_edge(selected_edge)
+            self.graph_view.setTransform(transform)
+            self.graph_view.horizontalScrollBar().setValue(horizontal)
+            self.graph_view.verticalScrollBar().setValue(vertical)
+            self.graph_view.sync_zoom_state()
+
+        self._layout_undo_stack.append(
+            _LayoutPreviewHistoryEntry(
+                {},
+                {},
+                before_positions=before_positions,
+                after_positions={},
+                before_reset_coordinates=False,
+                after_reset_coordinates=True,
+            )
+        )
+        if len(self._layout_undo_stack) > _LAYOUT_PREVIEW_HISTORY_LIMIT:
+            del self._layout_undo_stack[
+                : len(self._layout_undo_stack) - _LAYOUT_PREVIEW_HISTORY_LIMIT
+            ]
+        self._layout_redo_stack.clear()
+        self._layout_preview_generation += 1
+        self._layout_preview_changed = False
+        self.status_label.setText(tr("Automatic layout is a preview; save to keep it."))
+        self._sync_layout_history_controls()
+        self._sync_layout_persistence_controls()
+        self.layout_preview_state_changed.emit()
+        return True
+
     def commit_saved_layout_preview(self) -> None:
         self._layout_reset_all_preview = False
+        self._layout_reset_coordinates_preview = False
         self._layout_preview_positions.clear()
         self._shape_overrides.clear()
         self._shape_preview_positions.clear()
@@ -1430,7 +1745,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         ):
             return False
         entry = self._layout_undo_stack[-1]
-        if not self._apply_layout_history_states(entry.before):
+        if not self._apply_layout_history_entry(entry, before=True):
             return False
         self._layout_undo_stack.pop()
         self._layout_redo_stack.append(entry)
@@ -1445,11 +1760,36 @@ class WorkflowDefinitionGraphWidget(QWidget):
         ):
             return False
         entry = self._layout_redo_stack[-1]
-        if not self._apply_layout_history_states(entry.after):
+        if not self._apply_layout_history_entry(entry, before=False):
             return False
         self._layout_redo_stack.pop()
         self._layout_undo_stack.append(entry)
         self._sync_layout_history_controls()
+        return True
+
+    def _apply_layout_history_entry(
+        self, entry: _LayoutPreviewHistoryEntry, *, before: bool
+    ) -> bool:
+        if entry.before_positions is None or entry.after_positions is None:
+            return self._apply_layout_history_states(entry.before if before else entry.after)
+        if not self._layout_preview_editable() or self.graph_view.node_move_gesture_active:
+            return False
+        positions = entry.before_positions if before else entry.after_positions
+        self._layout_preview_positions = {
+            identity: QPointF(position) for identity, position in positions.items()
+        }
+        self._layout_reset_coordinates_preview = (
+            entry.before_reset_coordinates if before else entry.after_reset_coordinates
+        )
+        self._layout_preview_generation += 1
+        undo_entries = list(self._layout_undo_stack)
+        redo_entries = list(self._layout_redo_stack)
+        self._rebuild_preserving_layout_selection()
+        self._layout_undo_stack = undo_entries
+        self._layout_redo_stack = redo_entries
+        self._sync_layout_history_controls()
+        self._sync_layout_persistence_controls()
+        self.layout_preview_state_changed.emit()
         return True
 
     def _selected_movable_layout_positions(self) -> dict[LayoutItemIdentity, QPointF]:
@@ -1732,6 +2072,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._shape_overrides.clear()
         self._shape_preview_positions.clear()
         self._layout_reset_all_preview = False
+        self._layout_reset_coordinates_preview = False
         self._layout_preview_changed = False
         self.model = next_model
         self._stale = False
@@ -2803,6 +3144,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 shape,
                 width,
                 height,
+                flow_direction=self._flow_direction,
                 expanded=expanded,
                 toggle=self._toggle_loop if expanded is not None else None,
             )
@@ -2812,6 +3154,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     display_id,
                     workflow_graph_layout_node_position(center_x, y, width),
                     node,
+                    width=width,
+                    height=height,
                 )
             )
             self.graph_scene.addItem(item)
@@ -2972,7 +3316,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 self._layout_item_position(
                     scope.pointer,
                     entry_id,
-                    QPointF(first_bounds.center().x() - 8.0, first_bounds.top() - 48.0),
+                    workflow_graph_scope_endpoint_position(
+                        first_bounds, self._flow_direction, is_entry=True
+                    ),
                 )
             )
             self.graph_scene.addItem(entry)
@@ -2991,7 +3337,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 self._layout_item_position(
                     scope.pointer,
                     exit_id,
-                    QPointF(last_bounds.center().x() - 8.0, last_bounds.bottom() + 34.0),
+                    workflow_graph_scope_endpoint_position(
+                        last_bounds, self._flow_direction, is_entry=False
+                    ),
                 )
             )
             self.graph_scene.addItem(exit_item)
@@ -3004,7 +3352,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 label = self.graph_scene.addText(title)
                 self._scene_text_items.append(label)
                 label.setData(0, f"{marker_id}:label")
-                label.setPos(marker.x() + 20.0, marker.y() + 1.0)
+                label.setPos(
+                    workflow_graph_scope_label_position(
+                        marker.pos(),
+                        (label.boundingRect().width(), label.boundingRect().height()),
+                        self._flow_direction,
+                    )
+                )
                 label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
         def hidden(endpoint: str) -> bool:
@@ -3062,7 +3416,22 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 ]
                 for _edge_index, edge_obj, _target_item, _target_rank in prepared
             ]
-            if len(prepared) == 1:
+            if self._flow_direction != "top_to_bottom":
+                trunk_start, split_point, geometries = workflow_flow_switch_branch_geometries(
+                    source_path,
+                    source_bounds,
+                    [
+                        (self._item_path(target_item), target_item.sceneBoundingRect())
+                        for _edge_index, _edge_obj, target_item, _target_rank in prepared
+                    ],
+                    self._flow_direction,
+                    shared_trunk=len(prepared) >= 3,
+                )
+                prepared_routes = [
+                    (entry[0], entry[1], geometry)
+                    for entry, geometry in zip(prepared, geometries, strict=True)
+                ]
+            elif len(prepared) == 1:
                 edge_index, edge_obj, target_item, _target_rank = prepared[0]
                 geometry = switch_vertex_branch_geometry(
                     source_path,
@@ -3341,6 +3710,15 @@ class WorkflowDefinitionGraphWidget(QWidget):
         target_bounds = target_item.sceneBoundingRect()
         source_path = self._item_path(source_item)
         target_path = self._item_path(target_item)
+        if self._flow_direction != "top_to_bottom":
+            return workflow_flow_edge_geometry(
+                source_path,
+                source_bounds,
+                target_path,
+                target_bounds,
+                self._flow_direction,
+                kind=kind,
+            )
         if kind == "loop_repeat":
             start = shape_port_point(source_path, source_bounds, "left")
             end = shape_port_point(target_path, target_bounds, "left")
@@ -3428,24 +3806,26 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 ),
                 None,
             )
-            for suffix, node_item, vertical_offset in (
-                ("entry", first_outer, -48.0),
-                ("exit", last_outer, 34.0),
+            for suffix, node_item in (
+                ("entry", first_outer),
+                ("exit", last_outer),
             ):
                 marker_id = f"@scope:{scope.pointer}:{suffix}"
                 marker = visible.get(marker_id)
                 if marker is None or node_item is None:
                     continue
                 identity = (scope.pointer, marker_id)
-                if identity not in self._layout_preview_positions and (
-                    self._saved_layout_entry_for_display_id(scope.pointer, marker_id) is None
+                if self._layout_reset_coordinates_preview or (
+                    identity not in self._layout_preview_positions
+                    and self._saved_layout_entry_for_display_id(scope.pointer, marker_id) is None
                 ):
                     node_bounds = node_item.sceneBoundingRect()
                     marker.setPos(
-                        node_bounds.center().x() - 8.0,
-                        node_bounds.top() + vertical_offset
-                        if suffix == "entry"
-                        else node_bounds.bottom() + vertical_offset,
+                        workflow_graph_scope_endpoint_position(
+                            node_bounds,
+                            self._flow_direction,
+                            is_entry=suffix == "entry",
+                        )
                     )
                 label = next(
                     (
@@ -3456,7 +3836,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     None,
                 )
                 if label is not None:
-                    label.setPos(marker.x() + 20.0, marker.y() + 1.0)
+                    label.setPos(
+                        workflow_graph_scope_label_position(
+                            marker.pos(),
+                            (label.boundingRect().width(), label.boundingRect().height()),
+                            self._flow_direction,
+                        )
+                    )
         switch_edges: dict[str, list[tuple[int, WorkflowGraphEdge]]] = {}
         for edge_index, edge in enumerate(model.edges):
             source_node = node_map.get(edge.source)
@@ -3495,7 +3881,40 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 ]
                 for _edge_index, edge, _target_item, _target_rank in prepared
             ]
-            if len(prepared) == 1:
+            if self._flow_direction != "top_to_bottom":
+                trunk_start, split_point, geometries = workflow_flow_switch_branch_geometries(
+                    source_path,
+                    source_bounds,
+                    [
+                        (self._item_path(target_item), target_item.sceneBoundingRect())
+                        for _edge_index, _edge, target_item, _target_rank in prepared
+                    ],
+                    self._flow_direction,
+                    shared_trunk=len(prepared) >= 3,
+                )
+                branch_routes.update(
+                    (entry[0], geometry)
+                    for entry, geometry in zip(prepared, geometries, strict=True)
+                )
+                if len(prepared) >= 3:
+                    trunk = self._switch_trunk_items.get(switch_id)
+                    if trunk is not None:
+                        path = QPainterPath(trunk_start)
+                        path.lineTo(split_point)
+                        trunk.setPath(path)
+                        trunk.setData(
+                            6,
+                            (
+                                (trunk_start.x(), trunk_start.y()),
+                                (split_point.x(), split_point.y()),
+                            ),
+                        )
+                    split_item = self._switch_split_items.get(switch_id)
+                    if split_item is not None:
+                        split_item.setRect(
+                            QRectF(split_point.x() - 4.0, split_point.y() - 4.0, 8.0, 8.0)
+                        )
+            elif len(prepared) == 1:
                 edge_index, edge, target_item, _target_rank = prepared[0]
                 geometry = switch_vertex_branch_geometry(
                     source_path,

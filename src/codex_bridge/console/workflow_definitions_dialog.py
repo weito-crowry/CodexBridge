@@ -350,6 +350,8 @@ class WorkflowDefinitionEditorWidget(QWidget):
     discard_pending_requested = Signal()
     layout_save_requested = Signal()
     layout_refresh_requested = Signal()
+    flow_direction_save_requested = Signal(str, int)
+    saved_definition_identity_loaded = Signal(str, int)
     close_requested = Signal()
     run_saved_revision_requested = Signal()
     metadata_update_requested = Signal(object)
@@ -497,6 +499,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self.graph_widget.draft_state_changed.connect(self._graph_draft_state_changed)
         self.graph_widget.layout_save_requested.connect(self.layout_save_requested)
         self.graph_widget.layout_refresh_requested.connect(self.layout_refresh_requested)
+        self.graph_widget.flow_direction_save_requested.connect(self.flow_direction_save_requested)
         self.graph_widget.layout_preview_state_changed.connect(self._graph_layout_state_changed)
         self._graph_refresh_timer = QTimer(self)
         self._graph_refresh_timer.setSingleShot(True)
@@ -912,6 +915,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
         self.validation_label.setText(tr("Not validated"))
         self.set_status(tr("Saved revision loaded"))
         self._update_editor_state()
+        self.saved_definition_identity_loaded.emit(definition_id, state.selected_revision)
 
     def set_latest_revision(self, revision: int) -> None:
         self._session.update_latest_revision(revision)

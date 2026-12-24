@@ -11,7 +11,15 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from codex_bridge.console.i18n import tr
-from codex_bridge.console.workflow_definitions_v1_adapter import WorkflowDefinitionsV1Adapter
+from codex_bridge.console.workflow_definition_session import DefinitionEditingSession
+from codex_bridge.console.workflow_definitions_dialog import (
+    WorkflowDefinitionEditorWidget,
+    WorkflowDefinitionListWidget,
+)
+from codex_bridge.console.workflow_definitions_v1_adapter import (
+    WorkflowDefinitionsV1Adapter,
+    WorkflowDefinitionsV2Adapter,
+)
 
 
 class Signal:
@@ -74,6 +82,26 @@ class FakeDefinitionClient:
         )
         return True
 
+    def get_control_workflow_definition_flow_direction(
+        self, definition_id: str, token: str, *, key: str
+    ) -> bool:
+        self.calls.append(("flow_direction", key, token, definition_id))
+        return True
+
+    def put_control_workflow_definition_flow_direction(
+        self,
+        definition_id: str,
+        token: str,
+        *,
+        expected_version: int,
+        flow_direction: str,
+        key: str,
+    ) -> bool:
+        self.calls.append(
+            ("flow_direction_save", key, token, (definition_id, expected_version, flow_direction))
+        )
+        return True
+
     def validate_control_workflow_definition(
         self, token: str, payload: object, *, key: str
     ) -> bool:
@@ -120,6 +148,228 @@ class FakeWindow(QWidget):
 
     def _can_display_control_token(self) -> bool:
         return self._ready and bool(self._control_token)
+
+
+def test_v2_flow_direction_async_identity_save_and_conflict_refresh() -> None:
+    _app()
+    parent = FakeWindow()
+    client = FakeDefinitionClient()
+    definition_id = "00000000-0000-4000-8000-000000000021"
+    editor = WorkflowDefinitionEditorWidget(
+        session=DefinitionEditingSession(),
+        definition_list_widget=WorkflowDefinitionListWidget(),
+        default_tab="graph",
+        presentation_mode="v2",
+    )
+    adapter = WorkflowDefinitionsV2Adapter(
+        parent,
+        client,
+        (),
+        lambda: (True, "token-one"),
+        editor,
+        editor._definition_list_widget,
+    )
+    adapter._view_active = True
+    adapter.controller._selected_definition_id = definition_id
+    payload = {
+        "definition_id": definition_id,
+        "revision": 1,
+        "etag": '"workflow-definition-v2-' + "a" * 64 + '"',
+        "source_yaml": "document:\n  name: graph\ndo:\n  - first: {set: {value: 1}}\n",
+        "max_live_codex_jobs": 1,
+        "document_name": "Graph",
+    }
+    assert editor.load_revision(
+        payload,
+        definition_id=definition_id,
+        latest_revision=1,
+        selected_revision=1,
+    )
+    editor.set_metadata_state(
+        definition_id=definition_id,
+        project_id=None,
+        title="Graph",
+        version=0,
+    )
+    editor.show()
+    QApplication.processEvents()
+    editor._refresh_graph_if_visible()
+    adapter._begin_flow_direction_selection(definition_id)
+    first_get = next(call for call in reversed(client.calls) if call[0] == "flow_direction")
+    client.succeed(
+        first_get,
+        200,
+        {
+            "definition_id": definition_id,
+            "flow_direction": "left_to_right",
+            "version": 1,
+            "updated_at": "2026-12-25T00:00:00Z",
+        },
+    )
+    graph = editor.graph_widget
+    assert graph.flow_direction == "left_to_right"
+    assert graph.flow_direction_combo is not None
+    graph.set_layout_editing_enabled(True)
+
+    other_id = "00000000-0000-4000-8000-000000000022"
+    adapter.controller._selected_definition_id = other_id
+    adapter._begin_flow_direction_selection(other_id)
+    stale_get = next(call for call in reversed(client.calls) if call[0] == "flow_direction")
+    adapter.controller._selected_definition_id = definition_id
+    adapter._begin_flow_direction_selection(definition_id)
+    current_get = next(call for call in reversed(client.calls) if call[0] == "flow_direction")
+    client.succeed(
+        stale_get,
+        200,
+        {
+            "definition_id": other_id,
+            "flow_direction": "right_to_left",
+            "version": 20,
+            "updated_at": "2026-12-25T00:00:00Z",
+        },
+    )
+    assert graph.flow_direction == "left_to_right"
+    client.succeed(
+        current_get,
+        200,
+        {
+            "definition_id": definition_id,
+            "flow_direction": "left_to_right",
+            "version": 1,
+            "updated_at": "2026-12-25T00:00:00Z",
+        },
+    )
+
+    graph.flow_direction_combo.setCurrentIndex(graph.flow_direction_combo.findData("right_to_left"))
+    assert graph.flow_direction_combo.isEnabled()
+    assert graph.flow_direction_save_button.isEnabled(), (
+        graph.flow_direction_combo.currentData(),
+        graph.flow_direction,
+        graph._flow_direction_version,
+        graph._flow_direction_saving,
+    )
+    graph.flow_direction_save_button.click()
+    saved = next(call for call in reversed(client.calls) if call[0] == "flow_direction_save")
+    assert saved[3] == (definition_id, 1, "right_to_left")
+    client.succeed(
+        saved,
+        200,
+        {
+            "definition_id": definition_id,
+            "flow_direction": "right_to_left",
+            "version": 2,
+            "updated_at": "2026-12-25T00:00:01Z",
+        },
+    )
+    assert graph.flow_direction == "right_to_left"
+
+    graph.flow_direction_combo.setCurrentIndex(graph.flow_direction_combo.findData("left_to_right"))
+    graph.flow_direction_save_button.click()
+    conflicted = next(call for call in reversed(client.calls) if call[0] == "flow_direction_save")
+    client.fail(conflicted, 409, "flow_direction_conflict")
+    refreshed = next(call for call in reversed(client.calls) if call[0] == "flow_direction")
+    assert graph.flow_direction_combo.currentData() == "right_to_left"
+    client.succeed(
+        refreshed,
+        200,
+        {
+            "definition_id": definition_id,
+            "flow_direction": "top_to_bottom",
+            "version": 3,
+            "updated_at": "2026-12-25T00:00:02Z",
+        },
+    )
+    assert graph.flow_direction == "top_to_bottom"
+
+    editor.set_latest_revision(2)
+    calls_before_read_only_save = len(client.calls)
+    adapter._save_flow_direction("left_to_right", 3)
+    assert len(client.calls) == calls_before_read_only_save
+    adapter.shutdown()
+    editor.close()
+
+
+def test_dirty_saved_definition_disables_flow_direction_save_in_ui() -> None:
+    _app()
+    parent = FakeWindow()
+    client = FakeDefinitionClient()
+    definition_id = "00000000-0000-4000-8000-000000000069"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    editor = WorkflowDefinitionEditorWidget(
+        session=DefinitionEditingSession(),
+        definition_list_widget=WorkflowDefinitionListWidget(),
+        default_tab="graph",
+        presentation_mode="v2",
+    )
+    adapter = WorkflowDefinitionsV2Adapter(
+        parent,
+        client,
+        (),
+        lambda: (True, "token-one"),
+        editor,
+        editor._definition_list_widget,
+    )
+    adapter._view_active = True
+    adapter.controller._selected_definition_id = definition_id
+    assert editor.load_revision(
+        {
+            "definition_id": definition_id,
+            "revision": 1,
+            "etag": '"workflow-definition-v2-' + "a" * 64 + '"',
+            "source_yaml": source,
+            "max_live_codex_jobs": 1,
+            "document_name": "Graph",
+        },
+        definition_id=definition_id,
+        latest_revision=1,
+        selected_revision=1,
+    )
+    editor.set_metadata_state(
+        definition_id=definition_id,
+        project_id=None,
+        title="Graph",
+        version=0,
+    )
+    editor.show()
+    QApplication.processEvents()
+    editor._refresh_graph_if_visible()
+    adapter._begin_flow_direction_selection(definition_id)
+    direction_get = next(call for call in reversed(client.calls) if call[0] == "flow_direction")
+    client.succeed(
+        direction_get,
+        200,
+        {
+            "definition_id": definition_id,
+            "flow_direction": "top_to_bottom",
+            "version": 0,
+            "updated_at": None,
+        },
+    )
+
+    widget = editor.graph_widget
+    assert widget.flow_direction_combo is not None
+    assert widget.flow_direction_save_button is not None
+    assert widget.layout_source_eligible
+    assert not widget.saved_layout_loaded
+    widget.set_layout_editing_enabled(True)
+    widget.flow_direction_combo.setCurrentIndex(
+        widget.flow_direction_combo.findData("right_to_left")
+    )
+    assert widget.flow_direction_save_button.isEnabled()
+
+    editor.yaml_editor.appendPlainText("# uncommitted source")
+    assert not widget.layout_source_eligible
+    assert not widget.flow_direction_combo.isEnabled()
+    assert not widget.flow_direction_save_button.isEnabled()
+    before = len([call for call in client.calls if call[0] == "flow_direction_save"])
+    widget.flow_direction_save_button.click()
+    assert len([call for call in client.calls if call[0] == "flow_direction_save"]) == before
+    adapter.shutdown()
+    editor.close()
 
 
 def _app() -> QApplication:
@@ -383,6 +633,82 @@ def test_controller_saves_full_layout_snapshot_with_exact_cas_and_commits_previe
     assert widget._selected_pointer == pointer
     assert widget.node_items[pointer].pos() == preview_position
     assert not widget._layout_save_in_flight
+
+
+def test_flow_relayout_removes_coordinate_only_overrides_across_scopes_and_saves(
+    managed_controller: Any,
+) -> None:
+    _window, client, adapter = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000068"
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - loop:",
+            '      for: {in: "${ .items }", each: item}',
+            "      do:",
+            "        - inside: {set: {value: 1}}",
+            "  - after: {set: {value: 2}}",
+        )
+    )
+    _load_one_definition(client, adapter, definition_id=definition_id, revision=1, source=source)
+    widget = adapter.dialog.graph_widget
+    model = widget.model
+    assert model is not None and model.error is None
+    loop = next(node for node in model.nodes if node.name == "loop")
+    child = next(node for node in model.nodes if node.name == "inside")
+    after = next(node for node in model.nodes if node.name == "after")
+    child_scope = loop.child_scope
+    assert child_scope is not None and child.scope_pointer == child_scope
+    baseline = {
+        "schema_version": 1,
+        "scopes": {
+            "/do": {
+                loop.pointer: {"x": 920, "y": -240},
+                after.pointer: {"x": 1_180, "y": 180},
+            },
+            child_scope: {child.pointer: {"x": -420, "y": 560}},
+        },
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 4, baseline) == "applied"
+    widget.set_layout_editing_enabled(True)
+    assert widget.layout_source_eligible
+    assert widget.saved_layout_revision == 4
+
+    assert widget.select_node(after.pointer)
+    before = widget._capture_layout_preview_states(
+        {after.pointer: widget.node_items[after.pointer].pos()}
+    )
+    preview_position = widget.node_items[after.pointer].pos() + QPointF(-80, 100)
+    assert widget._apply_layout_preview_positions({after.pointer: preview_position})
+    widget._finish_layout_preview(before)
+    preview_before_relayout = widget.layout_preview_snapshot()
+    assert preview_before_relayout is not None
+    assert preview_before_relayout["scopes"][child_scope][child.pointer] == {
+        "x": -420,
+        "y": 560,
+    }
+
+    assert widget.reset_layout_coordinates_preview()
+    empty_preview = {"schema_version": 1, "scopes": {}}
+    assert widget.layout_preview_snapshot() == empty_preview
+    assert widget.undo_layout_preview()
+    assert widget.layout_preview_snapshot() == preview_before_relayout
+    assert widget.redo_layout_preview()
+    assert widget.layout_preview_snapshot() == empty_preview
+
+    adapter.controller.save_layout()
+    save_call = client.calls[-1]
+    assert save_call[0] == "layout_save"
+    saved_definition_id, saved_revision, expected_layout_revision, saved_layout = save_call[3]
+    assert (saved_definition_id, saved_revision, expected_layout_revision) == (definition_id, 1, 4)
+    assert saved_layout == empty_preview
+    client.succeed(save_call, 200, _layout(definition_id, 1, {}, layout_revision=5))
+
+    assert widget.saved_layout_revision == 5
+    assert widget._saved_layout_nodes == {}
+    assert not widget.layout_preview_dirty
 
 
 def test_while_child_layout_drag_save_and_definition_reload_keep_both_scopes(

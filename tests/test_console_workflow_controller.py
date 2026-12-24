@@ -121,6 +121,12 @@ class FakeWorkflowClient:
         )
         return True
 
+    def get_control_workflow_definition_flow_direction(
+        self, definition_id: str, token: str, *, key: str
+    ) -> bool:
+        self.calls.append(("definition_flow_direction", key, token, definition_id))
+        return True
+
     def validate_control_workflow_definition(
         self, token: str, payload: object, *, key: str
     ) -> bool:
@@ -677,6 +683,7 @@ def test_workflow_controller_loads_pinned_layout_once_and_ignores_late_scope_res
     child_graph_call = client.calls[-1]
     assert child_graph_call[0] == "child_graph"
     assert child_graph_call[3] == ("00000000-0000-4000-8000-000000000012", 4)
+    child_request_start = len(client.calls)
     client.succeed(
         child_graph_call,
         200,
@@ -697,7 +704,7 @@ def test_workflow_controller_loads_pinned_layout_once_and_ignores_late_scope_res
             },
         },
     )
-    child_request_calls = client.calls[-2:]
+    child_request_calls = client.calls[child_request_start:]
     child_events_call = next(call for call in child_request_calls if call[0] == "task_events")
     child_layout_call = next(
         (call for call in child_request_calls if call[0] == "definition_layout"),
@@ -854,6 +861,104 @@ def test_workflow_controller_uses_each_execution_exact_layout_pin(
     child_node = controller.dialog.graph_v2_widget.graph_widget.node_items["/do/0/child-work"]
     assert child_node.pos().x() == -500.0
     assert child_node.pos().y() == 250.0
+    controller.shutdown()
+
+
+def test_workflow_controller_fetches_flow_direction_once_per_v2_execution_scope():
+    _window, client, controller = _controller()
+    client.succeed(client.calls[-1], 200, _list_payload("workflow-one"))
+    client.succeed(client.calls[-1], 200, _detail("workflow-one"))
+    controller.dialog.result_tabs.setCurrentIndex(1)
+    client.succeed(_last_workflow_call(client, "tasks"), 200, _schema2_graph_snapshot())
+
+    root_flow = _last_workflow_call(client, "definition_flow_direction")
+    root_definition_id = "00000000-0000-4000-8000-000000000011"
+    assert root_flow[3] == root_definition_id
+    assert controller._flow_direction_inflight is not None
+    assert controller._request_is_current(controller._flow_direction_inflight)
+    client.succeed(
+        root_flow,
+        200,
+        {
+            "definition_id": root_definition_id,
+            "flow_direction": "left_to_right",
+            "version": 1,
+            "updated_at": "2026-12-25T00:00:00Z",
+        },
+    )
+    graph = controller.dialog.graph_v2_widget
+    assert graph._flow_directions[root_definition_id] == "left_to_right"
+    original_count = len([call for call in client.calls if call[0] == "definition_flow_direction"])
+    controller._request_selected_execution_flow_direction()
+    assert (
+        len([call for call in client.calls if call[0] == "definition_flow_direction"])
+        == original_count
+    )
+
+    controller._flow_direction_request_marker = None
+    assert controller._request_selected_execution_flow_direction()
+    stale_root_flow = _last_workflow_call(client, "definition_flow_direction")
+    child_item = graph.scope_tree.topLevelItem(0).child(0).child(0)
+    graph.scope_tree.setCurrentItem(child_item)
+    assert stale_root_flow[1] in client.aborted
+    child_definition_id = "00000000-0000-4000-8000-000000000012"
+    child_flow = _last_workflow_call(client, "definition_flow_direction")
+    assert child_flow[3] == child_definition_id
+    client.succeed(
+        stale_root_flow,
+        200,
+        {
+            "definition_id": root_definition_id,
+            "flow_direction": "right_to_left",
+            "version": 2,
+            "updated_at": "2026-12-25T00:00:01Z",
+        },
+    )
+    assert graph._flow_directions[root_definition_id] == "left_to_right"
+
+    scope_events = _last_workflow_call(client, "task_events")
+    client.succeed(scope_events, 200, _schema2_empty_events())
+    child_graph = _last_workflow_call(client, "child_graph")
+    assert child_graph[3] == (child_definition_id, 4)
+    client.succeed(
+        child_graph,
+        200,
+        {
+            "definition_id": "00000000-0000-4000-8000-000000000012",
+            "revision": 4,
+            "graph": {
+                "schema_version": 1,
+                "nodes": [
+                    {
+                        "node_id": "/do/0/child-work",
+                        "operation": "call",
+                        "order": 0,
+                        "parent_scope": "/do",
+                    }
+                ],
+                "edges": [],
+            },
+        },
+    )
+    assert child_flow[3] == child_definition_id
+    client.succeed(
+        child_flow,
+        200,
+        {
+            "definition_id": child_definition_id,
+            "flow_direction": "right_to_left",
+            "version": 4,
+            "updated_at": "2026-12-25T00:00:02Z",
+        },
+    )
+    assert graph._flow_directions[child_definition_id] == "right_to_left"
+    child_count = len([call for call in client.calls if call[0] == "definition_flow_direction"])
+    for _ in range(4):
+        controller._request_selected_execution_flow_direction()
+    assert (
+        len([call for call in client.calls if call[0] == "definition_flow_direction"])
+        == child_count
+    )
     controller.shutdown()
 
 

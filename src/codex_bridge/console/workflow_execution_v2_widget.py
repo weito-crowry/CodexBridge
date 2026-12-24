@@ -156,6 +156,7 @@ class WorkflowExecutionV2Widget(QWidget):
         )
         self._child_graph_pending: tuple[str, int] | None = None
         self._current_graph_identity: tuple[str, int] | None = None
+        self._flow_directions: dict[str, str] = {}
         self._execution_layouts: OrderedDict[
             ExecutionLayoutRequestIdentity, WorkflowLayoutSnapshot
         ] = OrderedDict()
@@ -1211,6 +1212,15 @@ class WorkflowExecutionV2Widget(QWidget):
             and layout_request_identity.source == "legacy_latest"
             else None
         )
+        flow_definition_id = (
+            identity_key[0]
+            if identity_key is not None and identity_key[0] and identity_key[1] >= 1
+            else None
+        )
+        self.graph_widget.set_flow_direction_for_definition(
+            flow_definition_id,
+            self._flow_directions.get(flow_definition_id or "", "top_to_bottom"),
+        )
         if not self.graph_widget.set_snapshot(self._workflow_id, adapter):
             self.set_error(tr("The pinned static graph could not be displayed."))
             return
@@ -1234,6 +1244,43 @@ class WorkflowExecutionV2Widget(QWidget):
                 )
             )
             self.pinned_revision_label.set_compact_text(f"r{scope.identity.definition_revision}")
+
+    def set_execution_flow_direction(
+        self,
+        identity: ExecutionIdentity,
+        flow_direction: str,
+    ) -> bool:
+        if self.selected_scope_identity != identity or flow_direction not in {
+            "top_to_bottom",
+            "left_to_right",
+            "right_to_left",
+            "bottom_to_top",
+        }:
+            return False
+        self._flow_directions[identity.definition_id] = flow_direction
+        if self._current_graph_identity == (
+            identity.definition_id,
+            identity.definition_revision,
+        ):
+            self.graph_widget.set_flow_direction_for_definition(
+                identity.definition_id, flow_direction
+            )
+        return True
+
+    def set_execution_flow_direction_unavailable(self, identity: ExecutionIdentity) -> None:
+        if self.selected_scope_identity != identity:
+            return
+        if identity.definition_id not in self._flow_directions:
+            if self._current_graph_identity == (
+                identity.definition_id,
+                identity.definition_revision,
+            ):
+                self.graph_widget.set_flow_direction_for_definition(
+                    identity.definition_id, "top_to_bottom"
+                )
+        self.graph_widget.set_layout_status(
+            tr("Saved flow direction is unavailable; using the current display direction.")
+        )
 
     @staticmethod
     def _graph_version(graph: DefinitionStaticGraph) -> str:

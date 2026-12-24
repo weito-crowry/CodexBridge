@@ -21,11 +21,12 @@ from ..workflows.layout_types import WorkflowNodeShape as _WorkflowNodeShape
 
 WORKFLOW_NODE_SHAPES = _WORKFLOW_NODE_SHAPES
 WorkflowNodeShape = _WorkflowNodeShape
-
+WorkflowFlowDirection = Literal["top_to_bottom", "left_to_right", "right_to_left", "bottom_to_top"]
 _LOOP_MODES = frozenset({"for", "while", "repeat-until"})
 WORKFLOW_GRAPH_LAYOUT_GRID_SPACING = 20
 WORKFLOW_GRAPH_LAYOUT_ROW_SPACING = 140
 WORKFLOW_GRAPH_LAYOUT_COLUMN_SPACING = 320.0
+_HORIZONTAL_FLOW_SPACING = WORKFLOW_GRAPH_LAYOUT_COLUMN_SPACING / WORKFLOW_GRAPH_LAYOUT_ROW_SPACING
 WorkflowPort = Literal["top", "bottom", "left", "right"]
 
 
@@ -303,6 +304,257 @@ def workflow_graph_layout_node_position(center_x: float, top_y: float, width: fl
     )
 
 
+def workflow_graph_flow_direction_position(
+    position: QPointF,
+    width: float,
+    height: float,
+    flow_direction: WorkflowFlowDirection,
+) -> QPointF:
+    """Map an automatic vertical-layout node center onto the chosen flow axis."""
+    if flow_direction == "top_to_bottom":
+        return QPointF(position)
+    center_x = position.x() + width / 2.0
+    center_y = position.y() + height / 2.0
+    if flow_direction in {"left_to_right", "right_to_left"}:
+        scale = _HORIZONTAL_FLOW_SPACING
+        display_x = center_y * scale
+        if flow_direction == "right_to_left":
+            display_x = -display_x
+        return QPointF(display_x - width / 2.0, center_x - height / 2.0)
+    if flow_direction == "bottom_to_top":
+        return QPointF(center_x - width / 2.0, -center_y - height / 2.0)
+    return QPointF(position)
+
+
+def workflow_graph_flow_ports(
+    flow_direction: WorkflowFlowDirection,
+) -> tuple[WorkflowPort, WorkflowPort]:
+    """Return the outgoing and incoming outline sides for the display flow."""
+    ports: dict[WorkflowFlowDirection, tuple[WorkflowPort, WorkflowPort]] = {
+        "top_to_bottom": ("bottom", "top"),
+        "left_to_right": ("right", "left"),
+        "right_to_left": ("left", "right"),
+        "bottom_to_top": ("top", "bottom"),
+    }
+    return ports[flow_direction]
+
+
+def workflow_graph_scope_endpoint_position(
+    node_bounds: QRectF,
+    flow_direction: WorkflowFlowDirection,
+    *,
+    is_entry: bool,
+    marker_size: float = 16.0,
+) -> QPointF:
+    """Place a scope marker just before or after its first or last node."""
+    center = node_bounds.center()
+    half = marker_size / 2.0
+    if flow_direction == "left_to_right":
+        marker_center_x = node_bounds.left() - 48.0 if is_entry else node_bounds.right() + 42.0
+        return QPointF(marker_center_x - half, center.y() - half)
+    if flow_direction == "right_to_left":
+        marker_center_x = node_bounds.right() + 48.0 if is_entry else node_bounds.left() - 42.0
+        return QPointF(marker_center_x - half, center.y() - half)
+    if flow_direction == "bottom_to_top":
+        marker_center_y = node_bounds.bottom() + 48.0 if is_entry else node_bounds.top() - 42.0
+        return QPointF(center.x() - half, marker_center_y - half)
+    marker_center_y = node_bounds.top() - 40.0 if is_entry else node_bounds.bottom() + 42.0
+    return QPointF(center.x() - half, marker_center_y - half)
+
+
+def workflow_graph_scope_label_position(
+    marker_position: QPointF,
+    label_size: tuple[float, float],
+    flow_direction: WorkflowFlowDirection,
+    *,
+    marker_size: float = 16.0,
+    label_gap: float = 4.0,
+) -> QPointF:
+    """Place the readable, unrotated scope label beside its display marker."""
+    label_width, _label_height = label_size
+    if flow_direction == "left_to_right":
+        return QPointF(
+            marker_position.x() + 1.0,
+            marker_position.y() + marker_size + label_gap,
+        )
+    if flow_direction == "right_to_left":
+        return QPointF(
+            marker_position.x() - label_width - 2.0,
+            marker_position.y() + 1.0,
+        )
+    return QPointF(marker_position.x() + marker_size + label_gap, marker_position.y() + 1.0)
+
+
+def workflow_flow_edge_geometry(
+    source_path: QPainterPath,
+    source_bounds: QRectF,
+    target_path: QPainterPath,
+    target_bounds: QRectF,
+    flow_direction: WorkflowFlowDirection,
+    *,
+    kind: str = "",
+) -> WorkflowEdgeGeometry:
+    """Connect actual unrotated shapes along the selected flow axis."""
+    output_port, input_port = workflow_graph_flow_ports(flow_direction)
+    if flow_direction == "top_to_bottom":
+        return _vertical_flow_edge_geometry(
+            source_path, source_bounds, target_path, target_bounds, kind
+        )
+    if flow_direction == "bottom_to_top":
+        return _vertical_flow_edge_geometry(
+            source_path,
+            source_bounds,
+            target_path,
+            target_bounds,
+            kind,
+            reverse=True,
+        )
+
+    sign = 1.0 if flow_direction == "left_to_right" else -1.0
+    delta_x = (target_bounds.center().x() - source_bounds.center().x()) * sign
+    delta_y = target_bounds.center().y() - source_bounds.center().y()
+    if kind == "loop_repeat":
+        cross_port: WorkflowPort = "bottom"
+        start = shape_port_point(source_path, source_bounds, cross_port)
+        end = shape_port_point(target_path, target_bounds, cross_port)
+        lane_y = max(source_bounds.bottom(), target_bounds.bottom()) + 30.0
+        return orthogonal_edge_geometry(
+            (start, QPointF(start.x(), lane_y), QPointF(end.x(), lane_y), end)
+        )
+
+    if delta_x > 2.0:
+        start = shape_port_point(source_path, source_bounds, output_port)
+        end = shape_port_point(target_path, target_bounds, input_port)
+        if abs(start.y() - end.y()) < 1.0:
+            return orthogonal_edge_geometry((start, end))
+        lane_x = (start.x() + end.x()) / 2.0
+        return orthogonal_edge_geometry(
+            (start, QPointF(lane_x, start.y()), QPointF(lane_x, end.y()), end)
+        )
+    if delta_x < -2.0:
+        start = shape_port_point(source_path, source_bounds, input_port)
+        end = shape_port_point(target_path, target_bounds, output_port)
+        lane_y = min(source_bounds.top(), target_bounds.top()) - 30.0
+        return orthogonal_edge_geometry(
+            (start, QPointF(start.x(), lane_y), QPointF(end.x(), lane_y), end)
+        )
+
+    if delta_y >= 0.0:
+        start_port: WorkflowPort = "bottom"
+        end_port: WorkflowPort = "top"
+    else:
+        start_port = "top"
+        end_port = "bottom"
+    start = shape_port_point(source_path, source_bounds, start_port)
+    end = shape_port_point(target_path, target_bounds, end_port)
+    lane_x = (start.x() + end.x()) / 2.0
+    return orthogonal_edge_geometry(
+        (start, QPointF(lane_x, start.y()), QPointF(lane_x, end.y()), end)
+    )
+
+
+def workflow_flow_switch_branch_geometries(
+    source_path: QPainterPath,
+    source_bounds: QRectF,
+    targets: Sequence[tuple[QPainterPath, QRectF]],
+    flow_direction: WorkflowFlowDirection,
+    *,
+    shared_trunk: bool,
+) -> tuple[QPointF, QPointF, tuple[WorkflowEdgeGeometry, ...]]:
+    """Route existing Switch branches across the perpendicular axis of flow."""
+    output_port, input_port = workflow_graph_flow_ports(flow_direction)
+    trunk_start = shape_port_point(source_path, source_bounds, output_port)
+    if flow_direction in {"left_to_right", "right_to_left"}:
+        sign = 1.0 if flow_direction == "left_to_right" else -1.0
+        split_point = QPointF(trunk_start.x() + sign * 22.0, trunk_start.y())
+    else:
+        sign = -1.0 if flow_direction == "bottom_to_top" else 1.0
+        split_point = QPointF(trunk_start.x(), trunk_start.y() + sign * 22.0)
+    branch_start = split_point if shared_trunk else trunk_start
+    geometries: list[WorkflowEdgeGeometry] = []
+    for target_path, target_bounds in targets:
+        end = shape_port_point(target_path, target_bounds, input_port)
+        if flow_direction in {"left_to_right", "right_to_left"}:
+            lane_x = (branch_start.x() + end.x()) / 2.0
+            points = (
+                branch_start,
+                QPointF(lane_x, branch_start.y()),
+                QPointF(lane_x, end.y()),
+                end,
+            )
+        else:
+            lane_y = (branch_start.y() + end.y()) / 2.0
+            points = (
+                branch_start,
+                QPointF(branch_start.x(), lane_y),
+                QPointF(end.x(), lane_y),
+                end,
+            )
+        geometries.append(orthogonal_edge_geometry(points))
+    return trunk_start, split_point, tuple(geometries)
+
+
+def _vertical_flow_edge_geometry(
+    source_path: QPainterPath,
+    source_bounds: QRectF,
+    target_path: QPainterPath,
+    target_bounds: QRectF,
+    kind: str,
+    *,
+    reverse: bool = False,
+) -> WorkflowEdgeGeometry:
+    if kind == "loop_repeat":
+        start = shape_port_point(source_path, source_bounds, "left")
+        end = shape_port_point(target_path, target_bounds, "left")
+        lane_x = min(source_bounds.left(), target_bounds.left()) - 30.0
+        return orthogonal_edge_geometry(
+            (start, QPointF(lane_x, start.y()), QPointF(lane_x, end.y()), end)
+        )
+    delta_y = target_bounds.center().y() - source_bounds.center().y()
+    if reverse:
+        delta_y = -delta_y
+    if delta_y > 2.0:
+        start_side: WorkflowPort = "top" if reverse else "bottom"
+        end_side: WorkflowPort = "bottom" if reverse else "top"
+        start = shape_port_point(source_path, source_bounds, start_side)
+        end = shape_port_point(target_path, target_bounds, end_side)
+        if abs(start.x() - end.x()) < 1.0:
+            return orthogonal_edge_geometry((start, end))
+        lane_y = (start.y() + end.y()) / 2.0
+        return orthogonal_edge_geometry(
+            (start, QPointF(start.x(), lane_y), QPointF(end.x(), lane_y), end)
+        )
+    if delta_y < -2.0:
+        start_side = "bottom" if reverse else "top"
+        end_side = "top" if reverse else "bottom"
+        start = shape_port_point(source_path, source_bounds, start_side)
+        end = shape_port_point(target_path, target_bounds, end_side)
+        lane_x = min(source_bounds.left(), target_bounds.left()) - 30.0
+        return orthogonal_edge_geometry(
+            (start, QPointF(lane_x, start.y()), QPointF(lane_x, end.y()), end)
+        )
+    return shape_flow_edge_geometry(source_path, source_bounds, target_path, target_bounds)
+
+
+def shape_flow_edge_geometry(
+    source_path: QPainterPath,
+    source_bounds: QRectF,
+    target_path: QPainterPath,
+    target_bounds: QRectF,
+) -> WorkflowEdgeGeometry:
+    delta_x = target_bounds.center().x() - source_bounds.center().x()
+    if delta_x >= 0.0:
+        start = shape_port_point(source_path, source_bounds, "right")
+        end = shape_port_point(target_path, target_bounds, "left")
+    else:
+        start = shape_port_point(source_path, source_bounds, "left")
+        end = shape_port_point(target_path, target_bounds, "right")
+    lane_x = (start.x() + end.x()) / 2.0
+    return orthogonal_edge_geometry(
+        (start, QPointF(lane_x, start.y()), QPointF(lane_x, end.y()), end)
+    )
+
+
 def workflow_graph_layout_row_position(row: int) -> float:
     """Return an automatic-layout row origin on the standard grid."""
     return float(row * WORKFLOW_GRAPH_LAYOUT_ROW_SPACING)
@@ -469,6 +721,7 @@ def node_shape_path(
     shape: str,
     width: float,
     height: float,
+    flow_direction: WorkflowFlowDirection = "top_to_bottom",
 ) -> QPainterPath:
     """Return the filled outline used for painting, hit testing, and edge ports."""
     rect = QRectF(1.0, 1.0, max(2.0, width - 2.0), max(2.0, height - 2.0))
@@ -494,29 +747,83 @@ def node_shape_path(
         path.lineTo(rect.left() + cut, rect.bottom())
         path.lineTo(rect.left(), rect.center().y())
         path.closeSubpath()
-    elif shape == "loop_start":
-        cut_x = rect.width() * 0.22
-        cut_y = rect.height() * 0.27
-        path.moveTo(rect.left() + cut_x, rect.top())
-        path.lineTo(rect.right() - cut_x, rect.top())
-        path.lineTo(rect.right(), rect.top() + cut_y)
-        path.lineTo(rect.right(), rect.bottom())
-        path.lineTo(rect.left(), rect.bottom())
-        path.lineTo(rect.left(), rect.top() + cut_y)
-        path.closeSubpath()
-    elif shape == "loop_end":
-        cut_x = rect.width() * 0.22
-        cut_y = rect.height() * 0.27
-        path.moveTo(rect.left(), rect.top())
-        path.lineTo(rect.right(), rect.top())
-        path.lineTo(rect.right(), rect.bottom() - cut_y)
-        path.lineTo(rect.right() - cut_x, rect.bottom())
-        path.lineTo(rect.left() + cut_x, rect.bottom())
-        path.lineTo(rect.left(), rect.bottom() - cut_y)
+    elif shape in {"loop_start", "loop_end"}:
+        points = _loop_marker_points(shape, rect.width(), rect.height(), flow_direction)
+        path.moveTo(rect.left() + points[0][0], rect.top() + points[0][1])
+        for x, y in points[1:]:
+            path.lineTo(rect.left() + x, rect.top() + y)
         path.closeSubpath()
     else:
         path.addRoundedRect(rect, 8.0, 8.0)
     return path
+
+
+def _loop_marker_points(
+    shape: str,
+    width: float,
+    height: float,
+    flow_direction: WorkflowFlowDirection,
+) -> tuple[tuple[float, float], ...]:
+    cut_x = width * 0.22
+    cut_y = height * 0.27
+    is_start = shape == "loop_start"
+    if is_start:
+        sides: dict[WorkflowFlowDirection, WorkflowPort] = {
+            "top_to_bottom": "top",
+            "left_to_right": "left",
+            "right_to_left": "right",
+            "bottom_to_top": "bottom",
+        }
+    else:
+        sides = {
+            "top_to_bottom": "bottom",
+            "left_to_right": "right",
+            "right_to_left": "left",
+            "bottom_to_top": "top",
+        }
+    side = sides[flow_direction]
+    top: tuple[tuple[float, float], ...]
+    left: tuple[tuple[float, float], ...]
+    if is_start:
+        top = (
+            (cut_x, 0.0),
+            (width - cut_x, 0.0),
+            (width, cut_y),
+            (width, height),
+            (0.0, height),
+            (0.0, cut_y),
+        )
+        left = (
+            (0.0, cut_y),
+            (cut_x, 0.0),
+            (width, 0.0),
+            (width, height),
+            (cut_x, height),
+            (0.0, height - cut_y),
+        )
+    else:
+        top = (
+            (0.0, 0.0),
+            (width, 0.0),
+            (width, height - cut_y),
+            (width - cut_x, height),
+            (cut_x, height),
+            (0.0, height - cut_y),
+        )
+        left = (
+            (0.0, 0.0),
+            (width, 0.0),
+            (width, height),
+            (cut_x, height),
+            (0.0, height - cut_y),
+        )
+    if side == "top":
+        return top
+    if side == "bottom":
+        return tuple((x, height - y) for x, y in top)
+    if side == "left":
+        return left
+    return tuple((width - x, y) for x, y in left)
 
 
 def node_content_rect(shape: str, width: float, height: float) -> QRectF:

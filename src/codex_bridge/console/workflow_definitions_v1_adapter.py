@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Literal
+from typing import Literal, cast
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QMessageBox, QWidget
@@ -480,6 +480,12 @@ class WorkflowDefinitionsV2Adapter(QObject):
         self._metadata_request_number = 0
         self._metadata_generation = 0
         self._metadata_request: tuple[str, str, int] | None = None
+        self._flow_direction_request_number = 0
+        self._flow_direction_generation = 0
+        self._flow_direction_request: tuple[str, str, int, str, int | None, str | None] | None = (
+            None
+        )
+        self._flow_directions: dict[str, tuple[str, int]] = {}
         self._created_metadata: dict[str, dict[str, object]] = {}
         self._metadata_signal_connections: list[tuple[object, object]] = []
         self._session = editor._session
@@ -506,6 +512,10 @@ class WorkflowDefinitionsV2Adapter(QObject):
         self._controller.definition_cleared.connect(self._on_metadata_definition_cleared)
         self._controller.definition_created.connect(self._on_metadata_definition_created)
         self._editor.metadata_update_requested.connect(self._request_metadata_update)
+        self._editor.flow_direction_save_requested.connect(self._save_flow_direction)
+        self._editor.saved_definition_identity_loaded.connect(
+            self._on_saved_definition_identity_loaded
+        )
         for signal_name, handler in (
             ("workflow_succeeded", self._metadata_succeeded),
             ("workflow_failed", self._metadata_failed),
@@ -591,6 +601,7 @@ class WorkflowDefinitionsV2Adapter(QObject):
             return
         self._shutdown = True
         self._view_active = False
+        self._cancel_flow_direction_request()
         self._editor.stop_graph_refresh()
         self._controller.shutdown()
         for signal, handler in self._metadata_signal_connections:
@@ -609,12 +620,16 @@ class WorkflowDefinitionsV2Adapter(QObject):
         if not self._view_active:
             return
         self._view_active = False
+        self._cancel_flow_direction_request()
         self._controller.deactivate_view()
         self._editor.stop_graph_refresh()
 
     def refresh(self) -> None:
         if self._view_active:
             self._controller.refresh()
+            definition_id = self._session.current_definition_id
+            if isinstance(definition_id, str):
+                self._request_flow_direction(definition_id, force=True)
 
     def load_more(self) -> None:
         if self._view_active:
@@ -623,6 +638,11 @@ class WorkflowDefinitionsV2Adapter(QObject):
     def set_project_filter(self, project_id: str | None, *, unassigned: bool) -> bool:
         if not self._controller.set_project_filter(project_id, unassigned=unassigned):
             return False
+        self._flow_direction_generation += 1
+        self._cancel_flow_direction_request()
+        self._editor.graph_widget.set_flow_direction_state(
+            "top_to_bottom", 0, loaded=False, loading=False, apply=False
+        )
         self._editor.set_default_project(project_id)
         self._editor.set_metadata_state(
             definition_id=None,
@@ -634,8 +654,11 @@ class WorkflowDefinitionsV2Adapter(QObject):
 
     def _on_metadata_definition_selected(self, definition_id: str) -> None:
         if self._editor._metadata_definition_id == definition_id:
+            if not self._editor.graph_widget._flow_direction_loaded:
+                self._begin_flow_direction_selection(definition_id)
             return
         self._metadata_generation += 1
+        self._begin_flow_direction_selection(definition_id)
         created = self._created_metadata.get(definition_id)
         if created is not None:
             created_project_id = created.get("project_id")
@@ -664,6 +687,11 @@ class WorkflowDefinitionsV2Adapter(QObject):
 
     def _on_metadata_definition_cleared(self) -> None:
         self._metadata_generation += 1
+        self._flow_direction_generation += 1
+        self._cancel_flow_direction_request()
+        self._editor.graph_widget.set_flow_direction_state(
+            "top_to_bottom", 0, loaded=False, loading=False, apply=False
+        )
         project_id = self._controller.project_filter[0]
         self._editor.set_metadata_state(
             definition_id=None,
@@ -684,8 +712,138 @@ class WorkflowDefinitionsV2Adapter(QObject):
             title=title if isinstance(title, str) else None,
             version=0,
         )
+        self._begin_flow_direction_selection(definition_id)
         if values.get("project_id") is not None or values.get("title") is not None:
             self._request_metadata_update(values)
+
+    def _begin_flow_direction_selection(self, definition_id: str) -> None:
+        self._flow_direction_generation += 1
+        self._cancel_flow_direction_request()
+        cached = self._flow_directions.get(definition_id)
+        direction, version = cached if cached is not None else ("top_to_bottom", 0)
+        self._editor.graph_widget.set_flow_direction_state(
+            direction,
+            version,
+            loaded=cached is not None,
+            loading=True,
+            apply=False,
+        )
+        self._request_flow_direction(definition_id, force=True)
+
+    def _request_flow_direction(self, definition_id: str, *, force: bool) -> None:
+        if self._shutdown or not self._view_active:
+            return
+        if self._flow_direction_request is not None:
+            pending = self._flow_direction_request
+            if pending[1] == definition_id and pending[3] == "get":
+                return
+            self._cancel_flow_direction_request()
+        if not force and definition_id in self._flow_directions:
+            return
+        ready, token = self._controller._readiness_snapshot()
+        sender = getattr(self._client, "get_control_workflow_definition_flow_direction", None)
+        if not ready or not isinstance(token, str) or not callable(sender):
+            cached = self._flow_directions.get(definition_id)
+            if cached is None:
+                self._editor.graph_widget.set_flow_direction_state(
+                    "top_to_bottom", 0, loaded=False, loading=False, apply=False
+                )
+            else:
+                self._editor.graph_widget.set_flow_direction_state(
+                    cached[0], cached[1], loaded=True, loading=False, apply=False
+                )
+                if self._editor.graph_widget.flow_direction_status_label is not None:
+                    self._editor.graph_widget.flow_direction_status_label.setText(
+                        tr("Saved flow direction could not be refreshed.")
+                    )
+            return
+        self._flow_direction_request_number += 1
+        key = f"workflow_definition_flow_direction:{self._flow_direction_request_number}"
+        generation = self._flow_direction_generation
+        self._flow_direction_request = (key, definition_id, generation, "get", None, None)
+        self._editor.graph_widget.set_flow_direction_loading(True)
+        accepted = sender(definition_id, token, key=key)
+        if not accepted and self._flow_direction_request is not None:
+            if self._flow_direction_request[0] == key:
+                self._flow_direction_request = None
+                self._flow_direction_failed_state(definition_id)
+
+    def _save_flow_direction(self, direction: str, expected_version: int) -> None:
+        definition_id = self._session.current_definition_id
+        graph = self._editor.graph_widget
+        if (
+            not isinstance(definition_id, str)
+            or definition_id != self._editor._metadata_definition_id
+            or definition_id != self._controller._selected_definition_id
+            or self._session.selected_revision != self._session.latest_revision
+            or self._session.read_only
+            or self._session.is_dirty
+            or not graph.layout_editing_enabled
+            or graph._read_only
+            or graph._stale
+            or graph.graph_view.node_move_gesture_active
+            or self._flow_direction_request is not None
+            or not graph._flow_direction_loaded
+            or type(expected_version) is not int
+            or expected_version != graph._flow_direction_version
+            or direction not in {"top_to_bottom", "left_to_right", "right_to_left"}
+            or direction == graph.flow_direction
+        ):
+            graph.set_flow_direction_save_failed()
+            return
+        ready, token = self._controller._readiness_snapshot()
+        sender = getattr(self._client, "put_control_workflow_definition_flow_direction", None)
+        if not ready or not isinstance(token, str) or not callable(sender):
+            graph.set_flow_direction_save_failed()
+            return
+        self._cancel_flow_direction_request()
+        self._flow_direction_request_number += 1
+        key = f"workflow_definition_flow_direction:{self._flow_direction_request_number}"
+        generation = self._flow_direction_generation
+        self._flow_direction_request = (
+            key,
+            definition_id,
+            generation,
+            "put",
+            expected_version,
+            direction,
+        )
+        graph.set_flow_direction_state(
+            graph.flow_direction,
+            expected_version,
+            loaded=True,
+            saving=True,
+            apply=False,
+        )
+        accepted = sender(
+            definition_id,
+            token,
+            expected_version=expected_version,
+            flow_direction=direction,
+            key=key,
+        )
+        if not accepted and self._flow_direction_request is not None:
+            if self._flow_direction_request[0] == key:
+                self._flow_direction_request = None
+                graph.set_flow_direction_save_failed()
+
+    def _on_saved_definition_identity_loaded(self, definition_id: str, _revision: int) -> None:
+        if definition_id != self._session.current_definition_id:
+            return
+        cached = self._flow_directions.get(definition_id)
+        pending = self._flow_direction_request
+        if cached is not None:
+            self._editor.graph_widget.set_flow_direction_state(
+                cached[0],
+                cached[1],
+                loaded=True,
+                loading=pending is not None and pending[1] == definition_id,
+                saving=pending is not None and pending[1] == definition_id and pending[3] == "put",
+            )
+        elif pending is None or pending[1] != definition_id:
+            self._editor.graph_widget.set_flow_direction_state(
+                "top_to_bottom", 0, loaded=False, loading=False
+            )
 
     def _request_metadata_update(self, payload: object) -> None:
         if not isinstance(payload, Mapping):
@@ -731,6 +889,10 @@ class WorkflowDefinitionsV2Adapter(QObject):
             )
 
     def _metadata_succeeded(self, key: str, _status: int, payload: object) -> None:
+        flow_request = self._flow_direction_request
+        if flow_request is not None and flow_request[0] == key:
+            self._flow_direction_succeeded(key, payload)
+            return
         pending = self._metadata_request
         if pending is None or pending[0] != key or not isinstance(payload, Mapping):
             return
@@ -777,6 +939,10 @@ class WorkflowDefinitionsV2Adapter(QObject):
         )
 
     def _metadata_failed(self, key: str, _status: int, code: str) -> None:
+        flow_request = self._flow_direction_request
+        if flow_request is not None and flow_request[0] == key:
+            self._flow_direction_failed(key, code)
+            return
         pending = self._metadata_request
         if pending is None or pending[0] != key:
             return
@@ -792,6 +958,108 @@ class WorkflowDefinitionsV2Adapter(QObject):
         )
         if code == "metadata_conflict":
             self._controller.refresh()
+
+    def _flow_direction_succeeded(self, key: str, payload: object) -> None:
+        pending = self._flow_direction_request
+        if pending is None or pending[0] != key:
+            return
+        self._flow_direction_request = None
+        _key, definition_id, generation, kind, expected_version, requested_direction = pending
+        direction = payload.get("flow_direction") if isinstance(payload, Mapping) else None
+        version = payload.get("version") if isinstance(payload, Mapping) else None
+        valid = (
+            isinstance(payload, Mapping)
+            and payload.get("definition_id") == definition_id
+            and isinstance(direction, str)
+            and direction in {"top_to_bottom", "left_to_right", "right_to_left", "bottom_to_top"}
+            and type(version) is int
+            and version >= 0
+        )
+        if not valid:
+            self._flow_direction_failed_state(definition_id)
+            return
+        confirmed_direction = cast(str, direction)
+        confirmed_version = cast(int, version)
+        if kind == "put" and (
+            type(expected_version) is not int
+            or confirmed_version <= expected_version
+            or confirmed_direction != requested_direction
+        ):
+            self._flow_direction_failed_state(definition_id)
+            return
+        self._flow_directions[definition_id] = (confirmed_direction, confirmed_version)
+        if (
+            generation == self._flow_direction_generation
+            and definition_id == self._controller._selected_definition_id
+        ):
+            is_loaded = self._session.current_definition_id == definition_id
+            self._editor.graph_widget.set_flow_direction_state(
+                confirmed_direction,
+                confirmed_version,
+                loaded=True,
+                loading=False,
+                saving=False,
+                apply=is_loaded,
+            )
+            if kind == "put" and is_loaded:
+                if self._editor.graph_widget.flow_direction_status_label is not None:
+                    self._editor.graph_widget.flow_direction_status_label.setText(
+                        tr("Flow direction saved")
+                    )
+
+    def _flow_direction_failed(self, key: str, code: str) -> None:
+        pending = self._flow_direction_request
+        if pending is None or pending[0] != key:
+            return
+        self._flow_direction_request = None
+        _key, definition_id, generation, kind, _expected_version, _direction = pending
+        if (
+            generation != self._flow_direction_generation
+            or definition_id != self._controller._selected_definition_id
+        ):
+            return
+        if kind == "put":
+            self._editor.graph_widget.set_flow_direction_save_failed()
+            if code == "flow_direction_conflict":
+                if self._editor.graph_widget.flow_direction_status_label is not None:
+                    self._editor.graph_widget.flow_direction_status_label.setText(
+                        tr("Flow direction changed elsewhere; refreshing the saved value.")
+                    )
+                self._request_flow_direction(definition_id, force=True)
+                return
+        self._flow_direction_failed_state(definition_id)
+
+    def _flow_direction_failed_state(self, definition_id: str) -> None:
+        cached = self._flow_directions.get(definition_id)
+        if definition_id != self._controller._selected_definition_id:
+            return
+        if cached is None:
+            self._editor.graph_widget.set_flow_direction_state(
+                "top_to_bottom", 0, loaded=False, loading=False, saving=False, apply=False
+            )
+        else:
+            is_loaded = self._session.current_definition_id == definition_id
+            self._editor.graph_widget.set_flow_direction_state(
+                cached[0],
+                cached[1],
+                loaded=True,
+                loading=False,
+                saving=False,
+                apply=is_loaded,
+            )
+            if self._editor.graph_widget.flow_direction_status_label is not None:
+                self._editor.graph_widget.flow_direction_status_label.setText(
+                    tr("Saved flow direction could not be refreshed.")
+                )
+
+    def _cancel_flow_direction_request(self) -> None:
+        pending = self._flow_direction_request
+        self._flow_direction_request = None
+        if pending is None:
+            return
+        abort = getattr(self._client, "abort_workflow_request", None)
+        if callable(abort):
+            abort(pending[0])
 
     def new_definition(self) -> None:
         if self._view_active:

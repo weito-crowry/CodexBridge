@@ -106,6 +106,21 @@ L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の�
 - #868（PR #361）のview/selection保持修正はmerge済み。2026-12-24にユーザーから実機受入OKの報告があり、TaskHub #868はreport #2157を記録してdoneになった。このfollow-upの自動テストを実機受入として扱わない。
 - 本項のGUI/API回帰とPR #361回帰を確認する。実機目視はmerge後に行う。
 
+## L5 flow direction metadata
+
+- Issue #266の2026-12-16追記を正本とし、flow directionをdefinition ID単位の独立表示metadataとして保存する。既存`definition_metadata.sqlite`のschema/ATTACH互換性と`definition_layouts.sqlite` snapshot/pin契約を保つため、専用`definition_flow_directions.sqlite`と独立GET/PUTを使う。routeは`/ui-api/control/workflow-definitions/{definition_id}/flow-direction`。既存認証、definition存在確認、bounded JSON、worker offload、error mappingを再利用する。
+- Storeは`user_version=1`。未登録definitionは`top_to_bottom`, version 0, no rowで、GETはstate root/databaseを作らない。更新は`expected_version`によるdefinition単位CASで、競合は専用409 `flow_direction_conflict`。同一値はCAS確認後no-op。永続storeは`top_to_bottom`, `left_to_right`, `right_to_left`, `bottom_to_top`を表せるが、今回の外部PUT/UI選択肢は最初の3方向のみで、`bottom_to_top`の書込みUI/APIは公開しない。
+- Direction変更は座標・shape、layout revision、definition revision/hash/ETag/bindingを変えない。保存座標・preview overrideはそのまま使い、未配置itemの自動座標のみ論理layout軸から変換する。node/文字は回転しない。edgeは各shapeの方向portから直角経路を作り、矢印、switch共通幹/枝、loop repeat/exit、loop start/end、scope entry/exitとlabelを同じ方向へ追従させる。従来の`top_to_bottom`配置・接続を維持し、逆向きの手動配置でも実際の輪郭portへ接続する。
+- 最新の保存済みdefinition revisionのGraph Editで方向を選択して明示保存する。GET/PUTはdefinition identity/generationで遅延応答を捨て、409は最新値を再取得して選択値を確定値へ戻す。失敗時は最後に確認した方向を維持する。directionの利用可否はlayout snapshotの読込状態と独立し、layout store/APIの失敗がflow directionの設定を妨げない。
+- 明示的な「方向に合わせて自動配置」操作は、全表示scopeの座標overrideを消すlayout previewとして扱う。shape overrideは保持し、Undo/Redo可能。保存対象shapeに必要な自動座標を生成し、既存layout全体snapshotとlayout CASでユーザーが明示保存した時だけ新layout revisionになる。既存の「自動レイアウトへ戻す」（全位置・shape overrideをreset）の意味は変えない。方向の保存自体はlayout PUTを行わない。
+- Definition graphとV2 execution graph root/D6 childは、正確なpinned definition IDに対応する現在のdirectionを表示に用いる。過去runでもdirectionは現在値だが、pinned layout座標・shapeは変更しない。root/childの方向状態・要求はdefinition/execution/scope identityで分離し、通常のevent/status pollingごとに取得しない。過去revisionおよび実行画面にdirection編集UIを出さない。V1 executionは既存契約にdirection identityがないため従来表示のまま。
+- L5の回帰はdefault/no DB作成、CAS/no-op/競合/不正/404、他metadata/layout保存への非干渉、座標・revision/hash/ETag/binding不変、3公開方向の自動配置/分岐/loop/矢印、手動位置維持、再配置preview/undo/save、read-only/遅延応答、root/child/pinned layoutを含む。実機Console受入はmerge後に行い、自動テストと区別する。
+
+### L5着手前のIssue #869受入記録
+
+- TaskHub #869 report #2175（2026-12-24）には、PR #363同期・Console再起動後のユーザー実機確認としてSample-While r2/最新r3のGraph Edit入口無効化を記録した。最新revisionへの復帰はユーザー報告と自動回帰テストに基づき、画像確認はない。TaskHub #869はユーザー受入報告を反映してdoneになった。
+- これは過去revisionの編集入口に対する受入であり、今回のL5 direction UI/実行表示の実機受入とは別である。
+
 ## L1 HTTP契約
 
 既存の認証・JSON body size上限・definition error mapping・worker offloadを使う。全routeは`/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}`配下。
