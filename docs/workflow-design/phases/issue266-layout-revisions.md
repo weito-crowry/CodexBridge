@@ -11,7 +11,7 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | L1 | 独立SQLite snapshot store、座標とshapeのv1 payload、CAS、履歴・exact read REST API | 実装済み |
 | L2 | 座標とshapeの保存・復元・reset | L2-A read/apply、L2-B save/discard/resetに加え、scope/loop endpointと表示scope別配置を実装。PR #351反映後のBridge/Console再起動を経た実機受入はユーザー報告でOK |
 | L3 | 実行グラフとのlayout共有 | L3-Aはユーザー報告5/5 PASS（Codex再観測なし）。L3-Bは自動テスト済み、Sample-While r2の限定した実機確認はユーザー報告PASS。D6独立pinと旧履歴の追加実機確認は未確認 |
-| L4 | 成功したdefinition revision作成時に、明確に対応するnodeとvirtual endpointの最新layoutを新revisionへ一度だけ引き継ぐ | 実装PR作成中 |
+| L4 | 成功したdefinition revision作成時に、明確に対応するnodeとvirtual endpointの最新layoutを新revisionへ一度だけ引き継ぐ | 実装済み。draft graph再投影時の配置保持をフォローアップ中 |
 | L5 | Workflow単位の`flow_direction`。座標とは独立し、座標移動では変更しない | 後続 |
 | L6 | node-local custom portsとedge endpoint override | 後続 |
 | L7 | 表示名および属性ラベル等の表示専用metadata | 後続 |
@@ -84,7 +84,21 @@ L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の�
 - 表示scopeもowner連鎖の一意一致で対応付ける。同じdescendant nodeが親のexpanded loop表示と直接child表示にある場合は別々のscope snapshot entryとして扱う。scope entry/exitとloop start/endは対応するscopeまたはloop ownerに従い、legacy loop owner pointerはsourceとtargetの両方に同じloop startが存在する場合に限り保持する。
 - コピーsnapshotはtarget graphのlayout API membershipとshape制約で検証し、対応しないscope/node/endpointや無効shapeは除く。コピー結果が空ならlayout revisionを作らない。空でない場合はtarget `layout_revision=0`をexpected値とするCASで新revision 1を作る。既存target layoutは上書きしない。旧layout snapshotとexecution layout pinは変更しない。
 - graph projection、source layout read、mapping、target CAS writeの失敗は診断warningを記録し、definition updateを成功のまま返す。そのdefinition revisionへの後続自動retryやbackfillは行わない。layout store schemaやdefinition revision/hash/ETag/API応答契約は変更しない。
-- L4はdefinition更新APIを通す自動テストで、並べ替えとparameter変更、削除/追加、rename/type change/曖昧候補、scope/loop endpoint、no-op/失敗、target CAS競合、layout失敗後の非阻害と再試行なしを確認する。実機dogfoodは行わない。
+- L4実装ではdefinition更新APIを通す自動テストで、並べ替えとparameter変更、削除/追加、rename/type change/曖昧候補、scope/loop endpoint、no-op/失敗、target CAS競合、layout失敗後の非阻害と再試行なしを確認した。実機受入のユーザー報告は次項に分けて記録する。
+
+### L4実機受入報告とdraft graph follow-up
+
+- ユーザー報告で、Sample-While r2から`max_iterations`を変更してr3を作成したときのlayout継承、およびr3の配置変更がr2へ波及しないことを確認した。これは実機の画面確認報告であり、Codexが再観測した結果ではない。
+- PR #359反映後、ユーザーはr2選択時に過去Run 3件、未実行r3選択時にRunなしを確認した。新規r2/r3実行グラフでそれぞれのlayoutが反映されることもユーザー報告で確認した。旧Run A/Bの再表示はこの受入では未確認。
+- definition revision内でpropertyまたはYAMLを適用してgraphを再投影する際、保存baselineからsemantic identityが一意に一致するnode、表示scope、endpointの座標とshapeをdraft表示へ引き継ぐ。layout draftのpreviewは保存baselineと分離し、draft definitionへのlayout PUTは行わない。追加、削除、rename、operation/loop mode変更、曖昧対応は自動配置または除外とする。definition保存後は新revisionから取得したlayout baselineを正本として使う。
+- このdraft再投影の維持は本follow-up PRで対応する。definition ID/revisionが変わる切替、discard、明示reset、遅延response guard、dirty判定、旧execution pinの契約は維持する。
+
+### 承認済み追加要件: 最新Definition Revisionのみ編集可能
+
+- 過去definition revisionは読み取り専用にする。YAML/property編集、nodeの追加・削除・rename・表示名・順序変更、node/endpointのdrag、shape、整列、layout save/reset/undo/redoを無効化し、イベント経路にも編集guardを設ける。
+- 過去revisionでも閲覧、選択、pan/zoom、loop展開、scope移動、詳細、検証、保存済みrevisionの実行、履歴閲覧は維持する。
+- Bridgeの外部layout PUTも、対象definition revisionが最新でない場合に拒否する。definition更新と競合する場合の最新revision判定を含む契約変更は別PRで扱い、内部L4 carry-forwardは維持する。
+- この要件は承認済みだが未実装であり、本follow-up PRの範囲外とする。draft layout再投影修正完了後の独立PRで実装する。
 
 ## L1 HTTP契約
 
