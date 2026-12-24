@@ -1671,6 +1671,95 @@ def test_definitions_controller_validation_result_is_stale_after_edit(
         },
     )
     assert "stale" in controller.dialog.validation_label.text().lower()
+    assert controller.dialog.status_label.text() == tr("Validation result is stale")
+
+
+def test_sample_while_r2_validation_clears_loading_and_keeps_ready_run_enabled(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000061"
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: Sample-While, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - initialize-iteration: {set: {value: 0}}",
+            "  - while-loop:",
+            "      metadata:",
+            "        codexbridge-loop:",
+            "          version: 1",
+            "          mode: while",
+            '          condition: "${ $cbvars.workflow.iteration < 3 }"',
+            "          max_iterations: 3",
+            "      do:",
+            "        - increment-iteration: {set: {value: 1}}",
+            "  - result: {set: {value: 1}}",
+            "",
+        )
+    )
+    _load_one_definition(client, controller, definition_id=definition_id, revision=2, source=source)
+
+    dialog = controller.dialog
+    assert dialog.run_saved_revision_button.isEnabled()
+    assert dialog.run_saved_revision_button.toolTip() == ""
+    assert dialog.status_label.text() == tr("Saved revision loaded")
+
+    dialog.validate_button.click()
+    validation = client.calls[-1]
+    assert validation[0] == "validate"
+    assert dialog.status_label.text() == tr("Validating saved definition…")
+    assert not dialog.run_saved_revision_button.isEnabled()
+    assert dialog.run_saved_revision_button.toolTip() == tr(
+        "Wait for definition validation to finish"
+    )
+    client.succeed(
+        validation,
+        200,
+        {
+            "valid": True,
+            "source_sha256": "a" * 64,
+            "canonical_sha256": "b" * 64,
+            "max_live_codex_jobs": 2,
+        },
+    )
+
+    assert dialog.status_label.text() == tr("Definition validation succeeded")
+    assert dialog.run_saved_revision_button.isEnabled()
+    assert dialog.run_saved_revision_button.toolTip() == ""
+    assert not any(call[0] == "saved_start" for call in client.calls)
+
+
+def test_late_validation_response_does_not_replace_new_detail_status(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000063"
+    _load_one_definition(client, controller, definition_id=definition_id, revision=2)
+
+    controller.dialog.validate_button.click()
+    validation = client.calls[-1]
+    assert validation[0] == "validate"
+    controller.dialog.reload_button.click()
+    detail = client.calls[-1]
+    assert detail[0] == "detail"
+    assert controller.dialog.status_label.text() == tr("Loading saved revision…")
+
+    client.succeed(
+        validation,
+        200,
+        {
+            "valid": True,
+            "source_sha256": "a" * 64,
+            "canonical_sha256": "b" * 64,
+            "max_live_codex_jobs": 2,
+        },
+    )
+    assert controller.dialog.status_label.text() == tr("Loading saved revision…")
+
+    client.succeed(detail, 200, _detail(definition_id, 2))
+    assert controller.dialog.status_label.text() == tr("Saved revision loaded")
+    assert controller.dialog.run_saved_revision_button.isEnabled()
 
 
 def test_definitions_controller_token_change_does_not_retry_mutation_and_close_aborts_reads(

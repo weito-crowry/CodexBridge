@@ -106,7 +106,11 @@ class WorkflowDefinitionViewPort(Protocol):
 
     def set_definition_busy(self, busy: bool) -> None: ...
 
-    def set_saved_run_availability(self, *, bridge_ready: bool, busy: bool) -> None: ...
+    def set_saved_run_availability(
+        self, *, bridge_ready: bool, busy: bool, reason: str | None = None
+    ) -> None: ...
+
+    def saved_run_availability_reason(self) -> str | None: ...
 
     def restore_revision_selector(self) -> None: ...
 
@@ -532,30 +536,46 @@ class WorkflowDefinitionController(QObject):
         )
 
     def _update_saved_run_availability(self) -> None:
-        ready, token = self._readiness_snapshot()
-        selection_matches_loaded_definition = (
-            self._selected_definition_id is not None
-            and self._selected_definition_id == self._session.current_definition_id
-        )
-        can_start = (
-            ready
-            and isinstance(token, str)
-            and token == self._availability[1]
-            and self._auth_blocked_token != token
-            and self._view_active
-            and self._session_alive
-            and selection_matches_loaded_definition
-            and self._saved_run_start_allowed()
-            and (self._inflight is None or self._inflight.kind in {"list", "validate", "layout"})
-        )
+        can_start, reason = self._saved_run_controller_availability()
         busy = self._saved_run_start_active()
         self._session.set_saved_run_availability(bridge_ready=can_start, busy=busy)
-        self._view.set_saved_run_availability(bridge_ready=can_start, busy=busy)
+        self._view.set_saved_run_availability(
+            bridge_ready=can_start,
+            busy=busy,
+            reason=reason,
+        )
         if self._saved_run_session is not None:
             self._saved_run_session.set_available(can_start)
             self._saved_run_session.set_retry_allowed(
                 can_start and self._pending_saved_run is not None
             )
+
+    def _saved_run_controller_availability(self) -> tuple[bool, str | None]:
+        ready, token = self._readiness_snapshot()
+        if not ready or not isinstance(token, str) or token != self._availability[1]:
+            return False, "bridge_unavailable"
+        if self._auth_blocked_token == token:
+            return False, "authentication_unavailable"
+        if not self._view_active:
+            return False, "definitions_view_inactive"
+        if not self._session_alive:
+            return False, "definition_session_closed"
+        if (
+            self._selected_definition_id is None
+            or self._selected_definition_id != self._session.current_definition_id
+        ):
+            return False, "definition_selection_mismatch"
+        if not self._saved_run_start_allowed():
+            return False, "saved_run_start_blocked"
+        if self._inflight is not None and self._inflight.kind == "validate":
+            return False, "definition_validation_in_progress"
+        if self._inflight is not None and self._inflight.kind not in {"list", "validate", "layout"}:
+            return False, "definition_request_in_progress"
+        if self._pending_saved_run is not None:
+            return True, "pending_saved_run"
+        if self._pending_mutation is not None or self.has_inflight_mutation:
+            return True, "definition_mutation_pending"
+        return True, None
 
     def _request_list(self, *, append: bool, cursor: str | None) -> None:
         if self._saved_run_start_active():
@@ -768,12 +788,19 @@ class WorkflowDefinitionController(QObject):
         if kind in {"create", "update"}:
             self._session.set_mutation_state("in_flight")
             self._view.set_mutation_state(in_flight=True)
-        if kind == "list":
-            self._view.set_status(tr("Loading saved definitions…"))
-        elif kind == "layout_save":
-            self._view.set_status(tr("Saving layout…"))
-        elif kind != "layout":
-            self._view.set_status(tr("Loading saved revision…"))
+        processing_status = {
+            "list": "Loading saved definitions…",
+            "detail": "Loading saved revision…",
+            "validate": "Validating saved definition…",
+            "create": "Creating workflow definition…",
+            "update": "Saving workflow definition…",
+            "layout_save": "Saving layout…",
+            "saved_start": "Starting saved revision…",
+        }.get(kind)
+        if processing_status is not None:
+            self._view.set_status(tr(processing_status))
+        if kind == "validate":
+            self._update_saved_run_availability()
         accepted = bool(send(key, token))
         if not accepted and self._inflight == request:
             self._inflight = None
@@ -794,6 +821,8 @@ class WorkflowDefinitionController(QObject):
                 self._view.set_status(tr("Saved layout could not be saved; preview is unchanged"))
             else:
                 self._view.set_status(workflow_definition_error_message("invalid_request"))
+            if kind == "validate":
+                self._update_saved_run_availability()
         return accepted
 
     def _select_definition(self, definition_id: str) -> None:
@@ -955,26 +984,17 @@ class WorkflowDefinitionController(QObject):
         if self._saved_run_session is not None:
             self._saved_run_session.raise_and_activate()
             return
-        if self._pending_saved_run is not None:
-            self._view.set_status(
-                tr("Resolve or explicitly discard the pending saved run before starting another.")
-            )
-            return
-        if not self._saved_run_start_allowed():
-            self._view.set_status(
-                tr(
-                    "Another workflow start is unresolved; "
-                    "resolve it before starting this revision."
-                )
-            )
-            return
-        if self._pending_mutation is not None or self.has_inflight_mutation:
-            self._view.set_status(tr("Save or resolve the pending definition change first"))
+        self._update_saved_run_availability()
+        unavailable_reason = self._view.saved_run_availability_reason()
+        if unavailable_reason is not None:
+            self._view.set_status(unavailable_reason)
             return
         revision = self._session.saved_run_revision()
         if revision is None:
+            unavailable_reason = self._view.saved_run_availability_reason()
             self._view.set_status(
-                tr("Load a saved revision with no draft changes before running it")
+                unavailable_reason
+                or tr("Load a saved revision with no draft changes before running it")
             )
             return
         row = self._definition_rows.get(revision.definition_id)
@@ -1300,8 +1320,19 @@ class WorkflowDefinitionController(QObject):
         elif request.kind == "layout_save":
             self._apply_layout_save_response(request, status_code, payload)
         elif request.kind == "validate":
-            self._session.apply_validation_response(payload, fingerprint=request.fingerprint or "")
+            applied = self._session.apply_validation_response(
+                payload, fingerprint=request.fingerprint or ""
+            )
             self._view.render_validation_result(payload)
+            if applied:
+                self._view.set_status(tr("Definition validation succeeded"))
+            elif self._session.validation_status == "stale":
+                self._view.set_status(tr("Validation result is stale"))
+            elif isinstance(payload, Mapping) and payload.get("valid") is False:
+                self._view.set_status(tr("Definition validation completed with errors"))
+            else:
+                self._view.set_status(tr("Definition validation response was invalid"))
+            self._update_saved_run_availability()
         elif request.kind in {"create", "update"}:
             self._apply_mutation_response(request, status_code, payload)
         elif request.kind == "saved_start":
@@ -1744,6 +1775,7 @@ class WorkflowDefinitionController(QObject):
         self._pending_saved_run = None
         if self._saved_run_session is not None:
             self._saved_run_session.accept_run()
+        self._view.set_status(tr("Saved revision run accepted"))
         self._update_saved_run_availability()
         self.saved_run_accepted.emit(workflow_id)
 
@@ -1830,6 +1862,12 @@ class WorkflowDefinitionController(QObject):
                 self._pending_saved_run = None
                 if self._saved_run_session is not None:
                     self._saved_run_session.set_failure(code)
+                self._view.set_status(
+                    tr(
+                        "Saved revision run failed: {p0}",
+                        p0=saved_workflow_run_error_message(code),
+                    )
+                )
                 self._update_saved_run_availability()
             return
         if request.kind in {"create", "update"}:
@@ -1847,6 +1885,13 @@ class WorkflowDefinitionController(QObject):
         elif request.kind == "validate":
             self._session.set_validation_error()
             self._view.set_validation_error(code)
+            self._view.set_status(
+                tr(
+                    "Definition validation failed: {p0}",
+                    p0=workflow_definition_error_message(code),
+                )
+            )
+            self._update_saved_run_availability()
         else:
             if request.kind == "detail":
                 if self._is_pending_revision_sync_request(request):
@@ -1938,6 +1983,7 @@ class WorkflowDefinitionController(QObject):
             if not preserve_read_intent:
                 self._session.set_validation_error()
                 self._view.set_validation_error("network_error")
+                self._view.set_status(tr("Validation was interrupted"))
         elif request.kind == "detail":
             if not self._is_pending_revision_sync_request(request):
                 if preserve_read_intent:

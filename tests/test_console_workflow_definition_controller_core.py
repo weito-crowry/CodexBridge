@@ -88,12 +88,23 @@ class _Client:
 class _View:
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
+        self.saved_run_reason: str | None = None
 
     def __getattr__(self, name: str) -> Callable[..., None]:
         def record(*args: object, **kwargs: object) -> None:
             self.calls.append((name, args, kwargs))
 
         return record
+
+    def set_saved_run_availability(
+        self, *, bridge_ready: bool, busy: bool, reason: str | None = None
+    ) -> None:
+        _ = (bridge_ready, busy)
+        self.saved_run_reason = reason
+        self.calls.append(("set_saved_run_availability", (), {"reason": reason}))
+
+    def saved_run_availability_reason(self) -> str | None:
+        return self.saved_run_reason
 
     def close(self, *, force: bool = False) -> bool:
         self.calls.append(("close", (), {"force": force}))
@@ -520,6 +531,65 @@ def test_display_switch_does_not_discard_completed_validation() -> None:
     assert not any(
         call[0] == "validate" for call in client.calls[client.calls.index(validation) + 1 :]
     )
+    controller.shutdown()
+
+
+def test_validation_has_kind_specific_status_and_preserves_saved_run_gates() -> None:
+    client, view, session, controller, _saved_runs, _readiness = _loaded_controller()
+    assert session.snapshot().can_start_saved_run
+
+    controller._validate_draft()
+    validation = client.calls[-1]
+    assert validation[0] == "validate"
+    statuses = [call[1][0] for call in view.calls if call[0] == "set_status"]
+    assert statuses[-1] == "Validating saved definition…"
+    assert view.saved_run_reason == "definition_validation_in_progress"
+
+    client.succeed(
+        validation,
+        200,
+        {
+            "valid": True,
+            "source_sha256": "a" * 64,
+            "canonical_sha256": "b" * 64,
+            "max_live_codex_jobs": 2,
+        },
+    )
+
+    statuses = [call[1][0] for call in view.calls if call[0] == "set_status"]
+    assert statuses[-1] == "Definition validation succeeded"
+    assert session.snapshot().can_start_saved_run
+    assert view.saved_run_reason is None
+    controller.shutdown()
+
+
+def test_validation_request_failure_replaces_processing_status() -> None:
+    client, view, _session, controller, _saved_runs, _readiness = _loaded_controller()
+    controller._validate_draft()
+    validation = client.calls[-1]
+    client.fail(validation, 422, "invalid_request")
+
+    statuses = [call[1][0] for call in view.calls if call[0] == "set_status"]
+    assert statuses[-1].startswith("Definition validation failed: ")
+    controller.shutdown()
+
+
+def test_saved_run_controller_reason_reports_selection_mismatch_and_auth_block() -> None:
+    client, view, _session, controller, _saved_runs, readiness = _loaded_controller()
+    controller._selected_definition_id = "00000000-0000-4000-8000-000000000099"
+    controller._update_saved_run_availability()
+    assert view.saved_run_availability_reason() == "definition_selection_mismatch"
+
+    controller._selected_definition_id = _session.current_definition_id
+    controller._auth_blocked_token = "token"
+    controller._update_saved_run_availability()
+    assert view.saved_run_availability_reason() == "authentication_unavailable"
+
+    controller._auth_blocked_token = None
+    readiness[0] = (False, None)
+    controller.notify_readiness_changed()
+    assert view.saved_run_availability_reason() == "bridge_unavailable"
+    assert not any(call[0] == "saved_start" for call in client.calls)
     controller.shutdown()
 
 

@@ -132,18 +132,29 @@ class DefinitionEditingSnapshot:
 
     @property
     def can_start_saved_run(self) -> bool:
-        return (
-            self.draft_kind == "loaded"
-            and self.current_definition_id is not None
-            and self.selected_revision >= 1
-            and self.document_name is not None
-            and not self.is_dirty
-            and not self.mutation_locked
-            and not self.definition_busy
-            and self.definition_sync_state == "ready"
-            and self.bridge_ready
-            and not self.saved_start_busy
-        )
+        return self.saved_run_unavailable_reason is None
+
+    @property
+    def saved_run_unavailable_reason(self) -> str | None:
+        if self.draft_kind != "loaded" or self.current_definition_id is None:
+            return "definition_not_loaded"
+        if self.selected_revision < 1 or self.document_name is None:
+            return "revision_unavailable"
+        if self.is_dirty:
+            return "draft_dirty"
+        if self.mutation_locked:
+            return "mutation_locked"
+        if self.definition_busy:
+            return "definition_loading"
+        if self.definition_sync_state == "pending":
+            return "definition_sync_pending"
+        if self.definition_sync_state != "ready":
+            return "definition_sync_failed"
+        if not self.bridge_ready:
+            return "bridge_unavailable"
+        if self.saved_start_busy:
+            return "saved_run_in_progress"
+        return None
 
 
 class DefinitionEditingSession:
