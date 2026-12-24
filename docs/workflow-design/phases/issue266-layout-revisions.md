@@ -103,7 +103,7 @@ L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の�
 - controllerの直接layout-save dispatchもread-onlyを検査する。Graph Editのdrag、shape、arrange、save/reset/discard、undo/redoとdefinition YAML/property/terminal/structure編集は既存guardで拒否する。閲覧操作は維持する。
 - Bridgeの外部layout PUTは正確なdefinition revisionの存在を確認し、そのrevisionが最新でなければ`409 definition_revision_not_latest`を返す。これはlayout CASの`409 layout_conflict`と区別し、CAS no-opにも最新revision判定を適用する。internal L4 carry-forwardはこの外部PUT guardを通さない。
 - 最新revision判定とlayout snapshot保存は、v1/v2 repositoryが定義revision発行に使う`definitions.sqlite`の既存`BEGIN IMMEDIATE` write transaction内で直列化する。PUTが先に境界を取得すればlayout保存完了後にrevision発行が進み、revision発行が先なら古いrevisionのPUTは409になる。同じSQLite DBに対してこのrepository境界を使うwriter間で保証し、repository外の直接DB書込みとの排他は保証しない。layout storeのCAS transaction、schema、definition revision/hash/ETag、execution pin、GET contractは変更しない。
-- #868（PR #361）のview/selection保持修正はmerge済み。TaskHub #868の実機受入は引き続きユーザー確認待ちであり、このfollow-upの自動テストを実機受入として扱わない。
+- #868（PR #361）のview/selection保持修正はmerge済み。2026-12-24にユーザーから実機受入OKの報告があり、TaskHub #868はreport #2157を記録してdoneになった。このfollow-upの自動テストを実機受入として扱わない。
 - 本項のGUI/API回帰とPR #361回帰を確認する。実機目視はmerge後に行う。
 
 ## L1 HTTP契約
