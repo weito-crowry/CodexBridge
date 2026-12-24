@@ -71,6 +71,12 @@ class DefinitionLayoutConflict(DefinitionError):
     code = "layout_conflict"
 
 
+class DefinitionRevisionNotLatest(DefinitionError):
+    """The requested definition revision is not the current revision."""
+
+    code = "definition_revision_not_latest"
+
+
 class DefinitionRepositoryUnavailable(DefinitionError):
     """The definition schema or persistent store is unavailable."""
 
@@ -156,6 +162,13 @@ class WorkflowDefinitionRepository:
 
     def __init__(self, state_root: Path) -> None:
         self._state_root = Path(state_root)
+
+    @contextmanager
+    def latest_revision_write_guard(self, definition_id: str, revision: int) -> Iterator[None]:
+        """Serialize a latest-revision check with repository definition writers."""
+        with self._write_transaction() as connection:
+            _require_latest_revision_for_write(connection, definition_id, revision)
+            yield
 
     def validate(
         self,
@@ -911,6 +924,35 @@ def _is_canonical_uuid(value: object) -> bool:
 def _validate_revision(value: int) -> None:
     if type(value) is not int or value < 1:
         raise DefinitionInvalid("revision must be a positive integer")
+
+
+def _require_latest_revision_for_write(
+    connection: sqlite3.Connection, definition_id: str, revision: int
+) -> None:
+    canonical_id = _validate_definition_id(definition_id)
+    _validate_revision(revision)
+    definition_row = connection.execute(
+        "SELECT latest_revision FROM workflow_definitions WHERE definition_id = ?",
+        (canonical_id,),
+    ).fetchone()
+    revision_row = connection.execute(
+        """
+        SELECT 1 FROM workflow_definition_revisions
+        WHERE definition_id = ? AND revision = ?
+        """,
+        (canonical_id, revision),
+    ).fetchone()
+    if definition_row is None:
+        if revision_row is not None:
+            raise DefinitionRepositoryUnavailable("workflow definition storage is unavailable")
+        raise DefinitionNotFound("workflow definition was not found")
+    if revision_row is None:
+        raise DefinitionNotFound("workflow definition was not found")
+    latest_revision = definition_row["latest_revision"]
+    if type(latest_revision) is not int or latest_revision < revision:
+        raise DefinitionRepositoryUnavailable("workflow definition storage is unavailable")
+    if latest_revision != revision:
+        raise DefinitionRevisionNotLatest("workflow definition revision is not latest")
 
 
 def _canonical_json(value: Any) -> str:

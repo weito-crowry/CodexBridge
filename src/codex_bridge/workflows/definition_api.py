@@ -48,6 +48,7 @@ from .definitions import (
     DefinitionPreconditionFailed,
     DefinitionRepositoryUnavailable,
     DefinitionRevision,
+    DefinitionRevisionNotLatest,
     DefinitionSummary,
     DefinitionValidation,
     WorkflowContractInvalid,
@@ -1155,13 +1156,14 @@ def _save_definition_layout(
     revision, graph = _project_definition_graph(
         repository, definition_id, definition_revision, enable_d6=enable_d6
     )
-    return _layout_store(repository).save(
-        revision.definition_id,
-        revision.revision,
-        expected_layout_revision=expected_layout_revision,
-        layout=layout,
-        valid_nodes_by_scope=_layout_nodes_by_scope(graph),
-    )
+    with repository.latest_revision_write_guard(revision.definition_id, revision.revision):
+        return _layout_store(repository).save(
+            revision.definition_id,
+            revision.revision,
+            expected_layout_revision=expected_layout_revision,
+            layout=layout,
+            valid_nodes_by_scope=_layout_nodes_by_scope(graph),
+        )
 
 
 def _layout_store(repository: WorkflowDefinitionRepository) -> WorkflowDefinitionLayoutStore:
@@ -1545,6 +1547,8 @@ def _definition_error(error: DefinitionError) -> JSONResponse:
         return JSONResponse({"error": "not_found"}, status_code=404)
     if isinstance(error, DefinitionLayoutConflict):
         return JSONResponse({"error": "layout_conflict"}, status_code=409)
+    if isinstance(error, DefinitionRevisionNotLatest):
+        return JSONResponse({"error": "definition_revision_not_latest"}, status_code=409)
     if isinstance(error, DefinitionMetadataConflict):
         return JSONResponse({"error": "metadata_conflict"}, status_code=409)
     if isinstance(error, DefinitionMutationConflict):

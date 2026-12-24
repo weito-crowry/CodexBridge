@@ -1528,6 +1528,7 @@ class WorkflowDefinitionController(QObject):
             definition_id is None
             or definition_id != self._selected_definition_id
             or revision < 1
+            or self._session.read_only
             or self._session.is_dirty
             or self._session.definition_sync_state != "ready"
             or not self._view.layout_source_eligible
@@ -1817,6 +1818,10 @@ class WorkflowDefinitionController(QObject):
         if code == "forbidden" or status_code == 403:
             self._auth_blocked_token = request.token
         if request.kind == "layout_save":
+            if code == "definition_revision_not_latest":
+                self._view.set_saved_layout_request_state(saving=False, refresh_required=False)
+                self._view.set_status(tr("Load the latest revision before saving"))
+                return
             conflict = status_code == 409 or code in {"layout_conflict", "conflict"}
             unknown = (
                 conflict

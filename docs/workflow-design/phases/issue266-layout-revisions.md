@@ -99,8 +99,12 @@ L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の�
 
 - 過去definition revisionは読み取り専用にする。YAML/property編集、nodeの追加・削除・rename・表示名・順序変更、node/endpointのdrag、shape、整列、layout save/reset/undo/redoを無効化し、イベント経路にも編集guardを設ける。
 - 過去revisionでも閲覧、選択、pan/zoom、loop展開、scope移動、詳細、検証、保存済みrevisionの実行、履歴閲覧は維持する。
-- Bridgeの外部layout PUTも、対象definition revisionが最新でない場合に拒否する。definition更新と競合する場合の最新revision判定を含む契約変更は別PRで扱い、内部L4 carry-forwardは維持する。
-- この要件は承認済みだが未実装であり、本follow-up PRの範囲外とする。draft layout再投影修正完了後の独立PRで実装する。
+- `session.read_only` / `_selected_revision_read_only`とgraph widgetの`_read_only`を編集可否の正本として再利用する。layout GET/refreshの`layout_source_eligible`はread-onlyから独立させ、過去revisionの保存layout取得を維持する。最新revisionへ戻ると既存guardにより編集が再び有効になる。
+- controllerの直接layout-save dispatchもread-onlyを検査する。Graph Editのdrag、shape、arrange、save/reset/discard、undo/redoとdefinition YAML/property/terminal/structure編集は既存guardで拒否する。閲覧操作は維持する。
+- Bridgeの外部layout PUTは正確なdefinition revisionの存在を確認し、そのrevisionが最新でなければ`409 definition_revision_not_latest`を返す。これはlayout CASの`409 layout_conflict`と区別し、CAS no-opにも最新revision判定を適用する。internal L4 carry-forwardはこの外部PUT guardを通さない。
+- 最新revision判定とlayout snapshot保存は、v1/v2 repositoryが定義revision発行に使う`definitions.sqlite`の既存`BEGIN IMMEDIATE` write transaction内で直列化する。PUTが先に境界を取得すればlayout保存完了後にrevision発行が進み、revision発行が先なら古いrevisionのPUTは409になる。同じSQLite DBに対してこのrepository境界を使うwriter間で保証し、repository外の直接DB書込みとの排他は保証しない。layout storeのCAS transaction、schema、definition revision/hash/ETag、execution pin、GET contractは変更しない。
+- #868（PR #361）のview/selection保持修正はmerge済み。2026-12-24にユーザーから実機受入OKの報告があり、TaskHub #868はreport #2157を記録してdoneになった。このfollow-upの自動テストを実機受入として扱わない。
+- 本項のGUI/API回帰とPR #361回帰を確認する。実機目視はmerge後に行う。
 
 ## L1 HTTP契約
 
@@ -131,10 +135,11 @@ PUT bodyは必須fieldが`expected_layout_revision`と`layout`のみ。期待rev
 - `400 invalid`: body、pointer、shape、座標、queryが不正。
 - `404 not_found`: definition/revision/layout revisionが存在しない。revision指定は正確なrepository getterを使い、latestへfallbackしない。
 - `409 layout_conflict`: `expected_layout_revision`が最新値と不一致。
+- `409 definition_revision_not_latest`: 対象definition revisionは存在するが、definitionの最新revisionではない。
 - `413 payload_too_large`: 既存のJSON body上限超過。
 - `503 repository_unavailable`: layout store、definition graph projection、またはstorage schemaを利用できない。
 
-no-op PUTもBEGIN IMMEDIATE内でexpected revisionを確認し、内容一致時には新しいlayout revisionを発行しない。layout APIはdefinition ETagを返さず、definition ETagとlayout CASを混ぜない。
+no-op PUTも定義repositoryの最新revision write guardを通過した後、layout storeのBEGIN IMMEDIATE内でexpected revisionを確認し、内容一致時には新しいlayout revisionを発行しない。layout APIはdefinition ETagを返さず、definition ETagとlayout CASを混ぜない。
 
 ## L1保存スキーマ
 

@@ -292,7 +292,9 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         ):
             control = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
             pointer = (
-                owner._movable_node_pointer_at(position) if owner.layout_editing_enabled else None
+                owner._movable_node_pointer_at(position)
+                if owner._layout_preview_editable()
+                else None
             )
             if pointer is not None:
                 self._node_move_press_position = position
@@ -332,7 +334,7 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
             and event.buttons() & Qt.MouseButton.LeftButton
             and self.navigation_mode == "select"
             and self._owner is not None
-            and self._owner.layout_editing_enabled
+            and self._owner._layout_preview_editable()
         ):
             position = event.position().toPoint()
             if (
@@ -1214,6 +1216,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         return None
 
     def discard_layout_preview(self) -> bool:
+        if not self._layout_preview_editable():
+            return False
         changed = bool(
             self._layout_reset_all_preview
             or self._layout_preview_positions
@@ -1242,7 +1246,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
         return True
 
     def reset_layout_preview(self) -> bool:
-        if self._layout_reset_all_preview or not self._saved_layout_loaded:
+        if (
+            not self._layout_preview_editable()
+            or self._layout_reset_all_preview
+            or not self._saved_layout_loaded
+        ):
             return False
         self._layout_reset_all_preview = True
         self._draft_layout_entries.clear()
@@ -3763,6 +3771,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.graph_scene.setFocus()
 
     def _shape_preset_changed(self, index: int) -> None:
+        if self._read_only:
+            self._sync_shape_controls()
+            return
         display_id = self._selected_display_id
         item = self._display_items.get(display_id or "")
         if self.has_unapplied_property_fragment:
@@ -3807,7 +3818,13 @@ class WorkflowDefinitionGraphWidget(QWidget):
 
     def _reset_selected_shape(self) -> None:
         display_id = self._selected_display_id
-        if display_id is None or self.has_unapplied_property_fragment:
+        if (
+            display_id is None
+            or self._read_only
+            or self._stale
+            or self._layout_save_in_flight
+            or self.has_unapplied_property_fragment
+        ):
             return
         identity = (self.current_scope_pointer, display_id)
         if identity in self._shape_overrides:
@@ -3900,10 +3917,21 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._update_property_controls()
 
     def _property_editor_changed(self) -> None:
+        if self._read_only:
+            fragment = self._selected_property.fragment if self._selected_property else ""
+            _set_plain_text_without_signal(self.property_editor, fragment)
+            self._update_property_controls()
+            return
         self.draft_changed.emit()
         self._update_property_controls()
 
     def _terminal_message_editor_changed(self) -> None:
+        if self._read_only:
+            template, bindings = self._terminal_message_baseline or ("", "{}\n")
+            _set_plain_text_without_signal(self.terminal_message_template_editor, template)
+            _set_plain_text_without_signal(self.terminal_message_bindings_editor, bindings)
+            self._update_property_controls()
+            return
         self.draft_changed.emit()
         self._update_property_controls()
 
@@ -3930,6 +3958,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         return self._property_fragment_dirty or self._terminal_message_dirty
 
     def _discard_property_fragment(self) -> None:
+        if self._read_only:
+            return
         if self._selected_property is not None:
             _set_plain_text_without_signal(self.property_editor, self._selected_property.fragment)
             self._property_fragment_baseline = self._selected_property.fragment
@@ -3942,6 +3972,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._update_property_controls()
 
     def _discard_terminal_message(self) -> None:
+        if self._read_only:
+            return
         if self._terminal_message_baseline is not None:
             template, bindings = self._terminal_message_baseline
             _set_plain_text_without_signal(self.terminal_message_template_editor, template)
@@ -4546,7 +4578,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
         )
         self.property_editor.setReadOnly(not bool(editable))
         self.apply_button.setEnabled(bool(editable))
-        self.discard_fragment_button.setEnabled(self._property_fragment_dirty)
+        self.discard_fragment_button.setEnabled(
+            self._property_fragment_dirty and not self._read_only
+        )
         self.yaml_fallback_button.setEnabled(
             self.model is not None and not self._property_fragment_dirty
         )
@@ -4558,7 +4592,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             bool(terminal_editable and self._terminal_message_dirty)
         )
         self.discard_terminal_message_button.setEnabled(
-            bool(is_terminal_message and self._terminal_message_dirty)
+            bool(is_terminal_message and self._terminal_message_dirty and not self._read_only)
         )
         self.remove_terminal_message_button.setEnabled(
             bool(

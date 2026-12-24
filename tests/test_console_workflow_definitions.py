@@ -3,15 +3,19 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QGraphicsPathItem, QMessageBox, QWidget
 
 from codex_bridge.console.i18n import tr
+from codex_bridge.console.workflow_definition_session import DefinitionEditingSession
 from codex_bridge.console.workflow_definitions_dialog import (
+    WorkflowDefinitionEditorWidget,
     WorkflowDefinitionListWidget,
     WorkflowDefinitionsDialog,
 )
+from codex_bridge.console.workflow_graph_presentation import WorkflowEdgeSelection
 
 
 def _app() -> QApplication:
@@ -237,11 +241,13 @@ def test_saved_definition_revision_is_read_only_and_contract_cannot_be_removed()
     assert dialog.latest_revision_label.text() == "2"
     assert dialog.etag == '"workflow-definition-v2-' + "a" * 64 + '"'
 
+    saved_contract_text = dialog.contract_editor.toPlainText()
     dialog.contract_editor.setReadOnly(False)
     dialog.contract_editor.clear()
+    assert dialog.contract_editor.toPlainText() == saved_contract_text
     payload, error = dialog.draft_payload()
-    assert payload is None
-    assert error == "contract_required"
+    assert error is None
+    assert payload is not None and payload["contract"] == contract
     dialog.force_close()
 
 
@@ -413,7 +419,6 @@ do:
 
     assert dialog.graph_widget.apply_button.isEnabled() is False
     dialog.force_close()
-
     dialog = WorkflowDefinitionsDialog()
     dialog.begin_new_draft()
     dialog.yaml_editor.setPlainText(source)
@@ -433,6 +438,141 @@ do:
     dialog.set_saved_run_availability(bridge_ready=True, busy=True)
     assert dialog.graph_widget.apply_button.isEnabled() is False
     dialog.force_close()
+
+
+def test_historical_revision_guards_mutations_but_keeps_layout_refresh_available() -> None:
+    app = _app()
+    editor = WorkflowDefinitionEditorWidget(
+        session=DefinitionEditingSession(),
+        definition_list_widget=WorkflowDefinitionListWidget(),
+        default_tab="graph",
+        presentation_mode="v2",
+    )
+    definition_id = "00000000-0000-4000-8000-000000000003"
+    source = """document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}
+evaluate: {language: jq, mode: strict}
+do:
+  - update: {set: {value: before}}
+"""
+    payload = _revision_payload(definition_id, 1)
+    payload["source_yaml"] = source
+    editor.set_definition_rows(
+        [{"definition_id": definition_id, "latest_revision": 2}], None, append=False
+    )
+    assert editor.load_revision(
+        payload,
+        definition_id=definition_id,
+        latest_revision=2,
+        selected_revision=1,
+    )
+    editor.show()
+    editor.draft_tabs.setCurrentWidget(editor.graph_widget)
+    editor._refresh_graph_if_visible()
+    QTest.qWait(150)
+    widget = editor.graph_widget
+    pointer = "/do/0/update"
+    widget.set_layout_editing_enabled(True)
+
+    assert editor._selected_revision_read_only
+    assert widget._read_only
+    assert widget.layout_source_eligible
+    assert widget.layout_refresh_action is not None
+    assert widget.layout_refresh_action.isEnabled()
+    assert not widget._layout_preview_editable()
+    assert widget.select_node(pointer)
+    item = widget.node_items[pointer]
+    view = widget.graph_view
+    view.centerOn(item.sceneBoundingRect().center())
+    app.processEvents()
+    start = view.mapFromScene(item.sceneBoundingRect().center())
+    end = start + QPoint(80, 50)
+    original_position = item.pos()
+    QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=start)
+    move = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(end),
+        QPointF(view.viewport().mapToGlobal(end)),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    app.sendEvent(view.viewport(), move)
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=end)
+    app.processEvents()
+    assert item.pos() == original_position
+    prop = widget.property_list.item(0)
+    assert prop is not None
+    path = prop.data(Qt.ItemDataRole.UserRole)
+    assert isinstance(path, tuple)
+    widget.property_list.setCurrentItem(prop)
+    widget.property_editor.setPlainText("value: changed\n")
+    assert widget.property_editor.toPlainText() == "before"
+    assert not widget.has_unapplied_property_fragment
+
+    widget._select_display_item("@scope:/do:exit")
+    terminal_baseline = widget._terminal_message_baseline
+    assert terminal_baseline is not None
+    widget.terminal_message_template_editor.setPlainText("blocked terminal message")
+    assert widget.terminal_message_template_editor.toPlainText() == terminal_baseline[0]
+    assert not widget._terminal_message_dirty
+    widget._apply_terminal_message()
+    widget._discard_terminal_message()
+
+    editor.yaml_editor.setPlainText(source + "# blocked\n")
+    assert editor.yaml_editor.toPlainText() == source
+    assert not editor.is_dirty
+    widget._layout_reset_all_preview = True
+    identity = (widget.current_scope_pointer, pointer)
+    widget._layout_preview_positions[identity] = QPointF(820, 640)
+    widget._sync_layout_persistence_controls()
+    assert widget.layout_save_action is not None and not widget.layout_save_action.isEnabled()
+    assert widget.layout_discard_action is not None and not widget.layout_discard_action.isEnabled()
+    assert widget.layout_reset_action is not None and not widget.layout_reset_action.isEnabled()
+    assert not widget._apply_layout_preview_positions({pointer: QPointF(900, 700)})
+    assert not widget._apply_layout_arrangement("align_left")
+    assert not widget.reset_layout_preview()
+    assert not widget.discard_layout_preview()
+    assert not widget.undo_layout_preview()
+    assert not widget.redo_layout_preview()
+    saved_shape_index = widget.shape_preset_combo.currentIndex()
+    widget.shape_preset_combo.setCurrentIndex(widget.shape_preset_combo.findData("hexagon"))
+    assert widget.shape_preset_combo.currentIndex() == saved_shape_index
+    widget._reset_selected_shape()
+    assert item.pos() == original_position
+    assert widget._layout_preview_positions[identity] == QPointF(820, 640)
+    assert widget._layout_reset_all_preview
+    edge_item = next(
+        item
+        for item in widget.graph_scene.items()
+        if isinstance(item, QGraphicsPathItem) and item.data(8) is not None
+    )
+    edge_selection = edge_item.data(8)
+    assert isinstance(edge_selection, WorkflowEdgeSelection)
+    assert widget.select_edge(edge_selection)
+    assert widget._selected_edge == edge_selection
+
+    editor._apply_graph_property(pointer, path, "value: blocked\n", source)
+    editor._apply_graph_structure_edit("add_task", {}, source)
+    assert not editor._apply_source_candidate(source, source + "# blocked\n", pointer)
+    assert editor.yaml_editor.toPlainText() == source
+    assert not widget._stale
+
+    latest_payload = _revision_payload(definition_id, 2)
+    latest_payload["source_yaml"] = source
+    assert editor.load_revision(
+        latest_payload,
+        definition_id=definition_id,
+        latest_revision=2,
+        selected_revision=2,
+    )
+    app.processEvents()
+    assert not editor._selected_revision_read_only
+    assert not widget._read_only
+    assert not editor.yaml_editor.isReadOnly()
+    assert widget.layout_source_eligible
+    assert widget._layout_preview_editable()
+    editor._graph_refresh_timer.stop()
+    editor.close()
 
 
 def test_graph_editor_translation_keys_exist_in_japanese_locale() -> None:

@@ -629,6 +629,7 @@ def test_space_and_escape_shortcuts_stay_scoped_to_graph_view(tmp_path) -> None:
         navigation_settings=QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
     )
     assert widget.set_source(_definition_source())
+    widget.set_read_only(False)
     widget.show()
     _app().processEvents()
     assert widget.select_node("/do/0/first")

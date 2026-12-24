@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+from collections.abc import Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 
 import httpx2 as httpx
 import pytest
@@ -12,12 +14,16 @@ from starlette.applications import Starlette
 import codex_bridge.workflows.definition_api as definition_api
 import codex_bridge.workflows.definition_layouts as layout_module
 from codex_bridge.workflows.definition_api import create_workflow_definition_routes
-from codex_bridge.workflows.definition_layouts import WorkflowDefinitionLayoutStore
+from codex_bridge.workflows.definition_layouts import (
+    DefinitionLayoutRevision,
+    WorkflowDefinitionLayoutStore,
+)
 from codex_bridge.workflows.definitions import (
     DefinitionInvalid,
     DefinitionLayoutConflict,
     DefinitionNotFound,
     DefinitionRepositoryUnavailable,
+    DefinitionRevision,
     WorkflowDefinitionRepository,
 )
 from codex_bridge.workflows.execution_layout_pins import WorkflowExecutionLayoutPinStore
@@ -502,6 +508,142 @@ async def test_layout_http_is_authenticated_revision_pinned_and_separate_from_de
     assert current.canonical_sha256 == saved.canonical_sha256
     assert source_db.read_bytes() == definition_db_before
     assert (state_root / "definition_layouts.sqlite").is_file()
+
+
+@pytest.mark.asyncio
+async def test_external_layout_put_rejects_historical_revision_including_noop(
+    tmp_path: Path,
+) -> None:
+    repository = WorkflowDefinitionRepository(tmp_path / "workflow-state")
+    saved = _create_definition(repository, "historical-layout-write")
+    updated = repository.update(
+        definition_id=saved.definition_id,
+        expected_revision=1,
+        mutation_request_id="historical-layout-write-r2",
+        source_yaml=saved.source_yaml.replace(
+            "name: historical-layout-write", "name: historical-layout-next"
+        ),
+        max_live_codex_jobs=1,
+    )
+    assert updated.revision == 2
+    base = f"/ui-api/control/workflow-definitions/{saved.definition_id}/revisions"
+    empty_layout = {"schema_version": 1, "scopes": {}}
+    current_layout = {
+        "schema_version": 1,
+        "scopes": {"/do": {"/do/0/calculate": {"x": 20, "y": -40}}},
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_routes(repository)), base_url="http://localhost"
+    ) as client:
+        historical_layout = await client.get(base + "/1/layout", headers=_auth())
+        stale_noop = await client.put(
+            base + "/1/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 0, "layout": empty_layout},
+        )
+        stale_write = await client.put(
+            base + "/1/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 0, "layout": current_layout},
+        )
+        latest_write = await client.put(
+            base + "/2/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 0, "layout": current_layout},
+        )
+
+    assert historical_layout.status_code == 200
+    assert historical_layout.json()["layout_revision"] == 0
+    assert stale_noop.status_code == 409
+    assert stale_noop.json() == {"error": "definition_revision_not_latest"}
+    assert stale_write.status_code == 409
+    assert stale_write.json() == {"error": "definition_revision_not_latest"}
+    assert latest_write.status_code == 200 and latest_write.json()["layout_revision"] == 1
+
+
+@pytest.mark.asyncio
+async def test_layout_put_serializes_with_definition_revision_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = WorkflowDefinitionRepository(tmp_path / "workflow-state")
+    saved = _create_definition(repository, "layout-publication-race")
+    original_save = WorkflowDefinitionLayoutStore.save
+    layout_save_entered = Event()
+    release_layout_save = Event()
+    update_started = Event()
+    update_completed = Event()
+
+    def blocked_layout_save(
+        store: WorkflowDefinitionLayoutStore,
+        definition_id: str,
+        definition_revision: int,
+        *,
+        expected_layout_revision: int,
+        layout: object,
+        valid_nodes_by_scope: Mapping[str, Collection[str]],
+    ) -> DefinitionLayoutRevision:
+        layout_save_entered.set()
+        assert release_layout_save.wait(timeout=5)
+        return original_save(
+            store,
+            definition_id,
+            definition_revision,
+            expected_layout_revision=expected_layout_revision,
+            layout=layout,
+            valid_nodes_by_scope=valid_nodes_by_scope,
+        )
+
+    monkeypatch.setattr(WorkflowDefinitionLayoutStore, "save", blocked_layout_save)
+
+    def publish_revision() -> DefinitionRevision:
+        update_started.set()
+        try:
+            return repository.update(
+                definition_id=saved.definition_id,
+                expected_revision=1,
+                mutation_request_id="layout-publication-race-r2",
+                source_yaml=saved.source_yaml.replace(
+                    "name: layout-publication-race", "name: layout-publication-next"
+                ),
+                max_live_codex_jobs=1,
+            )
+        finally:
+            update_completed.set()
+
+    base = f"/ui-api/control/workflow-definitions/{saved.definition_id}/revisions/1/layout"
+    current_layout = {
+        "schema_version": 1,
+        "scopes": {"/do": {"/do/0/calculate": {"x": 20, "y": -40}}},
+    }
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=_routes(repository)), base_url="http://localhost"
+        ) as client:
+            put_task = asyncio.create_task(
+                client.put(
+                    base,
+                    headers=_auth(),
+                    json={"expected_layout_revision": 0, "layout": current_layout},
+                )
+            )
+            assert await asyncio.to_thread(layout_save_entered.wait, 2)
+            update_future = executor.submit(publish_revision)
+            assert await asyncio.to_thread(update_started.wait, 2)
+            assert not await asyncio.to_thread(update_completed.wait, 0.1)
+            release_layout_save.set()
+            put_response = await put_task
+            updated = await asyncio.to_thread(update_future.result, 2)
+
+    assert put_response.status_code == 200
+    assert updated.revision == 2
+    old_layout = WorkflowDefinitionLayoutStore(tmp_path / "workflow-state").get(
+        saved.definition_id,
+        1,
+        valid_nodes_by_scope={"/do": {"/do/0/calculate"}},
+        layout_revision=1,
+    )
+    assert old_layout.layout_revision == 1
 
 
 @pytest.mark.asyncio
@@ -1051,9 +1193,24 @@ async def test_layout_routes_work_with_strict_v2_definition_repository(tmp_path:
                 },
             },
         )
+        updated = repository.update(
+            definition_id=saved.definition_id,
+            expected_revision=1,
+            mutation_request_id="layout-v2-update",
+            source_yaml=saved.source_yaml.replace("name: layout-v2", "name: layout-v2-next"),
+            max_live_codex_jobs=1,
+        )
+        stale = await client.put(
+            base + "/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 1, "layout": result.json()["layout"]},
+        )
 
     assert empty.status_code == 200 and empty.json()["layout_revision"] == 0
     assert result.status_code == 200 and result.json()["layout_revision"] == 1
+    assert updated.revision == 2
+    assert stale.status_code == 409
+    assert stale.json() == {"error": "definition_revision_not_latest"}
 
 
 @pytest.mark.asyncio
