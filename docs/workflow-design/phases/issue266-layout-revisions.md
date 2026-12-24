@@ -10,7 +10,7 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | --- | --- | --- |
 | L1 | 独立SQLite snapshot store、座標とshapeのv1 payload、CAS、履歴・exact read REST API | 実装済み |
 | L2 | 座標とshapeの保存・復元・reset | L2-A read/apply、L2-B save/discard/resetに加え、scope/loop endpointと表示scope別配置を実装。PR #351反映後のBridge/Console再起動を経た実機受入はユーザー報告でOK |
-| L3 | 実行グラフとのlayout共有 | L3-A実機受入はユーザー報告5/5 PASS（Codex再観測なし）、L3-B実装・検証済み |
+| L3 | 実行グラフとのlayout共有 | L3-Aはユーザー報告5/5 PASS（Codex再観測なし）。L3-Bは自動テスト済み、Sample-While r2の限定した実機確認はユーザー報告PASS。D6独立pinと旧履歴の追加実機確認は未確認 |
 | L4 | definition revision作成時の明確なnode対応だけを引き継ぐ処理。過去layoutは維持し、未対応nodeは自動配置へ委ねる | 後続 |
 | L5 | Workflow単位の`flow_direction`。座標とは独立し、座標移動では変更しない | 後続 |
 | L6 | node-local custom portsとedge endpoint override | 後続 |
@@ -54,6 +54,28 @@ L2のendpoint拡張では、scope entry/exitとloop start/endを通常nodeと同
 - 既存L3-A loop graph/overlayを維持する。実行台帳、YAML、definition revision/hash/ETag/binding、既存definition DB、DBOS schema、definition REST契約は変更しない。L4以降は追加しない。
 
 L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の場合はその値をpinし、後日保存されたrevisionへ進めない。layout storeの読取失敗はpin DBに`unavailable`として保存し、Consoleにも開始時取得不能と表示する。pin DB自体の作成・書込みに失敗した場合は実行を続けるため、unavailable rowを永続化できない。pin DBが欠落中、または書込み失敗後も読取可能で該当rowがない場合、後のreadでは旧runのpin欠落と区別できず、latest layoutを表示することがある。この場合は「保存済みrevisionなし・最新表示は実行当時とは限らない」とConsoleに表示する。既存pin DBを読み取れない場合は明示unavailableを表示する。いずれもpin永続化の保証にはならず、自動retryや履歴backfillは行わない。
+
+## L3-B 実機受入closeout (2026-12-24)
+
+### ユーザー報告による実機確認
+
+- 対象はSample-While r2。Run Aのworkflow `af32263d-4843-4c53-8302-e548165889b7` とRun Bのworkflow `5832bb1e-c8d2-48d0-8930-feb2779284a3` は、ユーザー報告でどちらも正常終了。
+- ユーザー報告では、配置変更を保存でき、定義revision r2が維持され、Run A/Bを切り替えた際にそれぞれの配置が保持された。ユーザー所感は「大丈夫っぽい」。
+- この受入範囲は上記Sample-While r2のroot execution切替に対するユーザー報告PASSであり、Codexによる画面・実行の再観測は行っていない。
+
+### 関連PRと自動テストの位置付け
+
+- [PR #354](https://github.com/weito-crowry/CodexBridge/pull/354)（merge `8df72f65a15262cd64dde9e747a63c659aca5332`）で、root/D6 child executionのLayout Revision pinとsnapshotへのpin情報伝搬を実装した。pin情報添付後もV2 task response size budgetを満たす修正を含む。pin DB自体へ書き込めず新規runのpin rowが残らない場合、旧runのpin未記録と区別できない既知制約は上記仕様のとおり。
+- [PR #355](https://github.com/weito-crowry/CodexBridge/pull/355)（merge `380859d24c67bfbd4b4695487369b0d667c50236`）で、Consoleの要求種別別statusと保存済みrevision実行ボタンの無効理由を表示した。
+- [PR #356](https://github.com/weito-crowry/CodexBridge/pull/356)（merge `7369e3e162ee8e0efe36fd75bc703af256d14b85`）では、canonical hash prefix `9912316dcef4`のSample-While r2保存payloadをread-only GETで調べた。`source_yaml`はCRLF 1箇所とLF 54箇所の混在で、Qt editorはCRLFをLFへ正規化する。draftとcontrolsの差はYAML改行だけで、`max_live_codex_jobs=1`、contract有無、contract JSONは一致していた。sessionのdirty判定には改行正規化があった一方、saved-run可否判定はcontrolsとdraftを生比較していたため、未編集の定義を「未適用の変更あり」と判定していた。比較を共通の改行対応判定へ揃えた。
+- PR #356のV2 GUI回帰では、mixed-newlineのSample-While形payloadでdefinition load、layout応答、validation後に保存済みrevision実行が有効になること、実編集後は無効のままでrevisionが変わらないことを確認した。PR #354〜#356の自動テストは実機報告と別の証拠であり、今回の文書のみのcloseoutではテストを再実行していない。
+
+### 未確認範囲
+
+- D6 child executionごとの独立pinと配置切替は実機未確認。
+- pin未記録の旧履歴がlatest layoutへfallbackする表示、および実行当時の配置ではない旨の追加実機確認は未確認。
+- L4には未着手。
+- したがって、上記ユーザー報告を全L3-Bケースの実機受入完了とは扱わない。
 
 ## L1 HTTP契約
 
