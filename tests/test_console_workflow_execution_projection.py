@@ -967,8 +967,8 @@ def test_execution_widget_applies_layout_only_to_exact_root_or_selected_child_gr
 
     assert widget.set_execution_layout(root_identity, 7, root_layout)
     assert widget.graph_widget.graph_status_label.text() == tr(
-        "This older execution has no saved layout revision; the latest layout may be shown, "
-        "not the historical layout."
+        "No saved layout revision is available for this execution; the latest layout may be "
+        "shown, not the historical layout."
     )
     root_node = widget.graph_widget.node_items["/do/0/work"]
     assert root_node.pos().x() == -210.0 and root_node.pos().y() == 330.0

@@ -276,6 +276,7 @@ def project_workflow_tasks(
                 diagnostics=diagnostics,
             )
             projected = _attach_execution_layout_pins(projected, state_root)
+            _refit_d6_task_response(projected)
             return _attach_snapshot_version(projected, snapshot, None, ())
         static_projection = _project_strict_static_tasks(
             base,
@@ -310,6 +311,7 @@ def project_workflow_tasks(
                 diagnostics=diagnostics,
             )
             projected = _attach_execution_layout_pins(projected, state_root)
+            _refit_d6_task_response(projected)
             return _attach_snapshot_version(projected, snapshot, None, ())
         return static_projection
 
@@ -2345,3 +2347,30 @@ def _attach_execution_layout_pins(projected: dict[str, Any], state_root: Path) -
             value["layout_revision"] = pin.layout_revision
         scope["layout_pin"] = value
     return projected
+
+
+def _refit_d6_task_response(projected: dict[str, Any]) -> None:
+    from .d6_execution_projection import _fit_tasks
+
+    counts = projected.get("record_counts")
+    totals: dict[str, int] = {}
+    for name in (
+        "execution_scopes",
+        "attempts",
+        "node_executions",
+        "agent_invocations",
+        "checkpoint_operations",
+        "nodes",
+        "edges",
+    ):
+        counter = counts.get(name) if isinstance(counts, Mapping) else None
+        total = counter.get("total") if isinstance(counter, Mapping) else None
+        values = projected.get(name)
+        totals[name] = (
+            total
+            if type(total) is int and total >= 0
+            else len(values)
+            if isinstance(values, list)
+            else 0
+        )
+    _fit_tasks(projected, totals)

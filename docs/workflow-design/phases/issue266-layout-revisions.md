@@ -49,11 +49,11 @@ L2のendpoint拡張では、scope entry/exitとloop start/endを通常nodeと同
 
 - rootおよび各D6 child executionは、開始時に正確なpinned definition ID/revisionに対応する最新Layout Revisionを一度読み取る。`pin_latest`は既存rowがあれば返し、再開・再試行・reconciliation・再起動で再取得しない。childは親pinを使わずchild execution identityでpinする。
 - `workflow_execution_layout_pins.sqlite`は表示専用DBで、`user_version=1`、execution/workflow/definition identity、`pin_state`、layout revision、作成時刻を保持する。`pinned`のrevision 0は明示値。read failureは`unavailable`として保存し、業務実行を止めない。過去executionへのbackfillはしない。
-- V2 execution snapshotは各root/child scopeにoptionalな`layout_pin`を返す。`pinned`は既存exact `GET /layouts/{layout_revision}`を使用し、revision 0は空snapshotを読む。fieldのない旧runのみlatest `GET /layout`へfallbackし、当時の配置ではない旨を表示する。明示unavailableやexact GET失敗でlatestへfallbackしない。
+- V2 execution snapshotは各root/child scopeにoptionalな`layout_pin`を返す。`pinned`は既存exact `GET /layouts/{layout_revision}`を使用し、revision 0は空snapshotを読む。pin fieldのないexecutionはlatest `GET /layout`へfallbackし、当時の配置ではない旨を表示する。通常これは旧runだが、pin DBへの書込み自体ができずrowが残らない新規runも区別できない。明示unavailableやexact GET失敗でlatestへfallbackしない。
 - request/cache identityにはdefinition ID/revision、pinned revisionまたはlegacy-latest/unavailable state、選択execution identityを含める。遅延responseを捨て、同一definition revisionの別run/childが異なるpinを持てるよう分離する。
 - 既存L3-A loop graph/overlayを維持する。実行台帳、YAML、definition revision/hash/ETag/binding、既存definition DB、DBOS schema、definition REST契約は変更しない。L4以降は追加しない。
 
-L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の場合はその値をpinし、後日保存されたrevisionへ進めない。layout storeの読取失敗は`unavailable`として扱う。旧runのpin欠落はfallback表示に限り、永続記録へ書き戻さない。
+L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の場合はその値をpinし、後日保存されたrevisionへ進めない。layout storeの読取失敗はpin DBに`unavailable`として保存し、Consoleにも開始時取得不能と表示する。pin DB自体の作成・書込みに失敗した場合は実行を続けるため、unavailable rowを永続化できない。pin DBが欠落中、または書込み失敗後も読取可能で該当rowがない場合、後のreadでは旧runのpin欠落と区別できず、latest layoutを表示することがある。この場合は「保存済みrevisionなし・最新表示は実行当時とは限らない」とConsoleに表示する。既存pin DBを読み取れない場合は明示unavailableを表示する。いずれもpin永続化の保証にはならず、自動retryや履歴backfillは行わない。
 
 ## L1 HTTP契約
 

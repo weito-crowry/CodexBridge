@@ -1716,6 +1716,6 @@ def _layout_request_identity(
 
 def _legacy_layout_pin_status() -> str:
     return tr(
-        "This older execution has no saved layout revision; the latest layout may be shown, "
-        "not the historical layout."
+        "No saved layout revision is available for this execution; the latest layout may be "
+        "shown, not the historical layout."
     )

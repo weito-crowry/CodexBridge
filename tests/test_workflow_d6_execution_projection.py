@@ -9,6 +9,8 @@ import pytest
 from codex_bridge.workflows import d6_execution_projection
 from codex_bridge.workflows.d6_execution_evidence import (
     D6AgentInvocationEvidenceV1,
+    D6ChildExecutionEvidenceV1,
+    D6ChildParentLinkV1,
     D6ExecutionEvidenceV1,
     D6ExecutionIdentityV1,
     D6NodeExecutionIdentityV1,
@@ -24,12 +26,16 @@ from codex_bridge.workflows.d6_execution_projection import (
     project_d6_tasks_v2,
 )
 from codex_bridge.workflows.definition_layouts import WorkflowDefinitionLayoutStore
-from codex_bridge.workflows.execution_layout_pins import WorkflowExecutionLayoutPinStore
+from codex_bridge.workflows.execution_layout_pins import (
+    ExecutionLayoutPin,
+    WorkflowExecutionLayoutPinStore,
+)
 from codex_bridge.workflows.monitoring import build_workflow_status
 from codex_bridge.workflows.service import WorkflowSnapshot
 from codex_bridge.workflows.task_projection import (
     _attach_execution_layout_pins,
     _attach_snapshot_version,
+    _refit_d6_task_response,
 )
 
 
@@ -485,6 +491,113 @@ def test_d6_tasks_v2_fits_payload_and_keeps_graph_edges_dangling_free() -> None:
         edge["target"] in node_ids or edge["target"].startswith("@scope:")
         for edge in result["edges"]
     )
+
+
+def test_layout_pin_enrichment_refits_near_limit_v2_wire_snapshot(tmp_path, monkeypatch) -> None:
+    children = tuple(
+        D6ChildExecutionEvidenceV1(
+            identity=D6ExecutionIdentityV1(
+                root_run_id="run-root",
+                workflow_id=f"workflow-child-{index:03d}",
+                execution_id=f"child-run-{index:03d}",
+                definition_id=f"definition-child-{index:03d}",
+                definition_revision=3,
+            ),
+            parent=D6ChildParentLinkV1(
+                parent_execution_id="run-root",
+                parent_workflow_id="workflow-root",
+                parent_definition_id="definition-root",
+                parent_definition_revision=3,
+                node_pointer=f"/do/{index}/child-call",
+                iteration_vector=(index,),
+                invocation_sha256=f"{index:064x}",
+            ),
+            state="prepared",
+            created_at=f"2026-12-20T00:{index // 60:02d}:{index % 60:02d}+00:00",
+            receipt_created_at=None,
+        )
+        for index in range(255)
+    )
+    evidence = replace(_evidence(), children=children)
+    schema1 = {
+        "schema_version": 1,
+        "workflow_id": "workflow-root",
+        "run_id": "run-root",
+        "workflow_status": "running",
+        "coverage": "partial",
+        "coverage_reason": "workflow_not_confirmed",
+        "nodes": [
+            {
+                "node_id": f"/do/{index}/" + ("x" * 700),
+                "operation": "set",
+                "state": "unknown",
+                "completion_observed": False,
+                "executions": [],
+            }
+            for index in range(256)
+        ],
+        "edges": [],
+        "counts": {"nodes": 256, "edges": 0, "executions": 0},
+        "truncated": False,
+        "latest_event_id": 0,
+    }
+    manifest = SimpleNamespace(
+        run_id="run-root",
+        workflow_id="workflow-root",
+        definition_id="definition-root",
+        definition_revision=3,
+    )
+
+    def pin_for_execution(
+        _store: WorkflowExecutionLayoutPinStore,
+        *,
+        execution_id: str,
+        workflow_id: str,
+        definition_id: str,
+        definition_revision: int,
+    ) -> ExecutionLayoutPin:
+        return ExecutionLayoutPin(
+            execution_id,
+            workflow_id,
+            definition_id,
+            definition_revision,
+            "pinned",
+            7,
+        )
+
+    monkeypatch.setattr(WorkflowExecutionLayoutPinStore, "get", pin_for_execution)
+    projection = project_d6_tasks_v2(schema1, manifest=manifest, evidence=evidence)
+    before_pins = json.dumps(projection, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert MAX_TASK_RESPONSE_BYTES - 4_096 < len(before_pins) <= MAX_TASK_RESPONSE_BYTES
+
+    _attach_execution_layout_pins(projection, tmp_path)
+    enriched_size = len(
+        json.dumps(projection, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    assert enriched_size > MAX_TASK_RESPONSE_BYTES
+    _refit_d6_task_response(projection)
+    _attach_snapshot_version(
+        projection,
+        SimpleNamespace(status="running", worker_state="running"),
+        None,
+        (),
+    )
+    wire = json.dumps(projection, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    scopes = projection["execution_scopes"]
+    record_counts = projection["record_counts"]
+
+    assert len(wire) <= MAX_TASK_RESPONSE_BYTES
+    assert projection["truncated"] is True
+    assert projection["coverage"] == "partial"
+    assert projection["execution_coverage"] == "partial"
+    assert projection["snapshot_version"].startswith("sha256:")
+    assert record_counts["execution_scopes"] == {
+        "total": 256,
+        "returned": len(scopes),
+        "truncated": len(scopes) < 256,
+    }
+    assert scopes[0]["layout_pin"] == {"state": "pinned", "layout_revision": 7}
+    assert any(scope.get("layout_pin") == scopes[0]["layout_pin"] for scope in scopes[1:])
 
 
 def test_d6_tasks_v2_budgets_japanese_diagnostics_with_schema2_counts() -> None:

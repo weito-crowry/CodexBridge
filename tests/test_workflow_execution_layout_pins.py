@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from codex_bridge.workflows.definition_layouts import WorkflowDefinitionLayoutStore
+from codex_bridge.workflows.definitions import DefinitionRepositoryUnavailable
 from codex_bridge.workflows.execution_layout_pins import (
     ExecutionLayoutPin,
     WorkflowExecutionLayoutPinStore,
@@ -109,3 +112,29 @@ def test_read_of_missing_pin_store_does_not_create_it(tmp_path: Path) -> None:
     )
     assert result is None
     assert not state_root.exists()
+
+
+def test_pin_store_write_failure_leaves_no_row_for_projection_to_identify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root = tmp_path / "unwritable-state"
+    pins = WorkflowExecutionLayoutPinStore(state_root)
+
+    def fail_path(*, create: bool) -> Path | None:
+        assert create is True
+        raise DefinitionRepositoryUnavailable("pin storage is unavailable")
+
+    monkeypatch.setattr(pins, "_database_path", fail_path)
+    with pytest.raises(DefinitionRepositoryUnavailable):
+        _pin(pins, "run-without-persisted-pin")
+
+    monkeypatch.undo()
+    assert (
+        pins.get(
+            execution_id="run-without-persisted-pin",
+            workflow_id="workflow-run-without-persisted-pin",
+            definition_id=_DEFINITION_ID,
+            definition_revision=1,
+        )
+        is None
+    )

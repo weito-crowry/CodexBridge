@@ -1585,7 +1585,7 @@
   "Pinned layout revision could not be loaded; automatic layout is shown.": "固定されたレイアウトrevisionを読み込めなかったため、自動配置を表示しています。",
   "The latest layout could not be loaded for this older execution; automatic layout is shown.": "この旧実行の最新レイアウトを読み込めなかったため、自動配置を表示しています。",
   "Layout revision was unavailable when this execution started; automatic layout is shown.": "実行開始時にレイアウトrevisionを取得できなかったため、自動配置を表示しています。",
-  "This older execution has no saved layout revision; the latest layout may be shown, not the historical layout.": "この旧実行にはレイアウトrevisionが記録されていません。実行当時の配置ではなく、最新レイアウトが表示される場合があります。",
+  "No saved layout revision is available for this execution; the latest layout may be shown, not the historical layout.": "この実行には保存済みレイアウトrevisionがありません。実行当時の配置ではなく、最新レイアウトが表示される場合があります。",
   "Saved layout could not be saved; preview is unchanged": "レイアウトを保存できませんでした。プレビューは維持しています",
   "Saved layout could not be refreshed for this definition revision": "この定義revisionの保存済みレイアウトを再取得できません",
   "Load the saved layout baseline before saving layout changes": "レイアウト変更を保存する前に保存済みレイアウトを読み込んでください",
