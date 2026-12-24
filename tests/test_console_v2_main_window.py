@@ -4272,6 +4272,140 @@ def test_v2_definition_filter_and_load_more_keep_selection_local(v2_shell_factor
     assert header_refresh[3] == {"cursor": None, "limit": 50}
 
 
+def test_v2_run_history_tracks_selected_definition_revision_and_ignores_late_filter_response(
+    v2_shell_factory,
+) -> None:
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    calls, aborted = _instrument_v2_workflow_client(client)
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    definition_id = "00000000-0000-4000-8000-000000000301"
+    run_ids = ("run-history-r2-a", "run-history-r2-b", "run-history-r2-c")
+
+    _load_v2_saved_revision(
+        window,
+        client,
+        definition_id=definition_id,
+        latest_revision=3,
+        selected_revision=2,
+    )
+
+    history = window._shell.workflow_page
+    controller = window._workflow_management_controller
+    editor = window._workflow_feature.definition_editor
+    revision_3_list = next(
+        call
+        for call in calls
+        if call["kind"] == "list"
+        and call.get("definition_id") == definition_id
+        and call.get("revision") == 3
+    )
+    revision_2_lists = [
+        call
+        for call in calls
+        if call["kind"] == "list"
+        and call.get("definition_id") == definition_id
+        and call.get("revision") == 2
+    ]
+    assert len(revision_2_lists) == 1
+    revision_2_list = revision_2_lists[0]
+    assert revision_3_list["key"] in aborted
+    assert controller._history_revision == 2
+
+    late_revision_3_rows = {
+        "workflows": [
+            {
+                "workflow_id": workflow_id,
+                "run_id": run_id,
+                "status": "succeeded",
+                "created_at": "2026-12-24T03:00:00Z",
+                "updated_at": "2026-12-24T03:01:00Z",
+            }
+            for workflow_id, run_id in zip(run_ids, run_ids, strict=True)
+        ],
+        "limit": 50,
+        "truncated": False,
+    }
+    _succeed_v2_workflow_call(client, revision_3_list, late_revision_3_rows)
+    assert history.workflow_list.topLevelItemCount() == 0
+
+    _succeed_v2_workflow_call(
+        client,
+        revision_2_list,
+        {
+            "workflows": [
+                {
+                    "workflow_id": workflow_id,
+                    "run_id": run_id,
+                    "status": "succeeded",
+                    "created_at": "2026-12-24T03:00:00Z",
+                    "updated_at": "2026-12-24T03:01:00Z",
+                }
+                for workflow_id, run_id in zip(run_ids, run_ids, strict=True)
+            ],
+            "limit": 50,
+            "truncated": False,
+        },
+    )
+    displayed = {
+        history.workflow_list.topLevelItem(index).data(0, Qt.ItemDataRole.UserRole)
+        for index in range(history.workflow_list.topLevelItemCount())
+    }
+    assert displayed == set(run_ids)
+
+    for requested_revision, expected_rows in ((3, ()), (2, run_ids)):
+        editor.revision_spin.setFocus()
+        QTest.keyClick(
+            editor.revision_spin,
+            Qt.Key.Key_Up if requested_revision == 3 else Qt.Key.Key_Down,
+        )
+        assert editor.revision_spin.value() == requested_revision
+        detail_call = client.workflow_definition_calls[-1]
+        assert detail_call[0] == "detail"
+        assert detail_call[3] == (definition_id, requested_revision)
+        filtered_call = next(
+            call
+            for call in reversed(calls)
+            if call["kind"] == "list"
+            and call.get("definition_id") == definition_id
+            and call.get("revision") == requested_revision
+        )
+        assert controller._history_revision == requested_revision
+        client.workflow_succeeded.emit(
+            detail_call[1],
+            200,
+            _v2_definition_detail(definition_id, revision=requested_revision),
+        )
+        _succeed_v2_definition_layout(client, definition_id, requested_revision)
+        _succeed_v2_workflow_call(
+            client,
+            filtered_call,
+            {
+                "workflows": [
+                    {
+                        "workflow_id": workflow_id,
+                        "run_id": run_id,
+                        "status": "succeeded",
+                        "created_at": "2026-12-24T03:00:00Z",
+                        "updated_at": "2026-12-24T03:01:00Z",
+                    }
+                    for workflow_id, run_id in zip(
+                        expected_rows,
+                        expected_rows,
+                        strict=True,
+                    )
+                ],
+                "limit": 50,
+                "truncated": False,
+            },
+        )
+        displayed = {
+            history.workflow_list.topLevelItem(index).data(0, Qt.ItemDataRole.UserRole)
+            for index in range(history.workflow_list.topLevelItemCount())
+        }
+        assert displayed == set(expected_rows)
+
+
 def test_v2_hidden_definition_save_ack_resumes_fixed_revision_sync(v2_shell_factory) -> None:
     window, client, runtime, _probe, _settings = v2_shell_factory()
     window.show()
