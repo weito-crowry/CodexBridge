@@ -605,10 +605,16 @@ class WorkflowV2Feature(QObject):
             unassigned=True,
         )
 
-    def _on_definition_revision_changed(self, _revision: int) -> None:
-        if self.definition_session.current_definition_id is None:
+    def _on_definition_revision_changed(self, revision: int) -> None:
+        definition_id = self.definition_session.current_definition_id
+        if definition_id is None:
             return
-        self._set_selected_revision_history_filter()
+        if self.definition_editor.revision_spin.value() != revision:
+            return
+        self.controller.set_workflow_history_filter(
+            definition_id,
+            revision if revision > 0 else None,
+        )
 
     def _set_selected_revision_history_filter(self) -> None:
         definition_id = self.definition_session.current_definition_id
