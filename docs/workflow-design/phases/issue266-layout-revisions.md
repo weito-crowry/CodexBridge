@@ -91,7 +91,9 @@ L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の�
 - ユーザー報告で、Sample-While r2から`max_iterations`を変更してr3を作成したときのlayout継承、およびr3の配置変更がr2へ波及しないことを確認した。これは実機の画面確認報告であり、Codexが再観測した結果ではない。
 - PR #359反映後、ユーザーはr2選択時に過去Run 3件、未実行r3選択時にRunなしを確認した。新規r2/r3実行グラフでそれぞれのlayoutが反映されることもユーザー報告で確認した。旧Run A/Bの再表示はこの受入では未確認。
 - definition revision内でpropertyまたはYAMLを適用してgraphを再投影する際、保存baselineからsemantic identityが一意に一致するnode、表示scope、endpointの座標とshapeをdraft表示へ引き継ぐ。layout draftのpreviewは保存baselineと分離し、draft definitionへのlayout PUTは行わない。追加、削除、rename、operation/loop mode変更、曖昧対応は自動配置または除外とする。definition保存後は新revisionから取得したlayout baselineを正本として使う。
-- このdraft再投影の維持は本follow-up PRで対応する。definition ID/revisionが変わる切替、discard、明示reset、遅延response guard、dirty判定、旧execution pinの契約は維持する。
+- PR #360のdraft layout semantic mappingに加え、本follow-upでは同じ非None definition ID/revision間の有効なgraph再投影で、scene transform、scroll位置、user-adjusted状態、scope、loop展開、単一/複数nodeまたは仮想端点選択、property pathを一意なsemantic matchに限って維持する。rename、削除、operation/loop mode変更、曖昧対応の選択は解除し、対応scopeが消えた場合はroot scopeへ戻す。edge選択は安全なsemantic mappingがないため再投影時に解除する。
+- YAML refreshでは`set_source()`の通常fit経路へ進まずviewを保つ。property applyの後処理は旧pointerを再選択しないため、再配置後の別nodeへ誤選択が移らず、property pathも新graphに一意に存在する場合だけ戻す。明示的な構造編集が返す新規/対象node選択は引き続き適用し、別definition/revision、invalid YAML、明示fit/resetでは既存fallbackを維持する。
+- layout baselineとdraft previewは分離したままで、再投影からlayout PUTは行わない。property apply、YAML順序変更、子scope/expanded loop、複数選択、semantic不一致、revision切替、fit状態、および既存layout previewをQt自動テストで確認する。実機目視はこのPRでは未実施とし、merge後のユーザー受入で確認する。
 
 ### 承認済み追加要件: 最新Definition Revisionのみ編集可能
 
