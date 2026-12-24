@@ -53,7 +53,7 @@ class DefinitionDraftValue:
     contract_json: str = ""
 
 
-def _draft_values_equal_for_dirty(
+def definition_draft_values_equal(
     draft: DefinitionDraftValue, baseline: DefinitionDraftValue
 ) -> bool:
     return (
@@ -96,7 +96,7 @@ class DefinitionEditingSnapshot:
             self.graph_fragment_pending
             or (
                 self.baseline is not None
-                and not _draft_values_equal_for_dirty(self.draft, self.baseline)
+                and not definition_draft_values_equal(self.draft, self.baseline)
             )
         )
 

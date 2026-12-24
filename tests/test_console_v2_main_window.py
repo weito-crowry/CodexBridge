@@ -4069,6 +4069,111 @@ def test_v2_definitions_load_in_navigation_and_new_action_creates_only_a_local_d
     assert not client.control_json_posts
 
 
+def test_v2_sample_while_mixed_newlines_stays_clean_after_layout_and_validation(
+    v2_shell_factory,
+) -> None:
+    from codex_bridge.console.i18n import tr
+
+    window, client, runtime, _probe, _settings = v2_shell_factory()
+    definition_id = "00000000-0000-4000-8000-000000000211"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: Sample-While, version: 1.0.0}\r\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n"
+        "  - initialize-iteration: {set: {value: 0}}\n"
+        "  - while-loop:\n"
+        "      metadata:\n"
+        "        codexbridge-loop:\n"
+        "          version: 1\n"
+        "          mode: while\n"
+        '          condition: "${ $cbvars.workflow.iteration < 3 }"\n'
+        "          max_iterations: 3\n"
+        "      do:\n"
+        "        - increment-iteration: {set: {value: 1}}\n"
+        "  - result: {set: {value: 1}}\n"
+    )
+
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+    list_call = client.workflow_definition_calls[-1]
+    assert list_call[0] == "list"
+    client.workflow_succeeded.emit(
+        list_call[1],
+        200,
+        {
+            "definitions": [_v2_definition_summary(definition_id, "Sample-While", revision=2)],
+            "next_cursor": None,
+        },
+    )
+    detail_call = client.workflow_definition_calls[-1]
+    assert detail_call[0] == "detail"
+    detail = _v2_definition_detail(definition_id, revision=2, source=source)
+    detail.update(
+        {
+            "document_name": "Sample-While",
+            "max_live_codex_jobs": 1,
+            "contract": {
+                "contract_version": 1,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer"}},
+                },
+                "output_schema": {"type": "object"},
+                "variables": {},
+            },
+        }
+    )
+    client.workflow_succeeded.emit(detail_call[1], 200, detail)
+    _succeed_v2_definition_layout(client, definition_id, 2)
+
+    editor = window._workflow_feature.definition_editor
+    assert editor.layout_baseline_loaded
+    snapshot = editor.session.snapshot()
+    controls = editor._draft_value_from_controls()
+    assert snapshot.selected_revision == 2
+    assert snapshot.draft.source_yaml == source
+    assert controls.source_yaml == source.replace("\r\n", "\n")
+    assert controls.max_live_codex_jobs == snapshot.draft.max_live_codex_jobs == 1
+    assert controls.has_contract == snapshot.draft.has_contract is True
+    assert controls.contract_json == snapshot.draft.contract_json
+    assert not editor.is_dirty
+
+    assert editor.run_saved_revision_button.isEnabled()
+    editor.validate_button.click()
+    validation_call = client.workflow_definition_calls[-1]
+    assert validation_call[0] == "validate"
+    client.workflow_succeeded.emit(
+        validation_call[1],
+        200,
+        {
+            "valid": True,
+            "source_sha256": "a" * 64,
+            "canonical_sha256": "b" * 64,
+            "max_live_codex_jobs": 1,
+        },
+    )
+
+    assert editor.session.validation_status == "validated"
+    assert editor.session.selected_revision == 2
+    assert not editor.is_dirty
+    assert editor.run_saved_revision_button.isEnabled()
+    assert editor.run_saved_revision_button.toolTip() == ""
+    assert window._workflow_feature.definition_adapter.controller._saved_run_session is None
+    assert not any(call[0] == "saved_start" for call in client.workflow_definition_calls)
+
+    editor.yaml_editor.setPlainText(
+        editor.yaml_editor.toPlainText().replace("value: 1", "value: 2", 1)
+    )
+    assert editor.session.is_dirty
+    assert editor.session.selected_revision == 2
+    assert not editor.run_saved_revision_button.isEnabled()
+    assert editor.run_saved_revision_button.toolTip() == tr(
+        "Save or discard draft changes before running the saved revision"
+    )
+    assert not any(call[0] == "saved_start" for call in client.workflow_definition_calls)
+
+
 def test_v2_definition_filter_and_load_more_keep_selection_local(v2_shell_factory) -> None:
     window, client, runtime, _probe, _settings = v2_shell_factory()
     window.show()
