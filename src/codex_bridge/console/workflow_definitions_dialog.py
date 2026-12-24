@@ -50,6 +50,7 @@ from .workflow_definition_session import (
     DefinitionDraftValue,
     DefinitionEditingSession,
     SavedWorkflowRevision,
+    definition_draft_values_equal,
 )
 from .workflow_definition_v2_presentation import WorkflowDefinitionV2Presentation
 
@@ -950,7 +951,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
         snapshot = self._session.snapshot()
         if snapshot.saved_run_unavailable_reason is not None:
             return self._saved_run_reason_message(snapshot.saved_run_unavailable_reason)
-        if self._draft_value_from_controls() != snapshot.draft:
+        if not definition_draft_values_equal(self._draft_value_from_controls(), snapshot.draft):
             return tr("The definition editor has unapplied changes")
         if self.graph_widget.has_unapplied_property_fragment:
             return tr("Apply or discard pending graph changes before running")
