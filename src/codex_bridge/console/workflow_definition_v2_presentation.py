@@ -133,6 +133,9 @@ class WorkflowDefinitionV2Presentation:
         self.definition_details_toggle_button.setAccessibleName(label)
 
     def set_graph_edit_controls_expanded(self, expanded: bool) -> None:
+        if expanded and self._editor._selected_revision_read_only:
+            self.graph_edit_toggle_button.setChecked(False)
+            expanded = False
         self._editor.graph_widget.set_edit_controls_expanded(expanded)
         self.graph_edit_toggle_button.setText(
             tr("Hide graph editing controls") if expanded else tr("Edit graph")
@@ -148,6 +151,11 @@ class WorkflowDefinitionV2Presentation:
 
     def update_summary(self) -> None:
         editor = self._editor
+        historical_revision = editor._selected_revision_read_only
+        if historical_revision:
+            self.graph_edit_toggle_button.setChecked(False)
+            self.set_graph_edit_controls_expanded(False)
+        self.graph_edit_toggle_button.setEnabled(not historical_revision)
         name = editor.metadata_labels["document_name"].text()
         if name == tr("Not available"):
             name = editor.definition_id_label.text()
