@@ -80,7 +80,7 @@ L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の�
 ## L4 definition revision layout carry-forward
 
 - REST、MCP、Consoleのdefinition更新が通る共通revision作成経路で、definition更新commit後にだけ前revisionの最新layoutを読み取る。初回作成、no-op、definition更新失敗では呼び出さない。layout処理の前に新revisionのlayoutを書かない。
-- 対応は旧新のprojected graphを使う。node identityは親からの論理scope owner task名・operationの連鎖に当該task名・operationを加えた組で、一意に対応する場合だけ引き継ぐ。pointer、配列index、順番はidentityに使わないため、並べ替え、parameter変更、display name変更は位置を保つ。task名変更、operation変更、scope移動、曖昧候補、追加・削除nodeは引き継がず自動配置に任せる。
+- 対応は旧新のprojected graphを使う。node identityは親からの論理scope owner task名・operation・正規loop-modeの連鎖に当該task名・operation・正規loop-modeを加えた組で、一意に対応する場合だけ引き継ぐ。正規loop-modeは`for`、`while`、`repeat-until`または非loopを区別する。pointer、配列index、順番はidentityに使わないため、並べ替え、parameter変更、display name変更は位置を保つ。task名変更、operation変更、loop-mode変更、scope移動、曖昧候補、追加・削除nodeは引き継がず自動配置に任せる。
 - 表示scopeもowner連鎖の一意一致で対応付ける。同じdescendant nodeが親のexpanded loop表示と直接child表示にある場合は別々のscope snapshot entryとして扱う。scope entry/exitとloop start/endは対応するscopeまたはloop ownerに従い、legacy loop owner pointerはsourceとtargetの両方に同じloop startが存在する場合に限り保持する。
 - コピーsnapshotはtarget graphのlayout API membershipとshape制約で検証し、対応しないscope/node/endpointや無効shapeは除く。コピー結果が空ならlayout revisionを作らない。空でない場合はtarget `layout_revision=0`をexpected値とするCASで新revision 1を作る。既存target layoutは上書きしない。旧layout snapshotとexecution layout pinは変更しない。
 - graph projection、source layout read、mapping、target CAS writeの失敗は診断warningを記録し、definition updateを成功のまま返す。そのdefinition revisionへの後続自動retryやbackfillは行わない。layout store schemaやdefinition revision/hash/ETag/API応答契約は変更しない。

@@ -13,6 +13,7 @@ def _graph(
     *,
     scopes: list[tuple[str, str | None, str | None]],
     nodes: list[tuple[str, str, str, str]],
+    node_attributes: dict[str, dict[str, object]] | None = None,
 ) -> dict[str, Any]:
     return {
         "scopes": [
@@ -29,6 +30,7 @@ def _graph(
                 "task_name": task_name,
                 "operation": operation,
                 "parent_scope": parent_scope,
+                "attributes": (node_attributes or {}).get(pointer, {}),
             }
             for pointer, task_name, operation, parent_scope in nodes
         ],
@@ -130,6 +132,12 @@ def test_layout_carry_forward_keeps_parent_and_direct_child_display_scopes_indep
             ("/do/0/while", "while-loop", "do", "/do"),
             ("/do/0/while/do/0/increment", "increment", "call", "/do/0/while/do"),
         ],
+        node_attributes={
+            "/do/0/while": {
+                "metadata": {"codexbridge-loop": {"mode": "while"}, "display_name": "Old loop"},
+                "do": [{"increment": {"set": {"count": 1}}}],
+            }
+        },
     )
     new_graph = _graph(
         scopes=[
@@ -140,6 +148,15 @@ def test_layout_carry_forward_keeps_parent_and_direct_child_display_scopes_indep
             ("/do/1/while", "while-loop", "do", "/do"),
             ("/do/1/while/do/0/increment", "increment", "call", "/do/1/while/do"),
         ],
+        node_attributes={
+            "/do/1/while": {
+                "metadata": {
+                    "codexbridge-loop": {"mode": "while"},
+                    "display_name": "Renamed display label",
+                },
+                "do": [{"increment": {"set": {"count": 2}}}],
+            }
+        },
     )
     previous_parent = {
         "/do/0/while",
@@ -368,6 +385,139 @@ def test_layout_carry_forward_does_not_follow_a_task_moved_to_another_scope() ->
     )
 
     assert carried == {"schema_version": 1, "scopes": {}}
+
+
+@pytest.mark.parametrize(
+    ("previous_mode", "new_mode"),
+    [(None, "while"), ("while", "repeat-until"), ("repeat-until", "while")],
+)
+def test_loop_mode_change_does_not_carry_loop_owner_descendant_or_endpoints(
+    previous_mode: str | None,
+    new_mode: str | None,
+) -> None:
+    previous_owner = "/do/0/loop"
+    new_owner = "/do/1/loop"
+    previous_child_scope = f"{previous_owner}/do"
+    new_child_scope = f"{new_owner}/do"
+    previous_child = f"{previous_child_scope}/0/increment"
+    new_child = f"{new_child_scope}/0/increment"
+    previous_graph = _graph(
+        scopes=[("/do", None, None), (previous_child_scope, "/do", previous_owner)],
+        nodes=[
+            (previous_owner, "loop", "do", "/do"),
+            (previous_child, "increment", "call", previous_child_scope),
+        ],
+        node_attributes={
+            previous_owner: {
+                "metadata": {
+                    **(
+                        {}
+                        if previous_mode is None
+                        else {"codexbridge-loop": {"mode": previous_mode}}
+                    ),
+                    "display_name": "Before",
+                },
+                "do": [{"increment": {"set": {"count": 1}}}],
+            }
+        },
+    )
+    new_graph = _graph(
+        scopes=[("/do", None, None), (new_child_scope, "/do", new_owner)],
+        nodes=[
+            (new_owner, "loop", "do", "/do"),
+            (new_child, "increment", "call", new_child_scope),
+        ],
+        node_attributes={
+            new_owner: {
+                "metadata": {
+                    **({} if new_mode is None else {"codexbridge-loop": {"mode": new_mode}}),
+                    "display_name": "After",
+                },
+                "do": [{"increment": {"set": {"count": 2}}}],
+            }
+        },
+    )
+    previous_root_members = {
+        previous_owner,
+        previous_child,
+        "@scope:/do:entry",
+        "@scope:/do:exit",
+    }
+    new_root_members = {
+        new_owner,
+        new_child,
+        "@scope:/do:entry",
+        "@scope:/do:exit",
+    }
+    previous_child_members = {
+        previous_child,
+        f"@scope:{previous_child_scope}:entry",
+        f"@scope:{previous_child_scope}:exit",
+    }
+    new_child_members = {
+        new_child,
+        f"@scope:{new_child_scope}:entry",
+        f"@scope:{new_child_scope}:exit",
+    }
+    if previous_mode is not None:
+        previous_root_members.update(
+            {f"@loop:{previous_owner}:start", f"@loop:{previous_owner}:end"}
+        )
+    if new_mode is not None:
+        new_root_members.update({f"@loop:{new_owner}:start", f"@loop:{new_owner}:end"})
+
+    layout: dict[str, object] = {
+        "schema_version": 1,
+        "scopes": {
+            "/do": {
+                previous_owner: {"x": 20, "y": 30},
+                previous_child: {"x": 40, "y": 50},
+                "@scope:/do:entry": {"x": -20, "y": 0},
+                "@scope:/do:exit": {"x": 100, "y": 0},
+            },
+            previous_child_scope: {
+                previous_child: {"x": 400, "y": 500},
+                f"@scope:{previous_child_scope}:entry": {"x": 350, "y": 500},
+                f"@scope:{previous_child_scope}:exit": {"x": 550, "y": 500},
+            },
+        },
+    }
+    if previous_mode is not None:
+        layout_scopes = layout["scopes"]
+        assert isinstance(layout_scopes, dict)
+        previous_root = layout_scopes["/do"]
+        assert isinstance(previous_root, dict)
+        previous_root[f"@loop:{previous_owner}:start"] = {
+            "x": 10,
+            "y": 20,
+            "shape": "loop_start",
+        }
+        previous_root[f"@loop:{previous_owner}:end"] = {
+            "x": 80,
+            "y": 20,
+            "shape": "loop_end",
+        }
+
+    carried = carry_forward_definition_layout(
+        layout,
+        previous_graph,
+        new_graph,
+        previous_nodes_by_scope={
+            "/do": previous_root_members,
+            previous_child_scope: previous_child_members,
+        },
+        new_nodes_by_scope={"/do": new_root_members, new_child_scope: new_child_members},
+    )
+
+    assert carried == {
+        "schema_version": 1,
+        "scopes": {
+            "/do": {
+                "@scope:/do:entry": {"x": -20, "y": 0},
+                "@scope:/do:exit": {"x": 100, "y": 0},
+            }
+        },
+    }
 
 
 @pytest.mark.parametrize(

@@ -7,7 +7,7 @@ from typing import TypeAlias
 
 from .layout_types import WORKFLOW_NODE_SHAPES
 
-_TaskIdentity: TypeAlias = tuple[str, str]
+_TaskIdentity: TypeAlias = tuple[str, str, str | None]
 _ScopeIdentity: TypeAlias = tuple[_TaskIdentity, ...]
 _MAX_COORDINATE = 10_000_000
 
@@ -245,4 +245,20 @@ class _GraphIndex:
         operation = node.get("operation")
         if not isinstance(task_name, str) or not isinstance(operation, str):
             raise ValueError("projected graph task identity is invalid")
-        return task_name, operation
+        return task_name, operation, _effective_loop_mode(node, operation)
+
+
+def _effective_loop_mode(node: Mapping[str, object], operation: str) -> str | None:
+    if operation == "for":
+        return "for"
+    attributes = node.get("attributes")
+    if not isinstance(attributes, Mapping):
+        return None
+    metadata = attributes.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return None
+    loop = metadata.get("codexbridge-loop")
+    if not isinstance(loop, Mapping):
+        return None
+    mode = loop.get("mode")
+    return mode if isinstance(mode, str) and mode in {"for", "while", "repeat-until"} else None
