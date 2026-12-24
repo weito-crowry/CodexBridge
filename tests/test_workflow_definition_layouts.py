@@ -20,6 +20,7 @@ from codex_bridge.workflows.definitions import (
     DefinitionRepositoryUnavailable,
     WorkflowDefinitionRepository,
 )
+from codex_bridge.workflows.execution_layout_pins import WorkflowExecutionLayoutPinStore
 from codex_bridge.workflows.strict_definition_repository import StrictWorkflowDefinitionRepository
 from tests.test_workflows_api import _workflow_yaml
 
@@ -62,6 +63,41 @@ def _create_definition(repository: WorkflowDefinitionRepository, name: str):
         source_yaml=_workflow_yaml().replace("fixed-codex-job", name),
         max_live_codex_jobs=1,
     )
+
+
+def _two_task_source(order: tuple[str, str], *, prompt_revision: str) -> str:
+    task_blocks: list[str] = []
+    for name in order:
+        task_blocks.extend(
+            [f"  - {name}:", "      metadata:", f'        display_name: "{name} {prompt_revision}"']
+        )
+        if name == "alpha":
+            task_blocks.extend(
+                [
+                    "      set:",
+                    f"        ready: {str(prompt_revision == 'before').lower()}",
+                ]
+            )
+        else:
+            task_blocks.extend(
+                [
+                    "      call: codex-job",
+                    "      with:",
+                    f'        prompt: "{name} {prompt_revision}"',
+                ]
+            )
+    header = (
+        "document:\n"
+        '  dsl: "1.0.3"\n'
+        "  namespace: codexbridge\n"
+        "  name: layout-carry-forward\n"
+        '  version: "1.0.0"\n'
+        "evaluate:\n"
+        "  language: jq\n"
+        "  mode: strict\n"
+        "do:\n"
+    )
+    return header + "\n".join(task_blocks) + "\n"
 
 
 def test_layout_read_does_not_create_database_and_revision_zero_is_empty(tmp_path: Path) -> None:
@@ -466,6 +502,283 @@ async def test_layout_http_is_authenticated_revision_pinned_and_separate_from_de
     assert current.canonical_sha256 == saved.canonical_sha256
     assert source_db.read_bytes() == definition_db_before
     assert (state_root / "definition_layouts.sqlite").is_file()
+
+
+@pytest.mark.asyncio
+async def test_definition_revision_update_carries_layout_by_semantics_through_http_api(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "workflow-state"
+    repository = WorkflowDefinitionRepository(state_root)
+    source_one = _two_task_source(("alpha", "beta"), prompt_revision="before")
+    source_two = _two_task_source(("beta", "alpha"), prompt_revision="after")
+    saved = repository.create(
+        mutation_request_id="carry-forward-create",
+        source_yaml=source_one,
+        max_live_codex_jobs=1,
+    )
+    base = f"/ui-api/control/workflow-definitions/{saved.definition_id}"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_routes(repository)), base_url="http://localhost"
+    ) as client:
+        source_graph_response = await client.get(base + "/graph?revision=1", headers=_auth())
+        initial_layout = await client.get(base + "/revisions/1/layout", headers=_auth())
+        source_graph = source_graph_response.json()["graph"]
+        source_nodes = {node["task_name"]: node for node in source_graph["nodes"]}
+        source_root_scope = source_graph["scopes"][0]
+        source_layout = {
+            "schema_version": 1,
+            "scopes": {
+                "/do": {
+                    source_nodes["alpha"]["node_id"]: {
+                        "x": 15,
+                        "y": 25,
+                        "shape": "diamond",
+                    },
+                    source_nodes["beta"]["node_id"]: {"x": 45, "y": 55},
+                    source_root_scope["entry_node"]: {"x": -100, "y": 20},
+                    source_root_scope["exit_node"]: {"x": 200, "y": 20},
+                }
+            },
+        }
+        source_layout_saved = await client.put(
+            base + "/revisions/1/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 0, "layout": source_layout},
+        )
+        pinned = WorkflowExecutionLayoutPinStore(state_root).pin_latest(
+            execution_id="run-before-definition-update",
+            workflow_id="workflow-before-definition-update",
+            definition_id=saved.definition_id,
+            definition_revision=1,
+        )
+        updated = await client.put(
+            base,
+            headers={**_auth(), "if-match": saved.etag},
+            json={
+                "mutation_request_id": "carry-forward-reorder",
+                "source_yaml": source_two,
+                "max_live_codex_jobs": 1,
+            },
+        )
+        target_layout_response = await client.get(base + "/revisions/2/layout", headers=_auth())
+        updated_graph_response = await client.get(base + "/graph?revision=2", headers=_auth())
+        old_layout_response = await client.get(base + "/revisions/1/layout", headers=_auth())
+
+    assert source_graph_response.status_code == source_layout_saved.status_code == 200
+    assert initial_layout.status_code == 200 and initial_layout.json()["layout_revision"] == 0
+    assert pinned.state == "pinned" and pinned.layout_revision == 1
+    assert updated.status_code == 200 and updated.json()["revision"] == 2
+    assert target_layout_response.status_code == 200
+    assert target_layout_response.json()["layout_revision"] == 1
+    target_graph = updated_graph_response.json()["graph"]
+    target_nodes = {node["task_name"]: node for node in target_graph["nodes"]}
+    carried = target_layout_response.json()["layout"]["scopes"]["/do"]
+    assert target_nodes["alpha"]["node_id"] != source_nodes["alpha"]["node_id"]
+    assert carried[target_nodes["alpha"]["node_id"]] == {
+        "x": 15.0,
+        "y": 25.0,
+        "shape": "diamond",
+    }
+    assert carried[target_nodes["beta"]["node_id"]] == {"x": 45.0, "y": 55.0}
+    assert carried[target_graph["scopes"][0]["entry_node"]] == {"x": -100.0, "y": 20.0}
+    assert carried[target_graph["scopes"][0]["exit_node"]] == {"x": 200.0, "y": 20.0}
+    assert old_layout_response.json()["layout_revision"] == 1
+    assert old_layout_response.json()["layout"] == source_layout_saved.json()["layout"]
+    assert (
+        WorkflowExecutionLayoutPinStore(state_root).get(
+            execution_id="run-before-definition-update",
+            workflow_id="workflow-before-definition-update",
+            definition_id=saved.definition_id,
+            definition_revision=1,
+        )
+        == pinned
+    )
+    assert repository.get(saved.definition_id, 1).etag == saved.etag
+
+
+@pytest.mark.asyncio
+async def test_noop_and_failed_definition_updates_do_not_create_carry_forward_layouts(
+    tmp_path: Path,
+) -> None:
+    repository = WorkflowDefinitionRepository(tmp_path / "workflow-state")
+    source = _two_task_source(("alpha", "beta"), prompt_revision="before")
+    saved = repository.create(
+        mutation_request_id="carry-forward-guard-create",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+    )
+    base = f"/ui-api/control/workflow-definitions/{saved.definition_id}"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_routes(repository)), base_url="http://localhost"
+    ) as client:
+        graph_response = await client.get(base + "/graph?revision=1", headers=_auth())
+        graph = graph_response.json()["graph"]
+        node = graph["nodes"][0]
+        layout_saved = await client.put(
+            base + "/revisions/1/layout",
+            headers=_auth(),
+            json={
+                "expected_layout_revision": 0,
+                "layout": {
+                    "schema_version": 1,
+                    "scopes": {"/do": {node["node_id"]: {"x": 80, "y": 90}}},
+                },
+            },
+        )
+        no_op = await client.put(
+            base,
+            headers={**_auth(), "if-match": saved.etag},
+            json={
+                "mutation_request_id": "carry-forward-no-op",
+                "source_yaml": source,
+                "max_live_codex_jobs": 1,
+            },
+        )
+        failed = await client.put(
+            base,
+            headers={**_auth(), "if-match": saved.etag},
+            json={
+                "mutation_request_id": "carry-forward-stale-update",
+                "source_yaml": "not valid: [",
+                "max_live_codex_jobs": 1,
+            },
+        )
+        absent_target = await client.get(base + "/revisions/2/layout", headers=_auth())
+
+    assert graph_response.status_code == layout_saved.status_code == no_op.status_code == 200
+    assert no_op.json()["revision"] == 1
+    assert failed.status_code == 400
+    assert absent_target.status_code == 404
+    assert repository.get(saved.definition_id, 1).etag == saved.etag
+
+
+@pytest.mark.asyncio
+async def test_carry_forward_target_uses_layout_revision_zero_cas_without_overwrite(
+    tmp_path: Path,
+) -> None:
+    repository = WorkflowDefinitionRepository(tmp_path / "workflow-state")
+    source_one = _two_task_source(("alpha", "beta"), prompt_revision="before")
+    source_two = _two_task_source(("beta", "alpha"), prompt_revision="after")
+    saved = repository.create(
+        mutation_request_id="carry-forward-cas-create",
+        source_yaml=source_one,
+        max_live_codex_jobs=1,
+    )
+    store = WorkflowDefinitionLayoutStore(tmp_path / "workflow-state")
+    store.save(
+        saved.definition_id,
+        1,
+        expected_layout_revision=0,
+        layout={
+            "schema_version": 1,
+            "scopes": {"/do": {"/do/0/alpha": {"x": 10, "y": 20}}},
+        },
+        valid_nodes_by_scope={"/do": {"/do/0/alpha", "/do/1/beta"}},
+    )
+    target_layout = {
+        "schema_version": 1,
+        "scopes": {"/do": {"/do/0/beta": {"x": 900, "y": 800}}},
+    }
+    store.save(
+        saved.definition_id,
+        2,
+        expected_layout_revision=0,
+        layout=target_layout,
+        valid_nodes_by_scope={"/do": {"/do/0/beta", "/do/1/alpha"}},
+    )
+    base = f"/ui-api/control/workflow-definitions/{saved.definition_id}"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_routes(repository)), base_url="http://localhost"
+    ) as client:
+        updated = await client.put(
+            base,
+            headers={**_auth(), "if-match": saved.etag},
+            json={
+                "mutation_request_id": "carry-forward-target-cas",
+                "source_yaml": source_two,
+                "max_live_codex_jobs": 1,
+            },
+        )
+        target = await client.get(base + "/revisions/2/layout", headers=_auth())
+
+    assert updated.status_code == 200 and updated.json()["revision"] == 2
+    assert target.status_code == 200
+    assert target.json()["layout_revision"] == 1
+    assert target.json()["layout"] == target_layout
+
+
+@pytest.mark.asyncio
+async def test_layout_carry_forward_failure_does_not_block_or_retry_definition_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    state_root = tmp_path / "workflow-state"
+    repository = WorkflowDefinitionRepository(state_root)
+    source_one = _two_task_source(("alpha", "beta"), prompt_revision="before")
+    source_two = _two_task_source(("beta", "alpha"), prompt_revision="after")
+    saved = repository.create(
+        mutation_request_id="carry-forward-failure-create",
+        source_yaml=source_one,
+        max_live_codex_jobs=1,
+    )
+    store = WorkflowDefinitionLayoutStore(state_root)
+    store.save(
+        saved.definition_id,
+        1,
+        expected_layout_revision=0,
+        layout={
+            "schema_version": 1,
+            "scopes": {"/do": {"/do/0/alpha": {"x": 10, "y": 20}}},
+        },
+        valid_nodes_by_scope={"/do": {"/do/0/alpha", "/do/1/beta"}},
+    )
+    original_save = WorkflowDefinitionLayoutStore.save
+    attempted_revisions: list[int] = []
+
+    def fail_target_save(
+        self: WorkflowDefinitionLayoutStore,
+        definition_id: str,
+        definition_revision: int,
+        **kwargs: object,
+    ):
+        if definition_revision == 2:
+            attempted_revisions.append(definition_revision)
+            raise DefinitionRepositoryUnavailable("test-only layout write failure")
+        return original_save(self, definition_id, definition_revision, **kwargs)
+
+    monkeypatch.setattr(WorkflowDefinitionLayoutStore, "save", fail_target_save)
+    base = f"/ui-api/control/workflow-definitions/{saved.definition_id}"
+    update_payload = {
+        "mutation_request_id": "carry-forward-failure-update",
+        "source_yaml": source_two,
+        "max_live_codex_jobs": 1,
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_routes(repository)), base_url="http://localhost"
+    ) as client:
+        updated = await client.put(
+            base,
+            headers={**_auth(), "if-match": saved.etag},
+            json=update_payload,
+        )
+        replay = await client.put(
+            base,
+            headers={**_auth(), "if-match": saved.etag},
+            json=update_payload,
+        )
+        target = await client.get(base + "/revisions/2/layout", headers=_auth())
+
+    assert updated.status_code == replay.status_code == 200
+    assert updated.json()["revision"] == replay.json()["revision"] == 2
+    assert attempted_revisions == [2]
+    assert target.status_code == 200 and target.json()["layout_revision"] == 0
+    assert "workflow layout carry-forward did not complete" in caplog.text
 
 
 def test_layout_api_scope_membership_is_view_scoped_and_loop_descendants_are_valid() -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import ntpath
 import os
 import re
@@ -30,6 +31,7 @@ from .definition_contract import (
     compiled_contract_for_revision,
     validate_definition_source,
 )
+from .definition_layout_carry_forward import carry_forward_definition_layout
 from .definition_layouts import (
     DefinitionLayoutPage,
     DefinitionLayoutRevision,
@@ -72,6 +74,7 @@ from .service import (
 _MAX_SOURCE_YAML_BYTES = 64 * 1024
 _MAX_HTTP_RESPONSE_BYTES = 1024 * 1024
 _STRONG_ETAG = re.compile(r'"workflow-definition-v[12]-[0-9a-f]{64}"\Z', re.ASCII)
+_LOGGER = logging.getLogger(__name__)
 
 
 def create_workflow_definition_routes(
@@ -983,7 +986,18 @@ def _update_definition_revision(
         update_method = cast(Any, repository).update_d6
         update_kwargs = {"contract": contract}
 
-    return update_method(
+    latest_before_update: int | None = None
+    try:
+        latest_before_update = _definition_getter(repository, enable_d6)(definition_id).revision
+    except Exception as error:
+        _LOGGER.warning(
+            "workflow layout carry-forward guard could not read the current definition revision "
+            "(source_revision=%s error=%s)",
+            expected_revision,
+            type(error).__name__,
+        )
+
+    updated = update_method(
         definition_id=definition_id,
         expected_revision=expected_revision,
         mutation_request_id=mutation_request_id,
@@ -991,6 +1005,14 @@ def _update_definition_revision(
         max_live_codex_jobs=max_live_codex_jobs,
         **update_kwargs,
     )
+    if latest_before_update == expected_revision and updated.revision == expected_revision + 1:
+        _carry_forward_layout_after_update(
+            repository,
+            original=original,
+            updated=updated,
+            enable_d6=enable_d6,
+        )
+    return updated
 
 
 def _project_definition_graph(
@@ -1001,6 +1023,15 @@ def _project_definition_graph(
     enable_d6: bool,
 ) -> tuple[DefinitionRevision, dict[str, Any]]:
     revision = _definition_getter(repository, enable_d6)(definition_id, revision_number)
+    return revision, _project_revision_graph(repository, revision, enable_d6=enable_d6)
+
+
+def _project_revision_graph(
+    repository: WorkflowDefinitionRepository,
+    revision: DefinitionRevision,
+    *,
+    enable_d6: bool,
+) -> dict[str, Any]:
     strict_contract = compiled_contract_for_revision(revision)
     if enable_d6 and _supports_d6(repository) and _revision_contains_d6_call(revision):
         if strict_contract is None:
@@ -1017,7 +1048,59 @@ def _project_definition_graph(
             max_live_codex_jobs=revision.max_live_codex_jobs,
             strict_contract=strict_contract,
         )
-    return revision, graph
+    return graph
+
+
+def _carry_forward_layout_after_update(
+    repository: WorkflowDefinitionRepository,
+    *,
+    original: DefinitionRevision,
+    updated: DefinitionRevision,
+    enable_d6: bool,
+) -> None:
+    stage = "projection"
+    try:
+        previous_graph = _project_revision_graph(repository, original, enable_d6=enable_d6)
+        new_graph = _project_revision_graph(repository, updated, enable_d6=enable_d6)
+        previous_nodes_by_scope = _layout_nodes_by_scope(previous_graph)
+        new_nodes_by_scope = _layout_nodes_by_scope(new_graph)
+        stage = "source_read"
+        store = _layout_store(repository)
+        source = store.get(
+            original.definition_id,
+            original.revision,
+            valid_nodes_by_scope=previous_nodes_by_scope,
+        )
+        if source.layout_revision == 0:
+            return
+        stage = "semantic_mapping"
+        carried = carry_forward_definition_layout(
+            source.layout,
+            previous_graph,
+            new_graph,
+            previous_nodes_by_scope=previous_nodes_by_scope,
+            new_nodes_by_scope=new_nodes_by_scope,
+        )
+        scopes = carried.get("scopes")
+        if not isinstance(scopes, Mapping) or not scopes:
+            return
+        stage = "target_cas_save"
+        store.save(
+            updated.definition_id,
+            updated.revision,
+            expected_layout_revision=0,
+            layout=carried,
+            valid_nodes_by_scope=new_nodes_by_scope,
+        )
+    except Exception as error:
+        _LOGGER.warning(
+            "workflow layout carry-forward did not complete "
+            "(source_revision=%s target_revision=%s stage=%s error=%s)",
+            original.revision,
+            updated.revision,
+            stage,
+            type(error).__name__,
+        )
 
 
 def _get_definition_layout(
