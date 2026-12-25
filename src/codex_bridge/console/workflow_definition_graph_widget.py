@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
+from math import hypot
 from typing import Any, Literal, cast, overload
+from uuid import uuid4
 
 import yaml
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, QSignalBlocker, Qt, Signal
@@ -10,8 +13,10 @@ from PySide6.QtGui import (
     QAction,
     QBrush,
     QColor,
+    QContextMenuEvent,
     QFontDatabase,
     QFontMetricsF,
+    QKeyEvent,
     QKeySequence,
     QMouseEvent,
     QPainter,
@@ -98,6 +103,8 @@ from .workflow_graph_presentation import (
     switch_primary_edge_index,
     switch_two_branch_geometries,
     switch_vertex_branch_geometry,
+    workflow_custom_port_anchor,
+    workflow_custom_port_coordinates,
     workflow_edge_geometry_with_port_anchors,
     workflow_edge_selection_at,
     workflow_edge_selection_identities,
@@ -112,6 +119,7 @@ from .workflow_graph_presentation import (
     workflow_graph_scope_label_position,
     workflow_layout_edge_port_anchors,
     workflow_node_display_label,
+    workflow_standard_port_candidates,
 )
 
 LayoutArrangement = Literal[
@@ -222,6 +230,24 @@ class _LayoutPreviewHistoryEntry:
     after_positions: dict[LayoutItemIdentity, QPointF] | None = None
     before_reset_coordinates: bool = False
     after_reset_coordinates: bool = False
+    before_metadata: _LayoutPreviewMetadataState | None = None
+    after_metadata: _LayoutPreviewMetadataState | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _LayoutPreviewMetadataState:
+    custom_ports_by_scope: dict[str, object]
+    edge_endpoint_overrides_by_scope: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class _PortOverlayHandle:
+    item: QGraphicsEllipseItem
+    kind: Literal["standard", "custom", "endpoint"]
+    display_id: str
+    point: QPointF
+    key: str | None = None
+    side: Literal["source", "target"] | None = None
 
 
 def _set_plain_text_without_signal(editor: QPlainTextEdit, text: str) -> None:
@@ -257,6 +283,11 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         self._node_move_start_positions: dict[LayoutItemIdentity, QPointF] = {}
         self._node_move_start_preview_states: dict[LayoutItemIdentity, _LayoutPreviewNodeState] = {}
         self._node_move_active = False
+        self._port_edit_press_position: QPoint | None = None
+        self._port_edit_handle: _PortOverlayHandle | None = None
+        self._port_edit_before: _LayoutPreviewMetadataState | None = None
+        self._port_edit_active = False
+        self._active_context_menu: QMenu | None = None
 
     def cancel_node_move_gesture(self) -> None:
         owner = self._owner
@@ -272,9 +303,23 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
             owner._sync_layout_history_controls()
             owner._sync_layout_persistence_controls()
 
+    def cancel_port_edit_gesture(self) -> None:
+        before = self._port_edit_before
+        owner = self._owner
+        if before is not None and owner is not None:
+            owner._cancel_port_edit_gesture(before)
+        self._port_edit_press_position = None
+        self._port_edit_handle = None
+        self._port_edit_before = None
+        self._port_edit_active = False
+
     @property
     def node_move_gesture_active(self) -> bool:
         return self._node_move_pointer is not None
+
+    @property
+    def port_edit_gesture_active(self) -> bool:
+        return self._port_edit_handle is not None
 
     def fit_graph(self) -> None:
         scene = self.scene()
@@ -319,6 +364,30 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         self._node_move_start_preview_states.clear()
         self._node_move_active = False
 
+        if owner is not None and event.button() == Qt.MouseButton.RightButton:
+            event.accept()
+            return
+
+        if (
+            owner is not None
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.navigation_mode == "select"
+            and not self._space_pressed
+            and owner._layout_preview_editable()
+        ):
+            port_handle = owner._port_handle_at(position, include_standard=False)
+            if port_handle is not None and port_handle.kind in {"custom", "endpoint"}:
+                before = owner._begin_port_edit_gesture(port_handle)
+                if before is not None:
+                    self._port_edit_press_position = position
+                    self._port_edit_handle = port_handle
+                    self._port_edit_before = before
+                    self._port_edit_active = False
+                    owner._sync_layout_history_controls()
+                    owner._sync_layout_persistence_controls()
+                    event.accept()
+                    return
+
         if (
             owner is not None
             and event.button() == Qt.MouseButton.LeftButton
@@ -362,6 +431,26 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if (
+            self._port_edit_handle is not None
+            and self._port_edit_press_position is not None
+            and self._port_edit_before is not None
+            and event.buttons() & Qt.MouseButton.LeftButton
+            and self._owner is not None
+        ):
+            position = event.position().toPoint()
+            if (
+                not self._port_edit_active
+                and (position - self._port_edit_press_position).manhattanLength()
+                > QApplication.startDragDistance()
+            ):
+                self._port_edit_active = True
+            if self._port_edit_active:
+                self._owner._update_port_edit_gesture(
+                    self._port_edit_handle, position, self._port_edit_before
+                )
+            event.accept()
+            return
+        if (
             self._node_move_pointer is not None
             and self._node_move_press_position is not None
             and self._node_move_press_scene is not None
@@ -402,6 +491,29 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         owner = self._owner
+        if owner is not None and event.button() == Qt.MouseButton.RightButton:
+            position = event.position().toPoint()
+            owner._show_graph_context_menu(position, self.viewport().mapToGlobal(position))
+            event.accept()
+            return
+        if (
+            self._port_edit_handle is not None
+            and self._port_edit_before is not None
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            if owner is not None:
+                owner._finish_port_edit_gesture(
+                    self._port_edit_before, changed=self._port_edit_active
+                )
+            self._port_edit_press_position = None
+            self._port_edit_handle = None
+            self._port_edit_before = None
+            self._port_edit_active = False
+            if owner is not None:
+                owner._sync_layout_history_controls()
+                owner._sync_layout_persistence_controls()
+            event.accept()
+            return
         range_start = self._range_selection_start
         range_base = set(self._range_selection_base)
         range_control = self._range_selection_control
@@ -435,6 +547,30 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         if owner is not None:
             owner._sync_layout_history_controls()
             owner._sync_layout_persistence_controls()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._port_edit_before is not None:
+            if self._owner is not None:
+                self._owner._cancel_port_edit_gesture(self._port_edit_before)
+            self._port_edit_press_position = None
+            self._port_edit_handle = None
+            self._port_edit_before = None
+            self._port_edit_active = False
+            if self._owner is not None:
+                self._owner._sync_layout_history_controls()
+                self._owner._sync_layout_persistence_controls()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        owner = self._owner
+        if owner is None:
+            super().contextMenuEvent(event)
+            return
+        viewport_position = self.viewport().mapFrom(self, event.pos())
+        owner._show_graph_context_menu(viewport_position, event.globalPos())
+        event.accept()
 
     def selection_bounds(self) -> QRectF | None:
         owner = self._owner
@@ -627,6 +763,9 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._saved_layout_nodes: dict[tuple[str, str], dict[str, object]] = {}
         self._saved_layout_custom_ports_by_scope: dict[str, object] = {}
         self._saved_layout_edge_endpoint_overrides_by_scope: dict[str, object] = {}
+        self._layout_preview_custom_ports_by_scope: dict[str, object] | None = None
+        self._layout_preview_edge_endpoint_overrides_by_scope: dict[str, object] | None = None
+        self._port_overlay_handles: list[_PortOverlayHandle] = []
         self._saved_layout_definition_id: str | None = None
         self._saved_layout_definition_revision: int | None = None
         self._saved_layout_loaded = False
@@ -909,6 +1048,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         enabled = bool(enabled)
         if self._layout_editing_enabled and not enabled:
             self.graph_view.cancel_node_move_gesture()
+            self.graph_view.cancel_port_edit_gesture()
         self._layout_editing_enabled = enabled
         snap_action = self.graph_navigation_toolbar.snap_action
         if snap_action is not None:
@@ -922,6 +1062,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._sync_layout_persistence_controls()
         self._sync_shape_controls()
         self._sync_flow_direction_controls()
+        self._sync_port_handles()
 
     def _add_layout_arrangement_menu(self, toolbar: QHBoxLayout) -> None:
         button = QToolButton(self.edit_controls_panel)
@@ -1195,6 +1336,39 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def saved_layout_revision(self) -> int | None:
         return self._saved_layout_revision if self._saved_layout_loaded else None
 
+    def _effective_layout_metadata(
+        self,
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        if self._draft_layout_projection_active:
+            return (
+                self._draft_layout_custom_ports_by_scope,
+                self._draft_layout_edge_endpoint_overrides_by_scope,
+            )
+        return (
+            self._layout_preview_custom_ports_by_scope
+            if self._layout_preview_custom_ports_by_scope is not None
+            else self._saved_layout_custom_ports_by_scope,
+            self._layout_preview_edge_endpoint_overrides_by_scope
+            if self._layout_preview_edge_endpoint_overrides_by_scope is not None
+            else self._saved_layout_edge_endpoint_overrides_by_scope,
+        )
+
+    def _capture_layout_metadata_state(self) -> _LayoutPreviewMetadataState:
+        custom_ports, edge_overrides = self._effective_layout_metadata()
+        return _LayoutPreviewMetadataState(deepcopy(custom_ports), deepcopy(edge_overrides))
+
+    def _assign_layout_metadata_state(self, state: _LayoutPreviewMetadataState) -> None:
+        if self._draft_layout_projection_active:
+            self._draft_layout_custom_ports_by_scope = deepcopy(state.custom_ports_by_scope)
+            self._draft_layout_edge_endpoint_overrides_by_scope = deepcopy(
+                state.edge_endpoint_overrides_by_scope
+            )
+        else:
+            self._layout_preview_custom_ports_by_scope = deepcopy(state.custom_ports_by_scope)
+            self._layout_preview_edge_endpoint_overrides_by_scope = deepcopy(
+                state.edge_endpoint_overrides_by_scope
+            )
+
     @property
     def layout_preview_dirty(self) -> bool:
         snapshot = self.layout_preview_snapshot()
@@ -1210,6 +1384,21 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 or self._layout_reset_coordinates_preview
                 or self._layout_preview_positions
                 or self._shape_overrides
+                or (
+                    not self._draft_layout_projection_active
+                    and (
+                        self._layout_preview_custom_ports_by_scope is not None
+                        or self._layout_preview_edge_endpoint_overrides_by_scope is not None
+                    )
+                )
+                or (
+                    self._draft_layout_projection_active
+                    and self._capture_layout_metadata_state()
+                    != _LayoutPreviewMetadataState(
+                        self._draft_layout_baseline_custom_ports_by_scope,
+                        self._draft_layout_baseline_edge_endpoint_overrides_by_scope,
+                    )
+                )
             )
         return snapshot != self._saved_layout_snapshot()
 
@@ -1247,12 +1436,14 @@ class WorkflowDefinitionGraphWidget(QWidget):
             and not self._layout_refresh_required
             and not self._layout_load_in_flight
             and not self.graph_view.node_move_gesture_active
+            and not self.graph_view.port_edit_gesture_active
         )
         dirty = self.layout_preview_dirty
         can_refresh = bool(
             self._layout_source_eligible
             and not busy
             and not self.graph_view.node_move_gesture_active
+            and not self.graph_view.port_edit_gesture_active
         )
         if self.layout_save_action is not None:
             self.layout_save_action.setEnabled(can_edit_layout and dirty)
@@ -1291,8 +1482,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 scope_pointer: {node_pointer: nodes[node_pointer] for node_pointer in sorted(nodes)}
                 for scope_pointer, nodes in sorted(scopes.items())
             },
-            "custom_ports_by_scope": dict(self._saved_layout_custom_ports_by_scope),
-            "edge_endpoint_overrides_by_scope": dict(
+            "custom_ports_by_scope": deepcopy(self._saved_layout_custom_ports_by_scope),
+            "edge_endpoint_overrides_by_scope": deepcopy(
                 self._saved_layout_edge_endpoint_overrides_by_scope
             ),
         }
@@ -1367,12 +1558,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 if legacy_loop_pointer is not None and legacy_loop_pointer in nodes:
                     nodes.pop(legacy_loop_pointer)
 
-        if self._draft_layout_projection_active:
-            custom_ports = self._draft_layout_custom_ports_by_scope
-            edge_overrides = self._draft_layout_edge_endpoint_overrides_by_scope
-        else:
-            custom_ports = self._saved_layout_custom_ports_by_scope
-            edge_overrides = self._saved_layout_edge_endpoint_overrides_by_scope
+        custom_ports, edge_overrides = self._effective_layout_metadata()
         return {
             "schema_version": 2,
             "scopes": {
@@ -1380,8 +1566,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 for scope_pointer, nodes in sorted(scopes.items())
                 if nodes
             },
-            "custom_ports_by_scope": dict(custom_ports),
-            "edge_endpoint_overrides_by_scope": dict(edge_overrides),
+            "custom_ports_by_scope": deepcopy(custom_ports),
+            "edge_endpoint_overrides_by_scope": deepcopy(edge_overrides),
         }
 
     @staticmethod
@@ -1471,6 +1657,16 @@ class WorkflowDefinitionGraphWidget(QWidget):
             or self._layout_preview_positions
             or self._shape_overrides
             or self._draft_layout_preview_dirty
+            or self._layout_preview_custom_ports_by_scope is not None
+            or self._layout_preview_edge_endpoint_overrides_by_scope is not None
+            or (
+                self._draft_layout_projection_active
+                and self._capture_layout_metadata_state()
+                != _LayoutPreviewMetadataState(
+                    self._draft_layout_baseline_custom_ports_by_scope,
+                    self._draft_layout_baseline_edge_endpoint_overrides_by_scope,
+                )
+            )
         )
         if not changed:
             return False
@@ -1484,7 +1680,16 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 identity: dict(entry)
                 for identity, entry in self._draft_layout_baseline_entries.items()
             }
+            self._draft_layout_custom_ports_by_scope = deepcopy(
+                self._draft_layout_baseline_custom_ports_by_scope
+            )
+            self._draft_layout_edge_endpoint_overrides_by_scope = deepcopy(
+                self._draft_layout_baseline_edge_endpoint_overrides_by_scope
+            )
             self._draft_layout_preview_dirty = False
+        else:
+            self._layout_preview_custom_ports_by_scope = None
+            self._layout_preview_edge_endpoint_overrides_by_scope = None
         self._layout_preview_changed = False
         self._layout_preview_generation += 1
         self._invalidate_layout_history()
@@ -1634,6 +1839,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._layout_preview_positions.clear()
         self._shape_overrides.clear()
         self._shape_preview_positions.clear()
+        self._layout_preview_custom_ports_by_scope = None
+        self._layout_preview_edge_endpoint_overrides_by_scope = None
         self._layout_preview_changed = False
         self._layout_preview_generation += 1
         self._invalidate_layout_history()
@@ -1714,13 +1921,36 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._layout_redo_stack.clear()
         return True
 
+    def _record_layout_metadata_history(self, before: _LayoutPreviewMetadataState) -> bool:
+        after = self._capture_layout_metadata_state()
+        if before == after:
+            return False
+        self._layout_undo_stack.append(
+            _LayoutPreviewHistoryEntry(
+                {},
+                {},
+                before_metadata=before,
+                after_metadata=after,
+            )
+        )
+        if len(self._layout_undo_stack) > _LAYOUT_PREVIEW_HISTORY_LIMIT:
+            del self._layout_undo_stack[
+                : len(self._layout_undo_stack) - _LAYOUT_PREVIEW_HISTORY_LIMIT
+            ]
+        self._layout_redo_stack.clear()
+        return True
+
     def _invalidate_layout_history(self) -> None:
         self._layout_undo_stack.clear()
         self._layout_redo_stack.clear()
         self._sync_layout_history_controls()
 
     def _sync_layout_history_controls(self) -> None:
-        can_edit = self._layout_preview_editable() and not self.graph_view.node_move_gesture_active
+        can_edit = (
+            self._layout_preview_editable()
+            and not self.graph_view.node_move_gesture_active
+            and not self.graph_view.port_edit_gesture_active
+        )
         can_undo = can_edit and bool(self._layout_undo_stack)
         can_redo = can_edit and bool(self._layout_redo_stack)
         if self.layout_undo_button is not None:
@@ -1789,6 +2019,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if (
             not self._layout_preview_editable()
             or self.graph_view.node_move_gesture_active
+            or self.graph_view.port_edit_gesture_active
             or not self._layout_undo_stack
         ):
             return False
@@ -1804,6 +2035,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if (
             not self._layout_preview_editable()
             or self.graph_view.node_move_gesture_active
+            or self.graph_view.port_edit_gesture_active
             or not self._layout_redo_stack
         ):
             return False
@@ -1818,9 +2050,26 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def _apply_layout_history_entry(
         self, entry: _LayoutPreviewHistoryEntry, *, before: bool
     ) -> bool:
+        if entry.before_metadata is not None and entry.after_metadata is not None:
+            state = entry.before_metadata if before else entry.after_metadata
+            self._assign_layout_metadata_state(state)
+            self._layout_preview_generation += 1
+            undo_entries = list(self._layout_undo_stack)
+            redo_entries = list(self._layout_redo_stack)
+            self._rebuild_preserving_layout_selection()
+            self._layout_undo_stack = undo_entries
+            self._layout_redo_stack = redo_entries
+            self._sync_layout_history_controls()
+            self._sync_layout_persistence_controls()
+            self.layout_preview_state_changed.emit()
+            return True
         if entry.before_positions is None or entry.after_positions is None:
             return self._apply_layout_history_states(entry.before if before else entry.after)
-        if not self._layout_preview_editable() or self.graph_view.node_move_gesture_active:
+        if (
+            not self._layout_preview_editable()
+            or self.graph_view.node_move_gesture_active
+            or self.graph_view.port_edit_gesture_active
+        ):
             return False
         positions = entry.before_positions if before else entry.after_positions
         self._layout_preview_positions = {
@@ -2404,17 +2653,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
     def _draft_layout_snapshot_for_reprojection(self) -> dict[str, object]:
         scopes: dict[str, dict[str, dict[str, object]]] = {}
         if self._layout_reset_all_preview:
-            if self._draft_layout_projection_active:
-                custom_ports = self._draft_layout_custom_ports_by_scope
-                edge_overrides = self._draft_layout_edge_endpoint_overrides_by_scope
-            else:
-                custom_ports = self._saved_layout_custom_ports_by_scope
-                edge_overrides = self._saved_layout_edge_endpoint_overrides_by_scope
+            custom_ports, edge_overrides = self._effective_layout_metadata()
             return {
                 "schema_version": 2,
                 "scopes": scopes,
-                "custom_ports_by_scope": dict(custom_ports),
-                "edge_endpoint_overrides_by_scope": dict(edge_overrides),
+                "custom_ports_by_scope": deepcopy(custom_ports),
+                "edge_endpoint_overrides_by_scope": deepcopy(edge_overrides),
             }
 
         if self._draft_layout_projection_active:
@@ -2467,17 +2711,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
             else:
                 shape_entry["shape"] = shape
 
-        if self._draft_layout_projection_active:
-            custom_ports = self._draft_layout_custom_ports_by_scope
-            edge_overrides = self._draft_layout_edge_endpoint_overrides_by_scope
-        else:
-            custom_ports = self._saved_layout_custom_ports_by_scope
-            edge_overrides = self._saved_layout_edge_endpoint_overrides_by_scope
+        custom_ports, edge_overrides = self._effective_layout_metadata()
         return {
             "schema_version": 2,
             "scopes": scopes,
-            "custom_ports_by_scope": dict(custom_ports),
-            "edge_endpoint_overrides_by_scope": dict(edge_overrides),
+            "custom_ports_by_scope": deepcopy(custom_ports),
+            "edge_endpoint_overrides_by_scope": deepcopy(edge_overrides),
         }
 
     def clear_draft_layout_projection(self) -> None:
@@ -2486,6 +2725,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._clear_draft_layout_metadata()
         self._draft_layout_projection_active = False
         self._draft_layout_preview_dirty = False
+        self._layout_preview_custom_ports_by_scope = None
+        self._layout_preview_edge_endpoint_overrides_by_scope = None
         self._layout_source_identity = None
         self._layout_source_model = None
 
@@ -2499,6 +2740,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._layout_preview_generation += 1
         self._stale = True
         self.graph_view.cancel_node_move_gesture()
+        self.graph_view.cancel_port_edit_gesture()
         self._invalidate_layout_history()
         self._sync_layout_editing_controls()
         self.status_label.setText(tr("Draft changed · refresh the graph view"))
@@ -2509,9 +2751,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._read_only = read_only
         if read_only:
             self.graph_view.cancel_node_move_gesture()
+            self.graph_view.cancel_port_edit_gesture()
         self._sync_layout_editing_controls()
         self._sync_layout_persistence_controls()
         self._update_property_controls()
+        self._sync_port_handles()
 
     @property
     def layout_preview_generation(self) -> int:
@@ -2555,6 +2799,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._saved_layout_nodes.clear()
         self._saved_layout_custom_ports_by_scope.clear()
         self._saved_layout_edge_endpoint_overrides_by_scope.clear()
+        self._layout_preview_custom_ports_by_scope = None
+        self._layout_preview_edge_endpoint_overrides_by_scope = None
         self._saved_layout_definition_id = None
         self._saved_layout_definition_revision = None
         self._saved_layout_loaded = False
@@ -2643,6 +2889,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._saved_layout_nodes = normalized
         self._saved_layout_custom_ports_by_scope = custom_ports
         self._saved_layout_edge_endpoint_overrides_by_scope = edge_overrides
+        self._layout_preview_custom_ports_by_scope = None
+        self._layout_preview_edge_endpoint_overrides_by_scope = None
         self._saved_layout_definition_id = definition_id
         self._saved_layout_definition_revision = definition_revision
         self._saved_layout_loaded = True
@@ -2956,6 +3204,518 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 current = current.parentItem()
         return False
 
+    def _display_item_at(self, position: QPoint) -> tuple[str, QGraphicsItem] | None:
+        point = self.graph_view.mapToScene(position)
+        for item in self.graph_scene.items(point):
+            current: QGraphicsItem | None = item
+            while current is not None:
+                display_id = current.data(0)
+                if isinstance(display_id, str) and self._display_items.get(display_id) is current:
+                    return display_id, current
+                current = current.parentItem()
+        return None
+
+    def _port_candidates_for_display(
+        self, display_id: str, item: QGraphicsItem
+    ) -> tuple[tuple[Literal["standard", "custom"], str, QPointF], ...]:
+        path = self._item_path(item)
+        bounds = item.sceneBoundingRect()
+        shape = self._item_shape(item)
+        candidates: list[tuple[Literal["standard", "custom"], str, QPointF]] = [
+            ("standard", candidate.key, candidate.point)
+            for candidate in workflow_standard_port_candidates(path, bounds, shape)
+        ]
+        custom_ports_by_scope, _edge_overrides = self._effective_layout_metadata()
+        scoped_ports = custom_ports_by_scope.get(self.current_scope_pointer)
+        owner_ports = scoped_ports.get(display_id) if isinstance(scoped_ports, Mapping) else None
+        if isinstance(owner_ports, Mapping):
+            for port_uuid, record in owner_ports.items():
+                if not isinstance(port_uuid, str) or not isinstance(record, Mapping):
+                    continue
+                anchor = workflow_custom_port_anchor(path, bounds, record.get("u"), record.get("v"))
+                if anchor is not None:
+                    candidates.append(("custom", f"custom:{port_uuid}", anchor.point))
+        return tuple(candidates)
+
+    def _add_port_overlay_handle(
+        self,
+        kind: Literal["standard", "custom", "endpoint"],
+        display_id: str,
+        point: QPointF,
+        *,
+        key: str | None = None,
+        side: Literal["source", "target"] | None = None,
+    ) -> None:
+        size = 11.0 if kind == "endpoint" else 8.0
+        item = QGraphicsEllipseItem(-size / 2.0, -size / 2.0, size, size)
+        colors = {
+            "standard": (QColor("#ffffff"), QColor("#286c94")),
+            "custom": (QColor("#28b4a6"), QColor("#075e56")),
+            "endpoint": (QColor("#ffd56b"), QColor("#865600")),
+        }
+        fill, outline = colors[kind]
+        item.setBrush(QBrush(fill))
+        item.setPen(QPen(outline, 1.5))
+        item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        item.setZValue(12.0 if kind == "endpoint" else 11.0)
+        item.setPos(point)
+        item.setData(0, f"layout_port_{kind}")
+        self.graph_scene.addItem(item)
+        self._port_overlay_handles.append(
+            _PortOverlayHandle(item, kind, display_id, point, key, side)
+        )
+
+    def _selected_edge_item(self) -> QGraphicsPathItem | None:
+        selection = self._selected_edge
+        if selection is None or selection.is_trunk:
+            return None
+        return next(
+            (
+                item
+                for item in self._edge_items
+                if isinstance(item, QGraphicsPathItem) and item.data(8) == selection
+            ),
+            None,
+        )
+
+    def _sync_port_handles(self) -> None:
+        for handle in self._port_overlay_handles:
+            if handle.item.scene() is self.graph_scene:
+                self.graph_scene.removeItem(handle.item)
+        self._port_overlay_handles.clear()
+        if not self._layout_preview_editable():
+            return
+
+        edge_item = self._selected_edge_item()
+        targets: list[tuple[str, QGraphicsItem]] = []
+        if edge_item is not None:
+            endpoint_ids = edge_item.data(9)
+            if isinstance(endpoint_ids, tuple) and len(endpoint_ids) == 2:
+                for display_id in endpoint_ids:
+                    if isinstance(display_id, str) and display_id in self._display_items:
+                        if display_id not in {identity for identity, _item in targets}:
+                            targets.append((display_id, self._display_items[display_id]))
+        elif self._selected_display_id is not None:
+            item = self._display_items.get(self._selected_display_id)
+            if item is not None and len(self.graph_scene.selectedItems()) == 1:
+                targets.append((self._selected_display_id, item))
+
+        for display_id, item in targets:
+            for kind, key, point in self._port_candidates_for_display(display_id, item):
+                self._add_port_overlay_handle(kind, display_id, point, key=key)
+
+        if edge_item is None:
+            return
+        endpoints = edge_item.data(9)
+        start = edge_item.data(4)
+        end = edge_item.data(5)
+        if (
+            not isinstance(endpoints, tuple)
+            or len(endpoints) != 2
+            or not isinstance(start, QPointF)
+            or not isinstance(end, QPointF)
+        ):
+            return
+        source_id, target_id = endpoints
+        source_point = QPointF(start)
+        selection = self._selected_edge
+        model = self.model
+        source_node = None
+        if model is not None and selection is not None:
+            try:
+                source_node = model.node(selection.source)
+            except KeyError:
+                pass
+        if (
+            source_node is not None
+            and source_node.operation == "switch"
+            and selection is not None
+            and selection.kind in {"branch", "fallthrough"}
+            and source_id in self._display_items
+        ):
+            source_item = self._display_items[source_id]
+            _custom_ports, edge_overrides = self._effective_layout_metadata()
+            scoped_overrides = edge_overrides.get(self.current_scope_pointer)
+            edge_override = (
+                scoped_overrides.get(selection.canonical_key)
+                if isinstance(scoped_overrides, Mapping)
+                else None
+            )
+            source_override = (
+                edge_override.get("source") if isinstance(edge_override, Mapping) else None
+            )
+            matching_override = isinstance(source_override, str) and any(
+                key == source_override
+                for _kind, key, _point in self._port_candidates_for_display(source_id, source_item)
+            )
+            if not matching_override:
+                output_side = {
+                    "top_to_bottom": "bottom",
+                    "left_to_right": "right",
+                    "right_to_left": "left",
+                    "bottom_to_top": "top",
+                }[self._flow_direction]
+                source_point = shape_port_point(
+                    self._item_path(source_item),
+                    source_item.sceneBoundingRect(),
+                    cast(Any, output_side),
+                )
+        self._add_port_overlay_handle("endpoint", source_id, source_point, side="source")
+        self._add_port_overlay_handle("endpoint", target_id, end, side="target")
+        self.graph_view.viewport().update()
+
+    def _port_handle_at(
+        self,
+        position: QPoint,
+        *,
+        include_standard: bool,
+        prefer_custom: bool = False,
+    ) -> _PortOverlayHandle | None:
+        matches: list[tuple[int, float, _PortOverlayHandle]] = []
+        for handle in self._port_overlay_handles:
+            if handle.kind == "standard" and not include_standard:
+                continue
+            screen = self.graph_view.mapFromScene(handle.point)
+            distance = hypot(float(screen.x() - position.x()), float(screen.y() - position.y()))
+            radius = 9.0 if handle.kind == "endpoint" else 7.0
+            if distance > radius:
+                continue
+            if prefer_custom:
+                rank = {"custom": 0, "endpoint": 1, "standard": 2}[handle.kind]
+            else:
+                rank = {"endpoint": 0, "custom": 1, "standard": 2}[handle.kind]
+            matches.append((rank, distance, handle))
+        return (
+            min(matches, key=lambda candidate: (candidate[0], candidate[1]))[2] if matches else None
+        )
+
+    def _show_graph_context_menu(self, position: QPoint, global_position: QPoint) -> None:
+        if not self._layout_preview_editable():
+            return
+        handle = self._port_handle_at(position, include_standard=False, prefer_custom=True)
+        if handle is not None and handle.kind == "custom" and handle.key is not None:
+            menu = QMenu(self.graph_view)
+            action = menu.addAction(tr("Delete custom port"))
+            action.setObjectName("workflowDefinitionDeleteCustomPort")
+            port_uuid = handle.key.removeprefix("custom:")
+            action.triggered.connect(
+                lambda _checked=False: self._delete_custom_port(handle.display_id, port_uuid)
+            )
+            self._open_graph_context_menu(menu, global_position)
+            return
+
+        display_item = self._display_item_at(position)
+        if display_item is not None:
+            display_id, item = display_item
+            self._select_display_item(display_id)
+            menu = QMenu(self.graph_view)
+            action = menu.addAction(tr("Add custom port"))
+            action.setObjectName("workflowDefinitionAddCustomPort")
+            scene_position = self.graph_view.mapToScene(position)
+            action.triggered.connect(
+                lambda _checked=False: self._add_custom_port(display_id, item, scene_position)
+            )
+            self._open_graph_context_menu(menu, global_position)
+            return
+
+        selection = self._edge_selection_at(position)
+        if selection is None or selection.is_trunk or not self.select_edge(selection):
+            return
+        menu = QMenu(self.graph_view)
+        actions = (
+            ("Reconnect edge start automatically", "source"),
+            ("Reconnect edge end automatically", "target"),
+            ("Reconnect both edge ends automatically", "both"),
+        )
+        for label, side in actions:
+            action = menu.addAction(tr(label))
+            action.setObjectName(f"workflowDefinition{side.title()}AutoPort")
+            action.triggered.connect(
+                lambda _checked=False, value=side: self._reconnect_edge_automatically(
+                    selection, value
+                )
+            )
+        self._open_graph_context_menu(menu, global_position)
+
+    def _open_graph_context_menu(self, menu: QMenu, global_position: QPoint) -> None:
+        previous = self.graph_view._active_context_menu
+        if previous is not None:
+            previous.close()
+        self.graph_view._active_context_menu = menu
+        menu.aboutToHide.connect(
+            lambda current=menu: (
+                setattr(self.graph_view, "_active_context_menu", None)
+                if self.graph_view._active_context_menu is current
+                else None
+            )
+        )
+        menu.popup(global_position)
+
+    def _current_editable_layout_maps(self) -> tuple[dict[str, object], dict[str, object]]:
+        if self._draft_layout_projection_active:
+            return (
+                self._draft_layout_custom_ports_by_scope,
+                self._draft_layout_edge_endpoint_overrides_by_scope,
+            )
+        if self._layout_preview_custom_ports_by_scope is None:
+            self._layout_preview_custom_ports_by_scope = deepcopy(
+                self._saved_layout_custom_ports_by_scope
+            )
+        if self._layout_preview_edge_endpoint_overrides_by_scope is None:
+            self._layout_preview_edge_endpoint_overrides_by_scope = deepcopy(
+                self._saved_layout_edge_endpoint_overrides_by_scope
+            )
+        return (
+            self._layout_preview_custom_ports_by_scope,
+            self._layout_preview_edge_endpoint_overrides_by_scope,
+        )
+
+    def _refresh_port_edit_preview(self) -> None:
+        undo_entries = list(self._layout_undo_stack)
+        redo_entries = list(self._layout_redo_stack)
+        self._rebuild_preserving_layout_selection()
+        self._layout_undo_stack = undo_entries
+        self._layout_redo_stack = redo_entries
+        self._sync_layout_history_controls()
+        self._sync_layout_persistence_controls()
+        self.layout_preview_state_changed.emit()
+
+    def _record_port_edit(self, before: _LayoutPreviewMetadataState) -> bool:
+        if not self._record_layout_metadata_history(before):
+            return False
+        self._layout_preview_generation += 1
+        self.status_label.setText(tr("Port changes are an unsaved layout preview."))
+        self._sync_layout_history_controls()
+        self._sync_layout_persistence_controls()
+        self.layout_preview_state_changed.emit()
+        return True
+
+    def _add_custom_port(
+        self, display_id: str, item: QGraphicsItem, scene_position: QPointF
+    ) -> None:
+        if not self._layout_preview_editable() or self._display_items.get(display_id) is not item:
+            return
+        local_position = item.mapFromScene(scene_position)
+        coordinates = workflow_custom_port_coordinates(
+            self._item_path(item), item.boundingRect(), local_position
+        )
+        if coordinates is None:
+            return
+        before = self._capture_layout_metadata_state()
+        custom_ports, _edge_overrides = self._current_editable_layout_maps()
+        used: set[str] = set()
+        for scoped in custom_ports.values():
+            if isinstance(scoped, Mapping):
+                for owner_ports in scoped.values():
+                    if isinstance(owner_ports, Mapping):
+                        used.update(key for key in owner_ports if isinstance(key, str))
+        port_uuid = str(uuid4())
+        while port_uuid in used:
+            port_uuid = str(uuid4())
+        scope_ports = custom_ports.setdefault(self.current_scope_pointer, {})
+        if not isinstance(scope_ports, dict):
+            return
+        owner_ports = scope_ports.setdefault(display_id, {})
+        if not isinstance(owner_ports, dict):
+            return
+        owner_ports[port_uuid] = {"u": coordinates[0], "v": coordinates[1]}
+        self._refresh_port_edit_preview()
+        self._record_port_edit(before)
+
+    def _put_endpoint_override(
+        self,
+        edge_overrides: dict[str, object],
+        edge_key: str,
+        side: Literal["source", "target"],
+        value: str | None,
+    ) -> None:
+        scope_overrides = edge_overrides.setdefault(self.current_scope_pointer, {})
+        if not isinstance(scope_overrides, dict):
+            return
+        current = scope_overrides.get(edge_key)
+        edge_value = dict(current) if isinstance(current, Mapping) else {}
+        if value is None:
+            edge_value.pop(side, None)
+        else:
+            edge_value[side] = value
+        if edge_value:
+            scope_overrides[edge_key] = edge_value
+        else:
+            scope_overrides.pop(edge_key, None)
+            if not scope_overrides:
+                edge_overrides.pop(self.current_scope_pointer, None)
+
+    def _reconnect_edge_automatically(
+        self, selection: WorkflowEdgeSelection, side: Literal["source", "target", "both"]
+    ) -> None:
+        if (
+            not self._layout_preview_editable()
+            or selection.is_trunk
+            or self._selected_edge != selection
+        ):
+            return
+        before = self._capture_layout_metadata_state()
+        _custom_ports, edge_overrides = self._current_editable_layout_maps()
+        sides: tuple[Literal["source", "target"], ...] = (
+            ("source", "target") if side == "both" else (side,)
+        )
+        for endpoint_side in sides:
+            self._put_endpoint_override(
+                edge_overrides, selection.canonical_key, endpoint_side, None
+            )
+        self._refresh_port_edit_preview()
+        self._record_port_edit(before)
+
+    def _delete_custom_port(self, display_id: str, port_uuid: str) -> None:
+        if not self._layout_preview_editable():
+            return
+        before = self._capture_layout_metadata_state()
+        custom_ports, edge_overrides = self._current_editable_layout_maps()
+        scope_ports = custom_ports.get(self.current_scope_pointer)
+        owner_ports = scope_ports.get(display_id) if isinstance(scope_ports, dict) else None
+        if not isinstance(owner_ports, dict) or port_uuid not in owner_ports:
+            return
+        owner_ports.pop(port_uuid, None)
+        if not owner_ports and isinstance(scope_ports, dict):
+            scope_ports.pop(display_id, None)
+        if not scope_ports and isinstance(custom_ports, dict):
+            custom_ports.pop(self.current_scope_pointer, None)
+
+        scope_overrides = edge_overrides.get(self.current_scope_pointer)
+        if isinstance(scope_overrides, dict):
+            for edge_item in self._edge_items:
+                selection = edge_item.data(8)
+                endpoint_ids = edge_item.data(9)
+                if (
+                    not isinstance(selection, WorkflowEdgeSelection)
+                    or selection.is_trunk
+                    or not isinstance(endpoint_ids, tuple)
+                    or len(endpoint_ids) != 2
+                ):
+                    continue
+                edge_value = scope_overrides.get(selection.canonical_key)
+                if not isinstance(edge_value, dict):
+                    continue
+                for index, endpoint_side in enumerate(("source", "target")):
+                    if (
+                        endpoint_ids[index] == display_id
+                        and edge_value.get(endpoint_side) == f"custom:{port_uuid}"
+                    ):
+                        edge_value.pop(endpoint_side, None)
+                if not edge_value:
+                    scope_overrides.pop(selection.canonical_key, None)
+            if not scope_overrides:
+                edge_overrides.pop(self.current_scope_pointer, None)
+        self._refresh_port_edit_preview()
+        self._record_port_edit(before)
+
+    def _begin_port_edit_gesture(
+        self, handle: _PortOverlayHandle
+    ) -> _LayoutPreviewMetadataState | None:
+        if not self._layout_preview_editable():
+            return None
+        if handle.kind == "endpoint" and (
+            handle.side is None or self._selected_edge is None or self._selected_edge.is_trunk
+        ):
+            return None
+        if handle.kind == "custom":
+            port_uuid = (handle.key or "").removeprefix("custom:")
+            custom_ports, _edge_overrides = self._effective_layout_metadata()
+            scope_ports = custom_ports.get(self.current_scope_pointer)
+            owner_ports = (
+                scope_ports.get(handle.display_id) if isinstance(scope_ports, Mapping) else None
+            )
+            if not isinstance(owner_ports, Mapping) or port_uuid not in owner_ports:
+                return None
+        return self._capture_layout_metadata_state()
+
+    def _set_endpoint_candidate(
+        self,
+        edge_overrides: dict[str, object],
+        selection: WorkflowEdgeSelection,
+        side: Literal["source", "target"],
+        value: str,
+    ) -> None:
+        self._put_endpoint_override(edge_overrides, selection.canonical_key, side, value)
+
+    def _nearest_port_candidate(
+        self, display_id: str, item: QGraphicsItem, viewport_position: QPoint
+    ) -> str | None:
+        candidates: list[tuple[float, int, str]] = []
+        for kind, key, point in self._port_candidates_for_display(display_id, item):
+            screen = self.graph_view.mapFromScene(point)
+            distance = hypot(
+                float(screen.x() - viewport_position.x()),
+                float(screen.y() - viewport_position.y()),
+            )
+            if distance <= 12.0:
+                candidates.append((distance, 0 if kind == "standard" else 1, key))
+        return min(candidates)[2] if candidates else None
+
+    def _update_port_edit_gesture(
+        self,
+        handle: _PortOverlayHandle,
+        viewport_position: QPoint,
+        before: _LayoutPreviewMetadataState,
+    ) -> None:
+        next_state = _LayoutPreviewMetadataState(
+            deepcopy(before.custom_ports_by_scope),
+            deepcopy(before.edge_endpoint_overrides_by_scope),
+        )
+        if handle.kind == "custom" and handle.key is not None:
+            item = self._display_items.get(handle.display_id)
+            if item is None:
+                return
+            local_position = item.mapFromScene(self.graph_view.mapToScene(viewport_position))
+            coordinates = workflow_custom_port_coordinates(
+                self._item_path(item), item.boundingRect(), local_position
+            )
+            if coordinates is not None:
+                port_uuid = handle.key.removeprefix("custom:")
+                scope_ports = next_state.custom_ports_by_scope.get(self.current_scope_pointer)
+                owner_ports = (
+                    scope_ports.get(handle.display_id) if isinstance(scope_ports, dict) else None
+                )
+                record = owner_ports.get(port_uuid) if isinstance(owner_ports, dict) else None
+                if isinstance(record, dict):
+                    record["u"], record["v"] = coordinates
+        elif (
+            handle.kind == "endpoint"
+            and handle.side is not None
+            and self._selected_edge is not None
+        ):
+            item = self._display_items.get(handle.display_id)
+            if item is None:
+                return
+            value = self._nearest_port_candidate(handle.display_id, item, viewport_position)
+            if value is not None:
+                self._set_endpoint_candidate(
+                    next_state.edge_endpoint_overrides_by_scope,
+                    self._selected_edge,
+                    handle.side,
+                    value,
+                )
+        if self._capture_layout_metadata_state() != next_state:
+            self._assign_layout_metadata_state(next_state)
+            self._refresh_port_edit_preview()
+
+    def _finish_port_edit_gesture(
+        self, before: _LayoutPreviewMetadataState, *, changed: bool
+    ) -> None:
+        after = self._capture_layout_metadata_state()
+        if not changed or before == after:
+            if before != after:
+                self._assign_layout_metadata_state(before)
+                self._refresh_port_edit_preview()
+            return
+        self._record_port_edit(before)
+
+    def _cancel_port_edit_gesture(self, before: _LayoutPreviewMetadataState) -> None:
+        if self._capture_layout_metadata_state() != before:
+            self._assign_layout_metadata_state(before)
+            self._refresh_port_edit_preview()
+
     def _edge_selection_at(self, position: QPoint) -> WorkflowEdgeSelection | None:
         paths = [
             item
@@ -3003,6 +3763,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._render_edge_selection()
         self.graph_view.setFocus(Qt.FocusReason.MouseFocusReason)
         self._sync_layout_arrangement_controls()
+        self._sync_port_handles()
         return True
 
     def clear_edge_selection(self) -> None:
@@ -3148,6 +3909,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         horizontal = self.graph_view.horizontalScrollBar().value()
         vertical = self.graph_view.verticalScrollBar().value()
         prior_scene_rect = self.graph_scene.sceneRect()
+        self._port_overlay_handles.clear()
         self._restoring_selection = True
         try:
             self.graph_scene.clear()
@@ -3203,16 +3965,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.scope_up_button.setEnabled(scope.parent_pointer is not None)
         self.open_child_scope_button.setEnabled(False)
         node_map = {node.pointer: node for node in model.nodes}
-        custom_ports_by_scope = (
-            self._draft_layout_custom_ports_by_scope
-            if self._draft_layout_projection_active
-            else self._saved_layout_custom_ports_by_scope
-        )
-        edge_endpoint_overrides_by_scope = (
-            self._draft_layout_edge_endpoint_overrides_by_scope
-            if self._draft_layout_projection_active
-            else self._saved_layout_edge_endpoint_overrides_by_scope
-        )
+        custom_ports_by_scope, edge_endpoint_overrides_by_scope = self._effective_layout_metadata()
         edge_identities = workflow_edge_selection_identities(
             tuple((edge.source, edge.target, edge.kind, edge.label or "") for edge in model.edges)
         )
@@ -3910,6 +4663,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         else:
             self._selection_changed()
         self.graph_view.refresh_selection_availability()
+        self._sync_port_handles()
 
     @staticmethod
     def _item_path(item: QGraphicsItem) -> QPainterPath:
@@ -4328,6 +5082,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._sync_shape_controls()
             self._update_property_controls()
             self.graph_view.refresh_selection_availability()
+            self._sync_port_handles()
             return
         if selected is None or model is None:
             self._selected_node_pointers.clear()
@@ -4337,6 +5092,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._sync_shape_controls()
             self._update_property_controls()
             self.graph_view.refresh_selection_availability()
+            self._sync_port_handles()
             return
         if selected == "@scope:/do:exit" and self.current_scope_pointer == "/do":
             self.node_identity_label.setText(tr("Workflow root exit"))
@@ -4360,6 +5116,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._sync_shape_controls()
             self._update_property_controls()
             self.graph_view.refresh_selection_availability()
+            self._sync_port_handles()
             return
         if display_id is not None and display_id.startswith("@scope:"):
             endpoint = tr("Entry") if display_id.endswith(":entry") else tr("Exit")
@@ -4371,6 +5128,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self._sync_shape_controls()
             self._update_property_controls()
             self.graph_view.refresh_selection_availability()
+            self._sync_port_handles()
             return
         self._show_terminal_message_editor(False)
         node = model.node(selected)
@@ -4397,6 +5155,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._sync_shape_controls()
         self._update_property_controls()
         self.graph_view.refresh_selection_availability()
+        self._sync_port_handles()
 
     def _toggle_loop(self, pointer: str) -> None:
         if self.has_unapplied_property_fragment or self._terminal_message_dirty:

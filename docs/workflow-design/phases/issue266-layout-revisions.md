@@ -13,7 +13,7 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | L3 | 実行グラフとのlayout共有 | L3-Aはユーザー報告5/5 PASS（Codex再観測なし）。L3-Bは自動テスト済み、Sample-While r2の限定した実機確認はユーザー報告PASS。D6独立pinと旧履歴の追加実機確認は未確認 |
 | L4 | 成功したdefinition revision作成時に、明確に対応するnodeとvirtual endpointの最新layoutを新revisionへ一度だけ引き継ぐ | 実装済み。draft graph再投影時の配置保持をフォローアップ中 |
 | L5 | Workflow単位の`flow_direction`。座標とは独立し、座標移動では変更しない | 後続 |
-| L6 | node-local custom portsとedge endpoint override | L6-A payload/store/API/identity/継承/roundtrip、L6-B輪郭投影と描画を実装。L6-C編集UIは後続 |
+| L6 | node-local custom portsとedge endpoint override | L6-A payload/store/API/identity/継承/roundtrip、L6-B輪郭投影と描画、L6-C Graph Edit編集UIを実装。実機ユーザー受入は後続 |
 | L7 | 表示名および属性ラベル等の表示専用metadata | 後続 |
 | L8 | 型別property UI | 後続 |
 
@@ -147,6 +147,17 @@ L6-Aは保存形式・共通identity・API/store・definition revision carry-for
 - Switchのshared trunkは合成edgeで、layout overrideを持たない。raw branchにsource overrideがあればそのbranchだけsource portから独立して描く。他のbranchのshared trunkは維持し、全raw branchが独立した場合だけtrunkとsplit markerを省く。target overrideだけの場合は既存trunkを維持する。
 - ordinary edge、Switch branch、loop body/return、scope endpoint、D6 child、過去executionを同じ契約で扱う。ポート候補表示、選択、ドラッグ、新規portの追加/削除といった編集UIはL6-Cの範囲とする。
 - L6-Bの回帰は全shapeの非正方形と全flow方向、cardinal/vertex重複とalias、内側u/vの輪郭投影、移動/resize、片側/両側override、無効値のside別fallbackと保存値保持、loop展開、Switch幹のbranch分離、D6 scope、pinned execution snapshot、auto経路不変を含む。
+
+## L6-C Graph Edit port editing
+
+- 編集対象は定義Graphの既存Graph Edit modeに限る。通常閲覧、過去definition revision、実行Graphはread-onlyを保ち、L7/L8、runtime、free waypoint、edge接続先変更は扱わない。
+- 選択nodeと選択edgeの両端に、そのscopeで表示中のstandard/custom候補を表示する。standard候補は固定。node右クリックからcustom portを追加し、クリック位置をshape outlineへ投影したnormalized `u/v`をUUID付きで保存する。custom portはoutline上をドラッグでき、右クリックで削除できる。
+- edge endpointは同一display nodeの候補へ画面上12px以内でsnapする。最短候補を選び、同距離ではstandardを優先する。候補外dropは開始状態へ戻す。edge右クリックはsource、target、bothのoverrideを個別にautoへ戻す。
+- Switch shared trunkは合成edgeのまま編集不可。選択raw branchのsource handleはswitch source outlineに置く。branch sourceを指定したraw branchだけを独立描画する。
+- port drag中は該当custom portへ接続したedgeを追従させる。Escで開始状態へ戻し、完了した1 gestureを1つのUndo entryにする。endpoint dragもnode movementやnavigation modeと競合させない。
+- custom port/endpoint overrideはL6-Aのscope、display owner、canonical raw edge keyとL6-Bのshape geometry/resolverを使う。deleteは現在scopeの現在display ownerに属するUUIDだけを削除し、そのownerをendpointとするraw edgeの一致UUID sideだけをautoへ戻す。同じraw edgeの別scope表示、同じUUIDを持つ別owner、反対sideは維持する。
+- custom port、endpoint override、座標はlayout v2全体snapshotのdirty/discard、Undo/Redo、CAS save、reload、draft reprojectionへ含める。shape変更時はcustomを現在outlineへ再投影し、無効standard endpointの既存side別auto fallbackを維持する。
+- 自動回帰はoffscreen GUI eventで追加・移動・削除・cancel、screen distance/tie snap、複数edge、Switch trunk/raw branch、loop/scope virtual endpoint、同一raw edgeの親/子scope投影、Undo/Redo、API write canonicalizationを確認する。関連Graph Edit/layout API/execution pin testsも実行する。Console再起動後の実機ユーザー受入は別途行う。
 
 ## L1 HTTP契約
 
