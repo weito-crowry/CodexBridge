@@ -13,7 +13,7 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | L3 | 実行グラフとのlayout共有 | L3-Aはユーザー報告5/5 PASS（Codex再観測なし）。L3-Bは自動テスト済み、Sample-While r2の限定した実機確認はユーザー報告PASS。D6独立pinと旧履歴の追加実機確認は未確認 |
 | L4 | 成功したdefinition revision作成時に、明確に対応するnodeとvirtual endpointの最新layoutを新revisionへ一度だけ引き継ぐ | 実装済み。draft graph再投影時の配置保持をフォローアップ中 |
 | L5 | Workflow単位の`flow_direction`。座標とは独立し、座標移動では変更しない | 後続 |
-| L6 | node-local custom portsとedge endpoint override | L6-A payload/store/API/identity/継承/roundtrip実装。L6-B輪郭投影、L6-C編集UIは後続 |
+| L6 | node-local custom portsとedge endpoint override | L6-A payload/store/API/identity/継承/roundtrip、L6-B輪郭投影と描画を実装。L6-C編集UIは後続 |
 | L7 | 表示名および属性ラベル等の表示専用metadata | 後続 |
 | L8 | 型別property UI | 後続 |
 
@@ -136,6 +136,17 @@ L6-Aは保存形式・共通identity・API/store・definition revision carry-for
 - L4 node/scope semantic mappingを再利用する。custom portは対応nodeが一意なら座標entryの有無に関係なく引き継ぐ。edge overrideは旧新graphでmapped `source,target,kind,label`が各一意の場合だけ新edge occurrence keyへ付け替える。occurrenceだけでは継承しない。参照不能なendpoint fieldだけを落とし、残る有効fieldと他overrideは維持する。
 - Graph Editはv2を読み込んだ後、既存の座標・shapeを編集して保存するときもcustom portとedge overrideを含めて送り返す。新しいport/endpoint編集や描画は行わない。
 - L6-Aの自動検証対象はv1 read/write compatibility、v2 validationとcanonical identity、migration/rollback/concurrent writer、history/CAS/pin、L4 semantic unique/ambiguous/deleted/port-only carry-forward、D6 exact graph API、GUI v2 coordinate roundtrip、definition hash/ETag不変を含む。L6-B/Cの実機受入とは区別する。
+
+## L6-B port and edge endpoint rendering
+
+- Port候補と端点投影は、通常shapeとloop markerの描画・hit-testで使う`node_shape_path`を輪郭の正本として共用する。標準cardinal keyは画面上の`north/east/south/west`。`vertex:<shape>:<index>`はpath生成と同じpolygon頂点順で、loop markerは既存`_loop_marker_points`の順序と流向変換を使う。ellipseとrounded rectangleにはvertexを作らない。
+- 同じ座標の候補は表示上ひとつにまとめ、cardinalを表示keyに優先する。元のvertex keyはaliasとして解決し、既存保存値を有効にする。vertex keyのshapeが表示nodeの現在shapeと一致しない場合、そのedge sideだけautoへ戻す。
+- custom UUIDの`u,v`はnode-local bounds上の`(u * width, v * height)`を方向点とし、bounds中心から輪郭の外までrayを延長して`shape_boundary_point`で交点を得る。custom portはnode移動、shape/size、loop流向に追従する。
+- 定義graphと実行graphは共通resolverで、scope内のraw canonical edge keyと現在のdisplay endpointを使う。custom UUIDはそのdisplay nodeのscopeにある定義だけを解決する。endpointが非表示、custom UUIDがない、shape固有keyが不一致など解決不能なsideはautoに戻し、保存snapshotは変更しない。execution graphはrunにpinされたLayout Revisionを使う。
+- 明示端点は既存orthogonal routingへ接続し、arrow tipをtarget輪郭に置く。端点nodeの内部と他nodeのboundsを通らない候補経路を選ぶ。edge両sideがautoの場合は従来のgeometry経路をそのまま使う。
+- Switchのshared trunkは合成edgeで、layout overrideを持たない。raw branchにsource overrideがあればそのbranchだけsource portから独立して描く。他のbranchのshared trunkは維持し、全raw branchが独立した場合だけtrunkとsplit markerを省く。target overrideだけの場合は既存trunkを維持する。
+- ordinary edge、Switch branch、loop body/return、scope endpoint、D6 child、過去executionを同じ契約で扱う。ポート候補表示、選択、ドラッグ、新規portの追加/削除といった編集UIはL6-Cの範囲とする。
+- L6-Bの回帰は全shapeの非正方形と全flow方向、cardinal/vertex重複とalias、内側u/vの輪郭投影、移動/resize、片側/両側override、無効値のside別fallbackと保存値保持、loop展開、Switch幹のbranch分離、D6 scope、pinned execution snapshot、auto経路不変を含む。
 
 ## L1 HTTP契約
 
