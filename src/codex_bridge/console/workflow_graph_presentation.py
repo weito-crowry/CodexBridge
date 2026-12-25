@@ -16,11 +16,23 @@ from PySide6.QtWidgets import (
     QGraphicsView,
 )
 
-from ..workflows.layout_types import WORKFLOW_NODE_SHAPES as _WORKFLOW_NODE_SHAPES
-from ..workflows.layout_types import WorkflowNodeShape as _WorkflowNodeShape
+from ..workflows.layout_types import (
+    WORKFLOW_NODE_SHAPES as _WORKFLOW_NODE_SHAPES,
+)
+from ..workflows.layout_types import (
+    WorkflowEdgeSelection as _WorkflowEdgeSelection,
+)
+from ..workflows.layout_types import (
+    WorkflowNodeShape as _WorkflowNodeShape,
+)
+from ..workflows.layout_types import (
+    workflow_edge_selection_identities as _workflow_edge_selection_identities,
+)
 
 WORKFLOW_NODE_SHAPES = _WORKFLOW_NODE_SHAPES
+WorkflowEdgeSelection = _WorkflowEdgeSelection
 WorkflowNodeShape = _WorkflowNodeShape
+workflow_edge_selection_identities = _workflow_edge_selection_identities
 WorkflowFlowDirection = Literal["top_to_bottom", "left_to_right", "right_to_left", "bottom_to_top"]
 _LOOP_MODES = frozenset({"for", "while", "repeat-until"})
 WORKFLOW_GRAPH_LAYOUT_GRID_SPACING = 20
@@ -42,35 +54,6 @@ class WorkflowEdgeGeometry:
     points: tuple[QPointF, ...]
     start: QPointF
     end: QPointF
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowEdgeSelection:
-    """Stable identity for one rendered edge or a Switch common trunk."""
-
-    source: str
-    target: str
-    kind: str
-    label: str
-    occurrence: int
-
-    @property
-    def is_trunk(self) -> bool:
-        return self.kind == "switch_trunk"
-
-
-def workflow_edge_selection_identities(
-    edges: Sequence[tuple[str, str, str, str]],
-) -> tuple[WorkflowEdgeSelection, ...]:
-    """Identify repeated raw edges by their occurrence within the same tuple."""
-    occurrences: dict[tuple[str, str, str, str], int] = {}
-    identities: list[WorkflowEdgeSelection] = []
-    for source, target, kind, label in edges:
-        key = (source, target, kind, label)
-        occurrence = occurrences.get(key, 0)
-        occurrences[key] = occurrence + 1
-        identities.append(WorkflowEdgeSelection(source, target, kind, label, occurrence))
-    return tuple(identities)
 
 
 def workflow_edge_selection_at(

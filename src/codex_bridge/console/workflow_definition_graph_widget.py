@@ -180,7 +180,29 @@ def _layout_identity_graph(model: WorkflowDefinitionGraph) -> dict[str, object]:
             }
             for scope in model.scopes
         ],
+        "edges": [
+            {
+                "source": edge.source,
+                "target": edge.target,
+                "kind": edge.kind,
+                "label": edge.label or "",
+            }
+            for edge in model.edges
+        ],
     }
+
+
+def _layout_edge_keys_by_scope(model: WorkflowDefinitionGraph) -> dict[str, set[str]]:
+    visible_nodes = _layout_display_items_by_scope(model)
+    identities = workflow_edge_selection_identities(
+        tuple((edge.source, edge.target, edge.kind, edge.label or "") for edge in model.edges)
+    )
+    result: dict[str, set[str]] = {scope_pointer: set() for scope_pointer in visible_nodes}
+    for identity in identities:
+        for scope_pointer, members in visible_nodes.items():
+            if identity.source in members or identity.target in members:
+                result[scope_pointer].add(identity.canonical_key)
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -591,11 +613,17 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._layout_preview_positions: dict[LayoutItemIdentity, QPointF] = {}
         self._draft_layout_entries: dict[LayoutItemIdentity, dict[str, object]] = {}
         self._draft_layout_baseline_entries: dict[LayoutItemIdentity, dict[str, object]] = {}
+        self._draft_layout_custom_ports_by_scope: dict[str, object] = {}
+        self._draft_layout_edge_endpoint_overrides_by_scope: dict[str, object] = {}
+        self._draft_layout_baseline_custom_ports_by_scope: dict[str, object] = {}
+        self._draft_layout_baseline_edge_endpoint_overrides_by_scope: dict[str, object] = {}
         self._draft_layout_projection_active = False
         self._draft_layout_preview_dirty = False
         self._layout_source_identity: LayoutSourceIdentity | None = None
         self._layout_source_model: WorkflowDefinitionGraph | None = None
         self._saved_layout_nodes: dict[tuple[str, str], dict[str, object]] = {}
+        self._saved_layout_custom_ports_by_scope: dict[str, object] = {}
+        self._saved_layout_edge_endpoint_overrides_by_scope: dict[str, object] = {}
         self._saved_layout_definition_id: str | None = None
         self._saved_layout_definition_revision: int | None = None
         self._saved_layout_loaded = False
@@ -1255,11 +1283,15 @@ class WorkflowDefinitionGraphWidget(QWidget):
         for (scope_pointer, node_pointer), value in self._saved_layout_nodes.items():
             scopes.setdefault(scope_pointer, {})[node_pointer] = dict(value)
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "scopes": {
                 scope_pointer: {node_pointer: nodes[node_pointer] for node_pointer in sorted(nodes)}
                 for scope_pointer, nodes in sorted(scopes.items())
             },
+            "custom_ports_by_scope": dict(self._saved_layout_custom_ports_by_scope),
+            "edge_endpoint_overrides_by_scope": dict(
+                self._saved_layout_edge_endpoint_overrides_by_scope
+            ),
         }
 
     def layout_preview_snapshot(self) -> dict[str, object] | None:
@@ -1332,13 +1364,21 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 if legacy_loop_pointer is not None and legacy_loop_pointer in nodes:
                     nodes.pop(legacy_loop_pointer)
 
+        if self._draft_layout_projection_active:
+            custom_ports = self._draft_layout_custom_ports_by_scope
+            edge_overrides = self._draft_layout_edge_endpoint_overrides_by_scope
+        else:
+            custom_ports = self._saved_layout_custom_ports_by_scope
+            edge_overrides = self._saved_layout_edge_endpoint_overrides_by_scope
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "scopes": {
                 scope_pointer: {node_pointer: nodes[node_pointer] for node_pointer in sorted(nodes)}
                 for scope_pointer, nodes in sorted(scopes.items())
                 if nodes
             },
+            "custom_ports_by_scope": dict(custom_ports),
+            "edge_endpoint_overrides_by_scope": dict(edge_overrides),
         }
 
     @staticmethod
@@ -2034,35 +2074,67 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     reprojected_property_path = previous_property_path
         carried_entries: dict[LayoutItemIdentity, dict[str, object]] = {}
         carried_baseline_entries: dict[LayoutItemIdentity, dict[str, object]] = {}
+        carried_custom_ports: dict[str, object] = {}
+        carried_edge_overrides: dict[str, object] = {}
+        carried_baseline_custom_ports: dict[str, object] = {}
+        carried_baseline_edge_overrides: dict[str, object] = {}
         if can_carry_layout and previous_layout_model is not None and source_layout is not None:
             if next_model.error is None:
-                carried_entries = self._carry_forward_draft_layout_entries(
+                (
+                    carried_entries,
+                    carried_custom_ports,
+                    carried_edge_overrides,
+                ) = self._carry_forward_draft_layout_snapshot(
                     source_layout, previous_layout_model, next_model
                 )
                 if baseline_layout is not None:
-                    carried_baseline_entries = self._carry_forward_draft_layout_entries(
+                    (
+                        carried_baseline_entries,
+                        carried_baseline_custom_ports,
+                        carried_baseline_edge_overrides,
+                    ) = self._carry_forward_draft_layout_snapshot(
                         baseline_layout, previous_layout_model, next_model
                     )
             else:
                 carried_entries = self._flatten_draft_layout_snapshot(source_layout)
+                carried_custom_ports = self._layout_snapshot_metadata(
+                    source_layout, "custom_ports_by_scope"
+                )
+                carried_edge_overrides = self._layout_snapshot_metadata(
+                    source_layout, "edge_endpoint_overrides_by_scope"
+                )
                 if baseline_layout is not None:
                     carried_baseline_entries = self._flatten_draft_layout_snapshot(baseline_layout)
+                    carried_baseline_custom_ports = self._layout_snapshot_metadata(
+                        baseline_layout, "custom_ports_by_scope"
+                    )
+                    carried_baseline_edge_overrides = self._layout_snapshot_metadata(
+                        baseline_layout, "edge_endpoint_overrides_by_scope"
+                    )
 
         if source_changed and can_carry_layout:
             self._draft_layout_entries = carried_entries
             self._draft_layout_baseline_entries = carried_baseline_entries
+            self._draft_layout_custom_ports_by_scope = carried_custom_ports
+            self._draft_layout_edge_endpoint_overrides_by_scope = carried_edge_overrides
+            self._draft_layout_baseline_custom_ports_by_scope = carried_baseline_custom_ports
+            self._draft_layout_baseline_edge_endpoint_overrides_by_scope = (
+                carried_baseline_edge_overrides
+            )
             self._draft_layout_projection_active = True
             self._draft_layout_preview_dirty = previous_layout_preview_dirty
         elif source_changed:
             self._clear_saved_layout_baseline()
             self._draft_layout_entries.clear()
             self._draft_layout_baseline_entries.clear()
+            self._clear_draft_layout_metadata()
             self._draft_layout_projection_active = False
             self._draft_layout_preview_dirty = False
         elif layout_source_identity != self._layout_source_identity:
             self._clear_saved_layout_baseline()
             self._draft_layout_entries.clear()
             self._draft_layout_baseline_entries.clear()
+            self._clear_draft_layout_metadata()
             self._draft_layout_projection_active = False
             self._draft_layout_preview_dirty = False
         self._layout_source_identity = layout_source_identity
@@ -2117,12 +2189,17 @@ class WorkflowDefinitionGraphWidget(QWidget):
         )
         return True
 
-    def _carry_forward_draft_layout_entries(
+    @staticmethod
+    def _layout_snapshot_metadata(layout: Mapping[str, object], key: str) -> dict[str, object]:
+        value = layout.get(key)
+        return dict(value) if isinstance(value, Mapping) else {}
+
+    def _carry_forward_draft_layout_snapshot(
         self,
         source_layout: Mapping[str, object],
         previous_model: WorkflowDefinitionGraph,
         next_model: WorkflowDefinitionGraph,
-    ) -> dict[LayoutItemIdentity, dict[str, object]]:
+    ) -> tuple[dict[LayoutItemIdentity, dict[str, object]], dict[str, object], dict[str, object]]:
         try:
             carried = carry_forward_definition_layout(
                 source_layout,
@@ -2130,9 +2207,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 _layout_identity_graph(next_model),
                 previous_nodes_by_scope=_layout_display_items_by_scope(previous_model),
                 new_nodes_by_scope=_layout_display_items_by_scope(next_model),
+                previous_edges_by_scope=_layout_edge_keys_by_scope(previous_model),
+                new_edges_by_scope=_layout_edge_keys_by_scope(next_model),
             )
         except (TypeError, ValueError):
-            return {}
+            return {}, {}, {}
         entries: dict[LayoutItemIdentity, dict[str, object]] = {}
         raw_scopes = carried.get("scopes")
         if isinstance(raw_scopes, Mapping):
@@ -2142,7 +2221,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 for display_id, raw_entry in raw_entries.items():
                     if isinstance(display_id, str) and isinstance(raw_entry, Mapping):
                         entries[(scope_pointer, display_id)] = dict(raw_entry)
-        return entries
+        return (
+            entries,
+            self._layout_snapshot_metadata(carried, "custom_ports_by_scope"),
+            self._layout_snapshot_metadata(carried, "edge_endpoint_overrides_by_scope"),
+        )
 
     def _map_reprojected_view_state(
         self,
@@ -2298,15 +2381,38 @@ class WorkflowDefinitionGraphWidget(QWidget):
             scopes: dict[str, dict[str, dict[str, object]]] = {}
             for (scope_pointer, display_id), entry in self._draft_layout_baseline_entries.items():
                 scopes.setdefault(scope_pointer, {})[display_id] = dict(entry)
-            return {"schema_version": 1, "scopes": scopes}
+            return {
+                "schema_version": 2,
+                "scopes": scopes,
+                "custom_ports_by_scope": dict(self._draft_layout_baseline_custom_ports_by_scope),
+                "edge_endpoint_overrides_by_scope": dict(
+                    self._draft_layout_baseline_edge_endpoint_overrides_by_scope
+                ),
+            }
         if self._saved_layout_loaded:
             return self._saved_layout_snapshot()
-        return {"schema_version": 1, "scopes": {}}
+        return {
+            "schema_version": 2,
+            "scopes": {},
+            "custom_ports_by_scope": {},
+            "edge_endpoint_overrides_by_scope": {},
+        }
 
     def _draft_layout_snapshot_for_reprojection(self) -> dict[str, object]:
         scopes: dict[str, dict[str, dict[str, object]]] = {}
         if self._layout_reset_all_preview:
-            return {"schema_version": 1, "scopes": scopes}
+            if self._draft_layout_projection_active:
+                custom_ports = self._draft_layout_custom_ports_by_scope
+                edge_overrides = self._draft_layout_edge_endpoint_overrides_by_scope
+            else:
+                custom_ports = self._saved_layout_custom_ports_by_scope
+                edge_overrides = self._saved_layout_edge_endpoint_overrides_by_scope
+            return {
+                "schema_version": 2,
+                "scopes": scopes,
+                "custom_ports_by_scope": dict(custom_ports),
+                "edge_endpoint_overrides_by_scope": dict(edge_overrides),
+            }
 
         if self._draft_layout_projection_active:
             for (scope_pointer, display_id), entry in self._draft_layout_entries.items():
@@ -2358,15 +2464,33 @@ class WorkflowDefinitionGraphWidget(QWidget):
             else:
                 shape_entry["shape"] = shape
 
-        return {"schema_version": 1, "scopes": scopes}
+        if self._draft_layout_projection_active:
+            custom_ports = self._draft_layout_custom_ports_by_scope
+            edge_overrides = self._draft_layout_edge_endpoint_overrides_by_scope
+        else:
+            custom_ports = self._saved_layout_custom_ports_by_scope
+            edge_overrides = self._saved_layout_edge_endpoint_overrides_by_scope
+        return {
+            "schema_version": 2,
+            "scopes": scopes,
+            "custom_ports_by_scope": dict(custom_ports),
+            "edge_endpoint_overrides_by_scope": dict(edge_overrides),
+        }
 
     def clear_draft_layout_projection(self) -> None:
         self._draft_layout_entries.clear()
         self._draft_layout_baseline_entries.clear()
+        self._clear_draft_layout_metadata()
         self._draft_layout_projection_active = False
         self._draft_layout_preview_dirty = False
         self._layout_source_identity = None
         self._layout_source_model = None
+
+    def _clear_draft_layout_metadata(self) -> None:
+        self._draft_layout_custom_ports_by_scope.clear()
+        self._draft_layout_edge_endpoint_overrides_by_scope.clear()
+        self._draft_layout_baseline_custom_ports_by_scope.clear()
+        self._draft_layout_baseline_edge_endpoint_overrides_by_scope.clear()
 
     def mark_source_stale(self) -> None:
         self._layout_preview_generation += 1
@@ -2426,6 +2550,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
 
     def _clear_saved_layout_baseline(self) -> None:
         self._saved_layout_nodes.clear()
+        self._saved_layout_custom_ports_by_scope.clear()
+        self._saved_layout_edge_endpoint_overrides_by_scope.clear()
         self._saved_layout_definition_id = None
         self._saved_layout_definition_revision = None
         self._saved_layout_loaded = False
@@ -2474,6 +2600,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
             normalized[(scope_pointer, node_pointer)] = normalized_value
 
         prior_nodes = self._saved_layout_nodes
+        custom_ports = dict(parsed_layout.custom_ports_by_scope or {})
+        edge_overrides = dict(parsed_layout.edge_endpoint_overrides_by_scope or {})
         prior_identity = (
             self._saved_layout_definition_id,
             self._saved_layout_definition_revision,
@@ -2481,6 +2609,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         )
         if prior_identity == (definition_id, definition_revision, layout_revision) and (
             prior_nodes == normalized
+            and self._saved_layout_custom_ports_by_scope == custom_ports
+            and self._saved_layout_edge_endpoint_overrides_by_scope == edge_overrides
         ):
             self._saved_layout_loaded = True
             self._layout_load_in_flight = False
@@ -2490,6 +2620,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if self._saved_layout_loaded and (
             prior_identity != (definition_id, definition_revision, layout_revision)
             or prior_nodes != normalized
+            or self._saved_layout_custom_ports_by_scope != custom_ports
+            or self._saved_layout_edge_endpoint_overrides_by_scope != edge_overrides
         ):
             self._invalidate_layout_history()
         selected_nodes = self._movable_pointers_from_selected_items()
@@ -2506,6 +2638,8 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._layout_source_identity = (definition_id, definition_revision)
         self._layout_source_model = model
         self._saved_layout_nodes = normalized
+        self._saved_layout_custom_ports_by_scope = custom_ports
+        self._saved_layout_edge_endpoint_overrides_by_scope = edge_overrides
         self._saved_layout_definition_id = definition_id
         self._saved_layout_definition_revision = definition_revision
         self._saved_layout_loaded = True

@@ -58,6 +58,7 @@ from .definitions import (
     WorkflowDefinitionRepository,
 )
 from .graph import _project_workflow_graph_for_d6, project_workflow_graph
+from .layout_types import workflow_edge_selection_identities
 from .service import (
     WorkflowConcurrencyConflict,
     WorkflowInputInvalid,
@@ -1127,12 +1128,15 @@ def _carry_forward_layout_after_update(
         new_graph = _project_revision_graph(repository, updated, enable_d6=enable_d6)
         previous_nodes_by_scope = _layout_nodes_by_scope(previous_graph)
         new_nodes_by_scope = _layout_nodes_by_scope(new_graph)
+        previous_edges_by_scope = _layout_edges_by_scope(previous_graph, previous_nodes_by_scope)
+        new_edges_by_scope = _layout_edges_by_scope(new_graph, new_nodes_by_scope)
         stage = "source_read"
         store = _layout_store(repository)
         source = store.get(
             original.definition_id,
             original.revision,
             valid_nodes_by_scope=previous_nodes_by_scope,
+            valid_edges_by_scope=previous_edges_by_scope,
         )
         if source.layout_revision == 0:
             return
@@ -1143,9 +1147,17 @@ def _carry_forward_layout_after_update(
             new_graph,
             previous_nodes_by_scope=previous_nodes_by_scope,
             new_nodes_by_scope=new_nodes_by_scope,
+            previous_edges_by_scope=previous_edges_by_scope,
+            new_edges_by_scope=new_edges_by_scope,
         )
         scopes = carried.get("scopes")
-        if not isinstance(scopes, Mapping) or not scopes:
+        if not isinstance(scopes, Mapping):
+            return
+        has_carried_metadata = any(
+            isinstance(carried.get(key), Mapping) and bool(carried[key])
+            for key in ("custom_ports_by_scope", "edge_endpoint_overrides_by_scope")
+        )
+        if not scopes and not has_carried_metadata:
             return
         stage = "target_cas_save"
         store.save(
@@ -1154,6 +1166,7 @@ def _carry_forward_layout_after_update(
             expected_layout_revision=0,
             layout=carried,
             valid_nodes_by_scope=new_nodes_by_scope,
+            valid_edges_by_scope=new_edges_by_scope,
         )
     except Exception as error:
         _LOGGER.warning(
@@ -1177,11 +1190,13 @@ def _get_definition_layout(
     revision, graph = _project_definition_graph(
         repository, definition_id, definition_revision, enable_d6=enable_d6
     )
+    valid_nodes_by_scope = _layout_nodes_by_scope(graph)
     return _layout_store(repository).get(
         revision.definition_id,
         revision.revision,
         layout_revision=layout_revision,
-        valid_nodes_by_scope=_layout_nodes_by_scope(graph),
+        valid_nodes_by_scope=valid_nodes_by_scope,
+        valid_edges_by_scope=_layout_edges_by_scope(graph, valid_nodes_by_scope),
     )
 
 
@@ -1197,12 +1212,14 @@ def _list_definition_layouts(
     revision, graph = _project_definition_graph(
         repository, definition_id, definition_revision, enable_d6=enable_d6
     )
+    valid_nodes_by_scope = _layout_nodes_by_scope(graph)
     return _layout_store(repository).list_history(
         revision.definition_id,
         revision.revision,
         limit=limit,
         cursor=cursor,
-        valid_nodes_by_scope=_layout_nodes_by_scope(graph),
+        valid_nodes_by_scope=valid_nodes_by_scope,
+        valid_edges_by_scope=_layout_edges_by_scope(graph, valid_nodes_by_scope),
     )
 
 
@@ -1218,13 +1235,15 @@ def _save_definition_layout(
     revision, graph = _project_definition_graph(
         repository, definition_id, definition_revision, enable_d6=enable_d6
     )
+    valid_nodes_by_scope = _layout_nodes_by_scope(graph)
     with repository.latest_revision_write_guard(revision.definition_id, revision.revision):
         return _layout_store(repository).save(
             revision.definition_id,
             revision.revision,
             expected_layout_revision=expected_layout_revision,
             layout=layout,
-            valid_nodes_by_scope=_layout_nodes_by_scope(graph),
+            valid_nodes_by_scope=valid_nodes_by_scope,
+            valid_edges_by_scope=_layout_edges_by_scope(graph, valid_nodes_by_scope),
         )
 
 
@@ -1314,6 +1333,39 @@ def _layout_nodes_by_scope(graph: Mapping[str, Any]) -> dict[str, set[str]]:
             visible.add(cast(str, scope["entry_node"]))
             visible.add(cast(str, scope["exit_node"]))
         result[scope_pointer] = visible
+    return result
+
+
+def _layout_edges_by_scope(
+    graph: Mapping[str, Any], valid_nodes_by_scope: Mapping[str, set[str]]
+) -> dict[str, set[str]]:
+    raw_edges = graph.get("edges")
+    if not isinstance(raw_edges, list):
+        raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
+    edge_values: list[tuple[str, str, str, str]] = []
+    for edge in raw_edges:
+        if not isinstance(edge, Mapping):
+            raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
+        source = edge.get("source")
+        target = edge.get("target")
+        kind = edge.get("kind")
+        label = edge.get("label", "")
+        if label is None:
+            label = ""
+        if (
+            not isinstance(source, str)
+            or not isinstance(target, str)
+            or not isinstance(kind, str)
+            or not isinstance(label, str)
+        ):
+            raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable")
+        edge_values.append((source, target, kind, label))
+    identities = workflow_edge_selection_identities(edge_values)
+    result: dict[str, set[str]] = {scope: set() for scope in valid_nodes_by_scope}
+    for selection in identities:
+        for scope_pointer, visible_nodes in valid_nodes_by_scope.items():
+            if selection.source in visible_nodes or selection.target in visible_nodes:
+                result[scope_pointer].add(selection.canonical_key)
     return result
 
 

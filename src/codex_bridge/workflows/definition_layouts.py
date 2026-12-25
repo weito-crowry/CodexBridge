@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 from typing import Any, cast
+from uuid import UUID
 
 from .definitions import (
     DefinitionInvalid,
@@ -20,7 +21,11 @@ from .definitions import (
     _validate_definition_id,
     _validate_revision,
 )
-from .layout_types import WORKFLOW_NODE_SHAPES
+from .layout_types import (
+    WORKFLOW_NODE_SHAPES,
+    is_standard_workflow_port_key,
+    parse_workflow_edge_key,
+)
 
 _DATABASE_NAME = "definition_layouts.sqlite"
 _TABLE = "workflow_definition_layout_revisions"
@@ -32,7 +37,7 @@ _COLUMNS = (
     "schema_version",
     "payload_json",
 )
-_TABLE_DDL = (
+_TABLE_DDL_V1 = (
     f"CREATE TABLE {_TABLE} ("
     "definition_id TEXT NOT NULL, "
     "definition_revision INTEGER NOT NULL CHECK(definition_revision >= 1), "
@@ -42,7 +47,23 @@ _TABLE_DDL = (
     "payload_json TEXT NOT NULL, "
     "PRIMARY KEY(definition_id, definition_revision, layout_revision))"
 )
-_EMPTY_LAYOUT: dict[str, Any] = {"schema_version": 1, "scopes": {}}
+_TABLE_DDL = (
+    f"CREATE TABLE {_TABLE} ("
+    "definition_id TEXT NOT NULL, "
+    "definition_revision INTEGER NOT NULL CHECK(definition_revision >= 1), "
+    "layout_revision INTEGER NOT NULL CHECK(layout_revision >= 1), "
+    "created_at TEXT NOT NULL, "
+    "schema_version INTEGER NOT NULL CHECK(schema_version IN (1, 2)), "
+    "payload_json TEXT NOT NULL, "
+    "PRIMARY KEY(definition_id, definition_revision, layout_revision))"
+)
+_EMPTY_LAYOUT: dict[str, Any] = {
+    "schema_version": 2,
+    "scopes": {},
+    "custom_ports_by_scope": {},
+    "edge_endpoint_overrides_by_scope": {},
+}
+_EMPTY_LAYOUT_V1: dict[str, Any] = {"schema_version": 1, "scopes": {}}
 _MAX_COORDINATE = 10_000_000
 _MAX_SQLITE_INTEGER = 9_223_372_036_854_775_807
 _DEFAULT_HISTORY_LIMIT = 50
@@ -78,6 +99,7 @@ class WorkflowDefinitionLayoutStore:
         definition_revision: int,
         *,
         valid_nodes_by_scope: Mapping[str, Collection[str]],
+        valid_edges_by_scope: Mapping[str, Collection[str]] | None = None,
         layout_revision: int | None = None,
     ) -> DefinitionLayoutRevision:
         canonical_id = _validate_definition_id(definition_id)
@@ -124,6 +146,7 @@ class WorkflowDefinitionLayoutStore:
                 definition_revision,
                 row,
                 valid_nodes_by_scope=valid_nodes_by_scope,
+                valid_edges_by_scope=valid_edges_by_scope,
             )
         except (DefinitionNotFound, DefinitionInvalid, DefinitionRepositoryUnavailable):
             raise
@@ -171,6 +194,7 @@ class WorkflowDefinitionLayoutStore:
         definition_revision: int,
         *,
         valid_nodes_by_scope: Mapping[str, Collection[str]],
+        valid_edges_by_scope: Mapping[str, Collection[str]] | None = None,
         limit: int = _DEFAULT_HISTORY_LIMIT,
         cursor: int | None = None,
     ) -> DefinitionLayoutPage:
@@ -209,6 +233,7 @@ class WorkflowDefinitionLayoutStore:
                     definition_revision,
                     row,
                     valid_nodes_by_scope=valid_nodes_by_scope,
+                    valid_edges_by_scope=valid_edges_by_scope,
                 )
                 for row in selected
             )
@@ -231,11 +256,15 @@ class WorkflowDefinitionLayoutStore:
         expected_layout_revision: int,
         layout: object,
         valid_nodes_by_scope: Mapping[str, Collection[str]],
+        valid_edges_by_scope: Mapping[str, Collection[str]] | None = None,
     ) -> DefinitionLayoutRevision:
         canonical_id = _validate_definition_id(definition_id)
         _validate_revision(definition_revision)
         _validate_layout_revision(expected_layout_revision)
-        canonical_layout = _canonicalize_layout(layout, valid_nodes_by_scope)
+        legacy_input = isinstance(layout, Mapping) and layout.get("schema_version") == 1
+        canonical_layout = _canonicalize_write_layout(
+            layout, valid_nodes_by_scope, valid_edges_by_scope
+        )
         payload_json = _canonical_json(canonical_layout)
 
         database = self._database_path(create=True)
@@ -284,7 +313,28 @@ class WorkflowDefinitionLayoutStore:
                     definition_revision,
                     row,
                     valid_nodes_by_scope=valid_nodes_by_scope,
+                    valid_edges_by_scope=valid_edges_by_scope,
                 )
+                if legacy_input and row["schema_version"] == 2:
+                    existing_layout = _layout_from_row(
+                        canonical_id,
+                        definition_revision,
+                        row,
+                        valid_nodes_by_scope=valid_nodes_by_scope,
+                        valid_edges_by_scope=valid_edges_by_scope,
+                    ).layout
+                    canonical_layout["custom_ports_by_scope"] = existing_layout[
+                        "custom_ports_by_scope"
+                    ]
+                    canonical_layout["edge_endpoint_overrides_by_scope"] = existing_layout[
+                        "edge_endpoint_overrides_by_scope"
+                    ]
+                    canonical_layout = _canonicalize_layout(
+                        canonical_layout,
+                        valid_nodes_by_scope,
+                        valid_edges_by_scope,
+                    )
+                    payload_json = _canonical_json(canonical_layout)
             if current_revision != expected_layout_revision:
                 raise DefinitionLayoutConflict("workflow definition layout changed")
 
@@ -307,6 +357,7 @@ class WorkflowDefinitionLayoutStore:
                     definition_revision,
                     saved,
                     valid_nodes_by_scope=valid_nodes_by_scope,
+                    valid_edges_by_scope=valid_edges_by_scope,
                 )
 
             next_revision = current_revision + 1
@@ -314,7 +365,7 @@ class WorkflowDefinitionLayoutStore:
             connection.execute(
                 f"INSERT INTO {_TABLE} "
                 "(definition_id, definition_revision, layout_revision, created_at, "
-                "schema_version, payload_json) VALUES (?, ?, ?, ?, 1, ?)",
+                "schema_version, payload_json) VALUES (?, ?, ?, ?, 2, ?)",
                 (canonical_id, definition_revision, next_revision, created_at, payload_json),
             )
             connection.execute("COMMIT")
@@ -323,7 +374,7 @@ class WorkflowDefinitionLayoutStore:
                 definition_revision,
                 next_revision,
                 created_at,
-                1,
+                2,
                 canonical_layout,
             )
         except (DefinitionInvalid, DefinitionLayoutConflict, DefinitionRepositoryUnavailable):
@@ -408,14 +459,16 @@ class WorkflowDefinitionLayoutStore:
             "SELECT name FROM sqlite_master WHERE type IN ('index', 'trigger') "
             "AND name NOT LIKE 'sqlite_%'"
         ).fetchall()
+        expected_ddl = _TABLE_DDL_V1 if version is not None and version[0] == 1 else _TABLE_DDL
         if (
             version is None
-            or version[0] != 1
+            or version[0] not in {1, 2}
             or table is None
             or tables != {_TABLE}
             or columns != _COLUMNS
             or column_schema != expected_column_schema
-            or " ".join(str(table[1]).split()).casefold() != " ".join(_TABLE_DDL.split()).casefold()
+            or " ".join(str(table[1]).split()).casefold()
+            != " ".join(expected_ddl.split()).casefold()
             or auxiliary_objects
         ):
             raise DefinitionRepositoryUnavailable(
@@ -438,7 +491,18 @@ class WorkflowDefinitionLayoutStore:
                     "workflow definition layout storage is unavailable"
                 )
             connection.execute(_TABLE_DDL)
-            connection.execute("PRAGMA user_version=1")
+            connection.execute("PRAGMA user_version=2")
+        elif version[0] == 1:
+            cls._check_schema(connection)
+            legacy_table = f"{_TABLE}_v1_migration"
+            connection.execute(f"ALTER TABLE {_TABLE} RENAME TO {legacy_table}")
+            connection.execute(_TABLE_DDL)
+            connection.execute(
+                f"INSERT INTO {_TABLE} ({', '.join(_COLUMNS)}) "
+                f"SELECT {', '.join(_COLUMNS)} FROM {legacy_table}"
+            )
+            connection.execute(f"DROP TABLE {legacy_table}")
+            connection.execute("PRAGMA user_version=2")
         cls._check_schema(connection)
 
 
@@ -449,7 +513,7 @@ def _empty_revision(definition_id: str, definition_revision: int) -> DefinitionL
         0,
         None,
         1,
-        {"schema_version": 1, "scopes": {}},
+        dict(_EMPTY_LAYOUT_V1),
     )
 
 
@@ -461,11 +525,25 @@ def _validate_layout_revision(revision: object) -> None:
 def _canonicalize_layout(
     value: object,
     valid_nodes_by_scope: Mapping[str, Collection[str]],
+    valid_edges_by_scope: Mapping[str, Collection[str]] | None = None,
 ) -> dict[str, Any]:
-    if not isinstance(value, Mapping) or set(value) != {"schema_version", "scopes"}:
+    if not isinstance(value, Mapping):
         raise DefinitionInvalid("workflow definition layout is invalid")
-    if type(value.get("schema_version")) is not int or value.get("schema_version") != 1:
+    schema_version = value.get("schema_version")
+    if type(schema_version) is not int or schema_version not in {1, 2}:
         raise DefinitionInvalid("workflow definition layout schema is invalid")
+    expected_keys = (
+        {"schema_version", "scopes"}
+        if schema_version == 1
+        else {
+            "schema_version",
+            "scopes",
+            "custom_ports_by_scope",
+            "edge_endpoint_overrides_by_scope",
+        }
+    )
+    if set(value) != expected_keys:
+        raise DefinitionInvalid("workflow definition layout is invalid")
     scopes_value = value.get("scopes")
     if not isinstance(scopes_value, Mapping):
         raise DefinitionInvalid("workflow definition layout scopes are invalid")
@@ -504,7 +582,160 @@ def _canonicalize_layout(
                 if legacy_pointer in nodes:
                     raise DefinitionInvalid("workflow definition layout has duplicate loop start")
         scopes[scope_pointer] = nodes
-    return {"schema_version": 1, "scopes": scopes}
+    if schema_version == 1:
+        return {"schema_version": 1, "scopes": scopes}
+
+    custom_ports = _canonicalize_custom_ports(
+        value.get("custom_ports_by_scope"), valid_nodes_by_scope
+    )
+    edge_overrides = _canonicalize_edge_overrides(
+        value.get("edge_endpoint_overrides_by_scope"),
+        valid_nodes_by_scope,
+        valid_edges_by_scope or {},
+        custom_ports,
+    )
+    return {
+        "schema_version": 2,
+        "scopes": scopes,
+        "custom_ports_by_scope": custom_ports,
+        "edge_endpoint_overrides_by_scope": edge_overrides,
+    }
+
+
+def _canonicalize_write_layout(
+    value: object,
+    valid_nodes_by_scope: Mapping[str, Collection[str]],
+    valid_edges_by_scope: Mapping[str, Collection[str]] | None,
+) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise DefinitionInvalid("workflow definition layout is invalid")
+    if value.get("schema_version") == 1:
+        v1_layout = _canonicalize_layout(value, valid_nodes_by_scope, valid_edges_by_scope)
+        value = {
+            "schema_version": 2,
+            "scopes": v1_layout["scopes"],
+            "custom_ports_by_scope": {},
+            "edge_endpoint_overrides_by_scope": {},
+        }
+    return _canonicalize_layout(value, valid_nodes_by_scope, valid_edges_by_scope)
+
+
+def _canonicalize_custom_ports(
+    value: object,
+    valid_nodes_by_scope: Mapping[str, Collection[str]],
+) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise DefinitionInvalid("workflow definition custom ports are invalid")
+    result: dict[str, Any] = {}
+    seen_ids: set[str] = set()
+    for scope_pointer, nodes_value in value.items():
+        if not isinstance(scope_pointer, str) or scope_pointer not in valid_nodes_by_scope:
+            raise DefinitionInvalid("workflow definition custom port scope is invalid")
+        if not isinstance(nodes_value, Mapping):
+            raise DefinitionInvalid("workflow definition custom port nodes are invalid")
+        nodes: dict[str, Any] = {}
+        for node_pointer, ports_value in nodes_value.items():
+            if (
+                not isinstance(node_pointer, str)
+                or node_pointer not in valid_nodes_by_scope[scope_pointer]
+            ):
+                raise DefinitionInvalid("workflow definition custom port node is invalid")
+            if not isinstance(ports_value, Mapping):
+                raise DefinitionInvalid("workflow definition custom ports are invalid")
+            ports: dict[str, Any] = {}
+            for port_id, coordinates in ports_value.items():
+                if not isinstance(port_id, str) or _canonical_uuid(port_id) is None:
+                    raise DefinitionInvalid("workflow definition custom port UUID is invalid")
+                if port_id in seen_ids:
+                    raise DefinitionInvalid("workflow definition custom port UUID is duplicated")
+                if not isinstance(coordinates, Mapping) or set(coordinates) != {"u", "v"}:
+                    raise DefinitionInvalid(
+                        "workflow definition custom port coordinates are invalid"
+                    )
+                u = _normalized_fraction(coordinates["u"])
+                v = _normalized_fraction(coordinates["v"])
+                if u == 0.5 and v == 0.5:
+                    raise DefinitionInvalid("workflow definition custom port cannot be at center")
+                seen_ids.add(port_id)
+                ports[port_id] = {"u": u, "v": v}
+            if ports:
+                nodes[node_pointer] = ports
+        if nodes:
+            result[scope_pointer] = nodes
+    return result
+
+
+def _canonicalize_edge_overrides(
+    value: object,
+    valid_nodes_by_scope: Mapping[str, Collection[str]],
+    valid_edges_by_scope: Mapping[str, Collection[str]],
+    custom_ports: Mapping[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise DefinitionInvalid("workflow definition edge overrides are invalid")
+    result: dict[str, Any] = {}
+    for scope_pointer, edges_value in value.items():
+        if not isinstance(scope_pointer, str) or scope_pointer not in valid_nodes_by_scope:
+            raise DefinitionInvalid("workflow definition edge override scope is invalid")
+        if not isinstance(edges_value, Mapping):
+            raise DefinitionInvalid("workflow definition edge overrides are invalid")
+        edges: dict[str, Any] = {}
+        for edge_key, override_value in edges_value.items():
+            selection = parse_workflow_edge_key(edge_key)
+            if selection is None or edge_key not in valid_edges_by_scope.get(scope_pointer, ()):
+                raise DefinitionInvalid("workflow definition edge key is invalid")
+            if (
+                not isinstance(override_value, Mapping)
+                or not set(override_value) <= {"source", "target"}
+                or not override_value
+            ):
+                raise DefinitionInvalid("workflow definition edge override is invalid")
+            normalized: dict[str, str] = {}
+            for side in ("source", "target"):
+                if side not in override_value:
+                    continue
+                endpoint = override_value[side]
+                if not isinstance(endpoint, str):
+                    raise DefinitionInvalid("workflow definition edge endpoint is invalid")
+                if endpoint.startswith("standard:"):
+                    if not is_standard_workflow_port_key(endpoint[len("standard:") :]):
+                        raise DefinitionInvalid("workflow definition standard port is invalid")
+                elif endpoint.startswith("custom:"):
+                    port_id = endpoint[len("custom:") :]
+                    endpoint_node = selection.source if side == "source" else selection.target
+                    if (
+                        _canonical_uuid(port_id) is None
+                        or endpoint_node not in valid_nodes_by_scope[scope_pointer]
+                        or port_id not in custom_ports.get(scope_pointer, {}).get(endpoint_node, {})
+                    ):
+                        raise DefinitionInvalid("workflow definition custom endpoint is invalid")
+                else:
+                    raise DefinitionInvalid("workflow definition edge endpoint is invalid")
+                normalized[side] = endpoint
+            edges[edge_key] = normalized
+        if edges:
+            result[scope_pointer] = edges
+    return result
+
+
+def _canonical_uuid(value: str) -> str | None:
+    try:
+        normalized = str(UUID(value))
+    except (ValueError, AttributeError):
+        return None
+    return normalized if normalized == value else None
+
+
+def _normalized_fraction(value: object) -> float:
+    if type(value) not in {int, float}:
+        raise DefinitionInvalid("workflow definition custom port coordinate is invalid")
+    try:
+        coordinate = float(cast(int | float, value))
+    except (OverflowError, ValueError):
+        raise DefinitionInvalid("workflow definition custom port coordinate is invalid") from None
+    if not math.isfinite(coordinate) or not 0.0 <= coordinate <= 1.0:
+        raise DefinitionInvalid("workflow definition custom port coordinate is invalid")
+    return 0.0 if coordinate == 0 else coordinate
 
 
 def _coordinate(value: object) -> float:
@@ -537,6 +768,7 @@ def _layout_from_row(
     row: sqlite3.Row,
     *,
     valid_nodes_by_scope: Mapping[str, Collection[str]],
+    valid_edges_by_scope: Mapping[str, Collection[str]] | None = None,
 ) -> DefinitionLayoutRevision:
     layout_revision = row["layout_revision"]
     created_at = row["created_at"]
@@ -547,13 +779,15 @@ def _layout_from_row(
         or layout_revision < 1
         or not isinstance(created_at, str)
         or type(schema_version) is not int
-        or schema_version != 1
+        or schema_version not in {1, 2}
         or not isinstance(payload_json, str)
     ):
         raise DefinitionRepositoryUnavailable("workflow definition layout row is invalid")
     try:
         value = json.loads(payload_json, parse_constant=_reject_json_constant)
-        layout = _canonicalize_layout(value, valid_nodes_by_scope)
+        layout = _canonicalize_layout(value, valid_nodes_by_scope, valid_edges_by_scope)
+        if layout.get("schema_version") != schema_version:
+            raise DefinitionInvalid("workflow definition layout schema is invalid")
     except DefinitionInvalid:
         raise DefinitionRepositoryUnavailable("workflow definition layout row is invalid") from None
     except Exception:

@@ -30,6 +30,7 @@ from codex_bridge.console.workflow_graph_presentation import (
     shape_port_point,
     switch_parallel_branch_layout,
     switch_primary_edge_index,
+    workflow_edge_selection_identities,
 )
 from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWidget
 
@@ -211,6 +212,71 @@ def test_saved_layout_baseline_applies_by_scope_and_preview_undo_returns_to_base
     assert (widget.current_scope_pointer, child.pointer) not in widget._layout_preview_positions
     assert widget.redo_layout_preview()
     assert widget.node_items[child.pointer].pos() == preview_position
+    dialog.force_close()
+
+
+def test_v2_layout_metadata_survives_gui_coordinate_preview_round_trip() -> None:
+    _app()
+    dialog = _load_editable_graph(
+        _simple_graph_source(["first: {set: {value: 1}}", "second: {set: {value: 2}}"])
+    )
+    widget = dialog.graph_widget
+    model = widget.model
+    assert model is not None and model.error is None
+    node = next(item for item in model.nodes if item.name == "first")
+    edge_values = tuple(
+        (item.source, item.target, item.kind, item.label or "") for item in model.edges
+    )
+    edge = next(
+        item
+        for item in workflow_edge_selection_identities(edge_values)
+        if item.source == node.pointer
+    )
+    port_id = "44444444-4444-4444-8444-444444444444"
+    baseline = {
+        "schema_version": 2,
+        "scopes": {"/do": {node.pointer: {"x": 200, "y": 300, "shape": "diamond"}}},
+        "custom_ports_by_scope": {"/do": {node.pointer: {port_id: {"u": 0.2, "v": 0.8}}}},
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {edge.canonical_key: {"source": f"custom:{port_id}", "target": "standard:north"}}
+        },
+    }
+    definition_id = dialog.current_definition_id
+    assert definition_id is not None
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 3, baseline) == "applied"
+    assert (
+        widget._saved_layout_snapshot()["custom_ports_by_scope"]
+        == baseline["custom_ports_by_scope"]
+    )
+
+    widget.set_layout_editing_enabled(True)
+    assert widget.select_node(node.pointer)
+    before = widget._capture_layout_preview_states({node.pointer: QPointF(200, 300)})
+    assert widget._apply_layout_preview_positions({node.pointer: QPointF(260, 340)})
+    widget._finish_layout_preview(before)
+    preview = widget.layout_preview_snapshot()
+    assert preview is not None
+    assert preview["schema_version"] == 2
+    assert preview["scopes"]["/do"][node.pointer]["x"] == 260.0
+    assert preview["custom_ports_by_scope"] == baseline["custom_ports_by_scope"]
+    assert (
+        preview["edge_endpoint_overrides_by_scope"] == baseline["edge_endpoint_overrides_by_scope"]
+    )
+
+    second = next(item for item in model.nodes if item.name == "second")
+    _apply_graph_property(
+        dialog,
+        node_pointer=second.pointer,
+        property_path=second.properties[0].path,
+        fragment="3",
+    )
+    projected_preview = widget.layout_preview_snapshot()
+    assert projected_preview is not None
+    assert projected_preview["custom_ports_by_scope"] == baseline["custom_ports_by_scope"]
+    assert (
+        projected_preview["edge_endpoint_overrides_by_scope"]
+        == baseline["edge_endpoint_overrides_by_scope"]
+    )
     dialog.force_close()
 
 
@@ -831,7 +897,12 @@ def test_layout_preview_shape_auto_restore_discard_and_reset_are_distinct() -> N
     widget.shape_preset_combo.setCurrentIndex(automatic_index)
     assert widget.reset_layout_preview()
     reset_snapshot = widget.layout_preview_snapshot()
-    assert reset_snapshot == {"schema_version": 1, "scopes": {}}
+    assert reset_snapshot == {
+        "schema_version": 2,
+        "scopes": {},
+        "custom_ports_by_scope": {},
+        "edge_endpoint_overrides_by_scope": {},
+    }
     assert widget.layout_preview_dirty
     assert widget.discard_layout_preview()
     assert widget.layout_preview_snapshot() == widget._saved_layout_snapshot()
@@ -918,7 +989,7 @@ def test_explicit_flow_relayout_preserves_shapes_and_supports_undo_redo() -> Non
     assert (entry["x"], entry["y"]) == (reset_position.x(), reset_position.y())
     assert widget.undo_layout_preview()
     assert widget._display_items[pointer].pos() == saved_position
-    assert widget.layout_preview_snapshot() == baseline
+    assert widget.layout_preview_snapshot() == widget._saved_layout_snapshot()
     assert widget.redo_layout_preview()
     assert widget._display_items[pointer].pos() == reset_position
     assert widget.layout_preview_snapshot() == preview

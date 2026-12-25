@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from collections.abc import Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,7 @@ from starlette.applications import Starlette
 import codex_bridge.workflows.definition_api as definition_api
 import codex_bridge.workflows.definition_layouts as layout_module
 from codex_bridge.workflows.definition_api import create_workflow_definition_routes
+from codex_bridge.workflows.definition_layout_carry_forward import carry_forward_definition_layout
 from codex_bridge.workflows.definition_layouts import (
     DefinitionLayoutRevision,
     WorkflowDefinitionLayoutStore,
@@ -27,6 +29,11 @@ from codex_bridge.workflows.definitions import (
     WorkflowDefinitionRepository,
 )
 from codex_bridge.workflows.execution_layout_pins import WorkflowExecutionLayoutPinStore
+from codex_bridge.workflows.layout_types import (
+    WorkflowEdgeSelection,
+    parse_workflow_edge_key,
+    workflow_edge_selection_identities,
+)
 from codex_bridge.workflows.strict_definition_repository import StrictWorkflowDefinitionRepository
 from tests.test_workflows_api import _workflow_yaml
 
@@ -37,6 +44,10 @@ _VALID_NODES = {
     "/do": {"/do/0/first", "/do/1/second"},
     "/do/0/first/do": {"/do/0/first/do/0/child"},
 }
+_VALID_EDGE = WorkflowEdgeSelection("/do/0/first", "/do/1/second", "sequence", "", 0).canonical_key
+_PORT_ID = "11111111-1111-4111-8111-111111111111"
+_OTHER_PORT_ID = "22222222-2222-4222-8222-222222222222"
+_VALID_EDGES = {"/do": {_VALID_EDGE}}
 
 
 def _layout(x: int | float = 20, y: int | float = -40) -> dict[str, object]:
@@ -44,6 +55,24 @@ def _layout(x: int | float = 20, y: int | float = -40) -> dict[str, object]:
         "schema_version": 1,
         "scopes": {"/do": {"/do/0/first": {"x": x, "y": y}}},
     }
+
+
+def _layout_v2() -> dict[str, object]:
+    return {
+        "schema_version": 2,
+        "scopes": {"/do": {"/do/0/first": {"x": 20, "y": -40}}},
+        "custom_ports_by_scope": {"/do": {"/do/0/first": {_PORT_ID: {"u": 0.2, "v": 0.7}}}},
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {_VALID_EDGE: {"source": f"custom:{_PORT_ID}", "target": "standard:north"}}
+        },
+    }
+
+
+def test_workflow_edge_identity_uses_only_raw_tuple_fields() -> None:
+    selection = WorkflowEdgeSelection("/do/0/a", "/do/1/b", "branch", "条件: 日本語", 2)
+    assert selection.canonical_key == '["/do/0/a","/do/1/b","branch","条件: 日本語",2]'
+    assert parse_workflow_edge_key(selection.canonical_key) == selection
+    assert parse_workflow_edge_key(selection.canonical_key.replace(",", ", ")) is None
 
 
 def _routes(repository: WorkflowDefinitionRepository) -> Starlette:
@@ -168,17 +197,488 @@ def test_layout_snapshots_are_immutable_independent_and_survive_reopen(tmp_path:
     )
     assert reopened.get(_OTHER_ID, 1, valid_nodes_by_scope=_VALID_NODES) == other_definition
     with sqlite3.connect(state_root / "definition_layouts.sqlite") as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
         assert connection.execute(
             "SELECT definition_id, definition_revision, layout_revision, schema_version "
             "FROM workflow_definition_layout_revisions "
             "ORDER BY definition_id, definition_revision, layout_revision"
         ).fetchall() == [
-            (_DEFINITION_ID, 1, 1, 1),
-            (_DEFINITION_ID, 1, 2, 1),
-            (_DEFINITION_ID, 2, 1, 1),
-            (_OTHER_ID, 1, 1, 1),
+            (_DEFINITION_ID, 1, 1, 2),
+            (_DEFINITION_ID, 1, 2, 2),
+            (_DEFINITION_ID, 2, 1, 2),
+            (_OTHER_ID, 1, 1, 2),
         ]
+
+
+def test_v2_layout_round_trips_and_v1_updates_preserve_new_fields(tmp_path: Path) -> None:
+    state_root = tmp_path / "workflow-state"
+    store = WorkflowDefinitionLayoutStore(state_root)
+    first = store.save(
+        _DEFINITION_ID,
+        1,
+        expected_layout_revision=0,
+        layout=_layout_v2(),
+        valid_nodes_by_scope=_VALID_NODES,
+        valid_edges_by_scope=_VALID_EDGES,
+    )
+    assert first.schema_version == 2
+    assert first.layout == {
+        "schema_version": 2,
+        "scopes": {"/do": {"/do/0/first": {"x": 20.0, "y": -40.0}}},
+        "custom_ports_by_scope": {"/do": {"/do/0/first": {_PORT_ID: {"u": 0.2, "v": 0.7}}}},
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {_VALID_EDGE: {"source": f"custom:{_PORT_ID}", "target": "standard:north"}}
+        },
+    }
+
+    legacy_noop = store.save(
+        _DEFINITION_ID,
+        1,
+        expected_layout_revision=1,
+        layout=_layout(),
+        valid_nodes_by_scope=_VALID_NODES,
+        valid_edges_by_scope=_VALID_EDGES,
+    )
+    assert legacy_noop == first
+
+    legacy_update = store.save(
+        _DEFINITION_ID,
+        1,
+        expected_layout_revision=1,
+        layout=_layout(100, 200),
+        valid_nodes_by_scope=_VALID_NODES,
+        valid_edges_by_scope=_VALID_EDGES,
+    )
+    assert legacy_update.schema_version == 2
+    assert legacy_update.layout["scopes"] == {"/do": {"/do/0/first": {"x": 100.0, "y": 200.0}}}
+    assert legacy_update.layout["custom_ports_by_scope"] == first.layout["custom_ports_by_scope"]
+    assert (
+        legacy_update.layout["edge_endpoint_overrides_by_scope"]
+        == first.layout["edge_endpoint_overrides_by_scope"]
+    )
+
+    explicit_delete = dict(legacy_update.layout)
+    explicit_delete["custom_ports_by_scope"] = {}
+    explicit_delete["edge_endpoint_overrides_by_scope"] = {}
+    deleted = store.save(
+        _DEFINITION_ID,
+        1,
+        expected_layout_revision=2,
+        layout=explicit_delete,
+        valid_nodes_by_scope=_VALID_NODES,
+        valid_edges_by_scope=_VALID_EDGES,
+    )
+    assert deleted.layout["custom_ports_by_scope"] == {}
+    assert deleted.layout["edge_endpoint_overrides_by_scope"] == {}
+    assert (
+        store.get(
+            _DEFINITION_ID,
+            1,
+            layout_revision=1,
+            valid_nodes_by_scope=_VALID_NODES,
+            valid_edges_by_scope=_VALID_EDGES,
+        )
+        == first
+    )
+
+
+def test_v2_layout_rejects_invalid_port_edge_and_version_references(tmp_path: Path) -> None:
+    state_root = tmp_path / "workflow-state"
+    store = WorkflowDefinitionLayoutStore(state_root)
+    valid = _layout_v2()
+    invalid_layouts: list[dict[str, object]] = []
+
+    unknown_version = dict(valid)
+    unknown_version["schema_version"] = 3
+    invalid_layouts.append(unknown_version)
+
+    for port_id, coordinates in (
+        ("not-a-uuid", {"u": 0.2, "v": 0.7}),
+        (_PORT_ID, {"u": 0.5, "v": 0.5}),
+        (_PORT_ID, {"u": 1.01, "v": 0.7}),
+        (_PORT_ID, {"u": float("inf"), "v": 0.7}),
+    ):
+        invalid = dict(valid)
+        invalid["custom_ports_by_scope"] = {"/do": {"/do/0/first": {port_id: coordinates}}}
+        invalid_layouts.append(invalid)
+
+    duplicate = dict(valid)
+    duplicate["custom_ports_by_scope"] = {
+        "/do": {
+            "/do/0/first": {_PORT_ID: {"u": 0.2, "v": 0.7}},
+            "/do/1/second": {_PORT_ID: {"u": 0.8, "v": 0.7}},
+        }
+    }
+    invalid_layouts.append(duplicate)
+
+    invalid_scope = dict(valid)
+    invalid_scope["custom_ports_by_scope"] = {
+        "/do/0/first/do": {"/do/0/first": {_PORT_ID: {"u": 0.2, "v": 0.7}}}
+    }
+    invalid_layouts.append(invalid_scope)
+
+    cross_scope_reference = dict(valid)
+    cross_scope_reference["custom_ports_by_scope"] = {
+        "/do/0/first/do": {"/do/0/first/do/0/child": {_PORT_ID: {"u": 0.2, "v": 0.7}}}
+    }
+    cross_scope_reference["edge_endpoint_overrides_by_scope"] = {
+        "/do": {_VALID_EDGE: {"source": f"custom:{_PORT_ID}"}}
+    }
+    invalid_layouts.append(cross_scope_reference)
+
+    invalid_edge = dict(valid)
+    invalid_edge["edge_endpoint_overrides_by_scope"] = {
+        "/do": {'["/do/0/first","/do/1/second","sequence","",1]': {"source": "standard:north"}}
+    }
+    invalid_layouts.append(invalid_edge)
+
+    wrong_endpoint_port = dict(valid)
+    wrong_endpoint_port["edge_endpoint_overrides_by_scope"] = {
+        "/do": {_VALID_EDGE: {"target": f"custom:{_PORT_ID}"}}
+    }
+    invalid_layouts.append(wrong_endpoint_port)
+
+    invalid_standard = dict(valid)
+    invalid_standard["edge_endpoint_overrides_by_scope"] = {
+        "/do": {_VALID_EDGE: {"source": "standard:vertex:ellipse:0"}}
+    }
+    invalid_layouts.append(invalid_standard)
+
+    invalid_canonical_key = dict(valid)
+    invalid_canonical_key["edge_endpoint_overrides_by_scope"] = {
+        "/do": {'[ "/do/0/first","/do/1/second","sequence","",0 ]': {"source": "standard:north"}}
+    }
+    invalid_layouts.append(invalid_canonical_key)
+
+    for invalid in invalid_layouts:
+        with pytest.raises(DefinitionInvalid):
+            store.save(
+                _DEFINITION_ID,
+                1,
+                expected_layout_revision=0,
+                layout=invalid,
+                valid_nodes_by_scope=_VALID_NODES,
+                valid_edges_by_scope=_VALID_EDGES,
+            )
+    assert not state_root.exists()
+
+
+def _create_v1_layout_database(database: Path, *, created_at: str, payload: str) -> None:
+    with sqlite3.connect(database) as connection:
+        connection.execute(layout_module._TABLE_DDL_V1)
+        connection.execute(
+            "INSERT INTO workflow_definition_layout_revisions "
+            "(definition_id, definition_revision, layout_revision, "
+            "created_at, schema_version, payload_json) "
+            "VALUES (?, 1, 1, ?, 1, ?)",
+            (_DEFINITION_ID, created_at, payload),
+        )
+        connection.execute("PRAGMA user_version=1")
+
+
+def test_v1_layout_reads_before_write_and_migration_preserves_history_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root = tmp_path / "workflow-state"
+    state_root.mkdir()
+    database = state_root / "definition_layouts.sqlite"
+    old_layout = _layout(25, 35)
+    old_payload = layout_module._canonical_json(
+        layout_module._canonicalize_layout(old_layout, _VALID_NODES)
+    )
+    old_created_at = "2026-01-02T03:04:05Z"
+    _create_v1_layout_database(database, created_at=old_created_at, payload=old_payload)
+    second_old_layout = _layout(40, 50)
+    second_old_payload = layout_module._canonical_json(
+        layout_module._canonicalize_layout(second_old_layout, _VALID_NODES)
+    )
+    second_old_created_at = "2026-01-03T03:04:05Z"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO workflow_definition_layout_revisions "
+            "(definition_id, definition_revision, layout_revision, created_at, "
+            "schema_version, payload_json) VALUES (?, 1, 2, ?, 1, ?)",
+            (_DEFINITION_ID, second_old_created_at, second_old_payload),
+        )
+    store = WorkflowDefinitionLayoutStore(state_root)
+
+    before_write = store.get(_DEFINITION_ID, 1, valid_nodes_by_scope=_VALID_NODES)
+    assert before_write.layout_revision == 2
+    assert before_write.schema_version == 1
+    assert before_write.layout["schema_version"] == 1
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+
+    original_ddl = layout_module._TABLE_DDL
+    monkeypatch.setattr(layout_module, "_TABLE_DDL", "CREATE TABLE broken (")
+    with pytest.raises(DefinitionRepositoryUnavailable):
+        store.save(
+            _DEFINITION_ID,
+            1,
+            expected_layout_revision=2,
+            layout=_layout(45, 55),
+            valid_nodes_by_scope=_VALID_NODES,
+        )
+    monkeypatch.setattr(layout_module, "_TABLE_DDL", original_ddl)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT layout_revision, created_at, schema_version, payload_json "
+            "FROM workflow_definition_layout_revisions ORDER BY layout_revision"
+        ).fetchall() == [
+            (1, old_created_at, 1, old_payload),
+            (2, second_old_created_at, 1, second_old_payload),
+        ]
+
+    saved = store.save(
+        _DEFINITION_ID,
+        1,
+        expected_layout_revision=2,
+        layout=_layout(45, 55),
+        valid_nodes_by_scope=_VALID_NODES,
+    )
+    assert saved.layout_revision == 3 and saved.schema_version == 2
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        table_sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='workflow_definition_layout_revisions'"
+        ).fetchone()[0]
+        assert "CHECK(schema_version IN (1, 2))" in table_sql
+        assert connection.execute(
+            "SELECT layout_revision, created_at, schema_version, payload_json "
+            "FROM workflow_definition_layout_revisions ORDER BY layout_revision"
+        ).fetchall() == [
+            (1, old_created_at, 1, old_payload),
+            (2, second_old_created_at, 1, second_old_payload),
+            (
+                3,
+                saved.created_at,
+                2,
+                json.dumps(
+                    saved.layout,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            ),
+        ]
+
+
+def test_v1_migration_serializes_concurrent_writers(tmp_path: Path) -> None:
+    state_root = tmp_path / "workflow-state"
+    state_root.mkdir()
+    database = state_root / "definition_layouts.sqlite"
+    old_payload = layout_module._canonical_json(
+        layout_module._canonicalize_layout(_layout(10, 20), _VALID_NODES)
+    )
+    _create_v1_layout_database(database, created_at="2026-01-02T03:04:05Z", payload=old_payload)
+    barrier = Barrier(2)
+
+    def save(x: int) -> str:
+        store = WorkflowDefinitionLayoutStore(state_root)
+        barrier.wait(timeout=3)
+        try:
+            saved = store.save(
+                _DEFINITION_ID,
+                1,
+                expected_layout_revision=1,
+                layout=_layout(x, x + 1),
+                valid_nodes_by_scope=_VALID_NODES,
+            )
+            return f"saved:{saved.layout_revision}"
+        except DefinitionLayoutConflict:
+            return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = sorted(executor.map(save, (40, 60)))
+    assert outcomes == ["conflict", "saved:2"]
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert (
+            connection.execute(
+                "SELECT count(*) FROM workflow_definition_layout_revisions"
+            ).fetchone()[0]
+            == 2
+        )
+
+
+def _carry_graph(
+    *,
+    nodes: tuple[tuple[str, str], ...],
+    edges: tuple[tuple[str, str, str, str], ...],
+) -> dict[str, object]:
+    return {
+        "nodes": [
+            {
+                "node_id": pointer,
+                "task_name": name,
+                "operation": "set",
+                "parent_scope": "/do",
+            }
+            for pointer, name in nodes
+        ],
+        "scopes": [{"scope_pointer": "/do", "parent_scope": None, "owner_node": None}],
+        "edges": [
+            {"source": source, "target": target, "kind": kind, "label": label}
+            for source, target, kind, label in edges
+        ],
+    }
+
+
+def test_v2_carry_forward_maps_port_only_nodes_and_unique_raw_edges() -> None:
+    old_alpha = "/do/0/alpha"
+    old_beta = "/do/1/beta"
+    new_beta = "/do/0/beta"
+    new_alpha = "/do/1/alpha"
+    old_edge = (old_alpha, old_beta, "sequence", "")
+    new_edge = (new_alpha, new_beta, "sequence", "")
+    old_selection = workflow_edge_selection_identities((old_edge,))[0]
+    new_selection = workflow_edge_selection_identities((new_edge,))[0]
+    previous_graph = _carry_graph(
+        nodes=((old_alpha, "alpha"), (old_beta, "beta")), edges=(old_edge,)
+    )
+    new_graph = _carry_graph(nodes=((new_beta, "beta"), (new_alpha, "alpha")), edges=(new_edge,))
+    source_layout = {
+        "schema_version": 2,
+        "scopes": {},
+        "custom_ports_by_scope": {"/do": {old_alpha: {_PORT_ID: {"u": 0.3, "v": 0.6}}}},
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {
+                old_selection.canonical_key: {
+                    "source": f"custom:{_PORT_ID}",
+                    "target": "standard:north",
+                }
+            }
+        },
+    }
+
+    carried = carry_forward_definition_layout(
+        source_layout,
+        previous_graph,
+        new_graph,
+        previous_nodes_by_scope={"/do": {old_alpha, old_beta}},
+        new_nodes_by_scope={"/do": {new_alpha, new_beta}},
+        previous_edges_by_scope={"/do": {old_selection.canonical_key}},
+        new_edges_by_scope={"/do": {new_selection.canonical_key}},
+    )
+
+    assert carried["scopes"] == {}
+    assert carried["custom_ports_by_scope"] == {
+        "/do": {new_alpha: {_PORT_ID: {"u": 0.3, "v": 0.6}}}
+    }
+    assert carried["edge_endpoint_overrides_by_scope"] == {
+        "/do": {
+            new_selection.canonical_key: {
+                "source": f"custom:{_PORT_ID}",
+                "target": "standard:north",
+            }
+        }
+    }
+
+    invalid_reference = dict(source_layout)
+    invalid_reference["custom_ports_by_scope"] = {}
+    invalid_reference["edge_endpoint_overrides_by_scope"] = {
+        "/do": {
+            old_selection.canonical_key: {
+                "source": f"custom:{_PORT_ID}",
+                "target": "standard:south",
+            }
+        }
+    }
+    partially_carried = carry_forward_definition_layout(
+        invalid_reference,
+        previous_graph,
+        new_graph,
+        previous_nodes_by_scope={"/do": {old_alpha, old_beta}},
+        new_nodes_by_scope={"/do": {new_alpha, new_beta}},
+        previous_edges_by_scope={"/do": {old_selection.canonical_key}},
+        new_edges_by_scope={"/do": {new_selection.canonical_key}},
+    )
+    assert partially_carried["edge_endpoint_overrides_by_scope"] == {
+        "/do": {new_selection.canonical_key: {"target": "standard:south"}}
+    }
+
+
+@pytest.mark.parametrize(
+    "old_edges,new_edges",
+    [
+        (
+            (("/do/0/alpha", "/do/1/beta", "sequence", ""),) * 2,
+            (("/do/1/alpha", "/do/0/beta", "sequence", ""),),
+        ),
+        ((("/do/0/alpha", "/do/1/beta", "sequence", ""),), ()),
+        (
+            (("/do/0/alpha", "/do/1/beta", "sequence", ""),),
+            (("/do/1/alpha", "/do/0/beta", "jump", ""),),
+        ),
+        (
+            (("/do/0/alpha", "/do/1/beta", "sequence", ""),),
+            (("/do/1/alpha", "/do/0/beta", "sequence", ""),) * 2,
+        ),
+    ],
+)
+def test_v2_carry_drops_ambiguous_or_unmatched_edge_overrides(
+    old_edges: tuple[tuple[str, str, str, str], ...],
+    new_edges: tuple[tuple[str, str, str, str], ...],
+) -> None:
+    old_alpha = "/do/0/alpha"
+    old_beta = "/do/1/beta"
+    new_beta = "/do/0/beta"
+    new_alpha = "/do/1/alpha"
+    old_selections = workflow_edge_selection_identities(old_edges)
+    old_selection = old_selections[0]
+    previous_graph = _carry_graph(nodes=((old_alpha, "alpha"), (old_beta, "beta")), edges=old_edges)
+    new_graph = _carry_graph(nodes=((new_beta, "beta"), (new_alpha, "alpha")), edges=new_edges)
+    previous_edge_keys = {item.canonical_key for item in old_selections}
+    new_edge_keys = {item.canonical_key for item in workflow_edge_selection_identities(new_edges)}
+    carried = carry_forward_definition_layout(
+        {
+            "schema_version": 2,
+            "scopes": {},
+            "custom_ports_by_scope": {},
+            "edge_endpoint_overrides_by_scope": {
+                "/do": {old_selection.canonical_key: {"source": "standard:north"}}
+            },
+        },
+        previous_graph,
+        new_graph,
+        previous_nodes_by_scope={"/do": {old_alpha, old_beta}},
+        new_nodes_by_scope={"/do": {new_alpha, new_beta}},
+        previous_edges_by_scope={"/do": previous_edge_keys},
+        new_edges_by_scope={"/do": new_edge_keys},
+    )
+    assert carried["edge_endpoint_overrides_by_scope"] == {}
+
+
+def test_v2_carry_drops_port_only_node_when_semantic_node_was_deleted() -> None:
+    old_alpha = "/do/0/alpha"
+    old_beta = "/do/1/beta"
+    old_edge = (old_alpha, old_beta, "sequence", "")
+    old_selection = workflow_edge_selection_identities((old_edge,))[0]
+    previous_graph = _carry_graph(
+        nodes=((old_alpha, "alpha"), (old_beta, "beta")), edges=(old_edge,)
+    )
+    new_graph = _carry_graph(nodes=(("/do/0/beta", "beta"),), edges=())
+    carried = carry_forward_definition_layout(
+        {
+            "schema_version": 2,
+            "scopes": {},
+            "custom_ports_by_scope": {"/do": {old_alpha: {_PORT_ID: {"u": 0.3, "v": 0.6}}}},
+            "edge_endpoint_overrides_by_scope": {
+                "/do": {old_selection.canonical_key: {"source": f"custom:{_PORT_ID}"}}
+            },
+        },
+        previous_graph,
+        new_graph,
+        previous_nodes_by_scope={"/do": {old_alpha, old_beta}},
+        new_nodes_by_scope={"/do": {"/do/0/beta"}},
+        previous_edges_by_scope={"/do": {old_selection.canonical_key}},
+        new_edges_by_scope={"/do": set()},
+    )
+    assert carried["custom_ports_by_scope"] == {}
+    assert carried["edge_endpoint_overrides_by_scope"] == {}
 
 
 def test_layout_cas_allows_one_concurrent_writer_and_noop_still_checks_revision(
@@ -317,14 +817,21 @@ def test_layout_put_replaces_the_complete_scope_snapshot(tmp_path: Path) -> None
         valid_nodes_by_scope=_VALID_NODES,
     )
 
-    assert saved.layout == replacement | {
-        "scopes": {"/do/0/first/do": {"/do/0/first/do/0/child": {"x": -100.0, "y": 200.0}}}
+    assert saved.layout == {
+        "schema_version": 2,
+        "scopes": {"/do/0/first/do": {"/do/0/first/do/0/child": {"x": -100.0, "y": 200.0}}},
+        "custom_ports_by_scope": {},
+        "edge_endpoint_overrides_by_scope": {},
     }
     assert "/do" not in saved.layout["scopes"]
-    assert (
-        store.get(_DEFINITION_ID, 1, layout_revision=1, valid_nodes_by_scope=_VALID_NODES).layout
-        == _layout()
-    )
+    assert store.get(
+        _DEFINITION_ID, 1, layout_revision=1, valid_nodes_by_scope=_VALID_NODES
+    ).layout == {
+        "schema_version": 2,
+        "scopes": {"/do": {"/do/0/first": {"x": 20.0, "y": -40.0}}},
+        "custom_ports_by_scope": {},
+        "edge_endpoint_overrides_by_scope": {},
+    }
 
 
 def test_unknown_layout_database_schema_fails_closed_and_rolls_back(tmp_path: Path) -> None:
@@ -507,6 +1014,121 @@ async def test_layout_http_is_authenticated_revision_pinned_and_separate_from_de
     assert current.source_sha256 == saved.source_sha256
     assert current.canonical_sha256 == saved.canonical_sha256
     assert source_db.read_bytes() == definition_db_before
+
+
+@pytest.mark.asyncio
+async def test_layout_v1_to_v2_history_pin_cas_and_definition_identity_are_independent(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "workflow-state"
+    repository = WorkflowDefinitionRepository(state_root)
+    saved = _create_definition(repository, "layout-v2-api")
+    initial_etag = saved.etag
+    initial_source = saved.source_yaml
+    initial_source_hash = saved.source_sha256
+    initial_canonical_hash = saved.canonical_sha256
+    initial_binding_digest = saved.binding_digest
+    base = f"/ui-api/control/workflow-definitions/{saved.definition_id}"
+    app = _routes(repository)
+    store = WorkflowDefinitionLayoutStore(state_root)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        graph_response = await client.get(base + "/graph?revision=1", headers=_auth())
+        graph = graph_response.json()["graph"]
+        root_scope = next(scope for scope in graph["scopes"] if scope["parent_scope"] is None)
+        task_ids = {node["node_id"] for node in graph["nodes"]}
+        edge_values = tuple(
+            (
+                edge["source"],
+                edge["target"],
+                edge["kind"],
+                edge.get("label") or "",
+            )
+            for edge in graph["edges"]
+        )
+        edge_identities = workflow_edge_selection_identities(edge_values)
+        edge = next(item for item in edge_identities if item.source in task_ids)
+        node_id = edge.source
+        v1 = {
+            "schema_version": 1,
+            "scopes": {root_scope["scope_pointer"]: {node_id: {"x": 10, "y": 20}}},
+        }
+        first = await client.put(
+            base + "/revisions/1/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 0, "layout": v1},
+        )
+        pin = WorkflowExecutionLayoutPinStore(state_root).pin_latest(
+            execution_id="layout-v2-pinned-run",
+            workflow_id="layout-v2-pinned-workflow",
+            definition_id=saved.definition_id,
+            definition_revision=1,
+        )
+        pinned = store.get(
+            saved.definition_id,
+            1,
+            layout_revision=pin.layout_revision,
+            valid_nodes_by_scope=definition_api._layout_nodes_by_scope(graph),
+            valid_edges_by_scope=definition_api._layout_edges_by_scope(
+                graph, definition_api._layout_nodes_by_scope(graph)
+            ),
+        )
+        v2 = {
+            "schema_version": 2,
+            "scopes": {root_scope["scope_pointer"]: {node_id: {"x": 30, "y": 40}}},
+            "custom_ports_by_scope": {
+                root_scope["scope_pointer"]: {node_id: {_PORT_ID: {"u": 0.2, "v": 0.8}}}
+            },
+            "edge_endpoint_overrides_by_scope": {
+                root_scope["scope_pointer"]: {
+                    edge.canonical_key: {
+                        "source": f"custom:{_PORT_ID}",
+                        "target": "standard:vertex:diamond:0",
+                    }
+                }
+            },
+        }
+        second = await client.put(
+            base + "/revisions/1/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 1, "layout": v2},
+        )
+        exact_first = await client.get(base + "/revisions/1/layouts/1", headers=_auth())
+        latest = await client.get(base + "/revisions/1/layout", headers=_auth())
+        history = await client.get(base + "/revisions/1/layouts", headers=_auth())
+        stale = await client.put(
+            base + "/revisions/1/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 1, "layout": v2},
+        )
+
+    assert graph_response.status_code == first.status_code == second.status_code == 200
+    assert first.json()["schema_version"] == 2 and first.json()["layout_revision"] == 1
+    assert pin.state == "pinned" and pin.layout_revision == 1
+    assert pinned.schema_version == 2
+    assert pinned.layout["custom_ports_by_scope"] == {}
+    assert second.json()["layout_revision"] == 2
+    assert latest.json()["layout"] == second.json()["layout"]
+    assert exact_first.json()["layout_revision"] == 1
+    assert len(history.json()["layouts"]) == 2
+    assert stale.status_code == 409
+    assert (
+        WorkflowExecutionLayoutPinStore(state_root).get(
+            execution_id="layout-v2-pinned-run",
+            workflow_id="layout-v2-pinned-workflow",
+            definition_id=saved.definition_id,
+            definition_revision=1,
+        )
+        == pin
+    )
+    assert repository.get(saved.definition_id, 1).etag == initial_etag
+    unchanged_definition = repository.get(saved.definition_id, 1)
+    assert unchanged_definition.source_yaml == initial_source
+    assert unchanged_definition.source_sha256 == initial_source_hash
+    assert unchanged_definition.canonical_sha256 == initial_canonical_hash
+    assert unchanged_definition.binding_digest == initial_binding_digest
     assert (state_root / "definition_layouts.sqlite").is_file()
 
 
@@ -582,6 +1204,7 @@ async def test_layout_put_serializes_with_definition_revision_publication(
         expected_layout_revision: int,
         layout: object,
         valid_nodes_by_scope: Mapping[str, Collection[str]],
+        valid_edges_by_scope: Mapping[str, Collection[str]] | None = None,
     ) -> DefinitionLayoutRevision:
         layout_save_entered.set()
         assert release_layout_save.wait(timeout=5)
@@ -592,6 +1215,7 @@ async def test_layout_put_serializes_with_definition_revision_publication(
             expected_layout_revision=expected_layout_revision,
             layout=layout,
             valid_nodes_by_scope=valid_nodes_by_scope,
+            valid_edges_by_scope=valid_edges_by_scope,
         )
 
     monkeypatch.setattr(WorkflowDefinitionLayoutStore, "save", blocked_layout_save)
@@ -741,6 +1365,85 @@ async def test_definition_revision_update_carries_layout_by_semantics_through_ht
 
 
 @pytest.mark.asyncio
+async def test_definition_update_carries_v2_metadata_without_coordinate_entries(
+    tmp_path: Path,
+) -> None:
+    repository = WorkflowDefinitionRepository(tmp_path / "workflow-state")
+    source_one = _two_task_source(("alpha", "beta"), prompt_revision="before")
+    source_two = _two_task_source(("alpha", "beta"), prompt_revision="after")
+    saved = repository.create(
+        mutation_request_id="carry-forward-port-only-create",
+        source_yaml=source_one,
+        max_live_codex_jobs=1,
+    )
+    base = f"/ui-api/control/workflow-definitions/{saved.definition_id}"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_routes(repository)), base_url="http://localhost"
+    ) as client:
+        graph_response = await client.get(base + "/graph?revision=1", headers=_auth())
+        source_graph = graph_response.json()["graph"]
+        source_nodes = {node["task_name"]: node for node in source_graph["nodes"]}
+        edge_values = tuple(
+            (edge["source"], edge["target"], edge["kind"], edge.get("label") or "")
+            for edge in source_graph["edges"]
+        )
+        source_edge = workflow_edge_selection_identities(edge_values)[0]
+        source_layout = {
+            "schema_version": 2,
+            "scopes": {},
+            "custom_ports_by_scope": {
+                "/do": {source_nodes["alpha"]["node_id"]: {_PORT_ID: {"u": 0.3, "v": 0.6}}}
+            },
+            "edge_endpoint_overrides_by_scope": {
+                "/do": {source_edge.canonical_key: {"source": "standard:north"}}
+            },
+        }
+        source_layout_response = await client.put(
+            base + "/revisions/1/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 0, "layout": source_layout},
+        )
+        updated = await client.put(
+            base,
+            headers={**_auth(), "if-match": saved.etag},
+            json={
+                "mutation_request_id": "carry-forward-port-only-reorder",
+                "source_yaml": source_two,
+                "max_live_codex_jobs": 1,
+            },
+        )
+        target_graph_response = await client.get(base + "/graph?revision=2", headers=_auth())
+        target_layout_response = await client.get(base + "/revisions/2/layout", headers=_auth())
+
+    assert graph_response.status_code == source_layout_response.status_code == 200
+    assert updated.status_code == 200 and updated.json()["revision"] == 2
+    assert target_graph_response.status_code == target_layout_response.status_code == 200
+    target_graph = target_graph_response.json()["graph"]
+    target_nodes = {node["task_name"]: node for node in target_graph["nodes"]}
+    target_layout = target_layout_response.json()["layout"]
+    assert target_layout_response.json()["layout_revision"] == 1
+    assert target_layout["scopes"] == {}
+    assert target_layout["custom_ports_by_scope"] == {
+        "/do": {target_nodes["alpha"]["node_id"]: {_PORT_ID: {"u": 0.3, "v": 0.6}}}
+    }
+    target_edge_keys = {
+        selection.canonical_key
+        for selection in workflow_edge_selection_identities(
+            tuple(
+                (edge["source"], edge["target"], edge["kind"], edge.get("label") or "")
+                for edge in target_graph["edges"]
+            )
+        )
+    }
+    target_overrides = target_layout["edge_endpoint_overrides_by_scope"]["/do"]
+    assert len(target_overrides) == 1
+    ((target_edge_key, override),) = target_overrides.items()
+    assert target_edge_key in target_edge_keys
+    assert override == {"source": "standard:north"}
+
+
+@pytest.mark.asyncio
 async def test_noop_and_failed_definition_updates_do_not_create_carry_forward_layouts(
     tmp_path: Path,
 ) -> None:
@@ -850,7 +1553,12 @@ async def test_carry_forward_target_uses_layout_revision_zero_cas_without_overwr
     assert updated.status_code == 200 and updated.json()["revision"] == 2
     assert target.status_code == 200
     assert target.json()["layout_revision"] == 1
-    assert target.json()["layout"] == target_layout
+    assert target.json()["layout"] == {
+        "schema_version": 2,
+        "scopes": target_layout["scopes"],
+        "custom_ports_by_scope": {},
+        "edge_endpoint_overrides_by_scope": {},
+    }
 
 
 @pytest.mark.asyncio
