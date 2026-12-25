@@ -789,39 +789,22 @@ def _loop_marker_points(
     side = sides[flow_direction]
     top: tuple[tuple[float, float], ...]
     left: tuple[tuple[float, float], ...]
-    if is_start:
-        top = (
-            (cut_x, 0.0),
-            (width - cut_x, 0.0),
-            (width, cut_y),
-            (width, height),
-            (0.0, height),
-            (0.0, cut_y),
-        )
-        left = (
-            (0.0, cut_y),
-            (cut_x, 0.0),
-            (width, 0.0),
-            (width, height),
-            (cut_x, height),
-            (0.0, height - cut_y),
-        )
-    else:
-        top = (
-            (0.0, 0.0),
-            (width, 0.0),
-            (width, height - cut_y),
-            (width - cut_x, height),
-            (cut_x, height),
-            (0.0, height - cut_y),
-        )
-        left = (
-            (0.0, 0.0),
-            (width, 0.0),
-            (width, height),
-            (cut_x, height),
-            (0.0, height - cut_y),
-        )
+    top = (
+        (cut_x, 0.0),
+        (width - cut_x, 0.0),
+        (width, cut_y),
+        (width, height),
+        (0.0, height),
+        (0.0, cut_y),
+    )
+    left = (
+        (0.0, cut_y),
+        (cut_x, 0.0),
+        (width, 0.0),
+        (width, height),
+        (cut_x, height),
+        (0.0, height - cut_y),
+    )
     if side == "top":
         return top
     if side == "bottom":
