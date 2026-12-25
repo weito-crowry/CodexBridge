@@ -83,6 +83,7 @@ from .workflow_graph_presentation import (
     WorkflowFlowDirection,
     WorkflowLoopDisplay,
     WorkflowNodeShape,
+    WorkflowPortAnchor,
     apply_workflow_edge_selection,
     default_node_shape,
     edge_label_position,
@@ -97,6 +98,7 @@ from .workflow_graph_presentation import (
     switch_primary_edge_index,
     switch_two_branch_geometries,
     switch_vertex_branch_geometry,
+    workflow_edge_geometry_with_port_anchors,
     workflow_edge_selection_at,
     workflow_edge_selection_identities,
     workflow_flow_edge_geometry,
@@ -108,6 +110,7 @@ from .workflow_graph_presentation import (
     workflow_graph_layout_row_steps,
     workflow_graph_scope_endpoint_position,
     workflow_graph_scope_label_position,
+    workflow_layout_edge_port_anchors,
     workflow_node_display_label,
 )
 
@@ -3200,6 +3203,16 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.scope_up_button.setEnabled(scope.parent_pointer is not None)
         self.open_child_scope_button.setEnabled(False)
         node_map = {node.pointer: node for node in model.nodes}
+        custom_ports_by_scope = (
+            self._draft_layout_custom_ports_by_scope
+            if self._draft_layout_projection_active
+            else self._saved_layout_custom_ports_by_scope
+        )
+        edge_endpoint_overrides_by_scope = (
+            self._draft_layout_edge_endpoint_overrides_by_scope
+            if self._draft_layout_projection_active
+            else self._saved_layout_edge_endpoint_overrides_by_scope
+        )
         edge_identities = workflow_edge_selection_identities(
             tuple((edge.source, edge.target, edge.kind, edge.label or "") for edge in model.edges)
         )
@@ -3309,6 +3322,34 @@ class WorkflowDefinitionGraphWidget(QWidget):
             item = visible.get(endpoint_id)
             display_id = item.data(0) if item is not None else None
             return display_id if isinstance(display_id, str) else endpoint_id
+
+        def edge_port_anchors(
+            edge_index: int,
+            edge: WorkflowGraphEdge,
+            source_id: str,
+            target_id: str,
+        ) -> tuple[WorkflowPortAnchor | None, WorkflowPortAnchor | None]:
+            source_item = visible.get(source_id)
+            target_item = visible.get(target_id)
+            if source_item is None or target_item is None:
+                return None, None
+            display_endpoints = (
+                display_endpoint_id(source_id),
+                display_endpoint_id(target_id),
+            )
+            return workflow_layout_edge_port_anchors(
+                scope_pointer=scope.pointer,
+                edge_key=edge_identities[edge_index].canonical_key,
+                display_endpoints=display_endpoints,
+                custom_ports_by_scope=custom_ports_by_scope,
+                edge_endpoint_overrides_by_scope=edge_endpoint_overrides_by_scope,
+                source_path=self._item_path(source_item),
+                source_bounds=source_item.sceneBoundingRect(),
+                source_shape=self._item_shape(source_item),
+                target_path=self._item_path(target_item),
+                target_bounds=target_item.sceneBoundingRect(),
+                target_shape=self._item_shape(target_item),
+            )
 
         def label_for(node: WorkflowGraphNode, *, ending: bool = False) -> str:
             mode = mode_for(node)
@@ -3632,10 +3673,34 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     )
                     prepared_routes.append((edge_index, edge_obj, geometry))
 
-            for edge_index, _edge_obj, geometry in prepared_routes:
-                branch_routes[edge_index] = geometry
+            independent_source_edges: set[int] = set()
+            for edge_index, edge_obj, base_geometry in prepared_routes:
+                source_id = display_endpoint_id(edge_obj.source)
+                target_id = display_endpoint_id(edge_obj.target)
+                branch_source_item = visible.get(source_id)
+                branch_target_item = visible.get(target_id)
+                if branch_source_item is None or branch_target_item is None:
+                    branch_routes[edge_index] = base_geometry
+                    continue
+                source_anchor, target_anchor = edge_port_anchors(
+                    edge_index, edge_obj, source_id, target_id
+                )
+                if source_anchor is not None:
+                    independent_source_edges.add(edge_index)
+                branch_routes[edge_index] = workflow_edge_geometry_with_port_anchors(
+                    base_geometry,
+                    source_anchor,
+                    target_anchor,
+                    branch_source_item.sceneBoundingRect(),
+                    branch_target_item.sceneBoundingRect(),
+                    obstacles,
+                )
 
-            if len(prepared_routes) >= 3:
+            shared_branch_count = sum(
+                edge_index not in independent_source_edges
+                for edge_index, _edge, _geometry in prepared_routes
+            )
+            if len(prepared_routes) >= 3 and shared_branch_count:
                 stem = QPainterPath(trunk_start)
                 stem.lineTo(split_point)
                 stem_item = QGraphicsPathItem(stem)
@@ -3661,7 +3726,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
                         display_endpoint_id(endpoint)
                         for endpoint in (
                             switch_id,
-                            *(edge.target for _index, edge, _geometry in prepared_routes),
+                            *(
+                                edge.target
+                                for edge_index, edge, _geometry in prepared_routes
+                                if edge_index not in independent_source_edges
+                            ),
                         )
                     ),
                 )
@@ -3715,7 +3784,19 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     continue
                 if source_id not in visible or target_id not in visible:
                     continue
-                geometry = self._edge_geometry(source_id, target_id, visible, edge.kind)
+                source_item, target_item = visible[source_id], visible[target_id]
+                base_geometry = self._edge_geometry(source_id, target_id, visible, edge.kind)
+                source_anchor, target_anchor = edge_port_anchors(
+                    edge_index, edge, source_id, target_id
+                )
+                geometry = workflow_edge_geometry_with_port_anchors(
+                    base_geometry,
+                    source_anchor,
+                    target_anchor,
+                    source_item.sceneBoundingRect(),
+                    target_item.sceneBoundingRect(),
+                    obstacles,
+                )
             edge_color = (
                 QColor("#7b8994")
                 if edge.kind not in {"branch", "fallthrough"}
@@ -3838,6 +3919,10 @@ class WorkflowDefinitionGraphWidget(QWidget):
         path = QPainterPath()
         path.addEllipse(QRectF(0.0, 0.0, bounds.width(), bounds.height()))
         return path
+
+    @staticmethod
+    def _item_shape(item: QGraphicsItem) -> str:
+        return item._shape if isinstance(item, _DefinitionGraphNodeItem) else "ellipse"
 
     @staticmethod
     def _display_edge_label(kind: str, label: str) -> str:

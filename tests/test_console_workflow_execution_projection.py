@@ -15,6 +15,11 @@ from codex_bridge.console.workflow_execution_projection import (
     project_static_loop_edges,
 )
 from codex_bridge.console.workflow_execution_v2_widget import WorkflowExecutionV2Widget
+from codex_bridge.console.workflow_graph_presentation import (
+    workflow_custom_port_anchor,
+    workflow_edge_selection_identities,
+    workflow_standard_port_anchor,
+)
 
 ROOT_DEFINITION_ID = "00000000-0000-4000-8000-000000000001"
 CHILD_DEFINITION_ID = "00000000-0000-4000-8000-000000000002"
@@ -1012,12 +1017,28 @@ def test_execution_widget_applies_layout_only_to_exact_root_or_selected_child_gr
     )
     assert widget.layout_request_identity == child_identity
     child_layout = {
-        "schema_version": 1,
+        "schema_version": 2,
         "scopes": {
             "/do": {
                 "/do/0/work": {"x": 510.0, "y": -120.0, "shape": "hexagon"},
                 "@scope:/do:entry": {"x": -720.0, "y": 140.0},
                 "@scope:/do:exit": {"x": 990.0, "y": 380.0},
+            }
+        },
+        "custom_ports_by_scope": {
+            "/do": {"/do/0/work": {"88888888-8888-4888-8888-888888888888": {"u": 0.2, "v": 0.8}}}
+        },
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {
+                workflow_edge_selection_identities(
+                    (
+                        ("@scope:/do:entry", "/do/0/work", "scope_entry", ""),
+                        ("/do/0/work", "@scope:/do:exit", "scope_exit", ""),
+                    )
+                )[1].canonical_key: {
+                    "source": "custom:88888888-8888-4888-8888-888888888888",
+                    "target": "standard:north",
+                }
             }
         },
     }
@@ -1035,6 +1056,19 @@ def test_execution_widget_applies_layout_only_to_exact_root_or_selected_child_gr
     exit_edge = next(
         item for item in widget.graph_widget.edge_items if item.data(2) == "@scope:/do:exit"
     )
+    child_node = widget.graph_widget.node_items["/do/0/work"]
+    child_source_anchor = workflow_custom_port_anchor(
+        child_node.shape(), child_node.sceneBoundingRect(), 0.2, 0.8
+    )
+    exit_anchor = workflow_standard_port_anchor(
+        widget.graph_widget._item_path(exit_marker),
+        exit_marker.sceneBoundingRect(),
+        "ellipse",
+        "standard:north",
+    )
+    assert child_source_anchor is not None and exit_anchor is not None
+    assert exit_edge.data(4) == child_source_anchor.point
+    assert exit_edge.data(5) == exit_anchor.point
     assert entry_marker.sceneBoundingRect().contains(entry_edge.data(4))
     assert exit_marker.sceneBoundingRect().contains(exit_edge.data(5))
 
@@ -1095,18 +1129,87 @@ def test_execution_widget_does_not_reuse_layout_across_execution_identities() ->
 def test_execution_widget_separates_same_definition_runs_with_different_layout_pins() -> None:
     app = QApplication.instance() or QApplication([])
     first = _snapshot_payload()
+    first["edges"] = [
+        {"source": "@scope:/do:entry", "target": "/do/0/work", "kind": "scope_entry"},
+        {"source": "/do/0/work", "target": "@scope:/do:exit", "kind": "scope_exit"},
+    ]
+    counts = first["counts"]
+    assert isinstance(counts, dict)
+    counts["edges"] = 2
+    record_counts = first["record_counts"]
+    assert isinstance(record_counts, dict)
+    edge_counts = record_counts["edges"]
+    assert isinstance(edge_counts, dict)
+    edge_counts["total"] = 2
+    edge_counts["returned"] = 2
     first_scopes = first["execution_scopes"]
     assert isinstance(first_scopes, list)
     first_scopes[0]["layout_pin"] = {"state": "pinned", "layout_revision": 4}
     widget = WorkflowExecutionV2Widget()
     assert widget.set_snapshot("workflow-root", first)
     first_identity = ExecutionLayoutRequestIdentity(ROOT_DEFINITION_ID, 1, "run-01", "pinned", 4)
+    entry_edge_key = workflow_edge_selection_identities(
+        (("@scope:/do:entry", "/do/0/work", "scope_entry", ""),)
+    )[0].canonical_key
+    exit_edge_key = workflow_edge_selection_identities(
+        (("/do/0/work", "@scope:/do:exit", "scope_exit", ""),)
+    )[0].canonical_key
+    entry_port_id = "11111111-1111-4111-8111-111111111111"
+    work_port_id = "99999999-9999-4999-8999-999999999999"
+    exit_port_id = "22222222-2222-4222-8222-222222222222"
     first_layout = {
-        "schema_version": 1,
-        "scopes": {"/do": {"/do/0/work": {"x": 765, "y": -345}}},
+        "schema_version": 2,
+        "scopes": {"/do": {"/do/0/work": {"x": 765, "y": -345, "shape": "diamond"}}},
+        "custom_ports_by_scope": {
+            "/do": {
+                "@scope:/do:entry": {entry_port_id: {"u": 0.2, "v": 0.8}},
+                "/do/0/work": {work_port_id: {"u": 0.2, "v": 0.8}},
+                "@scope:/do:exit": {exit_port_id: {"u": 0.8, "v": 0.2}},
+            }
+        },
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {
+                entry_edge_key: {
+                    "source": f"custom:{entry_port_id}",
+                    "target": f"custom:{work_port_id}",
+                },
+                exit_edge_key: {"target": f"custom:{exit_port_id}"},
+            }
+        },
     }
     assert widget.set_execution_layout(first_identity, 4, first_layout)
     assert widget.graph_widget.node_items["/do/0/work"].pos() == QPointF(765.0, -345.0)
+    entry_edge = next(
+        item for item in widget.graph_widget.edge_items if item.data(1) == "@scope:/do:entry"
+    )
+    entry_marker = widget.graph_widget.virtual_node_items["@scope:/do:entry"]
+    work_node = widget.graph_widget.node_items["/do/0/work"]
+    expected_work = workflow_custom_port_anchor(
+        work_node.shape(), work_node.sceneBoundingRect(), 0.2, 0.8
+    )
+    assert expected_work is not None
+    assert entry_edge.data(5) == expected_work.point
+
+    entry_custom_anchor = workflow_custom_port_anchor(
+        widget.graph_widget._item_path(entry_marker),
+        entry_marker.sceneBoundingRect(),
+        0.2,
+        0.8,
+    )
+    assert entry_custom_anchor is not None
+    assert entry_edge.data(4) == entry_custom_anchor.point
+    exit_edge = next(
+        item for item in widget.graph_widget.edge_items if item.data(2) == "@scope:/do:exit"
+    )
+    exit_marker = widget.graph_widget.virtual_node_items["@scope:/do:exit"]
+    expected_exit = workflow_custom_port_anchor(
+        widget.graph_widget._item_path(exit_marker),
+        exit_marker.sceneBoundingRect(),
+        0.8,
+        0.2,
+    )
+    assert expected_exit is not None
+    assert exit_edge.data(5) == expected_exit.point
 
     second = deepcopy(first)
     _replace_snapshot_run_id(second, "run-01", "run-02")
@@ -1120,9 +1223,25 @@ def test_execution_widget_separates_same_definition_runs_with_different_layout_p
     assert widget.set_execution_layout(
         second_identity,
         5,
-        {"schema_version": 1, "scopes": {"/do": {"/do/0/work": {"x": -100, "y": 260}}}},
+        {
+            "schema_version": 2,
+            "scopes": {"/do": {"/do/0/work": {"x": -100, "y": 260, "shape": "ellipse"}}},
+            "custom_ports_by_scope": {},
+            "edge_endpoint_overrides_by_scope": {
+                "/do": {entry_edge_key: {"target": "standard:west"}}
+            },
+        },
     )
     assert widget.graph_widget.node_items["/do/0/work"].pos() == QPointF(-100.0, 260.0)
+    second_edge = next(
+        item for item in widget.graph_widget.edge_items if item.data(1) == "@scope:/do:entry"
+    )
+    second_node = widget.graph_widget.node_items["/do/0/work"]
+    expected_second_target = workflow_standard_port_anchor(
+        second_node.shape(), second_node.sceneBoundingRect(), "ellipse", "standard:west"
+    )
+    assert expected_second_target is not None
+    assert second_edge.data(5) == expected_second_target.point
 
     widget.deleteLater()
     app.processEvents()

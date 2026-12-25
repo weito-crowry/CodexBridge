@@ -50,6 +50,7 @@ from .workflow_graph_presentation import (
     WorkflowFlowDirection,
     WorkflowLoopDisplay,
     WorkflowNodeShape,
+    WorkflowPortAnchor,
     apply_workflow_edge_selection,
     default_node_shape,
     edge_label_position,
@@ -64,6 +65,7 @@ from .workflow_graph_presentation import (
     switch_primary_edge_index,
     switch_two_branch_geometries,
     switch_vertex_branch_geometry,
+    workflow_edge_geometry_with_port_anchors,
     workflow_edge_selection_at,
     workflow_edge_selection_identities,
     workflow_flow_edge_geometry,
@@ -75,6 +77,7 @@ from .workflow_graph_presentation import (
     workflow_graph_layout_row_steps,
     workflow_graph_scope_endpoint_position,
     workflow_graph_scope_label_position,
+    workflow_layout_edge_port_anchors,
     workflow_node_display_label,
 )
 
@@ -1401,6 +1404,7 @@ class WorkflowExecutionGraphWidget(QWidget):
         )
 
         visible: dict[str, QGraphicsItem] = {}
+        display_scope_by_endpoint: dict[str, str] = {}
         scope_bounds: dict[str, tuple[QGraphicsItem, QGraphicsItem, float]] = {}
         expanded_scope_owner = {
             scope: node_id
@@ -1474,8 +1478,10 @@ class WorkflowExecutionGraphWidget(QWidget):
             )
             self.graph_scene.addItem(item)
             visible[display_id or node_id] = item
+            display_scope_by_endpoint[display_id or node_id] = display_scope
             if display_id is None or display_id == node_id or display_id.endswith(":start"):
                 visible[node_id] = item
+                display_scope_by_endpoint[node_id] = display_scope
                 self._node_items[node_id] = item
             elif display_id.endswith(":end"):
                 self._loop_end_items[node_id] = item
@@ -1485,6 +1491,39 @@ class WorkflowExecutionGraphWidget(QWidget):
             item = visible.get(endpoint_id)
             display_id = item.data(0) if item is not None else None
             return display_id if isinstance(display_id, str) else endpoint_id
+
+        def edge_port_anchors(
+            edge_index: int,
+            edge: dict[str, str],
+            source_id: str,
+            target_id: str,
+        ) -> tuple[WorkflowPortAnchor | None, WorkflowPortAnchor | None]:
+            source_item = visible.get(source_id)
+            target_item = visible.get(target_id)
+            if source_item is None or target_item is None:
+                return None, None
+            baseline = self._layout_baseline
+            display_endpoints = (
+                display_endpoint_id(source_id),
+                display_endpoint_id(target_id),
+            )
+            return workflow_layout_edge_port_anchors(
+                scope_pointer=display_scope_by_endpoint[source_id],
+                edge_key=edge_identities[edge_index].canonical_key,
+                display_endpoints=display_endpoints,
+                custom_ports_by_scope=(
+                    baseline.custom_ports_by_scope if baseline is not None else None
+                ),
+                edge_endpoint_overrides_by_scope=(
+                    baseline.edge_endpoint_overrides_by_scope if baseline is not None else None
+                ),
+                source_path=self._item_path(source_item),
+                source_bounds=source_item.sceneBoundingRect(),
+                source_shape=self._item_shape(source_item),
+                target_path=self._item_path(target_item),
+                target_bounds=target_item.sceneBoundingRect(),
+                target_shape=self._item_shape(target_item),
+            )
 
         def render_scope(
             scope: str, center_x: float, current_row: int, *, display_scope: str
@@ -1664,6 +1703,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                 self.graph_scene.addItem(marker)
                 self._virtual_node_items[virtual_id] = marker
                 visible[virtual_id] = marker
+                display_scope_by_endpoint[virtual_id] = scope
                 label = QGraphicsSimpleTextItem(tr(side))
                 label.setBrush(QBrush(QApplication.palette().color(QPalette.ColorRole.Text)))
                 label.setPos(
@@ -1805,10 +1845,34 @@ class WorkflowExecutionGraphWidget(QWidget):
                     )
                     prepared_routes.append((edge_index, edge, geometry))
 
-            for edge_index, _edge, geometry in prepared_routes:
-                branch_routes[edge_index] = geometry
+            independent_source_edges: set[int] = set()
+            for edge_index, edge, base_geometry in prepared_routes:
+                source_id = display_endpoint_id(edge["source"])
+                target_id = display_endpoint_id(edge["target"])
+                branch_source_item = visible.get(source_id)
+                branch_target_item = visible.get(target_id)
+                if branch_source_item is None or branch_target_item is None:
+                    branch_routes[edge_index] = base_geometry
+                    continue
+                source_anchor, target_anchor = edge_port_anchors(
+                    edge_index, edge, source_id, target_id
+                )
+                if source_anchor is not None:
+                    independent_source_edges.add(edge_index)
+                branch_routes[edge_index] = workflow_edge_geometry_with_port_anchors(
+                    base_geometry,
+                    source_anchor,
+                    target_anchor,
+                    branch_source_item.sceneBoundingRect(),
+                    branch_target_item.sceneBoundingRect(),
+                    obstacles,
+                )
 
-            if len(prepared_routes) >= 3:
+            shared_branch_count = sum(
+                edge_index not in independent_source_edges
+                for edge_index, _edge, _geometry in prepared_routes
+            )
+            if len(prepared_routes) >= 3 and shared_branch_count:
                 stem = QPainterPath(trunk_start)
                 stem.lineTo(split_point)
                 stem_item = QGraphicsPathItem(stem)
@@ -1831,7 +1895,11 @@ class WorkflowExecutionGraphWidget(QWidget):
                         display_endpoint_id(endpoint)
                         for endpoint in (
                             switch_id,
-                            *(edge["target"] for _index, edge, _route in prepared_routes),
+                            *(
+                                edge["target"]
+                                for edge_index, edge, _route in prepared_routes
+                                if edge_index not in independent_source_edges
+                            ),
                         )
                     ),
                 )
@@ -1882,7 +1950,17 @@ class WorkflowExecutionGraphWidget(QWidget):
                     continue
                 if source not in visible or target not in visible:
                     continue
-                geometry = self._edge_geometry(source, target, visible, kind)
+                source_item, target_item = visible[source], visible[target]
+                base_geometry = self._edge_geometry(source, target, visible, kind)
+                source_anchor, target_anchor = edge_port_anchors(edge_index, edge, source, target)
+                geometry = workflow_edge_geometry_with_port_anchors(
+                    base_geometry,
+                    source_anchor,
+                    target_anchor,
+                    source_item.sceneBoundingRect(),
+                    target_item.sceneBoundingRect(),
+                    obstacles,
+                )
             edge_item = QGraphicsPathItem(geometry.path)
             edge_pen = QPen(QApplication.palette().color(QPalette.ColorRole.Mid), 1.4)
             edge_brush = QBrush(Qt.BrushStyle.NoBrush)
@@ -2010,6 +2088,10 @@ class WorkflowExecutionGraphWidget(QWidget):
         path = QPainterPath()
         path.addEllipse(QRectF(0.0, 0.0, bounds.width(), bounds.height()))
         return path
+
+    @staticmethod
+    def _item_shape(item: QGraphicsItem) -> str:
+        return item.visual_shape if isinstance(item, _WorkflowNodeItem) else "ellipse"
 
     @staticmethod
     def _display_edge_label(kind: str, label: str) -> str:

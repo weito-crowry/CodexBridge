@@ -15,6 +15,8 @@ from codex_bridge.console.workflow_graph_presentation import (
     switch_parallel_branch_layout,
     switch_primary_edge_index,
     switch_two_branch_geometries,
+    workflow_custom_port_anchor,
+    workflow_edge_geometry_with_port_anchors,
     workflow_flow_edge_geometry,
     workflow_flow_switch_branch_geometries,
     workflow_graph_flow_direction_position,
@@ -24,7 +26,10 @@ from codex_bridge.console.workflow_graph_presentation import (
     workflow_graph_layout_row_steps,
     workflow_graph_scope_endpoint_position,
     workflow_graph_scope_label_position,
+    workflow_layout_edge_port_anchors,
     workflow_node_display_label,
+    workflow_standard_port_anchor,
+    workflow_standard_port_candidates,
 )
 
 
@@ -76,6 +81,268 @@ def test_connection_points_lie_on_the_same_shape_paths_used_for_hit_testing() ->
             )
             assert source_path.contains(start - source_bounds.topLeft())
             assert target_path.contains(end - target_bounds.topLeft())
+
+
+def test_cardinal_and_real_vertex_ports_follow_every_non_square_shape_and_flow() -> None:
+    width, height = 173.0, 79.0
+    bounds = QRectF(37.0, 91.0, width, height)
+    directions = ("top_to_bottom", "left_to_right", "right_to_left", "bottom_to_top")
+    for shape in WORKFLOW_NODE_SHAPES:
+        for direction in directions:
+            path = node_shape_path(shape, width, height, direction)
+            candidates = workflow_standard_port_candidates(path, bounds, shape)
+            aliases = {alias for candidate in candidates for alias in candidate.aliases}
+            assert {
+                "standard:north",
+                "standard:east",
+                "standard:south",
+                "standard:west",
+            } <= aliases
+            for key in (
+                "standard:north",
+                "standard:east",
+                "standard:south",
+                "standard:west",
+            ):
+                anchor = workflow_standard_port_anchor(path, bounds, shape, key)
+                assert anchor is not None
+                assert path.contains(anchor.point - bounds.topLeft())
+            if shape in {"ellipse", "rounded_rectangle"}:
+                assert not any("standard:vertex:" in alias for alias in aliases)
+            else:
+                expected_count = 6 if shape in {"hexagon", "loop_start", "loop_end"} else 4
+                assert (
+                    sum(alias.startswith("standard:vertex:") for alias in aliases) == expected_count
+                )
+
+
+def test_vertex_aliases_collapse_into_cardinal_candidates_with_cardinal_priority() -> None:
+    bounds = QRectF(0.0, 0.0, 176.0, 72.0)
+    path = node_shape_path("hexagon", bounds.width(), bounds.height())
+    candidates = workflow_standard_port_candidates(path, bounds, "hexagon")
+    east = next(candidate for candidate in candidates if "standard:east" in candidate.aliases)
+    west = next(candidate for candidate in candidates if "standard:west" in candidate.aliases)
+    assert east.key == "standard:east"
+    assert "standard:vertex:hexagon:2" in east.aliases
+    assert west.key == "standard:west"
+    assert "standard:vertex:hexagon:5" in west.aliases
+    assert workflow_standard_port_anchor(path, bounds, "hexagon", "standard:vertex:hexagon:2") == (
+        workflow_standard_port_anchor(path, bounds, "hexagon", "standard:east")
+    )
+
+
+def test_custom_port_ray_projects_to_outline_and_tracks_move_and_resize() -> None:
+    shape = "diamond"
+    first_bounds = QRectF(37.0, 91.0, 173.0, 79.0)
+    first_path = node_shape_path(shape, first_bounds.width(), first_bounds.height())
+    first = workflow_custom_port_anchor(first_path, first_bounds, 0.2, 0.8)
+    assert first is not None
+    first_local = first.point - first_bounds.topLeft()
+    unit = first.outward / (first.outward.x() ** 2 + first.outward.y() ** 2) ** 0.5
+    assert first_path.contains(first_local - unit * 0.5)
+    assert not first_path.contains(first_local + unit * 0.5)
+
+    moved_bounds = QRectF(137.0, 191.0, 173.0, 79.0)
+    moved_path = node_shape_path(shape, moved_bounds.width(), moved_bounds.height())
+    moved = workflow_custom_port_anchor(moved_path, moved_bounds, 0.2, 0.8)
+    assert moved is not None
+    assert moved.point - first.point == QPointF(100.0, 100.0)
+
+    resized_bounds = QRectF(137.0, 191.0, 92.0, 156.0)
+    resized_path = node_shape_path(shape, resized_bounds.width(), resized_bounds.height())
+    resized = workflow_custom_port_anchor(resized_path, resized_bounds, 0.2, 0.8)
+    assert resized is not None
+    assert resized.point != moved.point
+    resized_local = resized.point - resized_bounds.topLeft()
+    resized_unit = resized.outward / (resized.outward.x() ** 2 + resized.outward.y() ** 2) ** 0.5
+    assert resized_path.contains(resized_local - resized_unit * 0.5)
+    assert not resized_path.contains(resized_local + resized_unit * 0.5)
+
+
+def test_layout_endpoint_resolver_uses_raw_edge_key_scope_and_current_display_shape() -> None:
+    edge_key = '["/do/0","/do/1","normal","",0]'
+    port_id = "44444444-4444-4444-8444-444444444444"
+    source_bounds = QRectF(0.0, 0.0, 176.0, 72.0)
+    target_bounds = QRectF(310.0, 130.0, 176.0, 72.0)
+    source_path = node_shape_path("hexagon", source_bounds.width(), source_bounds.height())
+    target_path = node_shape_path("ellipse", target_bounds.width(), target_bounds.height())
+    custom_ports = {"/do": {"/do/0": {port_id: {"u": 0.2, "v": 0.8}}}}
+    overrides = {"/do": {edge_key: {"source": f"custom:{port_id}", "target": "standard:east"}}}
+    source, target = workflow_layout_edge_port_anchors(
+        scope_pointer="/do",
+        edge_key=edge_key,
+        display_endpoints=("/do/0", "/do/1"),
+        custom_ports_by_scope=custom_ports,
+        edge_endpoint_overrides_by_scope=overrides,
+        source_path=source_path,
+        source_bounds=source_bounds,
+        source_shape="hexagon",
+        target_path=target_path,
+        target_bounds=target_bounds,
+        target_shape="ellipse",
+    )
+    assert source == workflow_custom_port_anchor(source_path, source_bounds, 0.2, 0.8)
+    assert target == workflow_standard_port_anchor(
+        target_path, target_bounds, "ellipse", "standard:east"
+    )
+
+    wrong_scope = workflow_layout_edge_port_anchors(
+        scope_pointer="/do/child",
+        edge_key=edge_key,
+        display_endpoints=("/do/0", "/do/1"),
+        custom_ports_by_scope=custom_ports,
+        edge_endpoint_overrides_by_scope=overrides,
+        source_path=source_path,
+        source_bounds=source_bounds,
+        source_shape="hexagon",
+        target_path=target_path,
+        target_bounds=target_bounds,
+        target_shape="ellipse",
+    )
+    assert wrong_scope == (None, None)
+
+    mismatch = workflow_layout_edge_port_anchors(
+        scope_pointer="/do",
+        edge_key=edge_key,
+        display_endpoints=("/do/0", "/do/1"),
+        custom_ports_by_scope=custom_ports,
+        edge_endpoint_overrides_by_scope={
+            "/do": {edge_key: {"source": "standard:vertex:diamond:0", "target": "standard:east"}}
+        },
+        source_path=source_path,
+        source_bounds=source_bounds,
+        source_shape="hexagon",
+        target_path=target_path,
+        target_bounds=target_bounds,
+        target_shape="ellipse",
+    )
+    assert mismatch[0] is None and mismatch[1] is not None
+
+
+def test_layout_endpoint_resolver_uses_virtual_display_ids_as_custom_port_owners() -> None:
+    edge_key = '["/do/0/loop/do/0/child","/do/0/loop/do/0/child","loop_repeat","next iteration",0]'
+    loop_start = "@loop:/do/0/loop:start"
+    loop_end = "@loop:/do/0/loop:end"
+    scope_entry = "@scope:/do/0/loop/do:entry"
+    scope_exit = "@scope:/do/0/loop/do:exit"
+    start_port = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    end_port = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    entry_port = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    exit_port = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    bounds = QRectF(0.0, 0.0, 176.0, 72.0)
+    path = node_shape_path("loop_start", bounds.width(), bounds.height())
+    custom_ports = {
+        "/do": {
+            loop_start: {start_port: {"u": 0.2, "v": 0.8}},
+            loop_end: {end_port: {"u": 0.8, "v": 0.2}},
+        },
+        "/do/0/loop/do": {
+            scope_entry: {entry_port: {"u": 0.2, "v": 0.8}},
+            scope_exit: {exit_port: {"u": 0.8, "v": 0.2}},
+        },
+    }
+    loop_anchors = workflow_layout_edge_port_anchors(
+        scope_pointer="/do",
+        edge_key=edge_key,
+        display_endpoints=(loop_end, loop_start),
+        custom_ports_by_scope=custom_ports,
+        edge_endpoint_overrides_by_scope={
+            "/do": {edge_key: {"source": f"custom:{end_port}", "target": f"custom:{start_port}"}}
+        },
+        source_path=path,
+        source_bounds=bounds,
+        source_shape="loop_end",
+        target_path=path,
+        target_bounds=bounds,
+        target_shape="loop_start",
+    )
+    assert loop_anchors == (
+        workflow_custom_port_anchor(path, bounds, 0.8, 0.2),
+        workflow_custom_port_anchor(path, bounds, 0.2, 0.8),
+    )
+    scope_anchors = workflow_layout_edge_port_anchors(
+        scope_pointer="/do/0/loop/do",
+        edge_key=edge_key,
+        display_endpoints=(scope_exit, scope_entry),
+        custom_ports_by_scope=custom_ports,
+        edge_endpoint_overrides_by_scope={
+            "/do/0/loop/do": {
+                edge_key: {"source": f"custom:{exit_port}", "target": f"custom:{entry_port}"}
+            }
+        },
+        source_path=path,
+        source_bounds=bounds,
+        source_shape="loop_end",
+        target_path=path,
+        target_bounds=bounds,
+        target_shape="loop_start",
+    )
+    assert scope_anchors == (
+        workflow_custom_port_anchor(path, bounds, 0.8, 0.2),
+        workflow_custom_port_anchor(path, bounds, 0.2, 0.8),
+    )
+
+
+def test_explicit_edge_route_keeps_outline_arrow_tip_and_avoids_intermediate_node() -> None:
+    source_bounds = QRectF(0.0, 0.0, 176.0, 72.0)
+    target_bounds = QRectF(430.0, 0.0, 176.0, 72.0)
+    source_path = node_shape_path("diamond", source_bounds.width(), source_bounds.height())
+    target_path = node_shape_path(
+        "rounded_rectangle", target_bounds.width(), target_bounds.height()
+    )
+    base = workflow_flow_edge_geometry(
+        source_path,
+        source_bounds,
+        target_path,
+        target_bounds,
+        "left_to_right",
+    )
+    source_anchor = workflow_standard_port_anchor(
+        source_path, source_bounds, "diamond", "standard:east"
+    )
+    target_anchor = workflow_standard_port_anchor(
+        target_path, target_bounds, "rounded_rectangle", "standard:west"
+    )
+    assert source_anchor is not None and target_anchor is not None
+    obstacle = QRectF(260.0, -35.0, 74.0, 150.0)
+    geometry = workflow_edge_geometry_with_port_anchors(
+        base,
+        source_anchor,
+        target_anchor,
+        source_bounds,
+        target_bounds,
+        (source_bounds, obstacle, target_bounds),
+    )
+    assert (
+        workflow_edge_geometry_with_port_anchors(
+            base, None, None, source_bounds, target_bounds, (source_bounds, obstacle, target_bounds)
+        )
+        is base
+    )
+    assert geometry.start == source_anchor.point
+    assert geometry.end == target_anchor.point
+    assert target_path.contains(geometry.end - target_bounds.topLeft())
+    assert (geometry.points[-1].x(), geometry.points[-1].y()) == (
+        geometry.arrowhead.elementAt(0).x,
+        geometry.arrowhead.elementAt(0).y,
+    )
+    for first, second in zip(geometry.points, geometry.points[1:], strict=False):
+        if abs(first.x() - second.x()) < 0.01:
+            x = first.x()
+            low, high = sorted((first.y(), second.y()))
+            assert not (
+                obstacle.left() - 3.0 < x < obstacle.right() + 3.0
+                and high > obstacle.top() - 3.0
+                and low < obstacle.bottom() + 3.0
+            )
+        elif abs(first.y() - second.y()) < 0.01:
+            y = first.y()
+            low, high = sorted((first.x(), second.x()))
+            assert not (
+                obstacle.top() - 3.0 < y < obstacle.bottom() + 3.0
+                and high > obstacle.left() - 3.0
+                and low < obstacle.right() + 3.0
+            )
 
 
 def test_centered_node_positions_keep_different_widths_on_the_same_axis() -> None:

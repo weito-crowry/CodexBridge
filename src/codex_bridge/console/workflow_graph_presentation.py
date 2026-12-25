@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from math import atan2, ceil, cos, hypot, pi, sin
+from math import atan2, ceil, cos, hypot, isfinite, pi, sin
 from typing import Literal
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
@@ -58,6 +58,20 @@ class WorkflowEdgeGeometry:
     points: tuple[QPointF, ...]
     start: QPointF
     end: QPointF
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowPortAnchor:
+    point: QPointF
+    outward: QPointF
+    tangents: tuple[QPointF, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowPortCandidate:
+    key: str
+    aliases: tuple[str, ...]
+    point: QPointF
 
 
 def workflow_edge_selection_at(
@@ -805,6 +819,373 @@ def shape_port_point(path: QPainterPath, bounds: QRectF, side: WorkflowPort) -> 
     direction = directions[side]
     extent = max(bounds.width(), bounds.height(), 1.0) * 2.0
     return shape_boundary_point(path, bounds, center + direction * extent)
+
+
+def workflow_standard_port_candidates(
+    path: QPainterPath, bounds: QRectF, shape: str
+) -> tuple[WorkflowPortCandidate, ...]:
+    """List visible cardinal and real polygon-vertex ports from the painted outline."""
+    cardinal_sides: tuple[tuple[str, WorkflowPort], ...] = (
+        ("north", "top"),
+        ("east", "right"),
+        ("south", "bottom"),
+        ("west", "left"),
+    )
+    raw: list[tuple[str, QPointF]] = [
+        (f"standard:{name}", shape_port_point(path, bounds, side)) for name, side in cardinal_sides
+    ]
+    if shape in {"rectangle", "diamond", "hexagon", "loop_start", "loop_end"}:
+        vertices: list[QPointF] = []
+        for index in range(path.elementCount()):
+            element = path.elementAt(index)
+            point = QPointF(element.x + bounds.left(), element.y + bounds.top())
+            if not vertices or _points_differ(vertices[-1], point):
+                vertices.append(point)
+        if len(vertices) > 1 and not _points_differ(vertices[0], vertices[-1]):
+            vertices.pop()
+        raw.extend(
+            (f"standard:vertex:{shape}:{index}", point) for index, point in enumerate(vertices)
+        )
+
+    candidates: list[WorkflowPortCandidate] = []
+    for key, point in raw:
+        duplicate_index = next(
+            (
+                index
+                for index, candidate in enumerate(candidates)
+                if not _points_differ(candidate.point, point)
+            ),
+            None,
+        )
+        if duplicate_index is None:
+            candidates.append(WorkflowPortCandidate(key, (key,), point))
+            continue
+        candidate = candidates[duplicate_index]
+        # Cardinal entries are added first, so their key remains the visible choice.
+        candidates[duplicate_index] = WorkflowPortCandidate(
+            candidate.key, (*candidate.aliases, key), candidate.point
+        )
+    return tuple(candidates)
+
+
+def workflow_standard_port_anchor(
+    path: QPainterPath, bounds: QRectF, shape: str, port_key: str
+) -> WorkflowPortAnchor | None:
+    for candidate in workflow_standard_port_candidates(path, bounds, shape):
+        if port_key in candidate.aliases:
+            outward = candidate.point - bounds.center()
+            if hypot(outward.x(), outward.y()) < 0.001:
+                return None
+            return WorkflowPortAnchor(
+                candidate.point,
+                outward,
+                _shape_boundary_tangents(path, bounds, candidate.point),
+            )
+    return None
+
+
+def workflow_custom_port_anchor(
+    path: QPainterPath, bounds: QRectF, u: object, v: object
+) -> WorkflowPortAnchor | None:
+    if type(u) is int:
+        try:
+            u_value = float(u)
+        except OverflowError:
+            return None
+    elif type(u) is float:
+        u_value = u
+    else:
+        return None
+    if type(v) is int:
+        try:
+            v_value = float(v)
+        except OverflowError:
+            return None
+    elif type(v) is float:
+        v_value = v
+    else:
+        return None
+    if not isfinite(u_value) or not isfinite(v_value):
+        return None
+    if not 0.0 <= u_value <= 1.0 or not 0.0 <= v_value <= 1.0:
+        return None
+    direction = QPointF(
+        (u_value - 0.5) * bounds.width(),
+        (v_value - 0.5) * bounds.height(),
+    )
+    length = hypot(direction.x(), direction.y())
+    if length < 0.001:
+        return None
+    ray_length = 2.0 * max(bounds.width(), bounds.height(), 1.0)
+    toward = bounds.center() + direction * (ray_length / length)
+    point = shape_boundary_point(path, bounds, toward)
+    return WorkflowPortAnchor(point, direction, _shape_boundary_tangents(path, bounds, point))
+
+
+def workflow_layout_edge_port_anchors(
+    *,
+    scope_pointer: str,
+    edge_key: str,
+    display_endpoints: tuple[str, str],
+    custom_ports_by_scope: object,
+    edge_endpoint_overrides_by_scope: object,
+    source_path: QPainterPath,
+    source_bounds: QRectF,
+    source_shape: str,
+    target_path: QPainterPath,
+    target_bounds: QRectF,
+    target_shape: str,
+) -> tuple[WorkflowPortAnchor | None, WorkflowPortAnchor | None]:
+    """Resolve saved raw-edge overrides against this view's displayed endpoint shapes."""
+    source_override: object = None
+    target_override: object = None
+    if isinstance(edge_endpoint_overrides_by_scope, Mapping):
+        scopes = edge_endpoint_overrides_by_scope.get(scope_pointer)
+        if isinstance(scopes, Mapping):
+            edge_override = scopes.get(edge_key)
+            if isinstance(edge_override, Mapping):
+                source_override = edge_override.get("source")
+                target_override = edge_override.get("target")
+
+    def resolve(
+        value: object,
+        display_id: str,
+        path: QPainterPath,
+        bounds: QRectF,
+        shape: str,
+    ) -> WorkflowPortAnchor | None:
+        if not isinstance(value, str):
+            return None
+        if value.startswith("standard:"):
+            return workflow_standard_port_anchor(path, bounds, shape, value)
+        if not value.startswith("custom:") or not isinstance(custom_ports_by_scope, Mapping):
+            return None
+        scoped_ports = custom_ports_by_scope.get(scope_pointer)
+        node_ports = scoped_ports.get(display_id) if isinstance(scoped_ports, Mapping) else None
+        record = (
+            node_ports.get(value[len("custom:") :]) if isinstance(node_ports, Mapping) else None
+        )
+        if not isinstance(record, Mapping):
+            return None
+        return workflow_custom_port_anchor(path, bounds, record.get("u"), record.get("v"))
+
+    return (
+        resolve(source_override, display_endpoints[0], source_path, source_bounds, source_shape),
+        resolve(target_override, display_endpoints[1], target_path, target_bounds, target_shape),
+    )
+
+
+def workflow_edge_geometry_with_port_anchors(
+    base: WorkflowEdgeGeometry,
+    source_anchor: WorkflowPortAnchor | None,
+    target_anchor: WorkflowPortAnchor | None,
+    source_bounds: QRectF,
+    target_bounds: QRectF,
+    obstacles: Sequence[QRectF],
+) -> WorkflowEdgeGeometry:
+    """Reroute one explicit edge outside node bounds while retaining its outline anchors."""
+    if source_anchor is None and target_anchor is None:
+        return base
+    source = source_anchor or WorkflowPortAnchor(base.start, base.start - source_bounds.center())
+    target = target_anchor or WorkflowPortAnchor(base.end, base.end - target_bounds.center())
+    source_direction = _unit_vector(source.outward, target.point - source.point)
+    target_direction = _unit_vector(target.outward, source.point - target.point)
+    blocked = tuple(rect.adjusted(-3.0, -3.0, 3.0, 3.0) for rect in obstacles)
+    source_leads = _endpoint_lead_points(
+        source.point, source_direction, source_bounds, source.tangents
+    )
+    target_leads = _endpoint_lead_points(
+        target.point, target_direction, target_bounds, target.tangents
+    )
+    selected: tuple[QPointF, QPointF, tuple[QPointF, ...]] | None = None
+    for source_lead in source_leads:
+        for target_lead in target_leads:
+            middle = _orthogonal_route_between(source_lead, target_lead, blocked)
+            if _route_is_clear(middle, blocked):
+                selected = (source_lead, target_lead, middle)
+                break
+        if selected is not None:
+            break
+    if selected is None:
+        source_lead, target_lead = source_leads[0], target_leads[0]
+        middle = _orthogonal_route_between(source_lead, target_lead, blocked)
+    else:
+        source_lead, target_lead, middle = selected
+    points = _clean_polyline((source.point, source_lead, *middle, target_lead, target.point))
+    return _workflow_edge_geometry_from_points(points)
+
+
+def _points_differ(first: QPointF, second: QPointF) -> bool:
+    return hypot(first.x() - second.x(), first.y() - second.y()) >= 0.01
+
+
+def _unit_vector(vector: QPointF, fallback: QPointF) -> QPointF:
+    length = hypot(vector.x(), vector.y())
+    if length < 0.001:
+        vector = fallback
+        length = hypot(vector.x(), vector.y())
+    return QPointF(vector.x() / length, vector.y() / length) if length >= 0.001 else QPointF(1, 0)
+
+
+def _endpoint_lead_points(
+    point: QPointF,
+    direction: QPointF,
+    bounds: QRectF,
+    tangents: Sequence[QPointF] = (),
+) -> tuple[QPointF, ...]:
+    distance = hypot(bounds.width(), bounds.height()) / 2.0 + 10.0
+    directions = [direction]
+    for tangent in tangents:
+        for sign in (1.0, -1.0):
+            directions.append(_unit_vector(tangent * sign + direction * 0.2, direction))
+    return (*(point + candidate * distance for candidate in directions),)
+
+
+def _shape_boundary_tangents(
+    path: QPainterPath, bounds: QRectF, point: QPointF
+) -> tuple[QPointF, ...]:
+    local_point = point - bounds.topLeft()
+    segments: list[tuple[QPointF, QPointF, QPointF, float]] = []
+    for polygon in path.toSubpathPolygons():
+        points = [QPointF(vertex) for vertex in polygon.toList()]
+        if len(points) > 1 and not _points_differ(points[0], points[-1]):
+            points.pop()
+        if len(points) < 2:
+            continue
+        for index, start in enumerate(points):
+            end = points[(index + 1) % len(points)]
+            delta = end - start
+            length_squared = delta.x() ** 2 + delta.y() ** 2
+            if length_squared < 0.001:
+                continue
+            offset = local_point - start
+            fraction = max(
+                0.0,
+                min(1.0, (offset.x() * delta.x() + offset.y() * delta.y()) / length_squared),
+            )
+            nearest = start + delta * fraction
+            distance = hypot(local_point.x() - nearest.x(), local_point.y() - nearest.y())
+            segments.append((start, end, delta, distance))
+    if not segments:
+        return ()
+    nearest_distance = min(segment[3] for segment in segments)
+    tangents: list[QPointF] = []
+    for _start, _end, delta, distance in segments:
+        if distance > nearest_distance + 0.5:
+            continue
+        tangent = _unit_vector(delta, QPointF(1.0, 0.0))
+        if not any(
+            abs(tangent.x() - existing.x()) < 0.01
+            and abs(tangent.y() - existing.y()) < 0.01
+            or abs(tangent.x() + existing.x()) < 0.01
+            and abs(tangent.y() + existing.y()) < 0.01
+            for existing in tangents
+        ):
+            tangents.append(tangent)
+    return tuple(tangents)
+
+
+def _orthogonal_route_between(
+    start: QPointF, end: QPointF, obstacles: Sequence[QRectF]
+) -> tuple[QPointF, ...]:
+    if _route_is_clear((start, end), obstacles):
+        return (start, end)
+    candidates: list[tuple[QPointF, ...]] = []
+    candidates.extend(
+        (
+            (start, QPointF(start.x(), end.y()), end),
+            (start, QPointF(end.x(), start.y()), end),
+        )
+    )
+    x_lanes = {
+        (start.x() + end.x()) / 2.0,
+        *(rect.left() - 12.0 for rect in obstacles),
+        *(rect.right() + 12.0 for rect in obstacles),
+    }
+    y_lanes = {
+        (start.y() + end.y()) / 2.0,
+        *(rect.top() - 12.0 for rect in obstacles),
+        *(rect.bottom() + 12.0 for rect in obstacles),
+    }
+    candidates.extend(
+        (start, QPointF(x, start.y()), QPointF(x, end.y()), end) for x in sorted(x_lanes)
+    )
+    candidates.extend(
+        (start, QPointF(start.x(), y), QPointF(end.x(), y), end) for y in sorted(y_lanes)
+    )
+    for candidate in candidates:
+        if _route_is_clear(candidate, obstacles):
+            return _clean_polyline(candidate)
+    return _clean_polyline(candidates[-1])
+
+
+def _route_is_clear(points: Sequence[QPointF], obstacles: Sequence[QRectF]) -> bool:
+    for first, second in zip(points, points[1:], strict=False):
+        if abs(first.x() - second.x()) < 0.01:
+            x = first.x()
+            low, high = sorted((first.y(), second.y()))
+            if any(
+                rect.left() < x < rect.right()
+                and high > rect.top() + 0.01
+                and low < rect.bottom() - 0.01
+                for rect in obstacles
+            ):
+                return False
+        elif abs(first.y() - second.y()) < 0.01:
+            y = first.y()
+            low, high = sorted((first.x(), second.x()))
+            if any(
+                rect.top() < y < rect.bottom()
+                and high > rect.left() + 0.01
+                and low < rect.right() - 0.01
+                for rect in obstacles
+            ):
+                return False
+        else:
+            return False
+    return True
+
+
+def _clean_polyline(points: Sequence[QPointF]) -> tuple[QPointF, ...]:
+    result: list[QPointF] = []
+    for point in points:
+        if not result or _points_differ(result[-1], point):
+            result.append(QPointF(point))
+    if len(result) < 2:
+        point = result[0] if result else QPointF()
+        return (QPointF(point), QPointF(point.x() + 1.0, point.y()))
+    return tuple(result)
+
+
+def _workflow_edge_geometry_from_points(points: Sequence[QPointF]) -> WorkflowEdgeGeometry:
+    path = QPainterPath(points[0])
+    for point in points[1:]:
+        path.lineTo(point)
+    start, end = points[0], points[-1]
+    previous = next(
+        (
+            point
+            for point in reversed(points[:-1])
+            if hypot(end.x() - point.x(), end.y() - point.y()) > 0.01
+        ),
+        start,
+    )
+    angle = atan2(end.y() - previous.y(), end.x() - previous.x())
+    left = QPointF(
+        end.x() - 8.0 * cos(angle - pi / 6.0),
+        end.y() - 8.0 * sin(angle - pi / 6.0),
+    )
+    right = QPointF(
+        end.x() - 8.0 * cos(angle + pi / 6.0),
+        end.y() - 8.0 * sin(angle + pi / 6.0),
+    )
+    arrowhead = QPainterPath(end)
+    arrowhead.lineTo(left)
+    arrowhead.lineTo(right)
+    arrowhead.closeSubpath()
+    return WorkflowEdgeGeometry(
+        path, arrowhead, tuple(QPointF(point) for point in points), start, end
+    )
 
 
 def orthogonal_edge_geometry(

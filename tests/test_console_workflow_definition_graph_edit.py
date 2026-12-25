@@ -30,7 +30,9 @@ from codex_bridge.console.workflow_graph_presentation import (
     shape_port_point,
     switch_parallel_branch_layout,
     switch_primary_edge_index,
+    workflow_custom_port_anchor,
     workflow_edge_selection_identities,
+    workflow_standard_port_anchor,
 )
 from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWidget
 from codex_bridge.workflows.definition_layout_projection import (
@@ -281,6 +283,365 @@ def test_v2_layout_metadata_survives_gui_coordinate_preview_round_trip() -> None
         == baseline["edge_endpoint_overrides_by_scope"]
     )
     dialog.force_close()
+
+
+def test_layout_endpoint_overrides_render_both_sides_and_invalid_side_falls_back_unchanged() -> (
+    None
+):
+    _app()
+    dialog = _load_editable_graph(
+        _simple_graph_source(["first: {set: {value: 1}}", "second: {set: {value: 2}}"])
+    )
+    widget = dialog.graph_widget
+    model = widget.model
+    definition_id = dialog.current_definition_id
+    assert model is not None and model.error is None and definition_id is not None
+    source = next(item for item in model.nodes if item.name == "first")
+    target = next(item for item in model.nodes if item.name == "second")
+    edge = next(item for item in model.edges if item.source == source.pointer)
+    identity = next(
+        item
+        for item in workflow_edge_selection_identities(
+            tuple(
+                (value.source, value.target, value.kind, value.label or "") for value in model.edges
+            )
+        )
+        if item.source == edge.source and item.target == edge.target and item.kind == edge.kind
+    )
+    port_id = "44444444-4444-4444-8444-444444444444"
+    custom_ports = {"/do": {source.pointer: {port_id: {"u": 0.2, "v": 0.8}}}}
+
+    def route() -> QGraphicsPathItem:
+        return next(
+            item
+            for item in widget._edge_items
+            if isinstance(item, QGraphicsPathItem) and item.data(8) == identity
+        )
+
+    source_item = widget.node_items[source.pointer]
+    target_item = widget.node_items[target.pointer]
+    source_anchor = workflow_custom_port_anchor(
+        source_item.shape(), source_item.sceneBoundingRect(), 0.2, 0.8
+    )
+    assert source_anchor is not None
+
+    source_only = {
+        "schema_version": 2,
+        "scopes": {"/do": {source.pointer: {"x": 180, "y": 280, "shape": "diamond"}}},
+        "custom_ports_by_scope": custom_ports,
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {identity.canonical_key: {"source": f"custom:{port_id}"}}
+        },
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 4, source_only) == "applied"
+    source_item = widget.node_items[source.pointer]
+    target_item = widget.node_items[target.pointer]
+    source_anchor = workflow_custom_port_anchor(
+        source_item.shape(), source_item.sceneBoundingRect(), 0.2, 0.8
+    )
+    assert source_anchor is not None
+    auto = widget._edge_geometry(source.pointer, target.pointer, widget._visible_items, edge.kind)
+    assert route().data(4) == source_anchor.point
+    assert route().data(5) == auto.end
+
+    both_sides = {
+        **source_only,
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {
+                identity.canonical_key: {
+                    "source": f"custom:{port_id}",
+                    "target": "standard:east",
+                }
+            }
+        },
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 5, both_sides) == "applied"
+    target_item = widget.node_items[target.pointer]
+    target_anchor = workflow_standard_port_anchor(
+        target_item.shape(), target_item.sceneBoundingRect(), target_item._shape, "standard:east"
+    )
+    assert target_anchor is not None
+    assert route().data(4) == source_anchor.point
+    assert route().data(5) == target_anchor.point
+
+    invalid_source = {
+        **both_sides,
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {
+                identity.canonical_key: {
+                    "source": "standard:vertex:ellipse:0",
+                    "target": "standard:east",
+                }
+            }
+        },
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 6, invalid_source) == "applied"
+    auto = widget._edge_geometry(source.pointer, target.pointer, widget._visible_items, edge.kind)
+    assert route().data(4) == auto.start
+    assert route().data(5) == target_anchor.point
+    assert (
+        widget._saved_layout_snapshot()["edge_endpoint_overrides_by_scope"]
+        == invalid_source["edge_endpoint_overrides_by_scope"]
+    )
+    dialog.force_close()
+
+
+def test_loop_body_custom_endpoint_tracks_the_displayed_loop_marker_when_toggled() -> None:
+    _app()
+    dialog = _load_editable_graph(_sample_while_source())
+    widget = dialog.graph_widget
+    model = widget.model
+    definition_id = dialog.current_definition_id
+    assert model is not None and model.error is None and definition_id is not None
+    loop = next(node for node in model.nodes if node.name == "while-loop")
+    body = next(
+        edge for edge in model.edges if edge.source == loop.pointer and edge.kind == "loop_body"
+    )
+    loop_return = next(edge for edge in model.edges if edge.kind == "loop_repeat")
+    child_scope = loop.child_scope
+    assert child_scope is not None
+    child = next(node for node in model.nodes if node.scope_pointer == child_scope)
+    edge_identities = workflow_edge_selection_identities(
+        tuple((value.source, value.target, value.kind, value.label or "") for value in model.edges)
+    )
+    body_identity = next(
+        item
+        for item in edge_identities
+        if item.source == body.source and item.target == body.target and item.kind == body.kind
+    )
+    return_identity = next(
+        item
+        for item in edge_identities
+        if item.source == loop_return.source
+        and item.target == loop_return.target
+        and item.kind == loop_return.kind
+    )
+    child_scope_entry = next(
+        edge for edge in model.edges if edge.kind == "scope_entry" and edge.target == child.pointer
+    )
+    child_scope_exit = next(
+        edge for edge in model.edges if edge.kind == "scope_exit" and edge.source == child.pointer
+    )
+    child_scope_entry_identity = next(
+        item
+        for item in edge_identities
+        if item.source == child_scope_entry.source
+        and item.target == child_scope_entry.target
+        and item.kind == child_scope_entry.kind
+    )
+    child_scope_exit_identity = next(
+        item
+        for item in edge_identities
+        if item.source == child_scope_exit.source
+        and item.target == child_scope_exit.target
+        and item.kind == child_scope_exit.kind
+    )
+    start_port_id = "55555555-5555-4555-8555-555555555555"
+    end_port_id = "66666666-6666-4666-8666-666666666666"
+    child_entry_port_id = "88888888-8888-4888-8888-888888888888"
+    child_exit_port_id = "99999999-9999-4999-8999-999999999999"
+    child_node_source_port_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    child_node_target_port_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    loop_start_id = f"@loop:{loop.pointer}:start"
+    loop_end_id = f"@loop:{loop.pointer}:end"
+    child_entry_id = f"@scope:{child_scope}:entry"
+    child_exit_id = f"@scope:{child_scope}:exit"
+    layout = {
+        "schema_version": 2,
+        "scopes": {},
+        "custom_ports_by_scope": {
+            "/do": {
+                loop_start_id: {start_port_id: {"u": 0.3, "v": 0.7}},
+                loop_end_id: {end_port_id: {"u": 0.7, "v": 0.3}},
+            },
+            child_scope: {
+                child_entry_id: {child_entry_port_id: {"u": 0.2, "v": 0.7}},
+                child_exit_id: {child_exit_port_id: {"u": 0.8, "v": 0.3}},
+                child.pointer: {
+                    child_node_source_port_id: {"u": 0.25, "v": 0.75},
+                    child_node_target_port_id: {"u": 0.75, "v": 0.25},
+                },
+            },
+        },
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {
+                body_identity.canonical_key: {
+                    "source": f"custom:{start_port_id}",
+                    "target": f"custom:{end_port_id}",
+                },
+                return_identity.canonical_key: {
+                    "source": f"custom:{end_port_id}",
+                    "target": f"custom:{start_port_id}",
+                },
+            },
+            child_scope: {
+                return_identity.canonical_key: {
+                    "source": f"custom:{child_exit_port_id}",
+                    "target": f"custom:{child_node_target_port_id}",
+                },
+                child_scope_entry_identity.canonical_key: {
+                    "source": f"custom:{child_entry_port_id}",
+                    "target": f"custom:{child_node_source_port_id}",
+                },
+                child_scope_exit_identity.canonical_key: {
+                    "source": f"custom:{child_node_target_port_id}",
+                    "target": f"custom:{child_exit_port_id}",
+                },
+            },
+        },
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 1, layout) == "applied"
+    parsed_layout = parse_workflow_layout_snapshot(layout)
+    assert parsed_layout is not None
+    execution = WorkflowExecutionGraphWidget()
+    assert execution.set_snapshot("workflow-one", _run_snapshot_from_model(model))
+    execution.set_layout_baseline(("workflow-one", 1), parsed_layout)
+
+    def assert_body_route() -> None:
+        item = next(
+            edge_item
+            for edge_item in widget._edge_items
+            if isinstance(edge_item, QGraphicsPathItem) and edge_item.data(8) == body_identity
+        )
+        source_id, target_id = item.data(9)
+        source_item = widget._display_items[source_id]
+        target_item = widget._display_items[target_id]
+        source_anchor = workflow_custom_port_anchor(
+            widget._item_path(source_item), source_item.sceneBoundingRect(), 0.3, 0.7
+        )
+        assert source_anchor is not None
+        assert item.data(4) == source_anchor.point
+        if target_id == loop_end_id:
+            target_anchor = workflow_custom_port_anchor(
+                widget._item_path(target_item), target_item.sceneBoundingRect(), 0.7, 0.3
+            )
+            assert target_anchor is not None
+            assert item.data(5) == target_anchor.point
+        else:
+            base_geometry = widget._edge_geometry(
+                source_id, target_id, widget._visible_items, "loop_body"
+            )
+            assert item.data(5) == base_geometry.end
+
+    def assert_return_route() -> None:
+        item = next(
+            edge_item
+            for edge_item in widget._edge_items
+            if isinstance(edge_item, QGraphicsPathItem) and edge_item.data(8) == return_identity
+        )
+        source_id, target_id = item.data(9)
+        source_item = widget._display_items[source_id]
+        target_item = widget._display_items[target_id]
+        source_anchor = workflow_custom_port_anchor(
+            widget._item_path(source_item), source_item.sceneBoundingRect(), 0.7, 0.3
+        )
+        target_anchor = workflow_custom_port_anchor(
+            widget._item_path(target_item), target_item.sceneBoundingRect(), 0.3, 0.7
+        )
+        assert source_id == f"@loop:{loop.pointer}:end"
+        assert target_id == loop_start_id
+        assert source_anchor is not None and target_anchor is not None
+        assert item.data(4) == source_anchor.point
+        assert item.data(5) == target_anchor.point
+
+    def assert_child_scope_return_route() -> None:
+        item = next(
+            edge_item
+            for edge_item in widget._edge_items
+            if isinstance(edge_item, QGraphicsPathItem) and edge_item.data(8) == return_identity
+        )
+        source_id, target_id = item.data(9)
+        source_item = widget._display_items[source_id]
+        target_item = widget._display_items[target_id]
+        source_anchor = workflow_custom_port_anchor(
+            widget._item_path(source_item), source_item.sceneBoundingRect(), 0.8, 0.3
+        )
+        target_anchor = workflow_custom_port_anchor(
+            widget._item_path(target_item), target_item.sceneBoundingRect(), 0.75, 0.25
+        )
+        assert source_id == child_exit_id
+        assert target_id == child.pointer
+        assert source_anchor is not None and target_anchor is not None
+        assert item.data(4) == source_anchor.point
+        assert item.data(5) == target_anchor.point
+
+    def assert_child_scope_route(
+        identity: object,
+        source_id: str,
+        target_id: str,
+        source_uv: tuple[float, float],
+        target_uv: tuple[float, float],
+    ) -> None:
+        item = next(
+            edge_item
+            for edge_item in widget._edge_items
+            if isinstance(edge_item, QGraphicsPathItem) and edge_item.data(8) == identity
+        )
+        actual_source_id, actual_target_id = item.data(9)
+        source_item = widget._display_items[actual_source_id]
+        target_item = widget._display_items[actual_target_id]
+        source_anchor = workflow_custom_port_anchor(
+            widget._item_path(source_item), source_item.sceneBoundingRect(), *source_uv
+        )
+        target_anchor = workflow_custom_port_anchor(
+            widget._item_path(target_item), target_item.sceneBoundingRect(), *target_uv
+        )
+        assert (actual_source_id, actual_target_id) == (source_id, target_id)
+        assert source_anchor is not None and target_anchor is not None
+        assert item.data(4) == source_anchor.point
+        assert item.data(5) == target_anchor.point
+
+    assert_body_route()
+    assert_return_route()
+    execution_return = next(
+        edge_item
+        for edge_item in execution._edge_items
+        if isinstance(edge_item, QGraphicsPathItem) and edge_item.data(8) == return_identity
+    )
+    execution_source_id, execution_target_id = execution_return.data(9)
+    assert execution_source_id == loop_end_id
+    assert execution_target_id == loop_start_id
+    execution_source = execution._loop_end_items[loop.pointer]
+    execution_target = execution._node_items[loop.pointer]
+    expected_execution_source = workflow_custom_port_anchor(
+        execution._item_path(execution_source), execution_source.sceneBoundingRect(), 0.7, 0.3
+    )
+    expected_execution_target = workflow_custom_port_anchor(
+        execution._item_path(execution_target), execution_target.sceneBoundingRect(), 0.3, 0.7
+    )
+    assert expected_execution_source is not None and expected_execution_target is not None
+    assert execution_return.data(4) == expected_execution_source.point
+    assert execution_return.data(5) == expected_execution_target.point
+    assert widget.select_node(loop.pointer)
+    widget.open_child_scope_button.click()
+    assert widget.current_scope_pointer == child_scope
+    assert_child_scope_return_route()
+    assert_child_scope_route(
+        child_scope_entry_identity,
+        child_entry_id,
+        child.pointer,
+        (0.2, 0.7),
+        (0.25, 0.75),
+    )
+    assert_child_scope_route(
+        child_scope_exit_identity,
+        child.pointer,
+        child_exit_id,
+        (0.75, 0.25),
+        (0.8, 0.3),
+    )
+    widget._go_up()
+    widget._toggle_loop(loop.pointer)
+    assert loop.pointer in widget._expanded_loop_pointers
+    assert_body_route()
+    assert_return_route()
+    widget._toggle_loop(loop.pointer)
+    assert loop.pointer not in widget._expanded_loop_pointers
+    assert_body_route()
+    assert_return_route()
+    dialog.force_close()
+    execution.deleteLater()
+    _app().processEvents()
 
 
 def test_property_draft_reprojection_preserves_parent_child_and_endpoint_layout() -> None:
@@ -2746,6 +3107,99 @@ def test_switch_route_shape_depends_on_visible_edge_count_in_both_graphs() -> No
             run_endpoints = {(item.data(5).x(), item.data(5).y()) for item in run_paths}
             assert len(run_endpoints) == case_count
         dialog.force_close()
+
+
+def test_switch_source_overrides_split_from_shared_trunk_and_all_independent_edges_drop_it() -> (
+    None
+):
+    _app()
+    source = _switch_source(
+        (
+            ("case-a", "target-a", False),
+            ("case-b", "target-b", False),
+            ("default", "target-c", True),
+        )
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    model = widget.model
+    definition_id = dialog.current_definition_id
+    assert model is not None and model.error is None and definition_id is not None
+    switch = next(node for node in model.nodes if node.operation == "switch")
+    raw_edges = tuple(
+        (edge.source, edge.target, edge.kind, edge.label or "") for edge in model.edges
+    )
+    all_identities = workflow_edge_selection_identities(raw_edges)
+    branch_pairs = [
+        (edge, identity)
+        for edge, identity in zip(model.edges, all_identities, strict=True)
+        if edge.source == switch.pointer and edge.kind in {"branch", "fallthrough"}
+    ]
+    assert len(branch_pairs) == 3
+    first_edge, first_identity = branch_pairs[0]
+    second_edge, second_identity = branch_pairs[1]
+    source_port_id = "66666666-6666-4666-8666-666666666666"
+    target_port_id = "77777777-7777-4777-8777-777777777777"
+    second_target = next(node for node in model.nodes if node.pointer == second_edge.target)
+    baseline = {
+        "schema_version": 2,
+        "scopes": {},
+        "custom_ports_by_scope": {
+            "/do": {
+                switch.pointer: {source_port_id: {"u": 0.25, "v": 0.75}},
+                second_target.pointer: {target_port_id: {"u": 0.8, "v": 0.35}},
+            }
+        },
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {
+                first_identity.canonical_key: {"source": f"custom:{source_port_id}"},
+                second_identity.canonical_key: {"target": f"custom:{target_port_id}"},
+            }
+        },
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 1, baseline) == "applied"
+
+    def route(identity: object) -> QGraphicsPathItem:
+        return next(
+            item
+            for item in widget._edge_items
+            if isinstance(item, QGraphicsPathItem) and item.data(8) == identity
+        )
+
+    switch_item = widget.node_items[switch.pointer]
+    source_anchor = workflow_custom_port_anchor(
+        switch_item.shape(), switch_item.sceneBoundingRect(), 0.25, 0.75
+    )
+    target_item = widget.node_items[second_target.pointer]
+    target_anchor = workflow_custom_port_anchor(
+        target_item.shape(), target_item.sceneBoundingRect(), 0.8, 0.35
+    )
+    assert source_anchor is not None and target_anchor is not None
+    assert route(first_identity).data(4) == source_anchor.point
+    assert route(second_identity).data(5) == target_anchor.point
+    assert len(widget._switch_trunk_items) == 1
+    trunk = widget._switch_trunk_items[switch.pointer]
+    trunk_points = trunk.data(6)
+    assert isinstance(trunk_points, tuple)
+    split_point = QPointF(*trunk_points[-1])
+    assert route(second_identity).data(4) == split_point
+    assert route(branch_pairs[2][1]).data(4) == split_point
+
+    all_independent = {
+        **baseline,
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {
+                identity.canonical_key: {"source": f"custom:{source_port_id}"}
+                for _edge, identity in branch_pairs
+            }
+        },
+    }
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 2, all_independent) == "applied"
+    assert widget._switch_trunk_items == {}
+    assert widget._switch_split_items == {}
+    for _edge, identity in branch_pairs:
+        assert route(identity).data(4) == source_anchor.point
+    dialog.force_close()
 
 
 def test_nested_switches_keep_local_junctions_and_route_only_model_edges() -> None:
