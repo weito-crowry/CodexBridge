@@ -16,6 +16,7 @@ _TaskIdentity: TypeAlias = tuple[str, str, str | None]
 _ScopeIdentity: TypeAlias = tuple[_TaskIdentity, ...]
 _EdgeSemantic: TypeAlias = tuple[str, str, str, str]
 _MAX_COORDINATE = 10_000_000
+_DisplayEndpointMap = Mapping[str, Mapping[str, Collection[tuple[str, str]]]]
 
 
 def carry_forward_definition_layout(
@@ -27,6 +28,8 @@ def carry_forward_definition_layout(
     new_nodes_by_scope: Mapping[str, Collection[str]],
     previous_edges_by_scope: Mapping[str, Collection[str]] | None = None,
     new_edges_by_scope: Mapping[str, Collection[str]] | None = None,
+    previous_edge_display_endpoints_by_scope: _DisplayEndpointMap | None = None,
+    new_edge_display_endpoints_by_scope: _DisplayEndpointMap | None = None,
 ) -> dict[str, object]:
     """Copy entries whose semantic task and display-scope identities are unique."""
     source_scopes = source_layout.get("scopes")
@@ -141,6 +144,27 @@ def carry_forward_definition_layout(
                 if len(matching_edges) != 1:
                     continue
                 new_selection = matching_edges[0]
+                previous_display_endpoints = (
+                    previous_edge_display_endpoints_by_scope.get(previous_scope, {}).get(
+                        edge_key, ()
+                    )
+                    if previous_edge_display_endpoints_by_scope is not None
+                    else ()
+                )
+                new_display_endpoints = (
+                    new_edge_display_endpoints_by_scope.get(new_scope, {}).get(
+                        new_selection.canonical_key, ()
+                    )
+                    if new_edge_display_endpoints_by_scope is not None
+                    else ()
+                )
+                if (
+                    previous_edge_display_endpoints_by_scope is not None
+                    and not previous_display_endpoints
+                ):
+                    continue
+                if new_edge_display_endpoints_by_scope is not None and not new_display_endpoints:
+                    continue
                 if (
                     new_edges_by_scope is not None
                     and new_selection.canonical_key not in new_edges_by_scope.get(new_scope, ())
@@ -148,6 +172,7 @@ def carry_forward_definition_layout(
                     continue
                 new_override: dict[str, str] = {}
                 new_custom_nodes = carried_custom_ports.get(new_scope, {})
+                previous_custom_nodes = source_custom_ports.get(previous_scope, {})
                 for side in ("source", "target"):
                     endpoint = raw_override.get(side)
                     if not isinstance(endpoint, str):
@@ -157,8 +182,31 @@ def carry_forward_definition_layout(
                         continue
                     if endpoint.startswith("custom:"):
                         port_id = endpoint[len("custom:") :]
-                        mapped_pointer = mapped_source if side == "source" else mapped_target
-                        if port_id in new_custom_nodes.get(mapped_pointer, {}):
+                        if previous_edge_display_endpoints_by_scope is not None:
+                            side_index = 0 if side == "source" else 1
+                            previous_pointers = {
+                                endpoints[side_index] for endpoints in previous_display_endpoints
+                            }
+                            if not isinstance(previous_custom_nodes, Mapping):
+                                continue
+                            previous_port_found = any(
+                                isinstance(previous_ports, Mapping) and port_id in previous_ports
+                                for previous_pointer in previous_pointers
+                                for previous_ports in (previous_custom_nodes.get(previous_pointer),)
+                            )
+                            if not previous_port_found:
+                                continue
+                        if new_edge_display_endpoints_by_scope is None:
+                            mapped_pointers = {mapped_source if side == "source" else mapped_target}
+                        else:
+                            side_index = 0 if side == "source" else 1
+                            mapped_pointers = {
+                                endpoints[side_index] for endpoints in new_display_endpoints
+                            }
+                        if any(
+                            port_id in new_custom_nodes.get(mapped_pointer, {})
+                            for mapped_pointer in mapped_pointers
+                        ):
                             new_override[side] = endpoint
                 if new_override:
                     mapped_edges[new_selection.canonical_key] = new_override

@@ -33,6 +33,9 @@ from codex_bridge.console.workflow_graph_presentation import (
     workflow_edge_selection_identities,
 )
 from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWidget
+from codex_bridge.workflows.definition_layout_projection import (
+    definition_layout_edge_display_endpoints_by_scope,
+)
 
 
 def _app() -> QApplication:
@@ -1985,6 +1988,94 @@ def test_collapsed_loop_exit_and_repeat_edges_keep_real_paths_in_both_graphs() -
             else:
                 assert repeat_edges == []
 
+    dialog.force_close()
+
+
+def test_definition_layout_display_resolver_matches_rendered_loop_and_child_edges() -> None:
+    _app()
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: resolver, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - loop:",
+            '      for: {in: "${ .items }", each: item}',
+            "      do:",
+            "        - child: {set: {value: 1}}",
+            "  - after: {set: {done: true}}",
+            "",
+        )
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    model = parse_workflow_definition_graph(source)
+    assert model.error is None
+    projected_graph: dict[str, object] = {
+        "nodes": [
+            {
+                "node_id": node.pointer,
+                "task_name": node.name,
+                "operation": node.operation,
+                "parent_scope": node.scope_pointer,
+                "attributes": {},
+            }
+            for node in model.nodes
+        ],
+        "scopes": [
+            {
+                "scope_pointer": scope.pointer,
+                "parent_scope": scope.parent_pointer,
+                "owner_node": scope.owner_node,
+                "child_task_ids": list(scope.node_pointers),
+                "entry_node": f"@scope:{scope.pointer}:entry",
+                "exit_node": f"@scope:{scope.pointer}:exit",
+            }
+            for scope in model.scopes
+        ],
+        "edges": [
+            {
+                "source": edge.source,
+                "target": edge.target,
+                "kind": edge.kind,
+                "label": edge.label or "",
+            }
+            for edge in model.edges
+        ],
+    }
+    expected_by_scope = definition_layout_edge_display_endpoints_by_scope(projected_graph)
+
+    def rendered_edges() -> dict[str, set[tuple[str, str]]]:
+        result: dict[str, set[tuple[str, str]]] = {}
+        for item in widget.graph_scene.items():
+            if not isinstance(item, QGraphicsPathItem) or not isinstance(item.data(7), int):
+                continue
+            selection = item.data(8)
+            endpoints = item.data(9)
+            assert isinstance(endpoints, tuple) and len(endpoints) == 2
+            result.setdefault(selection.canonical_key, set()).add(endpoints)
+        return result
+
+    parent_scope = "/do"
+    collapsed = rendered_edges()
+    loop = next(node for node in model.nodes if node.loop_mode is not None)
+    widget._expanded_loop_pointers.add(loop.pointer)
+    widget._rebuild(preserve_view=True)
+    expanded = rendered_edges()
+    parent_rendered: dict[str, set[tuple[str, str]]] = {}
+    for state in (collapsed, expanded):
+        for edge_key, pairs in state.items():
+            parent_rendered.setdefault(edge_key, set()).update(pairs)
+    assert parent_rendered == {
+        edge_key: set(endpoints) for edge_key, endpoints in expected_by_scope[parent_scope].items()
+    }
+
+    assert loop.child_scope is not None
+    widget.current_scope_pointer = loop.child_scope
+    widget._rebuild(preserve_view=True)
+    assert rendered_edges() == {
+        edge_key: set(endpoints)
+        for edge_key, endpoints in expected_by_scope[loop.child_scope].items()
+    }
     dialog.force_close()
 
 

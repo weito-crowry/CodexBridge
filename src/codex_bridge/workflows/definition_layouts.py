@@ -69,6 +69,7 @@ _MAX_SQLITE_INTEGER = 9_223_372_036_854_775_807
 _DEFAULT_HISTORY_LIMIT = 50
 _MAX_HISTORY_LIMIT = 100
 _JOURNAL_MODE_LOCK = Lock()
+_DisplayEndpointMap = Mapping[str, Mapping[str, Collection[tuple[str, str]]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +101,8 @@ class WorkflowDefinitionLayoutStore:
         *,
         valid_nodes_by_scope: Mapping[str, Collection[str]],
         valid_edges_by_scope: Mapping[str, Collection[str]] | None = None,
+        edge_display_endpoints_by_scope: Mapping[str, Mapping[str, Collection[tuple[str, str]]]]
+        | None = None,
         layout_revision: int | None = None,
     ) -> DefinitionLayoutRevision:
         canonical_id = _validate_definition_id(definition_id)
@@ -147,6 +150,7 @@ class WorkflowDefinitionLayoutStore:
                 row,
                 valid_nodes_by_scope=valid_nodes_by_scope,
                 valid_edges_by_scope=valid_edges_by_scope,
+                edge_display_endpoints_by_scope=edge_display_endpoints_by_scope,
             )
         except (DefinitionNotFound, DefinitionInvalid, DefinitionRepositoryUnavailable):
             raise
@@ -195,6 +199,8 @@ class WorkflowDefinitionLayoutStore:
         *,
         valid_nodes_by_scope: Mapping[str, Collection[str]],
         valid_edges_by_scope: Mapping[str, Collection[str]] | None = None,
+        edge_display_endpoints_by_scope: Mapping[str, Mapping[str, Collection[tuple[str, str]]]]
+        | None = None,
         limit: int = _DEFAULT_HISTORY_LIMIT,
         cursor: int | None = None,
     ) -> DefinitionLayoutPage:
@@ -234,6 +240,7 @@ class WorkflowDefinitionLayoutStore:
                     row,
                     valid_nodes_by_scope=valid_nodes_by_scope,
                     valid_edges_by_scope=valid_edges_by_scope,
+                    edge_display_endpoints_by_scope=edge_display_endpoints_by_scope,
                 )
                 for row in selected
             )
@@ -257,13 +264,18 @@ class WorkflowDefinitionLayoutStore:
         layout: object,
         valid_nodes_by_scope: Mapping[str, Collection[str]],
         valid_edges_by_scope: Mapping[str, Collection[str]] | None = None,
+        edge_display_endpoints_by_scope: Mapping[str, Mapping[str, Collection[tuple[str, str]]]]
+        | None = None,
     ) -> DefinitionLayoutRevision:
         canonical_id = _validate_definition_id(definition_id)
         _validate_revision(definition_revision)
         _validate_layout_revision(expected_layout_revision)
         legacy_input = isinstance(layout, Mapping) and layout.get("schema_version") == 1
         canonical_layout = _canonicalize_write_layout(
-            layout, valid_nodes_by_scope, valid_edges_by_scope
+            layout,
+            valid_nodes_by_scope,
+            valid_edges_by_scope,
+            edge_display_endpoints_by_scope,
         )
         payload_json = _canonical_json(canonical_layout)
 
@@ -314,6 +326,7 @@ class WorkflowDefinitionLayoutStore:
                     row,
                     valid_nodes_by_scope=valid_nodes_by_scope,
                     valid_edges_by_scope=valid_edges_by_scope,
+                    edge_display_endpoints_by_scope=edge_display_endpoints_by_scope,
                 )
                 if legacy_input and row["schema_version"] == 2:
                     existing_layout = _layout_from_row(
@@ -322,6 +335,7 @@ class WorkflowDefinitionLayoutStore:
                         row,
                         valid_nodes_by_scope=valid_nodes_by_scope,
                         valid_edges_by_scope=valid_edges_by_scope,
+                        edge_display_endpoints_by_scope=edge_display_endpoints_by_scope,
                     ).layout
                     canonical_layout["custom_ports_by_scope"] = existing_layout[
                         "custom_ports_by_scope"
@@ -333,6 +347,7 @@ class WorkflowDefinitionLayoutStore:
                         canonical_layout,
                         valid_nodes_by_scope,
                         valid_edges_by_scope,
+                        edge_display_endpoints_by_scope,
                     )
                     payload_json = _canonical_json(canonical_layout)
             if current_revision != expected_layout_revision:
@@ -358,6 +373,7 @@ class WorkflowDefinitionLayoutStore:
                     saved,
                     valid_nodes_by_scope=valid_nodes_by_scope,
                     valid_edges_by_scope=valid_edges_by_scope,
+                    edge_display_endpoints_by_scope=edge_display_endpoints_by_scope,
                 )
 
             next_revision = current_revision + 1
@@ -526,6 +542,7 @@ def _canonicalize_layout(
     value: object,
     valid_nodes_by_scope: Mapping[str, Collection[str]],
     valid_edges_by_scope: Mapping[str, Collection[str]] | None = None,
+    edge_display_endpoints_by_scope: _DisplayEndpointMap | None = None,
 ) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise DefinitionInvalid("workflow definition layout is invalid")
@@ -593,6 +610,7 @@ def _canonicalize_layout(
         valid_nodes_by_scope,
         valid_edges_by_scope or {},
         custom_ports,
+        edge_display_endpoints_by_scope,
     )
     return {
         "schema_version": 2,
@@ -606,18 +624,29 @@ def _canonicalize_write_layout(
     value: object,
     valid_nodes_by_scope: Mapping[str, Collection[str]],
     valid_edges_by_scope: Mapping[str, Collection[str]] | None,
+    edge_display_endpoints_by_scope: _DisplayEndpointMap | None = None,
 ) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise DefinitionInvalid("workflow definition layout is invalid")
     if value.get("schema_version") == 1:
-        v1_layout = _canonicalize_layout(value, valid_nodes_by_scope, valid_edges_by_scope)
+        v1_layout = _canonicalize_layout(
+            value,
+            valid_nodes_by_scope,
+            valid_edges_by_scope,
+            edge_display_endpoints_by_scope,
+        )
         value = {
             "schema_version": 2,
             "scopes": v1_layout["scopes"],
             "custom_ports_by_scope": {},
             "edge_endpoint_overrides_by_scope": {},
         }
-    return _canonicalize_layout(value, valid_nodes_by_scope, valid_edges_by_scope)
+    return _canonicalize_layout(
+        value,
+        valid_nodes_by_scope,
+        valid_edges_by_scope,
+        edge_display_endpoints_by_scope,
+    )
 
 
 def _canonicalize_custom_ports(
@@ -670,6 +699,7 @@ def _canonicalize_edge_overrides(
     valid_nodes_by_scope: Mapping[str, Collection[str]],
     valid_edges_by_scope: Mapping[str, Collection[str]],
     custom_ports: Mapping[str, Any],
+    edge_display_endpoints_by_scope: _DisplayEndpointMap | None = None,
 ) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise DefinitionInvalid("workflow definition edge overrides are invalid")
@@ -682,7 +712,17 @@ def _canonicalize_edge_overrides(
         edges: dict[str, Any] = {}
         for edge_key, override_value in edges_value.items():
             selection = parse_workflow_edge_key(edge_key)
-            if selection is None or edge_key not in valid_edges_by_scope.get(scope_pointer, ()):
+            scope_display_edges = (
+                edge_display_endpoints_by_scope.get(scope_pointer, {})
+                if edge_display_endpoints_by_scope is not None
+                else None
+            )
+            valid_edge_keys = (
+                scope_display_edges
+                if scope_display_edges is not None
+                else valid_edges_by_scope.get(scope_pointer, ())
+            )
+            if selection is None or edge_key not in valid_edge_keys:
                 raise DefinitionInvalid("workflow definition edge key is invalid")
             if (
                 not isinstance(override_value, Mapping)
@@ -702,11 +742,26 @@ def _canonicalize_edge_overrides(
                         raise DefinitionInvalid("workflow definition standard port is invalid")
                 elif endpoint.startswith("custom:"):
                     port_id = endpoint[len("custom:") :]
-                    endpoint_node = selection.source if side == "source" else selection.target
+                    if scope_display_edges is None:
+                        endpoint_nodes = {
+                            selection.source if side == "source" else selection.target
+                        }
+                    else:
+                        side_index = 0 if side == "source" else 1
+                        endpoint_nodes = {
+                            endpoints[side_index] for endpoints in scope_display_edges[edge_key]
+                        }
                     if (
                         _canonical_uuid(port_id) is None
-                        or endpoint_node not in valid_nodes_by_scope[scope_pointer]
-                        or port_id not in custom_ports.get(scope_pointer, {}).get(endpoint_node, {})
+                        or not endpoint_nodes
+                        or any(
+                            endpoint_node not in valid_nodes_by_scope[scope_pointer]
+                            for endpoint_node in endpoint_nodes
+                        )
+                        or not any(
+                            port_id in custom_ports.get(scope_pointer, {}).get(endpoint_node, {})
+                            for endpoint_node in endpoint_nodes
+                        )
                     ):
                         raise DefinitionInvalid("workflow definition custom endpoint is invalid")
                 else:
@@ -769,6 +824,7 @@ def _layout_from_row(
     *,
     valid_nodes_by_scope: Mapping[str, Collection[str]],
     valid_edges_by_scope: Mapping[str, Collection[str]] | None = None,
+    edge_display_endpoints_by_scope: _DisplayEndpointMap | None = None,
 ) -> DefinitionLayoutRevision:
     layout_revision = row["layout_revision"]
     created_at = row["created_at"]
@@ -785,7 +841,12 @@ def _layout_from_row(
         raise DefinitionRepositoryUnavailable("workflow definition layout row is invalid")
     try:
         value = json.loads(payload_json, parse_constant=_reject_json_constant)
-        layout = _canonicalize_layout(value, valid_nodes_by_scope, valid_edges_by_scope)
+        layout = _canonicalize_layout(
+            value,
+            valid_nodes_by_scope,
+            valid_edges_by_scope,
+            edge_display_endpoints_by_scope,
+        )
         if layout.get("schema_version") != schema_version:
             raise DefinitionInvalid("workflow definition layout schema is invalid")
     except DefinitionInvalid:

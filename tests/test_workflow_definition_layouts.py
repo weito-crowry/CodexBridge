@@ -1205,6 +1205,8 @@ async def test_layout_put_serializes_with_definition_revision_publication(
         layout: object,
         valid_nodes_by_scope: Mapping[str, Collection[str]],
         valid_edges_by_scope: Mapping[str, Collection[str]] | None = None,
+        edge_display_endpoints_by_scope: Mapping[str, Mapping[str, Collection[tuple[str, str]]]]
+        | None = None,
     ) -> DefinitionLayoutRevision:
         layout_save_entered.set()
         assert release_layout_save.wait(timeout=5)
@@ -1216,6 +1218,7 @@ async def test_layout_put_serializes_with_definition_revision_publication(
             layout=layout,
             valid_nodes_by_scope=valid_nodes_by_scope,
             valid_edges_by_scope=valid_edges_by_scope,
+            edge_display_endpoints_by_scope=edge_display_endpoints_by_scope,
         )
 
     monkeypatch.setattr(WorkflowDefinitionLayoutStore, "save", blocked_layout_save)
