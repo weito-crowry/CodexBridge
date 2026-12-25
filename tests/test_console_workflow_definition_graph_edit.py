@@ -25,6 +25,7 @@ from codex_bridge.console.workflow_definition_graph_model import (
 )
 from codex_bridge.console.workflow_definition_graph_widget import WorkflowDefinitionGraphWidget
 from codex_bridge.console.workflow_definitions_dialog import WorkflowDefinitionsDialog
+from codex_bridge.console.workflow_graph_layout import parse_workflow_layout_snapshot
 from codex_bridge.console.workflow_graph_presentation import (
     shape_port_point,
     switch_parallel_branch_layout,
@@ -3018,3 +3019,245 @@ def test_definition_edge_selection_keeps_dirty_property_and_terminal_message() -
     assert not widget.set_source(source)
     assert widget.model is not None and widget.model.source_yaml == source
     widget.close()
+
+
+def test_scope_endpoints_follow_the_flow_axis_in_definition_and_execution_graphs() -> None:
+    _app()
+    source = _switch_source((("default", "finish", True),))
+    model = parse_workflow_definition_graph(source)
+    assert model.error is None
+    first_pointer = model.nodes[0].pointer
+    last_pointer = model.nodes[-1].pointer
+
+    dialog = _load_editable_graph(source)
+    definition = dialog.graph_widget
+    execution = WorkflowExecutionGraphWidget()
+    assert execution.set_snapshot("workflow-one", _run_snapshot_from_model(model))
+
+    directions = {
+        "top_to_bottom": ("top", "bottom", "x"),
+        "left_to_right": ("left", "right", "y"),
+        "right_to_left": ("right", "left", "y"),
+        "bottom_to_top": ("bottom", "top", "x"),
+    }
+    for direction, (entry_input, exit_output, alignment_axis) in directions.items():
+        definition._flow_direction = direction
+        definition._rebuild(preserve_view=True)
+        execution.set_flow_direction_for_definition("workflow-one", direction)
+
+        for widget, nodes in (
+            (definition, definition.node_items),
+            (execution, execution.node_items),
+        ):
+            entry_id = "@scope:/do:entry"
+            exit_id = "@scope:/do:exit"
+            entry = next(
+                item
+                for item in widget.graph_scene.items()
+                if isinstance(item, QGraphicsEllipseItem) and item.data(0) == entry_id
+            )
+            exit_item = next(
+                item
+                for item in widget.graph_scene.items()
+                if isinstance(item, QGraphicsEllipseItem) and item.data(0) == exit_id
+            )
+            first = nodes[first_pointer]
+            last = nodes[last_pointer]
+            entry_center = entry.sceneBoundingRect().center()
+            exit_center = exit_item.sceneBoundingRect().center()
+            first_center = first.sceneBoundingRect().center()
+            last_center = last.sceneBoundingRect().center()
+            if alignment_axis == "x":
+                assert abs(entry_center.x() - first_center.x()) < 0.01
+                assert abs(exit_center.x() - last_center.x()) < 0.01
+            else:
+                assert abs(entry_center.y() - first_center.y()) < 0.01
+                assert abs(exit_center.y() - last_center.y()) < 0.01
+
+            if direction == "left_to_right":
+                assert entry.sceneBoundingRect().right() < first.sceneBoundingRect().left()
+                assert exit_item.sceneBoundingRect().left() > last.sceneBoundingRect().right()
+            elif direction == "right_to_left":
+                assert entry.sceneBoundingRect().left() > first.sceneBoundingRect().right()
+                assert exit_item.sceneBoundingRect().right() < last.sceneBoundingRect().left()
+            elif direction == "top_to_bottom":
+                assert entry.sceneBoundingRect().bottom() < first.sceneBoundingRect().top()
+                assert exit_item.sceneBoundingRect().top() > last.sceneBoundingRect().bottom()
+            else:
+                assert entry.sceneBoundingRect().top() > first.sceneBoundingRect().bottom()
+                assert exit_item.sceneBoundingRect().bottom() < last.sceneBoundingRect().top()
+
+            entry_edge = next(
+                item
+                for item in widget._edge_items
+                if item.data(0) == "scope_entry" and item.data(1) == entry_id
+            )
+            exit_edge = next(
+                item
+                for item in widget._edge_items
+                if item.data(0) == "scope_exit" and item.data(2) == exit_id
+            )
+            assert entry.sceneBoundingRect().contains(entry_edge.data(4))
+            assert exit_item.sceneBoundingRect().contains(exit_edge.data(5))
+            assert entry_edge.data(5) == shape_port_point(
+                first.shape(), first.sceneBoundingRect(), entry_input
+            )
+            assert exit_edge.data(4) == shape_port_point(
+                last.shape(), last.sceneBoundingRect(), exit_output
+            )
+            for edge, destination in ((entry_edge, first), (exit_edge, exit_item)):
+                arrow = next(
+                    item
+                    for item in widget.graph_scene.items()
+                    if isinstance(item, QGraphicsPathItem)
+                    and item.data(0) == "edge_arrowhead"
+                    and item.data(1) == edge.data(0)
+                    and item.data(2) == edge.data(1)
+                    and item.data(3) == edge.data(2)
+                )
+                arrow_tip = arrow.path().elementAt(0)
+                edge_tip = edge.data(5)
+                assert abs(arrow_tip.x - edge_tip.x()) < 0.01
+                assert abs(arrow_tip.y - edge_tip.y()) < 0.01
+                assert destination.sceneBoundingRect().contains(edge_tip)
+
+            for marker_id, marker, node in (
+                (entry_id, entry, first),
+                (exit_id, exit_item, last),
+            ):
+                label_id = marker_id if widget is execution else f"{marker_id}:label"
+                label = next(
+                    item
+                    for item in widget.graph_scene.items()
+                    if isinstance(item, (QGraphicsSimpleTextItem, QGraphicsTextItem))
+                    and item.data(0) == label_id
+                )
+                assert not label.sceneBoundingRect().intersects(marker.sceneBoundingRect())
+                assert not label.sceneBoundingRect().intersects(node.sceneBoundingRect())
+
+        definition._refresh_layout_preview_geometry()
+        entry = definition._visible_items["@scope:/do:entry"]
+        exit_item = definition._visible_items["@scope:/do:exit"]
+        first = definition.node_items[first_pointer]
+        last = definition.node_items[last_pointer]
+        if alignment_axis == "x":
+            assert (
+                abs(entry.sceneBoundingRect().center().x() - first.sceneBoundingRect().center().x())
+                < 0.01
+            )
+            assert (
+                abs(
+                    exit_item.sceneBoundingRect().center().x()
+                    - last.sceneBoundingRect().center().x()
+                )
+                < 0.01
+            )
+        else:
+            assert (
+                abs(entry.sceneBoundingRect().center().y() - first.sceneBoundingRect().center().y())
+                < 0.01
+            )
+            assert (
+                abs(
+                    exit_item.sceneBoundingRect().center().y()
+                    - last.sceneBoundingRect().center().y()
+                )
+                < 0.01
+            )
+
+    definition_id = dialog.current_definition_id
+    assert definition_id is not None
+    manual_entries = {
+        "schema_version": 1,
+        "scopes": {
+            "/do": {
+                "@scope:/do:entry": {"x": 124.0, "y": -456.0},
+                "@scope:/do:exit": {"x": 980.0, "y": 640.0},
+            }
+        },
+    }
+    assert definition.apply_saved_layout_baseline(definition_id, 1, 2, manual_entries) == "applied"
+    manual_layout = parse_workflow_layout_snapshot(manual_entries)
+    assert manual_layout is not None
+    execution.set_layout_baseline(("workflow-one", 1), manual_layout)
+    for direction in directions:
+        definition._flow_direction = direction
+        definition._rebuild(preserve_view=True)
+        definition._refresh_layout_preview_geometry()
+        execution.set_flow_direction_for_definition("workflow-one", direction)
+        for item in (
+            definition._visible_items["@scope:/do:entry"],
+            execution.virtual_node_items["@scope:/do:entry"],
+        ):
+            assert item.pos() == QPointF(124.0, -456.0)
+        for item in (
+            definition._visible_items["@scope:/do:exit"],
+            execution.virtual_node_items["@scope:/do:exit"],
+        ):
+            assert item.pos() == QPointF(980.0, 640.0)
+
+    dialog.force_close()
+
+
+def test_loop_start_and_end_connect_to_directional_outlines_in_both_graphs() -> None:
+    _app()
+    source = _sample_while_source()
+    model = parse_workflow_definition_graph(source)
+    assert model.error is None
+    loop = next(node for node in model.nodes if node.name == "while-loop")
+    start_id = f"@loop:{loop.pointer}:start"
+    end_id = f"@loop:{loop.pointer}:end"
+
+    dialog = _load_editable_graph(source)
+    definition = dialog.graph_widget
+    execution = WorkflowExecutionGraphWidget()
+    assert execution.set_snapshot("workflow-one", _run_snapshot_from_model(model))
+    directions = {
+        "top_to_bottom": ("bottom", "top", "x"),
+        "left_to_right": ("right", "left", "y"),
+        "right_to_left": ("left", "right", "y"),
+        "bottom_to_top": ("top", "bottom", "x"),
+    }
+
+    for direction, (output_port, input_port, axis) in directions.items():
+        definition._flow_direction = direction
+        definition._rebuild(preserve_view=True)
+        execution.set_flow_direction_for_definition("workflow-one", direction)
+        definition_start = definition._display_items[start_id]
+        definition_end = definition._display_items[end_id]
+        execution_start = execution.node_items[loop.pointer]
+        execution_end = execution._loop_end_items[loop.pointer]
+
+        for widget, start, end in (
+            (definition, definition_start, definition_end),
+            (execution, execution_start, execution_end),
+        ):
+            start_center = start.sceneBoundingRect().center()
+            end_center = end.sceneBoundingRect().center()
+            if axis == "x":
+                assert abs(start_center.x() - end_center.x()) < 0.01
+            else:
+                assert abs(start_center.y() - end_center.y()) < 0.01
+            edge = next(
+                item
+                for item in widget._edge_items
+                if item.data(0) == "loop_body" and item.data(1) == loop.pointer
+            )
+            assert edge.data(4) == shape_port_point(
+                start.shape(), start.sceneBoundingRect(), output_port
+            )
+            assert edge.data(5) == shape_port_point(
+                end.shape(), end.sceneBoundingRect(), input_port
+            )
+            arrow = next(
+                item
+                for item in widget.graph_scene.items()
+                if isinstance(item, QGraphicsPathItem)
+                and item.data(0) == "edge_arrowhead"
+                and item.data(1) == "loop_body"
+                and item.data(2) == loop.pointer
+            )
+            assert arrow.path().elementAt(0).x == edge.data(5).x()
+            assert arrow.path().elementAt(0).y == edge.data(5).y()
+
+    dialog.force_close()

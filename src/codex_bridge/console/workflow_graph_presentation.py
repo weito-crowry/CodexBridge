@@ -345,21 +345,26 @@ def workflow_graph_scope_endpoint_position(
     *,
     is_entry: bool,
     marker_size: float = 16.0,
+    marker_bounds: QRectF | None = None,
 ) -> QPointF:
     """Place a scope marker just before or after its first or last node."""
     center = node_bounds.center()
-    half = marker_size / 2.0
+    marker_center = (
+        marker_bounds.center()
+        if marker_bounds is not None
+        else QPointF(marker_size / 2.0, marker_size / 2.0)
+    )
     if flow_direction == "left_to_right":
         marker_center_x = node_bounds.left() - 48.0 if is_entry else node_bounds.right() + 42.0
-        return QPointF(marker_center_x - half, center.y() - half)
+        return QPointF(marker_center_x - marker_center.x(), center.y() - marker_center.y())
     if flow_direction == "right_to_left":
         marker_center_x = node_bounds.right() + 48.0 if is_entry else node_bounds.left() - 42.0
-        return QPointF(marker_center_x - half, center.y() - half)
+        return QPointF(marker_center_x - marker_center.x(), center.y() - marker_center.y())
     if flow_direction == "bottom_to_top":
         marker_center_y = node_bounds.bottom() + 48.0 if is_entry else node_bounds.top() - 42.0
-        return QPointF(center.x() - half, marker_center_y - half)
+        return QPointF(center.x() - marker_center.x(), marker_center_y - marker_center.y())
     marker_center_y = node_bounds.top() - 40.0 if is_entry else node_bounds.bottom() + 42.0
-    return QPointF(center.x() - half, marker_center_y - half)
+    return QPointF(center.x() - marker_center.x(), marker_center_y - marker_center.y())
 
 
 def workflow_graph_scope_label_position(

@@ -1384,9 +1384,14 @@ class WorkflowDefinitionGraphWidget(QWidget):
         *,
         width: float = 16.0,
         height: float = 16.0,
+        auto_position_is_display_space: bool = False,
     ) -> QPointF:
-        auto_position = workflow_graph_flow_direction_position(
-            default_position, width, height, self._flow_direction
+        auto_position = (
+            QPointF(default_position)
+            if auto_position_is_display_space
+            else workflow_graph_flow_direction_position(
+                default_position, width, height, self._flow_direction
+            )
         )
         identity = (display_scope, display_id)
         preview = self._layout_preview_positions.get(identity)
@@ -3317,8 +3322,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     scope.pointer,
                     entry_id,
                     workflow_graph_scope_endpoint_position(
-                        first_bounds, self._flow_direction, is_entry=True
+                        first_bounds,
+                        self._flow_direction,
+                        is_entry=True,
+                        marker_bounds=entry.boundingRect(),
                     ),
+                    auto_position_is_display_space=True,
                 )
             )
             self.graph_scene.addItem(entry)
@@ -3338,8 +3347,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
                     scope.pointer,
                     exit_id,
                     workflow_graph_scope_endpoint_position(
-                        last_bounds, self._flow_direction, is_entry=False
+                        last_bounds,
+                        self._flow_direction,
+                        is_entry=False,
+                        marker_bounds=exit_item.boundingRect(),
                     ),
+                    auto_position_is_display_space=True,
                 )
             )
             self.graph_scene.addItem(exit_item)
@@ -3825,6 +3838,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                             node_bounds,
                             self._flow_direction,
                             is_entry=suffix == "entry",
+                            marker_bounds=marker.boundingRect(),
                         )
                     )
                 label = next(
