@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import httpx2 as httpx
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
+from starlette.applications import Starlette
 
 from codex_bridge.console.i18n import tr
 from codex_bridge.console.workflow_definition_session import DefinitionEditingSession
@@ -20,6 +24,9 @@ from codex_bridge.console.workflow_definitions_v1_adapter import (
     WorkflowDefinitionsV1Adapter,
     WorkflowDefinitionsV2Adapter,
 )
+from codex_bridge.workflows.definition_api import create_workflow_definition_routes
+from codex_bridge.workflows.definitions import WorkflowDefinitionRepository
+from codex_bridge.workflows.layout_types import WorkflowEdgeSelection
 
 
 class Signal:
@@ -491,12 +498,13 @@ def _layout_snapshot_response(
     layout_revision: int,
     snapshot: dict[str, object],
 ) -> dict[str, object]:
+    schema_version = snapshot.get("schema_version")
     return {
         "definition_id": definition_id,
         "definition_revision": definition_revision,
         "layout_revision": layout_revision,
         "created_at": None,
-        "schema_version": 1,
+        "schema_version": schema_version,
         "layout": snapshot,
     }
 
@@ -654,6 +662,190 @@ def test_controller_saves_full_layout_snapshot_with_exact_cas_and_commits_previe
     assert widget.node_items[pointer].pos() == preview_position
     assert widget._saved_layout_snapshot() == snapshot
     assert not widget._layout_save_in_flight
+
+    adapter.controller.refresh_layout()
+    refresh_call = client.calls[-1]
+    assert refresh_call[0] == "layout"
+    client.succeed(refresh_call, 200, _layout_snapshot_response(definition_id, 1, 1, snapshot))
+    assert widget.saved_layout_revision == 1
+    assert widget._saved_layout_snapshot() == snapshot
+    assert not widget.layout_preview_dirty
+
+
+def test_controller_accepts_real_v2_layout_api_response_for_save_and_refresh(
+    tmp_path: Path, managed_controller: Any
+) -> None:
+    token = "layout-controller-api-test-token"
+    source = (
+        "document:\n"
+        '  dsl: "1.0.3"\n'
+        "  namespace: codexbridge\n"
+        "  name: graph\n"
+        '  version: "1.0.0"\n'
+        "evaluate:\n"
+        "  language: jq\n"
+        "  mode: strict\n"
+        "do:\n"
+        "  - alpha:\n"
+        "      metadata:\n"
+        '        display_name: "Alpha"\n'
+        "      set:\n"
+        "        ready: false\n"
+        "  - beta:\n"
+        "      metadata:\n"
+        '        display_name: "Beta"\n'
+        "      call: codex-job\n"
+        "      with:\n"
+        '        prompt: "Beta task"\n'
+    )
+    repository = WorkflowDefinitionRepository(tmp_path / "api-state")
+    definition = repository.create(
+        mutation_request_id="layout-controller-api-create",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+    )
+    app = Starlette(
+        routes=create_workflow_definition_routes(
+            repository,
+            token=token,
+            ui_port=18001,
+            authorize=lambda request, expected_token: (
+                request.headers.get("authorization") == f"Bearer {expected_token}"
+            ),
+        )
+    )
+    base = f"/ui-api/control/workflow-definitions/{definition.definition_id}/revisions/1"
+    headers = {"authorization": f"Bearer {token}"}
+
+    async def api_request(
+        method: str,
+        path: str,
+        *,
+        body: dict[str, object] | None = None,
+    ) -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+        ) as api_client:
+            if method == "GET":
+                return await api_client.get(path, headers=headers)
+            assert body is not None
+            return await api_client.put(path, headers=headers, json=body)
+
+    edge_key = WorkflowEdgeSelection("/do/0/alpha", "/do/1/beta", "sequence", "", 0).canonical_key
+    first_port = "c1111111-1111-4111-8111-111111111111"
+    second_port = "c2222222-2222-4222-8222-222222222222"
+    initial_layout: dict[str, object] = {
+        "schema_version": 2,
+        "scopes": {"/do": {"/do/0/alpha": {"x": 160, "y": 220}}},
+        "custom_ports_by_scope": {
+            "/do": {
+                "/do/0/alpha": {first_port: {"u": 0.25, "v": 0.75}},
+                "/do/1/beta": {second_port: {"u": 0.75, "v": 0.25}},
+            }
+        },
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {
+                edge_key: {
+                    "source": f"custom:{first_port}",
+                    "target": f"custom:{second_port}",
+                }
+            }
+        },
+    }
+    create_response = asyncio.run(
+        api_request(
+            "PUT",
+            base + "/layout",
+            body={"expected_layout_revision": 0, "layout": initial_layout},
+        )
+    )
+    assert create_response.status_code == 200, create_response.text
+    assert create_response.json()["schema_version"] == 2
+    assert create_response.json()["layout"] == initial_layout
+    readback_response = asyncio.run(api_request("GET", base + "/layout"))
+    assert readback_response.status_code == 200
+    assert readback_response.json() == create_response.json()
+
+    _window, client, adapter = managed_controller()
+    _load_one_definition(
+        client,
+        adapter,
+        definition_id=definition.definition_id,
+        revision=1,
+        source=source,
+    )
+    adapter.controller.refresh_layout()
+    initial_get = client.calls[-1]
+    assert initial_get[0] == "layout"
+    client.succeed(initial_get, 200, readback_response.json())
+
+    widget = adapter.dialog.graph_widget
+    assert widget._saved_layout_snapshot() is not None
+    assert (
+        widget._saved_layout_snapshot()["custom_ports_by_scope"]
+        == initial_layout["custom_ports_by_scope"]
+    )
+    assert (
+        widget._saved_layout_snapshot()["edge_endpoint_overrides_by_scope"]
+        == initial_layout["edge_endpoint_overrides_by_scope"]
+    )
+    widget.set_layout_editing_enabled(True)
+    pointer = "/do/0/alpha"
+    assert widget.select_node(pointer)
+    before = widget._capture_layout_preview_states({pointer: widget.node_items[pointer].pos()})
+    moved = widget.node_items[pointer].pos() + QPointF(60, 40)
+    assert widget._apply_layout_preview_positions({pointer: moved})
+    widget._finish_layout_preview(before)
+    adapter.controller.save_layout()
+
+    save_call = client.calls[-1]
+    assert save_call[0] == "layout_save"
+    saved_id, saved_definition_revision, expected_layout_revision, saved_snapshot = save_call[3]
+    assert (saved_id, saved_definition_revision, expected_layout_revision) == (
+        definition.definition_id,
+        1,
+        1,
+    )
+    assert saved_snapshot["custom_ports_by_scope"] == initial_layout["custom_ports_by_scope"]
+    assert (
+        saved_snapshot["edge_endpoint_overrides_by_scope"]
+        == initial_layout["edge_endpoint_overrides_by_scope"]
+    )
+    save_response = asyncio.run(
+        api_request(
+            "PUT",
+            base + "/layout",
+            body={
+                "expected_layout_revision": expected_layout_revision,
+                "layout": saved_snapshot,
+            },
+        )
+    )
+    assert save_response.status_code == 200, save_response.text
+    assert save_response.json()["schema_version"] == 2
+    client.succeed(save_call, 200, save_response.json())
+    assert widget.saved_layout_revision == 2
+    assert not widget.layout_preview_dirty
+    assert widget._saved_layout_snapshot() == save_response.json()["layout"]
+
+    adapter.controller.refresh_layout()
+    refresh_call = client.calls[-1]
+    assert refresh_call[0] == "layout"
+    refresh_response = asyncio.run(api_request("GET", base + "/layout"))
+    assert refresh_response.status_code == 200
+    assert refresh_response.json()["schema_version"] == 2
+    client.succeed(refresh_call, 200, refresh_response.json())
+    assert widget.saved_layout_revision == 2
+    assert not widget.layout_preview_dirty
+    assert widget._saved_layout_snapshot() == refresh_response.json()["layout"]
+    assert (
+        widget._saved_layout_snapshot()["custom_ports_by_scope"]
+        == initial_layout["custom_ports_by_scope"]
+    )
+    assert (
+        widget._saved_layout_snapshot()["edge_endpoint_overrides_by_scope"]
+        == initial_layout["edge_endpoint_overrides_by_scope"]
+    )
 
 
 def test_flow_relayout_removes_coordinate_only_overrides_across_scopes_and_saves(
@@ -1876,6 +2068,91 @@ def test_invalid_layout_payload_reports_fallback_without_blocking_saved_run(
     )
     assert controller.dialog.graph_widget._saved_layout_definition_id is None
     assert controller.dialog.run_saved_revision_button.isEnabled()
+
+
+@pytest.mark.parametrize(("response_schema", "layout_schema"), [(3, 1), (2, 1)])
+def test_layout_get_rejects_unknown_or_inconsistent_schema(
+    managed_controller: Any, response_schema: int, layout_schema: int
+) -> None:
+    _window, client, adapter = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000078"
+    _load_one_definition(client, adapter, definition_id=definition_id, revision=1)
+    layout_call = client.calls[-1]
+    payload = _layout(definition_id, 1, layout_revision=1)
+    payload["schema_version"] = response_schema
+    layout = payload["layout"]
+    assert isinstance(layout, dict)
+    layout["schema_version"] = layout_schema
+
+    client.succeed(layout_call, 200, payload)
+
+    assert adapter.dialog.graph_widget._saved_layout_definition_id is None
+    assert adapter.dialog.status_label.text() == tr(
+        "Saved layout is unavailable; the current preview is unchanged"
+    )
+
+
+@pytest.mark.parametrize(("response_schema", "layout_schema"), [(3, 2), (1, 2)])
+def test_layout_put_rejects_unknown_or_inconsistent_schema_without_committing_preview(
+    managed_controller: Any, response_schema: int, layout_schema: int
+) -> None:
+    _window, client, adapter = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000079"
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: 1}}\n"
+    )
+    _load_one_definition(client, adapter, definition_id=definition_id, revision=1, source=source)
+
+    widget = adapter.dialog.graph_widget
+    widget.set_layout_editing_enabled(True)
+    pointer = "/do/0/first"
+    assert widget.select_node(pointer)
+    before = widget._capture_layout_preview_states({pointer: widget.node_items[pointer].pos()})
+    moved = widget.node_items[pointer].pos() + QPointF(80, 60)
+    assert widget._apply_layout_preview_positions({pointer: moved})
+    widget._finish_layout_preview(before)
+    port_id = "c3333333-3333-4333-8333-333333333333"
+    widget._layout_preview_custom_ports_by_scope = {
+        "/do": {pointer: {port_id: {"u": 0.3, "v": 0.7}}}
+    }
+    assert widget.layout_preview_dirty
+    adapter.controller.save_layout()
+    save_call = client.calls[-1]
+    assert save_call[0] == "layout_save"
+    snapshot = save_call[3][3]
+    assert snapshot["schema_version"] == 2
+    response = _layout_snapshot_response(definition_id, 1, 1, snapshot)
+    response["schema_version"] = response_schema
+    layout = response["layout"]
+    assert isinstance(layout, dict)
+    layout["schema_version"] = layout_schema
+
+    client.succeed(save_call, 200, response)
+
+    assert widget.layout_preview_dirty
+    assert adapter.dialog.editor.layout_refresh_required
+    assert widget.saved_layout_revision == 0
+
+
+def test_layout_get_rejects_definition_identity_mismatch(
+    managed_controller: Any,
+) -> None:
+    _window, client, adapter = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000080"
+    _load_one_definition(client, adapter, definition_id=definition_id, revision=1)
+    layout_call = client.calls[-1]
+    client.succeed(
+        layout_call,
+        200,
+        _layout("00000000-0000-4000-8000-000000000081", 1, layout_revision=1),
+    )
+
+    assert adapter.dialog.graph_widget._saved_layout_definition_id is None
+    assert adapter.dialog.status_label.text() == tr(
+        "Saved layout is unavailable; the current preview is unchanged"
+    )
 
 
 def test_definitions_controller_manual_paging_deduplicates_and_loads_exact_detail(
