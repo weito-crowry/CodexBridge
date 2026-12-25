@@ -1129,6 +1129,19 @@ def test_execution_widget_does_not_reuse_layout_across_execution_identities() ->
 def test_execution_widget_separates_same_definition_runs_with_different_layout_pins() -> None:
     app = QApplication.instance() or QApplication([])
     first = _snapshot_payload()
+    first["edges"] = [
+        {"source": "@scope:/do:entry", "target": "/do/0/work", "kind": "scope_entry"},
+        {"source": "/do/0/work", "target": "@scope:/do:exit", "kind": "scope_exit"},
+    ]
+    counts = first["counts"]
+    assert isinstance(counts, dict)
+    counts["edges"] = 2
+    record_counts = first["record_counts"]
+    assert isinstance(record_counts, dict)
+    edge_counts = record_counts["edges"]
+    assert isinstance(edge_counts, dict)
+    edge_counts["total"] = 2
+    edge_counts["returned"] = 2
     first_scopes = first["execution_scopes"]
     assert isinstance(first_scopes, list)
     first_scopes[0]["layout_pin"] = {"state": "pinned", "layout_revision": 4}
@@ -1138,17 +1151,29 @@ def test_execution_widget_separates_same_definition_runs_with_different_layout_p
     entry_edge_key = workflow_edge_selection_identities(
         (("@scope:/do:entry", "/do/0/work", "scope_entry", ""),)
     )[0].canonical_key
-    port_id = "99999999-9999-4999-8999-999999999999"
+    exit_edge_key = workflow_edge_selection_identities(
+        (("/do/0/work", "@scope:/do:exit", "scope_exit", ""),)
+    )[0].canonical_key
+    entry_port_id = "11111111-1111-4111-8111-111111111111"
+    work_port_id = "99999999-9999-4999-8999-999999999999"
+    exit_port_id = "22222222-2222-4222-8222-222222222222"
     first_layout = {
         "schema_version": 2,
         "scopes": {"/do": {"/do/0/work": {"x": 765, "y": -345, "shape": "diamond"}}},
-        "custom_ports_by_scope": {"/do": {"/do/0/work": {port_id: {"u": 0.2, "v": 0.8}}}},
+        "custom_ports_by_scope": {
+            "/do": {
+                "@scope:/do:entry": {entry_port_id: {"u": 0.2, "v": 0.8}},
+                "/do/0/work": {work_port_id: {"u": 0.2, "v": 0.8}},
+                "@scope:/do:exit": {exit_port_id: {"u": 0.8, "v": 0.2}},
+            }
+        },
         "edge_endpoint_overrides_by_scope": {
             "/do": {
                 entry_edge_key: {
-                    "source": "standard:east",
-                    "target": f"custom:{port_id}",
-                }
+                    "source": f"custom:{entry_port_id}",
+                    "target": f"custom:{work_port_id}",
+                },
+                exit_edge_key: {"target": f"custom:{exit_port_id}"},
             }
         },
     }
@@ -1159,18 +1184,32 @@ def test_execution_widget_separates_same_definition_runs_with_different_layout_p
     )
     entry_marker = widget.graph_widget.virtual_node_items["@scope:/do:entry"]
     work_node = widget.graph_widget.node_items["/do/0/work"]
-    expected_entry = workflow_standard_port_anchor(
-        widget.graph_widget._item_path(entry_marker),
-        entry_marker.sceneBoundingRect(),
-        "ellipse",
-        "standard:east",
-    )
     expected_work = workflow_custom_port_anchor(
         work_node.shape(), work_node.sceneBoundingRect(), 0.2, 0.8
     )
-    assert expected_entry is not None and expected_work is not None
-    assert entry_edge.data(4) == expected_entry.point
+    assert expected_work is not None
     assert entry_edge.data(5) == expected_work.point
+
+    entry_custom_anchor = workflow_custom_port_anchor(
+        widget.graph_widget._item_path(entry_marker),
+        entry_marker.sceneBoundingRect(),
+        0.2,
+        0.8,
+    )
+    assert entry_custom_anchor is not None
+    assert entry_edge.data(4) == entry_custom_anchor.point
+    exit_edge = next(
+        item for item in widget.graph_widget.edge_items if item.data(2) == "@scope:/do:exit"
+    )
+    exit_marker = widget.graph_widget.virtual_node_items["@scope:/do:exit"]
+    expected_exit = workflow_custom_port_anchor(
+        widget.graph_widget._item_path(exit_marker),
+        exit_marker.sceneBoundingRect(),
+        0.8,
+        0.2,
+    )
+    assert expected_exit is not None
+    assert exit_edge.data(5) == expected_exit.point
 
     second = deepcopy(first)
     _replace_snapshot_run_id(second, "run-01", "run-02")

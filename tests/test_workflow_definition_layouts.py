@@ -16,6 +16,9 @@ import codex_bridge.workflows.definition_api as definition_api
 import codex_bridge.workflows.definition_layouts as layout_module
 from codex_bridge.workflows.definition_api import create_workflow_definition_routes
 from codex_bridge.workflows.definition_layout_carry_forward import carry_forward_definition_layout
+from codex_bridge.workflows.definition_layout_projection import (
+    definition_layout_edge_display_endpoints_by_scope,
+)
 from codex_bridge.workflows.definition_layouts import (
     DefinitionLayoutRevision,
     WorkflowDefinitionLayoutStore,
@@ -1874,6 +1877,174 @@ async def test_layout_http_saves_loop_endpoints_and_view_scoped_descendant_nodes
     }
     assert non_loop_endpoint.status_code == 400
     assert child_scope_endpoint_in_parent.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_layout_v2_api_accepts_virtual_loop_and_scope_ports_per_display_scope(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "workflow-state"
+    repository = WorkflowDefinitionRepository(state_root)
+    source = (
+        _workflow_yaml()
+        .replace("fixed-codex-job", "layout-virtual-ports")
+        .replace(
+            "do:\n  - calculate:",
+            "\n".join(
+                (
+                    "do:",
+                    "  - loop:",
+                    '      for: {each: item, in: "${ .items }"}',
+                    "      do:",
+                    "        - child: {set: {value: 1}}",
+                    "  - calculate:",
+                )
+            ),
+        )
+    )
+    saved = repository.create(
+        mutation_request_id="layout-virtual-ports-create",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+    )
+    base = f"/ui-api/control/workflow-definitions/{saved.definition_id}"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_routes(repository)), base_url="http://localhost"
+    ) as client:
+        graph_response = await client.get(base + "/graph?revision=1", headers=_auth())
+        graph = graph_response.json()["graph"]
+        scopes = {scope["scope_pointer"]: scope for scope in graph["scopes"]}
+        root_scope = scopes["/do"]
+        child_scope = next(scope for pointer, scope in scopes.items() if pointer != "/do")
+        child_scope_pointer = child_scope["scope_pointer"]
+        loop_pointer = child_scope["owner_node"]
+        child_pointer = child_scope["child_task_ids"][0]
+        loop_start_id = f"@loop:{loop_pointer}:start"
+        loop_end_id = f"@loop:{loop_pointer}:end"
+        edges = tuple(
+            (
+                edge["source"],
+                edge["target"],
+                edge["kind"],
+                edge.get("label") or "",
+            )
+            for edge in graph["edges"]
+        )
+        identities = workflow_edge_selection_identities(edges)
+
+        def identity_for(source_id: str, target_id: str, kind: str) -> WorkflowEdgeSelection:
+            return next(
+                item
+                for item in identities
+                if item.source == source_id and item.target == target_id and item.kind == kind
+            )
+
+        loop_body = identity_for(loop_pointer, child_scope["entry_node"], "loop_body")
+        child_loop_exit = identity_for(child_pointer, child_scope["exit_node"], "scope_exit")
+        root_entry = identity_for(
+            root_scope["entry_node"], root_scope["child_task_ids"][0], "scope_entry"
+        )
+        root_exit = identity_for(
+            root_scope["child_task_ids"][-1], root_scope["exit_node"], "scope_exit"
+        )
+        child_entry = identity_for(child_scope["entry_node"], child_pointer, "scope_entry")
+        valid_display_endpoints = definition_layout_edge_display_endpoints_by_scope(graph)
+        root_child_exit_endpoints = valid_display_endpoints["/do"][child_loop_exit.canonical_key]
+        child_exit_endpoints = valid_display_endpoints[child_scope_pointer][
+            child_loop_exit.canonical_key
+        ]
+        assert (child_pointer, loop_end_id) in root_child_exit_endpoints
+        assert (child_pointer, child_scope["exit_node"]) in child_exit_endpoints
+
+        port_ids = {
+            "loop_start": "10101010-1010-4010-8010-101010101010",
+            "loop_end": "20202020-2020-4020-8020-202020202020",
+            "root_entry": "30303030-3030-4030-8030-303030303030",
+            "root_exit": "40404040-4040-4040-8040-404040404040",
+            "child_entry": "50505050-5050-4050-8050-505050505050",
+            "child_exit": "60606060-6060-4060-8060-606060606060",
+            "child_parent": "70707070-7070-4070-8070-707070707070",
+            "child_scope_a": "80808080-8080-4080-8080-808080808080",
+            "child_scope_b": "90909090-9090-4090-8090-909090909090",
+        }
+        custom_ports = {
+            "/do": {
+                loop_start_id: {port_ids["loop_start"]: {"u": 0.2, "v": 0.8}},
+                loop_end_id: {port_ids["loop_end"]: {"u": 0.8, "v": 0.2}},
+                root_scope["entry_node"]: {port_ids["root_entry"]: {"u": 0.1, "v": 0.5}},
+                root_scope["exit_node"]: {port_ids["root_exit"]: {"u": 0.9, "v": 0.5}},
+                child_pointer: {port_ids["child_parent"]: {"u": 0.3, "v": 0.7}},
+            },
+            child_scope_pointer: {
+                child_scope["entry_node"]: {port_ids["child_entry"]: {"u": 0.2, "v": 0.7}},
+                child_scope["exit_node"]: {port_ids["child_exit"]: {"u": 0.8, "v": 0.3}},
+                child_pointer: {
+                    port_ids["child_scope_a"]: {"u": 0.25, "v": 0.75},
+                    port_ids["child_scope_b"]: {"u": 0.75, "v": 0.25},
+                },
+            },
+        }
+        layout = {
+            "schema_version": 2,
+            "scopes": {},
+            "custom_ports_by_scope": custom_ports,
+            "edge_endpoint_overrides_by_scope": {
+                "/do": {
+                    loop_body.canonical_key: {
+                        "source": f"custom:{port_ids['loop_start']}",
+                        "target": f"custom:{port_ids['loop_end']}",
+                    },
+                    child_loop_exit.canonical_key: {
+                        "source": f"custom:{port_ids['child_parent']}",
+                        "target": f"custom:{port_ids['loop_end']}",
+                    },
+                    root_entry.canonical_key: {"source": f"custom:{port_ids['root_entry']}"},
+                    root_exit.canonical_key: {"target": f"custom:{port_ids['root_exit']}"},
+                },
+                child_scope_pointer: {
+                    child_loop_exit.canonical_key: {
+                        "source": f"custom:{port_ids['child_scope_a']}",
+                        "target": f"custom:{port_ids['child_exit']}",
+                    },
+                    child_entry.canonical_key: {
+                        "source": f"custom:{port_ids['child_entry']}",
+                        "target": f"custom:{port_ids['child_scope_a']}",
+                    },
+                },
+            },
+        }
+        valid_nodes = definition_api._layout_nodes_by_scope(graph)
+        edge_display_endpoints = definition_layout_edge_display_endpoints_by_scope(graph)
+        valid_edges = definition_api._layout_edges_by_scope(
+            graph, valid_nodes, edge_display_endpoints
+        )
+        for scope_pointer, overrides in layout["edge_endpoint_overrides_by_scope"].items():
+            assert isinstance(overrides, dict)
+            for edge_key, override in overrides.items():
+                candidate = {
+                    **layout,
+                    "edge_endpoint_overrides_by_scope": {scope_pointer: {edge_key: override}},
+                }
+                assert layout_module._canonicalize_write_layout(
+                    candidate, valid_nodes, valid_edges, edge_display_endpoints
+                ), (scope_pointer, edge_key, override)
+        created = await client.put(
+            base + "/revisions/1/layout",
+            headers=_auth(),
+            json={"expected_layout_revision": 0, "layout": layout},
+        )
+        readback = await client.get(base + "/revisions/1/layout", headers=_auth())
+
+    assert graph_response.status_code == 200
+    assert created.status_code == 200, created.text
+    assert readback.status_code == 200
+    assert created.json()["layout_revision"] == 1
+    assert readback.json()["layout"]["custom_ports_by_scope"] == custom_ports
+    assert (
+        readback.json()["layout"]["edge_endpoint_overrides_by_scope"]
+        == layout["edge_endpoint_overrides_by_scope"]
+    )
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,6 @@ from codex_bridge.console.workflow_graph_presentation import (
     switch_two_branch_geometries,
     workflow_custom_port_anchor,
     workflow_edge_geometry_with_port_anchors,
-    workflow_edge_layout_scope,
     workflow_flow_edge_geometry,
     workflow_flow_switch_branch_geometries,
     workflow_graph_flow_direction_position,
@@ -220,32 +219,67 @@ def test_layout_endpoint_resolver_uses_raw_edge_key_scope_and_current_display_sh
     assert mismatch[0] is None and mismatch[1] is not None
 
 
-def test_layout_scope_follows_displayed_loop_owner_and_scope_endpoint() -> None:
-    node_scopes = {
-        "/do/0/loop": "/do",
-        "/do/0/loop/do/0/first": "/do/0/loop/do",
-        "/do/0/loop/do/1/last": "/do/0/loop/do",
+def test_layout_endpoint_resolver_uses_virtual_display_ids_as_custom_port_owners() -> None:
+    edge_key = '["/do/0/loop/do/0/child","/do/0/loop/do/0/child","loop_repeat","next iteration",0]'
+    loop_start = "@loop:/do/0/loop:start"
+    loop_end = "@loop:/do/0/loop:end"
+    scope_entry = "@scope:/do/0/loop/do:entry"
+    scope_exit = "@scope:/do/0/loop/do:exit"
+    start_port = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    end_port = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    entry_port = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    exit_port = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    bounds = QRectF(0.0, 0.0, 176.0, 72.0)
+    path = node_shape_path("loop_start", bounds.width(), bounds.height())
+    custom_ports = {
+        "/do": {
+            loop_start: {start_port: {"u": 0.2, "v": 0.8}},
+            loop_end: {end_port: {"u": 0.8, "v": 0.2}},
+        },
+        "/do/0/loop/do": {
+            scope_entry: {entry_port: {"u": 0.2, "v": 0.8}},
+            scope_exit: {exit_port: {"u": 0.8, "v": 0.2}},
+        },
     }
-    assert (
-        workflow_edge_layout_scope(
-            "/do/0/loop/do/1/last",
-            "/do/0/loop/do/0/first",
-            node_scopes,
-            display_endpoints=("@loop:/do/0/loop:end", "@loop:/do/0/loop:start"),
-        )
-        == "/do"
+    loop_anchors = workflow_layout_edge_port_anchors(
+        scope_pointer="/do",
+        edge_key=edge_key,
+        display_endpoints=(loop_end, loop_start),
+        custom_ports_by_scope=custom_ports,
+        edge_endpoint_overrides_by_scope={
+            "/do": {edge_key: {"source": f"custom:{end_port}", "target": f"custom:{start_port}"}}
+        },
+        source_path=path,
+        source_bounds=bounds,
+        source_shape="loop_end",
+        target_path=path,
+        target_bounds=bounds,
+        target_shape="loop_start",
     )
-    assert (
-        workflow_edge_layout_scope(
-            "@scope:/do/0/loop/do:entry",
-            "/do/0/loop/do/0/first",
-            node_scopes,
-            display_endpoints=(
-                "@scope:/do/0/loop/do:entry",
-                "/do/0/loop/do/0/first",
-            ),
-        )
-        == "/do/0/loop/do"
+    assert loop_anchors == (
+        workflow_custom_port_anchor(path, bounds, 0.8, 0.2),
+        workflow_custom_port_anchor(path, bounds, 0.2, 0.8),
+    )
+    scope_anchors = workflow_layout_edge_port_anchors(
+        scope_pointer="/do/0/loop/do",
+        edge_key=edge_key,
+        display_endpoints=(scope_exit, scope_entry),
+        custom_ports_by_scope=custom_ports,
+        edge_endpoint_overrides_by_scope={
+            "/do/0/loop/do": {
+                edge_key: {"source": f"custom:{exit_port}", "target": f"custom:{entry_port}"}
+            }
+        },
+        source_path=path,
+        source_bounds=bounds,
+        source_shape="loop_end",
+        target_path=path,
+        target_bounds=bounds,
+        target_shape="loop_start",
+    )
+    assert scope_anchors == (
+        workflow_custom_port_anchor(path, bounds, 0.8, 0.2),
+        workflow_custom_port_anchor(path, bounds, 0.2, 0.8),
     )
 
 

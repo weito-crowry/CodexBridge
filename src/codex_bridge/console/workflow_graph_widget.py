@@ -66,7 +66,6 @@ from .workflow_graph_presentation import (
     switch_two_branch_geometries,
     switch_vertex_branch_geometry,
     workflow_edge_geometry_with_port_anchors,
-    workflow_edge_layout_scope,
     workflow_edge_selection_at,
     workflow_edge_selection_identities,
     workflow_flow_edge_geometry,
@@ -1351,9 +1350,6 @@ class WorkflowExecutionGraphWidget(QWidget):
             )
         )
         node_by_id = {cast(str, node["node_id"]): node for node in nodes}
-        node_scopes = {
-            node_id: cast(str, node["parent_scope"]) for node_id, node in node_by_id.items()
-        }
         nodes_by_scope: dict[str, list[dict[str, Any]]] = {}
         for node in nodes:
             nodes_by_scope.setdefault(cast(str, node["parent_scope"]), []).append(node)
@@ -1408,6 +1404,7 @@ class WorkflowExecutionGraphWidget(QWidget):
         )
 
         visible: dict[str, QGraphicsItem] = {}
+        display_scope_by_endpoint: dict[str, str] = {}
         scope_bounds: dict[str, tuple[QGraphicsItem, QGraphicsItem, float]] = {}
         expanded_scope_owner = {
             scope: node_id
@@ -1481,8 +1478,10 @@ class WorkflowExecutionGraphWidget(QWidget):
             )
             self.graph_scene.addItem(item)
             visible[display_id or node_id] = item
+            display_scope_by_endpoint[display_id or node_id] = display_scope
             if display_id is None or display_id == node_id or display_id.endswith(":start"):
                 visible[node_id] = item
+                display_scope_by_endpoint[node_id] = display_scope
                 self._node_items[node_id] = item
             elif display_id.endswith(":end"):
                 self._loop_end_items[node_id] = item
@@ -1509,12 +1508,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                 display_endpoint_id(target_id),
             )
             return workflow_layout_edge_port_anchors(
-                scope_pointer=workflow_edge_layout_scope(
-                    edge["source"],
-                    edge["target"],
-                    node_scopes,
-                    display_endpoints=display_endpoints,
-                ),
+                scope_pointer=display_scope_by_endpoint[source_id],
                 edge_key=edge_identities[edge_index].canonical_key,
                 display_endpoints=display_endpoints,
                 custom_ports_by_scope=(
@@ -1709,6 +1703,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                 self.graph_scene.addItem(marker)
                 self._virtual_node_items[virtual_id] = marker
                 visible[virtual_id] = marker
+                display_scope_by_endpoint[virtual_id] = scope
                 label = QGraphicsSimpleTextItem(tr(side))
                 label.setBrush(QBrush(QApplication.palette().color(QPalette.ColorRole.Text)))
                 label.setPos(

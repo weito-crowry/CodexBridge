@@ -922,38 +922,6 @@ def workflow_custom_port_anchor(
     return WorkflowPortAnchor(point, direction, _shape_boundary_tangents(path, bounds, point))
 
 
-def workflow_edge_layout_scope(
-    source: str,
-    target: str,
-    node_scopes: Mapping[str, str],
-    *,
-    display_endpoints: tuple[str, str] | None = None,
-) -> str:
-    """Find the layout scope from current display endpoints, then raw edge nodes."""
-    if display_endpoints is not None:
-        for display_id in display_endpoints:
-            if display_id.startswith("@scope:"):
-                for suffix in (":entry", ":exit"):
-                    if display_id.endswith(suffix):
-                        return display_id[len("@scope:") : -len(suffix)]
-            pointer = workflow_display_endpoint_node_pointer(display_id)
-            if pointer is not None and pointer in node_scopes:
-                return node_scopes[pointer]
-    return node_scopes.get(source, node_scopes.get(target, ""))
-
-
-def workflow_display_endpoint_node_pointer(display_id: str) -> str | None:
-    if display_id.startswith("@scope:"):
-        return None
-    if display_id.startswith("@loop:"):
-        for suffix in (":start", ":end"):
-            if display_id.endswith(suffix):
-                pointer = display_id[len("@loop:") : -len(suffix)]
-                return pointer or None
-        return None
-    return display_id or None
-
-
 def workflow_layout_edge_port_anchors(
     *,
     scope_pointer: str,
@@ -992,11 +960,8 @@ def workflow_layout_edge_port_anchors(
             return workflow_standard_port_anchor(path, bounds, shape, value)
         if not value.startswith("custom:") or not isinstance(custom_ports_by_scope, Mapping):
             return None
-        pointer = workflow_display_endpoint_node_pointer(display_id)
-        if pointer is None:
-            return None
         scoped_ports = custom_ports_by_scope.get(scope_pointer)
-        node_ports = scoped_ports.get(pointer) if isinstance(scoped_ports, Mapping) else None
+        node_ports = scoped_ports.get(display_id) if isinstance(scoped_ports, Mapping) else None
         record = (
             node_ports.get(value[len("custom:") :]) if isinstance(node_ports, Mapping) else None
         )

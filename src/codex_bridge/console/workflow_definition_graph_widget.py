@@ -99,7 +99,6 @@ from .workflow_graph_presentation import (
     switch_two_branch_geometries,
     switch_vertex_branch_geometry,
     workflow_edge_geometry_with_port_anchors,
-    workflow_edge_layout_scope,
     workflow_edge_selection_at,
     workflow_edge_selection_identities,
     workflow_flow_edge_geometry,
@@ -3204,7 +3203,6 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.scope_up_button.setEnabled(scope.parent_pointer is not None)
         self.open_child_scope_button.setEnabled(False)
         node_map = {node.pointer: node for node in model.nodes}
-        node_scopes = {node.pointer: node.scope_pointer for node in model.nodes}
         custom_ports_by_scope = (
             self._draft_layout_custom_ports_by_scope
             if self._draft_layout_projection_active
@@ -3340,12 +3338,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 display_endpoint_id(target_id),
             )
             return workflow_layout_edge_port_anchors(
-                scope_pointer=workflow_edge_layout_scope(
-                    edge.source,
-                    edge.target,
-                    node_scopes,
-                    display_endpoints=display_endpoints,
-                ),
+                scope_pointer=scope.pointer,
                 edge_key=edge_identities[edge_index].canonical_key,
                 display_endpoints=display_endpoints,
                 custom_ports_by_scope=custom_ports_by_scope,
