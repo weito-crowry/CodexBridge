@@ -540,7 +540,7 @@ class WorkflowDefinitionRepository:
 
     def get_flow_direction(self, definition_id: str) -> Any:
         canonical_id = _validate_definition_id(definition_id)
-        self.get(canonical_id)
+        self._get_flow_direction_definition(canonical_id)
         from .definition_flow_direction import WorkflowDefinitionFlowDirectionStore
 
         root = self._resolve_state_root(create=False)
@@ -556,7 +556,7 @@ class WorkflowDefinitionRepository:
         expected_version: int,
     ) -> Any:
         canonical_id = _validate_definition_id(definition_id)
-        self.get(canonical_id)
+        self._get_flow_direction_definition(canonical_id)
         from .definition_flow_direction import WorkflowDefinitionFlowDirectionStore
 
         root = self._resolve_state_root(create=True)
@@ -569,6 +569,13 @@ class WorkflowDefinitionRepository:
             flow_direction=flow_direction,  # type: ignore[arg-type]
             expected_version=expected_version,
         )
+
+    def _get_flow_direction_definition(self, definition_id: str) -> None:
+        d6_getter = getattr(self, "get_d6", None)
+        if getattr(self, "supports_d6", False) and callable(d6_getter):
+            d6_getter(definition_id)
+            return
+        self.get(definition_id)
 
     def list(
         self,

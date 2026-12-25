@@ -17,6 +17,11 @@ from codex_bridge.workflows.definitions import (
     DefinitionFlowDirectionConflict,
     WorkflowDefinitionRepository,
 )
+from codex_bridge.workflows.strict_definition_repository import (
+    StrictWorkflowDefinitionRepository,
+)
+from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
+from tests import test_workflow_d6_i6_graph_api as d6_graph
 from tests.test_workflow_definition_api import _TOKEN, _auth, _payload, _source, _transport
 
 
@@ -192,3 +197,123 @@ async def test_flow_direction_routes_require_existing_control_auth_and_strict_pa
     assert unauthorized.status_code == 403
     assert extra_field.status_code == 400
     assert bool_version.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_flow_direction_routes_support_d6_root_child_and_normal_definitions(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "d6-flow-direction-state"
+    store = StrictWorkflowDefinitionStore(state_root)
+    store.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=store)
+
+    child = repository.create_d6(
+        mutation_request_id="d6-flow-direction-child",
+        source_yaml=d6_graph._recipe_source("pure", "child.yaml"),
+        max_live_codex_jobs=1,
+        contract=d6_graph._recipe_contract("pure", "child-contract.json"),
+    )
+    root = repository.create_d6(
+        mutation_request_id="d6-flow-direction-root",
+        source_yaml=d6_graph._recipe_source("pure", "root.yaml", child_id=child.definition_id),
+        max_live_codex_jobs=1,
+        contract=d6_graph._recipe_contract("pure", "root-contract.json"),
+    )
+    normal = repository.create(
+        mutation_request_id="d6-flow-direction-normal",
+        source_yaml=_source("flow-normal", "normal definition"),
+        max_live_codex_jobs=1,
+    )
+    app = d6_graph._app(tmp_path, repository, enable_d6=True)
+    flow_store_path = state_root / "definition_flow_directions.sqlite"
+
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        root_route = f"/ui-api/control/workflow-definitions/{root.definition_id}/flow-direction"
+        child_route = f"/ui-api/control/workflow-definitions/{child.definition_id}/flow-direction"
+        normal_route = f"/ui-api/control/workflow-definitions/{normal.definition_id}/flow-direction"
+        root_initial = await client.get(root_route, headers=d6_graph._auth())
+        read_did_not_create = not flow_store_path.exists()
+        root_saved = await client.put(
+            root_route,
+            headers=d6_graph._auth(),
+            json={"expected_version": 0, "flow_direction": "left_to_right"},
+        )
+        root_after_save = await client.get(root_route, headers=d6_graph._auth())
+        root_conflict = await client.put(
+            root_route,
+            headers=d6_graph._auth(),
+            json={"expected_version": 0, "flow_direction": "right_to_left"},
+        )
+        child_initial = await client.get(child_route, headers=d6_graph._auth())
+        child_saved = await client.put(
+            child_route,
+            headers=d6_graph._auth(),
+            json={"expected_version": 0, "flow_direction": "right_to_left"},
+        )
+        root_after_child_save = await client.get(root_route, headers=d6_graph._auth())
+        child_after_save = await client.get(child_route, headers=d6_graph._auth())
+        normal_initial = await client.get(normal_route, headers=d6_graph._auth())
+        normal_saved = await client.put(
+            normal_route,
+            headers=d6_graph._auth(),
+            json={"expected_version": 0, "flow_direction": "right_to_left"},
+        )
+        missing = await client.get(
+            "/ui-api/control/workflow-definitions/00000000-0000-4000-8000-000000000099/flow-direction",
+            headers=d6_graph._auth(),
+        )
+        missing_update = await client.put(
+            "/ui-api/control/workflow-definitions/00000000-0000-4000-8000-000000000099/flow-direction",
+            headers=d6_graph._auth(),
+            json={"expected_version": 0, "flow_direction": "left_to_right"},
+        )
+
+    assert root_initial.status_code == root_saved.status_code == root_after_save.status_code == 200
+    assert root_initial.json()["flow_direction"] == "top_to_bottom"
+    assert root_initial.json()["version"] == 0
+    assert read_did_not_create
+    assert root_saved.json()["flow_direction"] == "left_to_right"
+    assert root_saved.json()["version"] == 1
+    assert root_after_save.json()["flow_direction"] == "left_to_right"
+    assert root_conflict.status_code == 409
+    assert root_conflict.json() == {"error": "flow_direction_conflict"}
+    assert (
+        child_initial.status_code == child_saved.status_code == child_after_save.status_code == 200
+    )
+    assert child_initial.json()["flow_direction"] == "top_to_bottom"
+    assert child_initial.json()["version"] == 0
+    assert child_after_save.json()["flow_direction"] == "right_to_left"
+    assert child_after_save.json()["version"] == 1
+    assert root_after_child_save.json()["flow_direction"] == "left_to_right"
+    assert normal_initial.status_code == normal_saved.status_code == 200
+    assert normal_initial.json()["flow_direction"] == "top_to_bottom"
+    assert normal_saved.json()["flow_direction"] == "right_to_left"
+    assert missing.status_code == missing_update.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_flow_direction_routes_preserve_repository_unavailable_status(tmp_path: Path) -> None:
+    class FakeBridge:
+        app_server_ready = True
+        app_server_os_pid = 4567
+
+    config = BridgeConfig.from_sources(
+        explicit_allowed_roots=(str(tmp_path),), environ={}, config_data={}
+    )
+    config = replace(config, ui_port=18001, control_token=_TOKEN)
+    app = create_ui_app(FakeBridge(), ActivityStore(), config, workflow_definitions=None)
+    route = (
+        "/ui-api/control/workflow-definitions/00000000-0000-4000-8000-000000000001/flow-direction"
+    )
+
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        get_response = await client.get(route, headers=_auth())
+        put_response = await client.put(
+            route,
+            headers=_auth(),
+            json={"expected_version": 0, "flow_direction": "left_to_right"},
+        )
+
+    assert get_response.status_code == put_response.status_code == 503
+    assert get_response.json() == put_response.json() == {"error": "repository_unavailable"}
