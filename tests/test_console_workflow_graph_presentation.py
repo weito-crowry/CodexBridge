@@ -6,6 +6,7 @@ from codex_bridge.console.workflow_graph_presentation import (
     WORKFLOW_GRAPH_LAYOUT_GRID_SPACING,
     WORKFLOW_GRAPH_LAYOUT_ROW_SPACING,
     WORKFLOW_NODE_SHAPES,
+    _loop_marker_points,
     centered_node_left,
     default_node_shape,
     node_shape_path,
@@ -135,11 +136,15 @@ def test_flow_direction_transforms_auto_positions_and_scope_markers_only() -> No
 
 def test_loop_marker_shapes_orient_with_flow_without_rotating_the_node() -> None:
     directions = ("top_to_bottom", "left_to_right", "right_to_left", "bottom_to_top")
+    width, height = 137.0, 83.0
     for shape in ("loop_start", "loop_end"):
         paths = {
-            direction: node_shape_path(shape, 220.0, 80.0, direction) for direction in directions
+            direction: node_shape_path(shape, width, height, direction) for direction in directions
         }
-        assert all(path.boundingRect() == QRectF(1.0, 1.0, 218.0, 78.0) for path in paths.values())
+        assert all(
+            path.boundingRect() == QRectF(1.0, 1.0, width - 2.0, height - 2.0)
+            for path in paths.values()
+        )
         assert len(
             {
                 tuple(
@@ -149,6 +154,29 @@ def test_loop_marker_shapes_orient_with_flow_without_rotating_the_node() -> None
                 for path in paths.values()
             }
         ) == len(directions)
+
+
+def test_loop_start_and_end_points_are_six_vertex_flow_mirrors() -> None:
+    width, height = 137.0, 83.0
+    vertical_flows = ("top_to_bottom", "bottom_to_top")
+    directions = (*vertical_flows, "left_to_right", "right_to_left")
+
+    for direction in directions:
+        start = _loop_marker_points("loop_start", width, height, direction)
+        end = _loop_marker_points("loop_end", width, height, direction)
+        start_vertices = {(round(x, 6), round(y, 6)) for x, y in start}
+        end_vertices = {(round(x, 6), round(y, 6)) for x, y in end}
+        assert len(start) == len(end) == 6
+        assert len(start_vertices) == len(end_vertices) == 6
+
+        if direction in vertical_flows:
+            assert {(round(width - x, 6), round(y, 6)) for x, y in start} == start_vertices
+            assert {(round(width - x, 6), round(y, 6)) for x, y in end} == end_vertices
+            assert {(round(x, 6), round(height - y, 6)) for x, y in start} == end_vertices
+        else:
+            assert {(round(x, 6), round(height - y, 6)) for x, y in start} == start_vertices
+            assert {(round(x, 6), round(height - y, 6)) for x, y in end} == end_vertices
+            assert {(round(width - x, 6), round(y, 6)) for x, y in start} == end_vertices
 
 
 def test_flow_edges_connect_directional_outline_ports_and_stay_orthogonal() -> None:
