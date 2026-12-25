@@ -40,6 +40,19 @@ _UNKNOWN_CODES = frozenset(
 )
 
 
+def _layout_response_schema_matches_payload(payload: Mapping[str, object]) -> bool:
+    schema_version = payload.get("schema_version")
+    layout = payload.get("layout")
+    if (
+        type(schema_version) is not int
+        or schema_version not in {1, 2}
+        or not isinstance(layout, Mapping)
+    ):
+        return False
+    layout_schema_version = layout.get("schema_version")
+    return type(layout_schema_version) is int and layout_schema_version == schema_version
+
+
 @dataclass(frozen=True)
 class _DefinitionRequest:
     key: str
@@ -1600,9 +1613,7 @@ class WorkflowDefinitionController(QObject):
             or payload.get("definition_revision") != request.revision
             or type(raw_layout_revision) is not int
             or raw_layout_revision < 0
-            or type(payload.get("schema_version")) is not int
-            or payload.get("schema_version") != 1
-            or not isinstance(payload.get("layout"), Mapping)
+            or not _layout_response_schema_matches_payload(payload)
         ):
             self._view.set_saved_layout_request_state(loading=False, refresh_required=True)
             self._set_layout_request_failure()
@@ -1652,8 +1663,7 @@ class WorkflowDefinitionController(QObject):
             payload.get("definition_id") != request.definition_id
             or type(payload.get("definition_revision")) is not int
             or payload.get("definition_revision") != request.revision
-            or type(payload.get("schema_version")) is not int
-            or payload.get("schema_version") != 1
+            or not _layout_response_schema_matches_payload(payload)
             or type(layout_revision) is not int
             or layout_revision != expected_layout_revision + 1
             or not isinstance(payload.get("layout"), Mapping)
