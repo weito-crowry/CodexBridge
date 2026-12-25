@@ -1656,6 +1656,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                         self._flow_direction,
                         is_entry=side == "entry",
                         marker_size=12.0,
+                        marker_bounds=marker.boundingRect(),
                     )
                 )
                 marker.setToolTip(f"{tr('Virtual scope point')}: {tr(side)}")
