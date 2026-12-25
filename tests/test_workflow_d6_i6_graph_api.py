@@ -15,6 +15,7 @@ from codex_bridge.ui_api import create_ui_app
 from codex_bridge.workflows.definition_contract import compiled_contract_for_revision
 from codex_bridge.workflows.graph import project_workflow_graph
 from codex_bridge.workflows.interpreter import OwsError
+from codex_bridge.workflows.layout_types import workflow_edge_selection_identities
 from codex_bridge.workflows.strict_definition_repository import (
     StrictWorkflowDefinitionRepository,
 )
@@ -285,10 +286,35 @@ async def test_d6_layout_routes_use_pinned_definition_revision_and_separate_stor
         base_url="http://localhost",
     ) as client:
         graph = await client.get(f"{_BASE}/{root.definition_id}/graph?revision=1", headers=_auth())
-        node = graph.json()["graph"]["nodes"][0]
+        raw_graph = graph.json()["graph"]
+        node_ids = {node["node_id"] for node in raw_graph["nodes"]}
+        edge_values = tuple(
+            (
+                edge["source"],
+                edge["target"],
+                edge["kind"],
+                edge.get("label") or "",
+            )
+            for edge in raw_graph["edges"]
+        )
+        edge = next(
+            item
+            for item in workflow_edge_selection_identities(edge_values)
+            if item.source in node_ids
+        )
+        node = next(item for item in raw_graph["nodes"] if item["node_id"] == edge.source)
+        port_id = "33333333-3333-4333-8333-333333333333"
         layout = {
-            "schema_version": 1,
+            "schema_version": 2,
             "scopes": {node["parent_scope"]: {node["node_id"]: {"x": 40, "y": -80}}},
+            "custom_ports_by_scope": {
+                node["parent_scope"]: {node["node_id"]: {port_id: {"u": 0.25, "v": 0.75}}}
+            },
+            "edge_endpoint_overrides_by_scope": {
+                node["parent_scope"]: {
+                    edge.canonical_key: {"source": f"custom:{port_id}", "target": "standard:east"}
+                }
+            },
         }
         saved = await client.put(
             base + "/layout",
@@ -302,8 +328,9 @@ async def test_d6_layout_routes_use_pinned_definition_revision_and_separate_stor
         )
 
     assert saved.status_code == 200, saved.text
-    assert saved.json()["layout_revision"] == 1
+    assert saved.json()["layout_revision"] == 1 and saved.json()["schema_version"] == 2
     assert exact.status_code == 200 and exact.json()["definition_revision"] == 1
+    assert exact.json()["layout"] == layout
     assert empty.status_code == 200 and empty.json()["layout_revision"] == 0
     assert missing_definition_revision.status_code == 404
     assert _definition_row_snapshot(state_root) == definition_snapshot

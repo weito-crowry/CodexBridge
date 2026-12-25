@@ -16,11 +16,27 @@ from PySide6.QtWidgets import (
     QGraphicsView,
 )
 
+from ..workflows.definition_layout_projection import (
+    WorkflowLoopDisplay as WorkflowLoopDisplay,
+)
+from ..workflows.definition_layout_projection import (
+    loop_edge_display_endpoints as loop_edge_display_endpoints,
+)
 from ..workflows.layout_types import WORKFLOW_NODE_SHAPES as _WORKFLOW_NODE_SHAPES
-from ..workflows.layout_types import WorkflowNodeShape as _WorkflowNodeShape
+from ..workflows.layout_types import (
+    WorkflowEdgeSelection as _WorkflowEdgeSelection,
+)
+from ..workflows.layout_types import (
+    WorkflowNodeShape as _WorkflowNodeShape,
+)
+from ..workflows.layout_types import (
+    workflow_edge_selection_identities as _workflow_edge_selection_identities,
+)
 
 WORKFLOW_NODE_SHAPES = _WORKFLOW_NODE_SHAPES
+WorkflowEdgeSelection = _WorkflowEdgeSelection
 WorkflowNodeShape = _WorkflowNodeShape
+workflow_edge_selection_identities = _workflow_edge_selection_identities
 WorkflowFlowDirection = Literal["top_to_bottom", "left_to_right", "right_to_left", "bottom_to_top"]
 _LOOP_MODES = frozenset({"for", "while", "repeat-until"})
 WORKFLOW_GRAPH_LAYOUT_GRID_SPACING = 20
@@ -42,35 +58,6 @@ class WorkflowEdgeGeometry:
     points: tuple[QPointF, ...]
     start: QPointF
     end: QPointF
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowEdgeSelection:
-    """Stable identity for one rendered edge or a Switch common trunk."""
-
-    source: str
-    target: str
-    kind: str
-    label: str
-    occurrence: int
-
-    @property
-    def is_trunk(self) -> bool:
-        return self.kind == "switch_trunk"
-
-
-def workflow_edge_selection_identities(
-    edges: Sequence[tuple[str, str, str, str]],
-) -> tuple[WorkflowEdgeSelection, ...]:
-    """Identify repeated raw edges by their occurrence within the same tuple."""
-    occurrences: dict[tuple[str, str, str, str], int] = {}
-    identities: list[WorkflowEdgeSelection] = []
-    for source, target, kind, label in edges:
-        key = (source, target, kind, label)
-        occurrence = occurrences.get(key, 0)
-        occurrences[key] = occurrence + 1
-        identities.append(WorkflowEdgeSelection(source, target, kind, label, occurrence))
-    return tuple(identities)
 
 
 def workflow_edge_selection_at(
@@ -241,15 +228,6 @@ def _distance_to_segment(point: QPointF, start: QPointF, end: QPointF) -> float:
     nearest_x = start.x() + projection * dx
     nearest_y = start.y() + projection * dy
     return hypot(point.x() - nearest_x, point.y() - nearest_y)
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowLoopDisplay:
-    pointer: str
-    child_scope: str
-    mode: str
-    expanded: bool
-    child_node_ids: tuple[str, ...]
 
 
 def default_node_shape(
@@ -675,51 +653,6 @@ def switch_parallel_branch_layout(
         assigned_targets.update(unique_targets)
 
     return centers, tuple(groups)
-
-
-def loop_edge_display_endpoints(
-    source: str,
-    target: str,
-    kind: str,
-    loops: Sequence[WorkflowLoopDisplay],
-) -> tuple[str, str]:
-    """Project real loop/scope edges onto the loop endpoint items that are shown."""
-    projected_source, projected_target = source, target
-    for loop in loops:
-        start_id = f"@loop:{loop.pointer}:start"
-        end_id = f"@loop:{loop.pointer}:end"
-        entry_id = f"@scope:{loop.child_scope}:entry"
-        exit_id = f"@scope:{loop.child_scope}:exit"
-
-        if kind == "loop_body" and source == loop.pointer:
-            projected_source = start_id
-            projected_target = (
-                loop.child_node_ids[0] if loop.expanded and loop.child_node_ids else end_id
-            )
-            continue
-
-        is_repeat_edge = kind == "loop_repeat" and (
-            source == exit_id
-            or (
-                loop.expanded
-                and loop.child_node_ids
-                and source == loop.child_node_ids[-1]
-                and target == loop.child_node_ids[0]
-            )
-        )
-        if is_repeat_edge:
-            projected_source = end_id
-            if not loop.expanded or loop.mode in {"for", "while"}:
-                projected_target = start_id
-        elif source == exit_id:
-            projected_source = end_id
-
-        if target == exit_id:
-            projected_target = end_id
-        elif target == entry_id:
-            projected_target = start_id
-
-    return projected_source, projected_target
 
 
 def node_shape_path(

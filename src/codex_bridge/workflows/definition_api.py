@@ -32,6 +32,9 @@ from .definition_contract import (
     validate_definition_source,
 )
 from .definition_layout_carry_forward import carry_forward_definition_layout
+from .definition_layout_projection import (
+    definition_layout_edge_display_endpoints_by_scope,
+)
 from .definition_layouts import (
     DefinitionLayoutPage,
     DefinitionLayoutRevision,
@@ -1127,12 +1130,22 @@ def _carry_forward_layout_after_update(
         new_graph = _project_revision_graph(repository, updated, enable_d6=enable_d6)
         previous_nodes_by_scope = _layout_nodes_by_scope(previous_graph)
         new_nodes_by_scope = _layout_nodes_by_scope(new_graph)
+        previous_display_endpoints = _layout_edge_display_endpoints_by_scope(previous_graph)
+        new_display_endpoints = _layout_edge_display_endpoints_by_scope(new_graph)
+        previous_edges_by_scope = _layout_edges_by_scope(
+            previous_graph, previous_nodes_by_scope, previous_display_endpoints
+        )
+        new_edges_by_scope = _layout_edges_by_scope(
+            new_graph, new_nodes_by_scope, new_display_endpoints
+        )
         stage = "source_read"
         store = _layout_store(repository)
         source = store.get(
             original.definition_id,
             original.revision,
             valid_nodes_by_scope=previous_nodes_by_scope,
+            valid_edges_by_scope=previous_edges_by_scope,
+            edge_display_endpoints_by_scope=previous_display_endpoints,
         )
         if source.layout_revision == 0:
             return
@@ -1143,9 +1156,19 @@ def _carry_forward_layout_after_update(
             new_graph,
             previous_nodes_by_scope=previous_nodes_by_scope,
             new_nodes_by_scope=new_nodes_by_scope,
+            previous_edges_by_scope=previous_edges_by_scope,
+            new_edges_by_scope=new_edges_by_scope,
+            previous_edge_display_endpoints_by_scope=previous_display_endpoints,
+            new_edge_display_endpoints_by_scope=new_display_endpoints,
         )
         scopes = carried.get("scopes")
-        if not isinstance(scopes, Mapping) or not scopes:
+        if not isinstance(scopes, Mapping):
+            return
+        has_carried_metadata = any(
+            isinstance(carried.get(key), Mapping) and bool(carried[key])
+            for key in ("custom_ports_by_scope", "edge_endpoint_overrides_by_scope")
+        )
+        if not scopes and not has_carried_metadata:
             return
         stage = "target_cas_save"
         store.save(
@@ -1154,6 +1177,8 @@ def _carry_forward_layout_after_update(
             expected_layout_revision=0,
             layout=carried,
             valid_nodes_by_scope=new_nodes_by_scope,
+            valid_edges_by_scope=new_edges_by_scope,
+            edge_display_endpoints_by_scope=new_display_endpoints,
         )
     except Exception as error:
         _LOGGER.warning(
@@ -1177,11 +1202,17 @@ def _get_definition_layout(
     revision, graph = _project_definition_graph(
         repository, definition_id, definition_revision, enable_d6=enable_d6
     )
+    valid_nodes_by_scope = _layout_nodes_by_scope(graph)
+    edge_display_endpoints = _layout_edge_display_endpoints_by_scope(graph)
     return _layout_store(repository).get(
         revision.definition_id,
         revision.revision,
         layout_revision=layout_revision,
-        valid_nodes_by_scope=_layout_nodes_by_scope(graph),
+        valid_nodes_by_scope=valid_nodes_by_scope,
+        valid_edges_by_scope=_layout_edges_by_scope(
+            graph, valid_nodes_by_scope, edge_display_endpoints
+        ),
+        edge_display_endpoints_by_scope=edge_display_endpoints,
     )
 
 
@@ -1197,12 +1228,18 @@ def _list_definition_layouts(
     revision, graph = _project_definition_graph(
         repository, definition_id, definition_revision, enable_d6=enable_d6
     )
+    valid_nodes_by_scope = _layout_nodes_by_scope(graph)
+    edge_display_endpoints = _layout_edge_display_endpoints_by_scope(graph)
     return _layout_store(repository).list_history(
         revision.definition_id,
         revision.revision,
         limit=limit,
         cursor=cursor,
-        valid_nodes_by_scope=_layout_nodes_by_scope(graph),
+        valid_nodes_by_scope=valid_nodes_by_scope,
+        valid_edges_by_scope=_layout_edges_by_scope(
+            graph, valid_nodes_by_scope, edge_display_endpoints
+        ),
+        edge_display_endpoints_by_scope=edge_display_endpoints,
     )
 
 
@@ -1218,13 +1255,19 @@ def _save_definition_layout(
     revision, graph = _project_definition_graph(
         repository, definition_id, definition_revision, enable_d6=enable_d6
     )
+    valid_nodes_by_scope = _layout_nodes_by_scope(graph)
+    edge_display_endpoints = _layout_edge_display_endpoints_by_scope(graph)
     with repository.latest_revision_write_guard(revision.definition_id, revision.revision):
         return _layout_store(repository).save(
             revision.definition_id,
             revision.revision,
             expected_layout_revision=expected_layout_revision,
             layout=layout,
-            valid_nodes_by_scope=_layout_nodes_by_scope(graph),
+            valid_nodes_by_scope=valid_nodes_by_scope,
+            valid_edges_by_scope=_layout_edges_by_scope(
+                graph, valid_nodes_by_scope, edge_display_endpoints
+            ),
+            edge_display_endpoints_by_scope=edge_display_endpoints,
         )
 
 
@@ -1315,6 +1358,30 @@ def _layout_nodes_by_scope(graph: Mapping[str, Any]) -> dict[str, set[str]]:
             visible.add(cast(str, scope["exit_node"]))
         result[scope_pointer] = visible
     return result
+
+
+def _layout_edges_by_scope(
+    graph: Mapping[str, Any],
+    valid_nodes_by_scope: Mapping[str, set[str]],
+    edge_display_endpoints_by_scope: Mapping[str, Mapping[str, tuple[tuple[str, str], ...]]]
+    | None = None,
+) -> dict[str, set[str]]:
+    display_endpoints = edge_display_endpoints_by_scope or _layout_edge_display_endpoints_by_scope(
+        graph
+    )
+    return {
+        scope_pointer: set(display_endpoints.get(scope_pointer, {}))
+        for scope_pointer in valid_nodes_by_scope
+    }
+
+
+def _layout_edge_display_endpoints_by_scope(
+    graph: Mapping[str, Any],
+) -> dict[str, dict[str, tuple[tuple[str, str], ...]]]:
+    try:
+        return definition_layout_edge_display_endpoints_by_scope(graph)
+    except (TypeError, ValueError):
+        raise DefinitionRepositoryUnavailable("workflow definition graph is unavailable") from None
 
 
 def _layout_loop_mode(node: Mapping[str, Any]) -> bool:

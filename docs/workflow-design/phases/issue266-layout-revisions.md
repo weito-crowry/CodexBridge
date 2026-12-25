@@ -13,7 +13,7 @@ Issue #266は、実行構造を記録するimmutable definition revisionと、�
 | L3 | 実行グラフとのlayout共有 | L3-Aはユーザー報告5/5 PASS（Codex再観測なし）。L3-Bは自動テスト済み、Sample-While r2の限定した実機確認はユーザー報告PASS。D6独立pinと旧履歴の追加実機確認は未確認 |
 | L4 | 成功したdefinition revision作成時に、明確に対応するnodeとvirtual endpointの最新layoutを新revisionへ一度だけ引き継ぐ | 実装済み。draft graph再投影時の配置保持をフォローアップ中 |
 | L5 | Workflow単位の`flow_direction`。座標とは独立し、座標移動では変更しない | 後続 |
-| L6 | node-local custom portsとedge endpoint override | 後続 |
+| L6 | node-local custom portsとedge endpoint override | L6-A payload/store/API/identity/継承/roundtrip実装。L6-B輪郭投影、L6-C編集UIは後続 |
 | L7 | 表示名および属性ラベル等の表示専用metadata | 後続 |
 | L8 | 型別property UI | 後続 |
 
@@ -121,6 +121,22 @@ L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の�
 - TaskHub #869 report #2175（2026-12-24）には、PR #363同期・Console再起動後のユーザー実機確認としてSample-While r2/最新r3のGraph Edit入口無効化を記録した。最新revisionへの復帰はユーザー報告と自動回帰テストに基づき、画像確認はない。TaskHub #869はユーザー受入報告を反映してdoneになった。
 - これは過去revisionの編集入口に対する受入であり、今回のL5 direction UI/実行表示の実機受入とは別である。
 
+## L6-A custom ports and edge endpoint payload
+
+L6-Aは保存形式・共通identity・API/store・definition revision carry-forwardと、既存Graph Editのv2座標roundtripを扱う。portの描画、形状との対応判定、端点の輪郭投影はL6-B、port/端点の編集UIはL6-Cで扱う。
+
+- Layout payload v2は従来の`scopes`（表示scopeごとの座標とshape）を保持し、top-levelに`custom_ports_by_scope`と`edge_endpoint_overrides_by_scope`を持つ。v2では両mapを必須とし、未設定は空mapとする。
+- `custom_ports_by_scope`は`scope -> node pointer -> canonical lowercase UUID -> {u,v}`。scope/nodeは対象definition graphの表示scope membershipに照合する。u/vはbool以外の有限数で0〜1、`(0.5, 0.5)`は禁止。UUIDはlayout内で重複不可。座標はnode-localで、nodeの移動や表示scopeごとのcopyとは独立する。
+- `edge_endpoint_overrides_by_scope`は`scope -> canonical edge key -> {source?,target?}`。端点fieldの省略はautoを表し、明示値は`standard:<semantic port key>`または`custom:<canonical UUID>`。standard keyは`north/east/south/west`と形状固有vertex keyを区別する。vertex keyは`vertex:<shape>:<index>`で、indexはshape pathの開始点から順に0始まり。どのvertexが現在のshapeに有効かはL6-Bで判定する。
+- edge keyは既存`WorkflowEdgeSelection`のraw `source,target,kind,label,occurrence`をこの順のJSON arrayとして、UTF-8、非ASCII文字をそのまま保持、余白なしでencodeした文字列。翻訳済みlabel、表示順、座標、表示endpoint投影を含めない。edge endpointの実際の表示先は既存loop/scope投影規則を使う。
+- `WorkflowEdgeSelection`、canonical key、occurrence採番とport key grammarは`workflows.layout_types`で純Python共通化し、GUI/backendから共有する。v2のsave/readはscope membership、edge key、UUID/数値、custom endpointと実際のraw edge端点nodeの対応を検証する。不正参照はwriteを拒否する。
+- v1 snapshotのreadを維持し、v1 payloadを送る既存client writeも受け付ける。新規writeはv2を保存する。現行rowがv2のときv1形式の座標更新はcustom portとedge overrideを保持する。field削除はv2 payloadで空mapを明示した場合に限る。
+- `definition_layouts.sqlite`は初回write時にuser_version 1から2へtransaction内でmigrationする。tableの`schema_version` CHECKは`IN (1, 2)`へ更新し、既存rowのpayload、layout revision、created_atをそのまま保持する。read-only GETはmigrationを開始せず、user_version 1の旧schemaを読み取れる。unknown schemaは従来どおりrejectする。
+- Layout CAS、append-only history、execution layout pin、definition revision/hash/ETag/bindingは独立したまま維持する。layout-only変更でdefinition storageを変更しない。
+- L4 node/scope semantic mappingを再利用する。custom portは対応nodeが一意なら座標entryの有無に関係なく引き継ぐ。edge overrideは旧新graphでmapped `source,target,kind,label`が各一意の場合だけ新edge occurrence keyへ付け替える。occurrenceだけでは継承しない。参照不能なendpoint fieldだけを落とし、残る有効fieldと他overrideは維持する。
+- Graph Editはv2を読み込んだ後、既存の座標・shapeを編集して保存するときもcustom portとedge overrideを含めて送り返す。新しいport/endpoint編集や描画は行わない。
+- L6-Aの自動検証対象はv1 read/write compatibility、v2 validationとcanonical identity、migration/rollback/concurrent writer、history/CAS/pin、L4 semantic unique/ambiguous/deleted/port-only carry-forward、D6 exact graph API、GUI v2 coordinate roundtrip、definition hash/ETag不変を含む。L6-B/Cの実機受入とは区別する。
+
 ## L1 HTTP契約
 
 既存の認証・JSON body size上限・definition error mapping・worker offloadを使う。全routeは`/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}`配下。
@@ -132,16 +148,18 @@ L3-Bはdefinition layout storeへread-onlyで問い合わせる。revision 0の�
 | `GET /layouts?limit=50&cursor=N` | 保存済みsnapshotをlayout revision降順で返す。limitは1〜100。 |
 | `GET /layouts/{layout_revision}` | 指定layout revisionをexact read。revision 0は空snapshot。 |
 
-PUT bodyは必須fieldが`expected_layout_revision`と`layout`のみ。期待revisionはboolを含まない非負integer。`layout`は次のv1 payloadとする。
+PUT bodyは必須fieldが`expected_layout_revision`と`layout`のみ。期待revisionはboolを含まない非負integer。v1 payloadを送る既存clientも受理し、保存rowはv2へ正規化する。v2の形は次の通り。
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "scopes": {
     "/do": {
       "/do/0/example": {"x": 20.0, "y": -40.0, "shape": "rounded_rectangle"}
     }
-  }
+  },
+  "custom_ports_by_scope": {},
+  "edge_endpoint_overrides_by_scope": {}
 }
 ```
 
@@ -159,7 +177,7 @@ no-op PUTも定義repositoryの最新revision write guardを通過した後、la
 ## L1保存スキーマ
 
 - DB: definition state root内の`definition_layouts.sqlite`。definition/metadata/DBOS databaseと分離。
-- `PRAGMA user_version = 1`。未知schemaはfail closed。readはDBやstate rootを新規作成しない。
+- `PRAGMA user_version = 2`。旧user_version 1 layout DBはread-onlyで読み、初回write時にatomic migrationする。未知schemaはfail closed。readはDBやstate rootを新規作成しない。
 - table: `workflow_definition_layout_revisions`。
 - columns: `definition_id TEXT`, `definition_revision INTEGER`, `layout_revision INTEGER`, `created_at TEXT`, `schema_version INTEGER`, `payload_json TEXT`。
 - primary key: `(definition_id, definition_revision, layout_revision)`。保存snapshotはappend-only。
@@ -167,7 +185,7 @@ no-op PUTも定義repositoryの最新revision write guardを通過した後、la
 - revision 0は未保存の空layoutで、DB rowを持たない。保存revisionは1から増加し、同一内容はCAS後no-op。
 - layout writeは`BEGIN IMMEDIATE`で最新revisionを照合し、WAL/FULL同期を使う。state rootとdatabase pathのsymlink/junctionを拒否し、transaction失敗時はrollbackしてconnectionを閉じる。
 
-`definition_layouts.sqlite`のtable、`user_version=1`、snapshot envelopeは変更しない。schema v1の`scopes` key domainを、GUI非依存graph projectorで検証した表示scope/endpoint IDへ拡張する。旧scope/node pointer payloadは読込み可能で、既存layout rowsのmigrationは不要。definition hash/ETag/binding、YAML、contract、MCP、実行画面、port、flow directionはこのPhaseで変更しない。APIのD6投影は既存のenable flagとexact D6 revision getter経路を使う。
+L1時点のschema v1では`scopes` key domainを、GUI非依存graph projectorで検証した表示scope/endpoint IDへ拡張した。L6-Aではrow payload v2と`schema_version IN (1, 2)`を導入し、旧rowのpayload/revision/created_atは変更せずschemaをtransaction内で更新する。definition hash/ETag/binding、YAML、contract、MCP、実行画面の実行意味は変えない。APIのD6投影は既存のenable flagとexact D6 revision getter経路を使う。
 
 ## L1検証対象
 

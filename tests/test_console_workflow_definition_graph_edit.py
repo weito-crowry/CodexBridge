@@ -30,8 +30,12 @@ from codex_bridge.console.workflow_graph_presentation import (
     shape_port_point,
     switch_parallel_branch_layout,
     switch_primary_edge_index,
+    workflow_edge_selection_identities,
 )
 from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWidget
+from codex_bridge.workflows.definition_layout_projection import (
+    definition_layout_edge_display_endpoints_by_scope,
+)
 
 
 def _app() -> QApplication:
@@ -211,6 +215,71 @@ def test_saved_layout_baseline_applies_by_scope_and_preview_undo_returns_to_base
     assert (widget.current_scope_pointer, child.pointer) not in widget._layout_preview_positions
     assert widget.redo_layout_preview()
     assert widget.node_items[child.pointer].pos() == preview_position
+    dialog.force_close()
+
+
+def test_v2_layout_metadata_survives_gui_coordinate_preview_round_trip() -> None:
+    _app()
+    dialog = _load_editable_graph(
+        _simple_graph_source(["first: {set: {value: 1}}", "second: {set: {value: 2}}"])
+    )
+    widget = dialog.graph_widget
+    model = widget.model
+    assert model is not None and model.error is None
+    node = next(item for item in model.nodes if item.name == "first")
+    edge_values = tuple(
+        (item.source, item.target, item.kind, item.label or "") for item in model.edges
+    )
+    edge = next(
+        item
+        for item in workflow_edge_selection_identities(edge_values)
+        if item.source == node.pointer
+    )
+    port_id = "44444444-4444-4444-8444-444444444444"
+    baseline = {
+        "schema_version": 2,
+        "scopes": {"/do": {node.pointer: {"x": 200, "y": 300, "shape": "diamond"}}},
+        "custom_ports_by_scope": {"/do": {node.pointer: {port_id: {"u": 0.2, "v": 0.8}}}},
+        "edge_endpoint_overrides_by_scope": {
+            "/do": {edge.canonical_key: {"source": f"custom:{port_id}", "target": "standard:north"}}
+        },
+    }
+    definition_id = dialog.current_definition_id
+    assert definition_id is not None
+    assert widget.apply_saved_layout_baseline(definition_id, 1, 3, baseline) == "applied"
+    assert (
+        widget._saved_layout_snapshot()["custom_ports_by_scope"]
+        == baseline["custom_ports_by_scope"]
+    )
+
+    widget.set_layout_editing_enabled(True)
+    assert widget.select_node(node.pointer)
+    before = widget._capture_layout_preview_states({node.pointer: QPointF(200, 300)})
+    assert widget._apply_layout_preview_positions({node.pointer: QPointF(260, 340)})
+    widget._finish_layout_preview(before)
+    preview = widget.layout_preview_snapshot()
+    assert preview is not None
+    assert preview["schema_version"] == 2
+    assert preview["scopes"]["/do"][node.pointer]["x"] == 260.0
+    assert preview["custom_ports_by_scope"] == baseline["custom_ports_by_scope"]
+    assert (
+        preview["edge_endpoint_overrides_by_scope"] == baseline["edge_endpoint_overrides_by_scope"]
+    )
+
+    second = next(item for item in model.nodes if item.name == "second")
+    _apply_graph_property(
+        dialog,
+        node_pointer=second.pointer,
+        property_path=second.properties[0].path,
+        fragment="3",
+    )
+    projected_preview = widget.layout_preview_snapshot()
+    assert projected_preview is not None
+    assert projected_preview["custom_ports_by_scope"] == baseline["custom_ports_by_scope"]
+    assert (
+        projected_preview["edge_endpoint_overrides_by_scope"]
+        == baseline["edge_endpoint_overrides_by_scope"]
+    )
     dialog.force_close()
 
 
@@ -831,7 +900,12 @@ def test_layout_preview_shape_auto_restore_discard_and_reset_are_distinct() -> N
     widget.shape_preset_combo.setCurrentIndex(automatic_index)
     assert widget.reset_layout_preview()
     reset_snapshot = widget.layout_preview_snapshot()
-    assert reset_snapshot == {"schema_version": 1, "scopes": {}}
+    assert reset_snapshot == {
+        "schema_version": 2,
+        "scopes": {},
+        "custom_ports_by_scope": {},
+        "edge_endpoint_overrides_by_scope": {},
+    }
     assert widget.layout_preview_dirty
     assert widget.discard_layout_preview()
     assert widget.layout_preview_snapshot() == widget._saved_layout_snapshot()
@@ -918,7 +992,7 @@ def test_explicit_flow_relayout_preserves_shapes_and_supports_undo_redo() -> Non
     assert (entry["x"], entry["y"]) == (reset_position.x(), reset_position.y())
     assert widget.undo_layout_preview()
     assert widget._display_items[pointer].pos() == saved_position
-    assert widget.layout_preview_snapshot() == baseline
+    assert widget.layout_preview_snapshot() == widget._saved_layout_snapshot()
     assert widget.redo_layout_preview()
     assert widget._display_items[pointer].pos() == reset_position
     assert widget.layout_preview_snapshot() == preview
@@ -1914,6 +1988,94 @@ def test_collapsed_loop_exit_and_repeat_edges_keep_real_paths_in_both_graphs() -
             else:
                 assert repeat_edges == []
 
+    dialog.force_close()
+
+
+def test_definition_layout_display_resolver_matches_rendered_loop_and_child_edges() -> None:
+    _app()
+    source = "\n".join(
+        (
+            "document: {dsl: 1.0.3, namespace: codexbridge, name: resolver, version: 1.0.0}",
+            "evaluate: {language: jq, mode: strict}",
+            "do:",
+            "  - loop:",
+            '      for: {in: "${ .items }", each: item}',
+            "      do:",
+            "        - child: {set: {value: 1}}",
+            "  - after: {set: {done: true}}",
+            "",
+        )
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    model = parse_workflow_definition_graph(source)
+    assert model.error is None
+    projected_graph: dict[str, object] = {
+        "nodes": [
+            {
+                "node_id": node.pointer,
+                "task_name": node.name,
+                "operation": node.operation,
+                "parent_scope": node.scope_pointer,
+                "attributes": {},
+            }
+            for node in model.nodes
+        ],
+        "scopes": [
+            {
+                "scope_pointer": scope.pointer,
+                "parent_scope": scope.parent_pointer,
+                "owner_node": scope.owner_node,
+                "child_task_ids": list(scope.node_pointers),
+                "entry_node": f"@scope:{scope.pointer}:entry",
+                "exit_node": f"@scope:{scope.pointer}:exit",
+            }
+            for scope in model.scopes
+        ],
+        "edges": [
+            {
+                "source": edge.source,
+                "target": edge.target,
+                "kind": edge.kind,
+                "label": edge.label or "",
+            }
+            for edge in model.edges
+        ],
+    }
+    expected_by_scope = definition_layout_edge_display_endpoints_by_scope(projected_graph)
+
+    def rendered_edges() -> dict[str, set[tuple[str, str]]]:
+        result: dict[str, set[tuple[str, str]]] = {}
+        for item in widget.graph_scene.items():
+            if not isinstance(item, QGraphicsPathItem) or not isinstance(item.data(7), int):
+                continue
+            selection = item.data(8)
+            endpoints = item.data(9)
+            assert isinstance(endpoints, tuple) and len(endpoints) == 2
+            result.setdefault(selection.canonical_key, set()).add(endpoints)
+        return result
+
+    parent_scope = "/do"
+    collapsed = rendered_edges()
+    loop = next(node for node in model.nodes if node.loop_mode is not None)
+    widget._expanded_loop_pointers.add(loop.pointer)
+    widget._rebuild(preserve_view=True)
+    expanded = rendered_edges()
+    parent_rendered: dict[str, set[tuple[str, str]]] = {}
+    for state in (collapsed, expanded):
+        for edge_key, pairs in state.items():
+            parent_rendered.setdefault(edge_key, set()).update(pairs)
+    assert parent_rendered == {
+        edge_key: set(endpoints) for edge_key, endpoints in expected_by_scope[parent_scope].items()
+    }
+
+    assert loop.child_scope is not None
+    widget.current_scope_pointer = loop.child_scope
+    widget._rebuild(preserve_view=True)
+    assert rendered_edges() == {
+        edge_key: set(endpoints)
+        for edge_key, endpoints in expected_by_scope[loop.child_scope].items()
+    }
     dialog.force_close()
 
 
