@@ -54,6 +54,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..workflows.definition_layout_carry_forward import carry_forward_definition_layout
+from ..workflows.definition_layout_projection import (
+    definition_layout_edge_display_endpoints_by_scope,
+)
 from .i18n import tr
 from .workflow_definition_graph_edit import (
     build_task_fragment,
@@ -188,6 +191,8 @@ def _layout_identity_graph(model: WorkflowDefinitionGraph) -> dict[str, object]:
                 "scope_pointer": scope.pointer,
                 "parent_scope": scope.parent_pointer,
                 "owner_node": scope.owner_node,
+                "entry_node": f"@scope:{scope.pointer}:entry",
+                "exit_node": f"@scope:{scope.pointer}:exit",
             }
             for scope in model.scopes
         ],
@@ -502,6 +507,12 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
             and event.button() == Qt.MouseButton.LeftButton
         ):
             if owner is not None:
+                if self._port_edit_active and self._port_edit_handle.kind == "endpoint":
+                    owner._update_port_edit_gesture(
+                        self._port_edit_handle,
+                        event.position().toPoint(),
+                        self._port_edit_before,
+                    )
                 owner._finish_port_edit_gesture(
                     self._port_edit_before, changed=self._port_edit_active
                 )
@@ -3584,27 +3595,26 @@ class WorkflowDefinitionGraphWidget(QWidget):
 
         scope_overrides = edge_overrides.get(self.current_scope_pointer)
         if isinstance(scope_overrides, dict):
-            for edge_item in self._edge_items:
-                selection = edge_item.data(8)
-                endpoint_ids = edge_item.data(9)
-                if (
-                    not isinstance(selection, WorkflowEdgeSelection)
-                    or selection.is_trunk
-                    or not isinstance(endpoint_ids, tuple)
-                    or len(endpoint_ids) != 2
-                ):
-                    continue
-                edge_value = scope_overrides.get(selection.canonical_key)
+            model = self.model
+            display_edges = (
+                definition_layout_edge_display_endpoints_by_scope(
+                    _layout_identity_graph(model)
+                ).get(self.current_scope_pointer, {})
+                if model is not None
+                else {}
+            )
+            for edge_key, edge_value in tuple(scope_overrides.items()):
                 if not isinstance(edge_value, dict):
                     continue
+                endpoint_pairs = display_edges.get(edge_key, ())
                 for index, endpoint_side in enumerate(("source", "target")):
                     if (
-                        endpoint_ids[index] == display_id
+                        any(endpoints[index] == display_id for endpoints in endpoint_pairs)
                         and edge_value.get(endpoint_side) == f"custom:{port_uuid}"
                     ):
                         edge_value.pop(endpoint_side, None)
                 if not edge_value:
-                    scope_overrides.pop(selection.canonical_key, None)
+                    scope_overrides.pop(edge_key, None)
             if not scope_overrides:
                 edge_overrides.pop(self.current_scope_pointer, None)
         self._refresh_port_edit_preview()
