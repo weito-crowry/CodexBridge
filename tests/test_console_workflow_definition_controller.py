@@ -485,6 +485,22 @@ def _layout(
     }
 
 
+def _layout_snapshot_response(
+    definition_id: str,
+    definition_revision: int,
+    layout_revision: int,
+    snapshot: dict[str, object],
+) -> dict[str, object]:
+    return {
+        "definition_id": definition_id,
+        "definition_revision": definition_revision,
+        "layout_revision": layout_revision,
+        "created_at": None,
+        "schema_version": 1,
+        "layout": snapshot,
+    }
+
+
 def _controller() -> tuple[FakeWindow, FakeDefinitionClient, WorkflowDefinitionsV1Adapter]:
     _app()
     window = FakeWindow()
@@ -600,6 +616,10 @@ def test_controller_saves_full_layout_snapshot_with_exact_cas_and_commits_previe
     preview_position = widget.node_items[pointer].pos() + QPointF(160, 80)
     assert widget._apply_layout_preview_positions({pointer: preview_position})
     widget._finish_layout_preview(before)
+    port_id = "c1111111-1111-4111-8111-111111111111"
+    widget._layout_preview_custom_ports_by_scope = {
+        "/do": {pointer: {port_id: {"u": 0.25, "v": 0.75}}}
+    }
     assert widget.layout_preview_dirty
 
     adapter.controller.save_layout()
@@ -609,6 +629,10 @@ def test_controller_saves_full_layout_snapshot_with_exact_cas_and_commits_previe
     assert (saved_definition_id, saved_definition_revision, expected) == (definition_id, 1, 0)
     saved_scope = snapshot["scopes"]["/do"]
     assert saved_scope[pointer] == {"x": preview_position.x(), "y": preview_position.y()}
+    assert snapshot["schema_version"] == 2
+    assert snapshot["custom_ports_by_scope"] == {
+        "/do": {pointer: {port_id: {"u": 0.25, "v": 0.75}}}
+    }
     for display_id in ("@scope:/do:entry", "@scope:/do:exit"):
         endpoint_position = widget._visible_items[display_id].pos()
         assert saved_scope[display_id] == {
@@ -616,22 +640,19 @@ def test_controller_saves_full_layout_snapshot_with_exact_cas_and_commits_previe
             "y": endpoint_position.y(),
         }
     assert set(saved_scope) == {pointer, "@scope:/do:entry", "@scope:/do:exit"}
-    assert snapshot["schema_version"] == 1
+    assert snapshot["edge_endpoint_overrides_by_scope"] == {}
     assert widget.layout_editing_enabled
     assert widget._layout_save_in_flight
     assert not widget._layout_preview_editable()
 
-    client.succeed(
-        save_call,
-        200,
-        _layout(definition_id, 1, snapshot["scopes"], layout_revision=1),
-    )
+    client.succeed(save_call, 200, _layout_snapshot_response(definition_id, 1, 1, snapshot))
 
     assert widget.saved_layout_revision == 1
     assert not widget.layout_preview_dirty
     assert not widget._layout_undo_stack and not widget._layout_redo_stack
     assert widget._selected_pointer == pointer
     assert widget.node_items[pointer].pos() == preview_position
+    assert widget._saved_layout_snapshot() == snapshot
     assert not widget._layout_save_in_flight
 
 
@@ -691,7 +712,12 @@ def test_flow_relayout_removes_coordinate_only_overrides_across_scopes_and_saves
     }
 
     assert widget.reset_layout_coordinates_preview()
-    empty_preview = {"schema_version": 1, "scopes": {}}
+    empty_preview = {
+        "schema_version": 2,
+        "scopes": {},
+        "custom_ports_by_scope": {},
+        "edge_endpoint_overrides_by_scope": {},
+    }
     assert widget.layout_preview_snapshot() == empty_preview
     assert widget.undo_layout_preview()
     assert widget.layout_preview_snapshot() == preview_before_relayout
@@ -704,7 +730,7 @@ def test_flow_relayout_removes_coordinate_only_overrides_across_scopes_and_saves
     saved_definition_id, saved_revision, expected_layout_revision, saved_layout = save_call[3]
     assert (saved_definition_id, saved_revision, expected_layout_revision) == (definition_id, 1, 4)
     assert saved_layout == empty_preview
-    client.succeed(save_call, 200, _layout(definition_id, 1, {}, layout_revision=5))
+    client.succeed(save_call, 200, _layout_snapshot_response(definition_id, 1, 5, empty_preview))
 
     assert widget.saved_layout_revision == 5
     assert widget._saved_layout_nodes == {}
@@ -808,11 +834,7 @@ def test_while_child_layout_drag_save_and_definition_reload_keep_both_scopes(
     saved_sample_id, saved_revision, expected_revision, saved_snapshot = save_call[3]
     assert (saved_sample_id, saved_revision, expected_revision) == (sample_id, 2, 5)
     assert saved_snapshot == preview
-    client.succeed(
-        save_call,
-        200,
-        _layout(sample_id, 2, saved_snapshot["scopes"], layout_revision=6),
-    )
+    client.succeed(save_call, 200, _layout_snapshot_response(sample_id, 2, 6, saved_snapshot))
 
     assert widget.saved_layout_revision == 6
     assert not widget.layout_preview_dirty
@@ -846,11 +868,7 @@ def test_while_child_layout_drag_save_and_definition_reload_keep_both_scopes(
     assert child_save_call[0] == "layout_save"
     assert child_save_call[3][2] == 6
     assert child_save_call[3][3] == child_preview
-    client.succeed(
-        child_save_call,
-        200,
-        _layout(sample_id, 2, child_preview["scopes"], layout_revision=7),
-    )
+    client.succeed(child_save_call, 200, _layout_snapshot_response(sample_id, 2, 7, child_preview))
     assert widget.saved_layout_revision == 7 and not widget.layout_preview_dirty
     assert widget.node_items[child_pointer].pos() == child_moved
     widget.scope_up_button.click()
@@ -882,9 +900,7 @@ def test_while_child_layout_drag_save_and_definition_reload_keep_both_scopes(
     reload_layout_call = client.calls[-1]
     assert reload_layout_call[0] == "layout"
     client.succeed(
-        reload_layout_call,
-        200,
-        _layout(sample_id, 2, child_preview["scopes"], layout_revision=7),
+        reload_layout_call, 200, _layout_snapshot_response(sample_id, 2, 7, child_preview)
     )
     assert widget.saved_layout_revision == 7
     assert widget._saved_layout_nodes[("/do", f"@loop:{loop_pointer}:start")] is not None
@@ -1036,11 +1052,7 @@ def test_direct_child_scope_layout_save_keeps_dragged_position_through_reload(
     saved_definition_id, saved_revision, expected_layout_revision, saved_snapshot = save_call[3]
     assert (saved_definition_id, saved_revision, expected_layout_revision) == (sample_id, 2, 5)
     assert saved_snapshot == preview
-    client.succeed(
-        save_call,
-        200,
-        _layout(sample_id, 2, saved_snapshot["scopes"], layout_revision=6),
-    )
+    client.succeed(save_call, 200, _layout_snapshot_response(sample_id, 2, 6, saved_snapshot))
 
     assert widget.saved_layout_revision == 6
     assert not widget.layout_preview_dirty
@@ -1091,9 +1103,7 @@ def test_direct_child_scope_layout_save_keeps_dragged_position_through_reload(
     reload_layout_call = client.calls[-1]
     assert reload_layout_call[0] == "layout"
     client.succeed(
-        reload_layout_call,
-        200,
-        _layout(sample_id, 2, saved_snapshot["scopes"], layout_revision=6),
+        reload_layout_call, 200, _layout_snapshot_response(sample_id, 2, 6, saved_snapshot)
     )
     assert widget.saved_layout_revision == 6
     assert widget._saved_layout_nodes[("/do", loop_pointer)] == {"x": 240.0, "y": 40.0}
@@ -1219,11 +1229,7 @@ def test_scope_and_loop_endpoints_move_independently_and_persist_with_history(
     assert save_call[0] == "layout_save"
     assert save_call[3][2] == 0
     assert save_call[3][3] == preview
-    client.succeed(
-        save_call,
-        200,
-        _layout(definition_id, 2, preview["scopes"], layout_revision=1),
-    )
+    client.succeed(save_call, 200, _layout_snapshot_response(definition_id, 2, 1, preview))
     assert widget.saved_layout_revision == 1 and not widget.layout_preview_dirty
     for display_id, position in (
         (entry_id, original[entry_id] + scope_delta),
@@ -1239,7 +1245,12 @@ def test_scope_and_loop_endpoints_move_independently_and_persist_with_history(
 
     assert widget.reset_layout_preview()
     assert widget.layout_preview_dirty
-    assert widget.layout_preview_snapshot() == {"schema_version": 1, "scopes": {}}
+    assert widget.layout_preview_snapshot() == {
+        "schema_version": 2,
+        "scopes": {},
+        "custom_ports_by_scope": {},
+        "edge_endpoint_overrides_by_scope": {},
+    }
     assert widget.discard_layout_preview()
     assert not widget.layout_preview_dirty
     assert widget.layout_preview_snapshot() == preview

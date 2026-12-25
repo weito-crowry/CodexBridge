@@ -922,6 +922,21 @@ def workflow_custom_port_anchor(
     return WorkflowPortAnchor(point, direction, _shape_boundary_tangents(path, bounds, point))
 
 
+def workflow_custom_port_coordinates(
+    path: QPainterPath, bounds: QRectF, toward: QPointF
+) -> tuple[float, float] | None:
+    """Project a pointer onto the shared shape outline and return normalized local coordinates."""
+    if bounds.width() <= 0.0 or bounds.height() <= 0.0:
+        return None
+    if hypot(toward.x() - bounds.center().x(), toward.y() - bounds.center().y()) < 0.001:
+        toward = QPointF(bounds.center().x(), bounds.top() - max(bounds.height(), 1.0))
+    point = shape_boundary_point(path, bounds, toward)
+    return (
+        min(1.0, max(0.0, (point.x() - bounds.left()) / bounds.width())),
+        min(1.0, max(0.0, (point.y() - bounds.top()) / bounds.height())),
+    )
+
+
 def workflow_layout_edge_port_anchors(
     *,
     scope_pointer: str,

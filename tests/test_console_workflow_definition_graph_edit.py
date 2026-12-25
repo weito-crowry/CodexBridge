@@ -267,6 +267,20 @@ def test_v2_layout_metadata_survives_gui_coordinate_preview_round_trip() -> None
     assert (
         preview["edge_endpoint_overrides_by_scope"] == baseline["edge_endpoint_overrides_by_scope"]
     )
+    assert widget.undo_layout_preview()
+    undone = widget.layout_preview_snapshot()
+    assert undone is not None and undone["scopes"]["/do"][node.pointer]["x"] == 200.0
+    assert undone["custom_ports_by_scope"] == baseline["custom_ports_by_scope"]
+    assert (
+        undone["edge_endpoint_overrides_by_scope"] == baseline["edge_endpoint_overrides_by_scope"]
+    )
+    assert widget.redo_layout_preview()
+    redone = widget.layout_preview_snapshot()
+    assert redone is not None and redone["scopes"]["/do"][node.pointer]["x"] == 260.0
+    assert redone["custom_ports_by_scope"] == baseline["custom_ports_by_scope"]
+    assert (
+        redone["edge_endpoint_overrides_by_scope"] == baseline["edge_endpoint_overrides_by_scope"]
+    )
 
     second = next(item for item in model.nodes if item.name == "second")
     _apply_graph_property(

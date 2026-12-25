@@ -736,6 +736,11 @@ def test_grid_settings_do_not_change_scene_items_bounds_selection_or_zoom(
     scene = view.scene()
     assert scene is not None
     view.zoom_by(1.25)
+    toolbar = widget.graph_navigation_toolbar
+    if kind == "definition":
+        assert toolbar.snap_action is not None
+        widget.set_read_only(False)
+        widget.set_layout_editing_enabled(True)
     item_count = len(scene.items())
     scene_rect = scene.sceneRect()
     scene_bounds = scene.itemsBoundingRect()
@@ -744,13 +749,10 @@ def test_grid_settings_do_not_change_scene_items_bounds_selection_or_zoom(
     horizontal_scroll = view.horizontalScrollBar().value()
     vertical_scroll = view.verticalScrollBar().value()
 
-    toolbar = widget.graph_navigation_toolbar
     toolbar.grid_visible_action.trigger()
     toolbar.grid_spacing_actions[10].trigger()
     if kind == "definition":
         assert toolbar.snap_action is not None
-        widget.set_read_only(False)
-        widget.set_layout_editing_enabled(True)
         toolbar.snap_action.trigger()
     _app().processEvents()
 
