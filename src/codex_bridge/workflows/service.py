@@ -1400,6 +1400,23 @@ class WorkflowService:
                 _strict_reconciliation_snapshot(row, reserved.verification)
             ) from None
 
+        # This call is reached only after the new request row has been reserved.
+        # Existing-run replay and worker restart paths never initialize PED here.
+        from .structured_loops import _has_d5_syntax
+
+        task_list = prepared.definition.get("do")
+        if (
+            type(task_list) is list
+            and not _has_d5_syntax(task_list)
+            and not definition_has_d6_runtime_call(prepared.definition)
+        ):
+            from .strict_executor import _initialize_execution_checkpoint_store_for_new_strict_run
+
+            _initialize_execution_checkpoint_store_for_new_strict_run(
+                canonical_run_dir,
+                reserved.verification.manifest,
+            )
+
         append_lifecycle_event(
             canonical_run_dir,
             source="bridge",

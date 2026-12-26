@@ -85,6 +85,32 @@ class _ScopeResult:
     exited: bool = False
 
 
+def _execution_checkpoint_next_position(
+    tasks: list[dict[str, Any]],
+    names: list[str],
+    scope_node_pointer: str,
+    next_index: int | None,
+    *,
+    terminal: bool,
+) -> dict[str, Any]:
+    if terminal or next_index is None or next_index >= len(tasks):
+        return {
+            "scope_node_pointer": scope_node_pointer,
+            "task_index": None,
+            "node_pointer": None,
+            "scope_terminal": True,
+        }
+    next_name = names[next_index]
+    return {
+        "scope_node_pointer": scope_node_pointer,
+        "task_index": next_index,
+        "node_pointer": (
+            f"{scope_node_pointer}/{next_index}/{_escape_node_pointer_segment(next_name)}"
+        ),
+        "scope_terminal": False,
+    }
+
+
 class _StructuredLoopControlSignal(Exception):
     """Internal control transfer consumed only by its planned D5 loop."""
 
@@ -2375,6 +2401,7 @@ class Interpreter:
         max_live_codex_jobs: int = 1,
         observer: Callable[[_InterpreterEvent], None] | None = None,
         strict_variable_runtime: StrictWorkflowVariableRuntimeAdapter | None = None,
+        execution_checkpoint_hook: Callable[[str, Mapping[str, Any]], bool] | None = None,
         _structured_loop_plan: Any | None = None,
         _strict_contract_override: CompiledContract | None = None,
         _d6_child_call_handler: D6ChildCallHandler | None = None,
@@ -2528,6 +2555,7 @@ class Interpreter:
         self.max_live_codex_jobs = max_live_codex_jobs
         self.observer = observer
         self.strict_variable_runtime = strict_variable_runtime
+        self.execution_checkpoint_hook = execution_checkpoint_hook
         self._structured_loop_plan = _structured_loop_plan
         self._strict_contract_override = _strict_contract_override
         self._d6_child_call_handler = _d6_child_call_handler
@@ -2549,6 +2577,19 @@ class Interpreter:
             else {}
         )
         self._task_count = 0
+
+    def _record_execution_checkpoint(self, phase: str, payload: Mapping[str, Any]) -> bool:
+        hook = self.execution_checkpoint_hook
+        if hook is None:
+            return False
+        try:
+            detached = parse_strict_json(canonical_json(dict(payload)))
+            if type(detached) is not dict:
+                return False
+            return hook(phase, detached) is True
+        except Exception:
+            # A best-effort checkpoint must not change workflow execution.
+            return False
 
     def run(self, input_data: Any) -> Any:
         self._task_count = 0
@@ -2758,6 +2799,7 @@ class Interpreter:
             task_input = current
             task_input_variables = dict(variables)
             task_input_variables["context"] = context.value
+            task_input_phase_variables: dict[str, Any] | None = None
             input_config = task_spec.get("input", {})
             if "from" in input_config:
                 try:
@@ -2784,6 +2826,7 @@ class Interpreter:
                             else self._strict_contract
                         ),
                     )
+                    task_input_phase_variables = task_input_variables
                 except Exception:
                     observe_task_failure("input", legacy=True)
                     raise
@@ -2807,6 +2850,46 @@ class Interpreter:
             except Exception:
                 observe_task_failure("preparation")
                 raise
+            pre_checkpoint_recorded = False
+            checkpoint_boundary_enabled = (
+                self.execution_checkpoint_hook is not None
+                and operation != "for"
+                and not iteration_vector
+                and d5_loop is None
+                and d5_control is None
+            )
+            if checkpoint_boundary_enabled:
+                pre_phases: dict[str, Any] = {"operation": operation_variables}
+                if task_input_phase_variables is not None:
+                    pre_phases["task_input"] = task_input_phase_variables
+                pre_checkpoint_recorded = self._record_execution_checkpoint(
+                    "PRE",
+                    {
+                        "task_identity": task_path,
+                        "operation": operation,
+                        "node_pointer": node_id,
+                        "iteration_vector": list(iteration_vector),
+                        "ordinal": task_ordinal,
+                        "scope": scope_path,
+                        "scope_node_pointer": scope_node_pointer,
+                        "task_index": index,
+                        "effective_input": task_input,
+                        "variables": {
+                            "scope": variables,
+                            "context": context.value,
+                            "input": task_input,
+                            "phases": pre_phases,
+                        },
+                        "control": {
+                            "state": "before_action",
+                            "scope": scope_path,
+                            "scope_node_pointer": scope_node_pointer,
+                            "task_index": index,
+                            "node_pointer": node_id,
+                            "task_ordinal": task_ordinal,
+                        },
+                    },
+                )
             try:
                 if d5_control is not None:
                     raise _StructuredLoopControlSignal(
@@ -3055,6 +3138,7 @@ class Interpreter:
                 raw_task_output = action_result
 
             output_config = task_spec.get("output", {})
+            output_phase_variables: dict[str, Any] | None = None
             if "as" in output_config:
                 raw_output_variables = dict(variables)
                 raw_output_variables.update({"context": context.value, "input": task_input})
@@ -3072,6 +3156,7 @@ class Interpreter:
                         "output",
                         iteration_vector,
                     )
+                    output_phase_variables = raw_output_variables
                     transformed_task_output = evaluate_jq(
                         output_expression,
                         raw_task_output,
@@ -3099,6 +3184,7 @@ class Interpreter:
                 transformed_task_output = raw_task_output
 
             export_config = task_spec.get("export", {})
+            export_phase_variables: dict[str, Any] | None = None
             if "as" in export_config:
                 export_variables = dict(variables)
                 export_variables.update(
@@ -3122,6 +3208,7 @@ class Interpreter:
                         "export",
                         iteration_vector,
                     )
+                    export_phase_variables = export_variables
                     context.value = evaluate_jq(
                         export_expression,
                         transformed_task_output,
@@ -3192,6 +3279,61 @@ class Interpreter:
                             target_node_pointer=target_node_pointer,
                         )
                     )
+                terminal = directive == "exit"
+                next_index = (
+                    None
+                    if terminal
+                    else index + 1
+                    if directive == "continue"
+                    else name_to_index[directive]
+                )
+                if checkpoint_boundary_enabled and pre_checkpoint_recorded:
+                    next_position = _execution_checkpoint_next_position(
+                        tasks,
+                        names,
+                        scope_node_pointer,
+                        next_index,
+                        terminal=terminal,
+                    )
+                    post_phases: dict[str, Any] = {"operation": operation_variables}
+                    if task_input_phase_variables is not None:
+                        post_phases["task_input"] = task_input_phase_variables
+                    if output_phase_variables is not None:
+                        post_phases["output"] = output_phase_variables
+                    if export_phase_variables is not None:
+                        post_phases["export"] = export_phase_variables
+                    self._record_execution_checkpoint(
+                        "POST",
+                        {
+                            "task_identity": task_path,
+                            "operation": operation,
+                            "node_pointer": node_id,
+                            "iteration_vector": list(iteration_vector),
+                            "ordinal": task_ordinal,
+                            "scope": scope_path,
+                            "scope_node_pointer": scope_node_pointer,
+                            "task_index": index,
+                            "effective_output": transformed_task_output,
+                            "variables": {
+                                "scope": variables,
+                                "context": context.value,
+                                "input": task_input,
+                                "output": transformed_task_output,
+                                "phases": post_phases,
+                            },
+                            "control": {
+                                "state": "after_branch",
+                                "scope": scope_path,
+                                "scope_node_pointer": scope_node_pointer,
+                                "task_index": index,
+                                "node_pointer": node_id,
+                                "task_ordinal": task_ordinal,
+                                "branch": directive,
+                                "next_position": next_position,
+                            },
+                            "next_position": next_position,
+                        },
+                    )
                 if directive == "exit":
                     return _ScopeResult(current, exited=True)
                 if directive == "continue":
@@ -3227,6 +3369,61 @@ class Interpreter:
                         task_ordinal=task_ordinal,
                         target_node_pointer=target_node_pointer,
                     )
+                )
+            terminal = directive == "exit"
+            next_index = (
+                None
+                if terminal
+                else index + 1
+                if directive == "continue"
+                else name_to_index[directive]
+            )
+            if checkpoint_boundary_enabled and pre_checkpoint_recorded:
+                next_position = _execution_checkpoint_next_position(
+                    tasks,
+                    names,
+                    scope_node_pointer,
+                    next_index,
+                    terminal=terminal,
+                )
+                post_phases = {"operation": operation_variables}
+                if task_input_phase_variables is not None:
+                    post_phases["task_input"] = task_input_phase_variables
+                if output_phase_variables is not None:
+                    post_phases["output"] = output_phase_variables
+                if export_phase_variables is not None:
+                    post_phases["export"] = export_phase_variables
+                self._record_execution_checkpoint(
+                    "POST",
+                    {
+                        "task_identity": task_path,
+                        "operation": operation,
+                        "node_pointer": node_id,
+                        "iteration_vector": list(iteration_vector),
+                        "ordinal": task_ordinal,
+                        "scope": scope_path,
+                        "scope_node_pointer": scope_node_pointer,
+                        "task_index": index,
+                        "effective_output": transformed_task_output,
+                        "variables": {
+                            "scope": variables,
+                            "context": context.value,
+                            "input": task_input,
+                            "output": transformed_task_output,
+                            "phases": post_phases,
+                        },
+                        "control": {
+                            "state": "after_branch",
+                            "scope": scope_path,
+                            "scope_node_pointer": scope_node_pointer,
+                            "task_index": index,
+                            "node_pointer": node_id,
+                            "task_ordinal": task_ordinal,
+                            "branch": directive,
+                            "next_position": next_position,
+                        },
+                        "next_position": next_position,
+                    },
                 )
             if directive == "exit":
                 return _ScopeResult(current, exited=True)

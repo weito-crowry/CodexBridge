@@ -1292,7 +1292,12 @@ async def test_authorized_strict_codex_job_uses_existing_adapter_and_service_rea
 
     from codex_bridge.workflows import strict_executor, worker
     from codex_bridge.workflows.codex_job_adapter import CodexJobAdapter
+    from codex_bridge.workflows.execution_checkpoints import ExecutionCheckpointStore
     from codex_bridge.workflows.interpreter import validate_workflow
+    from codex_bridge.workflows.strict_executor import (
+        _execution_checkpoint_binding,
+        _initialize_execution_checkpoint_store_for_new_strict_run,
+    )
     from codex_bridge.workflows.worker import _dbos_config
 
     tasks = [
@@ -1313,6 +1318,11 @@ async def test_authorized_strict_codex_job_uses_existing_adapter_and_service_rea
         tmp_path,
         tasks=tasks,
         output="${ {} }",
+    )
+    assert adapter._verified_manifest is not None
+    assert _initialize_execution_checkpoint_store_for_new_strict_run(
+        run_dir,
+        adapter._verified_manifest,
     )
     assert adapter.pinned_definition is not None
     validate_workflow(
@@ -1387,6 +1397,18 @@ async def test_authorized_strict_codex_job_uses_existing_adapter_and_service_rea
     assert result["status"] == "succeeded"
     assert result["result"] == {}
     assert calls == ["client", "preflight", "create", "client", "observe"]
+    checkpoint_store = ExecutionCheckpointStore.open_read_only(
+        run_dir,
+        _execution_checkpoint_binding(adapter._verified_manifest),
+    )
+    checkpoints = checkpoint_store.list_checkpoints(limit=10)
+    assert [(item.kind, item.invocation.node_pointer) for item in checkpoints] == [
+        ("PRE", "/do/0/outer"),
+        ("PRE", "/do/0/outer/do/0/calculate"),
+        ("POST", "/do/0/outer/do/0/calculate"),
+        ("POST", "/do/0/outer"),
+    ]
+    assert all(item.effective_output is not None for item in checkpoints if item.kind == "POST")
     turns, complete = CodexJobAdapter.read_shutdown_ownership(
         run_dir / "codex_jobs.sqlite",
         expected_workflow_id=str(adapter.checkpoint_identity["workflow_id"]),

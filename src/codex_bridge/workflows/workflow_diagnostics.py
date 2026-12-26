@@ -59,6 +59,7 @@ _STAGES = frozenset(
         "agent_response_validation",
         "workflow_task",
         "workflow_output",
+        "execution_checkpoint",
     }
 )
 _REASON_CODES = frozenset(
