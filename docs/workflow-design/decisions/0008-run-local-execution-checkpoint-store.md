@@ -1,7 +1,7 @@
 # ADR 0008: run-local execution checkpoint store
 
-- **Status:** R1-A実装済み、R1-B承認済み接続契約（TaskHub #892 comment 2265、#898 comment 2266、#899 comment 2269）
-- **対象:** R1-A checkpoint data contract and SQLite store
+- **Status:** R1-A実装済み、R1-B/C1承認済み接続契約（R1-B: TaskHub #892 comment 2265、#898 comment 2266、#899 comment 2269; R1-C1: #903 comment 2283）
+- **対象:** R1-A checkpoint data contract and SQLite store; R1-B/C1 strict-v2 integration
 - **関連:** [R1設計決定](../../workflow-design/README.md)、[ADR 0003: run-local変数DB](0003-run-local-variable-store-and-manifest-v2.md)、[ADR 0004: SQLite DDL](0004-sqlite-ddl-and-schema-migration.md)
 
 このADRはR1-Aの永続データ契約を記録します。R1-Aは新しいrun-local execution_checkpoints.sqlite とその専用store APIだけを実装します。Workflow runtime、worker、DBOS、既存DB/API/MCP/GUIには接続しません。既存DBや旧Runは変更しません。
@@ -73,3 +73,24 @@ R1-B connects the existing store only to the ordinary format-2 strict executor p
 - PED storage conflicts, capacity exhaustion, and write errors produce a value-free `execution_checkpoint / observation_unavailable` diagnostic. The diagnostic path is best effort. PED failure does not alter action results, workflow terminal state, or external dispatch count.
 - Existing DBOS step definitions, names, order, identity, return values, variable mutation steps, and Agent dispatch behavior remain unchanged. No existing database schema is modified by R1-B.
 - Large read/list expansion and append-time aggregate cost remain properties of the R1-A store. R1-B does not add broad scans or new aggregation work; observed isolated measurements belong in the R1-B implementation report.
+
+## R1-C1: format-2 D5 and standard `for` loop integration
+
+R1-C1 extends the existing strict-v2 PED connection to format-2 D5 structured loops and the ordinary non-D5 `for` operation. R1-B task boundaries and payload behavior remain in effect. This contract does not connect D6 or child executions, legacy execution, restoration/replay execution, or a restore API/GUI.
+
+### Initialization and interpreter boundaries
+
+- Only a newly reserved strict-v2 run may initialize its PED database. Existing-run replay and worker restart use `open_existing`; a missing or invalid PED is diagnostic-only and is never created or repaired for that run. The schema and binding contract are unchanged.
+- The interpreter records actual invocation identity from its task identity, node pointer, scope, iteration vector, and ordinal. Loop-owner PRE is recorded before loop entry/action. Loop-owner POST is recorded only after the loop result, output/export projection, and next position have been resolved. Body nodes use their actual iteration scope, vector, and ordinal. A zero-iteration loop records the owner boundaries and has no body invocation.
+- Control-transfer tasks record PRE before raising the existing signal. If their output or next position was not established, no POST is synthesized; versioned control stores the observed operation, target, source identity, and the explicit unavailable reason. A loop owner records verified result and signal facts, including propagation and the loop boundary that consumed the signal. Switch/branch execution remains an ordinary task boundary and is not classified as loop control.
+- A missing or failed PRE prevents that invocation's POST. Recording errors, including serialization and evidence construction errors, are diagnostic-only and cannot alter loop behavior, task results, terminal status, or external dispatch.
+
+### D5 evidence and preserved execution contract
+
+- D5 evidence is attached only after the existing DBOS checkpoint step has returned its verified result, or after an existing variable mutation/Agent ledger record has been verified. Historical phase projection uses the value captured for that phase; a later read does not rewrite the earlier checkpoint.
+- Existing D5 checkpoint provider calls, DBOS step names/order/identity/results, variable scope, and Agent dispatch sequence remain unchanged. Checkpoint evidence creation follows those calls and does not add or reorder a DBOS step.
+- No existing run receives a PED database retroactively. No existing database schema is changed.
+
+### Unsupported boundaries
+
+R1-C1 does not add D6/child PED records, legacy support, restoration/replay behavior or APIs, GUI exposure, database migrations, or inference for unavailable signal-node output/next-position values. It does not treat a missing PRE as permission to fabricate POST data. These boundaries remain excluded from this contract.

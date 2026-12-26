@@ -37,6 +37,7 @@ def _prepared_definition(
     state_root: Path,
     *,
     output: str = "${ {} }",
+    tasks: list[dict[str, Any]] | None = None,
 ) -> tuple[StrictWorkflowDefinitionStore, Any, dict[str, Any]]:
     StrictWorkflowRequestStore(state_root).initialize_new_database()
     definitions = StrictWorkflowDefinitionStore(state_root)
@@ -47,7 +48,7 @@ def _prepared_definition(
     input_schema["properties"] = {"value": {"type": "integer"}}
     revision = definitions.create(
         mutation_request_id="i7c2-definition-create-0001",
-        source_yaml=_source(output=output),
+        source_yaml=_source(tasks, output=output),
         max_live_codex_jobs=1,
         contract=contract,
     )
