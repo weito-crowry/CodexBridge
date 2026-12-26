@@ -391,6 +391,7 @@ class _ChildEvidence:
     receipt: ChildInvocationReceiptV1 | None
     complete: bool
     active: bool
+    native_result: str | None = field(default=None, repr=False, compare=False)
 
 
 def _read_tree(
@@ -941,7 +942,7 @@ def _validate_child_evidence(
         ):
             raise D6TreeProjectionError()
         if receipt is None:
-            evidence.append(_ChildEvidence(record, None, False, False))
+            evidence.append(_ChildEvidence(record, None, False, False, output))
             continue
         if (
             receipt.binding_sha256 != binding.binding_sha256
@@ -952,8 +953,28 @@ def _validate_child_evidence(
         receipt_value = validate_output(contract, parse_strict_json(receipt.result_json))
         if canonical_json(receipt_value) != receipt.result_json:
             raise D6TreeProjectionError()
-        evidence.append(_ChildEvidence(record, receipt, True, False))
+        evidence.append(_ChildEvidence(record, receipt, True, False, output))
     return tuple(evidence)
+
+
+def read_verified_d6_child_native_result_digests(
+    snapshot: D6VerifiedPinnedSnapshotV1,
+    ledger: ChildInvocationLedgerV1,
+    dbos_database: Path,
+) -> dict[str, str]:
+    """Read C2 native-result digests from verified portable child workflow outputs."""
+    try:
+        tree, workflow_rows, operation_rows = _read_tree(snapshot, ledger, dbos_database)
+        children = _validate_child_evidence(snapshot, tree, workflow_rows, operation_rows)
+        return {
+            item.record.binding.child_workflow_id: sha256_json(item.native_result)
+            for item in children
+            if item.native_result is not None
+        }
+    except D6TreeProjectionError:
+        raise
+    except Exception:
+        raise D6TreeProjectionError() from None
 
 
 def _decode_portable_output(output: str | None, serialization: str | None) -> Any:
@@ -988,5 +1009,6 @@ __all__ = [
     "D6TreeProjectionError",
     "D6TreeStatusProjectionV1",
     "project_d6_tree_status",
+    "read_verified_d6_child_native_result_digests",
     "require_d6_children_complete_for_root",
 ]

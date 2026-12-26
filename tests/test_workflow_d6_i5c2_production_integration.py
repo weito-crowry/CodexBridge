@@ -680,8 +680,24 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         receipt_findings = [
             item for item in recovery.evidence if item.evidence_type == "d6-child-ledger-receipt"
         ]
+        dbos_child_findings = [
+            item for item in recovery.evidence if item.evidence_type == "d6-child-dbos-workflow"
+        ]
         assert len(receipt_findings) == receipt_count
         assert all(item.status == "verified" for item in receipt_findings)
+        assert len(dbos_child_findings) == receipt_count
+        assert all(item.status == "verified" for item in dbos_child_findings)
+        receipt_by_checkpoint = {
+            (item.invocation_id, item.node_pointer): item for item in receipt_findings
+        }
+        dbos_by_checkpoint = {
+            (item.invocation_id, item.node_pointer): item for item in dbos_child_findings
+        }
+        assert receipt_by_checkpoint.keys() == dbos_by_checkpoint.keys()
+        assert all(
+            receipt_by_checkpoint[key].digest_sha256 != dbos_by_checkpoint[key].digest_sha256
+            for key in receipt_by_checkpoint
+        )
 
         original_record = manager._records[run_id]
         assert original_record.exit_task is not None
@@ -689,6 +705,60 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         initial_sync_tasks = tuple(manager._lifecycle_sync_tasks)
         if initial_sync_tasks:
             await asyncio.wait_for(asyncio.gather(*initial_sync_tasks), timeout=30)
+        dbos_database = state_root / run_id / "dbos.sqlite"
+        with sqlite3.connect(dbos_database) as connection:
+            original_child_outputs = dict(
+                connection.execute(
+                    "SELECT s.workflow_uuid, o.output "
+                    "FROM workflow_status AS s "
+                    "JOIN workflow_output AS o ON o.workflow_uuid = s.workflow_uuid "
+                    "WHERE s.parent_workflow_id = ?",
+                    (workflow_id,),
+                ).fetchall()
+            )
+        assert len(original_child_outputs) == receipt_count
+        try:
+            for child_workflow_id, replacement in (
+                (next(iter(original_child_outputs)), None),
+                (next(iter(original_child_outputs)), json.dumps("tampered-native-result")),
+            ):
+                with sqlite3.connect(dbos_database) as connection:
+                    connection.execute(
+                        "UPDATE workflow_output SET output = ? WHERE workflow_uuid = ?",
+                        (replacement, child_workflow_id),
+                    )
+                unavailable = RecoveryAnalyzer(state_root, (str(tmp_path),)).analyze(
+                    run_id,
+                    expected_workflow_id=workflow_id,
+                    expected_request_digest=reservation.request_digest,
+                )
+                unavailable_dbos = [
+                    item
+                    for item in unavailable.evidence
+                    if item.evidence_type == "d6-child-dbos-workflow"
+                ]
+                independently_verified_receipts = [
+                    item
+                    for item in unavailable.evidence
+                    if item.evidence_type == "d6-child-ledger-receipt"
+                ]
+                assert len(unavailable_dbos) == receipt_count
+                assert all(item.status != "verified" for item in unavailable_dbos)
+                assert any(item.status == "unavailable" for item in unavailable_dbos)
+                assert len(independently_verified_receipts) == receipt_count
+                assert all(item.status == "verified" for item in independently_verified_receipts)
+                with sqlite3.connect(dbos_database) as connection:
+                    connection.execute(
+                        "UPDATE workflow_output SET output = ? WHERE workflow_uuid = ?",
+                        (original_child_outputs[child_workflow_id], child_workflow_id),
+                    )
+        finally:
+            with sqlite3.connect(dbos_database) as connection:
+                for child_workflow_id, output in original_child_outputs.items():
+                    connection.execute(
+                        "UPDATE workflow_output SET output = ? WHERE workflow_uuid = ?",
+                        (output, child_workflow_id),
+                    )
         with sqlite3.connect(state_root / "requests.sqlite") as connection:
             initial_request_state = connection.execute(
                 "SELECT state FROM workflow_requests WHERE run_id = ?", (run_id,)

@@ -18,7 +18,9 @@ from .d6_reservation import (
 )
 from .d6_tree_projection import (
     D6RootWorkerObservationV1,
+    D6TreeProjectionError,
     project_d6_tree_status,
+    read_verified_d6_child_native_result_digests,
 )
 from .execution_checkpoints import (
     ExecutionCheckpointBindingMismatch,
@@ -147,6 +149,7 @@ class _RunReadContext:
     checkpoint_count: int | None = None
     d6_children_by_invocation: dict[str, Any] = field(default_factory=dict)
     d6_receipts_by_invocation: dict[str, Any] = field(default_factory=dict)
+    d6_native_result_digests_by_workflow: dict[str, str] = field(default_factory=dict)
     d6_projection_status: str | None = None
 
 
@@ -813,6 +816,16 @@ class RecoveryAnalyzer:
             context.d6_receipts_by_invocation = {
                 item.invocation_sha256: item for item in tree.receipts
             }
+            try:
+                context.d6_native_result_digests_by_workflow = (
+                    read_verified_d6_child_native_result_digests(
+                        reserved.snapshot,
+                        ledger,
+                        context.run_directory / "dbos.sqlite",
+                    )
+                )
+            except D6TreeProjectionError:
+                context.d6_native_result_digests_by_workflow = {}
             evidence.append(
                 _finding(
                     "d6_tree_projection",
@@ -1272,42 +1285,59 @@ def _verify_evidence_reference(
             if type(child_invocation) is not str
             else context.d6_children_by_invocation.get(child_invocation)
         )
-        receipt = (
-            None
-            if type(child_invocation) is not str
-            else context.d6_receipts_by_invocation.get(child_invocation)
-        )
-        if child is None or receipt is None:
+        if child is None:
             return _finding(
                 evidence_type,
                 "missing",
-                "d6_child_dbos_receipt_missing",
+                "d6_child_dbos_binding_missing",
                 execution_id=execution_id,
                 invocation_id=invocation_id,
                 node_pointer=node_pointer,
                 digest_sha256=digest,
             )
         binding = child.binding
-        matches = (
+        identity_matches = (
             identity.get("invocation_sha256") == binding.invocation_sha256
             and identity.get("binding_sha256") == binding.binding_sha256
             and identity.get("workflow_id") == binding.child_workflow_id
             and identity.get("parent_workflow_id") == binding.parent_workflow_id
             and identity.get("status") == "SUCCESS"
-            and identity.get("result_sha256") == receipt.result_sha256
             and binding.parent_execution_id == execution_id
             and binding.node_pointer == node_pointer
             and binding.iteration_vector == checkpoint.invocation.iteration_vector
-            and digest == receipt.result_sha256
-            and context.d6_projection_status is not None
-            and context.d6_projection_status != "needs_reconciliation"
+        )
+        if not identity_matches:
+            return _finding(
+                evidence_type,
+                "mismatch",
+                "d6_child_workflow_identity_mismatch",
+                execution_id=execution_id,
+                invocation_id=invocation_id,
+                node_pointer=node_pointer,
+                digest_sha256=digest,
+            )
+        native_result_digest = context.d6_native_result_digests_by_workflow.get(
+            binding.child_workflow_id
+        )
+        if native_result_digest is None:
+            return _finding(
+                evidence_type,
+                "unavailable",
+                "d6_child_native_result_unavailable",
+                execution_id=execution_id,
+                invocation_id=invocation_id,
+                node_pointer=node_pointer,
+                digest_sha256=digest,
+            )
+        matches = (
+            identity.get("result_sha256") == native_result_digest and digest == native_result_digest
         )
         return _finding(
             evidence_type,
             "verified" if matches else "mismatch",
-            "d6_child_workflow_and_receipt_match"
+            "d6_child_workflow_native_result_digest_match"
             if matches
-            else "d6_child_workflow_identity_or_digest_mismatch",
+            else "d6_child_workflow_native_result_digest_mismatch",
             execution_id=execution_id,
             invocation_id=invocation_id,
             node_pointer=node_pointer,
