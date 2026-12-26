@@ -8,7 +8,7 @@ from typing import Any, Literal, cast, overload
 from uuid import uuid4
 
 import yaml
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QBrush,
@@ -26,6 +26,8 @@ from PySide6.QtGui import (
     QShortcut,
     QTextCharFormat,
     QTextCursor,
+    QTransform,
+    QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -276,6 +278,7 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
             maximum_zoom=3.0,
             auto_fit_on_resize=auto_fit_on_resize,
         )
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self._owner: WorkflowDefinitionGraphWidget | None = None
         self._range_selection_start: QPoint | None = None
@@ -293,6 +296,70 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         self._port_edit_before: _LayoutPreviewMetadataState | None = None
         self._port_edit_active = False
         self._active_context_menu: QMenu | None = None
+        self._pending_layout_view_state: tuple[QTransform, QPointF, bool, bool, bool] | None = None
+        self._layout_view_restore_timer = QTimer(self)
+        self._layout_view_restore_timer.setSingleShot(True)
+        self._layout_view_restore_timer.timeout.connect(self._restore_layout_view_state)
+
+    def preserve_view_until_layout_settles(
+        self, *, reset_state: bool = False, center_on_restore: bool = False
+    ) -> None:
+        if reset_state:
+            self._cancel_pending_layout_view_restore()
+        if reset_state or self._pending_layout_view_state is None:
+            self._pending_layout_view_state = (
+                QTransform(self.transform()),
+                self.mapToScene(self.viewport().rect().center()),
+                self._user_adjusted_view,
+                self._auto_fit_on_resize,
+                center_on_restore,
+            )
+            self._auto_fit_on_resize = False
+        self._layout_view_restore_timer.start(10)
+
+    def _restore_layout_view_state(self) -> None:
+        state = self._pending_layout_view_state
+        self._pending_layout_view_state = None
+        if state is None:
+            return
+        transform, scene_center, user_adjusted, auto_fit_on_resize, center_on_restore = state
+        if self.transform() != transform:
+            self.setTransform(transform)
+        self._user_adjusted_view = user_adjusted
+        self._auto_fit_on_resize = auto_fit_on_resize
+        if center_on_restore:
+            self.centerOn(scene_center)
+        else:
+            viewport_center = self.viewport().rect().center()
+            mapped_center = self.mapFromScene(scene_center)
+            self.horizontalScrollBar().setValue(
+                self.horizontalScrollBar().value() + mapped_center.x() - viewport_center.x()
+            )
+            self.verticalScrollBar().setValue(
+                self.verticalScrollBar().value() + mapped_center.y() - viewport_center.y()
+            )
+        self.sync_zoom_state()
+        self.viewport().update()
+
+    def _cancel_pending_layout_view_restore(self) -> None:
+        state = self._pending_layout_view_state
+        if state is None:
+            return
+        self._pending_layout_view_state = None
+        self._layout_view_restore_timer.stop()
+        self._auto_fit_on_resize = state[3]
+
+    def zoom_to(self, zoom_level: float, anchor_position: QPoint | None = None) -> None:
+        self._cancel_pending_layout_view_restore()
+        super().zoom_to(zoom_level, anchor_position)
+
+    def fit_all(self) -> None:
+        self._cancel_pending_layout_view_restore()
+        super().fit_all()
+
+    def fit_selection(self) -> bool:
+        self._cancel_pending_layout_view_restore()
+        return super().fit_selection()
 
     def cancel_node_move_gesture(self) -> None:
         owner = self._owner
@@ -327,6 +394,7 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         return self._port_edit_handle is not None
 
     def fit_graph(self) -> None:
+        self._cancel_pending_layout_view_restore()
         scene = self.scene()
         if scene is None:
             return
@@ -345,6 +413,10 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
         )
         self.centerOn(rect.center().x(), center_y)
 
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        self._cancel_pending_layout_view_restore()
+        super().wheelEvent(event)
+
     def handle_selection_click(self, position: QPoint) -> None:
         owner = self._owner
         if owner is None or owner._node_hit_at(position):
@@ -356,6 +428,7 @@ class _DefinitionGraphView(WorkflowGraphNavigationView):
             owner.clear_edge_selection()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._cancel_pending_layout_view_restore()
         owner = self._owner
         position = event.position().toPoint()
         self._range_selection_start = None
@@ -936,7 +1009,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
             self.graph_view.setMinimumSize(180, 40)
         else:
             self.graph_view.setMinimumSize(300, 240)
-        self.graph_scene.selectionChanged.connect(self._selection_changed)
+        self.graph_scene.selectionChanged.connect(self._scene_selection_changed)
         self.splitter.addWidget(self.graph_view)
 
         properties = QWidget(self.splitter)
@@ -2950,6 +3023,12 @@ class WorkflowDefinitionGraphWidget(QWidget):
         elif self.has_unapplied_property_fragment:
             self.status_label.setText(tr("Apply or discard the property fragment first"))
 
+    def preserve_view_for_layout_change(self) -> None:
+        self.graph_view.preserve_view_until_layout_settles(
+            reset_state=True,
+            center_on_restore=True,
+        )
+
     def clear_unapplied_property_fragment(self, *, preserve_selection: bool = False) -> None:
         if not preserve_selection:
             self._selected_property = None
@@ -3912,6 +3991,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         selected_property_path: tuple[str | int, ...] | None = None,
     ) -> None:
         self.graph_view.cancel_node_move_gesture()
+        self.graph_view._cancel_pending_layout_view_restore()
         self._invalidate_layout_history()
         selected_edge = self._selected_edge
         transform = self.graph_view.transform()
@@ -4635,7 +4715,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
         if not visible:
             label = self.graph_scene.addText(tr("This scope has no recognized tasks"))
             self._scene_text_items.append(label)
-        scene_rect = self.graph_scene.itemsBoundingRect().adjusted(-25.0, -25.0, 25.0, 25.0)
+        scene_rect = self.graph_scene.itemsBoundingRect().adjusted(-40.0, -40.0, 40.0, 40.0)
         if preserve_view and not prior_scene_rect.isNull():
             scene_rect = prior_scene_rect.united(scene_rect)
         self.graph_scene.setSceneRect(scene_rect)
@@ -5021,6 +5101,11 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self.graph_scene.setSceneRect(self.graph_scene.sceneRect().united(bounds))
         self.graph_view.centerOn(view_center)
         self.graph_view.viewport().update()
+
+    def _scene_selection_changed(self) -> None:
+        if not self._restoring_selection:
+            self.graph_view.preserve_view_until_layout_settles()
+        self._selection_changed()
 
     def _selection_changed(self) -> None:
         if self._restoring_selection:

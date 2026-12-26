@@ -127,7 +127,7 @@ def _apply_graph_property(
     QApplication.processEvents()
 
 
-def _set_user_adjusted_graph_view(widget: WorkflowDefinitionGraphWidget) -> tuple[object, int, int]:
+def _set_user_adjusted_graph_view(widget: WorkflowDefinitionGraphWidget) -> tuple[object, QPointF]:
     view = widget.graph_view
     view.reset_transform_to(1.37, user_adjusted=True)
     QApplication.processEvents()
@@ -135,19 +135,20 @@ def _set_user_adjusted_graph_view(widget: WorkflowDefinitionGraphWidget) -> tupl
     vertical = view.verticalScrollBar()
     horizontal.setValue((horizontal.minimum() + horizontal.maximum()) // 2)
     vertical.setValue((vertical.minimum() + vertical.maximum()) // 2)
-    return view.transform(), horizontal.value(), vertical.value()
+    return view.transform(), view.mapToScene(view.viewport().rect().center())
 
 
 def _assert_graph_view_preserved(
     widget: WorkflowDefinitionGraphWidget,
-    state: tuple[object, int, int],
+    state: tuple[object, QPointF],
     *,
     user_adjusted: bool = True,
 ) -> None:
-    transform, horizontal, vertical = state
+    transform, scene_center = state
     assert widget.graph_view.transform() == transform
-    assert widget.graph_view.horizontalScrollBar().value() == horizontal
-    assert widget.graph_view.verticalScrollBar().value() == vertical
+    current_center = widget.graph_view.mapToScene(widget.graph_view.viewport().rect().center())
+    assert abs(current_center.x() - scene_center.x()) < 0.5
+    assert abs(current_center.y() - scene_center.y()) < 0.5
     assert widget.graph_view._user_adjusted_view is user_adjusted
 
 

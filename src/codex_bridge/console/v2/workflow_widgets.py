@@ -405,6 +405,7 @@ class WorkflowWorkspacePage(QWidget):
         self._history_rows: dict[str, dict[str, object]] = {}
         self._history_has_snapshot = False
         self._graph_tab_active = True
+        self._history_panel_expanded = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(8)
@@ -425,6 +426,14 @@ class WorkflowWorkspacePage(QWidget):
         self.definitions_placeholder_label.setObjectName("v2WorkflowDefinitionsPlaceholder")
         self.definitions_placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.definitions_placeholder_label.setWordWrap(True)
+        self.history_panel_toggle_button = QPushButton(
+            tr("Show run history"), self.definitions_page
+        )
+        self.history_panel_toggle_button.setObjectName("v2WorkflowHistoryPanelToggle")
+        self.history_panel_toggle_button.setCheckable(True)
+        self.history_panel_toggle_button.setAccessibleName(tr("Show run history"))
+        self.history_panel_toggle_button.toggled.connect(self.set_history_panel_expanded)
+        definitions_layout.addWidget(self.history_panel_toggle_button)
         self.definitions_splitter = QSplitter(Qt.Orientation.Vertical, self.definitions_page)
         self.definitions_splitter.setObjectName("v2WorkflowDefinitionsAndHistory")
         self.definitions_splitter.addWidget(self.definitions_placeholder_label)
@@ -463,6 +472,7 @@ class WorkflowWorkspacePage(QWidget):
         history_layout.addWidget(self.workflow_list, 1)
         self.definitions_splitter.addWidget(self.history_panel)
         self.definitions_splitter.setSizes([600, 220])
+        self.history_panel.hide()
         definitions_layout.addWidget(self.definitions_splitter, 1)
         self.subpage_stack.addWidget(self.definitions_page)
 
@@ -612,6 +622,23 @@ class WorkflowWorkspacePage(QWidget):
         replaced_widget = self.definitions_splitter.replaceWidget(0, editor)
         if replaced_widget is not None:
             replaced_widget.deleteLater()
+
+    def set_history_panel_expanded(self, expanded: bool) -> None:
+        if expanded == self._history_panel_expanded:
+            return
+        self._preserve_definition_graph_view()
+        self._history_panel_expanded = expanded
+        self.history_panel.setVisible(expanded)
+        label = tr("Hide run history") if expanded else tr("Show run history")
+        self.history_panel_toggle_button.setText(label)
+        self.history_panel_toggle_button.setAccessibleName(label)
+
+    def _preserve_definition_graph_view(self) -> None:
+        editor = getattr(self, "_definitions_editor", None)
+        graph_widget = getattr(editor, "graph_widget", None)
+        preserve_view = getattr(graph_widget, "preserve_view_for_layout_change", None)
+        if callable(preserve_view):
+            preserve_view()
 
     def set_list_status(
         self,
