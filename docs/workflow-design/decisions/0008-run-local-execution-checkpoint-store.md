@@ -1,7 +1,7 @@
 # ADR 0008: run-local execution checkpoint store
 
-- **Status:** R1-A/B/C1実装済み、R1-C2承認済みD6接続（C2: TaskHub #904 comment 2296）
-- **対象:** R1-A checkpoint data contract and SQLite store; R1-B/C1/C2 runtime integration
+- **Status:** R1-A/B/C1/C2実装済み、R1-C3統合検証済み（2026-12-26）
+- **対象:** R1-A checkpoint data contract and SQLite store; R1-B/C1/C2 runtime integration; R1-C3 verification
 - **関連:** [R1設計決定](../../workflow-design/README.md)、[ADR 0003: run-local変数DB](0003-run-local-variable-store-and-manifest-v2.md)、[ADR 0004: SQLite DDL](0004-sqlite-ddl-and-schema-migration.md)
 
 このADRはR1-Aの永続データ契約を記録します。R1-Aは新しいrun-local execution_checkpoints.sqlite とその専用store APIだけを実装します。Workflow runtime、worker、DBOS、既存DB/API/MCP/GUIには接続しません。既存DBや旧Runは変更しません。
@@ -111,4 +111,16 @@ R1-C2 connects the existing run-local store to new format-3 D6 root and child ex
 - A parent child-call POST may include only evidence added after the existing prepare, materialize, DBOS child start/result/status checks, verified child output envelope, child-ledger receipt, and current child-output readback all succeed. The parent interpreter remains responsible for completing output/export/control and emitting POST. The child independently records its own nodes.
 - D6 pure, Agent, and Git handlers keep their existing execution path. No successful external side effect is inferred from an ordinary POST. PED initialization, serialization, append, evidence, conflict, or capacity failures are value-free diagnostics only; they do not change workflow results, DBOS steps, child ledgers, dispatch counts, or terminal state. A missing PRE never produces POST.
 
-R1-C2 does not change D6 observation journals, DBOS steps/schema, root/child manifest or child-ledger schema, contracts, or API/MCP/GUI/legacy paths. It does not backfill old runs or perform restore execution. DBOS replay/child-start fault reconciliation and historical D6 file-digest comparisons remain R1-C3 work.
+R1-C2 does not change D6 observation journals, DBOS steps/schema, root/child manifest or child-ledger schema, contracts, or API/MCP/GUI/legacy paths. It does not backfill old runs or perform restore execution. DBOS replay/child-start fault reconciliation and historical D6 file-digest comparisons were verified in R1-C3.
+
+## R1-C3: 統合検証結果と制限
+
+- D5 の nested `for`/`while`、standard `for`、switch と loop-control の既存回帰で、実際の PRE/POST payload、時系列、scope、iteration vector、ordinal、branch/termination を確認した。checkpoint fault injection でも workflow terminal result と control flow は維持された。
+- D6 の隔離実行で root、child、grandchild の独立 PED binding と normalized-input digest、各 execution identity、PRE/POST 値と順序を確認した。verified child receipt の `result_sha256` と DBOS native result digest、child workflow ID、parent binding の照合も確認した。
+- D6 root crash 後の recovery で既存 DBOS child workflow ID と child ledger identity が維持され、同じ child result の再利用後に root が terminal success へ進むことを確認した。追加実行で child ledger unique key の重複は発生しなかった。
+- Root/child PED の initialization、PRE、POST、evidence failure を注入し、通常の実行結果・terminal 状態を変えないことを確認した。旧 run および既存 child directory へ PED を遡及作成しない既存回帰も通過した。
+- C1/C2 の production integration test を `915ae5e1f9d343c860d260726965f2bf38c1b9bb`、C1 merge `d5057abd047f1ed919f863f50c5386a721a5d7ba`、C2 merge `0ae4f17a86ef4e1d77c93312863c48f81fb36d6a` で各々隔離実行した。各 commit で projection 後の file-digest assertion が失敗した。差分は SQLite `-wal/-shm` sidecar の接続寿命による出現または消失で、projection response と terminal assertions はその前に通過していた。
+- C3 では比較対象を永続非 SQLite file の byte digest、SQLite main file の byte digest、および query-only transaction から作った SQLite backup の schema・各 table row count・内容 digest に限定した。対応 main database を持つ SQLite `-wal/-shm/-journal` のみ除外する。main-file digest が変化しても SQL snapshot が一致する場合は不変として扱い、PED の `node_invocations`、`checkpoints`、`evidence_refs`、`payloads` の row count と digest は独立して照合する。修正後の production integration test は3回連続で成功した。
+- 検証コマンドは `uv run pytest -q tests/test_workflow_execution_checkpoints.py tests/test_workflow_d1_i7c2_execution_checkpoints.py`（41 passed）、`uv run pytest -q tests/test_workflow_d6_i3a_native_child_execution.py`（31 passed）、`uv run pytest -q tests/test_workflow_d6_i5c1_reservation_storage.py`（14 passed）、および `test_saved_d6_api_runs_native_worker_and_projects_terminal_result`（3回、各1 passed）。
+
+これらは隔離fixtureとfake providerによるローカル検証である。実外部 Agent/Git 副作用、稼働 Bridge の再起動、R1-D restore eligibility、R2/UI/API の実機受入は対象外で、実行していない。DBOS、child ledger、manifest、正本 DB の schema/identity/step を変更していない。

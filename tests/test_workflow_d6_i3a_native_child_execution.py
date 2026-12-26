@@ -1407,12 +1407,31 @@ def test_d6_ped_records_root_child_and_verified_parent_receipts(tmp_path: Path) 
         root,
         _d6_execution_checkpoint_binding(manifest),
     )
-    assert root_store.read_binding().execution_id == run_id
+    root_binding = root_store.read_binding()
+    assert root_binding.run_id == run_id
+    assert root_binding.workflow_id == manifest.workflow_id
+    assert root_binding.execution_id == run_id
+    assert root_binding.definition_id == manifest.definition_id
+    assert root_binding.definition_revision == manifest.definition_revision
+    assert root_binding.normalized_input_sha256 == manifest.normalized_input_sha256
     root_records = root_store.list_checkpoints(limit=1000)
+    loop_pre = next(
+        record
+        for record in root_records
+        if record.kind == "PRE" and record.invocation.node_pointer == "/do/0/items_loop"
+    )
     root_posts = [record for record in root_records if record.kind == "POST"]
     loop_post = next(
         record for record in root_posts if record.invocation.node_pointer == "/do/0/items_loop"
     )
+    assert root_records.index(loop_pre) < root_records.index(loop_post)
+    assert loop_pre.invocation.iteration_vector == loop_post.invocation.iteration_vector == ()
+    assert loop_pre.invocation.scope == loop_post.invocation.scope
+    assert loop_pre.invocation.ordinal == loop_post.invocation.ordinal
+    assert loop_pre.invocation.ordinal > 0
+    assert loop_pre.effective_input is not None
+    assert loop_pre.effective_input.value == {"items": ["alpha"]}
+    assert loop_post.effective_output is not None
     assert loop_post.control.state["loop_owner"]["iteration_result_count"] == 1
     exit_post = next(
         record for record in root_posts if record.invocation.node_pointer == "/do/1/summarize"
@@ -1451,7 +1470,15 @@ def test_d6_ped_records_root_child_and_verified_parent_receipts(tmp_path: Path) 
         assert child_binding.execution_id == binding.child_execution_id
         assert child_binding.workflow_id == binding.child_workflow_id
         assert child_binding.definition_id == binding.child_definition_id
+        assert child_binding.definition_revision == binding.child_definition_revision
+        assert child_binding.normalized_input_sha256 == binding.normalized_input_sha256
         records = child_store.list_checkpoints(limit=1000)
+        assert records
+        assert any(record.kind == "PRE" for record in records)
+        assert any(record.kind == "POST" for record in records)
+        assert all(
+            record.invocation.execution_id == binding.child_execution_id for record in records
+        )
         posts = [record for record in records if record.kind == "POST"]
         grandchild_post = next(
             (
@@ -1462,6 +1489,22 @@ def test_d6_ped_records_root_child_and_verified_parent_receipts(tmp_path: Path) 
             None,
         )
         if grandchild_post is not None:
+            grandchild_pre = next(
+                record
+                for record in records
+                if record.kind == "PRE"
+                and record.invocation.node_pointer == "/do/0/invoke_grandchild"
+            )
+            assert records.index(grandchild_pre) < records.index(grandchild_post)
+            assert grandchild_pre.invocation.iteration_vector == ()
+            assert grandchild_pre.invocation.scope == grandchild_post.invocation.scope
+            assert grandchild_pre.invocation.ordinal == grandchild_post.invocation.ordinal
+            assert grandchild_pre.invocation.ordinal > 0
+            assert grandchild_pre.effective_input is not None
+            assert grandchild_pre.effective_input.value == {
+                "item": "alpha",
+                "optional": "default",
+            }
             assert grandchild_post.effective_output is not None
             assert grandchild_post.effective_output.value["checkpoint_mark"] == "transformed"
             assert grandchild_post.variables.value["context"]["last_child_mark"] == "transformed"
@@ -1476,6 +1519,29 @@ def test_d6_ped_records_root_child_and_verified_parent_receipts(tmp_path: Path) 
                 )
             )
             child_execution_ids.add(grandchild_post.invocation.execution_id)
+        else:
+            grandchild_result_pre = next(
+                record
+                for record in records
+                if record.kind == "PRE" and record.invocation.node_pointer == "/do/0/result"
+            )
+            grandchild_result_post = next(
+                record
+                for record in records
+                if record.kind == "POST" and record.invocation.node_pointer == "/do/0/result"
+            )
+            assert records.index(grandchild_result_pre) < records.index(grandchild_result_post)
+            assert grandchild_result_pre.effective_input is not None
+            assert grandchild_result_pre.effective_input.value == {
+                "item": "alpha",
+                "optional": "default",
+            }
+            assert grandchild_result_post.effective_output is not None
+            assert grandchild_result_post.effective_output.value == {
+                "accepted": True,
+                "item": "alpha",
+                "optional": "default",
+            }
     assert len(child_call_records) == 2
     assert len(set(child_call_records)) == 1
     assert len(child_execution_ids) == 2
@@ -2941,6 +3007,12 @@ def test_d6_pure_operation_failure_has_safe_reason_and_unknown_stays_uncertain(
 def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_finishes(
     tmp_path: Path,
 ) -> None:
+    from codex_bridge.workflows.execution_checkpoints import ExecutionCheckpointStore
+    from codex_bridge.workflows.strict_executor import (
+        _d6_execution_checkpoint_binding,
+        _initialize_d6_execution_checkpoint_store,
+    )
+
     run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
         tmp_path / "d5-run",
         with_variables=True,
@@ -2949,6 +3021,21 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
         root_input_override={"items": ["NG", "OK"]},
     )
     root = Path(root_text)
+    bootstrap = json.loads(Path(bootstrap_text).read_text(encoding="utf-8"))
+    snapshot = D6PinnedRevisionSnapshot.reopen_from_binding(
+        root,
+        bootstrap["manifest_json"],
+        bootstrap["anchor_json"],
+    )
+    manifest = snapshot.context.manifest
+    assert _initialize_d6_execution_checkpoint_store(root, manifest)
+    root_checkpoint_binding = _d6_execution_checkpoint_binding(manifest)
+    assert root_checkpoint_binding.run_id == run_id
+    assert root_checkpoint_binding.workflow_id == root_workflow_id
+    assert root_checkpoint_binding.execution_id == run_id
+    assert root_checkpoint_binding.definition_id == manifest.definition_id
+    assert root_checkpoint_binding.definition_revision == manifest.definition_revision
+    assert root_checkpoint_binding.normalized_input_sha256 == manifest.normalized_input_sha256
     marker = root / "crash-after-second-receipt.txt"
 
     interrupted = _run_worker(
@@ -2976,6 +3063,34 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
         )
         == "PENDING"
     )
+    root_store = ExecutionCheckpointStore.open_read_only(root, root_checkpoint_binding)
+    root_checkpoints_before = root_store.list_checkpoints(limit=1000)
+    root_checkpoint_rows_before = {
+        (record.invocation.invocation_id, record.kind): (
+            record.checkpoint_sha256,
+            record.evidence_refs,
+        )
+        for record in root_checkpoints_before
+    }
+    bindings_before = _read_child_bindings(root / "child-invocations.sqlite")
+    child_identity_before = {
+        (
+            binding["parent_execution_id"],
+            binding["node_pointer"],
+            tuple(binding["iteration_vector"]),
+        ): (
+            binding["invocation_sha256"],
+            binding["child_execution_id"],
+            binding["child_workflow_id"],
+        )
+        for binding in bindings_before
+    }
+    assert len(child_identity_before) == len(bindings_before)
+    interrupted_child_ids = {
+        workflow_id
+        for workflow_id, _status, _parent in interrupted_rows
+        if workflow_id != root_workflow_id
+    }
     attempts_before, events_before = _read_d6_node_observation_rows(root)
     root_attempts_before = [row for row in attempts_before if row[1] == run_id]
     assert len(root_attempts_before) == 1
@@ -3013,7 +3128,10 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
     }
     rows = _read_dbos_rows(root / "dbos.sqlite")
     assert len(rows) == 5
+    assert len({workflow_id for workflow_id, _status, _parent in rows}) == len(rows)
     assert all(status == "SUCCESS" for _workflow_id, status, _parent in rows)
+    dbos_by_id = {workflow_id: (status, parent) for workflow_id, status, parent in rows}
+    assert interrupted_child_ids <= dbos_by_id.keys()
     bindings = _read_child_bindings(root / "child-invocations.sqlite")
     root_calls = [item for item in bindings if item["parent_execution_id"] == run_id]
     grandchild_calls = [item for item in bindings if item not in root_calls]
@@ -3025,6 +3143,62 @@ def test_d5_loop_child_graph_recovers_after_child_receipt_before_parent_loop_fin
     assert {item["parent_execution_id"] for item in grandchild_calls} == {
         item["child_execution_id"] for item in root_calls
     }
+    child_identity_after = {
+        (
+            binding["parent_execution_id"],
+            binding["node_pointer"],
+            tuple(binding["iteration_vector"]),
+        ): (
+            binding["invocation_sha256"],
+            binding["child_execution_id"],
+            binding["child_workflow_id"],
+        )
+        for binding in bindings
+    }
+    assert len(child_identity_after) == len(bindings)
+    assert all(child_identity_after[key] == value for key, value in child_identity_before.items())
+    child_ledger = ChildInvocationLedgerV2(root, snapshot.context)
+    for raw_binding in bindings:
+        binding = child_ledger.read_child_record(raw_binding["invocation_sha256"]).binding
+        child_directory = root / "children" / binding.child_execution_id
+        child_checkpoint_binding = _d6_execution_checkpoint_binding(manifest, binding)
+        child_store = ExecutionCheckpointStore.open_read_only(
+            child_directory,
+            child_checkpoint_binding,
+        )
+        persisted_binding = child_store.read_binding()
+        assert persisted_binding.run_id == run_id
+        assert persisted_binding.execution_id == binding.child_execution_id
+        assert persisted_binding.workflow_id == binding.child_workflow_id
+        assert persisted_binding.definition_id == binding.child_definition_id
+        assert persisted_binding.definition_revision == binding.child_definition_revision
+        assert persisted_binding.normalized_input_sha256 == binding.normalized_input_sha256
+        assert dbos_by_id[binding.child_workflow_id] == (
+            "SUCCESS",
+            binding.parent_workflow_id,
+        )
+        child_records = child_store.list_checkpoints(limit=1000)
+        assert child_records
+        assert all(
+            record.invocation.execution_id == binding.child_execution_id for record in child_records
+        )
+
+    root_checkpoints_after = ExecutionCheckpointStore.open_read_only(
+        root,
+        root_checkpoint_binding,
+    ).list_checkpoints(limit=1000)
+    root_checkpoint_rows_after = {
+        (record.invocation.invocation_id, record.kind): (
+            record.checkpoint_sha256,
+            record.evidence_refs,
+        )
+        for record in root_checkpoints_after
+    }
+    assert len(root_checkpoint_rows_after) == len(root_checkpoints_after)
+    assert all(
+        root_checkpoint_rows_after[identity] == value
+        for identity, value in root_checkpoint_rows_before.items()
+    )
     attempts_after, events_after = _read_d6_node_observation_rows(root)
     root_attempts_after = [row for row in attempts_after if row[1] == run_id]
     assert len(root_attempts_after) == 2

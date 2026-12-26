@@ -54,6 +54,115 @@ _I6_RECIPE = (
 )
 
 
+def _sqlite_logical_snapshot(path: Path) -> tuple[str, dict[str, tuple[int, str]]]:
+    source_uri = f"{path.resolve().as_uri()}?mode=ro"
+    source = sqlite3.connect(source_uri, uri=True)
+    snapshot = sqlite3.connect(":memory:")
+    try:
+        source.execute("PRAGMA query_only = ON")
+        source.execute("BEGIN")
+        source.backup(snapshot)
+        schema = snapshot.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name, tbl_name"
+        ).fetchall()
+        table_snapshots: dict[str, tuple[int, str]] = {}
+        for (table_name,) in snapshot.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+        ):
+            quoted_name = '"' + table_name.replace('"', '""') + '"'
+            rows = snapshot.execute(f"SELECT * FROM {quoted_name}").fetchall()
+            encoded_rows = []
+            for row in rows:
+                encoded_row = []
+                for value in row:
+                    if isinstance(value, bytes):
+                        encoded_row.append(
+                            {
+                                "type": "blob",
+                                "length": len(value),
+                                "sha256": hashlib.sha256(value).hexdigest(),
+                            }
+                        )
+                    else:
+                        encoded_row.append({"type": type(value).__name__, "value": value})
+                encoded_rows.append(
+                    json.dumps(
+                        encoded_row,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    )
+                )
+            encoded_rows.sort()
+            rows_digest = hashlib.sha256("\n".join(encoded_rows).encode("utf-8")).hexdigest()
+            table_snapshots[table_name] = (len(rows), rows_digest)
+        logical_snapshot = {
+            "schema": schema,
+            "tables": [
+                (name, row_count, rows_digest)
+                for name, (row_count, rows_digest) in sorted(table_snapshots.items())
+            ],
+        }
+        logical_digest = hashlib.sha256(
+            json.dumps(
+                logical_snapshot,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        return logical_digest, table_snapshots
+    finally:
+        snapshot.close()
+        source.close()
+
+
+def _is_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-shm", "-journal"):
+        if not path.name.endswith(suffix):
+            continue
+        database_path = Path(str(path)[: -len(suffix)])
+        if not database_path.is_file():
+            return False
+        with database_path.open("rb") as database_file:
+            return database_file.read(16) == b"SQLite format 3\x00"
+    return False
+
+
+def _projection_state_snapshot(
+    state_root: Path,
+) -> tuple[dict[str, str], dict[str, tuple[str, str, dict[str, tuple[int, str]]]]]:
+    file_digests: dict[str, str] = {}
+    sqlite_digests: dict[str, tuple[str, str, dict[str, tuple[int, str]]]] = {}
+    for path in sorted(state_root.rglob("*")):
+        if not path.is_file() or _is_sqlite_sidecar(path):
+            continue
+        relative_path = path.relative_to(state_root).as_posix()
+        with path.open("rb") as file_handle:
+            header = file_handle.read(16)
+        raw_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if header == b"SQLite format 3\x00":
+            logical_digest, table_snapshots = _sqlite_logical_snapshot(path)
+            sqlite_digests[relative_path] = (raw_digest, logical_digest, table_snapshots)
+        else:
+            file_digests[relative_path] = raw_digest
+    return file_digests, sqlite_digests
+
+
+def _ped_checkpoint_snapshots(
+    state_root: Path,
+) -> dict[str, dict[str, tuple[int, str]]]:
+    snapshots: dict[str, dict[str, tuple[int, str]]] = {}
+    for path in sorted(state_root.rglob("execution_checkpoints.sqlite")):
+        logical_digest, table_snapshots = _sqlite_logical_snapshot(path)
+        assert logical_digest
+        snapshots[path.relative_to(state_root).as_posix()] = {
+            table_name: table_snapshots[table_name]
+            for table_name in ("node_invocations", "checkpoints", "evidence_refs", "payloads")
+        }
+    return snapshots
+
+
 def _i6_recipe_source(variant: str, filename: str, *, child_id: str | None = None) -> str:
     source = (_I6_RECIPE / variant / filename).read_text(encoding="utf-8")
     if child_id is not None:
@@ -560,16 +669,32 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             ).fetchone()[0]
         assert initial_request_state == "succeeded"
 
-        def projection_file_digests() -> dict[str, str]:
-            paths = [path for path in state_root.rglob("*") if path.is_file()]
-            return {
-                path.relative_to(state_root).as_posix(): hashlib.sha256(
-                    path.read_bytes()
-                ).hexdigest()
-                for path in paths
-            }
+        files_before_projection = _projection_state_snapshot(state_root)
+        ped_before_projection = _ped_checkpoint_snapshots(state_root)
 
-        files_before_projection = projection_file_digests()
+        def assert_projection_state_unchanged(
+            after: tuple[
+                dict[str, str],
+                dict[str, tuple[str, str, dict[str, tuple[int, str]]]],
+            ],
+        ) -> None:
+            before_files, before_sqlite = files_before_projection
+            after_files, after_sqlite = after
+            assert after_files == before_files
+            assert after_sqlite.keys() == before_sqlite.keys()
+            for relative_path, (
+                before_bytes,
+                before_logical,
+                before_tables,
+            ) in before_sqlite.items():
+                after_bytes, after_logical, after_tables = after_sqlite[relative_path]
+                # A WAL checkpoint may rewrite the main file while preserving all SQL contents.
+                if before_bytes != after_bytes:
+                    assert before_logical == after_logical, relative_path
+                assert after_logical == before_logical, relative_path
+                assert after_tables == before_tables, relative_path
+            assert _ped_checkpoint_snapshots(state_root) == ped_before_projection
+
         original_reader = observation_reader_module.read_d6_node_observation_journal_v1
         reader_calls = 0
 
@@ -593,12 +718,12 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 headers=_authorized(),
             )
             record_http_sample("tasks_v1", sample_started, tasks_response)
-            files_after_first_tasks = projection_file_digests()
+            files_after_first_tasks = _projection_state_snapshot(state_root)
             repeated_tasks_response = await task_client.get(
                 f"{_WORKFLOWS}/{workflow_id}/tasks",
                 headers=_authorized(),
             )
-            files_after_second_tasks = projection_file_digests()
+            files_after_second_tasks = _projection_state_snapshot(state_root)
             events_response = await task_client.get(
                 f"{_WORKFLOWS}/{workflow_id}/task-events?after_id=9&limit=7",
                 headers=_authorized(),
@@ -630,7 +755,7 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 headers=_authorized(),
             )
             record_http_sample("events_v2_next_page", sample_started, events_v2_next_response)
-            files_after_events = projection_file_digests()
+            files_after_events = _projection_state_snapshot(state_root)
 
         assert tasks_response.status_code == 200, tasks_response.text
         assert repeated_tasks_response.status_code == 200, repeated_tasks_response.text
@@ -640,9 +765,9 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         assert events_v2_next_response.status_code == 200, events_v2_next_response.text
         assert repeated_tasks_v2_response.status_code == 200
         assert reader_calls == 4
-        assert files_after_first_tasks == files_before_projection
-        assert files_after_second_tasks == files_before_projection
-        assert files_after_events == files_before_projection
+        assert_projection_state_unchanged(files_after_first_tasks)
+        assert_projection_state_unchanged(files_after_second_tasks)
+        assert_projection_state_unchanged(files_after_events)
         tasks_v2 = tasks_v2_response.json()
         repeated_tasks_v2 = repeated_tasks_v2_response.json()
         events_v2 = events_v2_response.json()
@@ -788,7 +913,7 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         )
         assert rendered == {"attempts": 3, "occurrences": 22, "events": 7}
         assert reader_calls == 6
-        assert projection_file_digests() == files_before_projection
+        assert_projection_state_unchanged(_projection_state_snapshot(state_root))
         tasks = tasks_response.json()
         assert tasks["schema_version"] == 1
         assert tasks["coverage"] == "partial"
@@ -817,7 +942,7 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
         assert events["next_after_id"] == 9
         assert events["has_more"] is False
         assert events["latest_event_id"] == 0
-        assert projection_file_digests() == files_before_projection
+        assert_projection_state_unchanged(_projection_state_snapshot(state_root))
 
         recovered_handle = await manager.start_worker(
             state_root / run_id,
