@@ -821,20 +821,33 @@ def _make_runtime_handlers(
                 raise D6NativeExecutionError()
             if checkpoint_recorder is not None:
                 try:
-                    output_sha256 = sha256_json(receipt)
+                    persisted_receipt = ledger.read_receipt(binding.invocation_sha256)
+                    verified_output_sha256 = sha256_json(output)
+                    if (
+                        persisted_receipt is None
+                        or persisted_receipt.invocation_sha256 != binding.invocation_sha256
+                        or persisted_receipt.binding_sha256 != binding.binding_sha256
+                        or persisted_receipt.result_json != output_json
+                        or persisted_receipt.result_sha256 != verified_output_sha256
+                    ):
+                        raise D6NativeExecutionError()
                     receipt_identity = {
+                        "table": "child_receipts",
+                        "key": {"invocation_sha256": binding.invocation_sha256},
                         "invocation_sha256": binding.invocation_sha256,
                         "binding_sha256": binding.binding_sha256,
                         "child_execution_id": binding.child_execution_id,
                         "child_workflow_id": binding.child_workflow_id,
-                        "output_sha256": output_sha256,
+                        "result_sha256": persisted_receipt.result_sha256,
                     }
+                    native_result_sha256 = sha256_json(native_result)
                     dbos_identity = {
                         "invocation_sha256": binding.invocation_sha256,
                         "binding_sha256": binding.binding_sha256,
-                        "child_workflow_id": handle.workflow_id,
+                        "workflow_id": handle.workflow_id,
                         "parent_workflow_id": parent_workflow_id,
                         "status": status,
+                        "result_sha256": native_result_sha256,
                     }
                     checkpoint_recorder.add_evidence(
                         node_pointer,
@@ -842,7 +855,7 @@ def _make_runtime_handlers(
                         EvidenceReference(
                             "d6-child-ledger-receipt",
                             receipt_identity,
-                            sha256_json(receipt_identity),
+                            persisted_receipt.result_sha256,
                         ),
                     )
                     checkpoint_recorder.add_evidence(
@@ -851,16 +864,14 @@ def _make_runtime_handlers(
                         EvidenceReference(
                             "d6-child-dbos-workflow",
                             dbos_identity,
-                            sha256_json(
-                                {
-                                    "identity": dbos_identity,
-                                    "result_sha256": sha256_json(native_result),
-                                }
-                            ),
+                            native_result_sha256,
                         ),
                     )
                 except Exception:
-                    checkpoint_recorder.unavailable(node_pointer, iteration_vector)
+                    try:
+                        checkpoint_recorder.unavailable(node_pointer, iteration_vector)
+                    except Exception:
+                        pass
             return parse_strict_json(output_json)
         except D6NativeExecutionError:
             raise

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1479,6 +1479,202 @@ def test_d6_ped_records_root_child_and_verified_parent_receipts(tmp_path: Path) 
     assert len(child_call_records) == 2
     assert len(set(child_call_records)) == 1
     assert len(child_execution_ids) == 2
+
+
+@pytest.mark.parametrize("receipt_state", ["verified", "missing", "mismatched"])
+def test_d6_child_evidence_uses_persisted_receipt_and_native_result_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    receipt_state: str,
+) -> None:
+    from codex_bridge.workflows import d6_native_executor
+    from codex_bridge.workflows.d6_child_ledger_v2 import ChildInvocationLedgerV2
+
+    run_id, root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / receipt_state,
+        with_variables=False,
+    )
+    root = Path(root_text)
+    bootstrap = json.loads(Path(bootstrap_text).read_text(encoding="utf-8"))
+    snapshot, prepared = _prepare_root_child(root_text, bootstrap_text)
+    manifest = snapshot.context.manifest
+    binding = prepared.binding
+    ledger = ChildInvocationLedgerV2(root, snapshot.context)
+    output = {"accepted": True, "item": "alpha", "optional": "default"}
+    output_json = canonical_json(output)
+    prepared.variable_runtime.record_child_output(output)
+    persisted_receipt = ledger.read_receipt(binding.invocation_sha256)
+    assert persisted_receipt is not None
+
+    original_read_receipt = ledger.read_receipt
+    read_count = 0
+
+    def read_receipt_with_evidence_case(invocation_sha256: str) -> Any:
+        nonlocal read_count
+        read_count += 1
+        receipt = original_read_receipt(invocation_sha256)
+        if read_count != 2:
+            return receipt
+        if receipt_state == "missing":
+            return None
+        if receipt_state == "mismatched":
+            assert receipt is not None
+            return replace(receipt, result_sha256="f" * 64)
+        return receipt
+
+    monkeypatch.setattr(ledger, "read_receipt", read_receipt_with_evidence_case)
+
+    native_result = canonical_json(
+        {
+            "version": 1,
+            "workflow_id": binding.child_workflow_id,
+            "parent_workflow_id": root_workflow_id,
+            "invocation_sha256": binding.invocation_sha256,
+            "binding_sha256": binding.binding_sha256,
+            "result_json": output_json,
+            "result_sha256": sha256_json(output),
+        }
+    )
+    handle = SimpleNamespace(
+        workflow_id=binding.child_workflow_id,
+        get_result=lambda: native_result,
+    )
+    monkeypatch.setattr(
+        d6_native_executor,
+        "DBOS",
+        SimpleNamespace(
+            workflow_id=root_workflow_id,
+            start_workflow=lambda *_args: handle,
+        ),
+    )
+    monkeypatch.setattr(
+        d6_native_executor,
+        "SetWorkflowID",
+        lambda _workflow_id: nullcontext(),
+    )
+    monkeypatch.setattr(
+        d6_native_executor,
+        "_dbos_parent_and_status",
+        lambda *_args: (root_workflow_id, "SUCCESS"),
+    )
+
+    prepared_input_json = prepared.durable_input.to_json()
+
+    def prepare_step(_step_name: str) -> Any:
+        def run_prepare(
+            _root_directory: str,
+            _manifest_json: str,
+            _anchor_json: str,
+            _parent_binding_json: str,
+            node_pointer: str,
+            iteration_vector: list[int],
+            parent_eval_data: Any,
+            jq_variables: dict[str, Any],
+            parent_execution_id: str,
+            parent_workflow_id: str,
+        ) -> str:
+            return canonical_json(
+                {
+                    "version": 1,
+                    "parent_execution_id": parent_execution_id,
+                    "parent_workflow_id": parent_workflow_id,
+                    "node_pointer": node_pointer,
+                    "iteration_vector": iteration_vector,
+                    "parent_eval_sha256": sha256_json(parent_eval_data),
+                    "jq_variables_sha256": sha256_json(jq_variables),
+                    "prepared_input_json": prepared_input_json,
+                }
+            )
+
+        return run_prepare
+
+    def materialize_step(_step_name: str) -> Any:
+        return lambda *_args: canonical_json(
+            {
+                "version": 1,
+                "invocation_sha256": binding.invocation_sha256,
+                "binding_sha256": binding.binding_sha256,
+            }
+        )
+
+    def receipt_step(_step_name: str) -> Any:
+        return lambda *_args: output_json
+
+    monkeypatch.setattr(d6_native_executor, "_prepare_child_step", prepare_step)
+    monkeypatch.setattr(d6_native_executor, "_materialize_child_step", materialize_step)
+    monkeypatch.setattr(d6_native_executor, "_receipt_step", receipt_step)
+
+    evidence: list[Any] = []
+    diagnostics: list[tuple[str | None, tuple[int, ...] | None]] = []
+    recorder = SimpleNamespace(
+        add_evidence=lambda _node, _vector, reference: evidence.append(reference),
+        unavailable=lambda node, vector: diagnostics.append((node, vector)),
+    )
+    handlers = d6_native_executor._make_runtime_handlers(
+        root_directory=root_text,
+        manifest_json=bootstrap["manifest_json"],
+        anchor_json=bootstrap["anchor_json"],
+        snapshot=snapshot,
+        ledger=ledger,
+        parent=None,
+        parent_execution_id=run_id,
+        parent_workflow_id=root_workflow_id,
+        revision=snapshot.revision(manifest.definition_id, manifest.definition_revision),
+        execution_identity={},
+        agent_authority_json=None,
+        agent_scope=None,
+        scope_plan=None,
+        allowed_roots=None,
+        checkpoint_recorder=recorder,
+    )
+
+    result = handlers[0](
+        "child-call",
+        "invoke_child",
+        {},
+        {"item": "alpha"},
+        {"index": 0, "item": "alpha"},
+        binding.node_pointer,
+        binding.iteration_vector,
+    )
+
+    assert result == output
+    assert read_count == 2
+    if receipt_state == "verified":
+        assert diagnostics == []
+        assert {item.evidence_type for item in evidence} == {
+            "d6-child-ledger-receipt",
+            "d6-child-dbos-workflow",
+        }
+        receipt_evidence = next(
+            item for item in evidence if item.evidence_type == "d6-child-ledger-receipt"
+        )
+        assert receipt_evidence.identity == {
+            "table": "child_receipts",
+            "key": {"invocation_sha256": binding.invocation_sha256},
+            "invocation_sha256": binding.invocation_sha256,
+            "binding_sha256": binding.binding_sha256,
+            "child_execution_id": binding.child_execution_id,
+            "child_workflow_id": binding.child_workflow_id,
+            "result_sha256": persisted_receipt.result_sha256,
+        }
+        assert receipt_evidence.digest_sha256 == persisted_receipt.result_sha256
+        assert receipt_evidence.digest_sha256 == sha256_json(output)
+        dbos_evidence = next(
+            item for item in evidence if item.evidence_type == "d6-child-dbos-workflow"
+        )
+        assert dbos_evidence.identity == {
+            "invocation_sha256": binding.invocation_sha256,
+            "binding_sha256": binding.binding_sha256,
+            "workflow_id": binding.child_workflow_id,
+            "parent_workflow_id": root_workflow_id,
+            "status": "SUCCESS",
+            "result_sha256": sha256_json(native_result),
+        }
+        assert dbos_evidence.digest_sha256 == sha256_json(native_result)
+    else:
+        assert evidence == []
+        assert diagnostics == [(binding.node_pointer, binding.iteration_vector)]
 
 
 def test_d6_child_ped_initialization_failure_preserves_child_binding(
