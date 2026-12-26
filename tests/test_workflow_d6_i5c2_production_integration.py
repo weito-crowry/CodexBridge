@@ -657,6 +657,32 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             receipt_count = connection.execute("SELECT COUNT(*) FROM child_receipts").fetchone()[0]
         assert receipt_count == 2
 
+        from codex_bridge.workflows.recovery_analyzer import RecoveryAnalyzer
+
+        reservation = StrictWorkflowRequestStore(state_root).read_binding(run_id)
+        assert reservation is not None
+        recovery_before = _projection_state_snapshot(state_root)
+        recovery = RecoveryAnalyzer(state_root, (str(tmp_path),)).analyze(
+            run_id,
+            expected_workflow_id=workflow_id,
+            expected_request_digest=reservation.request_digest,
+        )
+        recovery_after = _projection_state_snapshot(state_root)
+        assert recovery_after == recovery_before
+        assert recovery.run_format_version == 3
+        assert recovery.binding_status == "verified"
+        assert recovery.dbos_status == "SUCCESS"
+        assert recovery.existing_run_continuation.status == "NOT_ELIGIBLE"
+        assert recovery.derived_checkpoint_restoration.status == "UNKNOWN"
+        assert len(recovery.children) == receipt_count
+        assert all(child.receipt_status == "verified" for child in recovery.children)
+        assert all(child.ped_status == "verified" for child in recovery.children)
+        receipt_findings = [
+            item for item in recovery.evidence if item.evidence_type == "d6-child-ledger-receipt"
+        ]
+        assert len(receipt_findings) == receipt_count
+        assert all(item.status == "verified" for item in receipt_findings)
+
         original_record = manager._records[run_id]
         assert original_record.exit_task is not None
         await asyncio.wait_for(asyncio.shield(original_record.exit_task), timeout=20)
@@ -1927,6 +1953,86 @@ async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_ga
         shutdown_report = await manager.shutdown()
         assert shutdown_report.ownership_complete is True
         assert shutdown_report.owned_turns == frozenset()
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_r1d_analyzer_verifies_format3_binding_read_only(tmp_path: Path) -> None:
+    from codex_bridge.workflows.recovery_analyzer import RecoveryAnalyzer
+
+    state_root = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    child = repository.create(
+        mutation_request_id="r1d-format3-child-01",
+        source_yaml=_child_yaml("r1d-format3-child"),
+        max_live_codex_jobs=1,
+        contract=_contract(child=True),
+    )
+    root = repository.create_d6(
+        mutation_request_id="r1d-format3-root-01",
+        source_yaml=_root_yaml(child.definition_id, name="r1d-format3-root"),
+        max_live_codex_jobs=1,
+        contract=_contract(),
+    )
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(tmp_path),),
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    try:
+        reserved = service._reserve_d6_root(
+            definition_id=root.definition_id,
+            revision=1,
+            client_request_id="r1d-format3-request-01",
+            input_data={"items": ["one"]},
+            workspace_root=str(workspace),
+        )
+        manifest = reserved.context.manifest
+        database_paths = (
+            state_root / "requests.sqlite",
+            state_root / "definitions.sqlite",
+            reserved.run_directory / "variables.sqlite",
+            reserved.run_directory / "child-invocations.sqlite",
+            reserved.run_directory / "execution_checkpoints.sqlite",
+        )
+        before = tuple(_sqlite_logical_snapshot(path) for path in database_paths)
+
+        analyzer = RecoveryAnalyzer(state_root, (str(tmp_path),))
+        verified = analyzer.analyze(
+            manifest.run_id,
+            expected_workflow_id=manifest.workflow_id,
+            expected_request_digest=manifest.request_digest,
+        )
+        mismatch = analyzer.analyze(
+            manifest.run_id,
+            expected_workflow_id="00000000-0000-4000-8000-000000000001",
+            expected_request_digest=manifest.request_digest,
+        )
+
+        assert verified.run_format_version == 3
+        assert verified.binding_status == "verified"
+        assert verified.dbos_status is None
+        assert verified.derived_checkpoint_restoration.status == "UNKNOWN"
+        assert mismatch.run_format_version == 3
+        assert mismatch.binding_status == "mismatch"
+        assert mismatch.derived_checkpoint_restoration.status == "UNKNOWN"
+        assert any(
+            item.reason_code == "checkpoint_binding_unverified" for item in mismatch.evidence
+        )
+        assert tuple(_sqlite_logical_snapshot(path) for path in database_paths) == before
     finally:
         await manager.shutdown()
 
