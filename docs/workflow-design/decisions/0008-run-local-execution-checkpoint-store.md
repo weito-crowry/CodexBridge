@@ -1,6 +1,6 @@
 # ADR 0008: run-local execution checkpoint store
 
-- **Status:** R1-A/B/C1/C2実装済み、R1-C3統合検証済み、R1-D read-only解析実装済み・隔離回帰検証済み（2026-12-27）
+- **Status:** R1-A/B/C1/C2実装済み、R1-C3統合検証済み、R1-D read-only解析実装済み、R1-E総合回帰・隔離benchmark・指定旧Run dogfood実施（2026-12-27）。[R1-E受入証跡](../phases/R1-E-acceptance-evidence.md)を参照。
 - **対象:** R1-A checkpoint data contract and SQLite store; R1-B/C1/C2 runtime integration; R1-C3 verification
 - **関連:** [R1設計決定](../../workflow-design/README.md)、[ADR 0003: run-local変数DB](0003-run-local-variable-store-and-manifest-v2.md)、[ADR 0004: SQLite DDL](0004-sqlite-ddl-and-schema-migration.md)
 
@@ -150,3 +150,12 @@ R1-D local verification covers strict format 2 and D6 format 3 binding, terminal
 
 - 確認結果: focused recovery/D6 production integration tests は16 passed。関連する reader/PED/Agent/D6 regression batch は220 passed、1 skipped（Windows環境でsymlink作成不可）。最終コードの `ruff check src tests`、`ruff format --check src tests`、`mypy src`、`compileall`、`git diff --check` はすべて成功。
 - 実運用run `run-fcb71b07695d41bdab01f961eba27773` のdogfoodは未実施。調査時点でconfigured allowed_rootsと完全reserved manifest verificationが未確認であり、実際の設定pathを特定せずに追加の設定を読み込まないため。Bridge再起動と外部dispatchも未実施。
+
+## R1-E: 総合受入、実測、未確認事項
+
+2026-12-27にdev `735bc2f9b8847a4bc7d381060c7ec3afef74738` を基点としてR1-Eを確認した。対象はR1-A〜Dの回帰・replay/fault injection、read-only旧Run解析、隔離worker recovery、およびPED有無の同一fixture store benchmark。仕様やR2/R3/UI/APIは変更していない。コマンド、実測、受入境界は[R1-E受入証跡](../phases/R1-E-acceptance-evidence.md)に記録する。
+
+- 関連pytest 8ファイルは117 passed。D5/D6 fault injection、保存済みAgent text再解析、missing/corrupt/uncertain evidence、旧RunのPED非作成、D6 root/child recovery、read-only projection不変を隔離fixtureで確認した。
+- 稼働設定から解決したstate rootに指定旧Runがあり、RecoveryAnalyzerはformat 2 bindingをverifiedとした。既存PEDは欠損、Agent保存textの再解析はmismatch、DBOSはSUCCESS。解析前後にrun内20ファイルの内容・集合に変化はなかった。ContinuationはterminalのためNOT_ELIGIBLE、checkpoint storeがないためderived restorationはUNKNOWN。state rootには既存PED databaseがなく、PEDありrunの追加dogfoodはNOT_RUN。
+- Windows 11 / Python 3.14.10の隔離store benchmarkでは500 node pairs / 1,000 checkpointのappend pair平均30.795ms、p95 36.606ms、elapsed 15.399s、list 1,000件 1,015.351ms、DB 1,871,872 bytes。PEDなしの同じfixture loopは1.791ms、DBなし。#2277のR1-B報告（37.403ms/pair、p95 50.861ms、list 1,000件 1,805ms、DB 1.45MB）と件数・store APIは対応するが、旧payload/variable byte sizeが記録されていないためDB容量の厳密比較はしない。
+- 稼働Bridgeは観測のみで再起動せず、外部Agent/Git dispatchは0件。実運用restart、実dispatch、既存PED run dogfoodは受入範囲外または対象なしとして未実施。測定はisolated store benchmarkであり、全Workflow runtime throughputを表さない。
