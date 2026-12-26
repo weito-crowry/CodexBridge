@@ -75,6 +75,7 @@ _REASON_CODES = frozenset(
         "request_too_large",
         "invalid_json",
         "schema_mismatch",
+        "additional_properties_removed",
         "output_too_large",
         "strict_operation_invalid",
         "strict_variable_invalid",

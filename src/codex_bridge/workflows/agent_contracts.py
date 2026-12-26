@@ -52,6 +52,16 @@ _OBSERVATION_STATES = frozenset(
 )
 _DISPATCH_DISPOSITIONS = frozenset({"REJECTED", "ACCEPTED", "UNCERTAIN"})
 _JSON_TYPES = frozenset({"null", "boolean", "integer", "number", "string", "array", "object"})
+_AGENT_JSON_FENCE = re.compile(
+    r"\A\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```\s*\Z",
+    re.DOTALL,
+)
+_SIMPLE_OBJECT_SCHEMA_KEYS = frozenset(
+    {"type", "properties", "required", "additionalProperties", "title", "description"}
+)
+_SIMPLE_ARRAY_SCHEMA_KEYS = frozenset(
+    {"type", "items", "minItems", "maxItems", "title", "description"}
+)
 _SAFE_MESSAGES = {
     "invalid_request": "Agent request is invalid.",
     "unsupported_provider": "Agent provider is unsupported.",
@@ -106,6 +116,97 @@ def _fail(
     raise AgentContractError(code, diagnostic=diagnostic) from None
 
 
+def _parse_agent_json_response(final_text: str) -> Any:
+    fenced = _AGENT_JSON_FENCE.fullmatch(final_text)
+    return parse_strict_json(final_text if fenced is None else fenced.group(1))
+
+
+def _is_simple_closed_object_schema(schema: object) -> bool:
+    return (
+        type(schema) is dict
+        and set(schema) <= _SIMPLE_OBJECT_SCHEMA_KEYS
+        and schema.get("type") == "object"
+        and type(schema.get("type")) is str
+        and type(schema.get("properties")) is dict
+        and schema.get("additionalProperties") is False
+    )
+
+
+def _is_simple_array_schema(schema: object) -> bool:
+    return (
+        type(schema) is dict
+        and set(schema) <= _SIMPLE_ARRAY_SCHEMA_KEYS
+        and schema.get("type") == "array"
+        and type(schema.get("type")) is str
+        and type(schema.get("items")) is dict
+    )
+
+
+def _remove_closed_object_extras(schema: object, value: Any) -> tuple[Any, set[str]]:
+    removed: set[str] = set()
+    if type(value) is dict and _is_simple_closed_object_schema(schema):
+        object_schema = cast(dict[str, Any], schema)
+        properties = cast(dict[str, Any], object_schema["properties"])
+        normalized: dict[str, Any] = {}
+        changed = False
+        for name, child in value.items():
+            property_schema = properties.get(name)
+            if name not in properties:
+                removed.add(name)
+                changed = True
+                continue
+            normalized_child, child_removed = _remove_closed_object_extras(property_schema, child)
+            normalized[name] = normalized_child
+            removed.update(child_removed)
+            changed = changed or normalized_child is not child or bool(child_removed)
+        return (normalized if changed else value), removed
+
+    if type(value) is list and _is_simple_array_schema(schema):
+        array_schema = cast(dict[str, Any], schema)
+        item_schema = cast(dict[str, Any], array_schema["items"])
+        normalized_items: list[Any] = []
+        changed = False
+        for item in value:
+            normalized_item, item_removed = _remove_closed_object_extras(item_schema, item)
+            normalized_items.append(normalized_item)
+            removed.update(item_removed)
+            changed = changed or normalized_item is not item or bool(item_removed)
+        return (normalized_items if changed else value), removed
+
+    return value, removed
+
+
+def _validate_agent_json_value(schema: object, value: Any) -> tuple[Any, set[str]]:
+    try:
+        validate_json_value_schema(schema, value)
+    except ContractOutputInvalid:
+        isolated_schema = validate_schema_definition(schema)
+        has_additional_properties_error = False
+        for error in Draft202012Validator(isolated_schema).iter_errors(value):
+            if error.validator != "additionalProperties" or error.validator_value is not False:
+                raise
+            has_additional_properties_error = True
+        if not has_additional_properties_error:
+            raise
+
+        normalized, removed = _remove_closed_object_extras(isolated_schema, value)
+        if not removed:
+            raise
+        validate_json_value_schema(isolated_schema, normalized)
+        return normalized, removed
+    return value, set()
+
+
+def _parse_and_validate_agent_json(
+    final_text: str,
+    response: Mapping[str, Any],
+) -> tuple[Any, set[str]]:
+    parsed = _parse_agent_json_response(final_text)
+    if "schema" not in response:
+        return parsed, set()
+    return _validate_agent_json_value(response["schema"], parsed)
+
+
 def diagnose_agent_response(
     final_text: str,
     response: Mapping[str, Any] | None,
@@ -116,20 +217,33 @@ def diagnose_agent_response(
     if response.get("format") != "json":
         return None
     try:
-        parsed = parse_strict_json(final_text)
+        parsed = _parse_agent_json_response(final_text)
     except Exception:
         return {"stage": "agent_response_validation", "reason_code": "invalid_json"}
     if "schema" not in response:
         return None
+    raw_parsed = parsed
     try:
-        schema = validate_schema_definition(response["schema"])
-        validate_json_value_schema(schema, parsed)
+        parsed, removed = _validate_agent_json_value(response["schema"], parsed)
     except ContractResourceLimit:
         return {"stage": "agent_response_validation", "reason_code": "output_too_large"}
     except ContractOutputInvalid:
+        try:
+            schema = validate_schema_definition(response["schema"])
+        except Exception:
+            return {"stage": "agent_response_validation", "reason_code": "schema_mismatch"}
         return _json_schema_diagnostic(schema, parsed)
     except Exception:
         return {"stage": "agent_response_validation", "reason_code": "schema_mismatch"}
+    if removed:
+        schema = validate_schema_definition(response["schema"])
+        diagnostic = _json_schema_diagnostic(schema, raw_parsed)
+        diagnostic["reason_code"] = "additional_properties_removed"
+        diagnostic["validator_keyword"] = "additionalProperties"
+        extra_attributes = _safe_attribute_names(removed)
+        if extra_attributes:
+            diagnostic["extra_attributes"] = extra_attributes
+        return diagnostic
     return None
 
 
@@ -1971,8 +2085,14 @@ def result_from_observation(
     invocation_id: str,
     request: AgentRequest,
     observation: Observation,
+    *,
+    allow_response_normalization: bool = False,
 ) -> AgentResult:
-    """Map one provider observation and strictly validate a completed response."""
+    """Map one observation, optionally normalizing a live Agent JSON response.
+
+    Durable ledger validation leaves normalization disabled to preserve the
+    historical result interpretation of already-persisted observations.
+    """
     if type(request) is not AgentRequest or type(observation) is not Observation:
         _fail()
     state = observation.state
@@ -2013,9 +2133,12 @@ def result_from_observation(
                 usage=usage,
             )
         try:
-            parsed = parse_strict_json(final_text)
-            if "schema" in response:
-                validate_json_value_schema(response["schema"], parsed)
+            if allow_response_normalization:
+                parsed, _removed = _parse_and_validate_agent_json(final_text, response)
+            else:
+                parsed = parse_strict_json(final_text)
+                if "schema" in response:
+                    validate_json_value_schema(response["schema"], parsed)
         except ContractResourceLimit:
             error = AgentError("output_too_large")
         except (ContractOutputInvalid, ContractError, TypeError, ValueError, RecursionError):

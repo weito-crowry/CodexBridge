@@ -30,6 +30,7 @@ from codex_bridge.workflows.contracts import (
     ContractInvalid,
     ContractOutputInvalid,
     ContractResourceLimit,
+    parse_strict_json,
     validate_json_value_schema,
 )
 
@@ -732,8 +733,10 @@ def test_remote_observation_state_is_mapped_without_collapsing_result_status(
         "NaN",
         "Infinity",
         "-Infinity",
-        '```json\n{"ok":true}\n```',
         '{"ok":true} trailing',
+        'prefix {"ok":true}',
+        "{} {}",
+        "```json\n{}\n```\n```json\n{}\n```",
         '{"x":"\\ud800"}',
     ],
 )
@@ -747,6 +750,262 @@ def test_json_final_response_rejects_ambiguous_or_non_strict_text(text: str) -> 
     assert result.status == "FAILED"
     assert result.error["code"] == "output_invalid"
     assert result.final_text == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '```json\n{"ok":true}\n```',
+        ' \n```\n{"ok":true}\n``` \t',
+    ],
+)
+def test_json_response_accepts_one_complete_json_code_fence(text: str) -> None:
+    result = result_from_observation(
+        "call-json-fence",
+        _request(response={"format": "json"}),
+        Observation("COMPLETED", remote_state="completed", final_text=text),
+        allow_response_normalization=True,
+    )
+
+    assert result.status == "SUCCEEDED"
+    assert result.data == {"ok": True}
+    assert result.final_text == text
+
+
+def test_agent_json_response_removes_extra_properties_from_closed_simple_object() -> None:
+    text = '{"verdict":"BLOCKED","memory_citation":""}'
+    result = result_from_observation(
+        "call-json-extra",
+        _request(
+            response={
+                "format": "json",
+                "schema": {
+                    "type": "object",
+                    "properties": {"verdict": {"type": "string"}},
+                    "required": ["verdict"],
+                    "additionalProperties": False,
+                },
+            }
+        ),
+        Observation("COMPLETED", remote_state="completed", final_text=text),
+        allow_response_normalization=True,
+    )
+
+    assert result.status == "SUCCEEDED"
+    assert result.data == {"verdict": "BLOCKED"}
+    assert result.final_text == text
+
+
+def test_agent_json_response_preserves_valid_output_and_surrounding_whitespace() -> None:
+    text = ' \n{"verdict":"OK"}\t'
+    result = result_from_observation(
+        "call-json-unchanged",
+        _request(
+            response={
+                "format": "json",
+                "schema": {
+                    "type": "object",
+                    "properties": {"verdict": {"type": "string"}},
+                    "required": ["verdict"],
+                    "additionalProperties": False,
+                },
+            }
+        ),
+        Observation("COMPLETED", remote_state="completed", final_text=text),
+    )
+
+    assert result.status == "SUCCEEDED"
+    assert result.data == {"verdict": "OK"}
+    assert result.final_text == text
+
+
+def test_agent_json_response_removes_extras_from_explicit_nested_and_array_item_objects() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "detail": {
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}},
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "additionalProperties": False,
+    }
+    result = result_from_observation(
+        "call-json-nested-extra",
+        _request(response={"format": "json", "schema": schema}),
+        Observation(
+            "COMPLETED",
+            remote_state="completed",
+            final_text=(
+                '{"detail":{"code":"E1","note":"drop"},'
+                '"items":[{"id":1,"note":"drop"},{"id":2,"note":"drop"}],'
+                '"memory_citation":"drop"}'
+            ),
+        ),
+        allow_response_normalization=True,
+    )
+
+    assert result.status == "SUCCEEDED"
+    assert result.data == {"detail": {"code": "E1"}, "items": [{"id": 1}, {"id": 2}]}
+
+
+def test_agent_json_response_keeps_explicitly_allowed_and_schema_valid_extra_properties() -> None:
+    allowed_property = result_from_observation(
+        "call-json-allowed-property",
+        _request(
+            response={
+                "format": "json",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "verdict": {"type": "string"},
+                        "memory_citation": {"type": "string"},
+                    },
+                    "additionalProperties": False,
+                },
+            }
+        ),
+        Observation(
+            "COMPLETED",
+            remote_state="completed",
+            final_text='{"verdict":"OK","memory_citation":"kept"}',
+        ),
+    )
+    additional_schema = result_from_observation(
+        "call-json-additional-schema",
+        _request(
+            response={
+                "format": "json",
+                "schema": {
+                    "type": "object",
+                    "properties": {"verdict": {"type": "string"}},
+                    "additionalProperties": {"type": "string"},
+                },
+            }
+        ),
+        Observation(
+            "COMPLETED",
+            remote_state="completed",
+            final_text='{"verdict":"OK","memory_citation":"kept"}',
+        ),
+    )
+
+    assert allowed_property.status == "SUCCEEDED"
+    assert allowed_property.data == {"verdict": "OK", "memory_citation": "kept"}
+    assert additional_schema.status == "SUCCEEDED"
+    assert additional_schema.data == {"verdict": "OK", "memory_citation": "kept"}
+
+
+def test_agent_json_response_does_not_prune_reference_or_open_schema_properties() -> None:
+    referenced_schema = {
+        "$defs": {
+            "answer": {
+                "type": "object",
+                "properties": {"verdict": {"type": "string"}},
+                "additionalProperties": False,
+            }
+        },
+        "$ref": "#/$defs/answer",
+    }
+    referenced = result_from_observation(
+        "call-json-ref-extra",
+        _request(response={"format": "json", "schema": referenced_schema}),
+        Observation(
+            "COMPLETED",
+            remote_state="completed",
+            final_text='{"verdict":"OK","memory_citation":"drop"}',
+        ),
+    )
+    open_schema = result_from_observation(
+        "call-json-open-extra",
+        _request(
+            response={
+                "format": "json",
+                "schema": {
+                    "type": "object",
+                    "properties": {"verdict": {"type": "string"}},
+                    "additionalProperties": True,
+                },
+            }
+        ),
+        Observation(
+            "COMPLETED",
+            remote_state="completed",
+            final_text='{"verdict":"OK","memory_citation":"keep"}',
+        ),
+    )
+
+    assert referenced.status == "FAILED"
+    assert referenced.error["code"] == "output_invalid"
+    assert referenced.final_text == '{"verdict":"OK","memory_citation":"drop"}'
+    assert open_schema.status == "SUCCEEDED"
+    assert open_schema.data == {"verdict": "OK", "memory_citation": "keep"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"memory_citation":""}',
+        '{"verdict":5,"memory_citation":""}',
+        '{"verdict":"NO","memory_citation":""}',
+    ],
+)
+def test_agent_json_response_does_not_repair_required_type_or_enum_violations(text: str) -> None:
+    result = result_from_observation(
+        "call-json-contract-invalid",
+        _request(
+            response={
+                "format": "json",
+                "schema": {
+                    "type": "object",
+                    "properties": {"verdict": {"type": "string", "enum": ["OK"]}},
+                    "required": ["verdict"],
+                    "additionalProperties": False,
+                },
+            }
+        ),
+        Observation("COMPLETED", remote_state="completed", final_text=text),
+    )
+
+    assert result.status == "FAILED"
+    assert result.error["code"] == "output_invalid"
+    assert result.final_text == text
+
+
+def test_agent_json_response_preserves_pre_normalization_value_limits() -> None:
+    text = json.dumps({f"unknown_{index}": index for index in range(1025)})
+    result = result_from_observation(
+        "call-json-too-many-properties",
+        _request(
+            response={
+                "format": "json",
+                "schema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+            }
+        ),
+        Observation("COMPLETED", remote_state="completed", final_text=text),
+    )
+
+    assert result.status == "FAILED"
+    assert result.error["code"] == "output_too_large"
+    assert result.final_text == text
+
+
+def test_general_contract_json_parser_still_rejects_agent_response_code_fences() -> None:
+    with pytest.raises(ContractInvalid):
+        parse_strict_json('```json\n{"ok":true}\n```')
 
 
 @pytest.mark.parametrize(
@@ -842,6 +1101,16 @@ def test_response_schema_is_literal_and_uses_d1_schema_subset_and_resource_limit
         validate_json_value_schema({"$ref": "https://example.invalid/schema"}, "value")
     with pytest.raises(ContractInvalid):
         validate_json_value_schema({"type": "string", "pattern": "x"}, "value")
+    with pytest.raises(ContractInvalid):
+        validate_json_value_schema(
+            {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+                "patternProperties": {"^x": {"type": "string"}},
+            },
+            {},
+        )
     oversized: object = 1
     for _ in range(MAX_SCHEMA_DEPTH + 10):
         oversized = [oversized]

@@ -462,7 +462,12 @@ class AgentInvocationExecutor:
                 if latest.deadline_ms is not None and observed_ms >= latest.deadline_ms:
                     self._save_timeout(latest, latest_owned)
                 elif observation.state != "RUNNING":
-                    result = result_from_observation(invocation_id, request_model, observation)
+                    result = result_from_observation(
+                        invocation_id,
+                        request_model,
+                        observation,
+                        allow_response_normalization=True,
+                    )
                     if result.status not in _RESULT_TERMINAL:
                         result = _unknown_result(invocation_id, request_model, latest_owned.handle)
                     self._record_response_diagnostic(
@@ -620,7 +625,12 @@ class AgentInvocationExecutor:
                         remote_state=remote_state,
                     )
                 elif latest.operation == "observe" or observation.state != "RUNNING":
-                    result = result_from_observation(record.invocation_id, request, observation)
+                    result = result_from_observation(
+                        record.invocation_id,
+                        request,
+                        observation,
+                        allow_response_normalization=True,
+                    )
                     if result.status not in _RESULT_TERMINAL and not (
                         latest.operation == "observe" and result.status == "RUNNING"
                     ):
@@ -901,9 +911,14 @@ class AgentInvocationExecutor:
     ) -> None:
         if (
             self._diagnostic_sink is None
-            or result.error is None
-            or result.error.get("code") not in {"output_invalid", "output_too_large"}
             or observation.final_text is None
+            or (
+                result.status != "SUCCEEDED"
+                and (
+                    result.error is None
+                    or result.error.get("code") not in {"output_invalid", "output_too_large"}
+                )
+            )
         ):
             return
         diagnostic = diagnose_agent_response(

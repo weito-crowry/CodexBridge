@@ -73,7 +73,7 @@ def test_agent_response_diagnostic_distinguishes_json_and_schema_errors() -> Non
     }
     assert schema_mismatch is not None
     assert schema_mismatch["stage"] == "agent_response_validation"
-    assert schema_mismatch["reason_code"] == "schema_mismatch"
+    assert schema_mismatch["reason_code"] == "additional_properties_removed"
     assert schema_mismatch["validator_keyword"] == "additionalProperties"
     assert schema_mismatch["extra_attributes"] == ["memory_citation"]
     assert "PRIVATE-ANSWER" not in json.dumps(schema_mismatch)
@@ -102,18 +102,28 @@ def test_workflow_diagnostic_journal_is_bounded_identity_bound_and_value_free(
 
     assert append_workflow_diagnostic(run_directory, identity, diagnostic)
     assert append_workflow_diagnostic(run_directory, identity, diagnostic)
+    normalized_diagnostic = {
+        "stage": "agent_response_validation",
+        "reason_code": "additional_properties_removed",
+        "source": "agent_response",
+        "attempt_id": "call-normalized",
+        "extra_attributes": ["memory_citation"],
+    }
+    assert append_workflow_diagnostic(run_directory, identity, normalized_diagnostic)
     projected = read_workflow_diagnostics(run_directory, identity)
 
     assert projected["coverage"] == "available"
-    assert len(projected["diagnostics"]) == 1
+    assert len(projected["diagnostics"]) == 2
     assert projected["diagnostics"][0]["node_pointer"] == "/do/0/review"
     assert projected["diagnostics"][0]["extra_attributes"] == ["memory_citation"]
+    assert projected["diagnostics"][1]["reason_code"] == "additional_properties_removed"
+    assert projected["diagnostics"][1]["extra_attributes"] == ["memory_citation"]
     assert "private_value" not in projected["diagnostics"][0]
     assert "DO-NOT-PERSIST" not in json.dumps(projected)
 
     with sqlite3.connect(run_directory / "workflow-diagnostics.sqlite") as connection:
         assert connection.execute("PRAGMA user_version").fetchone() == (1,)
-        assert connection.execute("SELECT COUNT(*) FROM diagnostics").fetchone() == (1,)
+        assert connection.execute("SELECT COUNT(*) FROM diagnostics").fetchone() == (2,)
 
     mismatched = _strict_v2_identity(run_directory.name)
     mismatched["request_digest"] = "f" * 64

@@ -1402,6 +1402,46 @@ def test_invalid_agent_json_response_records_value_free_diagnostic(tmp_path: Pat
     assert "PRIVATE-ANSWER" not in str(diagnostics)
 
 
+def test_normalized_agent_json_response_records_value_free_diagnostic(tmp_path: Path) -> None:
+    provider = _Provider(
+        observations=[
+            Observation(
+                "COMPLETED",
+                handle=_HANDLE,
+                remote_state="completed",
+                final_text='{"verdict":"OK","memory_citation":"PRIVATE-ANSWER"}',
+            )
+        ]
+    )
+    diagnostics: list[dict[str, Any]] = []
+    executor, _ledger, _harness = _executor(tmp_path, provider, diagnostics=diagnostics)
+    request = _read_only_request(
+        "observe",
+        response={
+            "format": "json",
+            "schema": {
+                "type": "object",
+                "properties": {"verdict": {"type": "string"}},
+                "required": ["verdict"],
+                "additionalProperties": False,
+            },
+        },
+    )
+
+    result = _execute(executor, request)
+
+    assert result.status == "SUCCEEDED"
+    assert result.data == {"verdict": "OK"}
+    assert result.final_text == '{"verdict":"OK","memory_citation":"PRIVATE-ANSWER"}'
+    assert len(diagnostics) == 1
+    assert diagnostics[0]["stage"] == "agent_response_validation"
+    assert diagnostics[0]["reason_code"] == "additional_properties_removed"
+    assert diagnostics[0]["extra_attributes"] == ["memory_citation"]
+    assert diagnostics[0]["agent_thread_id"] == _HANDLE["thread_id"]
+    assert diagnostics[0]["agent_turn_id"] == _HANDLE["turn_id"]
+    assert "PRIVATE-ANSWER" not in str(diagnostics)
+
+
 def test_observation_with_state_or_handle_mismatch_is_unknown_not_success(
     tmp_path: Path,
 ) -> None:
