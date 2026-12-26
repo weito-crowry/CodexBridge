@@ -296,6 +296,7 @@ def _make_fixture(
     | None = None,
     contract_overrides: dict[str, dict[str, Any]] | None = None,
     root_input_override: dict[str, Any] | None = None,
+    child_transform_export: bool = False,
 ) -> tuple[str, str, str, str, dict[tuple[str, int], StrictDefinitionRevision]]:
     root_directory.mkdir()
     workspace = root_directory / "workspace"
@@ -644,6 +645,27 @@ def _make_fixture(
     if with_variables:
         for variable_tasks in (root_tasks, child_tasks, grandchild_tasks):
             _preserve_variable_task_inputs(variable_tasks)
+
+    if child_transform_export:
+
+        def add_child_transform(tasks: list[dict[str, Any]]) -> None:
+            for task in tasks:
+                spec = next(iter(task.values()))
+                if spec.get("call") == "codexbridge-workflow":
+                    spec["output"] = {
+                        "as": (
+                            '${ {"accepted": .accepted, "item": .item, '
+                            '"optional": .optional, "checkpoint_mark": "transformed"} }'
+                        )
+                    }
+                    spec["export"] = {"as": '${ {"last_child_mark": .checkpoint_mark} }'}
+                nested = spec.get("do")
+                if type(nested) is list:
+                    add_child_transform(nested)
+
+        for definition_tasks in (root_tasks, child_tasks, grandchild_tasks):
+            add_child_transform(definition_tasks)
+        root_tasks[-1]["summarize"]["then"] = "exit"
 
     if definition_factory is None:
         root_definition = _definition(ROOT_NAME, root_tasks)
@@ -1347,6 +1369,350 @@ def test_native_child_execution_replays_receipts_after_root_crash(tmp_path: Path
         child_id: _read_variable_state(root / "children" / child_id / "variables.sqlite", child_id)
         for child_id in child_variable_states
     } == child_variable_states
+
+
+def test_d6_ped_records_root_child_and_verified_parent_receipts(tmp_path: Path) -> None:
+    from codex_bridge.workflows.d6_child_ledger_v2 import ChildInvocationLedgerV2
+    from codex_bridge.workflows.d6_child_snapshot import D6PinnedRevisionSnapshot
+    from codex_bridge.workflows.execution_checkpoints import ExecutionCheckpointStore
+    from codex_bridge.workflows.strict_executor import (
+        _d6_execution_checkpoint_binding,
+        _initialize_d6_execution_checkpoint_store,
+    )
+
+    run_id, _root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "d6-ped",
+        with_variables=False,
+        root_input_override={"items": ["alpha"]},
+        child_transform_export=True,
+    )
+    root = Path(root_text)
+    bootstrap = json.loads(Path(bootstrap_text).read_text(encoding="utf-8"))
+    snapshot = D6PinnedRevisionSnapshot.reopen_from_binding(
+        root,
+        bootstrap["manifest_json"],
+        bootstrap["anchor_json"],
+    )
+    manifest = snapshot.context.manifest
+    assert _initialize_d6_execution_checkpoint_store(root, manifest)
+
+    result = _run_worker(root_text, bootstrap_text, "start")
+    assert result.returncode == 0, result.stdout + result.stderr
+    result_line = next(
+        line for line in result.stdout.splitlines() if line.startswith("D6_I3A_RESULT=")
+    )
+    assert json.loads(result_line.partition("=")[2]) == {"accepted": True, "seen": 1}
+
+    root_store = ExecutionCheckpointStore.open_existing(
+        root,
+        _d6_execution_checkpoint_binding(manifest),
+    )
+    assert root_store.read_binding().execution_id == run_id
+    root_records = root_store.list_checkpoints(limit=1000)
+    root_posts = [record for record in root_records if record.kind == "POST"]
+    loop_post = next(
+        record for record in root_posts if record.invocation.node_pointer == "/do/0/items_loop"
+    )
+    assert loop_post.control.state["loop_owner"]["iteration_result_count"] == 1
+    exit_post = next(
+        record for record in root_posts if record.invocation.node_pointer == "/do/1/summarize"
+    )
+    assert exit_post.control.state["branch"] == "exit"
+    assert exit_post.next_position.value["scope_terminal"] is True
+
+    root_child_posts = [
+        record for record in root_posts if record.invocation.node_pointer.endswith("/invoke_child")
+    ]
+    assert len(root_child_posts) == 1
+    parent_post = root_child_posts[0]
+    assert parent_post.effective_output is not None
+    assert parent_post.effective_output.value["checkpoint_mark"] == "transformed"
+    assert parent_post.variables.value["context"]["last_child_mark"] == "transformed"
+    assert {item.evidence_type for item in parent_post.evidence_refs} == {
+        "d6-child-ledger-receipt",
+        "d6-child-dbos-workflow",
+    }
+    assert all(item.digest_sha256 for item in parent_post.evidence_refs)
+
+    ledger = ChildInvocationLedgerV2(root, snapshot.context)
+    bindings = _read_child_bindings(root / "child-invocations.sqlite")
+    assert len(bindings) == 4
+    child_call_records: list[tuple[str, tuple[int, ...]]] = []
+    child_execution_ids: set[str] = set()
+    for raw_binding in bindings:
+        binding = ledger.read_child_record(raw_binding["invocation_sha256"]).binding
+        child_directory = root / "children" / binding.child_execution_id
+        assert (child_directory / "execution_checkpoints.sqlite").is_file()
+        child_store = ExecutionCheckpointStore.open_existing(
+            child_directory,
+            _d6_execution_checkpoint_binding(manifest, binding),
+        )
+        child_binding = child_store.read_binding()
+        assert child_binding.execution_id == binding.child_execution_id
+        assert child_binding.workflow_id == binding.child_workflow_id
+        assert child_binding.definition_id == binding.child_definition_id
+        records = child_store.list_checkpoints(limit=1000)
+        posts = [record for record in records if record.kind == "POST"]
+        grandchild_post = next(
+            (
+                record
+                for record in posts
+                if record.invocation.node_pointer == "/do/0/invoke_grandchild"
+            ),
+            None,
+        )
+        if grandchild_post is not None:
+            assert grandchild_post.effective_output is not None
+            assert grandchild_post.effective_output.value["checkpoint_mark"] == "transformed"
+            assert grandchild_post.variables.value["context"]["last_child_mark"] == "transformed"
+            assert {item.evidence_type for item in grandchild_post.evidence_refs} == {
+                "d6-child-ledger-receipt",
+                "d6-child-dbos-workflow",
+            }
+            child_call_records.append(
+                (
+                    grandchild_post.invocation.node_pointer,
+                    grandchild_post.invocation.iteration_vector,
+                )
+            )
+            child_execution_ids.add(grandchild_post.invocation.execution_id)
+    assert len(child_call_records) == 2
+    assert len(set(child_call_records)) == 1
+    assert len(child_execution_ids) == 2
+
+
+def test_d6_child_ped_initialization_failure_preserves_child_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows.d6_child_ledger_v2 import ChildInvocationLedgerV2
+    from codex_bridge.workflows.d6_child_preparation import D6ChildWorkflowPreparer
+    from codex_bridge.workflows.d6_child_snapshot import D6PinnedRevisionSnapshot
+    from codex_bridge.workflows.execution_checkpoints import ExecutionCheckpointStore
+
+    _run_id, _root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "d6-ped-failure",
+        with_variables=False,
+    )
+    root = Path(root_text)
+    bootstrap = json.loads(Path(bootstrap_text).read_text(encoding="utf-8"))
+    snapshot = D6PinnedRevisionSnapshot.reopen_from_binding(
+        root,
+        bootstrap["manifest_json"],
+        bootstrap["anchor_json"],
+    )
+    ledger = ChildInvocationLedgerV2(root, snapshot.context)
+    original_binding = ExecutionCheckpointStore.initialize_new_database.__func__
+    initialization_calls = 0
+
+    def fail_initialize(cls: Any, *_args: Any, **_kwargs: Any) -> Any:
+        nonlocal initialization_calls
+        initialization_calls += 1
+        raise RuntimeError("injected PED initialization failure")
+
+    monkeypatch.setattr(
+        ExecutionCheckpointStore,
+        "initialize_new_database",
+        classmethod(fail_initialize),
+    )
+    snapshot, prepared = _prepare_root_child(root_text, bootstrap_text)
+    child_directory = root / "children" / prepared.binding.child_execution_id
+    assert not (child_directory / "execution_checkpoints.sqlite").exists()
+    assert ledger.read_child_record(prepared.binding.invocation_sha256).binding == prepared.binding
+    assert initialization_calls == 1
+
+    for suffix in ("-wal", "-shm", "-journal"):
+        (child_directory / f"execution_checkpoints.sqlite{suffix}").write_bytes(b"old-sidecar")
+    repeated = D6ChildWorkflowPreparer(snapshot, ledger).prepare_child(
+        None,
+        prepared.binding.node_pointer,
+        prepared.binding.iteration_vector,
+        parent_eval_data={"items": ["alpha", "beta"]},
+        jq_variables={"item": "alpha", "index": 0},
+    )
+    assert repeated.binding == prepared.binding
+    assert initialization_calls == 1
+    assert not (child_directory / "execution_checkpoints.sqlite").exists()
+
+    monkeypatch.setattr(
+        ExecutionCheckpointStore,
+        "initialize_new_database",
+        classmethod(original_binding),
+    )
+
+
+def test_d6_root_ped_initialization_failure_does_not_change_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows.d6_child_snapshot import D6PinnedRevisionSnapshot
+    from codex_bridge.workflows.execution_checkpoints import ExecutionCheckpointStore
+    from codex_bridge.workflows.strict_executor import _initialize_d6_execution_checkpoint_store
+
+    _run_id, _root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "d6-root-ped-failure",
+        with_variables=True,
+    )
+    root = Path(root_text)
+    bootstrap = json.loads(Path(bootstrap_text).read_text(encoding="utf-8"))
+    snapshot = D6PinnedRevisionSnapshot.reopen_from_binding(
+        root,
+        bootstrap["manifest_json"],
+        bootstrap["anchor_json"],
+    )
+
+    def fail_initialize(cls: Any, *_args: Any, **_kwargs: Any) -> Any:
+        del cls
+        raise RuntimeError("injected PED initialization failure")
+
+    monkeypatch.setattr(
+        ExecutionCheckpointStore,
+        "initialize_new_database",
+        classmethod(fail_initialize),
+    )
+    assert not _initialize_d6_execution_checkpoint_store(root, snapshot.context.manifest)
+    assert not (root / "execution_checkpoints.sqlite").exists()
+
+    result = _run_worker(root_text, bootstrap_text, "start")
+    assert result.returncode == 0, result.stdout + result.stderr
+    result_line = next(
+        line for line in result.stdout.splitlines() if line.startswith("D6_I3A_RESULT=")
+    )
+    assert json.loads(result_line.partition("=")[2]) == {"accepted": True, "seen": 4}
+    assert not (root / "execution_checkpoints.sqlite").exists()
+    rows = _read_dbos_rows(root / "dbos.sqlite")
+    assert len(rows) == 9
+    assert len({row[0] for row in rows}) == 9
+
+
+@pytest.mark.parametrize("execution_kind", ["root", "child"])
+@pytest.mark.parametrize("failure", ["PRE", "POST", "evidence"])
+def test_d6_ped_write_and_evidence_failures_do_not_change_interpreter_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    execution_kind: str,
+    failure: str,
+) -> None:
+    from codex_bridge.workflows.d6_child_ledger_v2 import ChildInvocationLedgerV2
+    from codex_bridge.workflows.execution_checkpoints import (
+        EvidenceReference,
+        ExecutionCheckpointStore,
+    )
+    from codex_bridge.workflows.interpreter import Interpreter
+    from codex_bridge.workflows.strict_executor import (
+        _d6_execution_checkpoint_binding,
+        _ExecutionCheckpointRecorder,
+        _initialize_d6_execution_checkpoint_store,
+    )
+
+    _run_id, _root_workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / f"d6-ped-{execution_kind}-{failure}",
+        with_variables=False,
+    )
+    root = Path(root_text)
+    snapshot, prepared = _prepare_root_child(root_text, bootstrap_text)
+    manifest = snapshot.context.manifest
+    ledger = ChildInvocationLedgerV2(root, snapshot.context)
+    original_child_binding = ledger.read_child_record(prepared.binding.invocation_sha256).binding
+    if execution_kind == "root":
+        run_directory = root
+        child_binding = None
+        revision = snapshot.revision(manifest.definition_id, manifest.definition_revision)
+        assert _initialize_d6_execution_checkpoint_store(run_directory, manifest)
+    else:
+        run_directory = root / "children" / prepared.binding.child_execution_id
+        child_binding = prepared.binding
+        revision = snapshot.revision(
+            prepared.binding.child_definition_id,
+            prepared.binding.child_definition_revision,
+        )
+    binding = _d6_execution_checkpoint_binding(manifest, child_binding)
+    store = ExecutionCheckpointStore.open_existing(run_directory, binding)
+    unavailable: list[tuple[str | None, tuple[int, ...] | None]] = []
+    recorder = _ExecutionCheckpointRecorder(
+        run_directory,
+        manifest,
+        store,
+        execution_id=binding.execution_id,
+        definition_id=binding.definition_id,
+        definition_revision=binding.definition_revision,
+        binding_digest=binding.binding_digest,
+        invocation_domain="codexbridge.d6-ped-invocation.v1",
+        unavailable_callback=lambda node_pointer, vector: unavailable.append(
+            (node_pointer, vector)
+        ),
+    )
+    if failure == "PRE":
+        monkeypatch.setattr(
+            store,
+            "append_pre",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("PRE failure")),
+        )
+    elif failure == "POST":
+        monkeypatch.setattr(
+            store,
+            "append_post",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("POST failure")),
+        )
+
+    dispatched: list[tuple[str, tuple[int, ...]]] = []
+
+    def child_handler(
+        _identity: str,
+        _task_name: str,
+        _task_spec: dict[str, Any],
+        _task_input: Any,
+        _variables: dict[str, Any],
+        node_pointer: str,
+        iteration_vector: tuple[int, ...],
+    ) -> dict[str, Any]:
+        dispatched.append((node_pointer, iteration_vector))
+        bad_identity: Any = {"receipt": "verified"}
+        if failure == "evidence":
+            bad_identity = {"unserializable": object()}
+        recorder.add_evidence(
+            node_pointer,
+            iteration_vector,
+            EvidenceReference("d6-child-ledger-receipt", bad_identity, "a" * 64),
+        )
+        return {"accepted": True, "item": "alpha", "optional": "default"}
+
+    interpreter = Interpreter(
+        revision.definition,
+        strict_variable_runtime=None,
+        _strict_contract_override=revision.contract,
+        _d6_child_call_handler=child_handler,
+        _allow_d6_calls=True,
+        _d6_observation_enabled=True,
+        execution_checkpoint_hook=recorder.record,
+    )
+    input_value = {"items": ["alpha", "beta"]} if execution_kind == "root" else {"item": "alpha"}
+    result = interpreter.run(input_value)
+    if execution_kind == "root":
+        assert result == {"accepted": True, "seen": 2}
+        assert len(dispatched) == 4
+        node_suffix = "/invoke_child"
+    else:
+        assert result == {"accepted": True, "item": "alpha", "optional": "default"}
+        assert len(dispatched) == 1
+        node_suffix = "/invoke_grandchild"
+    assert (
+        ledger.read_child_record(prepared.binding.invocation_sha256).binding
+        == original_child_binding
+    )
+    records = store.list_checkpoints(limit=1000)
+    assert unavailable
+    if failure == "PRE":
+        assert records == ()
+    elif failure == "POST":
+        assert records and all(record.kind == "PRE" for record in records)
+    else:
+        call_posts = [
+            record
+            for record in records
+            if record.kind == "POST" and record.invocation.node_pointer.endswith(node_suffix)
+        ]
+        assert call_posts == []
 
 
 def test_invalid_child_input_fails_before_native_child_dispatch(tmp_path: Path) -> None:

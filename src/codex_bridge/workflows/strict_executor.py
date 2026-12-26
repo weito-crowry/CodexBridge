@@ -1733,6 +1733,160 @@ def _execution_checkpoint_binding(manifest: Any) -> ExecutionCheckpointRunBindin
     )
 
 
+def _d6_execution_checkpoint_binding(
+    manifest: Any,
+    child_binding: Any | None = None,
+) -> ExecutionCheckpointRunBinding:
+    """Bind one D6 PED store to its verified root or child execution identity."""
+    if child_binding is None:
+        return ExecutionCheckpointRunBinding(
+            run_id=manifest.run_id,
+            workflow_id=manifest.workflow_id,
+            execution_id=manifest.run_id,
+            definition_id=manifest.definition_id,
+            definition_revision=manifest.definition_revision,
+            source_sha256=manifest.source_sha256,
+            contract_sha256=manifest.contract_sha256,
+            binding_digest=manifest.binding_digest,
+            normalized_input_sha256=manifest.normalized_input_sha256,
+        )
+    return ExecutionCheckpointRunBinding(
+        run_id=manifest.run_id,
+        workflow_id=child_binding.child_workflow_id,
+        execution_id=child_binding.child_execution_id,
+        definition_id=child_binding.child_definition_id,
+        definition_revision=child_binding.child_definition_revision,
+        source_sha256=child_binding.child_source_sha256,
+        contract_sha256=child_binding.child_contract_sha256,
+        binding_digest=child_binding.child_definition_binding_digest,
+        normalized_input_sha256=child_binding.normalized_input_sha256,
+    )
+
+
+def _d6_execution_checkpoint_diagnostic_sink(
+    run_directory: Path,
+    manifest: Any,
+    *,
+    execution_id: str | None = None,
+    node_pointer: str | None = None,
+    iteration_vector: tuple[int, ...] | None = None,
+) -> Callable[[], None]:
+    try:
+        from .workflow_diagnostics import d6_workflow_diagnostic_identity
+
+        context: dict[str, Any] = {
+            "stage": "execution_checkpoint",
+            "reason_code": "observation_unavailable",
+            "source": "interpreter",
+        }
+        if execution_id is not None:
+            context["execution_id"] = execution_id
+        if node_pointer is not None and iteration_vector is not None:
+            context["node_pointer"] = node_pointer
+            context["iteration_vector"] = list(iteration_vector)
+        sink = workflow_diagnostic_sink(
+            run_directory,
+            d6_workflow_diagnostic_identity(manifest),
+            context=context,
+        )
+    except Exception:
+        return lambda: None
+
+    def record() -> None:
+        try:
+            sink({})
+        except Exception:
+            return
+
+    return record
+
+
+def _initialize_d6_execution_checkpoint_store(
+    run_directory: Path,
+    manifest: Any,
+    child_binding: Any | None = None,
+    *,
+    diagnostic_directory: Path | None = None,
+) -> bool:
+    """Best-effort PED initialization at a verified new D6 directory boundary."""
+    try:
+        binding = _d6_execution_checkpoint_binding(manifest, child_binding)
+        ExecutionCheckpointStore.initialize_new_database(run_directory, binding)
+        return True
+    except Exception:
+        execution_id = (
+            getattr(child_binding, "child_execution_id", None)
+            if child_binding is not None
+            else getattr(manifest, "run_id", None)
+        )
+        _d6_execution_checkpoint_diagnostic_sink(
+            run_directory if diagnostic_directory is None else diagnostic_directory,
+            manifest,
+            execution_id=execution_id if type(execution_id) is str else None,
+        )()
+        return False
+
+
+def _inspect_optional_d6_execution_checkpoint_store(
+    run_directory: Path,
+    manifest: Any,
+    child_binding: Any,
+    *,
+    missing_is_unavailable: bool = True,
+    diagnostic_directory: Path | None = None,
+) -> ExecutionCheckpointStore | None:
+    """Inspect an existing optional child PED without creating or repairing it."""
+    database = run_directory / "execution_checkpoints.sqlite"
+    try:
+        from .strict_variables import _is_symlink_or_junction
+
+        related_paths = tuple(
+            run_directory / f"execution_checkpoints.sqlite{suffix}"
+            for suffix in ("", "-wal", "-shm", "-journal")
+        )
+        if any(_is_symlink_or_junction(path) for path in related_paths):
+            raise OSError
+    except Exception:
+        _d6_execution_checkpoint_diagnostic_sink(
+            run_directory if diagnostic_directory is None else diagnostic_directory,
+            manifest,
+            execution_id=(
+                child_binding.child_execution_id
+                if type(getattr(child_binding, "child_execution_id", None)) is str
+                else None
+            ),
+        )()
+        return None
+    if not database.exists():
+        if missing_is_unavailable:
+            _d6_execution_checkpoint_diagnostic_sink(
+                run_directory if diagnostic_directory is None else diagnostic_directory,
+                manifest,
+                execution_id=(
+                    child_binding.child_execution_id
+                    if type(getattr(child_binding, "child_execution_id", None)) is str
+                    else None
+                ),
+            )()
+        return None
+    try:
+        binding = _d6_execution_checkpoint_binding(manifest, child_binding)
+        store = ExecutionCheckpointStore.open_existing(run_directory, binding)
+        store.inspect()
+        return store
+    except Exception:
+        _d6_execution_checkpoint_diagnostic_sink(
+            run_directory if diagnostic_directory is None else diagnostic_directory,
+            manifest,
+            execution_id=(
+                child_binding.child_execution_id
+                if type(getattr(child_binding, "child_execution_id", None)) is str
+                else None
+            ),
+        )()
+        return None
+
+
 def _execution_checkpoint_diagnostic_sink(
     run_directory: Path,
     manifest: Any,
@@ -1792,10 +1946,25 @@ class _ExecutionCheckpointRecorder:
         run_directory: Path,
         manifest: Any,
         store: ExecutionCheckpointStore,
+        *,
+        execution_id: str | None = None,
+        definition_id: str | None = None,
+        definition_revision: int | None = None,
+        binding_digest: str | None = None,
+        invocation_domain: str = "codexbridge.strict-v2-ped-invocation.v1",
+        unavailable_callback: Callable[[str | None, tuple[int, ...] | None], None] | None = None,
     ) -> None:
         self.run_directory = run_directory
         self.manifest = manifest
         self.store = store
+        self.execution_id = manifest.run_id if execution_id is None else execution_id
+        self.definition_id = manifest.definition_id if definition_id is None else definition_id
+        self.definition_revision = (
+            manifest.definition_revision if definition_revision is None else definition_revision
+        )
+        self.binding_digest = manifest.binding_digest if binding_digest is None else binding_digest
+        self.invocation_domain = invocation_domain
+        self.unavailable_callback = unavailable_callback
         self.pending_evidence: dict[tuple[str, tuple[int, ...]], list[EvidenceReference]] = {}
         self.evidence: dict[tuple[str, tuple[int, ...], int, str], list[EvidenceReference]] = {}
         self.variable_mutations: dict[tuple[str, tuple[int, ...], int, str], dict[str, Any]] = {}
@@ -1810,6 +1979,12 @@ class _ExecutionCheckpointRecorder:
         node_pointer: str | None = None,
         iteration_vector: tuple[int, ...] | None = None,
     ) -> None:
+        if self.unavailable_callback is not None:
+            try:
+                self.unavailable_callback(node_pointer, iteration_vector)
+            except Exception:
+                return
+            return
         _execution_checkpoint_diagnostic_sink(
             self.run_directory,
             self.manifest,
@@ -1869,8 +2044,8 @@ class _ExecutionCheckpointRecorder:
                 return None
             invocation_id = sha256_json(
                 {
-                    "domain": "codexbridge.strict-v2-ped-invocation.v1",
-                    "binding_digest": self.manifest.binding_digest,
+                    "domain": self.invocation_domain,
+                    "binding_digest": self.binding_digest,
                     "task_identity": task_identity,
                     "node_pointer": node_pointer,
                     "iteration_vector": list(iteration_vector),
@@ -1879,9 +2054,9 @@ class _ExecutionCheckpointRecorder:
                 }
             )
             return NodeInvocationIdentity(
-                execution_id=self.manifest.run_id,
-                definition_id=self.manifest.definition_id,
-                definition_revision=self.manifest.definition_revision,
+                execution_id=self.execution_id,
+                definition_id=self.definition_id,
+                definition_revision=self.definition_revision,
                 node_pointer=node_pointer,
                 iteration_vector=tuple(iteration_vector),
                 invocation_id=invocation_id,
@@ -1957,6 +2132,51 @@ class _ExecutionCheckpointRecorder:
                 self.evidence.pop(invocation_key, None)
                 self.variable_mutations.pop(invocation_key, None)
                 self.pre_written.discard(invocation_key)
+
+
+def _open_d6_execution_checkpoint_recorder(
+    run_directory: Path,
+    manifest: Any,
+    child_binding: Any | None = None,
+    *,
+    diagnostic_directory: Path | None = None,
+) -> _ExecutionCheckpointRecorder | None:
+    try:
+        binding = _d6_execution_checkpoint_binding(manifest, child_binding)
+        store = ExecutionCheckpointStore.open_existing(run_directory, binding)
+        store.inspect()
+        recorder = _ExecutionCheckpointRecorder(
+            run_directory,
+            manifest,
+            store,
+            execution_id=binding.execution_id,
+            definition_id=binding.definition_id,
+            definition_revision=binding.definition_revision,
+            binding_digest=binding.binding_digest,
+            invocation_domain="codexbridge.d6-ped-invocation.v1",
+            unavailable_callback=lambda node_pointer, iteration_vector: (
+                _d6_execution_checkpoint_diagnostic_sink(
+                    run_directory if diagnostic_directory is None else diagnostic_directory,
+                    manifest,
+                    execution_id=binding.execution_id,
+                    node_pointer=node_pointer,
+                    iteration_vector=iteration_vector,
+                )()
+            ),
+        )
+        return recorder
+    except Exception:
+        _d6_execution_checkpoint_diagnostic_sink(
+            run_directory if diagnostic_directory is None else diagnostic_directory,
+            manifest,
+            execution_id=(
+                child_binding.child_execution_id
+                if child_binding is not None
+                and type(getattr(child_binding, "child_execution_id", None)) is str
+                else getattr(manifest, "run_id", None)
+            ),
+        )()
+        return None
 
 
 def _record_verified_d5_checkpoint_evidence(

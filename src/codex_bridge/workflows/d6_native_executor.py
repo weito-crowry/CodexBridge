@@ -45,6 +45,7 @@ from .d6_variable_runtime import (
     configure_d6_variable_durable_hooks,
     open_d6_root_variable_runtime,
 )
+from .execution_checkpoints import EvidenceReference
 from .execution_layout_pins import WorkflowExecutionLayoutPinStore
 from .interpreter import (
     D6AgentActionHandler,
@@ -657,6 +658,7 @@ def _make_runtime_handlers(
     agent_scope: Any,
     scope_plan: StructuredLoopPlan | None,
     allowed_roots: list[str] | None,
+    checkpoint_recorder: Any | None,
 ) -> tuple[
     D6ChildCallHandler,
     D6PureActionHandler,
@@ -817,6 +819,48 @@ def _make_runtime_handlers(
             fresh_receipt = prepared_child.variable_runtime.read_child_output()
             if canonical_json(fresh_receipt) != output_json:
                 raise D6NativeExecutionError()
+            if checkpoint_recorder is not None:
+                try:
+                    output_sha256 = sha256_json(receipt)
+                    receipt_identity = {
+                        "invocation_sha256": binding.invocation_sha256,
+                        "binding_sha256": binding.binding_sha256,
+                        "child_execution_id": binding.child_execution_id,
+                        "child_workflow_id": binding.child_workflow_id,
+                        "output_sha256": output_sha256,
+                    }
+                    dbos_identity = {
+                        "invocation_sha256": binding.invocation_sha256,
+                        "binding_sha256": binding.binding_sha256,
+                        "child_workflow_id": handle.workflow_id,
+                        "parent_workflow_id": parent_workflow_id,
+                        "status": status,
+                    }
+                    checkpoint_recorder.add_evidence(
+                        node_pointer,
+                        iteration_vector,
+                        EvidenceReference(
+                            "d6-child-ledger-receipt",
+                            receipt_identity,
+                            sha256_json(receipt_identity),
+                        ),
+                    )
+                    checkpoint_recorder.add_evidence(
+                        node_pointer,
+                        iteration_vector,
+                        EvidenceReference(
+                            "d6-child-dbos-workflow",
+                            dbos_identity,
+                            sha256_json(
+                                {
+                                    "identity": dbos_identity,
+                                    "result_sha256": sha256_json(native_result),
+                                }
+                            ),
+                        ),
+                    )
+                except Exception:
+                    checkpoint_recorder.unavailable(node_pointer, iteration_vector)
             return parse_strict_json(output_json)
         except D6NativeExecutionError:
             raise
@@ -1024,6 +1068,9 @@ def _execute_d6_native_root_body(
             execution_identity,
             scope_plan=scope_plan,
         )
+        from .strict_executor import _open_d6_execution_checkpoint_recorder
+
+        checkpoint_recorder = _open_d6_execution_checkpoint_recorder(root, manifest)
         handlers = _make_runtime_handlers(
             root_directory=str(root),
             manifest_json=manifest_json,
@@ -1039,6 +1086,7 @@ def _execute_d6_native_root_body(
             agent_scope=agent_scope,
             scope_plan=scope_plan,
             allowed_roots=allowed_roots,
+            checkpoint_recorder=checkpoint_recorder,
         )
         configure_d6_variable_durable_hooks(
             variable_runtime.runtime_adapter,
@@ -1087,6 +1135,9 @@ def _execute_d6_native_root_body(
                 _d6_pure_action_handler=handlers[1],
                 _d6_agent_action_handler=handlers[2],
                 _d6_git_action_handler=handlers[3],
+                execution_checkpoint_hook=(
+                    checkpoint_recorder.record if checkpoint_recorder is not None else None
+                ),
                 _allow_d6_calls=True,
                 _d6_observation_enabled=True,
                 observer=diagnostic_observer,
@@ -1195,6 +1246,16 @@ def execute_d6_native_child_workflow(
         contract = revision.contract
         if type(contract) is not CompiledContract:
             raise D6NativeExecutionError()
+        manifest = snapshot.context.manifest
+        child_directory = root / "children" / binding.child_execution_id
+        from .strict_executor import _open_d6_execution_checkpoint_recorder
+
+        checkpoint_recorder = _open_d6_execution_checkpoint_recorder(
+            child_directory,
+            manifest,
+            binding,
+            diagnostic_directory=root,
+        )
         scope_plan = prepared.variable_runtime.runtime_adapter._scope_plan
         agent_scope = open_d6_agent_scope_v1(
             snapshot,
@@ -1216,13 +1277,13 @@ def execute_d6_native_child_workflow(
             agent_scope=agent_scope,
             scope_plan=scope_plan,
             allowed_roots=allowed_roots,
+            checkpoint_recorder=checkpoint_recorder,
         )
         configure_d6_variable_durable_hooks(
             prepared.variable_runtime.runtime_adapter,
             prepared.variable_runtime.checkpoint_context_json,
             agent_action_handler=handlers[2],
         )
-        manifest = snapshot.context.manifest
         execution_identity = prepared.variable_runtime.checkpoint_identity
         observation = open_d6_node_observation_attempt(
             root,
@@ -1265,6 +1326,9 @@ def execute_d6_native_child_workflow(
                 _d6_pure_action_handler=handlers[1],
                 _d6_agent_action_handler=handlers[2],
                 _d6_git_action_handler=handlers[3],
+                execution_checkpoint_hook=(
+                    checkpoint_recorder.record if checkpoint_recorder is not None else None
+                ),
                 _allow_d6_calls=True,
                 _d6_observation_enabled=True,
                 observer=diagnostic_observer,
