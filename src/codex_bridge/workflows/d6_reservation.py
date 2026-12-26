@@ -352,6 +352,13 @@ class D6RootReservationCoordinator:
                 run_id,
                 agent_config=agent_config,
             )
+            if verified.replayed is not True:
+                from .strict_executor import _initialize_d6_execution_checkpoint_store
+
+                _initialize_d6_execution_checkpoint_store(
+                    verified.run_directory,
+                    verified.context.manifest,
+                )
             return D6ReservedRootV1(
                 reservation=verified.reservation,
                 context=verified.context,

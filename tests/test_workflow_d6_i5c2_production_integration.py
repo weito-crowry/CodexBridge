@@ -501,7 +501,13 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
                 "seen": 2,
                 "verdicts": ["NG", "OK"],
             }
-            assert not (state_root / run_id / "execution_checkpoints.sqlite").exists()
+            ped_database = state_root / run_id / "execution_checkpoints.sqlite"
+            assert ped_database.is_file()
+            with sqlite3.connect(ped_database) as connection:
+                ped_binding = connection.execute(
+                    "SELECT run_id, workflow_id, execution_id FROM run_binding"
+                ).fetchone()
+            assert ped_binding == (run_id, workflow_id, run_id)
 
             detail_run = await client.get(f"{_WORKFLOWS}/{workflow_id}", headers=_authorized())
             listed_runs = await client.get(_WORKFLOWS, headers=_authorized())

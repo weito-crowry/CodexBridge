@@ -460,6 +460,8 @@ def test_private_d6_reservation_materializes_and_reopens_without_worker_start(
         D6ReservationNeedsReconciliation,
         D6RootReservationCoordinator,
     )
+    from codex_bridge.workflows.execution_checkpoints import ExecutionCheckpointStore
+    from codex_bridge.workflows.strict_executor import _d6_execution_checkpoint_binding
 
     state_root = tmp_path / "state"
     StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
@@ -493,6 +495,13 @@ def test_private_d6_reservation_materializes_and_reopens_without_worker_start(
     assert (reserved.run_directory / _SNAPSHOT_DIRECTORY / "input.json").is_file()
     assert (reserved.run_directory / "variables.sqlite").is_file()
     assert (reserved.run_directory / "child-invocations.sqlite").is_file()
+    ped_database = reserved.run_directory / "execution_checkpoints.sqlite"
+    assert ped_database.is_file()
+    ped_store = ExecutionCheckpointStore.open_existing(
+        reserved.run_directory,
+        _d6_execution_checkpoint_binding(reserved.context.manifest),
+    )
+    assert ped_store.read_binding().execution_id == reserved.reservation.run_id
     assert not (reserved.run_directory / "dbos.sqlite").exists()
     assert worker_manager._records == {}
     assert (
@@ -511,6 +520,9 @@ def test_private_d6_reservation_materializes_and_reopens_without_worker_start(
     assert reopened.reservation == reserved.reservation
     assert reopened.context.graph_plan.graph_sha256 == reserved.context.graph_plan.graph_sha256
 
+    # Idempotent request replay must not restore a missing optional PED store.
+    ped_database.unlink()
+
     replay = service._reserve_d6_root(
         definition_id=root_id,
         revision=1,
@@ -520,6 +532,7 @@ def test_private_d6_reservation_materializes_and_reopens_without_worker_start(
     )
     assert replay.replayed is True
     assert replay.reservation.run_id == reserved.reservation.run_id
+    assert not ped_database.exists()
     assert len(_root_run_directories(state_root)) == 1
 
     with sqlite3.connect(state_root / "requests.sqlite") as connection:

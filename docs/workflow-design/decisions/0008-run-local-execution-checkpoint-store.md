@@ -1,7 +1,7 @@
 # ADR 0008: run-local execution checkpoint store
 
-- **Status:** R1-A実装済み、R1-B/C1承認済み接続契約（R1-B: TaskHub #892 comment 2265、#898 comment 2266、#899 comment 2269; R1-C1: #903 comment 2283）
-- **対象:** R1-A checkpoint data contract and SQLite store; R1-B/C1 strict-v2 integration
+- **Status:** R1-A/B/C1実装済み、R1-C2承認済みD6接続（C2: TaskHub #904 comment 2296）
+- **対象:** R1-A checkpoint data contract and SQLite store; R1-B/C1/C2 runtime integration
 - **関連:** [R1設計決定](../../workflow-design/README.md)、[ADR 0003: run-local変数DB](0003-run-local-variable-store-and-manifest-v2.md)、[ADR 0004: SQLite DDL](0004-sqlite-ddl-and-schema-migration.md)
 
 このADRはR1-Aの永続データ契約を記録します。R1-Aは新しいrun-local execution_checkpoints.sqlite とその専用store APIだけを実装します。Workflow runtime、worker、DBOS、既存DB/API/MCP/GUIには接続しません。既存DBや旧Runは変更しません。
@@ -94,3 +94,21 @@ R1-C1 extends the existing strict-v2 PED connection to format-2 D5 structured lo
 ### Unsupported boundaries
 
 R1-C1 does not add D6/child PED records, legacy support, restoration/replay behavior or APIs, GUI exposure, database migrations, or inference for unavailable signal-node output/next-position values. It does not treat a missing PRE as permission to fabricate POST data. These boundaries remain excluded from this contract.
+
+## R1-C2: format-3 D6 root and child integration
+
+R1-C2 connects the existing run-local store to new format-3 D6 root and child executions. Root and child each own a separate `execution_checkpoints.sqlite` in their existing execution directory. The root binding uses the verified root manifest identity. A child binding uses the existing child execution/workflow IDs and pinned child revision source, contract, definition binding, and normalized-input digests. The root run ID remains the store run ID; the child execution ID is the node invocation execution ID. Store identity does not change the child invocation digest, deterministic DBOS workflow ID, or child-ledger uniqueness key.
+
+### Initialization and existing-child behavior
+
+- Root PED initialization occurs only after a new format-3 reservation has been verified and before worker start. Idempotent request replay and worker restart never initialize or repair a store. The executor uses `open_existing`; missing or invalid PED produces a value-free diagnostic and does not change normal execution.
+- A new child PED is initialized inside `_materialize_child`, after the pinned child manifest, normalized input, variables, and their binding have been materialized and validated, before the stage is atomically published. Initialization is best effort and cannot invalidate the child's existing durable records or alter its workflow identity.
+- An existing child directory is only verified and opened. A present PED is inspected against the expected binding; a missing or invalid PED is diagnostic-only and is not created. PED database and SQLite sidecars are the only additional child-directory whitelist entries. Symlink/junction and child-file validation remain in force.
+
+### D6 interpreter boundaries and verified evidence
+
+- Root and child interpreters receive the existing optional checkpoint hook. It records the actual effective input and phase variables/control at PRE. POST follows normal action return, output transformation, export/context reflection, and branch/next-position resolution. Existing iteration vector, scope, and ordinal are used, including nested D5 loop execution. Identical node pointers in distinct root/child executions use distinct execution identities and stores.
+- A parent child-call POST may include only evidence added after the existing prepare, materialize, DBOS child start/result/status checks, verified child output envelope, child-ledger receipt, and current child-output readback all succeed. The parent interpreter remains responsible for completing output/export/control and emitting POST. The child independently records its own nodes.
+- D6 pure, Agent, and Git handlers keep their existing execution path. No successful external side effect is inferred from an ordinary POST. PED initialization, serialization, append, evidence, conflict, or capacity failures are value-free diagnostics only; they do not change workflow results, DBOS steps, child ledgers, dispatch counts, or terminal state. A missing PRE never produces POST.
+
+R1-C2 does not change D6 observation journals, DBOS steps/schema, root/child manifest or child-ledger schema, contracts, or API/MCP/GUI/legacy paths. It does not backfill old runs or perform restore execution. DBOS replay/child-start fault reconciliation and historical D6 file-digest comparisons remain R1-C3 work.

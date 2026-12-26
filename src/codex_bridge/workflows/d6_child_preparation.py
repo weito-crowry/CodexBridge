@@ -631,6 +631,14 @@ class D6ChildWorkflowPreparer:
             )
             variable_binding = _variable_binding(binding, record.created_at)
             StrictWorkflowVariableStore(stage).initialize_new_database(variable_binding)
+            from .strict_executor import _initialize_d6_execution_checkpoint_store
+
+            _initialize_d6_execution_checkpoint_store(
+                stage,
+                self._snapshot.context.manifest,
+                binding,
+                diagnostic_directory=root,
+            )
             self._verify_child_directory(
                 stage,
                 binding,
@@ -685,11 +693,21 @@ class D6ChildWorkflowPreparer:
         required = {_CHILD_MANIFEST_FILENAME, _CHILD_INPUT_FILENAME, _VARIABLES_FILENAME}
         if stage_owner:
             required.add(_STAGE_OWNER_FILENAME)
-        allowed = required | {
-            f"{_VARIABLES_FILENAME}-wal",
-            f"{_VARIABLES_FILENAME}-shm",
-            f"{_VARIABLES_FILENAME}-journal",
+        checkpoint_files = {
+            "execution_checkpoints.sqlite",
+            "execution_checkpoints.sqlite-wal",
+            "execution_checkpoints.sqlite-shm",
+            "execution_checkpoints.sqlite-journal",
         }
+        allowed = (
+            required
+            | checkpoint_files
+            | {
+                f"{_VARIABLES_FILENAME}-wal",
+                f"{_VARIABLES_FILENAME}-shm",
+                f"{_VARIABLES_FILENAME}-journal",
+            }
+        )
         try:
             from .task_tree import classify_task_tree
 
@@ -739,6 +757,15 @@ class D6ChildWorkflowPreparer:
             revision.contract,
         )
         variable_store.verify_complete_state_readonly()
+        from .strict_executor import _inspect_optional_d6_execution_checkpoint_store
+
+        _inspect_optional_d6_execution_checkpoint_store(
+            directory,
+            self._snapshot.context.manifest,
+            binding,
+            missing_is_unavailable=not stage_owner,
+            diagnostic_directory=self._snapshot.directory.parent.resolve(strict=True),
+        )
 
 
 def restore_prepared_child_input_v1(
