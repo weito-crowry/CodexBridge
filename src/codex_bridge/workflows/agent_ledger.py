@@ -1213,12 +1213,20 @@ def _validate_result_for_record(
                 error=result.error,
             )
             expected = result_from_observation(record.invocation_id, request_model, observation)
+            if expected.to_json() != result.to_json():
+                # Fresh Agent observations can use safe normalization; old rows stay strict.
+                normalized_expected = result_from_observation(
+                    record.invocation_id,
+                    request_model,
+                    observation,
+                    allow_response_normalization=True,
+                )
+                if normalized_expected.to_json() != result.to_json():
+                    raise AgentLedgerIntegrityError("read-only Agent result semantics are invalid")
         except Exception:
             raise AgentLedgerIntegrityError(
                 "read-only Agent result semantics are invalid"
             ) from None
-        if expected.to_json() != result.to_json():
-            raise AgentLedgerIntegrityError("read-only Agent result semantics are invalid")
         return
     if record.operation == "interrupt":
         if owned is not None:

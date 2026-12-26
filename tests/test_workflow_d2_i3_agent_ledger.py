@@ -12,8 +12,10 @@ from codex_bridge.workflows.agent_contracts import (
     AgentRequest,
     AgentResult,
     DispatchReceipt,
+    Observation,
     PreparedProviderRequest,
     TargetContext,
+    result_from_observation,
 )
 from codex_bridge.workflows.contracts import canonical_json
 
@@ -89,6 +91,7 @@ def _read_only_request(
     context: TargetContext | None = None,
     *,
     timeout: int | None = None,
+    response: dict[str, object] | None = None,
 ) -> AgentRequest:
     target = context or _target_context()
     return AgentRequest(
@@ -100,7 +103,7 @@ def _read_only_request(
         handle=handle,
         options=None,
         prompt=None,
-        response={"format": "text"},
+        response=response or {"format": "text"},
         wait=None,
         timeout_seconds=timeout,
     )
@@ -576,6 +579,63 @@ def test_read_only_invocations_use_none_dispatch_and_are_never_claimable(tmp_pat
     assert [record.dispatch_state for record in records] == ["PREPARED", "NONE", "NONE"]
     assert [record.operation for record in records] == ["invoke", "observe", "wait"]
     assert ledger.list_owned_handles() == ()
+
+
+def test_existing_strict_output_invalid_result_remains_replayable_after_normalization(
+    tmp_path: Path,
+) -> None:
+    module = _ledger_module()
+    run_directory = tmp_path / "isolated-run"
+    run_directory.mkdir()
+    ledger = module.AgentInvocationLedger.initialize_new_database(
+        run_directory, _binding(), _target_context()
+    )
+    handle = {"thread_id": "thread_123456", "turn_id": "turn_123456"}
+    request = _read_only_request(
+        "observe",
+        handle,
+        response={
+            "format": "json",
+            "schema": {
+                "type": "object",
+                "properties": {"verdict": {"type": "string"}},
+                "required": ["verdict"],
+                "additionalProperties": False,
+            },
+        },
+    )
+    record = ledger.prepare_invoke(
+        "/do/0/observe",
+        [],
+        PreparedProviderRequest(request, _target_context()),
+        created_ms=1,
+    )
+    observation = Observation(
+        "COMPLETED",
+        handle=handle,
+        remote_state="completed",
+        final_text='{"verdict":"OK","memory_citation":""}',
+    )
+    legacy_result = result_from_observation(record.invocation_id, request, observation)
+
+    assert legacy_result.status == "FAILED"
+    assert legacy_result.error is not None and legacy_result.error["code"] == "output_invalid"
+    ledger.save_result(record.invocation_id, legacy_result)
+
+    reopened = module.AgentInvocationLedger.open_existing(
+        run_directory, _binding(), _target_context()
+    )
+    stored = reopened.get_invocation(record.invocation_id)
+    assert stored.result_json == legacy_result.to_json()
+    assert (
+        result_from_observation(
+            record.invocation_id,
+            request,
+            observation,
+            allow_response_normalization=True,
+        ).status
+        == "SUCCEEDED"
+    )
 
 
 def test_read_only_owned_handle_lookup_updates_only_exact_prior_owner(tmp_path: Path) -> None:
