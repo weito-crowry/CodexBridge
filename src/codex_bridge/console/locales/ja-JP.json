@@ -977,6 +977,8 @@
   "Workflow management": "ワークフロー管理",
   "Definitions": "定義",
   "Run history": "実行履歴",
+  "Show run history": "実行履歴を表示",
+  "Hide run history": "実行履歴を隠す",
   "Filter loaded runs": "取得済みRunを絞り込み",
   "Run history has not been loaded.": "実行履歴はまだ取得されていません。",
   "Loading run history…": "実行履歴を取得中…",

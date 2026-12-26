@@ -5733,7 +5733,12 @@ def test_v2_workflow_sidebar_only_shows_project_and_definition_titles(
     assert navigation.definitions_button.isHidden()
     assert navigation.run_history_button.isHidden()
     assert navigation.definition_search_edit.isHidden()
-    assert window._shell.workflow_page.history_scope_selector.isVisible()
+    workflow_page = window._shell.workflow_page
+    assert not workflow_page.history_panel.isVisible()
+    assert not workflow_page.history_scope_selector.isVisible()
+    workflow_page.history_panel_toggle_button.click()
+    assert workflow_page.history_panel.isVisible()
+    assert workflow_page.history_scope_selector.isVisible()
     assert any(call["kind"] == "list" for call in calls)
 
 

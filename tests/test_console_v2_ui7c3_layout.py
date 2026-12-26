@@ -5,6 +5,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
+    QGraphicsPathItem,
     QLabel,
     QPushButton,
     QSplitter,
@@ -262,6 +263,184 @@ def test_definition_graph_resize_fit_is_v2_opt_in_and_preserves_manual_pan_zoom(
     assert abs(resized_center.x() - pan_center.x()) < 120
     assert abs(resized_center.y() - pan_center.y()) < 120
     v2.close()
+
+
+def test_definition_graph_node_edge_and_multi_selection_preserve_viewport() -> None:
+    application = _app()
+    widget = WorkflowDefinitionGraphWidget(presentation_mode="v2")
+    widget.resize(1_000, 700)
+    widget.show()
+    _process_layout(application)
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: selection, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n"
+        "  - first: {set: {value: 1}}\n"
+        "  - second: {set: {value: 2}}\n"
+        "  - choose:\n"
+        "      switch:\n"
+        "        - one: {when: '${ .route }', then: first}\n"
+        "        - default: {then: second}\n"
+    )
+    assert widget.set_source(source)
+    QTest.qWait(15)
+    _process_layout(application)
+
+    view = widget.graph_view
+    initial_transform = view.transform()
+    initial_center = view.mapToScene(view.viewport().rect().center())
+    node_positions = {pointer: item.pos() for pointer, item in widget._display_items.items()}
+    edge_paths = {
+        item.data(7): item.path()
+        for item in widget._edge_items
+        if isinstance(item, QGraphicsPathItem)
+    }
+
+    first = widget.node_items["/do/0/first"]
+    first_position = view.mapFromScene(first.sceneBoundingRect().center())
+    if view.viewport().rect().contains(first_position):
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=first_position)
+    else:
+        assert widget.select_node("/do/0/first")
+    QTest.qWait(15)
+    _process_layout(application)
+    assert view.transform() == initial_transform
+    center = view.mapToScene(view.viewport().rect().center())
+    assert abs(center.x() - initial_center.x()) < 0.5
+    assert abs(center.y() - initial_center.y()) < 0.5
+
+    edge = next(
+        item
+        for item in widget._edge_items
+        if isinstance(item, QGraphicsPathItem) and item.data(8) is not None
+    )
+    assert widget.select_edge(edge.data(8))
+    QTest.qWait(15)
+    _process_layout(application)
+    assert view.transform() == initial_transform
+    center = view.mapToScene(view.viewport().rect().center())
+    assert abs(center.x() - initial_center.x()) < 0.5
+    assert abs(center.y() - initial_center.y()) < 0.5
+
+    assert widget._replace_node_selection({"/do/0/first", "/do/1/second"})
+    QTest.qWait(15)
+    _process_layout(application)
+    assert view.transform() == initial_transform
+    center = view.mapToScene(view.viewport().rect().center())
+    assert abs(center.x() - initial_center.x()) < 0.5
+    assert abs(center.y() - initial_center.y()) < 0.5
+    assert {
+        pointer: item.pos() for pointer, item in widget._display_items.items()
+    } == node_positions
+    assert {
+        item.data(7): item.path()
+        for item in widget._edge_items
+        if isinstance(item, QGraphicsPathItem)
+    } == edge_paths
+
+    widget.set_read_only(True)
+    assert widget.select_node("/do/0/first")
+    assert widget.property_editor.isReadOnly()
+    assert not widget.apply_button.isEnabled()
+    QTest.qWait(15)
+    _process_layout(application)
+    assert view.transform() == initial_transform
+    center = view.mapToScene(view.viewport().rect().center())
+    assert abs(center.x() - initial_center.x()) < 0.5
+    assert abs(center.y() - initial_center.y()) < 0.5
+
+    widget.set_read_only(False)
+    assert widget.select_node("/do/2/choose")
+    assert view.fit_selection()
+    selected_bounds = view.selection_bounds()
+    assert selected_bounds is not None
+    selected_viewport_bounds = view.mapFromScene(selected_bounds).boundingRect()
+    assert view.viewport().rect().contains(selected_viewport_bounds)
+    QTest.qWait(15)
+    _process_layout(application)
+    selected_viewport_bounds = view.mapFromScene(selected_bounds).boundingRect()
+    assert view.viewport().rect().contains(selected_viewport_bounds)
+    view.fit_all()
+    all_graph_bounds = view.mapFromScene(widget.graph_scene.itemsBoundingRect()).boundingRect()
+    assert view.viewport().rect().contains(all_graph_bounds)
+    widget.close()
+
+
+def test_v2_run_history_panel_is_hidden_toggleable_and_preserves_editor_state() -> None:
+    application = _app()
+    workspace = WorkflowWorkspacePage()
+    editor = WorkflowDefinitionEditorWidget(
+        session=DefinitionEditingSession(),
+        definition_list_widget=WorkflowDefinitionListWidget(),
+        default_tab="graph",
+        presentation_mode="v2",
+    )
+    workspace.set_definitions_editor(editor)
+    workspace.resize(1_100, 760)
+    workspace.show()
+    _process_layout(application)
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: history-toggle, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: before}}\n"
+    )
+    editor.begin_new_draft()
+    editor.yaml_editor.setPlainText(source)
+    assert editor.graph_widget.set_source(source)
+    workspace.set_workflows(
+        [{"workflow_id": "workflow-ui-a", "status": "succeeded", "updated_at": "2026-12-26"}],
+        selected_workflow_id="workflow-ui-a",
+    )
+    QTest.qWait(15)
+    _process_layout(application)
+
+    view = editor.graph_widget.graph_view
+    view.zoom_by(1.25)
+    initial_zoom = view.transform()
+    initial_center = view.mapToScene(view.viewport().rect().center())
+    initial_editor_height = editor.height()
+    initial_graph_view_height = view.viewport().height()
+    assert workspace.history_panel.isHidden()
+    assert not workspace.history_panel_toggle_button.isChecked()
+    assert workspace.workflow_list.topLevelItemCount() == 1
+    assert workspace.definitions_splitter.sizes()[1] == 0
+    assert editor.height() >= workspace.definitions_splitter.height() - 2
+
+    workspace.history_panel_toggle_button.click()
+    QTest.qWait(15)
+    _process_layout(application)
+    assert not workspace.history_panel.isHidden()
+    assert workspace.history_panel.height() > 0
+    assert editor.height() < initial_editor_height
+    assert view.viewport().height() < initial_graph_view_height
+    assert view.transform() == initial_zoom
+    center = view.mapToScene(view.viewport().rect().center())
+    assert abs(center.x() - initial_center.x()) <= 8.0
+    assert abs(center.y() - initial_center.y()) <= 8.0
+    current_item = workspace.workflow_list.currentItem()
+    assert current_item is not None
+    assert current_item.data(0, Qt.ItemDataRole.UserRole) == "workflow-ui-a"
+    assert editor.yaml_editor.toPlainText() == source
+    assert editor.graph_widget.model is not None
+    assert not editor.graph_widget._read_only
+
+    opened_editor_height = editor.height()
+    workspace.history_panel_toggle_button.click()
+    QTest.qWait(15)
+    _process_layout(application)
+    assert workspace.history_panel.isHidden()
+    assert workspace.definitions_splitter.sizes()[1] == 0
+    assert editor.height() > opened_editor_height
+    assert view.viewport().height() > initial_graph_view_height - 1
+    assert view.transform() == initial_zoom
+    center = view.mapToScene(view.viewport().rect().center())
+    assert abs(center.x() - initial_center.x()) <= 8.0
+    assert abs(center.y() - initial_center.y()) <= 8.0
+    current_item = workspace.workflow_list.currentItem()
+    assert current_item is not None
+    assert current_item.data(0, Qt.ItemDataRole.UserRole) == "workflow-ui-a"
+    assert editor.yaml_editor.toPlainText() == source
+    workspace.close()
 
 
 def test_v2_definition_details_and_node_inspector_preserve_graph_and_draft() -> None:
