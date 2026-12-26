@@ -333,6 +333,7 @@ class WorkflowV2Feature(QObject):
         self.navigation = WorkflowNavigationPage()
         self.navigation.set_projects(projects)
         self.navigation.new_definition_button.hide()
+        self.navigation.definition_list_widget.new_button.hide()
         self.workspace = WorkflowWorkspacePage()
         self.definition_session = DefinitionEditingSession()
         self.definition_editor = WorkflowDefinitionEditorWidget(
@@ -418,6 +419,9 @@ class WorkflowV2Feature(QObject):
             unassigned=True,
         )
         self._sync_workflow_subpage(self.navigation.subpage)
+        self.workspace.command_state_changed.connect(self._sync_command_surface)
+        self._bind_command_surface()
+        self._sync_command_surface()
 
     @property
     def is_run_history_active(self) -> bool:
@@ -445,6 +449,103 @@ class WorkflowV2Feature(QObject):
 
     def _readiness_snapshot(self) -> tuple[bool, str | None]:
         return self.controller._readiness_snapshot()
+
+    def _bind_command_surface(self) -> None:
+        actions = self.workspace.command_surface.command_actions
+        editor = self.definition_editor
+        graph = editor.graph_widget
+        actions["new_definition"].triggered.connect(
+            lambda _checked=False: self.definition_adapter.new_definition()
+        )
+        actions["save_definition"].triggered.connect(
+            lambda _checked=False: editor.save_requested.emit()
+        )
+        actions["save_metadata"].triggered.connect(
+            lambda _checked=False: editor.metadata_save_button.click()
+        )
+        actions["reload_definition"].triggered.connect(
+            lambda _checked=False: editor.reload_button.click()
+        )
+        actions["undo_layout"].triggered.connect(lambda _checked=False: graph.undo_layout_preview())
+        actions["redo_layout"].triggered.connect(lambda _checked=False: graph.redo_layout_preview())
+        actions["add_node"].triggered.connect(lambda _checked=False: graph.add_node_button.click())
+        actions["latest_revision"].triggered.connect(
+            lambda _checked=False: editor.latest_requested.emit()
+        )
+        actions["validate"].triggered.connect(
+            lambda _checked=False: editor.validate_requested.emit()
+        )
+        actions["run_saved_revision"].triggered.connect(
+            lambda _checked=False: editor.run_saved_revision_requested.emit()
+        )
+        actions["refresh"].triggered.connect(lambda _checked=False: self.refresh_current())
+        for action_name, mode in (
+            ("select_mode", "select"),
+            ("pan_mode", "hand"),
+            ("scroll_mode", "scroll"),
+        ):
+            actions[action_name].triggered.connect(
+                lambda checked=False, value=mode: self.workspace.set_navigation_mode(value)
+            )
+
+    def _sync_command_surface(self) -> None:
+        actions = self.workspace.command_surface.command_actions
+        workflow_active = self._shell.current_page_index == 1
+        definitions_active = workflow_active and self.navigation.subpage == DEFINITIONS_SUBPAGE
+        runs_active = workflow_active and self.navigation.subpage == RUN_HISTORY_SUBPAGE
+        editor = self.definition_editor
+        graph = editor.graph_widget
+        presentation = editor.v2_presentation
+        list_widget = self.navigation.definition_list_widget
+
+        enabled = {
+            "new_definition": definitions_active and list_widget.new_button.isEnabled(),
+            "save_definition": definitions_active
+            and (editor.create_button.isEnabled() or editor.save_revision_button.isEnabled()),
+            "save_metadata": definitions_active and editor.metadata_save_button.isEnabled(),
+            "reload_definition": definitions_active and editor.reload_button.isEnabled(),
+            "undo_layout": definitions_active
+            and graph.layout_undo_button is not None
+            and graph.layout_undo_button.isEnabled(),
+            "redo_layout": definitions_active
+            and graph.layout_redo_button is not None
+            and graph.layout_redo_button.isEnabled(),
+            "edit_graph": definitions_active
+            and presentation is not None
+            and presentation.graph_edit_toggle_button.isEnabled(),
+            "add_node": definitions_active and graph.add_node_button.isEnabled(),
+            "latest_revision": definitions_active and editor.latest_button.isEnabled(),
+            "validate": definitions_active and editor.validate_button.isEnabled(),
+            "run_saved_revision": definitions_active
+            and editor.run_saved_revision_button.isEnabled(),
+            "refresh": workflow_active,
+            "show_history": definitions_active,
+            "show_definition_details": definitions_active,
+            "show_run_details": runs_active,
+            "select_mode": workflow_active,
+            "pan_mode": workflow_active,
+            "scroll_mode": workflow_active,
+        }
+        for name, state in enabled.items():
+            actions[name].setEnabled(state)
+
+        for name in (
+            "save_definition",
+            "undo_layout",
+            "redo_layout",
+            "edit_graph",
+            "add_node",
+            "validate",
+            "run_saved_revision",
+        ):
+            button = self.workspace.command_surface.toolbar.widgetForAction(actions[name])
+            if button is not None:
+                button.setVisible(definitions_active)
+        for name in ("select_mode", "pan_mode"):
+            button = self.workspace.command_surface.toolbar.widgetForAction(actions[name])
+            if button is not None:
+                button.setVisible(workflow_active)
+        self.workspace._sync_navigation_mode_actions()
 
     def _saved_run_start_allowed(self) -> bool:
         controller = getattr(self, "controller", None)

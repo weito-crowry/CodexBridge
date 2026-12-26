@@ -341,6 +341,7 @@ class WorkflowDefinitionListWidget(QWidget):
 class WorkflowDefinitionEditorWidget(QWidget):
     """Shared editor for immutable saved Workflow definition revisions."""
 
+    command_state_changed = Signal()
     revision_requested = Signal(str, int)
     latest_requested = Signal()
     reload_requested = Signal()
@@ -1692,6 +1693,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
             model = self.graph_widget.model
             if model is None or model.source_yaml != self.yaml_editor.toPlainText():
                 self._graph_refresh_timer.start()
+        self.command_state_changed.emit()
 
     def confirm_close(
         self,
