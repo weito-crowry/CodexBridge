@@ -1,6 +1,6 @@
 # ADR 0008: run-local execution checkpoint store
 
-- **Status:** R1-A承認済み実装契約（TaskHub #892 comment 2265、#898 comment 2266）
+- **Status:** R1-A実装済み、R1-B承認済み接続契約（TaskHub #892 comment 2265、#898 comment 2266、#899 comment 2269）
 - **対象:** R1-A checkpoint data contract and SQLite store
 - **関連:** [R1設計決定](../../workflow-design/README.md)、[ADR 0003: run-local変数DB](0003-run-local-variable-store-and-manifest-v2.md)、[ADR 0004: SQLite DDL](0004-sqlite-ddl-and-schema-migration.md)
 
@@ -48,3 +48,28 @@ bounded list APIは一回あたり最大1,000件を返します。DB全履歴を
 - checkpointは保存済み値とidentityを返しますが、実行結果の正本、外部成功証明、runtime復元可否を示しません。
 - 別ledger/DBOSとの複数DB atomicityは提供されません。
 - R1-Aの合成store testは実Workflow runtime dogfoodの受入代替ではありません。
+
+## R1-B: strict v2 non-D5 integration
+
+R1-B connects the existing store only to the ordinary format-2 strict executor path. D5, loop, D6, child, legacy, restore, and old-run analysis remain outside this contract.
+
+### New-run initialization and restart behavior
+
+- The service initializes `execution_checkpoints.sqlite` after a new strict-v2 request reservation has been verified and before worker start. It uses the verified manifest binding. Strict v2 has no separate execution identifier, so `execution_id` is the manifest `run_id`.
+- The reservation boundary is the only initialization path. An existing run, an idempotent request replay, or a restarted worker never creates or repairs this database. The executor opens it with `open_existing`; a missing or invalid store produces a value-free `execution_checkpoint / observation_unavailable` diagnostic and leaves normal execution unchanged.
+- Initialization failure is best effort. The request still follows its existing execution path; the diagnostic is also best effort and cannot change the workflow result.
+
+### Interpreter boundaries
+
+- The interpreter receives an optional internal hook. With no hook, evaluation and control flow are unchanged.
+- PRE is emitted after the effective task input and the exact phase variables/projections used by input preparation and operation evaluation are established, immediately before action execution. The PRE control payload records the node and current scope position.
+- POST is emitted only after the action returned normally, output transformation and export/context reflection completed, and the branch directive and next position were resolved. `effective_output` is the transformed task output, never the raw action result. POST records the exact phase variables used, plus a verified variable mutation result when that task committed one; it does not reread a latest projection.
+- PRE/POST use the manifest-bound execution identity and stable interpreter task identity, node pointer, iteration vector, ordinal, and scope. Invocation IDs are deterministic over those values and the binding digest. Identical replay content is idempotent through the existing store contract.
+- A PRE write failure prevents POST for that invocation. Action, output, or export exceptions do not produce a successful POST. A normally returned Agent `FAILED` envelope is still the node's effective output and is not classified as successful Agent work.
+
+### Evidence and failure handling
+
+- POST evidence references contain only identities and digests verified from existing DBOS step envelopes, Agent ledger rows, and strict variable mutation records. Missing ledger evidence is omitted; it is never replaced with an inferred success claim.
+- PED storage conflicts, capacity exhaustion, and write errors produce a value-free `execution_checkpoint / observation_unavailable` diagnostic. The diagnostic path is best effort. PED failure does not alter action results, workflow terminal state, or external dispatch count.
+- Existing DBOS step definitions, names, order, identity, return values, variable mutation steps, and Agent dispatch behavior remain unchanged. No existing database schema is modified by R1-B.
+- Large read/list expansion and append-time aggregate cost remain properties of the R1-A store. R1-B does not add broad scans or new aggregation work; observed isolated measurements belong in the R1-B implementation report.

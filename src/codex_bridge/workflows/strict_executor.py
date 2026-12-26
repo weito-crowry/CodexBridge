@@ -49,6 +49,13 @@ from .contracts import (
     sha256_json,
     validate_output,
 )
+from .execution_checkpoints import (
+    EvidenceReference,
+    ExecutionCheckpointRunBinding,
+    ExecutionCheckpointStore,
+    NodeInvocationIdentity,
+    VersionedControlPayload,
+)
 from .interpreter import (
     Interpreter,
     OwsError,
@@ -73,6 +80,7 @@ from .task_tree import (
     StrictTaskTreeKind,
     TaskTreeClassificationError,
     classify_task_tree,
+    definition_has_d6_runtime_call,
 )
 from .workflow_diagnostics import workflow_diagnostic_sink
 
@@ -1706,6 +1714,72 @@ def _validated_output(contract: Any, result: Any) -> dict[str, Any]:
         raise _safe_execution_error(error) from None
 
 
+def _execution_checkpoint_binding(manifest: Any) -> ExecutionCheckpointRunBinding:
+    """Bind PED to verified strict-v2 identity; v2 has no separate execution ID."""
+    return ExecutionCheckpointRunBinding(
+        run_id=manifest.run_id,
+        workflow_id=manifest.workflow_id,
+        execution_id=manifest.run_id,
+        definition_id=manifest.definition_id,
+        definition_revision=manifest.definition_revision,
+        source_sha256=manifest.source_sha256,
+        contract_sha256=manifest.contract_sha256,
+        binding_digest=manifest.binding_digest,
+        normalized_input_sha256=manifest.normalized_input_sha256,
+    )
+
+
+def _execution_checkpoint_diagnostic_sink(
+    run_directory: Path,
+    manifest: Any,
+    *,
+    node_pointer: str | None = None,
+    iteration_vector: tuple[int, ...] | None = None,
+) -> Callable[[], None]:
+    try:
+        sink = workflow_diagnostic_sink(
+            run_directory,
+            strict_v2_execution_identity(manifest),
+            context=(
+                {"node_pointer": node_pointer, "iteration_vector": list(iteration_vector)}
+                if node_pointer is not None and iteration_vector is not None
+                else None
+            ),
+        )
+    except Exception:
+        return lambda: None
+
+    def record() -> None:
+        try:
+            sink(
+                {
+                    "stage": "execution_checkpoint",
+                    "reason_code": "observation_unavailable",
+                    "source": "interpreter",
+                }
+            )
+        except Exception:
+            return
+
+    return record
+
+
+def _initialize_execution_checkpoint_store_for_new_strict_run(
+    run_directory: Path,
+    manifest: Any,
+) -> bool:
+    """Initialize PED only at a caller-confirmed new strict reservation boundary."""
+    try:
+        ExecutionCheckpointStore.initialize_new_database(
+            run_directory,
+            _execution_checkpoint_binding(manifest),
+        )
+        return True
+    except Exception:
+        _execution_checkpoint_diagnostic_sink(run_directory, manifest)()
+        return False
+
+
 def _execute_verified_run(
     adapter: StrictWorkflowVariableRuntimeAdapter,
     *,
@@ -1720,7 +1794,7 @@ def _execute_verified_run(
             raise StrictWorkflowExecutionError("strict_execution_uncertain")
         if execution_mode not in {"isolated", "authorized_codex", "authorized_agent"}:
             raise StrictWorkflowExecutionError("strict_execution_mode_invalid")
-        _strict_task_map(definition, execution_mode=execution_mode)
+        strict_task_map = _strict_task_map(definition, execution_mode=execution_mode)
         validate_workflow(
             definition,
             codex_job_live=execution_mode == "authorized_codex",
@@ -1731,6 +1805,180 @@ def _execute_verified_run(
         state_root = str(Path(state_root).resolve(strict=True))
         run_id = str(run_id)
         roots = list(allowed_roots)
+        manifest = adapter._verified_manifest
+        execution_checkpoint_store: ExecutionCheckpointStore | None = None
+        if (
+            adapter._scope_plan is None
+            and manifest is not None
+            and not definition_has_d6_runtime_call(definition)
+        ):
+            try:
+                execution_checkpoint_store = ExecutionCheckpointStore.open_existing(
+                    Path(state_root) / run_id,
+                    _execution_checkpoint_binding(manifest),
+                )
+            except Exception:
+                _execution_checkpoint_diagnostic_sink(
+                    Path(state_root) / run_id,
+                    manifest,
+                )()
+
+        def checkpoint_unavailable(
+            node_id: str | None = None,
+            iteration_vector: tuple[int, ...] | None = None,
+        ) -> None:
+            if manifest is None:
+                return
+            _execution_checkpoint_diagnostic_sink(
+                Path(state_root) / run_id,
+                manifest,
+                node_pointer=node_id,
+                iteration_vector=iteration_vector,
+            )()
+
+        CheckpointNodeKey = tuple[str, tuple[int, ...]]
+        CheckpointInvocationKey = tuple[str, tuple[int, ...], int, str]
+        checkpoint_pending_evidence: dict[CheckpointNodeKey, list[EvidenceReference]] = {}
+        checkpoint_evidence: dict[CheckpointInvocationKey, list[EvidenceReference]] = {}
+        checkpoint_variable_mutations: dict[CheckpointInvocationKey, dict[str, Any]] = {}
+        checkpoint_active_invocation: dict[CheckpointNodeKey, CheckpointInvocationKey] = {}
+        checkpoint_suppressed_nodes: set[CheckpointNodeKey] = set()
+        checkpoint_pre_written: set[CheckpointInvocationKey] = set()
+
+        def add_checkpoint_evidence(
+            node_id: str,
+            iteration_vector: tuple[int, ...],
+            evidence: EvidenceReference,
+        ) -> None:
+            pinned_task = strict_task_map.get(node_id)
+            if (
+                execution_checkpoint_store is None
+                or iteration_vector
+                or (pinned_task is not None and pinned_task[1] == "for")
+            ):
+                return
+            try:
+                node_key = (node_id, iteration_vector)
+                if node_key in checkpoint_suppressed_nodes:
+                    return
+                invocation_key = checkpoint_active_invocation.get(node_key)
+                if invocation_key is None:
+                    checkpoint_pending_evidence.setdefault(node_key, []).append(evidence)
+                    return
+                checkpoint_evidence.setdefault(invocation_key, []).append(evidence)
+            except Exception:
+                checkpoint_unavailable(node_id, iteration_vector)
+
+        def checkpoint_invocation(payload: Mapping[str, Any]) -> NodeInvocationIdentity | None:
+            try:
+                if manifest is None:
+                    return None
+                task_identity = payload.get("task_identity")
+                node_id = payload.get("node_pointer")
+                vector = payload.get("iteration_vector")
+                ordinal = payload.get("ordinal")
+                scope = payload.get("scope")
+                if (
+                    type(task_identity) is not str
+                    or not task_identity
+                    or type(node_id) is not str
+                    or not node_id.startswith("/")
+                    or type(ordinal) is not int
+                    or ordinal < 1
+                    or type(scope) is not str
+                    or not scope
+                ):
+                    return None
+                if type(vector) not in (tuple, list):
+                    return None
+                iteration_vector = cast(tuple[Any, ...] | list[Any], vector)
+                if any(type(index) is not int or index < 0 for index in iteration_vector):
+                    return None
+                invocation_id = sha256_json(
+                    {
+                        "domain": "codexbridge.strict-v2-ped-invocation.v1",
+                        "binding_digest": manifest.binding_digest,
+                        "task_identity": task_identity,
+                        "node_pointer": node_id,
+                        "iteration_vector": list(iteration_vector),
+                        "ordinal": ordinal,
+                        "scope": scope,
+                    }
+                )
+                return NodeInvocationIdentity(
+                    execution_id=manifest.run_id,
+                    definition_id=manifest.definition_id,
+                    definition_revision=manifest.definition_revision,
+                    node_pointer=node_id,
+                    iteration_vector=tuple(iteration_vector),
+                    invocation_id=invocation_id,
+                    ordinal=ordinal,
+                    scope=scope,
+                )
+            except Exception:
+                return None
+
+        def execution_checkpoint_hook(phase: str, payload: Mapping[str, Any]) -> bool:
+            store = execution_checkpoint_store
+            if store is None or phase not in {"PRE", "POST"}:
+                return False
+            invocation = checkpoint_invocation(payload)
+            if invocation is None:
+                checkpoint_unavailable()
+                return False
+            node_key = (invocation.node_pointer, invocation.iteration_vector)
+            invocation_key = (
+                invocation.node_pointer,
+                invocation.iteration_vector,
+                invocation.ordinal,
+                invocation.invocation_id,
+            )
+            try:
+                if phase == "PRE":
+                    pending_evidence = checkpoint_pending_evidence.pop(node_key, [])
+                    checkpoint_active_invocation.pop(node_key, None)
+                    checkpoint_suppressed_nodes.discard(node_key)
+                    store.append_pre(
+                        invocation,
+                        effective_input=payload["effective_input"],
+                        variables=payload["variables"],
+                        control=VersionedControlPayload(1, payload["control"]),
+                        input_origin="EXECUTED",
+                    )
+                    checkpoint_pre_written.add(invocation_key)
+                    checkpoint_active_invocation[node_key] = invocation_key
+                    checkpoint_evidence[invocation_key] = pending_evidence
+                    return True
+                if invocation_key not in checkpoint_pre_written:
+                    return False
+                post_variables = dict(payload["variables"])
+                mutation = checkpoint_variable_mutations.get(invocation_key)
+                if mutation is not None:
+                    post_variables["durable_mutation"] = mutation
+                store.append_post(
+                    invocation,
+                    effective_output=payload["effective_output"],
+                    variables=post_variables,
+                    control=VersionedControlPayload(1, payload["control"]),
+                    next_position=payload["next_position"],
+                    output_origin="EXECUTED",
+                    evidence_refs=tuple(checkpoint_evidence.get(invocation_key, ())),
+                )
+                return True
+            except Exception:
+                if phase == "PRE":
+                    checkpoint_pending_evidence.pop(node_key, None)
+                    checkpoint_active_invocation.pop(node_key, None)
+                    checkpoint_suppressed_nodes.add(node_key)
+                checkpoint_unavailable(invocation.node_pointer, invocation.iteration_vector)
+                return False
+            finally:
+                if phase == "POST":
+                    if checkpoint_active_invocation.get(node_key) == invocation_key:
+                        checkpoint_active_invocation.pop(node_key, None)
+                    checkpoint_evidence.pop(invocation_key, None)
+                    checkpoint_variable_mutations.pop(invocation_key, None)
+                    checkpoint_pre_written.discard(invocation_key)
 
         def projection_provider(
             phase: str, node_id: str, iteration_vector: tuple[int, ...], phase_id: str
@@ -1768,6 +2016,20 @@ def _execute_verified_run(
                 or type(checkpoint["projection"]) is not dict
             ):
                 raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            add_checkpoint_evidence(
+                node_id,
+                iteration_vector,
+                EvidenceReference(
+                    "dbos-step",
+                    {
+                        "step_name": _step_name("phase-projection", phase_id),
+                        "phase_id": phase_id,
+                        "node_pointer": node_id,
+                        "iteration_vector": list(iteration_vector),
+                    },
+                    sha256_json(checkpoint),
+                ),
+            )
             return checkpoint["projection"]
 
         def prepare_provider(
@@ -1861,6 +2123,45 @@ def _execute_verified_run(
                 historical = adapter.verify_historical_prepared_readonly(prepared)
                 if canonical_json(historical) != canonical_json(checkpoint["result"]):
                     raise StrictWorkflowExecutionError("strict_execution_uncertain")
+                active_invocation = checkpoint_active_invocation.get((node_id, iteration_vector))
+                if active_invocation is not None:
+                    checkpoint_variable_mutations[active_invocation] = {
+                        "execution_key": execution_key,
+                        "declaration_id": prepared.declaration_id,
+                        "operation": prepared.operation,
+                        "evaluated_arguments_sha256": prepared.evaluated_arguments_sha256,
+                        "after": historical,
+                    }
+                add_checkpoint_evidence(
+                    node_id,
+                    iteration_vector,
+                    EvidenceReference(
+                        "dbos-step",
+                        {
+                            "step_name": _step_name("variable-apply", execution_key),
+                            "execution_key": execution_key,
+                            "node_pointer": node_id,
+                            "iteration_vector": list(iteration_vector),
+                        },
+                        sha256_json(checkpoint),
+                    ),
+                )
+                add_checkpoint_evidence(
+                    node_id,
+                    iteration_vector,
+                    EvidenceReference(
+                        "variable-mutation",
+                        {
+                            "execution_key": execution_key,
+                            "node_pointer": node_id,
+                            "iteration_vector": list(iteration_vector),
+                            "declaration_id": prepared.declaration_id,
+                            "operation": prepared.operation,
+                            "evaluated_arguments_sha256": prepared.evaluated_arguments_sha256,
+                        },
+                        sha256_json(historical),
+                    ),
+                )
                 return historical
             except Exception as error:
                 raise _safe_execution_error(error) from None
@@ -1944,6 +2245,20 @@ def _execute_verified_run(
                         != ledger.invocation_id_for(node_id, list(iteration_vector))
                     ):
                         raise StrictWorkflowExecutionError("strict_execution_uncertain")
+                    add_checkpoint_evidence(
+                        node_id,
+                        iteration_vector,
+                        EvidenceReference(
+                            "dbos-step",
+                            {
+                                "step_name": _step_name("agent-request-prepare", step_identity),
+                                "node_pointer": node_id,
+                                "iteration_vector": list(iteration_vector),
+                                "invocation_id": checkpoint["invocation_id"],
+                            },
+                            sha256_json(checkpoint),
+                        ),
+                    )
                     if checkpoint["error_code"] is not None:
                         if (
                             checkpoint["request_json"] is not None
@@ -1960,7 +2275,7 @@ def _execute_verified_run(
                             operation,
                             checkpoint["error_code"],
                         )
-                    return _execute_prepared_agent_invocation(
+                    agent_result = _execute_prepared_agent_invocation(
                         ledger,
                         provider,
                         context,
@@ -1979,6 +2294,55 @@ def _execute_verified_run(
                             iteration_vector=list(iteration_vector),
                         ),
                     )
+                    try:
+                        agent_record = ledger.get_invocation_for_node(
+                            node_id,
+                            list(iteration_vector),
+                        )
+                        if agent_record is not None:
+                            agent_identity = {
+                                "invocation_id": agent_record.invocation_id,
+                                "node_pointer": node_id,
+                                "iteration_vector": list(iteration_vector),
+                            }
+                            add_checkpoint_evidence(
+                                node_id,
+                                iteration_vector,
+                                EvidenceReference(
+                                    "agent-request",
+                                    agent_identity,
+                                    agent_record.request_sha256,
+                                ),
+                            )
+                            if agent_record.dispatch_receipt_sha256 is not None:
+                                add_checkpoint_evidence(
+                                    node_id,
+                                    iteration_vector,
+                                    EvidenceReference(
+                                        "agent-dispatch-receipt",
+                                        {
+                                            **agent_identity,
+                                            "dispatch_state": agent_record.dispatch_state,
+                                        },
+                                        agent_record.dispatch_receipt_sha256,
+                                    ),
+                                )
+                            if agent_record.result_sha256 is not None:
+                                add_checkpoint_evidence(
+                                    node_id,
+                                    iteration_vector,
+                                    EvidenceReference(
+                                        "agent-result",
+                                        {
+                                            **agent_identity,
+                                            "dispatch_state": agent_record.dispatch_state,
+                                        },
+                                        agent_record.result_sha256,
+                                    ),
+                                )
+                    except Exception:
+                        checkpoint_unavailable(node_id, iteration_vector)
+                    return agent_result
                 if _operation == "call" and _task_spec.get("call") == "codex-job":
                     if execution_mode != "authorized_codex":
                         raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
@@ -2049,9 +2413,7 @@ def _execute_verified_run(
                     expected_identity=identity,
                     expected_version=2,
                 )
-                pinned_task = _strict_task_map(definition, execution_mode=execution_mode).get(
-                    node_id
-                )
+                pinned_task = strict_task_map.get(node_id)
                 if (
                     checkpoint["checkpoint_version"] != 2
                     or checkpoint["input_sha256"] != sha256_json(input_data)
@@ -2063,6 +2425,21 @@ def _execute_verified_run(
                     or checkpoint["operation"] != pinned_task[1]
                 ):
                     raise StrictWorkflowExecutionError("strict_execution_uncertain")
+                add_checkpoint_evidence(
+                    node_id,
+                    iteration_vector,
+                    EvidenceReference(
+                        "dbos-step",
+                        {
+                            "step_name": _step_name("pure-task", step_identity),
+                            "node_pointer": node_id,
+                            "iteration_vector": list(iteration_vector),
+                            "task_name": checkpoint["task_name"],
+                            "operation": checkpoint["operation"],
+                        },
+                        sha256_json(checkpoint),
+                    ),
+                )
                 return checkpoint["result"]
             except Exception as error:
                 raise _safe_execution_error(error) from None
@@ -2079,6 +2456,9 @@ def _execute_verified_run(
             codex_job_live=execution_mode == "authorized_codex",
             max_live_codex_jobs=adapter.max_live_codex_jobs,
             strict_variable_runtime=adapter,
+            execution_checkpoint_hook=(
+                execution_checkpoint_hook if execution_checkpoint_store is not None else None
+            ),
         ).run(adapter.normalized_input())
         validated = _validated_output(adapter.compiled_contract, result)
         return {
