@@ -4069,6 +4069,93 @@ def test_v2_definitions_load_in_navigation_and_new_action_creates_only_a_local_d
     assert not client.control_json_posts
 
 
+def test_v2_workflow_command_surface_reuses_actions_and_tracks_page_state(
+    v2_shell_factory,
+    request: pytest.FixtureRequest,
+) -> None:
+    from PySide6.QtWidgets import QMenu, QMenuBar, QToolBar
+
+    navigation_settings = QSettings("CodexBridge", "Console")
+    navigation_setting_key = "workflow/graph/navigation_mode"
+    has_saved_navigation_mode = navigation_settings.contains(navigation_setting_key)
+    saved_navigation_mode = navigation_settings.value(navigation_setting_key, "select")
+
+    def restore_navigation_mode() -> None:
+        if has_saved_navigation_mode:
+            navigation_settings.setValue(navigation_setting_key, saved_navigation_mode)
+        else:
+            navigation_settings.remove(navigation_setting_key)
+        navigation_settings.sync()
+
+    request.addfinalizer(restore_navigation_mode)
+    window, _client, runtime, _probe, _settings = v2_shell_factory()
+    window.show()
+    _make_v2_workflow_ready(runtime)
+    window.workflow_button.click()
+
+    feature = window._workflow_feature
+    workspace = feature.workspace
+    surface = workspace.command_surface
+    editor = feature.definition_editor
+    actions = surface.command_actions
+    assert isinstance(surface.menu_bar, QMenuBar)
+    assert isinstance(surface.toolbar, QToolBar)
+    menu_names = [
+        menu.objectName() for menu in surface.menu_bar.findChildren(QMenu) if menu.objectName()
+    ]
+    assert menu_names == [
+        "v2WorkflowFileMenu",
+        "v2WorkflowEditMenu",
+        "v2WorkflowWorkflowMenu",
+        "v2WorkflowViewMenu",
+    ]
+    assert actions["save_definition"] in surface.toolbar.actions()
+    assert actions["select_mode"] in surface.toolbar.actions()
+    assert actions["run_saved_revision"] in surface.toolbar.actions()
+    assert feature.navigation.definition_list_widget.new_button.isHidden()
+    assert editor.validate_button.isHidden()
+    assert editor.create_button.isHidden()
+    assert editor.save_revision_button.isHidden()
+    assert editor.run_saved_revision_button.isHidden()
+    assert editor.v2_presentation.graph_edit_toggle_button.isHidden()
+    assert editor.v2_presentation.definition_details_toggle_button.isHidden()
+
+    assert not actions["save_definition"].isEnabled()
+    assert not actions["validate"].isEnabled()
+    actions["new_definition"].trigger()
+    assert editor.is_new_draft
+    assert actions["save_definition"].isEnabled() == editor.create_button.isEnabled()
+    assert actions["validate"].isEnabled() == editor.validate_button.isEnabled()
+    assert not actions["run_saved_revision"].isEnabled()
+
+    actions["edit_graph"].trigger()
+    assert actions["edit_graph"].isChecked()
+    assert editor.graph_widget.layout_editing_enabled
+    actions["pan_mode"].trigger()
+    assert editor.graph_widget.graph_view.navigation_mode == "hand"
+    assert actions["pan_mode"].isChecked()
+    actions["select_mode"].trigger()
+    assert editor.graph_widget.graph_view.navigation_mode == "select"
+    assert actions["select_mode"].isChecked()
+
+    feature.navigation.select_subpage("runs")
+    assert not actions["save_definition"].isEnabled()
+    assert actions["refresh"].isEnabled()
+    assert actions["show_run_details"].isEnabled()
+    assert not actions["show_definition_details"].isEnabled()
+    actions["show_run_details"].trigger()
+    assert workspace.run_details_panel.isVisible()
+    actions["pan_mode"].trigger()
+    assert workspace.graph_v2_widget.graph_widget.graph_view.navigation_mode == "hand"
+
+    window.thread_button.click()
+    assert window.thread_button.isChecked()
+    window.workflow_button.click()
+    assert window.workflow_button.isChecked()
+    feature.navigation.select_subpage("definitions")
+    assert actions["show_definition_details"].isEnabled()
+
+
 def test_v2_sample_while_mixed_newlines_stays_clean_after_layout_and_validation(
     v2_shell_factory,
 ) -> None:
@@ -5736,7 +5823,7 @@ def test_v2_workflow_sidebar_only_shows_project_and_definition_titles(
     workflow_page = window._shell.workflow_page
     assert not workflow_page.history_panel.isVisible()
     assert not workflow_page.history_scope_selector.isVisible()
-    workflow_page.history_panel_toggle_button.click()
+    workflow_page.command_surface.command_actions["show_history"].trigger()
     assert workflow_page.history_panel.isVisible()
     assert workflow_page.history_scope_selector.isVisible()
     assert any(call["kind"] == "list" for call in calls)

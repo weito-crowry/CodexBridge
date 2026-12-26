@@ -401,12 +401,14 @@ def test_v2_run_history_panel_is_hidden_toggleable_and_preserves_editor_state() 
     initial_editor_height = editor.height()
     initial_graph_view_height = view.viewport().height()
     assert workspace.history_panel.isHidden()
-    assert not workspace.history_panel_toggle_button.isChecked()
+    history_action = workspace.command_surface.command_actions["show_history"]
+    assert not history_action.isChecked()
+    assert workspace.history_panel_toggle_button.isHidden()
     assert workspace.workflow_list.topLevelItemCount() == 1
     assert workspace.definitions_splitter.sizes()[1] == 0
     assert editor.height() >= workspace.definitions_splitter.height() - 2
 
-    workspace.history_panel_toggle_button.click()
+    history_action.trigger()
     QTest.qWait(15)
     _process_layout(application)
     assert not workspace.history_panel.isHidden()
@@ -425,7 +427,7 @@ def test_v2_run_history_panel_is_hidden_toggleable_and_preserves_editor_state() 
     assert not editor.graph_widget._read_only
 
     opened_editor_height = editor.height()
-    workspace.history_panel_toggle_button.click()
+    history_action.trigger()
     QTest.qWait(15)
     _process_layout(application)
     assert workspace.history_panel.isHidden()

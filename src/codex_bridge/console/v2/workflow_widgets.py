@@ -47,6 +47,7 @@ from ..workflows_dialog import (
     _redact_result,
     _safe_state,
 )
+from .workflow_command_surface import WorkflowCommandSurface
 
 DEFINITIONS_SUBPAGE = "definitions"
 RUN_HISTORY_SUBPAGE = "runs"
@@ -388,6 +389,7 @@ class WorkflowNavigationPage(QWidget):
 class WorkflowWorkspacePage(QWidget):
     """Central V2 Workflow workspace for definitions and read-only run monitoring."""
 
+    command_state_changed = Signal()
     graph_visibility_changed = Signal(bool)
     workflow_selected = Signal(str)
     selection_cleared = Signal()
@@ -409,6 +411,8 @@ class WorkflowWorkspacePage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(8)
+        self.command_surface = WorkflowCommandSurface(self)
+        layout.addWidget(self.command_surface)
         self.message_label = QLabel(self)
         self.message_label.setObjectName("v2WorkflowMessage")
         self.message_label.setWordWrap(True)
@@ -433,6 +437,10 @@ class WorkflowWorkspacePage(QWidget):
         self.history_panel_toggle_button.setCheckable(True)
         self.history_panel_toggle_button.setAccessibleName(tr("Show run history"))
         self.history_panel_toggle_button.toggled.connect(self.set_history_panel_expanded)
+        self._bind_view_toggle(
+            self.command_surface.command_actions["show_history"], self.history_panel_toggle_button
+        )
+        self.history_panel_toggle_button.hide()
         definitions_layout.addWidget(self.history_panel_toggle_button)
         self.definitions_splitter = QSplitter(Qt.Orientation.Vertical, self.definitions_page)
         self.definitions_splitter.setObjectName("v2WorkflowDefinitionsAndHistory")
@@ -578,6 +586,10 @@ class WorkflowWorkspacePage(QWidget):
         self.run_details_toggle_button.setCheckable(True)
         self.run_details_toggle_button.setAccessibleName(tr("Show run details"))
         self.run_details_toggle_button.toggled.connect(self.set_run_details_expanded)
+        self._bind_view_toggle(
+            self.command_surface.command_actions["show_run_details"], self.run_details_toggle_button
+        )
+        self.run_details_toggle_button.hide()
         run_graph_controls.addStretch(1)
         run_graph_controls.addWidget(self.run_details_toggle_button)
         self.graph_tabs.currentChanged.connect(self._run_view_changed)
@@ -591,6 +603,12 @@ class WorkflowWorkspacePage(QWidget):
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
         self._layout_run_header(compact=self.width() < 520)
+        self._sync_common_toolbar_visibility()
+
+    def _sync_common_toolbar_visibility(self) -> None:
+        self.command_surface.toolbar.setVisible(
+            self._subpage == DEFINITIONS_SUBPAGE or self.width() >= 520
+        )
 
     def _layout_run_header(self, *, compact: bool) -> None:
         if compact == self._run_header_compact:
@@ -622,6 +640,111 @@ class WorkflowWorkspacePage(QWidget):
         replaced_widget = self.definitions_splitter.replaceWidget(0, editor)
         if replaced_widget is not None:
             replaced_widget.deleteLater()
+        self._connect_editor_command_surface(editor)
+        self._sync_navigation_mode_actions()
+        self.command_state_changed.emit()
+
+    def _bind_view_toggle(self, action: object, button: QPushButton) -> None:
+        toggled = getattr(action, "toggled", None)
+        set_checked = getattr(action, "setChecked", None)
+        if toggled is not None:
+            toggled.connect(button.setChecked)
+        if callable(set_checked):
+            button.toggled.connect(set_checked)
+        button.toggled.connect(lambda _checked=False: self.command_state_changed.emit())
+
+    def _connect_editor_command_surface(self, editor: QWidget) -> None:
+        actions = self.command_surface.command_actions
+        presentation = getattr(editor, "v2_presentation", None)
+        graph_widget = getattr(editor, "graph_widget", None)
+        if presentation is not None:
+            for action_name, attribute_name in (
+                ("edit_graph", "graph_edit_toggle_button"),
+                ("show_definition_details", "definition_details_toggle_button"),
+            ):
+                button = getattr(presentation, attribute_name, None)
+                if isinstance(button, QPushButton):
+                    self._bind_view_toggle(actions[action_name], button)
+                    button.hide()
+        if graph_widget is not None:
+            for attribute_name in (
+                "add_node_button",
+                "layout_undo_button",
+                "layout_redo_button",
+            ):
+                button = getattr(graph_widget, attribute_name, None)
+                if isinstance(button, QWidget):
+                    button.hide()
+            self._hide_navigation_mode_buttons(graph_widget)
+            graph_scene = getattr(graph_widget, "graph_scene", None)
+            if graph_scene is not None:
+                graph_scene.selectionChanged.connect(lambda: self.command_state_changed.emit())
+            layout_state_changed = getattr(graph_widget, "layout_preview_state_changed", None)
+            if layout_state_changed is not None:
+                layout_state_changed.connect(self.command_state_changed.emit)
+        for attribute_name in (
+            "latest_button",
+            "metadata_save_button",
+            "reload_button",
+            "validate_button",
+            "create_button",
+            "save_revision_button",
+            "run_saved_revision_button",
+        ):
+            button = getattr(editor, attribute_name, None)
+            if isinstance(button, QPushButton):
+                button.hide()
+        state_changed = getattr(editor, "command_state_changed", None)
+        if state_changed is not None:
+            state_changed.connect(self.command_state_changed.emit)
+
+    @staticmethod
+    def _hide_navigation_mode_buttons(widget: QWidget) -> None:
+        toolbar = getattr(widget, "graph_navigation_toolbar", None)
+        mode_buttons = getattr(toolbar, "mode_buttons", None)
+        if isinstance(mode_buttons, dict):
+            for button in mode_buttons.values():
+                if isinstance(button, QWidget):
+                    button.hide()
+
+    def active_navigation_toolbar(self) -> object | None:
+        if self._subpage == RUN_HISTORY_SUBPAGE:
+            graph_widget = self.graph_stack.currentWidget()
+            if graph_widget is self.graph_v2_widget:
+                graph_widget = self.graph_v2_widget.graph_widget
+            return getattr(graph_widget, "graph_navigation_toolbar", None)
+        editor = getattr(self, "_definitions_editor", None)
+        graph_widget = getattr(editor, "graph_widget", None)
+        return getattr(graph_widget, "graph_navigation_toolbar", None)
+
+    def set_navigation_mode(self, mode: str) -> None:
+        if mode not in {"select", "hand", "scroll"}:
+            return
+        toolbars = [self.active_navigation_toolbar()]
+        if self._subpage == RUN_HISTORY_SUBPAGE:
+            toolbars.extend(
+                (
+                    getattr(self.graph_widget, "graph_navigation_toolbar", None),
+                    getattr(self.graph_v2_widget.graph_widget, "graph_navigation_toolbar", None),
+                )
+            )
+        for toolbar in toolbars:
+            set_mode = getattr(toolbar, "set_navigation_mode", None)
+            if callable(set_mode):
+                set_mode(mode)
+        self._sync_navigation_mode_actions()
+        self.command_state_changed.emit()
+
+    def _sync_navigation_mode_actions(self) -> None:
+        toolbar = self.active_navigation_toolbar()
+        view = getattr(toolbar, "view", None)
+        mode = getattr(view, "navigation_mode", "select")
+        for action_name, mode_name in (
+            ("select_mode", "select"),
+            ("pan_mode", "hand"),
+            ("scroll_mode", "scroll"),
+        ):
+            self.command_surface.command_actions[action_name].setChecked(mode == mode_name)
 
     def set_history_panel_expanded(self, expanded: bool) -> None:
         if expanded == self._history_panel_expanded:
@@ -632,6 +755,7 @@ class WorkflowWorkspacePage(QWidget):
         label = tr("Hide run history") if expanded else tr("Show run history")
         self.history_panel_toggle_button.setText(label)
         self.history_panel_toggle_button.setAccessibleName(label)
+        self.command_state_changed.emit()
 
     def _preserve_definition_graph_view(self) -> None:
         editor = getattr(self, "_definitions_editor", None)
@@ -777,7 +901,10 @@ class WorkflowWorkspacePage(QWidget):
             return
         self._subpage = resolved
         self.subpage_stack.setCurrentIndex(1 if self._subpage == RUN_HISTORY_SUBPAGE else 0)
+        self._sync_common_toolbar_visibility()
+        self._sync_navigation_mode_actions()
         self.subpage_changed.emit(resolved)
+        self.command_state_changed.emit()
 
     def set_history_scope(
         self, unassigned: bool, *, selected_revision_available: bool = False
@@ -797,6 +924,7 @@ class WorkflowWorkspacePage(QWidget):
         label = tr("Hide run details") if expanded else tr("Show run details")
         self.run_details_toggle_button.setText(label)
         self.run_details_toggle_button.setAccessibleName(label)
+        self.command_state_changed.emit()
 
     @property
     def graph_tab_active(self) -> bool:
@@ -804,6 +932,8 @@ class WorkflowWorkspacePage(QWidget):
 
     def show_execution_schema(self, version: int) -> None:
         self.graph_stack.setCurrentIndex(1 if version == 2 else 0)
+        self._sync_navigation_mode_actions()
+        self.command_state_changed.emit()
 
     def _run_view_changed(self, index: int) -> None:
         active = index == 0

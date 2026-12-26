@@ -555,6 +555,11 @@ class WorkflowGraphNavigationToolbar(QWidget):
         self.settings.sync()
         self.view.setFocus(Qt.FocusReason.OtherFocusReason)
 
+    def set_navigation_mode(self, mode: WorkflowGraphNavigationMode) -> None:
+        button = self.mode_buttons[mode]
+        button.setChecked(True)
+        self._mode_clicked(mode, True)
+
     def _grid_visibility_changed(self, visible: bool) -> None:
         self.view.set_grid_visible(visible)
         self.settings.setValue(WORKFLOW_GRAPH_GRID_VISIBLE_KEY, visible)
