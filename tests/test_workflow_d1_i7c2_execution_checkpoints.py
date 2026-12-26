@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from codex_bridge.workflows.contracts import DRAFT_2020_12, compile_contract
 from codex_bridge.workflows.execution_checkpoints import (
     ExecutionCheckpointCapacityExceeded,
     ExecutionCheckpointConflict,
@@ -17,6 +18,7 @@ from codex_bridge.workflows.strict_executor import (
     _execution_checkpoint_binding,
     _initialize_execution_checkpoint_store_for_new_strict_run,
 )
+from codex_bridge.workflows.structured_loops import compile_structured_loop_plan
 from tests.test_workflow_d1_i7b_variable_runtime import _call, _reserved_adapter
 from tests.test_workflow_d2_i4b_runtime import _agent_task, _agent_wire, _reserved_agent_run
 
@@ -38,7 +40,7 @@ def test_interpreter_optional_checkpoint_hook_observes_pre_and_post() -> None:
     assert [phase for phase, _payload in events] == ["PRE", "POST"]
 
 
-def test_interpreter_checkpoint_hook_skips_loop_owner_and_iterations() -> None:
+def test_interpreter_checkpoint_hook_records_standard_for_owner_and_iterations() -> None:
     definition = {
         "document": {"dsl": "1.0.3", "namespace": "test", "name": "loop", "version": "1.0.0"},
         "evaluate": {"language": "jq", "mode": "strict"},
@@ -59,8 +61,194 @@ def test_interpreter_checkpoint_hook_skips_loop_owner_and_iterations() -> None:
         return True
 
     assert Interpreter(definition, execution_checkpoint_hook=hook).run({}) == "done"
-    assert [phase for phase, _payload in events] == ["PRE", "POST"]
-    assert {payload["node_pointer"] for _phase, payload in events} == {"/do/1/tail"}
+    assert [
+        (phase, payload["node_pointer"], tuple(payload["iteration_vector"]))
+        for phase, payload in events
+    ] == [
+        ("PRE", "/do/0/loop", ()),
+        ("PRE", "/do/0/loop/do/0/inside", (0,)),
+        ("POST", "/do/0/loop/do/0/inside", (0,)),
+        ("PRE", "/do/0/loop/do/0/inside", (1,)),
+        ("POST", "/do/0/loop/do/0/inside", (1,)),
+        ("POST", "/do/0/loop", ()),
+        ("PRE", "/do/1/tail", ()),
+        ("POST", "/do/1/tail", ()),
+    ]
+    assert events[0][1]["ordinal"] == 1
+    assert events[1][1]["ordinal"] != events[3][1]["ordinal"]
+    assert events[1][1]["scope"] == "do[0].loop.iteration[0].do"
+    assert events[3][1]["scope"] == "do[0].loop.iteration[1].do"
+    assert events[5][1]["control_version"] == 2
+    assert events[5][1]["control"]["loop_owner"] == {
+        "mode": "for",
+        "termination": "exhausted",
+        "signals": [],
+        "iteration_result_count": 2,
+    }
+
+
+@pytest.mark.parametrize(
+    ("inner_operation", "outer_operation", "expected_outer_iterations", "inner_signals"),
+    [("break", "continue", 2, 1), ("continue", "break", 1, 2)],
+)
+def test_d5_checkpoint_controls_distinguish_nested_consumption_from_switch(
+    inner_operation: str,
+    outer_operation: str,
+    expected_outer_iterations: int,
+    inner_signals: int,
+) -> None:
+    def marker(mode: str) -> dict[str, Any]:
+        return {"version": 1, "mode": mode}
+
+    definition = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "test",
+            "name": "d5-controls",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [
+            {
+                "outer": {
+                    "metadata": {"codexbridge-loop": marker("for")},
+                    "for": {"in": "${ [1, 2] }", "each": "outer_item", "at": "outer_index"},
+                    "do": [
+                        {
+                            "inner": {
+                                "metadata": {"codexbridge-loop": marker("for")},
+                                "for": {
+                                    "in": "${ [10, 20] }",
+                                    "each": "inner_item",
+                                    "at": "inner_index",
+                                },
+                                "do": [
+                                    {
+                                        "choose": {
+                                            "switch": [
+                                                {
+                                                    "keep_going": {
+                                                        "when": "${ true }",
+                                                        "then": "continue",
+                                                    }
+                                                },
+                                                {"default": {"then": "exit"}},
+                                            ]
+                                        }
+                                    },
+                                    {
+                                        "inner_signal": {
+                                            "call": "codexbridge-loop-control",
+                                            "with": {"operation": inner_operation},
+                                        }
+                                    },
+                                    {"unreachable": {"set": "${ 99 }"}},
+                                ],
+                            }
+                        },
+                        {
+                            "outer_signal": {
+                                "call": "codexbridge-loop-control",
+                                "with": {"operation": outer_operation},
+                            }
+                        },
+                        {"after_signal": {"set": "${ $outer_item }"}},
+                    ],
+                }
+            }
+        ],
+    }
+    object_schema = {
+        "$schema": DRAFT_2020_12,
+        "type": "object",
+        "additionalProperties": True,
+    }
+    contract = compile_contract(
+        {
+            "contract_version": 1,
+            "input_schema": object_schema,
+            "output_schema": object_schema,
+            "variables": [],
+        }
+    )
+    plan = compile_structured_loop_plan(definition, strict_contract=contract)
+    events: list[tuple[str, Any]] = []
+
+    def hook(phase: str, payload: Any) -> bool:
+        events.append((phase, payload))
+        return True
+
+    result = Interpreter(
+        definition,
+        strict_variable_runtime=None,
+        execution_checkpoint_hook=hook,
+        _structured_loop_plan=plan,
+        _strict_contract_override=contract,
+    ).run({})
+
+    assert len(result) == expected_outer_iterations
+    inner_owner_posts = [
+        payload
+        for phase, payload in events
+        if phase == "POST" and payload["node_pointer"] == "/do/0/outer/do/0/inner"
+    ]
+    assert len(inner_owner_posts) == expected_outer_iterations
+    assert all(payload["control_version"] == 2 for payload in inner_owner_posts)
+    assert all(
+        len(payload["control"]["loop_owner"]["signals"]) == inner_signals
+        for payload in inner_owner_posts
+    )
+    assert all(
+        signal["operation"] == inner_operation
+        and signal["target_loop_pointer"] == "/do/0/outer/do/0/inner"
+        and signal["consumed_by_loop_pointer"] == "/do/0/outer/do/0/inner"
+        and signal["propagated"] is False
+        for payload in inner_owner_posts
+        for signal in payload["control"]["loop_owner"]["signals"]
+    )
+    outer_owner_post = next(
+        payload
+        for phase, payload in events
+        if phase == "POST" and payload["node_pointer"] == "/do/0/outer"
+    )
+    outer_signals = outer_owner_post["control"]["loop_owner"]["signals"]
+    assert len(outer_signals) == expected_outer_iterations
+    assert all(signal["operation"] == outer_operation for signal in outer_signals)
+    assert all(
+        signal["target_loop_pointer"] == "/do/0/outer"
+        and signal["consumed_by_loop_pointer"] == "/do/0/outer"
+        and signal["propagated"] is False
+        for signal in outer_signals
+    )
+
+    control_nodes = {"/do/0/outer/do/0/inner/do/1/inner_signal", "/do/0/outer/do/1/outer_signal"}
+    control_events = [
+        (phase, payload) for phase, payload in events if payload["node_pointer"] in control_nodes
+    ]
+    assert control_events
+    assert all(phase == "PRE" for phase, _payload in control_events)
+    assert all(
+        payload["control"]["loop_control_signal"]["post_unavailable_reason"]
+        == "loop_control_transfer"
+        for _phase, payload in control_events
+    )
+    assert all(
+        payload["control"]["loop_control_signal"]["target_loop_pointer"]
+        == (
+            "/do/0/outer/do/0/inner"
+            if payload["node_pointer"] == "/do/0/outer/do/0/inner/do/1/inner_signal"
+            else "/do/0/outer"
+        )
+        for _phase, payload in control_events
+    )
+    switch_posts = [
+        payload
+        for phase, payload in events
+        if phase == "POST" and payload["node_pointer"] == "/do/0/outer/do/0/inner/do/0/choose"
+    ]
+    assert switch_posts
+    assert all(payload["control"]["branch"] == "continue" for payload in switch_posts)
+    assert all("loop_control_signal" not in payload["control"] for payload in switch_posts)
 
 
 def test_interpreter_action_exception_does_not_emit_checkpoint_post() -> None:
@@ -121,9 +309,11 @@ def _initialize_ped(adapter: Any, run_dir: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("d5", [False, True])
 async def test_service_initializes_ped_once_at_new_verified_reservation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    d5: bool,
 ) -> None:
     from codex_bridge.workflows.execution_checkpoints import ExecutionCheckpointStore
     from codex_bridge.workflows.manager import WorkflowManagerError
@@ -137,7 +327,20 @@ async def test_service_initializes_ped_once_at_new_verified_reservation(
     state_root.mkdir()
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    _definitions, revision, _contract_value = _prepared_definition(state_root)
+    d5_tasks = (
+        [
+            {
+                "empty_loop": {
+                    "metadata": {"codexbridge-loop": {"version": 1, "mode": "for"}},
+                    "for": {"in": "${ [] }", "each": "item"},
+                    "do": [{"never": {"set": "${ $item }"}}],
+                }
+            }
+        ]
+        if d5
+        else None
+    )
+    _definitions, revision, _contract_value = _prepared_definition(state_root, tasks=d5_tasks)
     manager = _manager(state_root, workspace, enabled=True)
     service = WorkflowService(
         manager,
@@ -375,7 +578,7 @@ def test_null_output_is_present_and_existing_run_missing_ped_is_not_created(tmp_
     assert (existing_run_dir / "workflow-diagnostics.sqlite").exists()
 
 
-def test_non_d5_strict_runtime_does_not_checkpoint_standard_for_scope(tmp_path: Path) -> None:
+def test_non_d5_strict_runtime_checkpoints_standard_for_scope(tmp_path: Path) -> None:
     adapter, run_dir = _reserved_adapter(
         tmp_path,
         tasks=[
@@ -399,12 +602,410 @@ def test_non_d5_strict_runtime_does_not_checkpoint_standard_for_scope(tmp_path: 
         run_dir,
         _execution_checkpoint_binding(adapter._verified_manifest),
     )
+    records = store.list_checkpoints(limit=20)
     assert [
-        (item.kind, item.invocation.node_pointer) for item in store.list_checkpoints(limit=10)
+        (item.kind, item.invocation.node_pointer, item.invocation.iteration_vector)
+        for item in records
     ] == [
-        ("PRE", "/do/1/tail"),
-        ("POST", "/do/1/tail"),
+        ("PRE", "/do/0/loop", ()),
+        ("PRE", "/do/0/loop/do/0/inside", (0,)),
+        ("POST", "/do/0/loop/do/0/inside", (0,)),
+        ("PRE", "/do/0/loop/do/0/inside", (1,)),
+        ("POST", "/do/0/loop/do/0/inside", (1,)),
+        ("POST", "/do/0/loop", ()),
+        ("PRE", "/do/1/tail", ()),
+        ("POST", "/do/1/tail", ()),
     ]
+    loop_post = records[5]
+    assert loop_post.control.version == 2
+    assert loop_post.control.state["loop_owner"]["termination"] == "exhausted"
+    assert loop_post.next_position is not None
+    assert loop_post.next_position.value["node_pointer"] == "/do/1/tail"
+
+
+def test_d5_strict_runtime_records_nested_for_while_and_zero_iteration_checkpoints(
+    tmp_path: Path,
+) -> None:
+    tasks = [
+        {
+            "outer": {
+                "metadata": {"codexbridge-loop": {"version": 1, "mode": "for"}},
+                "for": {"in": "${ [3, 4] }", "each": "item", "at": "outer_index"},
+                "do": [
+                    {
+                        "inner": {
+                            "metadata": {
+                                "codexbridge-loop": {
+                                    "version": 1,
+                                    "mode": "while",
+                                    "condition": "${ $inner_index < 2 }",
+                                    "max_iterations": 3,
+                                    "at": "inner_index",
+                                }
+                            },
+                            "do": [{"inside": {"set": "${ $inner_index }"}}],
+                        }
+                    },
+                    {
+                        "empty": {
+                            "metadata": {"codexbridge-loop": {"version": 1, "mode": "for"}},
+                            "for": {"in": "${ [] }", "each": "empty_item"},
+                            "do": [{"never": {"set": "${ $empty_item }"}}],
+                        }
+                    },
+                ],
+                "output": {"as": "${ . }"},
+                "export": {"as": "${ {loop_done: true} }"},
+            }
+        },
+        {
+            "zero": {
+                "metadata": {"codexbridge-loop": {"version": 1, "mode": "for"}},
+                "for": {"in": "${ [] }", "each": "item"},
+                "do": [{"never": {"set": "${ $item }"}}],
+            }
+        },
+    ]
+    adapter, run_dir = _reserved_adapter(tmp_path, tasks=tasks, output="${ {} }")
+    _initialize_ped(adapter, run_dir)
+    workspace = run_dir.parent.parent / "workspace"
+
+    result = _run_strict(adapter, run_dir, (str(workspace.resolve()),))
+
+    assert result["status"] == "succeeded"
+    store = ExecutionCheckpointStore.open_read_only(
+        run_dir,
+        _execution_checkpoint_binding(adapter._verified_manifest),
+    )
+    records = store.list_checkpoints(limit=100)
+    identities = {
+        (item.kind, item.invocation.node_pointer, item.invocation.iteration_vector): item
+        for item in records
+    }
+    assert {
+        item.invocation.iteration_vector
+        for item in records
+        if item.invocation.node_pointer == "/do/0/outer"
+    } == {()}
+    assert {
+        item.invocation.iteration_vector
+        for item in records
+        if item.invocation.node_pointer == "/do/0/outer/do/0/inner"
+    } == {(0,), (1,)}
+    assert {
+        item.invocation.iteration_vector
+        for item in records
+        if item.invocation.node_pointer == "/do/0/outer/do/0/inner/do/0/inside"
+    } == {(0, 0), (0, 1), (1, 0), (1, 1)}
+    assert ("PRE", "/do/0/outer/do/1/empty", (0,)) in identities
+    assert ("POST", "/do/0/outer/do/1/empty", (0,)) in identities
+    assert ("PRE", "/do/1/zero", ()) in identities
+    assert ("POST", "/do/1/zero", ()) in identities
+    assert not any(item.invocation.node_pointer.endswith("/never") for item in records)
+
+    invocation_by_id = {item.invocation.invocation_id: item.invocation for item in records}
+    assert all(item.ordinal > 0 and item.scope for item in invocation_by_id.values())
+    assert len({item.ordinal for item in invocation_by_id.values()}) == len(invocation_by_id)
+    assert {
+        item.invocation.scope
+        for item in records
+        if item.invocation.node_pointer == "/do/0/outer/do/0/inner"
+    } == {
+        "do[0].outer.iteration[0].do",
+        "do[0].outer.iteration[1].do",
+    }
+    assert {
+        item.invocation.scope
+        for item in records
+        if item.invocation.node_pointer == "/do/0/outer/do/0/inner/do/0/inside"
+    } == {
+        f"do[0].outer.iteration[{outer}].do[0].inner.iteration[{inner}].do"
+        for outer in range(2)
+        for inner in range(2)
+    }
+    sequence = {
+        (item.kind, item.invocation.node_pointer, item.invocation.iteration_vector): index
+        for index, item in enumerate(records)
+    }
+    assert sequence[("PRE", "/do/0/outer", ())] < sequence[("PRE", "/do/0/outer/do/0/inner", (0,))]
+    assert (
+        sequence[("POST", "/do/0/outer/do/0/inner", (0,))] < sequence[("POST", "/do/0/outer", ())]
+    )
+    for _kind, pointer, vector in identities:
+        if ("PRE", pointer, vector) in sequence and ("POST", pointer, vector) in sequence:
+            assert sequence[("PRE", pointer, vector)] < sequence[("POST", pointer, vector)]
+
+    outer_post = identities[("POST", "/do/0/outer", ())]
+    assert outer_post.control.version == 2
+    assert outer_post.control.state["loop_owner"]["mode"] == "for"
+    assert outer_post.control.state["loop_owner"]["termination"] == "exhausted"
+    assert outer_post.variables.value["phases"]["output"] is not None
+    assert outer_post.variables.value["phases"]["export"] is not None
+    assert outer_post.next_position is not None
+    assert outer_post.next_position.value["node_pointer"] == "/do/1/zero"
+    inner_posts = [identities[("POST", "/do/0/outer/do/0/inner", (outer,))] for outer in range(2)]
+    condition_step_names = [
+        [
+            ref.identity.get("action_identity")
+            for ref in item.evidence_refs
+            if type(ref.identity.get("action_identity")) is str
+            and '"action":"condition"' in ref.identity["action_identity"]
+        ]
+        for item in inner_posts
+    ]
+    assert [len(names) for names in condition_step_names] == [3, 3], condition_step_names
+
+    # The immutable identity and exact payload remain idempotent on append replay.
+    outer_pre = identities[("PRE", "/do/0/outer", ())]
+    writable_store = ExecutionCheckpointStore.open_existing(
+        run_dir,
+        _execution_checkpoint_binding(adapter._verified_manifest),
+    )
+    assert (
+        writable_store.append_pre(
+            outer_pre.invocation,
+            effective_input=outer_pre.effective_input.value
+            if outer_pre.effective_input is not None and outer_pre.effective_input.present
+            else None,
+            variables=outer_pre.variables.value if outer_pre.variables.present else None,
+            control=VersionedControlPayload(
+                outer_pre.control.version or 1, outer_pre.control.state
+            ),
+            input_origin=outer_pre.input_origin or "EXECUTED",
+        )
+        == outer_pre
+    )
+    assert (
+        writable_store.append_post(
+            outer_post.invocation,
+            effective_output=outer_post.effective_output.value
+            if outer_post.effective_output is not None and outer_post.effective_output.present
+            else None,
+            variables=outer_post.variables.value if outer_post.variables.present else None,
+            control=VersionedControlPayload(
+                outer_post.control.version or 1, outer_post.control.state
+            ),
+            next_position=outer_post.next_position.value
+            if outer_post.next_position is not None and outer_post.next_position.present
+            else None,
+            output_origin=outer_post.output_origin or "EXECUTED",
+            evidence_refs=outer_post.evidence_refs,
+        )
+        == outer_post
+    )
+
+    old_adapter, old_run_dir = _reserved_adapter(
+        tmp_path / "old",
+        tasks=tasks,
+        output="${ {} }",
+    )
+    old_workspace = old_run_dir.parent.parent / "workspace"
+    assert not (old_run_dir / "execution_checkpoints.sqlite").exists()
+    old_result = _run_strict(old_adapter, old_run_dir, (str(old_workspace.resolve()),))
+    assert old_result["status"] == "succeeded"
+    assert not (old_run_dir / "execution_checkpoints.sqlite").exists()
+
+
+def test_d5_checkpoints_keep_verified_variable_mutation_and_historical_projection(
+    tmp_path: Path,
+) -> None:
+    object_schema = {
+        "$schema": DRAFT_2020_12,
+        "type": "object",
+        "additionalProperties": False,
+    }
+    contract = {
+        "contract_version": 1,
+        "input_schema": object_schema,
+        "output_schema": object_schema,
+        "variables": [
+            {
+                "declaration_id": "count",
+                "name": "count",
+                "owner_scope": "workflow",
+                "value_schema": {"type": "integer"},
+                "sensitivity": "public",
+                "initial": 0,
+            }
+        ],
+    }
+    tasks = [
+        {
+            "loop": {
+                "metadata": {"codexbridge-loop": {"version": 1, "mode": "for"}},
+                "for": {"in": "${ [2, 3] }", "each": "item", "at": "index"},
+                "do": [
+                    {
+                        "update": {
+                            "call": "codexbridge-variable",
+                            "with": {
+                                "operation": "assign",
+                                "declaration_id": "count",
+                                "scope": "workflow",
+                                "value": "${ $item }",
+                            },
+                        }
+                    },
+                    {"read": {"set": '${ $cbvars.workflow["count"] }'}},
+                ],
+            }
+        }
+    ]
+    adapter, run_dir = _reserved_adapter(
+        tmp_path,
+        tasks=tasks,
+        output="${ {} }",
+        contract=contract,
+    )
+    _initialize_ped(adapter, run_dir)
+    workspace = run_dir.parent.parent / "workspace"
+
+    result = _run_strict(adapter, run_dir, (str(workspace.resolve()),))
+
+    assert result["status"] == "succeeded"
+    store = ExecutionCheckpointStore.open_read_only(
+        run_dir,
+        _execution_checkpoint_binding(adapter._verified_manifest),
+    )
+    records = store.list_checkpoints(limit=50)
+    update_posts = [
+        item
+        for item in records
+        if item.kind == "POST" and item.invocation.node_pointer == "/do/0/loop/do/0/update"
+    ]
+    read_pres = [
+        item
+        for item in records
+        if item.kind == "PRE" and item.invocation.node_pointer == "/do/0/loop/do/1/read"
+    ]
+    assert [item.invocation.iteration_vector for item in update_posts] == [(0,), (1,)]
+    assert [
+        item.variables.value["durable_mutation"]["after"]["value"] for item in update_posts
+    ] == [2, 3]
+    assert all(
+        "variable-mutation" in {ref.evidence_type for ref in item.evidence_refs}
+        for item in update_posts
+    )
+    assert [
+        item.variables.value["phases"]["operation"]["cbvars"]["workflow"]["count"]
+        for item in read_pres
+    ] == [2, 3]
+    assert len({item.invocation.invocation_id for item in update_posts}) == 2
+
+
+@pytest.mark.parametrize("failure_kind", ["pre", "post", "evidence"])
+def test_d5_ped_failure_preserves_loop_control_and_workflow_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
+) -> None:
+    from codex_bridge.workflows import strict_executor
+
+    tasks = [
+        {
+            "loop": {
+                "metadata": {"codexbridge-loop": {"version": 1, "mode": "for"}},
+                "for": {"in": "${ [1, 2] }", "each": "item"},
+                "do": [
+                    {
+                        "stop": {
+                            "call": "codexbridge-loop-control",
+                            "with": {"operation": "break"},
+                        }
+                    },
+                    {"unreachable": {"set": "${ 99 }"}},
+                ],
+            }
+        },
+        {"tail": {"set": '${ {"done": true} }', "then": "exit"}},
+    ]
+    object_schema = {
+        "$schema": DRAFT_2020_12,
+        "type": "object",
+        "additionalProperties": False,
+    }
+    contract = {
+        "contract_version": 1,
+        "input_schema": object_schema,
+        "output_schema": {
+            **object_schema,
+            "properties": {"done": {"type": "boolean"}},
+            "required": ["done"],
+        },
+        "variables": [],
+    }
+    adapter, run_dir = _reserved_adapter(tmp_path, tasks=tasks, output="${ . }", contract=contract)
+    _initialize_ped(adapter, run_dir)
+    workspace = run_dir.parent.parent / "workspace"
+    dispatch_calls = 0
+
+    def fail_if_dispatched(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal dispatch_calls
+        dispatch_calls += 1
+        raise AssertionError("unexpected external dispatch")
+
+    monkeypatch.setattr(strict_executor, "_execute_d5_agent_action", fail_if_dispatched)
+    if failure_kind == "evidence":
+
+        def fail_evidence_construction(*_args: Any, **_kwargs: Any) -> Any:
+            raise TypeError("synthetic evidence construction failure")
+
+        monkeypatch.setattr(strict_executor, "EvidenceReference", fail_evidence_construction)
+    else:
+        failure_type = (
+            ExecutionCheckpointCapacityExceeded
+            if failure_kind == "pre"
+            else ExecutionCheckpointConflict
+        )
+
+        def fail_append(*_args: Any, **_kwargs: Any) -> Any:
+            raise failure_type()
+
+        monkeypatch.setattr(
+            ExecutionCheckpointStore,
+            "append_pre" if failure_kind == "pre" else "append_post",
+            fail_append,
+        )
+
+    result = _run_strict(adapter, run_dir, (str(workspace.resolve()),))
+
+    assert result["status"] == "succeeded"
+    assert result["result"] == {"done": True}
+    assert dispatch_calls == 0
+
+
+def test_d5_checkpoint_evidence_serialization_failure_is_diagnostic_only() -> None:
+    from codex_bridge.workflows import strict_executor
+
+    class Recorder:
+        def __init__(self) -> None:
+            self.unavailable_records: list[tuple[str | None, tuple[int, ...] | None]] = []
+            self.evidence: list[Any] = []
+
+        def unavailable(
+            self,
+            node_pointer: str | None = None,
+            iteration_vector: tuple[int, ...] | None = None,
+        ) -> None:
+            self.unavailable_records.append((node_pointer, iteration_vector))
+
+        def add_evidence(
+            self, _node_pointer: str, _iteration_vector: tuple[int, ...], evidence: Any
+        ) -> None:
+            self.evidence.append(evidence)
+
+    recorder = Recorder()
+    strict_executor._record_verified_d5_checkpoint_evidence(
+        recorder,
+        action="loop_entry",
+        payload={"node_id": "/do/0/loop", "iteration_vector": [], "unserializable": object()},
+        result={},
+        identity={},
+        plan_sha256="0" * 64,
+    )
+
+    assert recorder.unavailable_records == [("/do/0/loop", ())]
+    assert recorder.evidence == []
 
 
 @pytest.mark.parametrize(

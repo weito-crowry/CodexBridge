@@ -114,10 +114,26 @@ def _execution_checkpoint_next_position(
 class _StructuredLoopControlSignal(Exception):
     """Internal control transfer consumed only by its planned D5 loop."""
 
-    def __init__(self, operation: str, target_loop_pointer: str, input_data: Any) -> None:
+    def __init__(
+        self,
+        operation: str,
+        target_loop_pointer: str,
+        input_data: Any,
+        *,
+        source_node_pointer: str,
+        source_task_identity: str,
+        source_scope: str,
+        source_iteration_vector: tuple[int, ...],
+        source_ordinal: int,
+    ) -> None:
         self.operation = operation
         self.target_loop_pointer = target_loop_pointer
         self.input_data = input_data
+        self.source_node_pointer = source_node_pointer
+        self.source_task_identity = source_task_identity
+        self.source_scope = source_scope
+        self.source_iteration_vector = source_iteration_vector
+        self.source_ordinal = source_ordinal
         super().__init__(operation)
 
 
@@ -2577,6 +2593,57 @@ class Interpreter:
             else {}
         )
         self._task_count = 0
+        self._execution_checkpoint_loop_controls: dict[
+            tuple[str, tuple[int, ...], int], list[dict[str, Any]]
+        ] = {}
+
+    def _record_execution_checkpoint_loop_control(
+        self,
+        *,
+        loop_node_pointer: str,
+        owner_iteration_vector: tuple[int, ...],
+        owner_ordinal: int,
+        iteration_vector: tuple[int, ...],
+        signal: _StructuredLoopControlSignal,
+        propagated: bool,
+    ) -> None:
+        if self.execution_checkpoint_hook is None:
+            return
+        key = (loop_node_pointer, owner_iteration_vector, owner_ordinal)
+        self._execution_checkpoint_loop_controls.setdefault(key, []).append(
+            {
+                "operation": signal.operation,
+                "target_loop_pointer": signal.target_loop_pointer,
+                "signal_node_pointer": signal.source_node_pointer,
+                "signal_task_identity": signal.source_task_identity,
+                "signal_scope": signal.source_scope,
+                "signal_iteration_vector": list(signal.source_iteration_vector),
+                "signal_ordinal": signal.source_ordinal,
+                "observed_iteration_vector": list(iteration_vector),
+                "propagated": propagated,
+                "consumed_by_loop_pointer": None if propagated else loop_node_pointer,
+            }
+        )
+
+    def _take_execution_checkpoint_loop_controls(
+        self,
+        node_pointer: str,
+        iteration_vector: tuple[int, ...],
+        ordinal: int,
+    ) -> list[dict[str, Any]]:
+        return self._execution_checkpoint_loop_controls.pop(
+            (node_pointer, iteration_vector, ordinal), []
+        )
+
+    def _discard_execution_checkpoint_loop_controls(
+        self,
+        node_pointer: str,
+        iteration_vector: tuple[int, ...],
+        ordinal: int,
+    ) -> None:
+        self._execution_checkpoint_loop_controls.pop(
+            (node_pointer, iteration_vector, ordinal), None
+        )
 
     def _record_execution_checkpoint(self, phase: str, payload: Mapping[str, Any]) -> bool:
         hook = self.execution_checkpoint_hook
@@ -2851,17 +2918,37 @@ class Interpreter:
                 observe_task_failure("preparation")
                 raise
             pre_checkpoint_recorded = False
-            checkpoint_boundary_enabled = (
-                self.execution_checkpoint_hook is not None
-                and operation != "for"
-                and not iteration_vector
-                and d5_loop is None
-                and d5_control is None
+            checkpoint_boundary_enabled = self.execution_checkpoint_hook is not None
+            loop_mode = (
+                d5_loop.mode if d5_loop is not None else "for" if operation == "for" else None
             )
             if checkpoint_boundary_enabled:
                 pre_phases: dict[str, Any] = {"operation": operation_variables}
                 if task_input_phase_variables is not None:
                     pre_phases["task_input"] = task_input_phase_variables
+                pre_control: dict[str, Any] = {
+                    "state": "before_action",
+                    "scope": scope_path,
+                    "scope_node_pointer": scope_node_pointer,
+                    "task_index": index,
+                    "node_pointer": node_id,
+                    "task_ordinal": task_ordinal,
+                }
+                control_version = 1
+                if loop_mode is not None:
+                    control_version = 2
+                    pre_control["loop_owner"] = {
+                        "mode": loop_mode,
+                        "state": "before_entry",
+                    }
+                if d5_control is not None:
+                    control_version = 2
+                    pre_control["loop_control_signal"] = {
+                        "state": "before_transfer",
+                        "operation": d5_control.operation,
+                        "target_loop_pointer": d5_control.target_loop_pointer,
+                        "post_unavailable_reason": "loop_control_transfer",
+                    }
                 pre_checkpoint_recorded = self._record_execution_checkpoint(
                     "PRE",
                     {
@@ -2871,6 +2958,7 @@ class Interpreter:
                         "iteration_vector": list(iteration_vector),
                         "ordinal": task_ordinal,
                         "scope": scope_path,
+                        "control_version": control_version,
                         "scope_node_pointer": scope_node_pointer,
                         "task_index": index,
                         "effective_input": task_input,
@@ -2880,14 +2968,7 @@ class Interpreter:
                             "input": task_input,
                             "phases": pre_phases,
                         },
-                        "control": {
-                            "state": "before_action",
-                            "scope": scope_path,
-                            "scope_node_pointer": scope_node_pointer,
-                            "task_index": index,
-                            "node_pointer": node_id,
-                            "task_ordinal": task_ordinal,
-                        },
+                        "control": pre_control,
                     },
                 )
             try:
@@ -2896,6 +2977,11 @@ class Interpreter:
                         d5_control.operation,
                         d5_control.target_loop_pointer,
                         task_input,
+                        source_node_pointer=node_id,
+                        source_task_identity=task_path,
+                        source_scope=scope_path,
+                        source_iteration_vector=iteration_vector,
+                        source_ordinal=task_ordinal,
                     )
                 if d5_loop is not None:
                     action_result = self._run_d5_loop(
@@ -2921,6 +3007,12 @@ class Interpreter:
                         iteration_vector=iteration_vector,
                     )
             except _StructuredLoopControlSignal as signal:
+                if d5_loop is not None:
+                    self._discard_execution_checkpoint_loop_controls(
+                        node_id,
+                        iteration_vector,
+                        task_ordinal,
+                    )
                 self._observe_d6_task_controlled(
                     node_pointer=node_id,
                     operation=operation,
@@ -3393,6 +3485,51 @@ class Interpreter:
                     post_phases["output"] = output_phase_variables
                 if export_phase_variables is not None:
                     post_phases["export"] = export_phase_variables
+                post_control: dict[str, Any] = {
+                    "state": "after_branch",
+                    "scope": scope_path,
+                    "scope_node_pointer": scope_node_pointer,
+                    "task_index": index,
+                    "node_pointer": node_id,
+                    "task_ordinal": task_ordinal,
+                    "branch": directive,
+                    "next_position": next_position,
+                }
+                post_control_version = 1
+                if loop_mode is not None:
+                    signals = self._take_execution_checkpoint_loop_controls(
+                        node_id,
+                        iteration_vector,
+                        task_ordinal,
+                    )
+                    termination = (
+                        action_result.get("termination")
+                        if type(action_result) is dict
+                        and type(action_result.get("termination")) is str
+                        else None
+                    )
+                    if termination is None:
+                        termination = (
+                            "break"
+                            if any(
+                                item["operation"] == "break" and not item["propagated"]
+                                for item in signals
+                            )
+                            else "exhausted"
+                        )
+                    loop_owner: dict[str, Any] = {
+                        "mode": loop_mode,
+                        "termination": termination,
+                        "signals": signals,
+                    }
+                    if type(action_result) is list:
+                        loop_owner["iteration_result_count"] = len(action_result)
+                    elif (
+                        type(action_result) is dict and type(action_result.get("iterations")) is int
+                    ):
+                        loop_owner["iteration_result_count"] = action_result["iterations"]
+                    post_control["loop_owner"] = loop_owner
+                    post_control_version = 2
                 self._record_execution_checkpoint(
                     "POST",
                     {
@@ -3402,6 +3539,7 @@ class Interpreter:
                         "iteration_vector": list(iteration_vector),
                         "ordinal": task_ordinal,
                         "scope": scope_path,
+                        "control_version": post_control_version,
                         "scope_node_pointer": scope_node_pointer,
                         "task_index": index,
                         "effective_output": transformed_task_output,
@@ -3412,16 +3550,7 @@ class Interpreter:
                             "output": transformed_task_output,
                             "phases": post_phases,
                         },
-                        "control": {
-                            "state": "after_branch",
-                            "scope": scope_path,
-                            "scope_node_pointer": scope_node_pointer,
-                            "task_index": index,
-                            "node_pointer": node_id,
-                            "task_ordinal": task_ordinal,
-                            "branch": directive,
-                            "next_position": next_position,
-                        },
+                        "control": post_control,
                         "next_position": next_position,
                     },
                 )
@@ -3690,6 +3819,14 @@ class Interpreter:
                         if signal.operation not in {"break", "continue"}:
                             raise OwsError("D5 loop control operation is invalid") from None
                         propagated = signal.target_loop_pointer != loop.node_pointer
+                        self._record_execution_checkpoint_loop_control(
+                            loop_node_pointer=loop.node_pointer,
+                            owner_iteration_vector=iteration_vector,
+                            owner_ordinal=task_ordinal,
+                            iteration_vector=vector,
+                            signal=signal,
+                            propagated=propagated,
+                        )
                         self._observe_d6_iteration(
                             "iteration_controlled",
                             node_pointer=loop.node_pointer,
@@ -3998,6 +4135,14 @@ class Interpreter:
                 if signal.operation not in {"break", "continue"}:
                     raise OwsError("D5 loop control operation is invalid") from None
                 propagated = signal.target_loop_pointer != loop.node_pointer
+                self._record_execution_checkpoint_loop_control(
+                    loop_node_pointer=loop.node_pointer,
+                    owner_iteration_vector=iteration_vector,
+                    owner_ordinal=task_ordinal,
+                    iteration_vector=vector,
+                    signal=signal,
+                    propagated=propagated,
+                )
                 self._observe_d6_iteration(
                     "iteration_controlled",
                     node_pointer=loop.node_pointer,
@@ -4140,6 +4285,14 @@ class Interpreter:
                 if signal.operation not in {"break", "continue"}:
                     raise OwsError("D5 loop control operation is invalid") from None
                 propagated = signal.target_loop_pointer != loop.node_pointer
+                self._record_execution_checkpoint_loop_control(
+                    loop_node_pointer=loop.node_pointer,
+                    owner_iteration_vector=iteration_vector,
+                    owner_ordinal=task_ordinal,
+                    iteration_vector=vector,
+                    signal=signal,
+                    propagated=propagated,
+                )
                 self._observe_d6_iteration(
                     "iteration_controlled",
                     node_pointer=loop.node_pointer,
