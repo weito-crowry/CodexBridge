@@ -1,6 +1,6 @@
 # ADR 0008: run-local execution checkpoint store
 
-- **Status:** R1-A/B/C1/C2実装済み、R1-C3統合検証済み（2026-12-26）
+- **Status:** R1-A/B/C1/C2実装済み、R1-C3統合検証済み、R1-D read-only解析実装済み・隔離回帰検証済み（2026-12-27）
 - **対象:** R1-A checkpoint data contract and SQLite store; R1-B/C1/C2 runtime integration; R1-C3 verification
 - **関連:** [R1設計決定](../../workflow-design/README.md)、[ADR 0003: run-local変数DB](0003-run-local-variable-store-and-manifest-v2.md)、[ADR 0004: SQLite DDL](0004-sqlite-ddl-and-schema-migration.md)
 
@@ -124,3 +124,29 @@ R1-C2 does not change D6 observation journals, DBOS steps/schema, root/child man
 - 検証コマンドは `uv run pytest -q tests/test_workflow_execution_checkpoints.py tests/test_workflow_d1_i7c2_execution_checkpoints.py`（41 passed）、`uv run pytest -q tests/test_workflow_d6_i3a_native_child_execution.py`（31 passed）、`uv run pytest -q tests/test_workflow_d6_i5c1_reservation_storage.py`（14 passed）、および `test_saved_d6_api_runs_native_worker_and_projects_terminal_result`（3回、各1 passed）。
 
 これらは隔離fixtureとfake providerによるローカル検証である。実外部 Agent/Git 副作用、稼働 Bridge の再起動、R1-D restore eligibility、R2/UI/API の実機受入は対象外で、実行していない。DBOS、child ledger、manifest、正本 DB の schema/identity/step を変更していない。
+
+## R1-D: read-only recovery analysis
+
+R1-D は指定された一つの既存 run の保存済み evidence を照合し、既存 run の continuation と derived checkpoint restoration を別々に評価する内部解析である。解析は実行許可ではなく、既存の Workflow API/MCP/GUI、worker control、restore、PIN、provider dispatch、ledger write を追加しない。format 2/3 の reservation と manifest、definition、input binding は既存の strict reader gate と D6 reservation verifier で確認する。旧 run は読むだけで、PED を遡及作成しない。
+
+### Evidence sources and result shape
+
+- 結果は指定 run ID、期待 workflow ID/request digest、確認した format、binding status、DBOS status/step summary、PED 件数と境界、variable frame/state/mutation 件数、Agent text reparse、D6 child/receipt summary、各 evidence の `verified` / `missing` / `mismatch` / `unsupported` / `unavailable` と理由コードを返す。raw DBOS payload、Agent final text、variable value は結果 repr、log、exception へ出さない。
+- format 2 は strict reader gate が検証した reservation/manifest/definition/input binding と、既存の read-only PED、variable mutation、Agent ledger reader を使う。format 3 は D6 reservation/pinned revision と既存 child tree projection/ledger reader を使い、root/child の execution identity と digest domain を分けて照合する。要求された run/child ID を使い、別 run や latest projection で穴を埋めない。
+- DBOS reader は当該 run の `dbos.sqlite` のみを `mode=ro` と `query_only` で開き、既存 path/symlink/junction 保護、schema と workflow identity を検査する。workflow status と operation rows は安定した function ID 順で bounded page として読む。pickle 等の output/error/serialization payload は deserialize せず、存在・hash など限定した metadata のみを返す。step payload digest の canonical domain を照合できない checkpoint evidence は `unsupported` とする。
+- PED の read-only binding/schema/payload inspection と paginated listing を使い、PRE-only、POST-only、不整合、PRE/POST pair を個別に報告する。各 evidence reference は Agent ledger、variable mutation、D6 child ledger/receipt、DBOS binding に対応する identity/digest domain で再照合する。未対応 type を成功扱いにしない。
+- variable evidence は既存 mutation ledger の frame/state/mutation audit と保存済み after-state digest を照合する。Agent ledger は保存済み request/result canonical digest と binding を確認し、保存 final text を当時の pure parser と response contract validator に渡す。JSON、fenced JSON、invalid JSON、contract mismatch、欠損、MAYBE_SENT の result 欠損を区別し、再解析値はメモリ内で保存済み result と比較する。provider wire bytes の完全一致は主張しない。
+- D6 parent receipt evidence は既存 child binding、child workflow/execution identity、receipt result digest と projection facts を合わせて照合する。missing receipt と不一致は独立した finding とする。
+
+### Decision boundary
+
+- `existing_run_continuation` は当該 DBOS workflow の既存状態を評価する。確実な terminal status は `NOT_ELIGIBLE`。nonterminal または DBOS/binding evidence 不足は理由付き `UNKNOWN` とし、外部 dispatch 状態を再送で解決しない。
+- `derived_checkpoint_restoration` は PED/control snapshot evidence を独立評価する。明確な binding conflict は `NOT_ELIGIBLE`。欠損・未対応・不確定 evidence は `UNKNOWN`。R3 control restore contract が未確定のため、保存 control JSON が読めても restore eligibility にはしない。`ELIGIBLE` は supported boundary の全必須条件を確認した場合に限る。この R1-D 実装では R3 contract 未確定のため `ELIGIBLE` を返さない。
+- recovery analysis は全件 `UNKNOWN` に畳まず、確認できた run binding、DBOS status/operation metadata、variable history、Agent reparse、child receipt、PED boundary を個別に返す。解析は既存 DB を書き換えない。
+
+### R1-D verification boundary
+
+R1-D local verification covers strict format 2 and D6 format 3 binding, terminal/nonterminal DBOS states, old runs without PED, PRE/POST gaps, digest mismatch, unknown evidence types, opaque DBOS operation paging, saved Agent text parsing, D6 receipt evidence, and variable history consistency/missing cases. Tests use isolated databases; external provider dispatch and running Bridge restart remain out of scope. Live run analysis is separately recorded only when its configured read-only state root and allowed roots can be established without changing runtime configuration.
+
+- 確認結果: focused recovery/D6 production integration tests は16 passed。関連する reader/PED/Agent/D6 regression batch は220 passed、1 skipped（Windows環境でsymlink作成不可）。最終コードの `ruff check src tests`、`ruff format --check src tests`、`mypy src`、`compileall`、`git diff --check` はすべて成功。
+- 実運用run `run-fcb71b07695d41bdab01f961eba27773` のdogfoodは未実施。調査時点でconfigured allowed_rootsと完全reserved manifest verificationが未確認であり、実際の設定pathを特定せずに追加の設定を読み込まないため。Bridge再起動と外部dispatchも未実施。
