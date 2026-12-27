@@ -381,7 +381,7 @@ class D6PinnedRevisionSnapshot:
                 or not graph_value["nodes"]
                 or len(graph_value["nodes"]) > MAX_CHILD_WORKFLOW_GRAPH_NODES
                 or type(graph_value["edges"]) is not list
-                or not graph_value["edges"]
+                or (not graph_value["edges"] and len(graph_value["nodes"]) != 1)
                 or len(graph_value["edges"]) > MAX_CHILD_WORKFLOW_GRAPH_EDGES
                 or type(graph_value["requires_agent"]) is not bool
                 or canonical_json(graph_value).encode("utf-8") != graph_bytes

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -553,6 +554,120 @@ def test_private_d6_reservation_materializes_and_reopens_without_worker_start(
             workspace_root=str(workspace),
         )
     assert len(_root_run_directories(state_root)) == 1
+
+
+def test_root_only_mixed_d6_reservation_reopens_and_replays_once(tmp_path: Path) -> None:
+    from codex_bridge.workflows.d6_child_snapshot import _SNAPSHOT_DIRECTORY
+
+    state_root = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    root = definitions.create_d6(
+        mutation_request_id="d6-root-only-mixed-create-01",
+        source_yaml=_definition(
+            "root-only-mixed",
+            [
+                {
+                    "command": {
+                        "call": "codexbridge-command",
+                        "with": {"operation": "execute", "argv": ["python", "-V"]},
+                    }
+                },
+                {
+                    "git": {
+                        "call": "codexbridge-git",
+                        "with": {"operation": "observe", "base_commit": None},
+                    }
+                },
+                {
+                    "agent": {
+                        "call": "codexbridge-agent",
+                        "with": {
+                            "provider": "codex",
+                            "target": "default",
+                            "session": {"mode": "new"},
+                            "prompt": "Return a short result",
+                            "bindings": {},
+                            "response": {
+                                "format": "json",
+                                "schema": {"type": "object", "additionalProperties": False},
+                            },
+                            "wait": False,
+                        },
+                    }
+                },
+                {"result": {"set": {"ok": True}}},
+            ],
+        ),
+        max_live_codex_jobs=1,
+        contract=_strict_contract(),
+        resolver=definitions.get_d6_exact,
+    )
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(tmp_path),),
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+        enable_strict_agent=True,
+    )
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18000,
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+        enable_strict_agent=True,
+    )
+    try:
+        reserved = service._reserve_d6_root(
+            definition_id=root.definition_id,
+            revision=1,
+            client_request_id="d6-root-only-mixed-request-01",
+            input_data={},
+            workspace_root=str(workspace),
+        )
+
+        graph = reserved.context.graph_plan
+        assert graph.root.definition_id == root.definition_id
+        assert len(graph.nodes) == 1
+        assert graph.edges == ()
+        assert graph.requires_agent is True
+        graph_payload = json.loads(
+            (reserved.run_directory / _SNAPSHOT_DIRECTORY / "child-workflow-graph.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert len(graph_payload["nodes"]) == 1
+        assert graph_payload["edges"] == []
+        assert (reserved.run_directory / "agent-authority.json").is_file()
+        assert (reserved.run_directory / "agent-authority.sha256").is_file()
+
+        reopened = manager._verify_d6_run(
+            reserved.run_directory,
+            historical_readonly=False,
+            codex_bridge_port=18000,
+        )
+        assert reopened.reservation == reserved.reservation
+        assert reopened.context.graph_plan.edges == ()
+        assert reopened.snapshot.context.graph_plan.graph_sha256 == graph.graph_sha256
+
+        replay = service._reserve_d6_root(
+            definition_id=root.definition_id,
+            revision=1,
+            client_request_id="d6-root-only-mixed-request-01",
+            input_data={},
+            workspace_root=str(workspace),
+        )
+        assert replay.replayed is True
+        assert replay.reservation.run_id == reserved.reservation.run_id
+        assert StrictWorkflowRequestStore(state_root).inspect().request_count == 1
+        assert len(_root_run_directories(state_root)) == 1
+    finally:
+        import asyncio
+
+        asyncio.run(manager.shutdown())
 
 
 def test_reserved_d6_root_reopens_after_valid_variable_mutation(tmp_path: Path) -> None:

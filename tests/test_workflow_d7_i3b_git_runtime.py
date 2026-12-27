@@ -27,7 +27,7 @@ from codex_bridge.workflows.interpreter import (
     _validate_workflow_for_d6,
     validate_workflow,
 )
-from codex_bridge.workflows.service import WorkflowService, WorkflowServiceUnavailable
+from codex_bridge.workflows.service import WorkflowService
 from codex_bridge.workflows.strict_definition_repository import StrictWorkflowDefinitionRepository
 from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
 from tests.test_workflow_d6_i3a_native_child_execution import (
@@ -375,7 +375,13 @@ async def test_d6_definition_http_routes_save_read_list_update_and_replay_git_ca
 
 
 @pytest.mark.asyncio
-async def test_git_only_definition_is_rejected_by_standalone_saved_start(tmp_path: Path) -> None:
+async def test_git_only_definition_uses_standalone_d6_saved_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
     class NoStartManager:
         def __init__(self) -> None:
             self.state_root = tmp_path / "state"
@@ -404,16 +410,23 @@ async def test_git_only_definition_is_rejected_by_standalone_saved_start(tmp_pat
         enable_isolated_strict_runtime=True,
         enable_strict_child_workflows=True,
     )
+    admitted: list[str] = []
 
-    with pytest.raises(WorkflowServiceUnavailable, match="without a pinned child edge"):
-        await service.start_saved_workflow(
-            repository=repository,
-            definition_id=saved.definition_id,
-            revision=1,
-            client_request_id="git-only-start-request-01",
-            input_data={},
-            workspace_root=str(tmp_path),
-        )
+    async def admit(_prepared, *, client_request_id):
+        admitted.append(client_request_id)
+        return "admitted"
+
+    monkeypatch.setattr(service, "_admit_d6_saved_run", admit)
+    result = await service.start_saved_workflow(
+        repository=repository,
+        definition_id=saved.definition_id,
+        revision=1,
+        client_request_id="git-only-start-request-01",
+        input_data={},
+        workspace_root=str(workspace),
+    )
+    assert result == "admitted"
+    assert admitted == ["git-only-start-request-01"]
 
 
 @pytest.mark.asyncio
