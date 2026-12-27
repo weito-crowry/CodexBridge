@@ -234,7 +234,12 @@ def test_workflow_client_logs_safe_correlatable_request_outcomes(tmp_path) -> No
     start_reply.finished.emit()
 
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
-    assert len(records) == 4
+    completed = [record for record in records if record["event"] == "workflow.ui.client.request"]
+    started = [
+        record for record in records if record["event"] == "workflow.ui.client.request.start"
+    ]
+    assert len(completed) == 4
+    assert len(started) == 1
     expected = [
         ("/ui-api/control/workflows/{workflow_id}", 200, None),
         ("/ui-api/control/workflows-summary", 0, "timeout"),
@@ -242,7 +247,7 @@ def test_workflow_client_logs_safe_correlatable_request_outcomes(tmp_path) -> No
         ("/ui-api/control/workflows", 202, None),
     ]
     for request, record, (route_template, status, error_kind) in zip(
-        manager.requests, records, expected, strict=True
+        manager.requests, completed, expected, strict=True
     ):
         request_id = bytes(request.rawHeader("X-CodexBridge-Request-ID")).decode("ascii")
         assert re.fullmatch(r"[0-9a-f]{32}", request_id)
@@ -253,6 +258,12 @@ def test_workflow_client_logs_safe_correlatable_request_outcomes(tmp_path) -> No
         assert record["status"] == status
         assert record["elapsed_ms"] >= 0
         assert record.get("error_kind") == error_kind
+
+    definition_request_id = bytes(manager.requests[2].rawHeader("X-CodexBridge-Request-ID")).decode(
+        "ascii"
+    )
+    assert started[0]["request_id"] == definition_request_id
+    assert started[0]["route_template"] == "/ui-api/control/workflow-definitions-summary"
 
     log_text = log_path.read_text(encoding="utf-8")
     for secret in (

@@ -30,6 +30,8 @@ _PROTOCOL_VERSION_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 _SAFE_STRING_PATTERN = re.compile(r"[^\r\n\x00-\x1f\x7f]{1,256}\Z")
 _SUPERVISOR_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
 _WORKFLOW_UI_REQUEST_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
+_WORKFLOW_UI_DEFINITION_FINGERPRINT_PATTERN = re.compile(r"[0-9a-f]{16}\Z")
+_WORKFLOW_UI_RESPONSE_FIELD_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _WORKFLOW_UI_METHODS = frozenset(
     {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "OTHER"}
 )
@@ -218,6 +220,14 @@ _ALLOWED_FIELDS = {
     "executor_wait_ms",
     "worker_elapsed_ms",
     "stage_elapsed_ms",
+    "definition_id_fingerprint",
+    "expected_version",
+    "if_match_version",
+    "response_fields",
+    "response_revision",
+    "response_metadata_version",
+    "response_definition_matches",
+    "response_etag_version",
     "protocol_version",
     "exception_type",
     "cancelled",
@@ -516,6 +526,15 @@ class ObservabilityLogger:
         elapsed_ms: float,
         status: int | None,
         error_kind: str | None = None,
+        definition_id_fingerprint: str | None = None,
+        expected_version: int | None = None,
+        if_match_version: str | None = None,
+        response_fields: tuple[str, ...] | None = None,
+        response_revision: int | None = None,
+        response_metadata_version: int | None = None,
+        response_definition_matches: bool | None = None,
+        response_etag_version: str | None = None,
+        started: bool = False,
     ) -> None:
         if (
             not isinstance(source, str)
@@ -541,16 +560,31 @@ class ObservabilityLogger:
                 error_kind is not None
                 and (not isinstance(error_kind, str) or error_kind not in _WORKFLOW_UI_ERROR_KINDS)
             )
+            or not isinstance(started, bool)
+            or (started and source != "client")
         ):
             return
+        details: dict[str, object] = {}
+        optional_values: tuple[tuple[str, object | None], ...] = (
+            ("definition_id_fingerprint", definition_id_fingerprint),
+            ("expected_version", expected_version),
+            ("if_match_version", if_match_version),
+            ("response_fields", response_fields),
+            ("response_revision", response_revision),
+            ("response_metadata_version", response_metadata_version),
+            ("response_definition_matches", response_definition_matches),
+            ("response_etag_version", response_etag_version),
+        )
+        details.update((key, value) for key, value in optional_values if value is not None)
         self._emit(
-            f"workflow.ui.{source}.request",
+            f"workflow.ui.{source}.request.start" if started else f"workflow.ui.{source}.request",
             request_id=request_id,
             route_template=route_template,
             method=method,
             elapsed_ms=elapsed_ms,
             status=status,
             error_kind=error_kind,
+            **details,
         )
 
     def workflow_ui_server_stage(
@@ -872,6 +906,40 @@ class ObservabilityLogger:
                 elif key == "request_id":
                     if not is_valid_workflow_ui_request_id(value):
                         value = None
+                elif key == "definition_id_fingerprint":
+                    if (
+                        not isinstance(value, str)
+                        or _WORKFLOW_UI_DEFINITION_FINGERPRINT_PATTERN.fullmatch(value) is None
+                    ):
+                        value = None
+                elif key in {"expected_version", "response_revision", "response_metadata_version"}:
+                    if (
+                        isinstance(value, bool)
+                        or not isinstance(value, int)
+                        or not 0 <= value <= 4_294_967_295
+                    ):
+                        value = None
+                elif key in {"if_match_version", "response_etag_version"}:
+                    allowed_versions = (
+                        {"v1", "v2"}
+                        if key == "if_match_version"
+                        else {"v1", "v2", "missing", "invalid"}
+                    )
+                    if not isinstance(value, str) or value not in allowed_versions:
+                        value = None
+                elif key == "response_fields":
+                    if (
+                        not isinstance(value, tuple)
+                        or len(value) > 16
+                        or any(
+                            not isinstance(field, str)
+                            or _WORKFLOW_UI_RESPONSE_FIELD_PATTERN.fullmatch(field) is None
+                            for field in value
+                        )
+                    ):
+                        value = None
+                elif key == "response_definition_matches" and not isinstance(value, bool):
+                    value = None
                 elif key == "route_template":
                     if value not in _WORKFLOW_UI_ROUTE_TEMPLATES | {"unknown"}:
                         value = None
