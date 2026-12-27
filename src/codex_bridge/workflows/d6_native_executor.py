@@ -1020,6 +1020,24 @@ def _make_runtime_handlers(
                     workspace_root=snapshot.context.manifest.workspace_root,
                     allowed_roots=tuple(allowed_roots),
                 )
+            if operation in {"fetch", "inspect_branch", "create_branch", "switch_branch"}:
+                from .d6_git_branch_runtime import run_d6_git_branch_action
+
+                return run_d6_git_branch_action(
+                    execution_identity=execution_identity,
+                    source_sha256=str(execution_identity["source_sha256"]),
+                    contract_sha256=str(execution_identity["contract_sha256"]),
+                    binding_digest=str(execution_identity["binding_digest"]),
+                    graph_sha256=str(execution_identity["graph_sha256"]),
+                    node_pointer=node_pointer,
+                    iteration_vector=iteration_vector,
+                    task_name=task_name,
+                    task_identity=task_identity,
+                    task_spec=task_spec,
+                    arguments=arguments,
+                    workspace_root=snapshot.context.manifest.workspace_root,
+                    allowed_roots=tuple(allowed_roots),
+                )
             raise D6NativeExecutionError()
         except D6GitObservationRuntimeError:
             raise D6NativeExecutionError() from None

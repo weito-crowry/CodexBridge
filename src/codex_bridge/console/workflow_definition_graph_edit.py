@@ -47,7 +47,11 @@ def default_call_arguments_yaml(call_target: str) -> str:
             "scope: workflow\n"
             "value: 0\n"
         ),
-        "codexbridge-git": "operation: observe\nbase_commit: null\n",
+        "codexbridge-git": (
+            "# Git operations: fetch(remote), inspect_branch(remote, branch_ref),\n"
+            "# create_branch(branch_ref, base_oid), switch_branch(branch_ref, expected_head).\n"
+            "operation: observe\nbase_commit: null\n"
+        ),
     }
     return templates.get(call_target, "{}\n")
 

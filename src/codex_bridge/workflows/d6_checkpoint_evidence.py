@@ -64,6 +64,30 @@ _GIT_OBSERVE_KEYS = frozenset(
         "result_sha256",
     }
 )
+_GIT_BRANCH_KEYS = frozenset(
+    {
+        "version",
+        "phase",
+        "execution_identity_json",
+        "source_sha256",
+        "contract_sha256",
+        "binding_digest",
+        "graph_sha256",
+        "node_pointer",
+        "iteration_vector",
+        "task_name",
+        "task_identity",
+        "task_spec_sha256",
+        "arguments_json",
+        "arguments_sha256",
+        "workspace_sha256",
+        "allowed_roots_sha256",
+        "operation_identity_digest",
+        "prepared_digest",
+        "result_json",
+        "result_sha256",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -311,6 +335,14 @@ def _checkpoint_kind(function_name: object) -> CheckpointOperationKind | None:
         return "pure_action"
     if function_name.startswith("d6-git-observe-"):
         return "git_observe"
+    if function_name.startswith("d6-git-fetch-"):
+        return "git_fetch"
+    if function_name.startswith("d6-git-inspect-branch-"):
+        return "git_branch_inspect"
+    if function_name.startswith("d6-git-create-branch-"):
+        return "git_branch_create"
+    if function_name.startswith("d6-git-switch-branch-"):
+        return "git_branch_switch"
     return None
 
 
@@ -330,7 +362,113 @@ def _decode_checkpoint(
     envelope = parse_strict_json(outer)
     if type(envelope) is not dict:
         raise ValueError("invalid D6 Git checkpoint envelope")
-    return _decode_git_observe(row, scope, envelope)
+    if kind == "git_observe":
+        return _decode_git_observe(row, scope, envelope)
+    return _decode_git_branch(row, scope, kind, envelope)
+
+
+def _decode_git_branch(
+    row: _OperationRow,
+    scope: _CheckpointScope,
+    kind: CheckpointOperationKind,
+    envelope: dict[str, Any],
+) -> D6CheckpointOperationEvidenceV1:
+    operation_by_kind = {
+        "git_fetch": "fetch",
+        "git_branch_inspect": "inspect_branch",
+        "git_branch_create": "create_branch",
+        "git_branch_switch": "switch_branch",
+    }
+    operation = operation_by_kind.get(kind)
+    if operation is None or envelope.get("version") != 1 or set(envelope) != _GIT_BRANCH_KEYS:
+        raise _UnsupportedCheckpoint()
+    phase = envelope.get("phase")
+    allowed_phases = {"observe"} if operation == "inspect_branch" else {"prepare", "apply"}
+    if phase not in allowed_phases:
+        raise ValueError("invalid D6 Git branch phase")
+    pointer, vector, _task_name, node_operation, task_spec = _verify_pinned_task(
+        scope,
+        envelope,
+        operation_override="call",
+    )
+    if (
+        node_operation != "call"
+        or task_spec.get("call") != "codexbridge-git"
+        or type(task_spec.get("with")) is not dict
+        or task_spec["with"].get("operation") != operation
+    ):
+        raise ValueError("pinned task is not a Git branch action")
+    from .d6_git_branch_runtime import (
+        _logical_identity,
+        _operation_identity_digest,
+        _step_name,
+        _valid_arguments,
+        _verify_result,
+    )
+
+    logical = _logical_identity(scope.execution_identity, pointer, vector)
+    if row.function_name != _step_name(operation, phase, logical):
+        raise ValueError("D6 Git branch checkpoint name mismatch")
+    _verify_identity_json(envelope.get("execution_identity_json"), scope)
+    arguments_json = envelope.get("arguments_json")
+    if type(arguments_json) is not str:
+        raise ValueError("invalid D6 Git branch arguments")
+    arguments = parse_strict_json(arguments_json)
+    if (
+        not _valid_arguments(arguments)
+        or arguments.get("operation") != operation
+        or canonical_json(arguments) != arguments_json
+        or envelope.get("arguments_sha256") != sha256_json(arguments)
+    ):
+        raise ValueError("D6 Git branch arguments binding mismatch")
+    operation_digest = _operation_identity_digest(logical)
+    if (
+        envelope.get("source_sha256") != scope.revision.source_sha256
+        or envelope.get("contract_sha256") != scope.revision.contract_sha256
+        or envelope.get("binding_digest") != scope.revision.binding_digest
+        or envelope.get("graph_sha256") != scope.execution_identity.get("graph_sha256")
+        or envelope.get("task_spec_sha256") != sha256_json(task_spec)
+        or envelope.get("workspace_sha256") != sha256_json(scope.workspace_root)
+        or not _is_sha256(envelope.get("allowed_roots_sha256"))
+        or envelope.get("operation_identity_digest") != operation_digest
+        or type(envelope.get("task_identity")) is not str
+        or not envelope["task_identity"]
+        or len(envelope["task_identity"]) > 4096
+    ):
+        raise ValueError("D6 Git branch checkpoint binding mismatch")
+    result_json = envelope.get("result_json")
+    result_sha256 = envelope.get("result_sha256")
+    if (
+        type(result_json) is not str
+        or len(result_json.encode("utf-8", errors="strict")) > MAX_OUTPUT_BYTES
+        or not _is_sha256(result_sha256)
+    ):
+        raise ValueError("invalid D6 Git branch result digest")
+    result = parse_strict_json(result_json)
+    if canonical_json(result) != result_json or sha256_json(result) != result_sha256:
+        raise ValueError("D6 Git branch result digest mismatch")
+    verified_result = _verify_result(result, operation=operation, phase=phase)
+    if phase == "prepare" and verified_result.get("status") == "prepared":
+        expected_prepared_digest = verified_result.get("prepared_digest")
+    elif phase == "apply":
+        expected_prepared_digest = verified_result.get("prepared_digest")
+    else:
+        expected_prepared_digest = None
+    if envelope.get("prepared_digest") != expected_prepared_digest:
+        raise ValueError("D6 Git branch prepared digest mismatch")
+    operation_ok = verified_result.get("ok")
+    if type(operation_ok) is not bool:
+        raise ValueError("invalid D6 Git branch operation result")
+    return _evidence(
+        row,
+        scope,
+        pointer,
+        vector,
+        kind,
+        "call",
+        operation_ok,
+        phase=phase,
+    )
 
 
 def _decode_pure_action(
@@ -508,11 +646,11 @@ def _evidence(
     kind: CheckpointOperationKind,
     operation: str,
     operation_ok: bool | None,
+    *,
+    phase: CheckpointPhase | None = None,
 ) -> D6CheckpointOperationEvidenceV1:
-    if kind == "pure_action":
-        phase: CheckpointPhase = "action"
-    else:
-        phase = "observe"
+    if phase is None:
+        phase = "action" if kind == "pure_action" else "observe"
     return D6CheckpointOperationEvidenceV1(
         node_identity=D6NodeExecutionIdentityV1(
             root_run_id=scope.execution_identity["run_id"]
