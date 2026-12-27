@@ -2325,6 +2325,43 @@ def test_definitions_controller_update_unknown_retries_same_mutation_then_reload
     assert len([call for call in client.calls if call[0] == "update"]) == 2
 
 
+def test_definitions_controller_accepts_noop_update_ack_for_current_revision(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000064"
+    source = "document:\n  name: Recipe\n"
+    _load_one_definition(client, controller, definition_id=definition_id, revision=2, source=source)
+
+    controller.dialog.save_revision_button.click()
+    update = client.calls[-1]
+    assert update[0] == "update"
+    assert isinstance(update[3], tuple)
+    assert update[3][0] == definition_id
+    request_etag = update[3][2]
+
+    client.succeed(
+        update,
+        200,
+        {"definition_id": definition_id, "revision": 2, "etag": request_etag},
+    )
+    detail = client.calls[-1]
+    assert detail[0] == "detail"
+    assert detail[3] == (definition_id, 2)
+    saved_detail = _detail(definition_id, 2, source)
+    saved_detail["etag"] = request_etag
+    client.succeed(detail, 200, saved_detail)
+
+    layout = client.calls[-1]
+    assert layout[0] == "layout"
+
+    assert controller.dialog.current_definition_id == definition_id
+    assert controller.dialog.selected_revision == 2
+    assert controller.dialog.latest_revision == 2
+    assert not controller.dialog.mutation_locked
+    assert controller.dialog.status_label.text() == tr("Definition saved")
+
+
 def test_historical_detail_does_not_replace_latest_list_name(managed_controller: Any) -> None:
     _window, client, controller = managed_controller()
     definition_id = "00000000-0000-4000-8000-000000000007"

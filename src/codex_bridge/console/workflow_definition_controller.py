@@ -1711,12 +1711,20 @@ class WorkflowDefinitionController(QObject):
         revision = payload.get("revision")
         etag = payload.get("etag")
         expected_revision = 1 if request.kind == "create" else (request.revision or 0) + 1
+        # An unchanged update is acknowledged at the existing revision and ETag.
+        is_noop_update_ack = (
+            request.kind == "update"
+            and type(revision) is int
+            and revision == request.revision
+            and isinstance(etag, str)
+            and etag == request.etag
+        )
         if (
             not isinstance(definition_id, str)
             or not _SAFE_ID.fullmatch(definition_id)
             or (request.kind == "update" and definition_id != request.definition_id)
             or type(revision) is not int
-            or revision != expected_revision
+            or (revision != expected_revision and not is_noop_update_ack)
             or not isinstance(etag, str)
             or not _SAFE_ETAG.fullmatch(etag)
             or status_code not in {200, 201}

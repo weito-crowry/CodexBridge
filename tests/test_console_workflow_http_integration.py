@@ -272,6 +272,96 @@ def test_real_qt_http_definition_saves_log_cas_and_response_shape(tmp_path: Path
     assert "日本語の保存タイトル" not in log_text
 
 
+def test_real_qt_http_noop_definition_put_returns_current_revision_ack(tmp_path: Path) -> None:
+    _application()
+    recorded: list[dict[str, Any]] = []
+
+    def make_handler() -> type[BaseHTTPRequestHandler]:
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, _format: str, *args: object) -> None:
+                return
+
+            def do_PUT(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                recorded.append(
+                    {
+                        "path": self.path,
+                        "if_match": self.headers.get("If-Match"),
+                        "request_id": self.headers.get("X-CodexBridge-Request-ID"),
+                        "body": json.loads(body.decode("utf-8")),
+                    }
+                )
+                if self.headers.get("If-Match") != _ETAG_V2:
+                    response = {
+                        "error": "definition_precondition_failed",
+                    }
+                    status = 412
+                else:
+                    response = {
+                        "definition_id": _DEFINITION_ID,
+                        "revision": 2,
+                        "etag": _ETAG_V2,
+                    }
+                    status = 200
+                response_body = json.dumps(response).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response_body)))
+                self.end_headers()
+                self.wfile.write(response_body)
+
+        return Handler
+
+    server, thread = _server(make_handler)
+    observer = ObservabilityLogger(log_path=tmp_path / "console-observability.jsonl")
+    client = ApiClient(f"http://127.0.0.1:{server.server_port}", observer=observer)
+    try:
+        result = _wait_for_workflow_result(
+            client,
+            "revision-noop",
+            lambda: client.update_control_workflow_definition(
+                _DEFINITION_ID,
+                _TOKEN,
+                {
+                    "mutation_request_id": "isolated-qt-http-noop-save",
+                    "source_yaml": "document:\n  name: unchanged\n",
+                    "max_live_codex_jobs": 1,
+                },
+                etag=_ETAG_V2,
+                key="revision-noop",
+            ),
+        )
+    finally:
+        client.deleteLater()
+        _close_server(server, thread)
+
+    assert result[0:2] == ("revision-noop", 200)
+    assert isinstance(result[2], dict)
+    assert result[2] == {
+        "definition_id": _DEFINITION_ID,
+        "revision": 2,
+        "etag": _ETAG_V2,
+    }
+    assert len(recorded) == 1
+    assert recorded[0]["path"].endswith(f"/{_DEFINITION_ID}")
+    assert recorded[0]["if_match"] == _ETAG_V2
+    assert isinstance(recorded[0]["request_id"], str)
+
+    observations = [
+        json.loads(line)
+        for line in (tmp_path / "console-observability.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    completed = [event for event in observations if event["event"] == "workflow.ui.client.request"]
+    assert len(completed) == 1
+    assert completed[0]["status"] == 200
+    assert completed[0]["response_revision"] == 2
+    assert completed[0]["response_etag_version"] == "v2"
+
+
 def test_real_qt_http_incomplete_success_body_keeps_transport_error(tmp_path: Path) -> None:
     _application()
 
