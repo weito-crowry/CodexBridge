@@ -196,6 +196,29 @@ class ChildInvocationLedgerV2(ChildInvocationLedgerV1):
         if check_integrity:
             _check_integrity(connection)
 
+    def find_child_by_execution_id(self, execution_id: str) -> ChildInvocationBindingV1 | None:
+        """Read one verified child binding without materializing sibling inputs or receipts."""
+        try:
+            _root, database = self._database_path(required=True)
+            connection = _read_connection(database)
+            try:
+                connection.execute("BEGIN")
+                self._verify_database(connection)
+                self._verify_root_binding(connection)
+                row = connection.execute(
+                    "SELECT * FROM child_invocations WHERE child_execution_id = ?",
+                    (execution_id,),
+                ).fetchone()
+                binding = None if row is None else self._decode_invocation_row(connection, row)
+                connection.execute("COMMIT")
+                return binding
+            finally:
+                connection.close()
+        except D6ChildLedgerError:
+            raise
+        except Exception:
+            raise D6ChildLedgerUnavailable() from None
+
     def find_prepared_child(
         self,
         *,

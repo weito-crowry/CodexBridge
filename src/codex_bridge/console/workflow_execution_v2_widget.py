@@ -121,6 +121,7 @@ class WorkflowExecutionV2Widget(QWidget):
     child_graph_requested = Signal(str, int)
     refresh_events_requested = Signal()
     scope_changed = Signal(object)
+    debug_selection_changed = Signal(object, object, object)
 
     def __init__(
         self,
@@ -202,6 +203,7 @@ class WorkflowExecutionV2Widget(QWidget):
             ),
             self,
         )
+        self._legend = legend
         legend.setWordWrap(True)
         root.addWidget(legend)
 
@@ -325,12 +327,26 @@ class WorkflowExecutionV2Widget(QWidget):
         compact = self._compact_metadata_enabled
         narrow = self._is_narrow_metadata_layout()
         child_selected = self.selected_scope_is_child
+        self._legend.setVisible(not compact or self.height() >= 400)
+        self.graph_widget.setToolTip(self._legend.text() if self._legend.isHidden() else "")
         for label in self._metadata_labels:
             label.set_compact(compact)
             label.use_compact_text(narrow)
         self.status_label.setVisible(not narrow)
         self.pinned_revision_label.setVisible(not narrow or child_selected)
         self.coverage_label.setVisible(True)
+        self.coverage_label.setMinimumWidth(
+            self.coverage_label.fontMetrics().horizontalAdvance(
+                tr("Cov: {coverage}").format(
+                    coverage=self._snapshot.execution_coverage
+                    if self._snapshot
+                    else tr("unavailable")
+                )
+            )
+            + 2
+            if narrow
+            else 0
+        )
         self.freshness_label.setVisible(not narrow)
         self._metadata_layout.setStretch(0, 0 if narrow else 1)
         self._metadata_layout.setStretch(
@@ -1490,6 +1506,13 @@ class WorkflowExecutionV2Widget(QWidget):
         self._render_event_list()
 
     def _render_evidence(self) -> None:
+        occurrence = self._selected_occurrence_identity
+        if occurrence is None:
+            self.debug_selection_changed.emit(
+                self._selected_execution_id, self._selected_node_pointer, self._selected_vector
+            )
+        else:
+            self.debug_selection_changed.emit(occurrence[0], occurrence[2], occurrence[3])
         self.evidence_list.clear()
         snapshot = self._snapshot
         if snapshot is None:

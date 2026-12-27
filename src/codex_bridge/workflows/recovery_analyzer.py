@@ -9,13 +9,15 @@ from typing import Any, Literal
 
 from .agent_contracts import TargetContext
 from .agent_ledger import AgentInvocationLedger, AgentInvocationRecord
+from .checkpoint_readers import (
+    checkpoint_binding,
+    checkpoint_child_directory,
+    read_checkpoint_manifest,
+    verify_checkpoint_run,
+)
 from .contracts import canonical_json, sha256_json
 from .d6_child_ledger_v2 import ChildInvocationLedgerV2
-from .d6_reservation import (
-    D6ReservedRootV1,
-    D6RootReservationCoordinator,
-    _read_regular_file,
-)
+from .d6_reservation import D6ReservedRootV1
 from .d6_tree_projection import (
     D6RootWorkerObservationV1,
     D6TreeProjectionError,
@@ -37,7 +39,6 @@ from .recovery_dbos_reader import (
     RecoveryDBOSWorkflowStatus,
 )
 from .strict_manifest import (
-    _MAX_MANIFEST_BYTES,
     StrictWorkflowManifestV2,
     StrictWorkflowSnapshotVerification,
     _parse_manifest_timestamp,
@@ -45,13 +46,7 @@ from .strict_manifest import (
     _resolve_state_root,
     _run_binding_input,
 )
-from .strict_reader_gate import (
-    RunFormatVersion,
-    StrictReaderGateError,
-    _read_manifest_bytes,
-    classify_readonly,
-    verify_strict_reserved_readonly,
-)
+from .strict_reader_gate import StrictReaderGateError
 from .strict_variable_mutations import (
     MutationContext,
     StrictWorkflowVariableLedgerInfo,
@@ -200,34 +195,24 @@ class RecoveryAnalyzer:
 
         context = _RunReadContext(run_directory)
         try:
-            manifest_bytes = _read_recovery_manifest_bytes(root, run_directory, run_id)
+            manifest_bytes = read_checkpoint_manifest(root, run_directory, run_id)
             context.run_format_version = _manifest_format_hint(manifest_bytes)
-            run_format = classify_readonly(
+            verified = verify_checkpoint_run(
                 root,
                 run_id,
                 manifest_bytes,
                 expected_workflow_id=expected_workflow_id,
                 expected_request_digest=expected_request_digest,
+                allowed_roots=self._allowed_roots,
             )
-            if run_format is RunFormatVersion.STRICT_V2:
+            if isinstance(verified, StrictWorkflowSnapshotVerification):
                 context.run_format_version = 2
-                context.strict_verification = verify_strict_reserved_readonly(
-                    root,
-                    run_id,
-                    manifest_bytes,
-                    expected_workflow_id=expected_workflow_id,
-                    expected_request_digest=expected_request_digest,
-                    allowed_roots=self._allowed_roots,
-                )
-                if context.strict_verification is None:
-                    raise StrictReaderGateError()
-                context.manifest = context.strict_verification.manifest
-            elif run_format is RunFormatVersion.STRICT_V3:
+                context.strict_verification = verified
+                context.manifest = verified.manifest
+            elif isinstance(verified, D6ReservedRootV1):
                 context.run_format_version = 3
-                context.d6_reserved = D6RootReservationCoordinator(
-                    root, self._allowed_roots
-                ).verify_reserved_d6(run_id, historical_readonly=True)
-                context.manifest = context.d6_reserved.context.manifest
+                context.d6_reserved = verified
+                context.manifest = verified.context.manifest
             else:
                 context.run_format_version = 1
                 context.manifest = None
@@ -635,7 +620,7 @@ class RecoveryAnalyzer:
             bindings.append(
                 (
                     context.run_directory,
-                    _checkpoint_binding(manifest),
+                    checkpoint_binding(manifest),
                     manifest.run_id,
                 )
             )
@@ -643,7 +628,7 @@ class RecoveryAnalyzer:
             bindings.append(
                 (
                     context.run_directory,
-                    _d6_checkpoint_binding(manifest),
+                    checkpoint_binding(manifest),
                     manifest.run_id,
                 )
             )
@@ -658,13 +643,13 @@ class RecoveryAnalyzer:
             if tree is not None:
                 for child_record in tree.records:
                     child_binding = child_record.binding
-                    child_directory = _child_directory(
+                    child_directory = checkpoint_child_directory(
                         context.run_directory, child_binding.child_execution_id
                     )
                     bindings.append(
                         (
                             child_directory,
-                            _d6_checkpoint_binding(manifest, child_binding),
+                            checkpoint_binding(manifest, child_binding),
                             child_binding.child_execution_id,
                         )
                     )
@@ -996,38 +981,6 @@ def _read_agent_pages(ledger: AgentInvocationLedger) -> tuple[AgentInvocationRec
     raise ValueError
 
 
-def _checkpoint_binding(manifest: StrictWorkflowManifestV2) -> ExecutionCheckpointRunBinding:
-    return ExecutionCheckpointRunBinding(
-        run_id=manifest.run_id,
-        workflow_id=manifest.workflow_id,
-        execution_id=manifest.run_id,
-        definition_id=manifest.definition_id,
-        definition_revision=manifest.definition_revision,
-        source_sha256=manifest.source_sha256,
-        contract_sha256=manifest.contract_sha256,
-        binding_digest=manifest.binding_digest,
-        normalized_input_sha256=manifest.normalized_input_sha256,
-    )
-
-
-def _d6_checkpoint_binding(
-    manifest: Any, child_binding: Any | None = None
-) -> ExecutionCheckpointRunBinding:
-    if child_binding is None:
-        return _checkpoint_binding(manifest)
-    return ExecutionCheckpointRunBinding(
-        run_id=manifest.run_id,
-        workflow_id=child_binding.child_workflow_id,
-        execution_id=child_binding.child_execution_id,
-        definition_id=child_binding.child_definition_id,
-        definition_revision=child_binding.child_definition_revision,
-        source_sha256=child_binding.child_source_sha256,
-        contract_sha256=child_binding.child_contract_sha256,
-        binding_digest=child_binding.child_definition_binding_digest,
-        normalized_input_sha256=child_binding.normalized_input_sha256,
-    )
-
-
 def _d6_root_variable_binding(manifest: Any) -> StrictWorkflowRunBindingInput:
     return StrictWorkflowRunBindingInput(
         run_id=manifest.run_id,
@@ -1062,20 +1015,6 @@ def _d6_child_variable_store(
         store_schema_version=1,
     )
     return StrictWorkflowVariableMutationStore(child_directory, expected, contract)
-
-
-def _child_directory(root: Path, child_execution_id: str) -> Path:
-    children = root / "children"
-    child = children / child_execution_id
-    if not children.is_dir() or not child.is_dir():
-        return child
-    if _is_symlink_or_junction(children) or _is_symlink_or_junction(child):
-        raise ValueError
-    if children.resolve(strict=True).parent != root.resolve(strict=True):
-        raise ValueError
-    if child.resolve(strict=True).parent != children.resolve(strict=True):
-        raise ValueError
-    return child
 
 
 def _verify_evidence_reference(
@@ -1485,16 +1424,6 @@ def _manifest_format_hint(manifest_bytes: bytes) -> int | None:
         return version if type(version) is int and version in {2, 3} else None
     except Exception:
         return None
-
-
-def _read_recovery_manifest_bytes(root: Path, run_directory: Path, run_id: str) -> bytes:
-    try:
-        return _read_manifest_bytes(root, run_id)
-    except Exception:
-        try:
-            return _read_regular_file(run_directory / "manifest.json", _MAX_MANIFEST_BYTES)
-        except Exception:
-            raise StrictReaderGateError() from None
 
 
 def _is_sha256(value: object) -> bool:

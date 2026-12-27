@@ -251,14 +251,25 @@ Outside managed mode, configuration precedence is:
 explicit CLI option > environment variable > config file > built-in default
 ```
 
-Workflow MCP tools are disabled by default. Set `[workflow] mcp_permissions = ["read"]` in
-TOML (or `CODEX_BRIDGE_WORKFLOW_MCP_PERMISSIONS=read` in the environment) to publish the three
-read-only tools for existing runs. `write` and `execute` are accepted permission values for future
-phases; they do not publish additional tools in Phase B1. This setting applies only to Workflow MCP
-tools. These permissions are separate from the optional ChatPanelPlus MCP credential, limited to
-the four read-only tools `codex_targets`, `codex_threads`, `codex_status`, and `codex_wait`; they do
-not change the existing Codex MCP tool permissions. `mcp_token` remains transport authentication
-and is separate from Workflow permissions.
+Workflow MCP tools are disabled by default. Configure `[workflow] mcp_permissions` in TOML
+or `CODEX_BRIDGE_WORKFLOW_MCP_PERMISSIONS` in the environment. `read` exposes inspection
+of saved definitions, runs and debug data. `write` enables definition and debug profile
+changes. `execute` enables saved workflow starts. The optional ChatPanelPlus credential remains
+limited to `codex_targets`, `codex_threads`, `codex_status` and `codex_wait`. The full MCP
+token authenticates the transport. Each Workflow tool also checks its permission.
+
+For a saved strict run, use `workflow_invocations_list` with `workflow_id`, `run_id` and
+optional child `execution_id` or `node_pointer`. Pass a returned identity as `invocation`
+to `workflow_invocation_get`. Set `include_variables` to request phase variables. These
+values can include private run data. `workflow_debug_profiles_list` returns revision metadata
+and `workflow_debug_profile_get` reads one profile. `workflow_debug_profile_save` takes
+`definition_id`, `definition_revision`, `profile_id`, `expected_revision` (0 for creation),
+a stable `mutation_id` and a `change` object. Use `{"action":"import","source":...}` with
+the returned PRE or POST source. Saves that exceed the complete profile response budget return
+`debug_profile_too_large`. For oversized profiles saved by earlier versions, use
+`workflow_debug_profile_metadata` to find the revision and pin keys for targeted edits or removal.
+See the [R2 contract](docs/workflow-design/phases/R2-data-inspector-and-debug-profiles.md)
+for the response budget, recovery procedure and matching local UI endpoints.
 
 Strict child Workflow execution is opt-in through `[workflow] strict_runtime_enabled = true` and
 `strict_child_workflows_enabled = true`; both defaults are `false`. Agent-bearing child graphs also

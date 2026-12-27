@@ -26,11 +26,14 @@ from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
 from codex_bridge.server import create_app
 from codex_bridge.ui_api import create_ui_app
+from codex_bridge.workflows.data_inspector import DataInspector, InspectionTarget
+from codex_bridge.workflows.execution_checkpoints import ExecutionCheckpointBindingMismatch
 from codex_bridge.workflows.manager import (
     WorkflowManagerError,
     WorkflowWorkerManager,
     WorkflowWorkerStatus,
 )
+from codex_bridge.workflows.recovery_analyzer import RecoveryChildEvidence
 from codex_bridge.workflows.service import (
     WorkflowConcurrencyConflict,
     WorkflowService,
@@ -210,6 +213,94 @@ async def _task_mcp_client(app: Any) -> AsyncIterator[ClientSession]:
                     yield client
             finally:
                 task_group.cancel_scope.cancel()
+
+
+def _assert_ped_inspection(
+    inspector: DataInspector, target: InspectionTarget, children: tuple[RecoveryChildEvidence, ...]
+) -> None:
+    # The latest saved revision is 2, but this run pinned the original graph.
+    (summary,) = inspector.list_invocations(target, node_pointer="/do/3/summarize_revision_one")
+    assert summary.definition_revision == 1
+    result = inspector.inspect(target, summary)
+    assert result.post is not None
+    assert result.post.value.value["verdicts"] == ["NG", "OK"]
+    calls = inspector.list_invocations(target, node_pointer="/do/2/repair-loop/do/1/repair-child")
+    assert [call.iteration_vector for call in calls] == [(0,), (1,)]
+    outputs = [inspector.inspect(target, call).post for call in calls]
+    assert [post.value.value["verdict"] for post in outputs if post is not None] == ["NG", "OK"]
+
+    verdicts = {}
+    for child in children:
+        selected = replace(target, execution_id=child.child_execution_id)
+        (node,) = inspector.list_invocations(selected, node_pointer="/do/2/result")
+        data = inspector.inspect(selected, node)
+        assert data.post is not None
+        assert data.post.source.binding.workflow_id == child.child_workflow_id
+        assert data.post.source.binding.run_id == target.run_id
+        assert data.post.source.invocation.execution_id == child.child_execution_id
+        assert data.pre.value.value["optional"] == "default"
+        verdicts[data.pre.value.value["attempt"]] = data.post.value.value["verdict"]
+        assert inspector.read_source(data.post.source) == data.post
+        sibling = next(item for item in children if item != child)
+        with pytest.raises(ExecutionCheckpointBindingMismatch):
+            inspector.inspect(replace(target, execution_id=sibling.child_execution_id), node)
+        with pytest.raises(ExecutionCheckpointBindingMismatch):
+            inspector.inspect(target, node)
+    assert verdicts == {1: "NG", 2: "OK"}
+    with pytest.raises(ExecutionCheckpointBindingMismatch):
+        inspector.list_invocations(replace(target, execution_id="unknown-child"))
+
+
+async def _assert_child_profile_imports(
+    service: WorkflowService,
+    root_id: str,
+    child_id: str,
+    workflow_id: str,
+    run_id: str,
+    children: tuple[RecoveryChildEvidence, ...],
+) -> None:
+    profile = {"definition_id": root_id, "profile_id": "child-fixtures"}
+    for index, child in enumerate(children):
+        target = {
+            "workflow_id": workflow_id,
+            "run_id": run_id,
+            "execution_id": child.child_execution_id,
+        }
+        listed = await service.workflow_debug(
+            "invocations", {**target, "node_pointer": "/do/2/result"}
+        )
+        assert listed["definition_id"] == root_id
+        assert listed["definition_revision"] == 1
+        (invocation,) = listed["items"]
+        inspected = await service.workflow_debug("inspect", {**target, "invocation": invocation})
+        assert "error" not in inspected, inspected
+        saved = await service.workflow_debug(
+            "save",
+            {
+                **profile,
+                "definition_revision": 1,
+                "expected_revision": index,
+                "mutation_id": f"child-pin-{index}",
+                "change": {"action": "import", "source": inspected["post"]["source"]},
+            },
+        )
+        assert "error" not in saved, saved
+        assert saved["revision"] == index + 1
+
+    result = await service.workflow_debug("profile", profile)
+    assert len(result["pins"]) == 2
+    verdicts = {}
+    for pin in result["pins"].values():
+        assert pin["definition_id"] == child_id
+        assert pin["definition_revision"] == 1
+        assert pin["source"]["target"]["run_id"] == run_id
+        assert pin["address"]["kind"] == "POST"
+        assert pin["address"]["node_pointer"] == "/do/2/result"
+        (call,) = pin["address"]["calls"]
+        assert call["node_pointer"] == "/do/2/repair-loop/do/1/repair-child"
+        (iteration,) = call["iteration_vector"]
+        verdicts[iteration] = pin["value"]["verdict"]
+    assert verdicts == {0: "NG", 1: "OK"}
 
 
 def _contract(*, child: bool = False) -> dict[str, Any]:
@@ -578,6 +669,33 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             assert detail.json()["revision"] == 2
             assert exact.json()["revision"] == 1
 
+            # A saved pin must have no effect on a normal Full run.
+            address = {
+                "calls": [],
+                "kind": "PRE",
+                "node_pointer": "/do/0/initialize-count",
+                "iteration_vector": [],
+                "ordinal": 1,
+                "scope": "do",
+            }
+            pin = await service.workflow_debug(
+                "save",
+                {
+                    "definition_id": root_id,
+                    "definition_revision": 1,
+                    "profile_id": "default",
+                    "expected_revision": 0,
+                    "mutation_id": "default-pin",
+                    "change": {
+                        "action": "pin",
+                        "address": address,
+                        "value": {"items": ["IGNORED"]},
+                    },
+                },
+            )
+            assert "error" not in pin, pin
+            assert pin["revision"] == 1
+
             started = await client.post(
                 f"{_DEFINITIONS}/{root_id}/runs",
                 headers=_authorized(),
@@ -667,8 +785,24 @@ async def test_saved_d6_api_runs_native_worker_and_projects_terminal_result(
             expected_workflow_id=workflow_id,
             expected_request_digest=reservation.request_digest,
         )
+        _assert_ped_inspection(
+            DataInspector(state_root, (str(tmp_path),)),
+            InspectionTarget(run_id, workflow_id, reservation.request_digest, run_id),
+            recovery.children,
+        )
         recovery_after = _projection_state_snapshot(state_root)
         assert recovery_after == recovery_before
+        target = {"workflow_id": workflow_id, "run_id": run_id}
+        first = await service.workflow_debug("invocations", {**target, "limit": 1})
+        data = await service.workflow_debug("inspect", {**target, "invocation": first["items"][0]})
+        assert data["address"] == address
+        assert data["pre"]["value"] == {"items": ["NG", "OK"]}
+        assert data["pre"]["origin"] == "EXECUTED"
+        original_run = _projection_state_snapshot(state_root / run_id)
+        await _assert_child_profile_imports(
+            service, root_id, child_id, workflow_id, run_id, recovery.children
+        )
+        assert _projection_state_snapshot(state_root / run_id) == original_run
         assert recovery.run_format_version == 3
         assert recovery.binding_status == "verified"
         assert recovery.dbos_status == "SUCCESS"
