@@ -656,6 +656,34 @@ class ExecutionCheckpointStore:
                 raise ExecutionCheckpointNotFound()
             return _read_checkpoint_row(connection, row, prepared)
 
+    def list_invocations(
+        self, *, node_pointer: str | None = None, limit: int = 100, offset: int = 0
+    ) -> tuple[NodeInvocationIdentity, ...]:
+        """Page identities in PRE order without loading checkpoint payloads."""
+        _validate_page(limit, offset)
+        if node_pointer is not None:
+            try:
+                _validate_identifier(node_pointer)
+            except ValueError:
+                raise ExecutionCheckpointInvalidMetadata() from None
+        with self._read_connection() as connection:
+            _check_schema(connection)
+            _validate_binding(connection, self._binding, self._binding_json, self._binding_sha256)
+            rows = connection.execute(
+                """
+                SELECT n.*
+                FROM checkpoints AS c
+                JOIN node_invocations AS n
+                  ON n.run_id = c.run_id AND n.invocation_key = c.invocation_key
+                WHERE c.run_id = ? AND c.checkpoint_kind = 'PRE'
+                  AND (? IS NULL OR n.node_pointer = ?)
+                ORDER BY c.checkpoint_id
+                LIMIT ? OFFSET ?
+                """,
+                (self._binding.run_id, node_pointer, node_pointer, limit, offset),
+            )
+            return tuple(_invocation_from_row(row) for row in rows)
+
     def list_checkpoints(
         self, *, limit: int = 100, offset: int = 0
     ) -> tuple[ExecutionCheckpointRecord, ...]:
