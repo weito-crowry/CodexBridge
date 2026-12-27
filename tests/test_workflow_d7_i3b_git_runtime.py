@@ -124,6 +124,68 @@ def test_git_observation_wire_rejects_noncanonical_operations_and_base_revisions
         )
 
 
+@pytest.mark.parametrize(
+    "wire",
+    [
+        {"operation": "fetch", "remote": "origin"},
+        {
+            "operation": "inspect_branch",
+            "remote": "origin",
+            "branch_ref": "refs/heads/topic",
+        },
+        {
+            "operation": "create_branch",
+            "branch_ref": "refs/heads/topic",
+            "base_oid": "a" * 40,
+        },
+        {
+            "operation": "switch_branch",
+            "branch_ref": "refs/heads/topic",
+            "expected_head": "a" * 40,
+        },
+    ],
+)
+def test_git_branch_wire_accepts_only_the_strict_d6_contract(wire: dict[str, object]) -> None:
+    _validate_workflow_for_d6(
+        _definition("git-branch-leaf", [_git_call(wire)]),
+        strict_contract=compile_contract(_contract()),
+    )
+    with pytest.raises(OwsError):
+        _validate_workflow_for_d6(
+            _definition("git-branch-extra-key", [_git_call({**wire, "force": True})]),
+            strict_contract=compile_contract(_contract()),
+        )
+
+
+@pytest.mark.parametrize(
+    "wire",
+    [
+        {"operation": "fetch", "remote": "-origin"},
+        {
+            "operation": "inspect_branch",
+            "remote": "origin",
+            "branch_ref": "refs/heads/../topic",
+        },
+        {
+            "operation": "create_branch",
+            "branch_ref": "refs/heads/topic",
+            "base_oid": "main",
+        },
+        {
+            "operation": "switch_branch",
+            "branch_ref": "topic",
+            "expected_head": "a" * 40,
+        },
+    ],
+)
+def test_git_branch_wire_rejects_invalid_remote_ref_and_oid(wire: dict[str, object]) -> None:
+    with pytest.raises(OwsError):
+        _validate_workflow_for_d6(
+            _definition("invalid-git-branch", [_git_call(wire)]),
+            strict_contract=compile_contract(_contract()),
+        )
+
+
 def test_git_only_leaf_is_available_only_through_the_d6_repository_surface(tmp_path) -> None:
     store = StrictWorkflowDefinitionStore(tmp_path / "state")
     store.initialize_new_database()

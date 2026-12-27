@@ -516,3 +516,34 @@ def test_task_templates_validate_with_existing_ows_validator(edit_api) -> None:
             strict_contract=contract,
             max_live_codex_jobs=1,
         )
+
+    git_arguments = (
+        {"operation": "fetch", "remote": "origin"},
+        {
+            "operation": "inspect_branch",
+            "remote": "origin",
+            "branch_ref": "refs/heads/main",
+        },
+        {
+            "operation": "create_branch",
+            "branch_ref": "refs/heads/topic",
+            "base_oid": "a" * 40,
+        },
+        {
+            "operation": "switch_branch",
+            "branch_ref": "refs/heads/topic",
+            "expected_head": "a" * 40,
+        },
+    )
+    for index, arguments in enumerate(git_arguments):
+        fragment = edit_api.build_task_fragment(
+            f"call-git-branch-{index}",
+            "call",
+            call_target="codexbridge-git",
+            call_arguments_yaml=yaml.safe_dump(arguments, sort_keys=False),
+        )
+        _validate_workflow_for_d6(
+            {**document, "do": yaml.safe_load(fragment)},
+            strict_contract=contract,
+            max_live_codex_jobs=1,
+        )

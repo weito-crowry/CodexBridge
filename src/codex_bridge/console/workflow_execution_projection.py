@@ -66,8 +66,17 @@ _AGENT_RESULTS = frozenset(
         "INTERRUPTED",
     }
 )
-_CHECKPOINT_KINDS = frozenset({"pure_action", "git_observe"})
-_CHECKPOINT_PHASES = frozenset({"action", "observe"})
+_CHECKPOINT_KINDS = frozenset(
+    {
+        "pure_action",
+        "git_observe",
+        "git_fetch",
+        "git_branch_inspect",
+        "git_branch_create",
+        "git_branch_switch",
+    }
+)
+_CHECKPOINT_PHASES = frozenset({"action", "observe", "prepare", "apply"})
 _EVENT_KINDS = frozenset(
     {
         "attempt_started",
@@ -1237,8 +1246,14 @@ def _checkpoint_operations(
             or (operation_ok is not None and type(operation_ok) is not bool)
         ):
             return None
-        if (kind == "pure_action" and phase != "action") or (
-            kind == "git_observe" and phase != "observe"
+        if (
+            (kind == "pure_action" and phase != "action")
+            or (kind == "git_observe" and phase != "observe")
+            or (kind == "git_branch_inspect" and phase != "observe")
+            or (
+                kind in {"git_fetch", "git_branch_create", "git_branch_switch"}
+                and phase not in {"prepare", "apply"}
+            )
         ):
             return None
         scope = scopes.get(identity.execution_id)

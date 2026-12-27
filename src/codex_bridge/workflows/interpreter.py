@@ -1674,6 +1674,81 @@ def _validate_d6_git_call(
                 "codexbridge-git base_commit must be null, a full OID, or a jq expression"
             )
         return
+    if operation == "fetch":
+        if set(wire) != {"operation", "remote"}:
+            raise OwsError("codexbridge-git fetch requires operation and remote")
+        remote = wire["remote"]
+        if not _compile_git_argument_expression(
+            remote,
+            f"{task_path}.with.remote",
+            jq_variables,
+            strict_contract,
+        ) and (
+            type(remote) is not str
+            or _GIT_REMOTE_NAME.fullmatch(remote) is None
+            or remote in {".", ".."}
+            or remote.endswith(".")
+            or ".." in remote
+        ):
+            raise OwsError(
+                "codexbridge-git remote must be a registered remote name or jq expression"
+            )
+        return
+    if operation in {"inspect_branch", "create_branch", "switch_branch"}:
+        if operation == "inspect_branch":
+            required = {"operation", "remote", "branch_ref"}
+        elif operation == "create_branch":
+            required = {"operation", "branch_ref", "base_oid"}
+        else:
+            required = {"operation", "branch_ref", "expected_head"}
+        if set(wire) != required:
+            raise OwsError(f"codexbridge-git {operation} arguments are invalid")
+        if operation == "inspect_branch":
+            remote = wire["remote"]
+            if not _compile_git_argument_expression(
+                remote,
+                f"{task_path}.with.remote",
+                jq_variables,
+                strict_contract,
+            ) and (
+                type(remote) is not str
+                or _GIT_REMOTE_NAME.fullmatch(remote) is None
+                or remote in {".", ".."}
+                or remote.endswith(".")
+                or ".." in remote
+            ):
+                raise OwsError(
+                    "codexbridge-git remote must be a registered remote name or jq expression"
+                )
+        branch_ref = wire["branch_ref"]
+        if not _compile_git_argument_expression(
+            branch_ref,
+            f"{task_path}.with.branch_ref",
+            jq_variables,
+            strict_contract,
+        ) and (
+            type(branch_ref) is not str
+            or not branch_ref.startswith("refs/heads/")
+            or any(part in {"", ".", ".."} for part in branch_ref.split("/"))
+            or any(character in branch_ref for character in " ~^:?*[\\")
+            or branch_ref.endswith((".", ".lock", "/"))
+            or ".." in branch_ref
+            or "@{" in branch_ref
+        ):
+            raise OwsError(
+                "codexbridge-git branch_ref must be a full local branch ref or jq expression"
+            )
+        if operation in {"create_branch", "switch_branch"}:
+            oid_key = "base_oid" if operation == "create_branch" else "expected_head"
+            oid_value = wire[oid_key]
+            if not _compile_git_argument_expression(
+                oid_value,
+                f"{task_path}.with.{oid_key}",
+                jq_variables,
+                strict_contract,
+            ) and (type(oid_value) is not str or _GIT_BASE_OID.fullmatch(oid_value) is None):
+                raise OwsError(f"codexbridge-git {oid_key} must be a full OID or jq expression")
+        return
     if operation == "inspect_index":
         if set(wire) != {"operation"}:
             raise OwsError("codexbridge-git inspect_index accepts only operation")

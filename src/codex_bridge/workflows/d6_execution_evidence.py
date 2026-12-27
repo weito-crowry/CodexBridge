@@ -20,8 +20,15 @@ ChildEvidenceState = Literal[
     "awaiting_receipt",
     "receipt_verified",
 ]
-CheckpointOperationKind = Literal["pure_action", "git_observe"]
-CheckpointPhase = Literal["action", "observe"]
+CheckpointOperationKind = Literal[
+    "pure_action",
+    "git_observe",
+    "git_fetch",
+    "git_branch_inspect",
+    "git_branch_create",
+    "git_branch_switch",
+]
+CheckpointPhase = Literal["action", "observe", "prepare", "apply"]
 NodeObservationCoverage = Literal["partial", "unavailable"]
 NodeObservationAttemptState = Literal["observed_returned", "observed_raised", "open"]
 NodeObservationReason = Literal[
