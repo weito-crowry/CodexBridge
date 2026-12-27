@@ -16,6 +16,11 @@ from codex_bridge.workflows.agent_contracts import (
     ProviderRegistry,
     TargetContext,
 )
+from codex_bridge.workflows.agent_executor import AgentInvocationExecutor
+from codex_bridge.workflows.agent_ledger import (
+    AgentInvocationLedger,
+    AgentLedgerConflictError,
+)
 
 CONTROL_TOKEN = "i3-local-test-token-do-not-persist"
 THREAD_ID = "thread_123456"
@@ -172,9 +177,10 @@ def _modules():
 
 def _provider(server: _FakeHTTPServer, workspace: Path, **kwargs: Any):
     provider_module, _http_module = _modules()
+    allowed_roots = kwargs.pop("allowed_roots", (str(workspace),))
     return provider_module.CodexAgentProvider(
         port=server.server_address[1],
-        allowed_roots=(str(workspace),),
+        allowed_roots=allowed_roots,
         workspace_root=str(workspace),
         **kwargs,
     )
@@ -357,6 +363,148 @@ def test_provider_preflight_and_dispatch_use_only_fake_local_bridge(
     assert CONTROL_TOKEN.encode() not in post["body"]
 
 
+def test_new_cwd_dispatches_to_another_allowed_worktree(
+    fake_api: _FakeHTTPServer,
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workflow"
+    worktree = tmp_path / "worktree"
+    workspace.mkdir()
+    worktree.mkdir()
+    provider = _provider(fake_api, workspace, allowed_roots=(str(tmp_path),))
+    context = provider.capabilities("default").target_context
+    prepared = provider.prepare(
+        _invoke(context, options={"cwd": str(worktree)}),
+        context,
+    )
+
+    assert prepared.options == {"cwd": str(worktree.resolve())}
+    receipt = provider.dispatch(prepared, "cba-" + "7" * 64)
+
+    assert receipt.disposition == "ACCEPTED"
+    post = next(item for item in fake_api.state.requests if item["method"] == "POST")
+    assert json.loads(post["body"])["cwd"] == str(worktree.resolve())
+
+
+def test_dbos_agent_preparation_stores_canonical_evaluated_cwd(
+    fake_api: _FakeHTTPServer,
+    tmp_path: Path,
+) -> None:
+    from codex_bridge.workflows.strict_executor import _prepare_agent_request_payload
+
+    workspace = tmp_path / "workflow"
+    worktree = tmp_path / "worktree"
+    workspace.mkdir()
+    worktree.mkdir()
+    provider = _provider(fake_api, workspace, allowed_roots=(str(tmp_path),))
+    context = provider.capabilities("default").target_context
+    registry = ProviderRegistry({"codex": provider})
+    request_json, error_code = _prepare_agent_request_payload(
+        {
+            "provider": "codex",
+            "session": {"mode": "new"},
+            "prompt": "Run in the selected worktree.",
+            "options": {"cwd": "${ .worktree_path }"},
+        },
+        registry,
+        provider,
+        context,
+        {"worktree_path": str(worktree)},
+        {},
+        None,  # type: ignore[arg-type]
+    )
+
+    assert error_code is None
+    assert request_json is not None
+    assert AgentRequest.from_json(request_json).options == {"cwd": str(worktree.resolve())}
+    assert fake_api.state.requests == []
+
+
+def test_new_cwd_outside_allowed_roots_is_rejected_before_dispatch(
+    fake_api: _FakeHTTPServer,
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workflow"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    provider = _provider(fake_api, workspace)
+    context = provider.capabilities("default").target_context
+
+    with pytest.raises(AgentContractError) as error:
+        provider.prepare(_invoke(context, options={"cwd": str(outside)}), context)
+
+    assert error.value.code == "unauthorized"
+    assert fake_api.state.requests == []
+
+
+def test_prepared_cwd_survives_resume_and_changed_cwd_conflicts_without_redispatch(
+    fake_api: _FakeHTTPServer,
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workflow"
+    worktree = tmp_path / "worktree"
+    workspace.mkdir()
+    worktree.mkdir()
+    run_directory = tmp_path / "run"
+    run_directory.mkdir()
+    provider = _provider(fake_api, workspace, allowed_roots=(str(tmp_path),))
+    context = provider.capabilities("default").target_context
+    binding = {
+        "run_id": "run-12345678",
+        "workflow_id": "workflow-12345678",
+        "definition_id": "definition-12345678",
+        "definition_revision": 2,
+        "request_digest": "1" * 64,
+        "source_sha256": "2" * 64,
+        "contract_sha256": "3" * 64,
+        "binding_digest": "4" * 64,
+        "normalized_input_sha256": "5" * 64,
+    }
+    ledger = AgentInvocationLedger.initialize_new_database(run_directory, binding, context)
+
+    def run_step(_name: str, function: Any, *args: Any) -> Any:
+        return function(*args)
+
+    def run(executor: AgentInvocationExecutor, request: AgentRequest):
+        return executor.execute(
+            request,
+            node_pointer="/do/0/agent",
+            iteration_vector=[0],
+            definition_sha256="a" * 64,
+            task_input={},
+            variables={},
+        )
+
+    request = _invoke(context, options={"cwd": str(worktree)}, wait=False)
+    first = run(
+        AgentInvocationExecutor(ledger, provider, step_runner=run_step),
+        request,
+    )
+    record = ledger.get_invocation(first.invocation_id)
+    owned = ledger.get_owned_handle(first.invocation_id)
+
+    assert record.request.options == {"cwd": str(worktree.resolve())}
+    assert owned is not None and owned.handle == first.handle
+    assert sum(item["method"] == "POST" for item in fake_api.state.requests) == 1
+
+    recovered_ledger = AgentInvocationLedger.open_existing(run_directory, binding, context)
+    recovered_provider = _provider(fake_api, workspace, allowed_roots=(str(tmp_path),))
+    recovered_executor = AgentInvocationExecutor(
+        recovered_ledger,
+        recovered_provider,
+        step_runner=run_step,
+    )
+    replayed = run(recovered_executor, request)
+
+    assert replayed.to_json() == first.to_json()
+    assert sum(item["method"] == "POST" for item in fake_api.state.requests) == 1
+    changed_request = _invoke(context, options={"cwd": str(workspace)}, wait=False)
+    with pytest.raises(AgentLedgerConflictError):
+        run(recovered_executor, changed_request)
+    assert sum(item["method"] == "POST" for item in fake_api.state.requests) == 1
+
+
 def test_new_session_model_effort_and_explicit_full_access_are_forwarded(
     fake_api: _FakeHTTPServer, tmp_path: Path
 ) -> None:
@@ -509,8 +657,11 @@ def test_continue_dispatches_exact_thread_without_workspace_or_options(
     }
 
 
+@pytest.mark.parametrize("options", [{"title": "unsupported"}, {"cwd": "D:/other"}])
 def test_continue_options_are_rejected_before_post(
-    fake_api: _FakeHTTPServer, tmp_path: Path
+    fake_api: _FakeHTTPServer,
+    tmp_path: Path,
+    options: dict[str, str],
 ) -> None:
     provider = _provider(fake_api, tmp_path)
     context = provider.capabilities("default").target_context
@@ -520,7 +671,7 @@ def test_continue_options_are_rejected_before_post(
             _invoke(
                 context,
                 session={"mode": "continue", "thread_id": "thread_123456"},
-                options={"title": "unsupported"},
+                options=options,
             ),
             context,
         )
