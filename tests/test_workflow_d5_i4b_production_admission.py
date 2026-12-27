@@ -6,10 +6,18 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import httpx2 as httpx
 import pytest
 import yaml
+from PySide6.QtWidgets import QApplication
+from starlette.applications import Starlette
 
+from codex_bridge.console.workflow_execution_v2_widget import WorkflowExecutionV2Widget
+from codex_bridge.console.workflow_graph_widget import WorkflowExecutionGraphWidget
+from codex_bridge.ui_api import _authorized_control_request
+from codex_bridge.workflows.api import create_workflow_routes
 from codex_bridge.workflows.contracts import DRAFT_2020_12
+from codex_bridge.workflows.definition_api import create_workflow_definition_routes
 from codex_bridge.workflows.manager import WorkflowWorkerManager
 from codex_bridge.workflows.service import (
     WorkflowRequestConflict,
@@ -151,6 +159,77 @@ async def test_saved_d5_pure_run_uses_standard_admission_worker_dbos_and_result_
         }
         listed = await service.list_workflows(limit=20)
         assert any(item.workflow_id == started.workflow_id for item in listed)
+
+        token = "d5-execution-history-test-token"
+        ui_app = Starlette(
+            routes=[
+                *create_workflow_routes(
+                    service,
+                    token=token,
+                    ui_port=18001,
+                    authorize=_authorized_control_request,
+                    ready=lambda: True,
+                ),
+                *create_workflow_definition_routes(
+                    arguments["repository"],
+                    token=token,
+                    ui_port=18001,
+                    authorize=_authorized_control_request,
+                ),
+            ]
+        )
+        workflow_path = f"/ui-api/control/workflows/{started.workflow_id}"
+        definition_path = f"/ui-api/control/workflow-definitions/{revision.definition_id}"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=ui_app, client=("127.0.0.1", 1234)),
+            base_url="http://127.0.0.1:18001",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as client:
+            tasks = await client.get(f"{workflow_path}/tasks?projection_version=2")
+            events = await client.get(
+                f"{workflow_path}/task-events?projection_version=2&after_id=0"
+            )
+            graph = await client.get(f"{definition_path}/graph?revision=1")
+            legacy_tasks = await client.get(f"{workflow_path}/tasks")
+        payload = tasks.raise_for_status().json()
+        assert payload["schema_version"] == 2
+        assert payload["run_format_version"] == 2
+
+        qt_app = QApplication.instance() or QApplication([])
+        widget = WorkflowExecutionV2Widget()
+        legacy = WorkflowExecutionGraphWidget()
+        try:
+            assert widget.set_snapshot(started.workflow_id, payload)
+            snapshot = widget.snapshot
+            assert snapshot is not None
+            assert snapshot.run_id == started.run_id
+            assert (snapshot.root_definition_id, snapshot.root_definition_revision) == (
+                revision.definition_id,
+                1,
+            )
+            assert snapshot.workflow_status == "succeeded"
+            assert snapshot.execution_coverage == "partial"
+            assert snapshot.diagnostic_coverage_reason == "journal_missing"
+            assert sorted(
+                item.iteration_vector
+                for item in snapshot.occurrences
+                if item.node_pointer == "/do/0/loop/do/0/double"
+            ) == [(0,), (1,)]
+            assert widget.set_root_graph(revision.definition_id, 1, graph.raise_for_status().json())
+            assert "/do/0/loop" in widget.graph_widget.node_items
+            assert widget.graph_widget.edge_items
+            assert widget.occurrence_table.rowCount() > 0
+            assert widget.event_cursor == 0
+            page = widget.set_events(0, events.raise_for_status().json())
+            assert page is not None and page.events
+            assert widget.event_cursor == page.next_after_id == snapshot.latest_event_id
+            legacy_payload = legacy_tasks.raise_for_status().json()
+            assert legacy_payload["schema_version"] == 1
+            assert legacy.set_snapshot(started.workflow_id, legacy_payload)
+        finally:
+            widget.deleteLater()
+            legacy.deleteLater()
+            qt_app.processEvents()
 
         replayed = await service.start_saved_workflow(**arguments)
         assert replayed.run_id == started.run_id
