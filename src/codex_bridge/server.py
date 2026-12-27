@@ -60,6 +60,7 @@ from .shutdown_budget import bridge_runtime_shutdown_budget, workflow_manager_sh
 from .state import StateStore
 from .ui_api import ShutdownCallback, create_ui_app
 from .ui_server import LocalUiServer, UvicornShutdownController
+from .workflows.debug_mcp import register_debug_tools
 from .workflows.definition_mcp import register_workflow_definition_tools
 from .workflows.definition_repository_selection import (
     select_workflow_definition_repository,
@@ -738,6 +739,7 @@ def create_app(
         register_workflow_task_tools(mcp, config, lambda: runtime_holder["runtime"])
     if {"read", "write"} & set(config.workflow_mcp_permissions):
         register_workflow_definition_tools(mcp, config, lambda: runtime_holder["runtime"])
+        register_debug_tools(mcp, config, lambda: runtime_holder["runtime"])
     if "execute" in config.workflow_mcp_permissions:
         register_workflow_run_start_tool(mcp, config, lambda: runtime_holder["runtime"])
     files = FileTools(allowed_roots_registry)

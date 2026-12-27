@@ -450,6 +450,12 @@ class WorkflowService:
     def _allowed_roots(self) -> tuple[str, ...]:
         return tuple(self._worker_manager.allowed_roots)
 
+    async def workflow_debug(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from .debug_api import WorkflowDebugService
+
+        debug = WorkflowDebugService(self._state_root, self._allowed_roots)
+        return await asyncio.to_thread(debug.request, operation, payload)
+
     def set_terminal_publisher(self, publisher: Callable[[str, str, str], None] | None) -> None:
         self._terminal_publisher = publisher
 

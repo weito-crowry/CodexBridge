@@ -481,8 +481,28 @@ def create_workflow_routes(
         except Exception:
             return JSONResponse({"error": "internal_error"}, status_code=500)
 
+    async def debug(request: Request) -> Response:
+        from .debug_api import ERROR_STATUS
+
+        forbidden = _authorization_error(request, token, ui_port, authorize)
+        if forbidden is not None:
+            return forbidden
+        try:
+            payload = await _json_payload(request)
+        except WorkflowPayloadTooLarge:
+            return JSONResponse({"error": "request_too_large"}, status_code=413)
+        except WorkflowRequestError:
+            return JSONResponse({"error": "debug_invalid"}, status_code=400)
+        result = await service.workflow_debug(request.path_params["operation"], payload)
+        return JSONResponse(
+            result,
+            status_code=ERROR_STATUS.get(result.get("error", ""), 200),
+            headers={"Cache-Control": "no-store"},
+        )
+
     return [
         Route("/ui-api/control/workflows", start, methods=["POST"]),
+        Route("/ui-api/control/workflow-debug/{operation}", debug, methods=["POST"]),
         Route("/ui-api/control/workflows", list_workflows, methods=["GET"]),
         Route(
             "/ui-api/control/workflows-summary",
