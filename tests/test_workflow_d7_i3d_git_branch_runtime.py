@@ -205,6 +205,47 @@ def test_git_branch_checkpoint_projects_into_execution_history(tmp_path: Path) -
     assert console_checkpoint[0].operation_kind == "git_branch_create"
     assert console_checkpoint[0].phase == "prepare"
     assert console_checkpoint[0].operation_ok is True
+
+    (repo / "conflict.txt").write_text("conflict\n", encoding="utf-8")
+    _git(repo, "add", "--", "conflict.txt")
+    _git(repo, "commit", "-m", "conflict")
+    _git(repo, "update-ref", "refs/heads/topic/ped", _git(repo, "rev-parse", "HEAD"))
+    prepared_result = parse_strict_json(envelope["result_json"])
+    assert type(prepared_result) is dict
+    apply_envelope_json = _step_body(
+        phase="apply",
+        execution_identity_json=canonical_json(identity),
+        source_sha256=identity["source_sha256"],
+        contract_sha256=identity["contract_sha256"],
+        binding_digest=identity["binding_digest"],
+        graph_sha256=identity["graph_sha256"],
+        node_pointer="/do/0",
+        iteration_vector=vector,
+        task_name=task_name,
+        task_identity=task_identity,
+        task_spec_sha256=sha256_json(task_spec),
+        arguments_json=canonical_json(arguments),
+        workspace_root=os.fspath(repo),
+        allowed_roots_json=canonical_json([os.fspath(repo.parent)]),
+        operation_identity_digest=operation_digest,
+        prepared_json=canonical_json(prepared_result),
+    )
+    apply_envelope = parse_strict_json(apply_envelope_json)
+    assert type(apply_envelope) is dict
+    apply_row = SimpleNamespace(
+        function_id=8,
+        function_name=_step_name("create_branch", "apply", logical),
+    )
+    apply_evidence = _decode_git_branch(apply_row, scope, "git_branch_create", apply_envelope)
+    assert apply_evidence.phase == "apply"
+    assert apply_evidence.operation_ok is False
+    assert apply_envelope["prepared_digest"] == prepared_result["prepared_digest"]
+    apply_projected = _checkpoint_json(apply_evidence)
+    apply_console_checkpoint = _checkpoint_operations([apply_projected], identity["run_id"], {})
+    assert apply_console_checkpoint is not None
+    assert apply_console_checkpoint[0].phase == "apply"
+    assert apply_console_checkpoint[0].operation_ok is False
+
     for kind, phase in (
         ("git_fetch", "prepare"),
         ("git_branch_inspect", "observe"),

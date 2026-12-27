@@ -185,10 +185,26 @@ def _verify_result(value: object, *, operation: str, phase: str) -> dict[str, An
     ):
         raise D6GitBranchRuntimeError()
     if value.get("ok") is False:
+        expected_failure_keys = {"version", "ok", "status", "error"}
+        if phase == "apply":
+            expected_failure_keys |= {
+                "operation",
+                "operation_identity_digest",
+                "prepared_digest",
+            }
         if (
-            set(value) != {"version", "ok", "status", "error"}
+            set(value) != expected_failure_keys
             or value.get("status") not in {"unknown", "precondition_failed"}
             or value.get("error") not in _FAILURE_ERRORS
+            or (
+                phase == "apply"
+                and (
+                    value.get("operation") != operation
+                    or type(value.get("operation_identity_digest")) is not str
+                    or _SHA256.fullmatch(value["operation_identity_digest"]) is None
+                    or not _valid_digest(value.get("prepared_digest"))
+                )
+            )
         ):
             raise D6GitBranchRuntimeError()
         return value

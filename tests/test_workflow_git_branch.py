@@ -158,9 +158,57 @@ def test_fetch_reconciles_lost_response_without_running_fetch_twice(
     with pytest.raises(KeyboardInterrupt):
         _apply(checkout, roots, arguments, prepared)
     recovered = _apply(checkout, roots, arguments, prepared)
-    assert recovered["ok"] is True
-    assert recovered["status"] == "already_applied"
+    assert recovered["ok"] is False
+    assert recovered["status"] == "unknown"
+    assert recovered["error"] == "state_changed"
     assert calls == 1
+
+
+def test_fetch_external_ref_change_is_unknown_and_does_not_skip_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, checkout, _ = _remote_fixture(tmp_path)
+    roots = (os.fspath(tmp_path),)
+    external_oid = _commit(checkout, "external.txt", "external\n", "external")
+    arguments: dict[str, object] = {"operation": "fetch", "remote": "origin"}
+    prepared = _prepare(checkout, roots, arguments)
+    _git(checkout, "update-ref", "refs/remotes/origin/main", external_oid)
+
+    from codex_bridge.workflows import git_branch
+
+    original = git_branch._remote_run
+    fetch_calls = 0
+
+    def count_fetches(args, **kwargs):
+        nonlocal fetch_calls
+        if args[0][0] == "fetch":
+            fetch_calls += 1
+        return original(args, **kwargs)
+
+    monkeypatch.setattr(git_branch, "_remote_run", count_fetches)
+    result = _apply(checkout, roots, arguments, prepared)
+
+    assert result["ok"] is False
+    assert result["status"] == "unknown"
+    assert result["error"] == "state_changed"
+    assert result["operation"] == "fetch"
+    assert result["prepared_digest"] == prepared["prepared_digest"]
+    assert fetch_calls == 0
+
+
+def test_fetch_with_unchanged_tracking_refs_executes_and_succeeds(tmp_path: Path) -> None:
+    _, _, checkout, _ = _remote_fixture(tmp_path)
+    roots = (os.fspath(tmp_path),)
+    arguments: dict[str, object] = {"operation": "fetch", "remote": "origin"}
+    prepared = _prepare(checkout, roots, arguments)
+    before = _git(checkout, "rev-parse", "refs/remotes/origin/main").stdout.strip()
+
+    result = _apply(checkout, roots, arguments, prepared)
+    after = _git(checkout, "rev-parse", "refs/remotes/origin/main").stdout.strip()
+
+    assert result["ok"] is True
+    assert result["status"] == "fetched"
+    assert before == after
 
 
 def test_fetch_never_prunes_even_when_remote_config_enables_pruning(tmp_path: Path) -> None:

@@ -63,6 +63,18 @@ def _failure(reason: str, *, unknown: bool | None = None) -> dict[str, object]:
     }
 
 
+def _apply_failure(reason: str, prepared: dict[str, object]) -> dict[str, object]:
+    result = _failure(reason)
+    result.update(
+        {
+            "operation": prepared["operation"],
+            "operation_identity_digest": prepared["operation_identity_digest"],
+            "prepared_digest": prepared["prepared_digest"],
+        }
+    )
+    return result
+
+
 def _checked_run(
     args: list[str], *, cwd: str, output_limit: int = MAX_GIT_OUTPUT_BYTES
 ) -> _GitOutput:
@@ -348,6 +360,7 @@ def apply_prepared_branch_operation(
     arguments: dict[str, Any],
 ) -> dict[str, object]:
     """Apply one mutation with compare-and-set and state-based replay reconciliation."""
+    sealed: dict[str, object] | None = None
     try:
         canonical_workspace, repository_root, operation_identity_digest = (
             _validate_workspace_and_identity(
@@ -370,7 +383,7 @@ def apply_prepared_branch_operation(
                 _remote_refs_digest(remote, cwd=repository_root)
                 != sealed["remote_refs_digest_before"]
             ):
-                result = _success(sealed, "already_applied")
+                raise _BranchFailure("state_changed")
             else:
                 fetch = _remote_run(
                     ["fetch", "--no-prune", "--", remote],
@@ -450,8 +463,12 @@ def apply_prepared_branch_operation(
         _ensure_result_size(result)
         return result
     except (_BranchFailure, _PushFailure, _CommitPrimitiveFailure) as error:
+        if sealed is not None:
+            return _apply_failure(error.reason, sealed)
         return _failure(error.reason)
     except Exception:
+        if sealed is not None:
+            return _apply_failure("input_invalid", sealed)
         return _failure("input_invalid")
 
 
