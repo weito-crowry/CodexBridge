@@ -555,6 +555,25 @@ def test_schema2_snapshot_keeps_partial_diagnostics_and_legacy_agent_defaults() 
     assert snapshot.agent_invocations[0].agent_state == "unknown"
 
 
+@pytest.mark.parametrize("run_format_version", [2, 3])
+def test_schema2_snapshot_accepts_supported_run_formats(run_format_version: int) -> None:
+    payload = {**_snapshot_payload(), "run_format_version": run_format_version}
+    snapshot = normalize_execution_snapshot("workflow-root", payload)
+    assert snapshot is not None
+    assert dict(snapshot.strict_metadata)["run_format_version"] == run_format_version
+
+
+@pytest.mark.parametrize("run_format_version", [1, 4, True, 2.0, "2", [], {}])
+def test_schema2_snapshot_rejects_invalid_run_formats(run_format_version: object) -> None:
+    payload = {**_snapshot_payload(), "run_format_version": run_format_version}
+    assert normalize_execution_snapshot("workflow-root", payload) is None
+
+
+def test_schema2_snapshot_rejects_workflow_id_mismatch() -> None:
+    payload = {**_snapshot_payload(), "workflow_id": "another-workflow"}
+    assert normalize_execution_snapshot("workflow-root", payload) is None
+
+
 def test_schema2_snapshot_allows_orphaned_records_when_the_wire_is_truncated() -> None:
     payload = _snapshot_payload()
     payload["execution_scopes"] = payload["execution_scopes"][:1]  # type: ignore[index]

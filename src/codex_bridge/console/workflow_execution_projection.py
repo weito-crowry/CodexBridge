@@ -532,7 +532,7 @@ def normalize_execution_snapshot(
     strict_metadata = _strict_metadata(payload)
     if strict_metadata is None:
         return None
-    if "run_format_version" in strict_metadata and strict_metadata["run_format_version"] != 3:
+    if strict_metadata.get("run_format_version") not in {None, 2, 3}:
         return None
     if "contract_version" in strict_metadata and cast(int, strict_metadata["contract_version"]) < 1:
         return None
