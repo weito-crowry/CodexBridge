@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any, Protocol, cast
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QUrl, QUrlQuery, Signal
@@ -69,6 +70,9 @@ class _WorkflowRequestObservation:
     route_template: str
     method: str
     started_at: float
+    definition_id_fingerprint: str | None = None
+    expected_version: int | None = None
+    if_match_version: str | None = None
 
 
 def parse_json_reply(status_code: int, body: bytes) -> object:
@@ -803,7 +807,9 @@ class ApiClient(QObject):
             if len(body) > _MAX_WORKFLOW_REQUEST_BYTES:
                 self.workflow_failed.emit(key, 0, "request_too_large")
                 return False
-        observation = self._new_workflow_request_observation(method, url)
+        observation = self._new_workflow_request_observation(
+            method, url, payload=payload, if_match=if_match
+        )
         request = self._request(url)
         try:
             self._add_workflow_headers(
@@ -819,6 +825,7 @@ class ApiClient(QObject):
             )
             if if_match is not None:
                 request.setRawHeader(b"If-Match", if_match.encode("ascii"))
+            self._log_workflow_request_started(observation)
             if method == "GET":
                 reply = self._manager.get(request)
             elif method == "POST":
@@ -861,16 +868,64 @@ class ApiClient(QObject):
         return quote(workflow_id, safe="")
 
     def _new_workflow_request_observation(
-        self, method: str, url: QUrl
+        self,
+        method: str,
+        url: QUrl,
+        *,
+        payload: Mapping[str, object] | None = None,
+        if_match: str | None = None,
     ) -> _WorkflowRequestObservation | None:
         route_template = workflow_ui_route_template(url.path(), method)
         if route_template is None:
             return None
+        definition_id_fingerprint: str | None = None
+        if route_template.startswith("/ui-api/control/workflow-definitions/{definition_id}"):
+            path_marker = "/ui-api/control/workflow-definitions/"
+            encoded_id = url.path().partition(path_marker)[2].partition("/")[0]
+            definition_id = unquote(encoded_id)
+            if definition_id:
+                definition_id_fingerprint = hashlib.sha256(
+                    definition_id.encode("utf-8")
+                ).hexdigest()[:16]
+        expected_version_value = payload.get("expected_version") if payload is not None else None
+        expected_version = (
+            expected_version_value
+            if type(expected_version_value) is int and expected_version_value >= 0
+            else None
+        )
+        etag_match = _WORKFLOW_DEFINITION_ETAG.fullmatch(if_match or "")
+        if_match_version = None
+        if etag_match is not None:
+            if if_match is not None and if_match.startswith('"workflow-definition-v1-'):
+                if_match_version = "v1"
+            else:
+                if_match_version = "v2"
         return _WorkflowRequestObservation(
             request_id=uuid4().hex,
             route_template=route_template,
             method=method,
             started_at=monotonic(),
+            definition_id_fingerprint=definition_id_fingerprint,
+            expected_version=expected_version,
+            if_match_version=if_match_version,
+        )
+
+    def _log_workflow_request_started(
+        self, observation: _WorkflowRequestObservation | None
+    ) -> None:
+        if observation is None or self._observer is None:
+            return
+        self._observer.workflow_ui_request(
+            "client",
+            request_id=observation.request_id,
+            route_template=observation.route_template,
+            method=observation.method,
+            elapsed_ms=0,
+            status=None,
+            definition_id_fingerprint=observation.definition_id_fingerprint,
+            expected_version=observation.expected_version,
+            if_match_version=observation.if_match_version,
+            started=True,
         )
 
     def _log_workflow_request(
@@ -879,10 +934,55 @@ class ApiClient(QObject):
         *,
         status: int | None,
         error_kind: str | None,
+        response_payload: object | None = None,
     ) -> None:
         if observation is None or self._observer is None:
             return
         elapsed_ms = max(0.0, (monotonic() - observation.started_at) * 1000.0)
+        response_fields: tuple[str, ...] | None = None
+        response_revision: int | None = None
+        response_metadata_version: int | None = None
+        response_definition_matches: bool | None = None
+        response_etag_version: str | None = None
+        if isinstance(response_payload, Mapping):
+            response_fields = tuple(
+                sorted(
+                    field
+                    for field in response_payload
+                    if isinstance(field, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", field)
+                )[:16]
+            )
+            revision = response_payload.get("revision")
+            if type(revision) is int and revision >= 0:
+                response_revision = revision
+            version = response_payload.get("version")
+            if type(version) is int and version >= 0:
+                response_metadata_version = version
+            response_definition_id = response_payload.get("definition_id")
+            if observation.definition_id_fingerprint is not None and isinstance(
+                response_definition_id, str
+            ):
+                response_definition_matches = (
+                    hashlib.sha256(response_definition_id.encode("utf-8")).hexdigest()[:16]
+                    == observation.definition_id_fingerprint
+                )
+            if observation.route_template in {
+                "/ui-api/control/workflow-definitions/{definition_id}",
+                "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}",
+            }:
+                response_etag = response_payload.get("etag")
+                if isinstance(response_etag, str):
+                    etag_match = _WORKFLOW_DEFINITION_ETAG.fullmatch(response_etag)
+                    response_etag_version = (
+                        "v1"
+                        if etag_match is not None
+                        and response_etag.startswith('"workflow-definition-v1-')
+                        else "v2"
+                        if etag_match is not None
+                        else "invalid"
+                    )
+                else:
+                    response_etag_version = "missing"
         self._observer.workflow_ui_request(
             "client",
             request_id=observation.request_id,
@@ -891,6 +991,14 @@ class ApiClient(QObject):
             elapsed_ms=elapsed_ms,
             status=status,
             error_kind=error_kind,
+            definition_id_fingerprint=observation.definition_id_fingerprint,
+            expected_version=observation.expected_version,
+            if_match_version=observation.if_match_version,
+            response_fields=response_fields,
+            response_revision=response_revision,
+            response_metadata_version=response_metadata_version,
+            response_definition_matches=response_definition_matches,
+            response_etag_version=response_etag_version,
         )
 
     def post_control_workflow(
@@ -1151,7 +1259,12 @@ class ApiClient(QObject):
             self._log_workflow_request(observation, status=status, error_kind=error_kind)
             self.workflow_failed.emit(key, status, str(exc))
         else:
-            self._log_workflow_request(observation, status=status, error_kind=None)
+            self._log_workflow_request(
+                observation,
+                status=status,
+                error_kind=None,
+                response_payload=payload,
+            )
             self.workflow_succeeded.emit(key, status, payload)
         finally:
             active_reply.deleteLater()
