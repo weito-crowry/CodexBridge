@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..workflows.contracts import canonical_json, parse_strict_json
+from ..workflows.contracts import canonical_json, parse_strict_json, sha256_json
 from .i18n import tr
 
 Json = dict[str, Any]
@@ -85,6 +85,7 @@ class WorkflowDebugPanel(QWidget):
         self._pin: str | None = None
         self._rows: list[Json] = []
         self._auto_variables = True
+        self._recovering = False
         self._active = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(5, 4, 5, 4)
@@ -209,6 +210,7 @@ class WorkflowDebugPanel(QWidget):
         self._forget()
         self._identity = {}
         self._profile = None
+        self._recovering = False
         self._rows = []
         self._data = {}
         self.revision.clear()
@@ -220,6 +222,7 @@ class WorkflowDebugPanel(QWidget):
 
     def _forget(self) -> None:
         pending, self._pending = self._pending, None
+        self.rows.setEnabled(True)
         if pending and pending[1] != "save":
             self._client.abort_workflow_request(pending[0])
 
@@ -256,6 +259,7 @@ class WorkflowDebugPanel(QWidget):
             return
         key = "workflow-debug-" + uuid4().hex
         self._pending = (key, operation)
+        self.rows.setEnabled(operation != "save")
         self.status.setText(tr("Loading…"))
         self.save.setEnabled(False)
         self.remove.setEnabled(False)
@@ -273,6 +277,7 @@ class WorkflowDebugPanel(QWidget):
             return
         op = self._pending[1]
         self._pending = None
+        self.rows.setEnabled(True)
         if not isinstance(payload, dict):
             self.status.setText(tr("Debug data is unavailable."))
             return
@@ -299,10 +304,31 @@ class WorkflowDebugPanel(QWidget):
             self.revision.setText(f"r{payload['revision']}")
             self._inspect()
         elif op == "save":
+            self._profile = None
+            self._recovering = False
             self._request("profile", self._profile_request())
         elif op == "inspect":
             self._data = payload
+            if self._recovering:
+                self._request(
+                    "profile_metadata",
+                    {
+                        **self._profile_request(),
+                        "pin_keys": [
+                            sha256_json({**payload["address"], "kind": kind})
+                            for kind in ("PRE", "POST")
+                        ],
+                    },
+                )
+                return
             self.status.setText(tr("Changes apply only to the debug profile."))
+            self._render()
+        elif op == "profile_metadata":
+            self._profile = payload
+            self.revision.setText(f"r{payload['revision']}")
+            self.status.setText(
+                tr("Profile is too large to display. Replace or unpin the selected fixed value.")
+            )
             self._render()
 
     def _failed(self, key: str, status: int, code: str) -> None:
@@ -310,8 +336,19 @@ class WorkflowDebugPanel(QWidget):
             return
         op = self._pending[1]
         self._pending = None
+        self.rows.setEnabled(True)
         if op == "profile" and status == 404:
             self._success_empty_profile()
+            return
+        if op == "profile" and code == "response_too_large":
+            self._profile = None
+            self._recovering = True
+            self._inspect(include_variables=False)
+            return
+        if op == "save" and code == "debug_profile_too_large":
+            self.status.setText(tr("Profile is too large to save. Reduce or unpin a fixed value."))
+            self.save.setEnabled(True)
+            self.remove.setEnabled(self._pin is not None)
             return
         if op == "inspect" and status == 413 and self._auto_variables:
             self._inspect(include_variables=False)
@@ -328,9 +365,11 @@ class WorkflowDebugPanel(QWidget):
         self._inspect()
 
     def _inspect(self, *, include_variables: bool = True) -> None:
+        if self._pending and self._pending[1] in ("save", "profile"):
+            return
         self._auto_variables = include_variables
         index = self.rows.currentIndex()
-        if self._profile is None or not 0 <= index < len(self._rows):
+        if (self._profile is None and not self._recovering) or not 0 <= index < len(self._rows):
             return
         self._data = {}
         self._render()
@@ -340,6 +379,7 @@ class WorkflowDebugPanel(QWidget):
                 **self._target,
                 "invocation": self._rows[index],
                 "include_variables": self._auto_variables,
+                "address_only": self._recovering,
             },
         )
 
@@ -363,21 +403,30 @@ class WorkflowDebugPanel(QWidget):
                 **self._data["address"],
                 "kind": "PRE" if self.phase.currentIndex() == 0 else "POST",
             }
-            for key, pin in profile.get("pins", {}).items():
-                if compatible and pin["address"] == address:
+            if compatible:
+                key = sha256_json(address)
+                pin = profile.get("pins", {}).get(key)
+                if pin is not None:
                     self._pin = key
                     self._set_json(pin["value"])
-                    break
+                elif self._recovering and key in profile.get("pin_keys", ()):
+                    self._pin = key
             if self._pin is None and data.get("present"):
                 self._set_json(data["value"])
-        can_save = bool(self._data) and compatible and not self._pending
+        can_save = (
+            bool(self._data)
+            and self._profile is not None
+            and compatible
+            and not self._pending
+            and (not self._recovering or self._pin is not None)
+        )
         self.save.setEnabled(can_save)
         self.remove.setEnabled(can_save and self._pin is not None)
         self.use.setEnabled(bool(data.get("present")))
         origin = data.get("origin", "") if data.get("present") else tr("Missing")
-        if self._pin is not None:
+        if self._pin is not None and not self._recovering:
             origin += " · " + profile["pins"][self._pin]["origin"]
-        self.origin.setText(origin)
+        self.origin.setText("" if self._recovering else origin)
         if not compatible:
             self.status.setText(tr("Profile belongs to another definition revision."))
 

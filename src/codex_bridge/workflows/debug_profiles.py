@@ -12,6 +12,7 @@ from typing import Any
 from .contracts import canonical_json, parse_strict_json, sha256_json
 from .debug_pins import DebugPins, Json
 from .definitions import _utc_now
+from .mcp_response import MAX_MCP_RESPONSE_BYTES, compact_response_size, structured_response_size
 from .strict_variables import _database_related_paths, _is_symlink_or_junction
 
 _TABLE = """CREATE TABLE profiles (
@@ -35,6 +36,10 @@ class ProfileMissing(DebugProfileError):
     pass
 
 
+class ProfileTooLarge(DebugProfileError):
+    pass
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class DebugProfile:
     profile_id: str
@@ -55,6 +60,13 @@ class DebugProfile:
             digest=self.digest,
             created_at=self.created_at,
         )
+
+    def response(self, data: Json) -> Json:
+        return {**self.metadata(), **data}
+
+    def response_size(self, data: Json) -> int:
+        response = self.response(data)
+        return max(compact_response_size(response), structured_response_size(response))
 
 
 def _identity(value: str) -> None:
@@ -193,13 +205,24 @@ class DebugProfileStore:
                 replay = self._replayed(conn, key, mutation_id, mutation)
                 if replay is not None:
                     return replay
-        previous = self.get(*key, expected_revision).data if expected_revision else None
+        previous = self.get(*key, expected_revision) if expected_revision else None
         # Resolve historical values before acquiring the profile writer lock.
-        body = self._pins.apply(previous, definition_id, definition_revision, change)
+        body = self._pins.apply(
+            previous.data if previous else None, definition_id, definition_revision, change
+        )
         revision = expected_revision + 1
         digest = sha256_json([profile_id, revision, body])
         created = _utc_now()
         encoded = canonical_json(body)
+        profile = DebugProfile(profile_id, revision, digest, created, encoded)
+        size = profile.response_size(body)
+        # Old profiles may need more than one edit or removal to fit.
+        if size > MAX_MCP_RESPONSE_BYTES and not (
+            previous
+            and change.get("action") in ("remove", "edit")
+            and size < previous.response_size(previous.data)
+        ):
+            raise ProfileTooLarge()
         with self._connect(write=True) as conn:
             replay = self._replayed(conn, key, mutation_id, mutation)
             if replay is not None:
@@ -213,4 +236,4 @@ class DebugProfileStore:
                 "INSERT INTO profiles VALUES (?,?,?,?,?,?,?,?)",
                 (*key, revision, mutation_id, mutation, digest, created, encoded),
             )
-        return DebugProfile(profile_id, revision, digest, created, encoded)
+        return profile

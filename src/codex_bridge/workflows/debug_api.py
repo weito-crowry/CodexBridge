@@ -14,7 +14,13 @@ from .data_inspector import (
     UnsupportedInspectionRun,
 )
 from .debug_pins import DebugPins, Json, parse_invocation, source_json
-from .debug_profiles import DebugProfileError, DebugProfileStore, ProfileConflict, ProfileMissing
+from .debug_profiles import (
+    DebugProfileError,
+    DebugProfileStore,
+    ProfileConflict,
+    ProfileMissing,
+    ProfileTooLarge,
+)
 from .definitions import DefinitionError, DefinitionNotFound, DefinitionRepositoryUnavailable
 from .execution_checkpoints import (
     ExecutionCheckpointBindingMismatch,
@@ -26,7 +32,7 @@ from .execution_checkpoints import (
 )
 from .strict_requests import StrictWorkflowRequestStore
 
-READ_OPERATIONS = frozenset({"invocations", "inspect", "profiles", "profile"})
+READ_OPERATIONS = frozenset({"invocations", "inspect", "profiles", "profile", "profile_metadata"})
 WRITE_OPERATIONS = frozenset({"save"})
 ERROR_STATUS = {
     "debug_not_found": 404,
@@ -36,6 +42,7 @@ ERROR_STATUS = {
     "debug_invalid": 400,
     "debug_integrity": 409,
     "debug_unavailable": 503,
+    "debug_profile_too_large": 413,
     "response_too_large": 413,
 }
 
@@ -73,7 +80,9 @@ class WorkflowDebugService:
                 result = {"items": self._profiles.history(**payload)}
             elif operation == "profile":
                 profile = self._profiles.get(**payload)
-                result = {**profile.metadata(), **profile.data}
+                result = profile.response(profile.data)
+            elif operation == "profile_metadata":
+                result = self._profile_metadata(**payload)
             else:
                 result = self._inspect(operation, **payload)
             if len(canonical_json(result).encode("utf-8")) > 256 * 1024:
@@ -92,6 +101,8 @@ class WorkflowDebugService:
             return {"error": "debug_binding_mismatch"}
         except ProfileConflict:
             return {"error": "debug_revision_conflict"}
+        except ProfileTooLarge:
+            return {"error": "debug_profile_too_large"}
         except ExecutionCheckpointIntegrityError:
             return {"error": "debug_integrity"}
         except (DefinitionRepositoryUnavailable, DebugProfileError):
@@ -111,6 +122,41 @@ class WorkflowDebugService:
             return {"error": "debug_unavailable"}
         except Exception:
             return {"error": "debug_unavailable"}
+
+    def _profile_metadata(
+        self,
+        definition_id: str,
+        profile_id: str,
+        revision: int | None = None,
+        offset: int = 0,
+        pin_keys: list[str] | None = None,
+    ) -> Json:
+        if type(offset) is not int or offset < 0:
+            raise ValueError
+        profile = self._profiles.get(definition_id, profile_id, revision)
+        data = profile.data
+        pins = data["pins"]
+        next_offset = None
+        if pin_keys is None:
+            page = list(pins)[offset : offset + 101]
+            keys = page[:100]
+            if len(page) > 100:
+                next_offset = offset + 100
+        else:
+            if (
+                offset
+                or type(pin_keys) is not list
+                or len(pin_keys) > 2
+                or any(type(key) is not str or len(key) != 64 for key in pin_keys)
+            ):
+                raise ValueError
+            keys = [key for key in pin_keys if key in pins]
+        return {
+            **profile.metadata(),
+            "definition_revision": data["definition_revision"],
+            "pin_keys": keys,
+            "next_offset": next_offset,
+        }
 
     def _inspect(
         self,
@@ -145,11 +191,15 @@ class WorkflowDebugService:
             }
         invocation = parse_invocation(params.pop("invocation"))
         variables = params.pop("include_variables", False)
-        if params or type(variables) is not bool:
+        address_only = params.pop("address_only", False)
+        if params or type(variables) is not bool or type(address_only) is not bool:
             raise ValueError
         data = self._inspector.inspect(target, invocation)
+        address = self._pins.address(data.pre.source)
+        if address_only:
+            return {"address": address}
         return {
-            "address": self._pins.address(data.pre.source),
+            "address": address,
             "pre": _phase(data.pre, variables),
             "post": _phase(data.post, variables) if data.post else None,
         }

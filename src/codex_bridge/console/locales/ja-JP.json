@@ -23,6 +23,8 @@
   "No recorded invocation.": "記録された呼び出しはありません。",
   "Changes apply only to the debug profile.": "変更はデバッグプロファイルにのみ反映されます。",
   "Profile changed. Reload before saving.": "プロファイルが変更されました。再読込してください。",
+  "Profile is too large to display. Replace or unpin the selected fixed value.": "プロファイルが大きすぎて表示できません。選択中の固定値を置き換えるか、固定を解除してください。",
+  "Profile is too large to save. Reduce or unpin a fixed value.": "プロファイルが容量上限を超えています。固定値を小さくするか、固定を解除してください。",
   "Missing": "値なし",
   "Profile belongs to another definition revision.": "プロファイルの定義リビジョンが異なります。",
   "Invalid JSON.": "JSONが正しくありません。",

@@ -111,6 +111,27 @@ def test_parse_json_reply_allows_2xx_and_rejects_raw_http_failures() -> None:
             raise AssertionError("expected ApiClientError")
 
 
+def test_debug_workflow_preserves_capacity_error_and_requests_recovery_metadata() -> None:
+    _application()
+    rejected = FakeReply(b'{"error":"debug_profile_too_large"}', status=413, error=299)
+    metadata = FakeReply(b'{"revision":4,"pin_keys":[]}')
+    manager = FakeManager([rejected, metadata])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    failures = []
+    results = []
+    client.workflow_failed.connect(lambda *args: failures.append(args))
+    client.workflow_succeeded.connect(lambda *args: results.append(args))
+
+    profile = {"definition_id": "definition", "profile_id": "main"}
+    assert client.post_workflow_debug("save", "test", profile, key="save")
+    rejected.finished.emit()
+    assert failures == [("save", 413, "debug_profile_too_large")]
+    assert client.post_workflow_debug("profile_metadata", "test", profile, key="recovery")
+    assert manager.requests[-1].url().path() == "/ui-api/control/workflow-debug/profile_metadata"
+    metadata.finished.emit()
+    assert results == [("recovery", 200, {"revision": 4, "pin_keys": []})]
+
+
 def test_api_client_uses_fixed_base_url_and_finished_json_callback() -> None:
     _application()
     reply = FakeReply(b'{"threads":[]}', status=200)

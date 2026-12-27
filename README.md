@@ -265,8 +265,11 @@ values can include private run data. `workflow_debug_profiles_list` returns revi
 and `workflow_debug_profile_get` reads one profile. `workflow_debug_profile_save` takes
 `definition_id`, `definition_revision`, `profile_id`, `expected_revision` (0 for creation),
 a stable `mutation_id` and a `change` object. Use `{"action":"import","source":...}` with
-the returned PRE or POST source. The [R2 contract](docs/workflow-design/phases/R2-data-inspector-and-debug-profiles.md)
-describes fixed data, revision history and the matching local UI endpoints.
+the returned PRE or POST source. Saves that exceed the complete profile response budget return
+`debug_profile_too_large`. For oversized profiles saved by earlier versions, use
+`workflow_debug_profile_metadata` to find the revision and pin keys for targeted edits or removal.
+See the [R2 contract](docs/workflow-design/phases/R2-data-inspector-and-debug-profiles.md)
+for the response budget, recovery procedure and matching local UI endpoints.
 
 Strict child Workflow execution is opt-in through `[workflow] strict_runtime_enabled = true` and
 `strict_child_workflows_enabled = true`; both defaults are `false`. Agent-bearing child graphs also

@@ -680,7 +680,14 @@ class ApiClient(QObject):
     def post_workflow_debug(
         self, operation: str, token: str, payload: Mapping[str, object], *, key: str
     ) -> bool:
-        if operation not in {"invocations", "inspect", "profiles", "profile", "save"}:
+        if operation not in {
+            "invocations",
+            "inspect",
+            "profiles",
+            "profile",
+            "profile_metadata",
+            "save",
+        }:
             self.workflow_failed.emit(key, 0, "invalid_request")
             return False
         return self._start_workflow_definition_request(

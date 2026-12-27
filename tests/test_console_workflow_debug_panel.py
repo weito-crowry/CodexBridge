@@ -3,15 +3,19 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication, QWidget
 
+from codex_bridge.console.i18n import tr
 from codex_bridge.console.v2.workflow_widgets import WorkflowWorkspacePage
 from codex_bridge.console.workflow_controller import WorkflowGraphSnapshot
 from codex_bridge.console.workflow_debug_panel import WorkflowDebugPanel
 from codex_bridge.workflows.debug_api import ERROR_STATUS, WorkflowDebugService
+from codex_bridge.workflows.debug_profiles import DebugProfileStore
 from codex_bridge.workflows.execution_checkpoints import ExecutionCheckpointStore
 from tests.test_workflow_data_inspector import _invocation
+from tests.test_workflow_debug_profiles import _legacy_profile, _pin
 from tests.test_workflow_recovery_analyzer import _ped_binding, _strict_run
 
 
@@ -75,6 +79,16 @@ def test_workspace_inspection_iteration_edit_and_unpin(tmp_path: Path) -> None:
         panel.editor.setPlainText('{"duplicate":0,"duplicate":2}')
         panel.save.click()
         assert not client.requests
+        oversized = '"' + "x" * 40000 + '"'
+        panel.editor.setPlainText(oversized)
+        panel.save.click()
+        client.drain(service)
+        assert panel.status.text() == tr(
+            "Profile is too large to save. Reduce or unpin a fixed value."
+        )
+        assert panel.revision.text() == tr("New profile")
+        assert panel.editor.toPlainText() == oversized
+        assert panel.save.isEnabled()
         panel.editor.setPlainText('{"edited":true}')
         panel.save.click()
         panel.save.click()
@@ -112,6 +126,56 @@ def test_workspace_inspection_iteration_edit_and_unpin(tmp_path: Path) -> None:
         panel.shutdown()
         page.close()
         page.deleteLater()
+        app.processEvents()
+
+
+def test_legacy_oversize_profile_unpins_then_refetches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    run = _strict_run(tmp_path)
+    binding = _ped_binding(run)
+    node = _invocation(run)
+    ped = ExecutionCheckpointStore.initialize_new_database(run.run_directory, binding)
+    ped.append_pre(node, effective_input="saved input", input_origin="EXECUTED")
+    ped.append_post(node, effective_output="saved output", output_origin="EXECUTED")
+    roots = (str(run.workspace),)
+    store = DebugProfileStore(run.state_root, roots)
+    changes = []
+    for kind, ordinal in (("PRE", 1), ("POST", 1), ("POST", 2)):
+        pin = _pin("private" * 14000)
+        pin["address"].update(kind=kind, ordinal=ordinal, scope=node.scope)
+        changes.append(pin)
+    _legacy_profile(store, node.definition_id, monkeypatch, *changes)
+    service = WorkflowDebugService(run.state_root, roots)
+    client = _Client()
+    parent = QWidget()
+    panel = WorkflowDebugPanel(parent)
+    panel.bind(client, lambda: (True, "test"))
+    try:
+        panel.profile.setText("main")
+        panel.select(binding.workflow_id, binding.run_id)
+        panel.activate(True)
+        client.drain(service)
+        assert panel.status.text() == tr(
+            "Profile is too large to display. Replace or unpin the selected fixed value."
+        )
+        assert panel.revision.text() == "r3"
+        assert not panel.editor.toPlainText()
+        assert panel.remove.isEnabled()
+        panel.remove.click()
+        client.drain(service)
+        assert panel.revision.text() == "r4"
+        assert panel.editor.toPlainText() == '"saved input"'
+        assert not panel.remove.isEnabled()
+        panel.phase.setCurrentIndex(1)
+        assert panel.editor.toPlainText() == '"' + changes[1]["value"] + '"'
+        assert panel.remove.isEnabled()
+        assert len(store.get(node.definition_id, "main", 3).data["pins"]) == 3
+    finally:
+        panel.shutdown()
+        parent.close()
+        parent.deleteLater()
         app.processEvents()
 
 

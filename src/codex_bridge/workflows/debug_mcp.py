@@ -58,6 +58,7 @@ def register_debug_tools(
             invocation: dict[str, Any],
             execution_id: str | None = None,
             include_variables: bool = False,
+            address_only: bool = False,
         ) -> dict[str, Any]:
             """Read effective I/O of one identity from workflow_invocations_list."""
             return await request(
@@ -67,6 +68,7 @@ def register_debug_tools(
                 execution_id=execution_id,
                 invocation=invocation,
                 include_variables=include_variables,
+                address_only=address_only,
             )
 
         @mcp.tool()
@@ -94,6 +96,24 @@ def register_debug_tools(
             """Read a saved profile, including fixture values and provenance."""
             return await request(
                 "profile", definition_id=definition_id, profile_id=profile_id, revision=revision
+            )
+
+        @mcp.tool()
+        async def workflow_debug_profile_metadata(
+            definition_id: str,
+            profile_id: str,
+            revision: int | None = None,
+            offset: int = 0,
+            pin_keys: list[str] | None = None,
+        ) -> dict[str, Any]:
+            """Read revision metadata and page pin keys, or look up two keys without values."""
+            return await request(
+                "profile_metadata",
+                definition_id=definition_id,
+                profile_id=profile_id,
+                revision=revision,
+                offset=offset,
+                pin_keys=pin_keys,
             )
 
     if "write" in config.workflow_mcp_permissions:

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from codex_bridge.workflows import debug_profiles
 from codex_bridge.workflows.contracts import ContractError, parse_strict_json
 from codex_bridge.workflows.debug_pins import InvalidPin, source_json
 from codex_bridge.workflows.debug_profiles import DebugProfileStore, ProfileConflict, ProfileMissing
@@ -30,6 +31,19 @@ def _pin(value: object = False) -> dict:
         },
         "value": value,
     }
+
+
+def _legacy_profile(
+    store: DebugProfileStore,
+    definition_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *changes: dict,
+) -> None:
+    # Seed immutable revisions through the old save contract.
+    with monkeypatch.context() as patch:
+        patch.setattr(debug_profiles, "MAX_MCP_RESPONSE_BYTES", float("inf"))
+        for index, change in enumerate(changes):
+            store.save(definition_id, 1, "main", index, f"legacy-{index}", change)
 
 
 def test_import_edit_replay_and_unpin_survive_reopen(tmp_path: Path) -> None:

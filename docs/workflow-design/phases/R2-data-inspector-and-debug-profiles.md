@@ -47,14 +47,19 @@ UI API は既存の認証付き loopback に `POST /ui-api/control/workflow-debu
 | 操作 | MCP | 引数 |
 | --- | --- | --- |
 | invocations | `workflow_invocations_list` | workflow_id、run_id、任意の execution_id、node_pointer、iteration_vector、limit、offset |
-| inspect | `workflow_invocation_get` | 同じ実行識別子と一覧で得た invocation。include_variables は既定 false |
+| inspect | `workflow_invocation_get` | 同じ実行識別子と一覧で得た invocation。include_variables は既定 false。address_only=true は固定先 address のみ |
 | profiles | `workflow_debug_profiles_list` | definition_id、任意の profile_id、limit、offset。値を含まない履歴 |
 | profile | `workflow_debug_profile_get` | definition_id、profile_id、任意の revision。省略時は最新の固定値を返す |
+| profile_metadata | `workflow_debug_profile_metadata` | definition_id、profile_id、任意の revision。offset で固定キーを100件ずつ取得、または pin_keys で最大2件の一致を確認 |
 | save | `workflow_debug_profile_save` | definition_id、definition_revision、profile_id、expected_revision、mutation_id、change |
 
 保存は `write`、ほかは `read`。応答上限は HTTP 256 KiB、MCP 64 KiB。上限超過は `response_too_large`。変数を含められないときは GUI が変数なしで再読込する。実行開始権限を付与しない。
 
 `debug_profiles.sqlite` で definition ID と profile ID ごとに revision を管理する。初回 expected_revision は 0。以降は開いた revision を渡す。応答を失った場合は同じ mutation_id と同じ内容で保存済み revision を取得できる。異なる変更の競合時は再読込する。保存応答はメタデータだけを返す。
+
+保存前に、メタデータ、全固定値、取込元、検証情報を含む完全な profile 応答を計測する。MCP の共通判定は空白を省いた UTF-8 JSON の 64 KiB。保存時はさらに、MCP の構造化データと整形済み互換テキストを含むツール結果に、JSON-RPC と SSE 用の余裕 256 バイトを加えて同じ枠に収める。超過すると HTTP 413 / MCP `debug_profile_too_large` を返し、revision や mutation_id は記録しない。
+
+旧版で保存された上限超過プロファイルでは、`profile_metadata` が revision、digest、作成時刻、定義 revision と `pin_keys` を返す。全キーを列挙するときは同じ revision を指定し、`next_offset` が null になるまで読み進める。キーを指定した場合は存在するものだけが返る。固定キーは address に PRE または POST の kind を入れた正規 JSON の SHA-256。取得した revision とキーを使い、`remove` または `edit` で応答を段階的に縮小できる。各変更は新 revision になり、過去の revision と残りの固定値を保持する。Console は完全な応答が HTTP 上限を超えた場合に選択中の固定キーを確認し、置き換えと解除を受け付ける。保存後は完全な profile の取得を再試行する。容量超過で保存が拒否された場合はエディタの入力を保持する。
 
 | change.action | 追加フィールド |
 | --- | --- |

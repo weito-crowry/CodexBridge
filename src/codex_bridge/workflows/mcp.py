@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import uuid
 from collections.abc import Callable
 from typing import Any, Protocol, cast
@@ -9,6 +8,7 @@ from mcp.server import MCPServer
 
 from ..config import BridgeConfig
 from .api import _list_item_json, _snapshot_json
+from .mcp_response import MAX_MCP_RESPONSE_BYTES, compact_response_size
 from .monitoring import build_workflow_status
 from .service import (
     WorkflowNotFoundError,
@@ -19,7 +19,6 @@ from .service import (
     strict_run_metadata_json,
 )
 
-_MAX_MCP_RESPONSE_BYTES = 64 * 1024
 _MAX_WORKFLOW_LIST_LIMIT = 100
 
 
@@ -233,14 +232,9 @@ def _bounded_response(
     response: dict[str, Any], *, oversized_error: str = "response_too_large"
 ) -> dict[str, Any]:
     try:
-        encoded = json.dumps(
-            response,
-            ensure_ascii=False,
-            allow_nan=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        size = compact_response_size(response)
     except (TypeError, ValueError, UnicodeError, RecursionError):
         return {"error": "internal_error"}
-    if len(encoded) > _MAX_MCP_RESPONSE_BYTES:
+    if size > MAX_MCP_RESPONSE_BYTES:
         return {"error": oversized_error}
     return response

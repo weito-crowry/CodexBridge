@@ -8,10 +8,13 @@ import pytest
 from codex_bridge.activity import ActivityStore
 from codex_bridge.server import create_app
 from codex_bridge.ui_api import create_ui_app
+from codex_bridge.workflows.contracts import sha256_json
+from codex_bridge.workflows.debug_profiles import DebugProfileStore
 from codex_bridge.workflows.execution_checkpoints import ExecutionCheckpointStore
+from codex_bridge.workflows.mcp_response import _MCP_FRAMING_BYTES, MAX_MCP_RESPONSE_BYTES
 from codex_bridge.workflows.service import WorkflowService
 from tests.test_workflow_data_inspector import _invocation
-from tests.test_workflow_debug_profiles import _pin
+from tests.test_workflow_debug_profiles import _legacy_profile, _pin
 from tests.test_workflow_mcp import _TOKEN, FakeRuntime, _config, _mcp_client
 from tests.test_workflow_recovery_analyzer import _ped_binding, _strict_run
 from tests.test_workflows_api import FakeBridge, FakeWorkerManager
@@ -106,6 +109,7 @@ async def test_debug_http_and_mcp_share_values_and_profile_history(tmp_path: Pat
         object.__setattr__(config, "workflow_mcp_permissions", ())
         for tool, args in (
             ("workflow_invocation_get", detail),
+            ("workflow_debug_profile_metadata", profile),
             ("workflow_debug_profile_save", save),
         ):
             denied = await mcp.call_tool(tool, args)
@@ -124,6 +128,7 @@ def test_catalog_respects_separate_permissions(
         "workflow_invocation_get",
         "workflow_debug_profiles_list",
         "workflow_debug_profile_get",
+        "workflow_debug_profile_metadata",
     ):
         assert (name in names) == ("read" in permissions)
     assert ("workflow_debug_profile_save" in names) == ("write" in permissions)
@@ -139,13 +144,164 @@ async def test_debug_oversize_and_invalid_payloads_do_not_echo_values(tmp_path: 
         profile, definition_revision=1, expected_revision=0, mutation_id="id", change=_pin(value)
     )
     result = await service.workflow_debug("save", save)
-    assert result["revision"] == 1
-    app = create_app(_config(tmp_path, ("read",)), runtime_factory=lambda _: FakeRuntime(service))
-    async with _mcp_client(app) as client:
-        reply = await client.call_tool("workflow_debug_profile_get", profile)
-        assert reply.structured_content == {"error": "response_too_large"}
-        assert "private" not in str(reply.content)
+    assert result == {"error": "debug_profile_too_large"}
+    assert not (run.state_root / "debug_profiles.sqlite").exists()
     assert await service.workflow_debug(
         "save", dict(save, mutation_id="new", change=_pin(value * 2))
     ) == {"error": "debug_invalid"}
     assert manager.start_calls == []
+
+
+async def test_debug_save_at_mcp_wire_boundary_and_cumulative_rejection(tmp_path: Path) -> None:
+    run = _strict_run(tmp_path)
+    service = WorkflowService(
+        FakeWorkerManager(run.state_root, run.workspace), codex_bridge_port=18001
+    )
+    config = _config(tmp_path, ("read", "write"))
+    ui = create_ui_app(FakeBridge(), ActivityStore(), config, workflow_service=service)
+    app = create_app(config, runtime_factory=lambda _: FakeRuntime(service))
+    profile = {"definition_id": _invocation(run).definition_id, "profile_id": "main"}
+    draft = dict(profile, definition_revision=1, expected_revision=0, mutation_id="first")
+    prefix = '日本語"\\\n'
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=ui), base_url="http://localhost", headers=_AUTH
+        ) as http,
+        _mcp_client(app) as mcp,
+    ):
+        saved = await http.post(_BASE + "save", json=dict(draft, change=_pin(prefix)))
+        assert saved.status_code == 200
+        baseline = await mcp.call_tool("workflow_debug_profile_get", profile)
+        budget = MAX_MCP_RESPONSE_BYTES - _MCP_FRAMING_BYTES
+        remaining = budget - len(baseline.model_dump_json(by_alias=True).encode("utf-8"))
+        # Newline costs five bytes across structured JSON and the escaped text copy.
+        if remaining % 2:
+            prefix += "\n"
+            remaining -= 5
+        value = prefix + "x" * (remaining // 2)
+        key = sha256_json(_pin()["address"])
+        change = {"action": "edit", "key": key, "value": value[:-2] + "\n"}
+        # The origin changes from MANUAL to EDITED, which take the same space.
+        edit = dict(draft, expected_revision=1, mutation_id="boundary")
+        rejected = await http.post(_BASE + "save", json=dict(edit, change=change))
+        assert rejected.status_code == 413
+        assert rejected.json() == {"error": "debug_profile_too_large"}
+        assert (
+            await http.post(_BASE + "profile", json=profile)
+        ).json() == baseline.structured_content
+        change["value"] = value
+        accepted = await mcp.call_tool("workflow_debug_profile_save", dict(edit, change=change))
+        assert accepted.structured_content["revision"] == 2
+        full = await mcp.call_tool("workflow_debug_profile_get", profile)
+        assert len(full.model_dump_json(by_alias=True).encode("utf-8")) == budget
+        assert full.structured_content["pins"][key]["value"] == value
+        assert (await http.post(_BASE + "profile", json=profile)).json() == full.structured_content
+        extra = _pin(None)
+        extra["address"]["kind"] = "PRE"
+        rejected = await mcp.call_tool(
+            "workflow_debug_profile_save",
+            dict(draft, expected_revision=2, mutation_id="cumulative", change=extra),
+        )
+        assert rejected.structured_content == {"error": "debug_profile_too_large"}
+        history = await http.post(_BASE + "profiles", json=profile)
+        assert [item["revision"] for item in history.json()["items"]] == [2, 1]
+
+
+async def test_debug_import_capacity_and_legacy_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _strict_run(tmp_path)
+    node = _invocation(run)
+    binding = _ped_binding(run)
+    ped = ExecutionCheckpointStore.initialize_new_database(run.run_directory, binding)
+    ped.append_pre(node, effective_input=None, input_origin="EXECUTED")
+    ped.append_post(node, effective_output="imported" * 6000, output_origin="EXECUTED")
+    service = WorkflowService(
+        FakeWorkerManager(run.state_root, run.workspace), codex_bridge_port=18001
+    )
+    config = _config(tmp_path, ("read", "write"))
+    ui = create_ui_app(FakeBridge(), ActivityStore(), config, workflow_service=service)
+    app = create_app(config, runtime_factory=lambda _: FakeRuntime(service))
+    profile = {"definition_id": node.definition_id, "profile_id": "main"}
+    imported = {**profile, "profile_id": "import"}
+    draft = dict(imported, definition_revision=1, expected_revision=0, mutation_id="import")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=ui), base_url="http://localhost", headers=_AUTH
+        ) as http,
+        _mcp_client(app) as mcp,
+    ):
+        target = {"workflow_id": binding.workflow_id, "run_id": binding.run_id}
+        row = (await http.post(_BASE + "invocations", json=target)).json()["items"][0]
+        data = (await http.post(_BASE + "inspect", json=dict(target, invocation=row))).json()
+        change = {"action": "import", "source": data["post"]["source"]}
+        rejected = await mcp.call_tool("workflow_debug_profile_save", dict(draft, change=change))
+        assert rejected.structured_content == {"error": "debug_profile_too_large"}
+        assert (await http.post(_BASE + "profiles", json=imported)).json() == {"items": []}
+        change["value"] = "smaller"
+        assert (await http.post(_BASE + "save", json=dict(draft, change=change))).status_code == 200
+
+        # A legacy head exceeds both HTTP and MCP read budgets.
+        store = DebugProfileStore(run.state_root, (str(run.workspace),))
+        legacy_changes = []
+        for ordinal in range(1, 5):
+            pin = _pin("private" * 14500)
+            pin["address"]["ordinal"] = ordinal
+            legacy_changes.append(pin)
+        _legacy_profile(store, node.definition_id, monkeypatch, *legacy_changes)
+        legacy_head = store.get(node.definition_id, "main")
+        too_large = await http.post(_BASE + "profile", json=profile)
+        assert too_large.status_code == 413
+        assert too_large.json() == {"error": "response_too_large"}
+        reply = await mcp.call_tool("workflow_debug_profile_get", profile)
+        assert reply.structured_content == {"error": "response_too_large"}
+        metadata = await mcp.call_tool("workflow_debug_profile_metadata", profile)
+        assert metadata.structured_content["revision"] == 4
+        keys = [sha256_json(pin["address"]) for pin in legacy_changes]
+        assert set(metadata.structured_content["pin_keys"]) == set(keys)
+        assert "private" not in str(metadata.content)
+        tail = await mcp.call_tool(
+            "workflow_debug_profile_metadata", dict(profile, revision=4, offset=1)
+        )
+        assert tail.structured_content["pin_keys"] == metadata.structured_content["pin_keys"][1:]
+        assert tail.structured_content["next_offset"] is None
+        found = await http.post(_BASE + "profile_metadata", json=dict(profile, pin_keys=[keys[0]]))
+        assert found.json()["pin_keys"] == keys[:1]
+        assert "private" not in found.text
+        address_only = await mcp.call_tool(
+            "workflow_invocation_get", dict(target, invocation=row, address_only=True)
+        )
+        assert address_only.structured_content == {"address": data["address"]}
+
+        draft = dict(profile, definition_revision=1, expected_revision=4, mutation_id="grow")
+        growing = _pin("private" * 14600)
+        refused = await http.post(
+            _BASE + "save",
+            json=dict(draft, change={"action": "edit", "key": keys[0], "value": growing["value"]}),
+        )
+        assert refused.json() == {"error": "debug_profile_too_large"}
+        assert store.get(node.definition_id, "main") == legacy_head
+        for revision, change in enumerate(
+            [
+                {"action": "remove", "key": keys[0]},
+                {"action": "edit", "key": keys[1], "value": "fixed"},
+                {"action": "remove", "key": keys[2]},
+                {"action": "edit", "key": keys[3], "value": "smaller"},
+            ],
+            start=4,
+        ):
+            saved = await http.post(
+                _BASE + "save",
+                json=dict(
+                    draft, expected_revision=revision, mutation_id=str(revision), change=change
+                ),
+            )
+            assert saved.status_code == 200
+            assert saved.json()["revision"] == revision + 1
+            if revision == 4:
+                assert (await http.post(_BASE + "profile", json=profile)).status_code == 413
+        fixed = await mcp.call_tool("workflow_debug_profile_get", profile)
+        assert set(fixed.structured_content["pins"]) == {keys[1], keys[3]}
+        assert fixed.structured_content["pins"][keys[1]]["value"] == "fixed"
+        assert fixed.structured_content["pins"][keys[3]]["value"] == "smaller"
+        assert store.get(node.definition_id, "main", 4) == legacy_head
