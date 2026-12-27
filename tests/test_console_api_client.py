@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
+from PySide6.QtNetwork import QNetworkReply
 from PySide6.QtWidgets import QApplication
 
 from codex_bridge.console.api_client import ApiClient, ApiClientError, parse_json_reply
@@ -685,7 +687,17 @@ def test_api_client_rejects_internal_bottom_to_top_flow_direction_write() -> Non
     assert failures == [("flow-invalid", 0, "invalid_request")]
 
 
-def test_definition_client_accepts_complete_success_payload_with_transport_error() -> None:
+@pytest.mark.parametrize(
+    "transport_error",
+    [
+        QNetworkReply.NetworkError.TimeoutError.value,
+        QNetworkReply.NetworkError.ConnectionRefusedError.value,
+    ],
+    ids=["timeout", "connection-refused"],
+)
+def test_definition_client_accepts_complete_success_payload_with_transport_error(
+    transport_error: int,
+) -> None:
     _application()
     definition_id = "00000000-0000-4000-8000-000000000001"
     metadata = {
@@ -698,9 +710,11 @@ def test_definition_client_accepts_complete_success_payload_with_transport_error
     etag = '"workflow-definition-v2-' + "a" * 64 + '"'
     revision = {"definition_id": definition_id, "revision": 3, "etag": etag}
     metadata_reply = FakeReply(
-        json.dumps(metadata, ensure_ascii=False).encode("utf-8"), status=200, error=1
+        json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
+        status=200,
+        error=transport_error,
     )
-    revision_reply = FakeReply(json.dumps(revision).encode(), status=200, error=1)
+    revision_reply = FakeReply(json.dumps(revision).encode(), status=200, error=transport_error)
     manager = FakeManager([metadata_reply, revision_reply])
     client = ApiClient("http://127.0.0.1:18001", manager=manager)
     successes: list[tuple[str, int, object]] = []
@@ -775,7 +789,7 @@ def test_definition_client_keeps_incomplete_success_response_unknown() -> None:
     reply.finished.emit()
 
     assert successes == []
-    assert failures == [("metadata-partial-response", 200, "invalid_json")]
+    assert failures == [("metadata-partial-response", 200, "network_error")]
 
 
 def test_api_client_gets_and_updates_allowed_roots_with_control_bearer() -> None:

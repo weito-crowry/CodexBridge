@@ -1136,9 +1136,15 @@ class ApiClient(QObject):
             try:
                 payload = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, ValueError, TypeError) as exc:
+                if network_error is not None:
+                    error_kind = network_error
+                    raise ApiClientError(network_error) from exc
                 error_kind = "invalid_json"
                 raise ApiClientError("invalid_json") from exc
             if not isinstance(payload, dict):
+                if network_error is not None:
+                    error_kind = network_error
+                    raise ApiClientError(network_error)
                 error_kind = "invalid_json"
                 raise ApiClientError("invalid_json")
         except ApiClientError as exc:
