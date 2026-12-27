@@ -18,7 +18,9 @@ class TaskTreeClassificationError(ValueError):
     """A task tree cannot be classified or mixes external call families."""
 
 
-_D6_RUNTIME_CALL_TARGETS = frozenset({"codexbridge-workflow", "codexbridge-git"})
+_D6_RUNTIME_CALL_TARGETS = frozenset(
+    {"codexbridge-workflow", "codexbridge-git", "codexbridge-command"}
+)
 
 
 @dataclass(frozen=True, slots=True)

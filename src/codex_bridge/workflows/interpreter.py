@@ -20,6 +20,15 @@ from jsonschema import Draft202012Validator
 
 from .agent_contracts import AgentContractError, codex_agent_i4b_registry, validate_agent_wire
 from .agent_prompt import collect_agent_operation_expressions
+from .command_node import (
+    DEFAULT_COMMAND_OUTPUT_LIMIT_BYTES,
+    DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    MAX_COMMAND_ARGV_BYTES,
+    MAX_COMMAND_ARGV_COUNT,
+    MAX_COMMAND_CWD_BYTES,
+    MAX_COMMAND_OUTPUT_LIMIT_BYTES,
+    MAX_COMMAND_TIMEOUT_SECONDS,
+)
 from .contracts import MAX_INPUT_BYTES, CompiledContract, canonical_json, parse_strict_json
 from .job_adapter import JobRequestError, validate_mock_job_request
 from .strict_variable_logic import (
@@ -1209,6 +1218,16 @@ def _validate_action(
                 strict_contract,
             )
             return
+        if target == "codexbridge-command":
+            if not _allow_d6_calls:
+                raise OwsError("unsupported call target 'codexbridge-command'")
+            _validate_d6_command_call(
+                action.get("with"),
+                task_path,
+                jq_variables.union({"context", "input"}),
+                strict_contract,
+            )
+            return
         if target == "codexbridge-variable":
             if strict_contract is None:
                 raise OwsError("unsupported call target 'codexbridge-variable'")
@@ -1825,6 +1844,7 @@ def _validate_d6_git_call(
         return
     if operation not in {"commit_staged", "stage_paths"}:
         raise OwsError("codexbridge-git operation is unsupported")
+
     if operation == "commit_staged":
         required = {
             "operation",
@@ -1928,6 +1948,60 @@ def _validate_d6_git_call(
                 raise OwsError("codexbridge-git message must be valid UTF-8") from None
             if len(message_bytes) > MAX_INPUT_BYTES:
                 raise OwsError("codexbridge-git message exceeds the Workflow input limit")
+
+
+def _validate_d6_command_call(
+    wire: object,
+    task_path: str,
+    jq_variables: frozenset[str],
+    strict_contract: CompiledContract | None,
+) -> None:
+    if type(strict_contract) is not CompiledContract:
+        raise OwsError("codexbridge-command requires a strict workflow contract")
+    if type(wire) is not dict or wire.get("operation") != "execute":
+        raise OwsError("codexbridge-command with must specify operation: execute")
+    allowed = {"operation", "argv", "cwd", "timeout_seconds", "output_limit_bytes"}
+    if not {"operation", "argv"} <= set(wire) or not set(wire) <= allowed:
+        raise OwsError("codexbridge-command arguments are invalid")
+    argv = wire["argv"]
+    if type(argv) is not list or not 1 <= len(argv) <= MAX_COMMAND_ARGV_COUNT:
+        raise OwsError("codexbridge-command argv must be a nonempty bounded array")
+    total_bytes = 0
+    for index, argument in enumerate(argv):
+        path = f"{task_path}.with.argv[{index}]"
+        if type(argument) is not str or (index == 0 and not argument):
+            raise OwsError("codexbridge-command argv entries must be nonempty strings")
+        try:
+            total_bytes += len(argument.encode("utf-8", errors="strict"))
+        except UnicodeEncodeError:
+            raise OwsError("codexbridge-command argv must be valid UTF-8") from None
+        if "\x00" in argument:
+            raise OwsError("codexbridge-command argv must not contain NUL")
+        _compile_git_argument_expression(argument, path, jq_variables, strict_contract)
+    if total_bytes > MAX_COMMAND_ARGV_BYTES:
+        raise OwsError("codexbridge-command argv exceeds the byte limit")
+    cwd = wire.get("cwd")
+    if cwd is not None:
+        if type(cwd) is not str or not cwd:
+            raise OwsError("codexbridge-command cwd must be a literal or jq expression")
+        try:
+            cwd_bytes = len(cwd.encode("utf-8", errors="strict"))
+        except UnicodeEncodeError:
+            raise OwsError("codexbridge-command cwd must be valid UTF-8") from None
+        if cwd_bytes > MAX_COMMAND_CWD_BYTES or "\x00" in cwd:
+            raise OwsError("codexbridge-command cwd is invalid or too long")
+        _compile_git_argument_expression(
+            cwd,
+            f"{task_path}.with.cwd",
+            jq_variables,
+            strict_contract,
+        )
+    timeout = wire.get("timeout_seconds", DEFAULT_COMMAND_TIMEOUT_SECONDS)
+    if type(timeout) is not int or not 1 <= timeout <= MAX_COMMAND_TIMEOUT_SECONDS:
+        raise OwsError("codexbridge-command timeout_seconds is outside its supported range")
+    output_limit = wire.get("output_limit_bytes", DEFAULT_COMMAND_OUTPUT_LIMIT_BYTES)
+    if type(output_limit) is not int or not 1 <= output_limit <= MAX_COMMAND_OUTPUT_LIMIT_BYTES:
+        raise OwsError("codexbridge-command output_limit_bytes is outside its supported range")
 
 
 def _reject_jump_cycles(
@@ -4561,6 +4635,33 @@ class Interpreter:
             )
             if type(evaluated_arguments) is not dict:
                 raise OwsError("codexbridge-git arguments must be an object")
+            return self._d6_git_action_handler(
+                identity,
+                task_name,
+                task_spec,
+                evaluated_arguments,
+                node_id,
+                iteration_vector,
+            )
+        if operation == "call" and task_spec.get("call") == "codexbridge-command":
+            if self._d6_git_action_handler is None:
+                raise OwsError("codexbridge-command requires a verified D6 runtime")
+            evaluated = self._rewrite_d5_value(
+                node_id,
+                "operation",
+                task_spec["with"],
+                variables,
+            )
+            evaluated_arguments = _evaluate_set_value(
+                evaluated,
+                input_data,
+                variables,
+                strict_contract=(
+                    None if self._structured_loop_plan is not None else self._strict_contract
+                ),
+            )
+            if type(evaluated_arguments) is not dict:
+                raise OwsError("codexbridge-command arguments must be an object")
             return self._d6_git_action_handler(
                 identity,
                 task_name,

@@ -5829,20 +5829,21 @@ class WorkflowDefinitionGraphWidget(QWidget):
                 "codexbridge-agent",
                 "codexbridge-variable",
                 "codexbridge-git",
+                "codexbridge-command",
                 "codex-job",
             ]
+            call_target_labels = [tr(target) for target in call_targets]
             call_target, accepted = QInputDialog.getItem(
                 self,
                 tr("Call target"),
                 tr("Select an existing call target"),
-                call_targets,
+                call_target_labels,
                 0,
                 False,
             )
             if not accepted:
                 return
-            selected_call_target = call_target
-            call_target = selected_call_target
+            call_target = call_targets[call_target_labels.index(call_target)]
             if call_target != "mock-job":
                 arguments, accepted = QInputDialog.getMultiLineText(
                     self,

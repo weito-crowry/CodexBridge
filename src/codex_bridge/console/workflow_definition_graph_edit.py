@@ -52,6 +52,16 @@ def default_call_arguments_yaml(call_target: str) -> str:
             "# create_branch(branch_ref, base_oid), switch_branch(branch_ref, expected_head).\n"
             "operation: observe\nbase_commit: null\n"
         ),
+        "codexbridge-command": (
+            "# argv\u306f\u5f15\u6570\u914d\u5217\u3067\u6307\u5b9a\u3057\u3001"
+            "\u30b7\u30a7\u30eb\u6587\u5b57\u5217\u306b\u306f\u3057\u307e\u305b\u3093\u3002\n"
+            "# cwd\u7701\u7565\u6642\u306f\u56fa\u5b9aworkspace\u3092\u4f7f\u3044\u3001"
+            "\u660e\u793acwd\u3082\u8a31\u53ef\u6e08\u307froot\u5185\u306b\u9650\u5b9a\u3057\u307e\u3059\u3002\n"
+            "# env\u4e0a\u66f8\u304d\u306f\u672a\u5bfe\u5fdc\u3067\u3059\u3002stdout/stderr\u306f"
+            "\u5404stream\u3054\u3068\u306b\u4e0a\u9650\u3092\u9069\u7528\u3057\u307e\u3059\u3002\n"
+            'operation: execute\nargv: ["powershell", "-NoProfile", "-Command", "Get-Location"]\n'
+            "timeout_seconds: 60\noutput_limit_bytes: 4096\n"
+        ),
     }
     return templates.get(call_target, "{}\n")
 

@@ -88,6 +88,30 @@ _GIT_BRANCH_KEYS = frozenset(
         "result_sha256",
     }
 )
+_COMMAND_KEYS = frozenset(
+    {
+        "version",
+        "phase",
+        "execution_identity_json",
+        "source_sha256",
+        "contract_sha256",
+        "binding_digest",
+        "graph_sha256",
+        "node_pointer",
+        "iteration_vector",
+        "task_name",
+        "task_identity",
+        "task_spec_sha256",
+        "arguments",
+        "arguments_sha256",
+        "workspace_sha256",
+        "allowed_roots_sha256",
+        "operation_identity_digest",
+        "prepared_digest",
+        "result_json",
+        "result_sha256",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -343,6 +367,8 @@ def _checkpoint_kind(function_name: object) -> CheckpointOperationKind | None:
         return "git_branch_create"
     if function_name.startswith("d6-git-switch-branch-"):
         return "git_branch_switch"
+    if function_name.startswith("d6-command-"):
+        return "command_execute"
     return None
 
 
@@ -364,6 +390,8 @@ def _decode_checkpoint(
         raise ValueError("invalid D6 Git checkpoint envelope")
     if kind == "git_observe":
         return _decode_git_observe(row, scope, envelope)
+    if kind == "command_execute":
+        return _decode_command(row, scope, envelope)
     return _decode_git_branch(row, scope, kind, envelope)
 
 
@@ -465,6 +493,98 @@ def _decode_git_branch(
         pointer,
         vector,
         kind,
+        "call",
+        operation_ok,
+        phase=phase,
+    )
+
+
+def _decode_command(
+    row: _OperationRow,
+    scope: _CheckpointScope,
+    envelope: dict[str, Any],
+) -> D6CheckpointOperationEvidenceV1:
+    if envelope.get("version") != 1 or set(envelope) != _COMMAND_KEYS:
+        raise _UnsupportedCheckpoint()
+    phase = envelope.get("phase")
+    if phase not in {"prepare", "apply"}:
+        raise ValueError("invalid D6 command phase")
+    pointer, vector, _task_name, node_operation, task_spec = _verify_pinned_task(
+        scope,
+        envelope,
+        operation_override="call",
+    )
+    arguments = envelope.get("arguments")
+    if (
+        node_operation != "call"
+        or task_spec.get("call") != "codexbridge-command"
+        or type(arguments) is not dict
+        or task_spec.get("with", {}).get("operation") != "execute"
+    ):
+        raise ValueError("pinned task is not a command action")
+    from .command_node import valid_command_arguments
+    from .d6_command_runtime import (
+        _logical_identity,
+        _operation_identity_digest,
+        _step_name,
+        _verify_result,
+    )
+
+    logical = _logical_identity(scope.execution_identity, pointer, vector)
+    if row.function_name != _step_name(phase, logical):
+        raise ValueError("D6 command checkpoint name mismatch")
+    _verify_identity_json(envelope.get("execution_identity_json"), scope)
+    if (
+        not valid_command_arguments(arguments)
+        or canonical_json(arguments) != canonical_json(envelope.get("arguments"))
+        or envelope.get("arguments_sha256") != sha256_json(arguments)
+    ):
+        raise ValueError("D6 command arguments binding mismatch")
+    operation_digest = _operation_identity_digest(logical)
+    if (
+        envelope.get("source_sha256") != scope.revision.source_sha256
+        or envelope.get("contract_sha256") != scope.revision.contract_sha256
+        or envelope.get("binding_digest") != scope.revision.binding_digest
+        or envelope.get("graph_sha256") != scope.execution_identity.get("graph_sha256")
+        or envelope.get("task_spec_sha256") != sha256_json(task_spec)
+        or envelope.get("workspace_sha256") != sha256_json(scope.workspace_root)
+        or not _is_sha256(envelope.get("allowed_roots_sha256"))
+        or envelope.get("operation_identity_digest") != operation_digest
+        or type(envelope.get("task_identity")) is not str
+        or not envelope["task_identity"]
+        or len(envelope["task_identity"]) > 4096
+    ):
+        raise ValueError("D6 command checkpoint binding mismatch")
+    result_json = envelope.get("result_json")
+    if type(result_json) is not str or len(result_json.encode("utf-8")) > MAX_OUTPUT_BYTES:
+        raise ValueError("invalid D6 command result")
+    result = parse_strict_json(result_json)
+    if canonical_json(result) != result_json or sha256_json(result) != envelope.get(
+        "result_sha256"
+    ):
+        raise ValueError("D6 command result digest mismatch")
+    verified_result = _verify_result(result, phase=phase)
+    if phase == "prepare":
+        expected_prepared_digest = (
+            verified_result.get("prepared_digest")
+            if verified_result.get("status") == "prepared"
+            else None
+        )
+    else:
+        expected_prepared_digest = envelope.get("prepared_digest")
+        if not _is_sha256(expected_prepared_digest):
+            raise ValueError("D6 command prepared digest is invalid")
+    if envelope.get("prepared_digest") != expected_prepared_digest:
+        raise ValueError("D6 command prepared digest mismatch")
+    operation_ok = verified_result.get("ok")
+    if type(operation_ok) is not bool:
+        raise ValueError("invalid D6 command operation result")
+    return _evidence(
+        row,
+        scope,
+        pointer,
+        vector,
+        "command_execute",
         "call",
         operation_ok,
         phase=phase,

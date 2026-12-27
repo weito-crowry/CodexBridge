@@ -579,6 +579,7 @@ def _checkpoint_json(item: Any) -> dict[str, Any]:
                 "git_branch_inspect",
                 "git_branch_create",
                 "git_branch_switch",
+                "command_execute",
             },
         ),
         "phase": _safe_value(item.phase, {"action", "observe", "prepare", "apply"}),

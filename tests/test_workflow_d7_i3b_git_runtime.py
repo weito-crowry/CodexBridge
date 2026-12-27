@@ -416,6 +416,71 @@ async def test_git_only_definition_is_rejected_by_standalone_saved_start(tmp_pat
         )
 
 
+@pytest.mark.asyncio
+async def test_command_only_definition_uses_standalone_d6_saved_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    class NoStartManager:
+        def __init__(self) -> None:
+            self.state_root = tmp_path / "state"
+            self.allowed_roots = (str(tmp_path),)
+            self.enable_isolated_strict_runtime = True
+            self.enable_strict_child_workflows = True
+
+        def set_lifecycle_handler(self, _handler) -> None:
+            return None
+
+    store = StrictWorkflowDefinitionStore(tmp_path / "state")
+    store.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(tmp_path / "state", store=store)
+    source = yaml.safe_dump(
+        _definition(
+            "standalone-command",
+            [
+                {
+                    "run-command": {
+                        "call": "codexbridge-command",
+                        "with": {"operation": "execute", "argv": ["python", "-V"]},
+                    }
+                }
+            ],
+        ),
+        sort_keys=False,
+    )
+    saved = repository.create_d6(
+        mutation_request_id="command-only-start-create",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+        contract=_contract(),
+    )
+    service = WorkflowService(
+        NoStartManager(),
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    admitted: list[str] = []
+
+    async def admit(_prepared, *, client_request_id):
+        admitted.append(client_request_id)
+        return "admitted"
+
+    monkeypatch.setattr(service, "_admit_d6_saved_run", admit)
+    result = await service.start_saved_workflow(
+        repository=repository,
+        definition_id=saved.definition_id,
+        revision=1,
+        client_request_id="command-only-start-request-01",
+        input_data={},
+        workspace_root=str(workspace),
+    )
+    assert result == "admitted"
+    assert admitted == ["command-only-start-request-01"]
+
+
 def test_git_checkpoint_identity_and_failure_dto_are_strictly_verified() -> None:
     digests = {name: str(index) * 64 for index, name in enumerate("abcd", 1)}
     identity = {

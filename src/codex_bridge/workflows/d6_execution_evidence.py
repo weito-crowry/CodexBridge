@@ -27,6 +27,7 @@ CheckpointOperationKind = Literal[
     "git_branch_inspect",
     "git_branch_create",
     "git_branch_switch",
+    "command_execute",
 ]
 CheckpointPhase = Literal["action", "observe", "prepare", "apply"]
 NodeObservationCoverage = Literal["partial", "unavailable"]

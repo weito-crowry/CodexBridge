@@ -610,7 +610,10 @@ class WorkflowService:
                     raise
                 candidate_definition = getattr(d6_candidate, "definition", None)
                 if definition_has_d6_runtime_call(candidate_definition):
-                    if not definition_has_call_target(candidate_definition, "codexbridge-workflow"):
+                    if not (
+                        definition_has_call_target(candidate_definition, "codexbridge-workflow")
+                        or definition_has_call_target(candidate_definition, "codexbridge-command")
+                    ):
                         raise WorkflowServiceUnavailable(
                             "standalone D6 definition cannot start without a pinned child edge"
                         )

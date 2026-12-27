@@ -147,6 +147,8 @@
   "git_branch_switch": "Git branch switch",
   "git_fetch": "Git fetch",
   "git_observe": "Git observe",
+  "command_execute": "コマンド実行",
+  "codexbridge-command": "\u30b3\u30de\u30f3\u30c9\u5b9f\u884c",
   "input": "入力",
   "iteration_completed": "反復完了",
   "iteration_controlled": "反復制御終了",
