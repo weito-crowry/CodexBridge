@@ -1548,6 +1548,36 @@ def test_add_node_is_one_undoable_source_preserving_edit() -> None:
     dialog.force_close()
 
 
+def test_add_command_call_node_uses_bounded_argv_template() -> None:
+    import yaml
+
+    from codex_bridge.console.workflow_definition_graph_edit import default_call_arguments_yaml
+
+    _app()
+    source = (
+        "document: {dsl: 1.0.3, namespace: codexbridge, name: graph, version: 1.0.0}\n"
+        "evaluate: {language: jq, mode: strict}\n"
+        "do:\n  - first: {set: {value: before}}\n"
+    )
+    dialog = _load_editable_graph(source)
+    widget = dialog.graph_widget
+    template = default_call_arguments_yaml("codexbridge-command")
+    assert widget.add_task_with_template(
+        "run-command",
+        "call",
+        call_target="codexbridge-command",
+        call_arguments_yaml=template,
+    )
+    edited = yaml.safe_load(dialog.yaml_editor.toPlainText())
+    command_spec = edited["do"][1]["run-command"]
+    assert command_spec["call"] == "codexbridge-command"
+    assert command_spec["with"]["operation"] == "execute"
+    assert command_spec["with"]["argv"][0] == "powershell"
+    assert command_spec["with"]["timeout_seconds"] == 60
+    assert command_spec["with"]["output_limit_bytes"] == 4096
+    dialog.force_close()
+
+
 def test_graph_property_initialization_is_silent_but_user_edit_emits_draft_changed() -> None:
     _app()
     source = (

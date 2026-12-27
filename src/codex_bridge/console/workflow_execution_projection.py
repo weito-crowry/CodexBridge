@@ -74,6 +74,7 @@ _CHECKPOINT_KINDS = frozenset(
         "git_branch_inspect",
         "git_branch_create",
         "git_branch_switch",
+        "command_execute",
     }
 )
 _CHECKPOINT_PHASES = frozenset({"action", "observe", "prepare", "apply"})
@@ -1254,6 +1255,7 @@ def _checkpoint_operations(
                 kind in {"git_fetch", "git_branch_create", "git_branch_switch"}
                 and phase not in {"prepare", "apply"}
             )
+            or (kind == "command_execute" and phase not in {"prepare", "apply"})
         ):
             return None
         scope = scopes.get(identity.execution_id)
