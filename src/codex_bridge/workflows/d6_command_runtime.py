@@ -65,6 +65,7 @@ _APPLY_ERRORS = frozenset(
         "execution_response_lost",
         "output_read_failed",
         "process_exit_unavailable",
+        "process_tree_cleanup_failed",
     }
 )
 

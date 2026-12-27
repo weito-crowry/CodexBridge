@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import ctypes
 import io
 import json
 import os
 import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -242,9 +245,11 @@ def test_command_interruption_has_distinct_status(monkeypatch: pytest.MonkeyPatc
             self.stdout = io.BytesIO(b"partial output")
             self.stderr = io.BytesIO(b"")
             self.returncode: int | None = None
+            self.interrupted = False
 
         def wait(self, timeout: float | None = None) -> int:
-            if timeout is not None:
+            if timeout == 10 and not self.interrupted:
+                self.interrupted = True
                 raise KeyboardInterrupt
             self.returncode = -9
             return self.returncode
@@ -252,11 +257,24 @@ def test_command_interruption_has_distinct_status(monkeypatch: pytest.MonkeyPatc
         def kill(self) -> None:
             return None
 
+    class FakeJob:
+        assigned = True
+
+        def assign_and_resume(self, _process: object) -> None:
+            return None
+
+        def terminate_and_wait(self) -> bool:
+            return True
+
+        def close(self) -> None:
+            return None
+
     monkeypatch.setattr(
         command_node.subprocess,
         "Popen",
         lambda *args, **kwargs: InterruptedProcess(),
     )
+    monkeypatch.setattr(command_node, "_WindowsProcessJob", FakeJob)
     result = run_local_command(
         [sys.executable, "-c", "pass"],
         cwd=".",
@@ -266,6 +284,110 @@ def test_command_interruption_has_distinct_status(monkeypatch: pytest.MonkeyPatc
     assert result["status"] == "interrupted"
     assert result["error"] == "interrupted"
     assert result["exit_code"] is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object process-tree test")
+def test_command_timeout_terminates_spawned_grandchild(tmp_path: Path) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    parent_script = (
+        "import subprocess,sys,time; from pathlib import Path; "
+        "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
+        "Path(sys.argv[1]).write_text(str(child.pid),encoding='ascii'); time.sleep(60)"
+    )
+    result = run_local_command(
+        [sys.executable, "-c", parent_script, os.fspath(pid_file)],
+        cwd=os.fspath(tmp_path),
+        timeout_seconds=1,
+        output_limit_bytes=4096,
+    )
+    assert result["status"] == "timeout"
+    assert pid_file.is_file()
+    _assert_process_is_stopped(int(pid_file.read_text(encoding="ascii")))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object process-tree test")
+def test_command_interruption_terminates_spawned_grandchild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    parent_script = (
+        "import subprocess,sys,time; from pathlib import Path; "
+        "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
+        "Path(sys.argv[1]).write_text(str(child.pid),encoding='ascii'); time.sleep(60)"
+    )
+    original_wait = subprocess.Popen.wait
+    interrupted = False
+
+    def interrupt_after_grandchild(process, timeout=None):
+        nonlocal interrupted
+        if not interrupted:
+            deadline = time.monotonic() + 5
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if pid_file.exists():
+                interrupted = True
+                raise KeyboardInterrupt
+        return original_wait(process, timeout=timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", interrupt_after_grandchild)
+    result = run_local_command(
+        [sys.executable, "-c", parent_script, os.fspath(pid_file)],
+        cwd=os.fspath(tmp_path),
+        timeout_seconds=10,
+        output_limit_bytes=4096,
+    )
+    assert result["status"] == "interrupted"
+    assert pid_file.is_file()
+    _assert_process_is_stopped(int(pid_file.read_text(encoding="ascii")))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object process-tree test")
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_command_completion_terminates_spawned_grandchild(tmp_path: Path, exit_code: int) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    parent_script = (
+        "import subprocess,sys; from pathlib import Path; "
+        "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
+        "Path(sys.argv[1]).write_text(str(child.pid),encoding='ascii'); "
+        "sys.exit(int(sys.argv[2]))"
+    )
+    result = run_local_command(
+        [sys.executable, "-c", parent_script, os.fspath(pid_file), str(exit_code)],
+        cwd=os.fspath(tmp_path),
+        timeout_seconds=10,
+        output_limit_bytes=4096,
+    )
+    assert result["status"] == "completed"
+    assert result["exit_code"] == exit_code
+    assert result["ok"] is (exit_code == 0)
+    assert pid_file.is_file()
+    _assert_process_is_stopped(int(pid_file.read_text(encoding="ascii")))
+
+
+def _assert_process_is_stopped(process_id: int) -> None:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    kernel32.TerminateProcess.restype = ctypes.c_int
+    process_handle = kernel32.OpenProcess(0x00100000 | 0x1000 | 0x0001, 0, process_id)
+    if process_handle:
+        try:
+            state = kernel32.WaitForSingleObject(process_handle, 0)
+            try:
+                assert state == 0
+            finally:
+                if state != 0:
+                    kernel32.TerminateProcess(process_handle, 1)
+                    kernel32.WaitForSingleObject(process_handle, 5000)
+        finally:
+            kernel32.CloseHandle(process_handle)
+    else:
+        assert ctypes.get_last_error() == 87
 
 
 def test_command_explicit_powershell_runs_as_argv_on_windows() -> None:
