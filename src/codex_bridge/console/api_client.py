@@ -1121,23 +1121,30 @@ class ApiClient(QObject):
         try:
             network_error = self._workflow_network_error(active_reply)
             status_error = status not in success_statuses and status != 0
-            if status_error:
-                error_kind = "http_error"
-            if (
-                network_error is not None and not (preserve_http_status and status_error)
-            ) or status == 0:
+            if status == 0:
                 if error_kind is None:
                     error_kind = "timeout" if network_error == "timeout" else "network_error"
                 raise ApiClientError(network_error or "network_error")
-            if status not in success_statuses:
+            if status_error:
+                if network_error is not None and not preserve_http_status:
+                    error_kind = "timeout" if network_error == "timeout" else "network_error"
+                    raise ApiClientError(network_error)
                 error_kind = "http_error"
                 raise ApiClientError(self._workflow_error_code(body))
+            # A complete, valid 2xx response confirms the operation even if Qt
+            # also reports a transport error after receiving the response.
             try:
                 payload = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, ValueError, TypeError) as exc:
+                if network_error is not None:
+                    error_kind = network_error
+                    raise ApiClientError(network_error) from exc
                 error_kind = "invalid_json"
                 raise ApiClientError("invalid_json") from exc
             if not isinstance(payload, dict):
+                if network_error is not None:
+                    error_kind = network_error
+                    raise ApiClientError(network_error)
                 error_kind = "invalid_json"
                 raise ApiClientError("invalid_json")
         except ApiClientError as exc:

@@ -5215,7 +5215,7 @@ def test_v2_project_selection_metadata_revision_and_named_workspace_execution(
 
     editor.v2_presentation.definition_details_toggle_button.click()
     assert editor.metadata_title_edit.text() == "Beta workflow title"
-    editor.metadata_title_edit.setText("Updated Beta title")
+    editor.metadata_title_edit.setText("日本語の保存タイトル")
     editor.metadata_save_button.click()
     metadata_call = client.workflow_definition_calls[-1]
     assert metadata_call[0] == "metadata_update"
@@ -5223,7 +5223,7 @@ def test_v2_project_selection_metadata_revision_and_named_workspace_execution(
     assert saved_definition_id == definition_id
     assert metadata_payload == {
         "project_id": "project-b",
-        "title": "Updated Beta title",
+        "title": "日本語の保存タイトル",
         "expected_version": 2,
     }
     client.workflow_succeeded.emit(
@@ -5232,20 +5232,20 @@ def test_v2_project_selection_metadata_revision_and_named_workspace_execution(
         {
             "definition_id": definition_id,
             "project_id": "project-b",
-            "title": "Updated Beta title",
+            "title": "日本語の保存タイトル",
             "version": 3,
             "updated_at": "2026-12-19T00:00:00+00:00",
         },
     )
-    assert editor.metadata_title_edit.text() == "Updated Beta title"
-    assert navigation.definitions_list.item(0).text() == "Updated Beta title"
+    assert editor.metadata_title_edit.text() == "日本語の保存タイトル"
+    assert navigation.definitions_list.item(0).text() == "日本語の保存タイトル"
 
     editor.run_saved_revision_button.click()
     saved_run = window._workflow_feature.definition_adapter.controller._saved_run_session
     assert saved_run is not None
     dialog = saved_run.dialog
     assert saved_run.definition.project_id == "project-b"
-    assert saved_run.definition.title == "Updated Beta title"
+    assert saved_run.definition.title == "日本語の保存タイトル"
     assert dialog.project_workspace_selector.count() == 3
     assert dialog.project_workspace_selector.itemText(2) == f"Results — {tmp_path / 'results'}"
     dialog.project_workspace_selector.setCurrentIndex(2)

@@ -514,11 +514,16 @@ def test_workflow_client_does_not_automatically_retry_timed_out_post() -> None:
         (QNetworkReply.NetworkError.ConnectionRefusedError.value, "network_error"),
     ],
 )
+@pytest.mark.parametrize(
+    "body",
+    [b"", b"not-json", b'{"workflow_id":'],
+    ids=["empty", "invalid", "truncated"],
+)
 def test_workflow_client_classifies_timeout_and_connection_errors(
-    error: int, expected: str
+    error: int, expected: str, body: bytes
 ) -> None:
     _app()
-    reply = FakeReply(error=error)
+    reply = FakeReply(body=body, status=200, error=error)
     client = ApiClient("http://127.0.0.1:8001", manager=FakeManager([reply]))
     failures: list[tuple[str, int, str]] = []
     client.workflow_failed.connect(lambda *args: failures.append(args))

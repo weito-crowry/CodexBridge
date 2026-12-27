@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
+from PySide6.QtNetwork import QNetworkReply
 from PySide6.QtWidgets import QApplication
 
 from codex_bridge.console.api_client import ApiClient, ApiClientError, parse_json_reply
@@ -58,6 +60,7 @@ class FakeManager:
         self.requests: list[Any] = []
         self.post_bodies: list[bytes] = []
         self.put_bodies: list[bytes] = []
+        self.custom_requests: list[tuple[bytes, bytes]] = []
 
     def get(self, request: Any) -> FakeReply:
         self.requests.append(request)
@@ -71,6 +74,11 @@ class FakeManager:
     def put(self, request: Any, body: bytes) -> FakeReply:
         self.requests.append(request)
         self.put_bodies.append(body)
+        return self.replies.pop(0)
+
+    def sendCustomRequest(self, request: Any, verb: bytes, body: bytes) -> FakeReply:
+        self.requests.append(request)
+        self.custom_requests.append((verb, body))
         return self.replies.pop(0)
 
 
@@ -677,6 +685,111 @@ def test_api_client_rejects_internal_bottom_to_top_flow_direction_write() -> Non
     )
     assert manager.requests == []
     assert failures == [("flow-invalid", 0, "invalid_request")]
+
+
+@pytest.mark.parametrize(
+    "transport_error",
+    [
+        QNetworkReply.NetworkError.TimeoutError.value,
+        QNetworkReply.NetworkError.ConnectionRefusedError.value,
+    ],
+    ids=["timeout", "connection-refused"],
+)
+def test_definition_client_accepts_complete_success_payload_with_transport_error(
+    transport_error: int,
+) -> None:
+    _application()
+    definition_id = "00000000-0000-4000-8000-000000000001"
+    metadata = {
+        "definition_id": definition_id,
+        "project_id": "codexbridge",
+        "title": "日本語のWorkflowタイトル",
+        "version": 3,
+        "updated_at": "2026-12-28T00:00:00Z",
+    }
+    etag = '"workflow-definition-v2-' + "a" * 64 + '"'
+    revision = {"definition_id": definition_id, "revision": 3, "etag": etag}
+    metadata_reply = FakeReply(
+        json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
+        status=200,
+        error=transport_error,
+    )
+    revision_reply = FakeReply(json.dumps(revision).encode(), status=200, error=transport_error)
+    manager = FakeManager([metadata_reply, revision_reply])
+    client = ApiClient("http://127.0.0.1:18001", manager=manager)
+    successes: list[tuple[str, int, object]] = []
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_succeeded.connect(
+        lambda key, status, payload: successes.append((key, status, payload))
+    )
+    client.workflow_failed.connect(lambda *failure: failures.append(failure))
+    token = "A" * 32
+
+    assert client.update_control_workflow_definition_metadata(
+        definition_id,
+        token,
+        {
+            "project_id": "codexbridge",
+            "title": "日本語のWorkflowタイトル",
+            "expected_version": 2,
+        },
+        key="metadata-save",
+    )
+    assert client.update_control_workflow_definition(
+        definition_id,
+        token,
+        {
+            "mutation_request_id": "gui-revision-retry",
+            "source_yaml": "document:\n  name: isolated\n",
+            "max_live_codex_jobs": 1,
+        },
+        etag='"workflow-definition-v2-' + "b" * 64 + '"',
+        key="revision-save",
+    )
+
+    assert manager.custom_requests[0][0] == b"PATCH"
+    assert json.loads(manager.custom_requests[0][1].decode("utf-8")) == {
+        "project_id": "codexbridge",
+        "title": "日本語のWorkflowタイトル",
+        "expected_version": 2,
+    }
+    assert json.loads(manager.put_bodies[0]) == {
+        "mutation_request_id": "gui-revision-retry",
+        "source_yaml": "document:\n  name: isolated\n",
+        "max_live_codex_jobs": 1,
+    }
+    metadata_reply.finished.emit()
+    revision_reply.finished.emit()
+
+    assert successes == [
+        ("metadata-save", 200, metadata),
+        ("revision-save", 200, revision),
+    ]
+    assert failures == []
+
+
+def test_definition_client_keeps_incomplete_success_response_unknown() -> None:
+    _application()
+    reply = FakeReply(b'{"definition_id":', status=200, error=1)
+    manager = FakeManager([reply])
+    client = ApiClient("http://127.0.0.1:18001", manager=manager)
+    successes: list[tuple[str, object]] = []
+    failures: list[tuple[str, int, str]] = []
+    client.workflow_succeeded.connect(
+        lambda key, _status, payload: successes.append((key, payload))
+    )
+    client.workflow_failed.connect(lambda *failure: failures.append(failure))
+
+    assert client.update_control_workflow_definition_metadata(
+        "00000000-0000-4000-8000-000000000001",
+        "A" * 32,
+        {"project_id": "codexbridge", "title": "Title", "expected_version": 2},
+        key="metadata-partial-response",
+    )
+    reply.finished.emit()
+
+    assert successes == []
+    assert failures == [("metadata-partial-response", 200, "network_error")]
 
 
 def test_api_client_gets_and_updates_allowed_roots_with_control_bearer() -> None:

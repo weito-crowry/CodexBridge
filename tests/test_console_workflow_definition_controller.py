@@ -2279,6 +2279,52 @@ def test_definitions_controller_create_unknown_retries_same_frozen_body_then_rel
     assert len([call for call in client.calls if call[0] == "create"]) == 2
 
 
+def test_definitions_controller_update_unknown_retries_same_mutation_then_reloads(
+    managed_controller: Any,
+) -> None:
+    _window, client, controller = managed_controller()
+    definition_id = "00000000-0000-4000-8000-000000000063"
+    _load_one_definition(client, controller, definition_id=definition_id, revision=2)
+    source = "document:\n  name: updated isolated revision\n"
+    controller.dialog.yaml_editor.setPlainText(source)
+    controller.dialog.save_revision_button.click()
+    first = client.calls[-1]
+    assert first[0] == "update"
+    first_payload = first[3][1]
+    first_etag = first[3][2]
+    assert isinstance(first_payload, dict)
+    mutation_id = first_payload["mutation_request_id"]
+
+    client.fail(first, 0, "timeout")
+    assert controller.dialog.retry_button.isVisible()
+    controller.dialog.retry_button.click()
+    retry = client.calls[-1]
+    assert retry[0] == "update"
+    assert retry[3][1] == first_payload
+    assert retry[3][2] == first_etag
+    assert retry[3][1]["mutation_request_id"] == mutation_id
+
+    updated_etag = '"workflow-definition-v2-' + "e" * 64 + '"'
+    client.succeed(
+        retry,
+        200,
+        {"definition_id": definition_id, "revision": 3, "etag": updated_etag},
+    )
+    detail = client.calls[-1]
+    assert detail[0] == "detail"
+    assert detail[3] == (definition_id, 3)
+    saved_detail = _detail(definition_id, 3, source)
+    saved_detail["etag"] = updated_etag
+    client.succeed(detail, 200, saved_detail)
+
+    assert controller.dialog.current_definition_id == definition_id
+    assert controller.dialog.selected_revision == 3
+    assert controller.dialog.latest_revision == 3
+    assert controller.dialog.yaml_editor.toPlainText() == source
+    assert not controller.dialog.mutation_locked
+    assert len([call for call in client.calls if call[0] == "update"]) == 2
+
+
 def test_historical_detail_does_not_replace_latest_list_name(managed_controller: Any) -> None:
     _window, client, controller = managed_controller()
     definition_id = "00000000-0000-4000-8000-000000000007"
