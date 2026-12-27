@@ -73,6 +73,7 @@ class CodexAgentProvider:
             workspace = policy.validate_cwd(workspace_root)
         except (PathPolicyError, OSError):
             raise AgentContractError("unsupported_target") from None
+        self._path_policy = policy
         self._workspace = workspace
         self._context = TargetContext(
             "codex",
@@ -116,6 +117,7 @@ class CodexAgentProvider:
             raise AgentContractError("unsupported_target")
         if type(request) is not AgentRequest or request.target_context != self._context:
             raise AgentContractError("unsupported_target")
+        prepared_request = request
         if request.operation == "invoke":
             if request.session is None or request.session.get("mode") not in {"new", "continue"}:
                 raise AgentContractError("unsupported_operation")
@@ -130,7 +132,11 @@ class CodexAgentProvider:
                 raise AgentContractError("invalid_request") from None
             options = request.options or {}
             if request.session["mode"] == "new":
-                _validate_new_options(options)
+                normalized_options = self._normalize_new_options(options)
+                if normalized_options != options:
+                    payload = request.to_dict()
+                    payload["options"] = normalized_options
+                    prepared_request = AgentRequest.from_dict(payload)
             else:
                 if _validate_codex_id(request.session.get("thread_id")) is None:
                     raise AgentContractError("invalid_request")
@@ -144,7 +150,7 @@ class CodexAgentProvider:
                 raise AgentContractError("invalid_request")
         else:
             raise AgentContractError("unsupported_operation")
-        prepared = PreparedProviderRequest(request, self._context)
+        prepared = PreparedProviderRequest(prepared_request, self._context)
         self._validate_prepared(prepared)
         return prepared
 
@@ -434,6 +440,7 @@ class CodexAgentProvider:
             raise AgentContractError("invalid_request")
         if request.session["mode"] == "new":
             _validate_new_options(options)
+            self._effective_cwd(options)
             body = self._request_body_unchecked(normalized, "cba-" + "0" * 64)
             validator = validate_agent_thread_payload
         else:
@@ -465,7 +472,7 @@ class CodexAgentProvider:
         options = request.options or {}
         body: dict[str, Any] = {
             "client_request_id": client_request_id,
-            "cwd": self._workspace,
+            "cwd": self._effective_cwd(options),
             "prompt": request.prompt,
             "sandbox_mode": options.get("sandbox_mode", "inherit"),
             "confirm_full_access": options.get("confirm_full_access", False),
@@ -474,6 +481,29 @@ class CodexAgentProvider:
             if option in options:
                 body[option] = options[option]
         return body
+
+    def _normalize_new_options(self, options: Mapping[str, Any]) -> dict[str, Any]:
+        _validate_new_options(options)
+        normalized = dict(options)
+        if "cwd" in normalized:
+            normalized["cwd"] = self._effective_cwd(normalized)
+        return normalized
+
+    def _effective_cwd(self, options: Mapping[str, Any]) -> str:
+        cwd = options.get("cwd", self._workspace)
+        if type(cwd) is not str:
+            raise AgentContractError("invalid_request")
+        try:
+            return self._path_policy.validate_cwd(cwd)
+        except PathPolicyError as error:
+            code = (
+                "unauthorized"
+                if error.category == "cwd_outside_allowed_root"
+                else "invalid_request"
+            )
+            raise AgentContractError(code) from None
+        except (OSError, RuntimeError):
+            raise AgentContractError("invalid_request") from None
 
     def _continue_body(
         self,
@@ -607,6 +637,7 @@ def _validate_new_options(options: Mapping[str, Any]) -> None:
         "model",
         "reasoning_effort",
         "title",
+        "cwd",
         "sandbox_mode",
         "confirm_full_access",
     }:
@@ -614,6 +645,8 @@ def _validate_new_options(options: Mapping[str, Any]) -> None:
     for name in ("model", "reasoning_effort", "title"):
         if name in options and (type(options[name]) is not str or not options[name].strip()):
             raise AgentContractError("invalid_request")
+    if "cwd" in options and (type(options["cwd"]) is not str or not options["cwd"].strip()):
+        raise AgentContractError("invalid_request")
     if "reasoning_effort" in options and "model" not in options:
         raise AgentContractError("invalid_request")
     sandbox_mode = options.get("sandbox_mode", "inherit")

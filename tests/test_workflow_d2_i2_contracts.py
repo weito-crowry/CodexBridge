@@ -326,6 +326,20 @@ def test_codex_options_can_be_dynamic_with_capability_type_and_dependency_checks
     assert request.options == {"model": "model-x", "reasoning_effort": "high"}
 
 
+def test_codex_new_cwd_option_evaluates_a_strict_expression() -> None:
+    registry, _fake = _registry(provider="codex", capabilities=codex_agent_capabilities())
+    path = "D:/worktrees/feature"
+    request = evaluate_agent_request(
+        _definition(
+            _invoke(provider="codex", options={"cwd": "${ .worktree_path }"}),
+            registry,
+        ),
+        lambda expression: path if expression == "${ .worktree_path }" else None,
+    )
+
+    assert request.options == {"cwd": path}
+
+
 def test_dynamic_fields_are_evaluated_once_and_not_recursively() -> None:
     wire = _invoke(
         session={"mode": "continue", "thread_id": "${ .thread }"},

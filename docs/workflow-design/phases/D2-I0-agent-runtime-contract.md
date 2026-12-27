@@ -19,9 +19,9 @@ with は閉じたobject。operation省略時はinvoke。共通: provider（登�
 
 必須: session、prompt。任意: bindings（既定{}）、options（既定{}）、response（既定{format:text}）、timeout_seconds（既定null）、wait（既定true）。
 
-session: {mode:new} または {mode:continue, thread_id:STRING_OR_EXPR}。newでthread_idを許可しない。continueでは明示thread IDを必須とする。外部作成threadも既存control APIの認可・inactive条件に従って利用できる。所有権は実際に開始したturnに対して記録する。cwdはD1の検証済みworkspace（newのみ）。continueでは既存threadのworkspaceを既存APIで認可する。許可されないcwdやthreadを利用しない。
+session: {mode:new} または {mode:continue, thread_id:STRING_OR_EXPR}。newでthread_idを許可しない。continueでは明示thread IDを必須とする。外部作成threadも既存control APIの認可・inactive条件に従って利用できる。所有権は実際に開始したturnに対して記録する。newのoptions.cwdはliteral stringまたはstrict式を受け付け、評価後に既存AllowedPathPolicyで実在directory・allowed rootを検証する。省略時はD1検証済みworkspaceを使う。continueはcwdを受け取らず、既存threadのcwdを維持する。
 
-optionsはprovider固有の明示キーのみ。Codex new: model, reasoning_effort, title, sandbox_mode, confirm_full_access。modelとeffortは現行capabilitiesで検証、effort単独は拒否。sandbox_modeはinherit/danger-full-access、後者はconfirm_full_access=trueと現行operator認可が必要。省略時は現行APIの動作。title省略時は呼び出しを照合できる生成titleを利用してよい。continueはこれらをサポートしないため指定時は送信前にFAILED/unsupported_option。attachmentsは初期版の契約外。任意のoptionを透過送信しない。
+optionsはprovider固有の明示キーのみ。Codex new: model, reasoning_effort, title, cwd, sandbox_mode, confirm_full_access。cwdは評価後canonical pathへ正規化し、prepared requestのoptionsとして保存する。省略した既存requestはwire形を維持し、target workspaceが実効cwdとなる。resumeは保存済みprepared requestと実効cwdを照合し、owned handleは同じinvocation rowに紐付ける。modelとeffortは現行capabilitiesで検証、effort単独は拒否。sandbox_modeはinherit/danger-full-access、後者はconfirm_full_access=trueと現行operator認可が必要。省略時は現行APIの動作。title省略時は呼び出しを照合できる生成titleを利用してよい。continueはこれらをサポートしないため指定時は送信前にFAILED/unsupported_option。attachmentsは初期版の契約外。任意のoptionを透過送信しない。
 
 response: {format:text} または {format:json, schema?: JSON_SCHEMA}。formatはliteral。schemaは定義時に検証するliteral object。textにschemaを指定しない。
 

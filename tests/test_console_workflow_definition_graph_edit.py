@@ -1578,6 +1578,29 @@ def test_add_command_call_node_uses_bounded_argv_template() -> None:
     dialog.force_close()
 
 
+def test_graph_property_editor_can_edit_agent_cwd_with_japanese_path() -> None:
+    _app()
+    source = _simple_graph_source(
+        [
+            "agent: {call: codexbridge-agent, with: {provider: codex, "
+            'session: {mode: new}, options: {cwd: "D:/old"}, prompt: "hello"}}'
+        ]
+    )
+    dialog = _load_editable_graph(source)
+
+    _apply_graph_property(
+        dialog,
+        node_pointer="/do/0/agent",
+        property_path=("with", "options", "cwd"),
+        fragment='"D:/作業/別worktree"',
+    )
+
+    model = dialog.graph_widget.model
+    assert model is not None
+    assert "D:/作業/別worktree" in model.source_yaml
+    dialog.force_close()
+
+
 def test_graph_property_initialization_is_silent_but_user_edit_emits_draft_changed() -> None:
     _app()
     source = (

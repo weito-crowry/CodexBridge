@@ -33,6 +33,9 @@ def default_call_arguments_yaml(call_target: str) -> str:
             "provider: codex\n"
             "target: default\n"
             "session: {mode: new}\n"
+            "# options.cwd: new threadの作業フォルダ。省略時はWorkflow workspace。\n"
+            "# 固定絶対パスまたはstrict式を指定できます。continueは既存threadのcwdを使います。\n"
+            '# options: {cwd: "${ .worktree_path }"}\n'
             'prompt: "Replace this with the Agent prompt."\n'
             "response:\n"
             "  format: json\n"

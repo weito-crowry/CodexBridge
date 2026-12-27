@@ -696,6 +696,7 @@ def codex_agent_capabilities(
             OptionCapability("model", ("new",), ("string",)),
             OptionCapability("reasoning_effort", ("new",), ("string",)),
             OptionCapability("title", ("new",), ("string",)),
+            OptionCapability("cwd", ("new",), ("string",)),
             OptionCapability(
                 "sandbox_mode",
                 ("new",),

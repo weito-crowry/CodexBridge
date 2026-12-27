@@ -44,7 +44,7 @@ OWS v1.0.3の公式Schemaを変更しない。D1同様にstrict revisionで明�
           response:
             format: text
 
-model値は例示であり実在モデルを保証しない。providerは登録済みID、targetは設定から解決する論理ID。D2のCodex実装はBridge内の既存local targetのみ、未知targetは明示エラー。任意URL、shell、Python class名によるProviderロードは仕様にしない。optionsを省略した場合はProviderの通常の既定動作を利用し、Bridgeはモデルを強制しない。新規cwdはD1の認可済みworkspaceを基準に解決し、権限は既存path/control policyに従う。
+model値は例示であり実在モデルを保証しない。providerは登録済みID、targetは設定から解決する論理ID。D2のCodex実装はBridge内の既存local targetのみ、未知targetは明示エラー。任意URL、shell、Python class名によるProviderロードは仕様にしない。optionsを省略した場合はProviderの通常の既定動作を利用し、Bridgeはモデルを強制しない。newのoptions.cwdはstatic stringまたはstrict式で指定し、評価後にAllowedPathPolicyで実在directoryと許可rootを検証する。省略時は従来のworkspace。continueでcwdを変更しない。
 
 session.modeはnewまたはcontinueを明示する。continueにはthread_id（literalまたは明示jq式）を必須とし、Workflow外で作られたthreadも既存APIが許可する限り指定できる。別Workflow所有を理由とした一律禁止は追加しない。ただし現行APIのinactive検証、認可、同時操作制御は維持する。同一threadの古いturnの回答を新しいturnの回答に流用しない。continueで非対応のmodel/effortは無視せず、送信前にunsupported optionとして返す。
 

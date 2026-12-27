@@ -22,7 +22,6 @@ from .agent_contracts import (
     AgentError,
     AgentRequest,
     AgentResult,
-    PreparedProviderRequest,
     ProviderProtocol,
     ProviderRegistry,
     TargetContext,
@@ -1140,7 +1139,11 @@ def _prepare_agent_request_payload(
                 strict_contract=evaluation_contract,
             ),
         )
-        provider.prepare(request, context)
+        prepared = provider.prepare(request, context)
+        if prepared.options != request.options:
+            payload = request.to_dict()
+            payload["options"] = prepared.options
+            request = AgentRequest.from_dict(payload)
         return request.to_json(), None
     except (AgentContractError, OwsError) as error:
         if diagnostic_sink is not None:
@@ -1214,7 +1217,7 @@ def _execute_prepared_agent_invocation(
     existing = ledger.get_invocation_for_node(node_id, iteration_vector)
     if (
         existing is not None
-        and PreparedProviderRequest(request, context).to_json() != existing.request_json
+        and provider.prepare(request, context).to_json() != existing.request_json
     ):
         raise StrictWorkflowExecutionError("strict_execution_uncertain")
     result = AgentInvocationExecutor(
