@@ -71,7 +71,7 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 | [ADR 0006: 公開HTTP/MCP契約・ETag v2・エラー互換](decisions/0006-public-api-mcp-etag-error-contract.md) | Proposed（レビュー待ち） | optional contract、legacy/v2 ETag、strict run responseとエラー/status互換の設計案 |
 | [ADR 0007: OWS call adapterによるstrict変数操作](decisions/0007-variable-call-adapter.md) | Proposed（レビュー待ち） | OWS Schemaを変更せずstrict revision内のcodexbridge-variable callを許可する案 |
 | [ADR 0008: run-local execution checkpoint store](decisions/0008-run-local-execution-checkpoint-store.md) | R1-A〜E 実装・限定検証済み。範囲は [R1-E 証跡](phases/R1-E-acceptance-evidence.md) を参照 | PRE/POST の保存、D5/D6 接続、復旧解析、旧 Run の読み取り |
-| [R2 データインスペクターと固定データ](phases/R2-data-inspector-and-debug-profiles.md) | R2-A 内部読み取りモデルを実装。R2-B〜E は後続 | 実行・反復の選択、入出力・変数・由来、取込元の照合と後続工程の範囲 |
+| [R2 データインスペクターと固定データ](phases/R2-data-inspector-and-debug-profiles.md) | R2-A〜E 実装・隔離検証 | 呼び出しの選択、入出力・変数・由来、固定値の履歴、HTTP・MCP・Console V2 |
 | [D1: 共通入出力契約・変数・スコープ](phases/D1-input-output-variables.md) | DRAFT（formal design status。実装と今回tested operational scopeは受入済み） | contract、変数スコープ、永続化、DBOS回復、検証と受入条件の詳細設計案 |
 | [D1実装スライス計画](phases/D1-implementation-plan.md) | I0-I8 implementationとcurrent tested operational scope ACCEPTED with documented caveats。D1詳細設計はDRAFT | 実装証跡、運用受入、D1 traceabilityと残件 |
 | [D2: 汎用Agent呼び出し・埋め込みプロンプト](phases/D2-agent-nodes.md) | DRAFT（formal design。I0-I6実装とoperational main pathは留保付き受入済み） | 汎用実行方針、Provider契約、永続実行、互換境界、実装工程案 |

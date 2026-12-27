@@ -1,7 +1,7 @@
 # R2 データインスペクターと固定データ
 
 TaskHub #891 / #893 の方針、調査 #2362、引継ぎ #2363、[ADR 0008](../decisions/0008-run-local-execution-checkpoint-store.md) を引き継ぐ。
-R2-A の実装範囲は内部の読み取りモデルまで。後続の設計と受入条件を以下に分けて記す。
+R2-A〜D は実装済み。R2-E の隔離検証を末尾に記す。
 
 | 工程 | TaskHub | 範囲 |
 | --- | --- | --- |
@@ -38,7 +38,35 @@ Windows / Python 3.14.10、基点 `dev` `e7a16fb`。関連 pytest は 109 件成
 
 隔離した D6 worker では revision 2 保存後に revision 1 を実行した。ループ内の子呼び出し 2 回の結果は順に NG、OK。両方の子の同一 node pointer で対応する値を取得し、兄弟の ID と取り違えた指定を拒否した。読み取り前後で保存内容の snapshot は一致した。稼働中の Bridge、運用データ、実 Agent、公開 API と GUI からの閲覧は未検証。
 
-## R2-B 以降の設計
+## R2-B〜D の操作
+
+Console V2 では実行画面の「デバッグデータ」で右パネルを開く。プロファイル名を変更したら Enter または「再読込」で開く。ノード、子の実行、反復の選択に応じて呼び出しを絞り込み、INPUT / OUTPUT の保存値と変数を選択できる。「固定用JSON」で値を編集し、「固定して保存」で新しい revision を作る。「保存値を使う」はエディタへのコピーで、保存前の実行履歴は変わらない。固定解除も新 revision になる。JSON ファイルの読込と書出はエディタの値に対して行う。
+
+UI API は既存の認証付き loopback に `POST /ui-api/control/workflow-debug/{operation}` を追加する。次の各操作は同じ JSON 引数を使う。既存の ChatPanelPlus 専用 token からは呼べない。
+
+| 操作 | MCP | 引数 |
+| --- | --- | --- |
+| invocations | `workflow_invocations_list` | workflow_id、run_id、任意の execution_id、node_pointer、iteration_vector、limit、offset |
+| inspect | `workflow_invocation_get` | 同じ実行識別子と一覧で得た invocation。include_variables は既定 false |
+| profiles | `workflow_debug_profiles_list` | definition_id、任意の profile_id、limit、offset。値を含まない履歴 |
+| profile | `workflow_debug_profile_get` | definition_id、profile_id、任意の revision。省略時は最新の固定値を返す |
+| save | `workflow_debug_profile_save` | definition_id、definition_revision、profile_id、expected_revision、mutation_id、change |
+
+保存は `write`、ほかは `read`。応答上限は HTTP 256 KiB、MCP 64 KiB。上限超過は `response_too_large`。変数を含められないときは GUI が変数なしで再読込する。実行開始権限を付与しない。
+
+`debug_profiles.sqlite` で definition ID と profile ID ごとに revision を管理する。初回 expected_revision は 0。以降は開いた revision を渡す。応答を失った場合は同じ mutation_id と同じ内容で保存済み revision を取得できる。異なる変更の競合時は再読込する。保存応答はメタデータだけを返す。
+
+| change.action | 追加フィールド |
+| --- | --- |
+| import | inspect の pre / post の source。編集済みの場合は value も渡す |
+| pin | inspect の address と value。kind に PRE または POST を選ぶ |
+| edit | profile 内の pins の key と新しい value |
+| remove | key |
+| migrate | definition_revision に移行先を指定し、保持する値を再検証する |
+
+import / pin の value_schema は任意の検証用 JSON Schema。固定値を持つ profile の内容には実行履歴由来のデータが含まれる。
+
+## R2 の値と実行の境界
 
 ### 固定する値の境界
 
@@ -61,3 +89,15 @@ INPUT は `input.from` の評価後にノードへ渡る値。OUTPUT は `output
 ### R3 との分担
 
 通常の Full 実行は保存済み profile を参照しない。将来の明示的なデバッグ実行は新 Run に profile revision・digest と値を固定し、明示入力、固定値、継承、通常の上流処理の順で解決する。固定 INPUT ではその値を作る上流処理を省き、固定 OUTPUT では対象の外部処理と出力変換を省く。後続の export と制御には変換済みの値を一度だけ渡す。部分実行計画、dispatch が発生しないことの実証、新 Run への lineage 記録は R3 #894 の対象。
+
+## R2-E の隔離検証
+
+Windows、既存の Python 3.14.10 環境。実装は `595fac5`、`8f98c3f`、`cd1efca`、`1715923`。TaskHub #920〜#924 に各段階の結果を記録した。
+
+- `tests/test_workflow_d6_i5c2_production_integration.py::test_saved_d6_api_runs_native_worker_and_projects_terminal_result` が成功。独立した state root、ASGI、実プロセスの DBOS worker と D6 pure recipe を使用した。revision 2 保存後に revision 1 の先頭 PRE に `{"items":["IGNORED"]}` を固定した。通常の保存済み実行の PRE は同じ address に対して `{"items":["NG","OK"]}`、由来は EXECUTED。結果は accepted が true、seen が 2、verdicts が NG・OK。開始の再送で同じ run ID が返り、DBOS の親 1 件、子 2 件が SUCCESS。
+- 子の `/do/2/result` の POST を親の profile に別々に取り込んだ。親 `/do/2/repair-loop/do/1/repair-child` の反復 [0] と [1] が NG と OK に対応した。取込前後で元の run directory のファイルと SQLite スナップショットは一致した。
+- Qt は offscreen でテストした。V2 の Workflow、デバッグパネル、翻訳、実行表示と関連 API の回帰は 127 件成功。変数付き応答が大きいときに縮小読込し、呼び出し切替で変数表示を復帰するケースを追加してパネル 2 件を再確認した。合成データの画面を #923 に添付した。
+- PED・復旧・予約、profile、HTTP・MCP、認可、Qt の関連 15 ファイルをまとめて実行し 306 件成功、1 件 skip。Windows のシンボリックリンク作成権限不足（WinError 1314）のため `test_workflows_api.py` の該当ケースを実行できなかった。個別実行との重複があるため件数は合計しない。
+- Ruff check・format --check（src、tests）、mypy src、compileall、git diff --check は成功。
+
+稼働環境の restart、運用データ変更、実 Agent 呼び出し、オペレーターの実機受入は行っていない。固定値で外部処理を省く実行時検証は R3 で行う。
