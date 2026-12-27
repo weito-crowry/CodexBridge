@@ -563,9 +563,14 @@ def test_schema2_snapshot_accepts_supported_run_formats(run_format_version: int)
     assert dict(snapshot.strict_metadata)["run_format_version"] == run_format_version
 
 
-@pytest.mark.parametrize("run_format_version", [1, 4, True, 2.0, "2"])
+@pytest.mark.parametrize("run_format_version", [1, 4, True, 2.0, "2", [], {}])
 def test_schema2_snapshot_rejects_invalid_run_formats(run_format_version: object) -> None:
     payload = {**_snapshot_payload(), "run_format_version": run_format_version}
+    assert normalize_execution_snapshot("workflow-root", payload) is None
+
+
+def test_schema2_snapshot_rejects_workflow_id_mismatch() -> None:
+    payload = {**_snapshot_payload(), "workflow_id": "another-workflow"}
     assert normalize_execution_snapshot("workflow-root", payload) is None
 
 
