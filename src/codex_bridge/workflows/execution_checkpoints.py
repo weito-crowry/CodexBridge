@@ -657,10 +657,22 @@ class ExecutionCheckpointStore:
             return _read_checkpoint_row(connection, row, prepared)
 
     def list_invocations(
-        self, *, node_pointer: str | None = None, limit: int = 100, offset: int = 0
+        self,
+        *,
+        node_pointer: str | None = None,
+        iteration_vector: list[int] | None = None,
+        limit: int = 100,
+        offset: int = 0,
     ) -> tuple[NodeInvocationIdentity, ...]:
         """Page identities in PRE order without loading checkpoint payloads."""
         _validate_page(limit, offset)
+        vector = None
+        if iteration_vector is not None:
+            if type(iteration_vector) is not list or any(
+                type(i) is not int or i < 0 for i in iteration_vector
+            ):
+                raise ExecutionCheckpointInvalidMetadata()
+            vector = _json(iteration_vector)
         if node_pointer is not None:
             try:
                 _validate_identifier(node_pointer)
@@ -677,10 +689,11 @@ class ExecutionCheckpointStore:
                   ON n.run_id = c.run_id AND n.invocation_key = c.invocation_key
                 WHERE c.run_id = ? AND c.checkpoint_kind = 'PRE'
                   AND (? IS NULL OR n.node_pointer = ?)
+                  AND (? IS NULL OR n.iteration_vector_json = ?)
                 ORDER BY c.checkpoint_id
                 LIMIT ? OFFSET ?
                 """,
-                (self._binding.run_id, node_pointer, node_pointer, limit, offset),
+                (self._binding.run_id, node_pointer, node_pointer, vector, vector, limit, offset),
             )
             return tuple(_invocation_from_row(row) for row in rows)
 

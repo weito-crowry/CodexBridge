@@ -29,6 +29,7 @@ from ..workflow_controller import (
     WorkflowGraphSnapshot,
     WorkflowListUpdate,
 )
+from ..workflow_debug_panel import WorkflowDebugPanel
 from ..workflow_definitions_dialog import WorkflowDefinitionListWidget
 from ..workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from ..workflow_graph_widget import WorkflowExecutionGraphWidget
@@ -493,7 +494,19 @@ class WorkflowWorkspacePage(QWidget):
         self.back_to_definitions_button.clicked.connect(
             lambda: self.set_subpage(DEFINITIONS_SUBPAGE)
         )
-        run_layout.addWidget(self.back_to_definitions_button, 0, Qt.AlignmentFlag.AlignLeft)
+        navigation = QHBoxLayout()
+        navigation.addWidget(self.back_to_definitions_button)
+        navigation.addStretch(1)
+        self.debug_button = QPushButton(tr("Debug data"), self.run_page)
+        self.debug_button.setCheckable(True)
+        navigation.addWidget(self.debug_button)
+        run_layout.addLayout(navigation)
+        self._debug_run_id: str | None = None
+        self._debug_filter: tuple[str | None, str | None, tuple[int, ...] | None] = (
+            None,
+            None,
+            None,
+        )
         header = QGridLayout()
         header.setHorizontalSpacing(8)
         header.setVerticalSpacing(3)
@@ -594,7 +607,21 @@ class WorkflowWorkspacePage(QWidget):
         run_graph_controls.addWidget(self.run_details_toggle_button)
         self.graph_tabs.currentChanged.connect(self._run_view_changed)
         run_layout.addLayout(run_graph_controls)
-        run_layout.addWidget(self.graph_tabs, 1)
+        self.debug_splitter = QSplitter(Qt.Orientation.Horizontal, self.run_page)
+        self.debug_splitter.setChildrenCollapsible(False)
+        self.debug_splitter.addWidget(self.graph_tabs)
+        self.debug_panel = WorkflowDebugPanel(self.debug_splitter)
+        self.debug_splitter.addWidget(self.debug_panel)
+        self.debug_splitter.setStretchFactor(0, 3)
+        self.debug_splitter.setStretchFactor(1, 2)
+        self.debug_splitter.setSizes([640, 400])
+        self.debug_panel.hide()
+        self.debug_button.toggled.connect(self.debug_panel.activate)
+        self.graph_v2_widget.debug_selection_changed.connect(self._debug_selected)
+        self.graph_widget.node_selected.connect(
+            lambda pointer: self._debug_selected(None, pointer, None)
+        )
+        run_layout.addWidget(self.debug_splitter, 1)
         run_layout.addWidget(self.run_details_panel)
         self.subpage_stack.addWidget(self.run_page)
         self.set_subpage(DEFINITIONS_SUBPAGE)
@@ -942,10 +969,18 @@ class WorkflowWorkspacePage(QWidget):
         self._graph_tab_active = active
         self.graph_visibility_changed.emit(active)
 
+    def _debug_selected(
+        self, execution: str | None, pointer: str | None, vector: tuple[int, ...] | None
+    ) -> None:
+        self._debug_filter = (execution, pointer, vector)
+        self.debug_panel.select(self._selected_workflow_id, self._debug_run_id, *self._debug_filter)
+
     def set_selected_workflow_id(self, workflow_id: str | None) -> None:
         if workflow_id == self._selected_workflow_id:
             return
         self._selected_workflow_id = workflow_id
+        self._debug_run_id = None
+        self._debug_selected(None, None, None)
         self.workflow_id_label.setText(_display_identifier(workflow_id))
         self.workflow_id_label.setToolTip(self.workflow_id_label.text())
         status = workflow_run_status_presentation(None)
@@ -961,6 +996,9 @@ class WorkflowWorkspacePage(QWidget):
             self.set_graph_status("unloaded")
 
     def set_graph_identity(self, snapshot: WorkflowGraphSnapshot | None) -> None:
+        if snapshot is not None:
+            self._debug_run_id = snapshot.run_id
+            self._debug_selected(*self._debug_filter)
         if (
             snapshot is None
             or snapshot.definition_id is None
@@ -1023,6 +1061,9 @@ class WorkflowWorkspacePage(QWidget):
     def set_detail(self, detail: WorkflowDetailSnapshot) -> None:
         self._detail_snapshot_loaded = True
         self._selected_workflow_id = detail.workflow_id
+        if isinstance(detail.run_id, str) and self._debug_run_id != detail.run_id:
+            self._debug_run_id = detail.run_id
+            self._debug_selected(None, None, None)
         self.workflow_id_label.setText(_display_identifier(detail.workflow_id))
         self.workflow_id_label.setToolTip(self.workflow_id_label.text())
         status = workflow_run_status_presentation(detail.status, detail.business_status)

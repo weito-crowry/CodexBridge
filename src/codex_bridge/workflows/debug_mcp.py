@@ -35,6 +35,7 @@ def register_debug_tools(
             run_id: str,
             execution_id: str | None = None,
             node_pointer: str | None = None,
+            iteration_vector: list[int] | None = None,
             limit: int = 50,
             offset: int = 0,
         ) -> dict[str, Any]:
@@ -45,6 +46,7 @@ def register_debug_tools(
                 run_id=run_id,
                 execution_id=execution_id,
                 node_pointer=node_pointer,
+                iteration_vector=iteration_vector,
                 limit=limit,
                 offset=offset,
             )

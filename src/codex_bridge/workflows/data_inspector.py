@@ -90,11 +90,14 @@ class DataInspector:
         target: InspectionTarget,
         *,
         node_pointer: str | None = None,
+        iteration_vector: list[int] | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> tuple[NodeInvocationIdentity, ...]:
         store, binding = self._open(target)
-        identities = store.list_invocations(node_pointer=node_pointer, limit=limit, offset=offset)
+        identities = store.list_invocations(
+            node_pointer=node_pointer, iteration_vector=iteration_vector, limit=limit, offset=offset
+        )
         for invocation in identities:
             _match_invocation(binding, invocation)
         return identities

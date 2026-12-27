@@ -13,7 +13,7 @@ from .data_inspector import (
     InspectionTarget,
     UnsupportedInspectionRun,
 )
-from .debug_pins import Json, parse_invocation, source_json
+from .debug_pins import DebugPins, Json, parse_invocation, source_json
 from .debug_profiles import DebugProfileError, DebugProfileStore, ProfileConflict, ProfileMissing
 from .definitions import DefinitionError, DefinitionNotFound, DefinitionRepositoryUnavailable
 from .execution_checkpoints import (
@@ -58,6 +58,7 @@ class WorkflowDebugService:
         self._requests = StrictWorkflowRequestStore(root)
         self._inspector = DataInspector(root, allowed_roots)
         self._profiles = DebugProfileStore(root, allowed_roots)
+        self._pins = DebugPins(root, allowed_roots)
 
     def request(self, operation: str, payload: Json) -> Json:
         try:
@@ -148,6 +149,7 @@ class WorkflowDebugService:
             raise ValueError
         data = self._inspector.inspect(target, invocation)
         return {
+            "address": self._pins.address(data.pre.source),
             "pre": _phase(data.pre, variables),
             "post": _phase(data.post, variables) if data.post else None,
         }

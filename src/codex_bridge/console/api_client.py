@@ -677,6 +677,21 @@ class ApiClient(QObject):
             success_statuses=frozenset({200}),
         )
 
+    def post_workflow_debug(
+        self, operation: str, token: str, payload: Mapping[str, object], *, key: str
+    ) -> bool:
+        if operation not in {"invocations", "inspect", "profiles", "profile", "save"}:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "POST",
+            self._url(f"/ui-api/control/workflow-debug/{operation}"),
+            token,
+            key=key,
+            payload=payload,
+            success_statuses=frozenset({200}),
+        )
+
     def validate_control_workflow_definition(
         self,
         token: str,

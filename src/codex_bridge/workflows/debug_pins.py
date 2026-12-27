@@ -142,8 +142,9 @@ class DebugPins:
         self._definitions = StrictWorkflowDefinitionStore(state_root)
         self._inspector = DataInspector(state_root, allowed_roots)
 
-    def _historical(self, source: CheckpointSource, root: StrictDefinitionRevision) -> Json:
-        phase = self._inspector.read_source(source)
+    def address(
+        self, source: CheckpointSource, root: StrictDefinitionRevision | None = None
+    ) -> Json:
         target = source.target
         calls: list[Json] = []
         if target.execution_id != target.run_id:
@@ -151,11 +152,11 @@ class DebugPins:
                 target.run_id, historical_readonly=True
             )
             manifest = reserved.context.manifest
-            if (manifest.definition_id, manifest.definition_revision, manifest.binding_digest) != (
-                root.definition_id,
-                root.revision,
-                root.binding_digest,
-            ):
+            if root is not None and (
+                manifest.definition_id,
+                manifest.definition_revision,
+                manifest.binding_digest,
+            ) != (root.definition_id, root.revision, root.binding_digest):
                 raise InvalidPin()
             ledger = ChildInvocationLedgerV2(reserved.run_directory, reserved.context)
             execution = target.execution_id
@@ -179,6 +180,12 @@ class DebugPins:
             "ordinal": invocation.ordinal,
             "kind": source.kind,
         }
+        return address
+
+    def _historical(self, source: CheckpointSource, root: StrictDefinitionRevision) -> Json:
+        phase = self._inspector.read_source(source)
+        invocation = source.invocation
+        address = self.address(source, root)
         owner, _, _ = _resolve(self._definitions, root, address)
         if (owner.definition_id, owner.revision, owner.binding_digest) != (
             invocation.definition_id,
@@ -239,8 +246,15 @@ class DebugPins:
                     pins[key].update(value=change["value"], origin="EDITED")
                     self._validate(root, pins[key])
             else:
-                if action == "import" and set(change) <= {"action", "source", "value_schema"}:
+                if action == "import" and set(change) <= {
+                    "action",
+                    "source",
+                    "value_schema",
+                    "value",
+                }:
                     pin = self._historical(parse_source(change["source"]), root)
+                    if "value" in change:
+                        pin.update(value=change["value"], origin="EDITED")
                 elif action == "pin" and set(change) <= {
                     "action",
                     "address",
