@@ -226,6 +226,55 @@ async def test_gui_definition_summary_skips_graph_validation_and_marks_rows_unve
 
 
 @pytest.mark.asyncio
+async def test_http_metadata_saves_unicode_title_and_project_with_version_cas(tmp_path) -> None:
+    repository = WorkflowDefinitionRepository(tmp_path / "state")
+    app = _app(tmp_path, repository=repository)
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        created = await client.post(
+            _BASE,
+            headers=_auth(),
+            json=_payload("metadata-create", _source("metadata-definition")),
+        )
+        assert created.status_code == 201
+        definition_id = created.json()["definition_id"]
+
+        updated = await client.patch(
+            f"{_BASE}/{definition_id}/metadata",
+            headers=_auth(),
+            json={
+                "project_id": "codexbridge",
+                "title": "日本語の保存タイトル",
+                "expected_version": 0,
+            },
+        )
+        readback = await client.get(
+            f"{_BASE}/{definition_id}/metadata",
+            headers=_auth(),
+        )
+        stale_retry = await client.patch(
+            f"{_BASE}/{definition_id}/metadata",
+            headers=_auth(),
+            json={
+                "project_id": "codexbridge",
+                "title": "日本語の保存タイトル",
+                "expected_version": 0,
+            },
+        )
+
+    assert updated.status_code == 200
+    updated_payload = updated.json()
+    assert updated_payload["definition_id"] == definition_id
+    assert updated_payload["project_id"] == "codexbridge"
+    assert updated_payload["title"] == "日本語の保存タイトル"
+    assert updated_payload["version"] == 1
+    assert isinstance(updated_payload["updated_at"], str)
+    assert readback.status_code == 200
+    assert readback.json() == updated_payload
+    assert stale_retry.status_code == 409
+    assert stale_retry.json() == {"error": "metadata_conflict"}
+
+
+@pytest.mark.asyncio
 async def test_http_update_etag_errors_stale_cas_and_original_replay(tmp_path) -> None:
     repository = WorkflowDefinitionRepository(tmp_path / "state")
     app = _app(tmp_path, repository=repository)
