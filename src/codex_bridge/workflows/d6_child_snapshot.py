@@ -423,7 +423,7 @@ class D6PinnedRevisionSnapshot:
                     or type(source_sha256) is not str
                     or type(canonical_sha256) is not str
                     or type(max_live_codex_jobs) is not int
-                    or max_live_codex_jobs not in {1, 2, 3}
+                    or not 1 <= max_live_codex_jobs <= 10
                 ):
                     raise D6PinnedSnapshotError("D6 pinned graph node identity is invalid")
                 try:

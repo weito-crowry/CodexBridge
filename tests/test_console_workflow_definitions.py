@@ -78,6 +78,19 @@ def test_saved_definitions_dialog_lists_and_deduplicates_pages() -> None:
     dialog.force_close()
 
 
+def test_definition_editor_accepts_job_limit_ten() -> None:
+    _app()
+    dialog = WorkflowDefinitionsDialog()
+    dialog.begin_new_draft()
+
+    assert dialog.job_count_spin.maximum() == 10
+    dialog.job_count_spin.setValue(10)
+    assert dialog.job_count_spin.value() == 10
+    assert dialog.session.draft.max_live_codex_jobs == 10
+
+    dialog.force_close()
+
+
 def test_rejected_list_selection_restore_is_invalidated_by_rebuild_and_hide() -> None:
     app = _app()
     definition_list = WorkflowDefinitionListWidget()

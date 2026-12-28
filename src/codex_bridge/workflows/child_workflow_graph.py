@@ -336,7 +336,7 @@ def _validate_revision_identity(
         or not revision.is_strict
         or type(revision.contract) is not CompiledContract
         or type(revision.max_live_codex_jobs) is not int
-        or revision.max_live_codex_jobs not in {1, 2, 3}
+        or not 1 <= revision.max_live_codex_jobs <= 10
     ):
         raise ChildWorkflowGraphError(
             "D6 requires an exact strict definition revision and contract"

@@ -602,8 +602,8 @@ async def test_startup_exception_diagnostic_preserves_http_classification_and_no
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", [True, False, None, 0, 4, "2"])
-async def test_invalid_two_job_limit_is_rejected_before_worker_start(
+@pytest.mark.parametrize("value", [True, False, None, 0, 11, "2"])
+async def test_invalid_job_limit_is_rejected_before_worker_start(
     tmp_path: Path, value: Any
 ) -> None:
     app, _service, manager, workspace = _app(tmp_path)

@@ -849,65 +849,66 @@ async def test_different_live_request_ids_cannot_share_one_workspace(
 
 
 @pytest.mark.asyncio
-async def test_two_independent_workspaces_run_and_third_workflow_is_rejected(
+async def test_five_independent_workspaces_run_and_sixth_workflow_is_rejected(
     service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
 ) -> None:
     service, manager, workspace_a = service_fixture
-    workspace_b = workspace_a.parent / "workspace-b"
-    workspace_c = workspace_a.parent / "workspace-c"
-    workspace_b.mkdir()
-    workspace_c.mkdir()
+    workspaces = [workspace_a]
+    for index in range(2, 7):
+        workspace = workspace_a.parent / f"workspace-{index}"
+        workspace.mkdir()
+        workspaces.append(workspace)
     manager.allowed_roots = (str(workspace_a.parent),)
     service = WorkflowService(manager, codex_bridge_port=18001)
 
-    first = await service.start_workflow(
-        client_request_id="phase5f4-workspace-a-0001",
-        workflow_yaml=_workflow_yaml(),
-        input_data={"answer": "A"},
-        workspace_root=str(workspace_a),
-    )
-    second = await service.start_workflow(
-        client_request_id="phase5f4-workspace-b-0001",
-        workflow_yaml=_workflow_yaml(),
-        input_data={"answer": "B"},
-        workspace_root=str(workspace_b),
-    )
+    accepted = [
+        await service.start_workflow(
+            client_request_id=f"w6a-workspace-{index:02d}",
+            workflow_yaml=_workflow_yaml(),
+            input_data={"answer": workspace.name},
+            workspace_root=str(workspace),
+        )
+        for index, workspace in enumerate(workspaces[:5], start=1)
+    ]
 
-    assert first.status == second.status == "running"
-    assert first.workflow_id != second.workflow_id
-    assert first.run_id != second.run_id
-    assert len(manager.start_calls) == 2
-    assert {call[1] for call in manager.start_calls} == {workspace_a, workspace_b}
+    assert all(snapshot.status == "running" for snapshot in accepted)
+    assert len({snapshot.workflow_id for snapshot in accepted}) == 5
+    assert len({snapshot.run_id for snapshot in accepted}) == 5
+    assert len(manager.start_calls) == 5
+    assert {call[1] for call in manager.start_calls} == set(workspaces[:5])
 
     replayed = await service.start_workflow(
-        client_request_id="phase5f4-workspace-a-0001",
+        client_request_id="w6a-workspace-01",
         workflow_yaml=_workflow_yaml(),
-        input_data={"answer": "A"},
+        input_data={"answer": workspace_a.name},
         workspace_root=str(workspace_a),
     )
-    assert (replayed.workflow_id, replayed.run_id) == (first.workflow_id, first.run_id)
+    assert (replayed.workflow_id, replayed.run_id) == (
+        accepted[0].workflow_id,
+        accepted[0].run_id,
+    )
     with pytest.raises(WorkflowRequestConflict):
         await service.start_workflow(
-            client_request_id="phase5f4-workspace-a-0001",
+            client_request_id="w6a-workspace-01",
             workflow_yaml=_workflow_yaml(),
             input_data={"answer": "changed"},
             workspace_root=str(workspace_a),
         )
     assert {snapshot.workflow_id for snapshot in await service.list_workflows()} == {
-        first.workflow_id,
-        second.workflow_id,
+        snapshot.workflow_id for snapshot in accepted
     }
-    assert (await service.get_workflow(first.workflow_id)).run_id == first.run_id
-    assert (await service.get_workflow(second.workflow_id)).run_id == second.run_id
+    for snapshot in accepted:
+        assert (await service.get_workflow(snapshot.workflow_id)).run_id == snapshot.run_id
 
-    with pytest.raises(WorkflowConcurrencyConflict):
+    with pytest.raises(WorkflowConcurrencyConflict) as capacity_error:
         await service.start_workflow(
-            client_request_id="phase5f4-workspace-c-0001",
+            client_request_id="w6a-workspace-06",
             workflow_yaml=_workflow_yaml(),
-            input_data={"answer": "C"},
-            workspace_root=str(workspace_c),
+            input_data={"answer": workspace.name},
+            workspace_root=str(workspaces[5]),
         )
-    assert len(manager.start_calls) == 2
+    assert capacity_error.value.reason_code == "workflow_count_limit"
+    assert len(manager.start_calls) == 5
 
 
 @pytest.mark.asyncio
@@ -946,13 +947,14 @@ async def test_active_workspace_identity_and_parent_child_roots_conflict(
         input_data={},
         workspace_root=str(first_workspace),
     )
-    with pytest.raises(WorkflowConcurrencyConflict):
+    with pytest.raises(WorkflowConcurrencyConflict) as workspace_error:
         await service.start_workflow(
             client_request_id="phase5f4-workspace-overlap-02",
             workflow_yaml=_workflow_yaml(),
             input_data={},
             workspace_root=str(second_workspace),
         )
+    assert workspace_error.value.reason_code == "workspace_conflict"
     assert len(manager.start_calls) == 1
 
 
@@ -1003,7 +1005,7 @@ async def test_active_workspace_path_that_cannot_be_safely_isolated_fails_closed
         )
 
     manifest_before = manifest_path.read_bytes()
-    with pytest.raises(WorkflowConcurrencyConflict):
+    with pytest.raises(WorkflowConcurrencyConflict) as state_error:
         await service.start_workflow(
             client_request_id="phase5f4-workspace-unknown-02",
             workflow_yaml=_workflow_yaml(),
@@ -1011,20 +1013,22 @@ async def test_active_workspace_path_that_cannot_be_safely_isolated_fails_closed
             workspace_root=str(workspace_c),
         )
 
+    assert state_error.value.reason_code == "state_inconsistent"
     assert manifest_path.read_bytes() == manifest_before
     assert len(manager.start_calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_two_service_instances_enforce_capacity_two_atomically(
+async def test_two_service_instances_enforce_capacity_five_atomically(
     service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _service, manager, workspace_a = service_fixture
-    workspace_b = workspace_a.parent / "workspace-b"
-    workspace_c = workspace_a.parent / "workspace-c"
-    workspace_b.mkdir()
-    workspace_c.mkdir()
+    workspaces = [workspace_a]
+    for index in range(2, 7):
+        workspace = workspace_a.parent / f"workspace-{index}"
+        workspace.mkdir()
+        workspaces.append(workspace)
     manager.allowed_roots = (str(workspace_a.parent),)
     manager_two = FakeWorkerManager(
         manager.state_root,
@@ -1081,9 +1085,14 @@ async def test_two_service_instances_enforce_capacity_two_atomically(
         )
 
     outcomes = await asyncio.gather(
-        start(service_one, "phase5f4-atomic-slot-01", workspace_a),
-        start(service_two, "phase5f4-atomic-slot-02", workspace_b),
-        start(service_one, "phase5f4-atomic-slot-03", workspace_c),
+        *(
+            start(
+                service_one if index % 2 == 0 else service_two,
+                f"w6a-atomic-slot-{index:02d}",
+                workspace,
+            )
+            for index, workspace in enumerate(workspaces, start=1)
+        ),
         return_exceptions=True,
     )
     accepted = [value for value in outcomes if not isinstance(value, BaseException)]
@@ -1141,12 +1150,12 @@ async def test_two_service_instances_enforce_capacity_two_atomically(
         "sqlite_connect_failures": connect_failures,
     }
 
-    assert len(accepted) == 2, f"capacity outcomes: {diagnostics}"
-    assert sum(isinstance(value, WorkflowConcurrencyConflict) for value in outcomes) == 1, (
-        f"capacity outcomes: {diagnostics}"
-    )
-    assert len(manager.start_calls) + len(manager_two.start_calls) == 2
-    assert len({snapshot.run_id for snapshot in accepted}) == 2
+    assert len(accepted) == 5, f"capacity outcomes: {diagnostics}"
+    conflicts = [value for value in outcomes if isinstance(value, WorkflowConcurrencyConflict)]
+    assert len(conflicts) == 1, f"capacity outcomes: {diagnostics}"
+    assert conflicts[0].reason_code == "workflow_count_limit"
+    assert len(manager.start_calls) + len(manager_two.start_calls) == 5
+    assert len({snapshot.run_id for snapshot in accepted}) == 5
 
 
 @pytest.mark.asyncio
@@ -1157,10 +1166,11 @@ async def test_nonterminal_effective_states_keep_a_workflow_slot(
     effective_state: str,
 ) -> None:
     _service, manager, workspace_a = service_fixture
-    workspace_b = workspace_a.parent / "workspace-b"
-    workspace_c = workspace_a.parent / "workspace-c"
-    workspace_b.mkdir()
-    workspace_c.mkdir()
+    workspaces = [workspace_a]
+    for index in range(2, 7):
+        workspace = workspace_a.parent / f"workspace-{index}"
+        workspace.mkdir()
+        workspaces.append(workspace)
     manager.allowed_roots = (str(workspace_a.parent),)
     service_one = WorkflowService(manager, codex_bridge_port=18001)
 
@@ -1203,19 +1213,20 @@ async def test_nonterminal_effective_states_keep_a_workflow_slot(
         assert (await service_one.get_workflow(accepted.workflow_id)).status == "unknown"
 
     service_two = WorkflowService(manager, codex_bridge_port=18001)
-    second = await service_two.start_workflow(
-        client_request_id="phase5f4-nonterminal-second-01",
-        workflow_yaml=_workflow_yaml(),
-        input_data={},
-        workspace_root=str(workspace_b),
-    )
-    assert second.status == "running"
-    with pytest.raises(WorkflowConcurrencyConflict):
-        await service_two.start_workflow(
-            client_request_id="phase5f4-nonterminal-third-01",
+    for index, path in enumerate(workspaces[1:5], start=2):
+        second = await service_two.start_workflow(
+            client_request_id=f"w6a-nonterminal-{index:02d}",
             workflow_yaml=_workflow_yaml(),
             input_data={},
-            workspace_root=str(workspace_c),
+            workspace_root=str(path),
+        )
+        assert second.status == "running"
+    with pytest.raises(WorkflowConcurrencyConflict):
+        await service_two.start_workflow(
+            client_request_id="w6a-nonterminal-06",
+            workflow_yaml=_workflow_yaml(),
+            input_data={},
+            workspace_root=str(workspaces[5]),
         )
 
 
@@ -1224,8 +1235,11 @@ async def test_failed_to_start_is_terminal_and_does_not_consume_capacity(
     service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
 ) -> None:
     _service, manager, workspace_a = service_fixture
-    workspace_b = workspace_a.parent / "workspace-b"
-    workspace_b.mkdir()
+    workspaces = []
+    for index in range(2, 8):
+        workspace = workspace_a.parent / f"workspace-{index}"
+        workspace.mkdir()
+        workspaces.append(workspace)
     manager.allowed_roots = (str(workspace_a.parent),)
     service = WorkflowService(manager, codex_bridge_port=18001)
     from codex_bridge.workflows.manager import WorkflowManagerError
@@ -1240,13 +1254,16 @@ async def test_failed_to_start_is_terminal_and_does_not_consume_capacity(
         )
     manager.start_error = None
 
-    accepted = await service.start_workflow(
-        client_request_id="phase5f4-after-failed-start-01",
-        workflow_yaml=_workflow_yaml(),
-        input_data={},
-        workspace_root=str(workspace_b),
-    )
-    assert accepted.status == "running"
+    accepted = [
+        await service.start_workflow(
+            client_request_id=f"w6a-after-failed-start-{index:02d}",
+            workflow_yaml=_workflow_yaml(),
+            input_data={},
+            workspace_root=str(workspace),
+        )
+        for index, workspace in enumerate(workspaces[:5], start=1)
+    ]
+    assert all(snapshot.status == "running" for snapshot in accepted)
     with sqlite3.connect(manager.state_root / "requests.sqlite") as connection:
         failed_workflow_id, failed_state = connection.execute(
             "SELECT workflow_id, state FROM workflow_requests WHERE client_request_id = ?",
@@ -1261,19 +1278,28 @@ async def test_failed_to_start_is_terminal_and_does_not_consume_capacity(
     )
     assert failed_snapshot.terminal is True
     assert workflow_status_to_codex(failed_status)["terminal_verified"] is False
+    with pytest.raises(WorkflowConcurrencyConflict) as capacity_error:
+        await service.start_workflow(
+            client_request_id="w6a-after-failed-start-06",
+            workflow_yaml=_workflow_yaml(),
+            input_data={},
+            workspace_root=str(workspaces[5]),
+        )
+    assert capacity_error.value.reason_code == "workflow_count_limit"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("template", ["one", "two", "three", "items"])
-async def test_external_two_run_capacity_is_independent_of_sequential_job_template(
+async def test_external_five_run_capacity_is_independent_of_sequential_job_template(
     service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
     template: str,
 ) -> None:
     _service, manager, workspace_a = service_fixture
-    workspace_b = workspace_a.parent / "workspace-b"
-    workspace_c = workspace_a.parent / "workspace-c"
-    workspace_b.mkdir()
-    workspace_c.mkdir()
+    workspaces = [workspace_a]
+    for index in range(2, 7):
+        workspace = workspace_a.parent / f"workspace-{index}"
+        workspace.mkdir()
+        workspaces.append(workspace)
     manager.allowed_roots = (str(workspace_a.parent),)
     service = WorkflowService(manager, codex_bridge_port=18001)
 
@@ -1315,25 +1341,21 @@ async def test_external_two_run_capacity_is_independent_of_sequential_job_templa
         }
         job_limit = 3
 
-    first = await service.start_workflow(
-        client_request_id=f"phase5f4-{template}-capacity-01",
-        workflow_yaml=definition,
-        input_data=input_data,
-        workspace_root=str(workspace_a),
-        max_live_codex_jobs=job_limit,
-    )
-    second = await service.start_workflow(
-        client_request_id=f"phase5f4-{template}-capacity-02",
-        workflow_yaml=definition,
-        input_data=input_data,
-        workspace_root=str(workspace_b),
-        max_live_codex_jobs=job_limit,
-    )
+    accepted = [
+        await service.start_workflow(
+            client_request_id=f"w6a-{template}-capacity-{index:02d}",
+            workflow_yaml=definition,
+            input_data=input_data,
+            workspace_root=str(workspace),
+            max_live_codex_jobs=job_limit,
+        )
+        for index, workspace in enumerate(workspaces[:5], start=1)
+    ]
 
-    assert first.status == second.status == "running"
-    assert len(manager.start_calls) == 2
-    assert [call[2] for call in manager.start_calls] == [job_limit, job_limit]
-    for snapshot in (first, second):
+    assert all(snapshot.status == "running" for snapshot in accepted)
+    assert len(manager.start_calls) == 5
+    assert [call[2] for call in manager.start_calls] == [job_limit] * 5
+    for snapshot in accepted:
         manifest = json.loads(
             (manager.state_root / snapshot.run_id / "manifest.json").read_text(encoding="utf-8")
         )
@@ -1346,15 +1368,16 @@ async def test_external_two_run_capacity_is_independent_of_sequential_job_templa
             ).fetchone()[0]
         assert manifest["request_digest"] == ledger_digest
 
-    with pytest.raises(WorkflowConcurrencyConflict):
+    with pytest.raises(WorkflowConcurrencyConflict) as capacity_error:
         await service.start_workflow(
-            client_request_id=f"phase5f4-{template}-capacity-03",
+            client_request_id=f"w6a-{template}-capacity-06",
             workflow_yaml=definition,
             input_data=input_data,
-            workspace_root=str(workspace_c),
+            workspace_root=str(workspaces[5]),
             max_live_codex_jobs=job_limit,
         )
-    assert len(manager.start_calls) == 2
+    assert capacity_error.value.reason_code == "workflow_count_limit"
+    assert len(manager.start_calls) == 5
 
 
 class WorkflowStartTestError(RuntimeError):
@@ -1488,6 +1511,37 @@ async def test_manifest_matches_existing_live_worker_contract(
         (reference_manager.start_calls[0][0] / "manifest.json").read_text(encoding="utf-8")
     )
     assert manifest["definition_sha256"] != reference_manifest["definition_sha256"]
+
+
+@pytest.mark.asyncio
+async def test_profile_ten_manifest_round_trips_through_worker_loader(
+    service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
+) -> None:
+    service, manager, workspace = service_fixture
+    accepted = await service.start_workflow(
+        client_request_id="w6a-profile-ten-worker-restore",
+        workflow_yaml=_two_job_workflow_yaml(),
+        input_data={},
+        workspace_root=str(workspace),
+        max_live_codex_jobs=10,
+    )
+    run_dir = manager.start_calls[0][0]
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    from codex_bridge.workflows.worker import load_run_request
+
+    restored_manifest, definition_text, restored_input = load_run_request(run_dir)
+
+    assert accepted.max_live_codex_jobs == 10
+    assert restored_manifest == manifest
+    assert manifest["control"]["max_live_codex_jobs"] == 10
+    from codex_bridge.workflows.interpreter import parse_workflow_text
+
+    assert (
+        parse_workflow_text(definition_text)["do"]
+        == parse_workflow_text(_two_job_workflow_yaml())["do"]
+    )
+    assert restored_input == {}
 
 
 @pytest.mark.asyncio
@@ -2567,11 +2621,17 @@ async def test_list_is_newest_first_and_bounded_and_terminal_runs_release_slot(
     service_fixture: tuple[WorkflowService, FakeWorkerManager, Path],
 ) -> None:
     service, manager, workspace = service_fixture
+    workspaces = [workspace]
+    for index in range(2, 7):
+        next_workspace = workspace.parent / f"workspace-{index}"
+        next_workspace.mkdir()
+        workspaces.append(next_workspace)
+    manager.allowed_roots = (str(workspace.parent),)
     first = await service.start_workflow(
         client_request_id="phase5c-request-list-first",
         workflow_yaml=_workflow_yaml(),
         input_data={},
-        workspace_root=str(workspace),
+        workspace_root=str(workspaces[0]),
     )
     first_run = manager.start_calls[0][0]
     manifest = json.loads((first_run / "manifest.json").read_text(encoding="utf-8"))
@@ -2602,21 +2662,30 @@ async def test_list_is_newest_first_and_bounded_and_terminal_runs_release_slot(
         encoding="utf-8",
     )
 
-    second = await service.start_workflow(
-        client_request_id="phase5c-request-list-second",
+    active = [first]
+    for index, next_workspace in enumerate(workspaces[1:5], start=2):
+        active.append(
+            await service.start_workflow(
+                client_request_id=f"w6a-terminal-release-fill-{index}",
+                workflow_yaml=_workflow_yaml(),
+                input_data={},
+                workspace_root=str(next_workspace),
+            )
+        )
+    released_slot = await service.start_workflow(
+        client_request_id="w6a-terminal-release-next",
         workflow_yaml=_workflow_yaml(),
         input_data={},
-        workspace_root=str(workspace),
+        workspace_root=str(workspaces[5]),
     )
     newest = await service.list_workflows(limit=1)
     all_workflows = await service.list_workflows(limit=100)
 
-    assert len(manager.start_calls) == 2
+    assert len(manager.start_calls) == 6
     assert len(newest) == 1
-    assert newest[0].workflow_id == second.workflow_id
-    assert [record.workflow_id for record in all_workflows] == [
-        second.workflow_id,
-        first.workflow_id,
-    ]
+    assert newest[0].workflow_id == released_slot.workflow_id
+    assert {record.workflow_id for record in all_workflows} == {
+        run.workflow_id for run in (*active, released_slot)
+    }
     with pytest.raises(WorkflowRequestError):
         await service.list_workflows(limit=101)

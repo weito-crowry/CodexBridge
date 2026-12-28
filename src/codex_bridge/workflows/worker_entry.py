@@ -52,9 +52,9 @@ class WorkflowWorkerEntryError(ValueError):
 
 def _max_live_codex_jobs(control: dict[str, object]) -> int:
     value = control.get("max_live_codex_jobs", 1)
-    if type(value) is not int or value not in {1, 2, 3}:
+    if type(value) is not int or not 1 <= value <= 10:
         raise WorkflowWorkerEntryError(
-            "manifest max_live_codex_jobs must be the integer 1, 2, or 3"
+            "manifest max_live_codex_jobs must be an integer from 1 to 10"
         )
     return value
 
@@ -241,7 +241,7 @@ def _run_validated_worker_entry(args: argparse.Namespace, run_dir: Path) -> int:
             if not isinstance(live, bool):
                 raise WorkflowWorkerEntryError("workflow manifest codex_job_live must be a boolean")
             max_live_codex_jobs = _max_live_codex_jobs(control)
-            if max_live_codex_jobs in {2, 3} and not live:
+            if max_live_codex_jobs > 1 and not live:
                 raise WorkflowWorkerEntryError(
                     f"manifest max_live_codex_jobs={max_live_codex_jobs} requires codex_job_live"
                 )
@@ -251,11 +251,7 @@ def _run_validated_worker_entry(args: argparse.Namespace, run_dir: Path) -> int:
                 "authorized_agent",
             } or (strict_execution_mode == "d6" and config.get("strict_agent_enabled") is True)
             raw_max_live_codex_jobs = manifest.get("max_live_codex_jobs")
-            if type(raw_max_live_codex_jobs) is not int or raw_max_live_codex_jobs not in {
-                1,
-                2,
-                3,
-            }:
+            if type(raw_max_live_codex_jobs) is not int or not 1 <= raw_max_live_codex_jobs <= 10:
                 raise WorkflowWorkerEntryError("strict codex-job limit is invalid")
             max_live_codex_jobs = raw_max_live_codex_jobs
         worker_startup_stage(WorkerStartupStage.ENTRY_WORKER_ARGUMENTS_VALIDATION)

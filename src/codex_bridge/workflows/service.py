@@ -123,7 +123,7 @@ _WORKFLOW_STATES = frozenset(
 )
 _ACTIVE_STATES = frozenset({"queued", "starting", "running", "needs_reconciliation", "unknown"})
 _TERMINAL_STATES = frozenset({"succeeded", "failed", "failed_to_start"})
-_MAX_ACTIVE_WORKFLOWS = 2
+_MAX_ACTIVE_WORKFLOWS = 5
 _MAX_WORKFLOW_YAML_BYTES = 64 * 1024
 _MAX_RESULT_BYTES = 64 * 1024
 _MAX_RUN_FILE_BYTES = 2 * 1024 * 1024
@@ -202,6 +202,14 @@ class WorkflowRequestConflict(RuntimeError):
 
 class WorkflowConcurrencyConflict(RuntimeError):
     """Workflow capacity is full or its workspace overlaps an active workflow."""
+
+    _REASON_CODES = frozenset({"workflow_count_limit", "workspace_conflict", "state_inconsistent"})
+
+    def __init__(self, message: str, *, reason_code: str = "state_inconsistent") -> None:
+        if reason_code not in self._REASON_CODES:
+            reason_code = "state_inconsistent"
+        self.reason_code = reason_code
+        super().__init__(message)
 
 
 class WorkflowNotFoundError(LookupError):
@@ -942,7 +950,7 @@ class WorkflowService:
             or type(getattr(saved, "binding_digest", None)) is not str
             or getattr(saved, "contract", None) is None
             or type(getattr(saved, "max_live_codex_jobs", None)) is not int
-            or saved.max_live_codex_jobs not in {1, 2, 3}
+            or not 1 <= saved.max_live_codex_jobs <= 10
         ):
             raise WorkflowContractUnavailable() from None
         try:
@@ -1975,7 +1983,7 @@ class WorkflowService:
             starting_state_persisted = True
             diagnostic.complete_if_active(WorkflowStartupStage.STARTING_STATE_PERSISTED)
             diagnostic.begin(WorkflowStartupStage.MANAGER_VALIDATION)
-            if prepared.max_live_codex_jobs in {2, 3}:
+            if prepared.max_live_codex_jobs > 1:
                 await self._worker_manager.start_worker(
                     self._run_directory(row.run_id),
                     mode="start",
@@ -3024,8 +3032,8 @@ class WorkflowService:
             raise WorkflowRequestError("workflow_yaml must not exceed 64 KiB")
         if not isinstance(workspace_root, str):
             raise WorkflowRequestError("workspace_root must be an absolute allowed directory")
-        if type(max_live_codex_jobs) is not int or max_live_codex_jobs not in {1, 2, 3}:
-            raise WorkflowRequestError("max_live_codex_jobs must be the integer 1, 2, or 3")
+        if type(max_live_codex_jobs) is not int or not 1 <= max_live_codex_jobs <= 10:
+            raise WorkflowRequestError("max_live_codex_jobs must be an integer from 1 to 10")
 
         from .interpreter import (
             OwsError,
@@ -3077,7 +3085,7 @@ class WorkflowService:
             "input": input_data,
             "workspace_root": canonical_workspace,
         }
-        if max_live_codex_jobs in {2, 3}:
+        if max_live_codex_jobs > 1:
             digest_payload["max_live_codex_jobs"] = max_live_codex_jobs
         digest = hashlib.sha256(_canonical_json(digest_payload).encode("utf-8")).hexdigest()
         return _PreparedRequest(
@@ -3653,9 +3661,13 @@ def _assert_strict_admission_capacity(
             if promote_terminal_states:
                 latest_worker_status = _manager_worker_status(worker_manager, candidate.run_id)
                 if not _same_worker_generation(worker_status, latest_worker_status):
-                    raise WorkflowConcurrencyConflict("workflow admission state changed")
+                    raise WorkflowConcurrencyConflict(
+                        "workflow admission state changed", reason_code="state_inconsistent"
+                    )
                 if _is_managed_worker_in_progress(latest_worker_status, candidate.run_id):
-                    raise WorkflowConcurrencyConflict("workflow capacity is occupied")
+                    raise WorkflowConcurrencyConflict(
+                        "workflow capacity is occupied", reason_code="state_inconsistent"
+                    )
                 _promote_inspected_terminal_state(
                     root,
                     candidate,
@@ -3666,7 +3678,9 @@ def _assert_strict_admission_capacity(
         if getattr(inspection, "_execution_occupied", True) is False:
             continue
         if inspection.status not in _ACTIVE_STATES:
-            raise WorkflowConcurrencyConflict("workflow capacity is occupied")
+            raise WorkflowConcurrencyConflict(
+                "workflow capacity is occupied", reason_code="state_inconsistent"
+            )
         active_workspace = inspection._verified_workspace
         if active_workspace is None:
             try:
@@ -3677,15 +3691,22 @@ def _assert_strict_admission_capacity(
                 )
             except WorkflowServiceUnavailable:
                 raise WorkflowConcurrencyConflict(
-                    "active workflow workspace cannot be verified"
+                    "active workflow workspace cannot be verified",
+                    reason_code="state_inconsistent",
                 ) from None
         if any(_paths_overlap(active_workspace, active) for active in active_workspaces):
-            raise WorkflowConcurrencyConflict("workflow workspace is already occupied")
+            raise WorkflowConcurrencyConflict(
+                "workflow workspace is already occupied", reason_code="workspace_conflict"
+            )
         if _paths_overlap(active_workspace, requested_workspace):
-            raise WorkflowConcurrencyConflict("workflow workspace is already occupied")
+            raise WorkflowConcurrencyConflict(
+                "workflow workspace is already occupied", reason_code="workspace_conflict"
+            )
         active_workspaces.append(active_workspace)
     if len(active_workspaces) >= _MAX_ACTIVE_WORKFLOWS:
-        raise WorkflowConcurrencyConflict("workflow capacity is occupied")
+        raise WorkflowConcurrencyConflict(
+            "workflow capacity is occupied", reason_code="workflow_count_limit"
+        )
 
 
 def _promote_inspected_terminal_state(
@@ -3706,9 +3727,13 @@ def _promote_inspected_terminal_state(
             or expected_binding.run_format_version not in {2, 3}
             or expected_binding.state != row.state
         ):
-            raise WorkflowConcurrencyConflict("workflow admission state changed")
+            raise WorkflowConcurrencyConflict(
+                "workflow admission state changed", reason_code="state_inconsistent"
+            )
     elif inspection._strict_metadata is not None or expected_binding is not None:
-        raise WorkflowConcurrencyConflict("workflow admission state changed")
+        raise WorkflowConcurrencyConflict(
+            "workflow admission state changed", reason_code="state_inconsistent"
+        )
 
     try:
         promoted = StrictWorkflowRequestStore(state_root).promote_terminal_state(
@@ -3736,7 +3761,9 @@ def _promote_inspected_terminal_state(
             )
         return promoted
     except StrictWorkflowRequestConflict:
-        raise WorkflowConcurrencyConflict("workflow admission state changed") from None
+        raise WorkflowConcurrencyConflict(
+            "workflow admission state changed", reason_code="state_inconsistent"
+        ) from None
     except (StrictWorkflowRequestError, OSError, sqlite3.Error, ValueError):
         raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
 
@@ -4009,15 +4036,23 @@ def _reserve_request(
                     worker_manager.allowed_roots,
                 )
                 if any(_paths_overlap(workspace, active) for active in active_workspaces):
-                    raise WorkflowConcurrencyConflict("workflow workspace is already occupied")
+                    raise WorkflowConcurrencyConflict(
+                        "workflow workspace is already occupied", reason_code="workspace_conflict"
+                    )
                 if _paths_overlap(workspace, Path(prepared.workspace_root)):
-                    raise WorkflowConcurrencyConflict("workflow workspace is already occupied")
+                    raise WorkflowConcurrencyConflict(
+                        "workflow workspace is already occupied", reason_code="workspace_conflict"
+                    )
                 active_workspaces.append(workspace)
             else:
-                raise WorkflowConcurrencyConflict("workflow capacity is occupied")
+                raise WorkflowConcurrencyConflict(
+                    "workflow capacity is occupied", reason_code="state_inconsistent"
+                )
 
         if len(active_workspaces) >= _MAX_ACTIVE_WORKFLOWS:
-            raise WorkflowConcurrencyConflict("workflow capacity is occupied")
+            raise WorkflowConcurrencyConflict(
+                "workflow capacity is occupied", reason_code="workflow_count_limit"
+            )
 
         workflow_id = str(uuid.uuid4())
         run_dir = Path(worker_manager.create_run_directory())
@@ -4033,7 +4068,7 @@ def _reserve_request(
             "codex_job_max_polls": 600,
             "codex_job_poll_interval_seconds": 0.2,
         }
-        if prepared.max_live_codex_jobs in {2, 3}:
+        if prepared.max_live_codex_jobs > 1:
             control["max_live_codex_jobs"] = prepared.max_live_codex_jobs
         manifest = {
             "workflow_id": workflow_id,
@@ -4157,7 +4192,7 @@ def _verified_active_workspace(
         max_live_codex_jobs = control.get("max_live_codex_jobs", 1)
         if (
             type(max_live_codex_jobs) is not int
-            or max_live_codex_jobs not in {1, 2, 3}
+            or not 1 <= max_live_codex_jobs <= 10
             or control.get("codex_job_live") is not True
         ):
             raise ValueError("workflow manifest job limit is invalid")
@@ -4177,7 +4212,7 @@ def _verified_active_workspace(
             "input": input_data,
             "workspace_root": workspace_value,
         }
-        if max_live_codex_jobs in {2, 3}:
+        if max_live_codex_jobs > 1:
             digest_payload["max_live_codex_jobs"] = max_live_codex_jobs
         if (
             hashlib.sha256(_canonical_json(digest_payload).encode("utf-8")).hexdigest()
@@ -4205,7 +4240,9 @@ def _verified_active_workspace(
         RuntimeError,
         WorkflowServiceUnavailable,
     ):
-        raise WorkflowConcurrencyConflict("active workflow workspace cannot be verified") from None
+        raise WorkflowConcurrencyConflict(
+            "active workflow workspace cannot be verified", reason_code="state_inconsistent"
+        ) from None
 
 
 def _paths_overlap(first: Path, second: Path) -> bool:
@@ -4621,7 +4658,7 @@ def _inspect_run(
             raise ValueError("manifest live control is invalid")
         bridge_port = control.get("codex_bridge_port")
         if (
-            max_live_codex_jobs not in {1, 2, 3}
+            not 1 <= max_live_codex_jobs <= 10
             or control.get("codex_job_live") is not True
             or type(bridge_port) is not int
             or not 1 <= bridge_port <= 65535
@@ -4640,7 +4677,7 @@ def _inspect_run(
         definition = _strict_json(definition_text.encode("utf-8"))
         expected_task_identities: tuple[str, ...] = ()
         three_job_input_kind = "issues"
-        if max_live_codex_jobs in {2, 3}:
+        if max_live_codex_jobs > 1:
             from .interpreter import (
                 OwsError,
                 three_live_codex_job_input_kind,
@@ -4661,8 +4698,12 @@ def _inspect_run(
                 raise ValueError("multi-job workflow definition or input is invalid") from None
             if max_live_codex_jobs == 2:
                 expected_task_identities = _two_job_task_identities(definition)
-            else:
+            elif max_live_codex_jobs == 3:
                 expected_task_identities = _three_job_task_identities(definition, input_data)
+            else:
+                from .interpreter import _non_looped_codex_job_task_identities
+
+                expected_task_identities = _non_looped_codex_job_task_identities(definition)
         workspace = manifest_value.get("workspace_root")
         if not isinstance(workspace, str) or not Path(workspace).is_absolute():
             raise ValueError("manifest workspace is invalid")
@@ -4671,7 +4712,7 @@ def _inspect_run(
             "input": input_data,
             "workspace_root": workspace,
         }
-        if max_live_codex_jobs in {2, 3}:
+        if max_live_codex_jobs > 1:
             digest_payload["max_live_codex_jobs"] = max_live_codex_jobs
         digest = hashlib.sha256(_canonical_json(digest_payload).encode("utf-8")).hexdigest()
         if (
@@ -4731,7 +4772,7 @@ def _inspect_run(
     jobs_path = run_dir / "codex_jobs.sqlite"
     if jobs_path.exists() or jobs_path.is_symlink():
         try:
-            if max_live_codex_jobs in {2, 3}:
+            if max_live_codex_jobs > 1:
                 job_records, reconciliation_marker = _read_codex_jobs(
                     jobs_path,
                     row.workflow_id,
@@ -4763,7 +4804,7 @@ def _inspect_run(
     job_state = None if job_record is None else job_record.get("state")
     job_id = None if job_record is None else _optional_string(job_record.get("job_id"))
     thread_id = None if job_record is None else _optional_string(job_record.get("thread_id"))
-    if max_live_codex_jobs in {2, 3} and public_jobs:
+    if max_live_codex_jobs > 1 and public_jobs:
         job_id = public_jobs[-1].job_id
         thread_id = public_jobs[-1].thread_id
         job_state = public_jobs[-1].state
@@ -4836,6 +4877,23 @@ def _inspect_run(
             expected_job_count=len(expected_task_identities),
             input_kind=three_job_input_kind,
             input_data=input_data,
+            reconciliation_marker=reconciliation_marker,
+            dbos_invalid=dbos_invalid,
+            result_invalid=result_invalid,
+        )
+        return _mark_terminal_evidence_verified(inspection)
+
+    if max_live_codex_jobs >= 4:
+        inspection = _project_multi_job_run(
+            row,
+            worker_state=worker_state,
+            dbos_status=dbos_status,
+            result_value=result_value,
+            updated_at=base_updated,
+            jobs=public_jobs,
+            records=job_records,
+            expected_job_count=len(expected_task_identities),
+            max_live_codex_jobs=max_live_codex_jobs,
             reconciliation_marker=reconciliation_marker,
             dbos_invalid=dbos_invalid,
             result_invalid=result_invalid,
@@ -6668,9 +6726,9 @@ def _read_codex_jobs(
     *,
     max_jobs: int = 2,
 ) -> tuple[tuple[dict[str, Any], ...], bool]:
-    if type(max_jobs) is not int or max_jobs not in {1, 2, 3}:
+    if type(max_jobs) is not int or not 1 <= max_jobs <= 10:
         raise ValueError("strict job ledger limit is invalid")
-    mode_name = {1: "single-job", 2: "two-job", 3: "three-job"}[max_jobs]
+    mode_name = {1: "single-job", 2: "two-job", 3: "three-job"}.get(max_jobs, "multi-job")
     if (
         database.is_symlink()
         or not database.is_file()
@@ -6966,6 +7024,91 @@ def _project_three_job_run(
         if result_value is not None and not _three_job_result_matches(
             row, records, input_data, result_value, input_kind=input_kind
         ):
+            return inspection("unknown")
+        if (
+            worker_state == "completed"
+            and dbos_status in {"SUCCESS", "SUCCEEDED"}
+            and result_value is not None
+        ):
+            return inspection("succeeded", result_value)
+        if worker_state == "running":
+            return inspection("running")
+        return inspection("unknown")
+
+    if result_value is not None:
+        return inspection("unknown")
+    if worker_state == "completed" or dbos_status in {"SUCCESS", "SUCCEEDED"}:
+        return inspection("unknown")
+    if (
+        worker_state == "running"
+        or dbos_status
+        in {
+            "PENDING",
+            "ENQUEUED",
+            "RETRIES_EXCEEDED",
+            "RUNNING",
+        }
+        or records
+    ):
+        return inspection("running")
+    if row.state == "queued":
+        return inspection("queued")
+    if row.state == "failed_to_start":
+        return inspection("failed_to_start")
+    return inspection("needs_reconciliation")
+
+
+def _project_multi_job_run(
+    row: _RequestRow,
+    *,
+    worker_state: str,
+    dbos_status: str | None,
+    result_value: dict[str, Any] | None,
+    updated_at: str,
+    jobs: tuple[WorkflowJobSnapshot, ...],
+    records: tuple[dict[str, Any], ...],
+    expected_job_count: int,
+    max_live_codex_jobs: int,
+    reconciliation_marker: bool,
+    dbos_invalid: bool,
+    result_invalid: bool,
+) -> _RunInspection:
+    job_id = jobs[-1].job_id if jobs else None
+    thread_id = jobs[-1].thread_id if jobs else None
+
+    def inspection(status: str, result: dict[str, Any] | None = None) -> _RunInspection:
+        return _RunInspection(
+            status,
+            worker_state,
+            job_id,
+            thread_id,
+            result,
+            updated_at,
+            max_live_codex_jobs=max_live_codex_jobs,
+            jobs=jobs,
+        )
+
+    if reconciliation_marker or any(record["state"] == "MAYBE_SENT" for record in records):
+        return inspection("needs_reconciliation")
+    if any(record["state"] == "FAILED" for record in records) or dbos_status in {
+        "ERROR",
+        "CANCELLED",
+        "FAILED",
+    }:
+        return inspection("failed")
+    if worker_state == "failed":
+        return inspection("failed")
+    if any(record["state"] != "SUCCEEDED" for record in records[:-1]):
+        return inspection("needs_reconciliation")
+    if dbos_invalid:
+        return inspection("needs_reconciliation")
+    if result_invalid:
+        return inspection("unknown")
+
+    if len(records) == expected_job_count and all(
+        record["state"] == "SUCCEEDED" for record in records
+    ):
+        if result_value is not None and not _two_job_result_matches(row, records[-1], result_value):
             return inspection("unknown")
         if (
             worker_state == "completed"

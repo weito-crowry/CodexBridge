@@ -230,7 +230,7 @@ def test_update_reports_missing_and_stale_revisions(tmp_path: Path) -> None:
         (VALID_YAML + "\ud800", 1),
         (VALID_YAML, True),
         (VALID_YAML, 0),
-        (VALID_YAML, 4),
+        (VALID_YAML, 11),
     ],
     ids=[
         "empty",
@@ -239,7 +239,7 @@ def test_update_reports_missing_and_stale_revisions(tmp_path: Path) -> None:
         "invalid-unicode",
         "bool-profile",
         "low-profile",
-        "high-profile",
+        "above-limit-profile",
     ],
 )
 def test_validate_rejects_invalid_source_encoding_size_or_profile(

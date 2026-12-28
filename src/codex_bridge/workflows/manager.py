@@ -549,7 +549,7 @@ class WorkflowWorkerManager:
                     has_codex_jobs = classification.kind is StrictTaskTreeKind.STRICT_CODEX_JOB
                     has_agents = classification.kind is StrictTaskTreeKind.STRICT_AGENT
                     declared_jobs = manifest.get("max_live_codex_jobs")
-                    if type(declared_jobs) is not int or declared_jobs not in {1, 2, 3}:
+                    if type(declared_jobs) is not int or not 1 <= declared_jobs <= 10:
                         raise WorkflowManagerError("strict workflow job limit is invalid")
                     if max_live_codex_jobs != declared_jobs:
                         raise WorkflowManagerError("worker job limit does not match the manifest")
@@ -2481,13 +2481,10 @@ def _persisted_live_run_directories(
                     if jobs_path.exists() or jobs_path.is_symlink():
                         complete = False
                     continue
-                if type(
-                    pinned.max_live_codex_jobs
-                ) is not int or pinned.max_live_codex_jobs not in {
-                    1,
-                    2,
-                    3,
-                }:
+                if (
+                    type(pinned.max_live_codex_jobs) is not int
+                    or not 1 <= pinned.max_live_codex_jobs <= 10
+                ):
                     complete = False
                     continue
                 persisted.append(resolved)
@@ -2519,7 +2516,7 @@ def _persisted_live_run_directories(
         ):
             complete = False
             continue
-        if declared_limit in {2, 3} and manifest.get("workflow_source") != "ui-api":
+        if declared_limit > 1 and manifest.get("workflow_source") != "ui-api":
             complete = False
             continue
         persisted.append(resolved)
@@ -2556,16 +2553,16 @@ def _codex_job_live(
     control = manifest.get("control", {})
     if not isinstance(control, dict):
         raise WorkflowManagerError("workflow manifest control must be an object")
-    if type(max_live_codex_jobs) is not int or max_live_codex_jobs not in {1, 2, 3}:
-        raise WorkflowManagerError("worker max_live_codex_jobs must be the integer 1, 2, or 3")
+    if type(max_live_codex_jobs) is not int or not 1 <= max_live_codex_jobs <= 10:
+        raise WorkflowManagerError("worker max_live_codex_jobs must be an integer from 1 to 10")
     declared_limit = control.get("max_live_codex_jobs", 1)
-    if type(declared_limit) is not int or declared_limit not in {1, 2, 3}:
+    if type(declared_limit) is not int or not 1 <= declared_limit <= 10:
         raise WorkflowManagerError("workflow manifest max_live_codex_jobs is invalid")
     if declared_limit != max_live_codex_jobs:
         raise WorkflowManagerError("worker max_live_codex_jobs does not match the manifest")
     if declared_limit == 1 and "max_live_codex_jobs" in control:
         raise WorkflowManagerError("single-job manifests must omit max_live_codex_jobs")
-    if declared_limit in {2, 3}:
+    if declared_limit > 1:
         expected_control = {
             "codex_job_live",
             "codex_bridge_port",
@@ -2584,12 +2581,7 @@ def _codex_job_live(
             or control.get("codex_job_poll_interval_seconds") != 0.2
             or manifest.get("max_tasks") != 10_000
         ):
-            message = (
-                "two-job workflow manifest control is invalid"
-                if declared_limit == 2
-                else "three-job workflow manifest control is invalid"
-            )
-            raise WorkflowManagerError(message)
+            raise WorkflowManagerError("multi-job workflow manifest control is invalid")
     live = control.get("codex_job_live", False)
     if not isinstance(live, bool):
         raise WorkflowManagerError("workflow manifest codex_job_live must be a boolean")

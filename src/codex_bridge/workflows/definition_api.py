@@ -349,8 +349,11 @@ def create_workflow_definition_routes(
             return _invalid_error()
         except WorkflowRequestConflict:
             return JSONResponse({"error": "request_id_conflict"}, status_code=409)
-        except WorkflowConcurrencyConflict:
-            return JSONResponse({"error": "workflow_capacity_reached"}, status_code=409)
+        except WorkflowConcurrencyConflict as error:
+            return JSONResponse(
+                {"error": "workflow_capacity_reached", "reason_code": error.reason_code},
+                status_code=409,
+            )
         except WorkflowStartFailed as error:
             return JSONResponse(
                 {
@@ -1459,7 +1462,7 @@ def _mutation_fields(
 
 
 def _source_fields(source_yaml: object, profile: object) -> tuple[str, int]:
-    if not isinstance(source_yaml, str) or type(profile) is not int or profile not in {1, 2, 3}:
+    if not isinstance(source_yaml, str) or type(profile) is not int or not 1 <= profile <= 10:
         raise DefinitionInvalid("workflow definition fields are invalid")
     try:
         source_size = len(source_yaml.encode("utf-8", errors="strict"))

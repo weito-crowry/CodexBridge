@@ -119,8 +119,11 @@ def register_workflow_run_start_tool(
             return {"error": "invalid_workflow_request"}
         except WorkflowRequestConflict:
             return {"error": "request_id_conflict"}
-        except WorkflowConcurrencyConflict:
-            return {"error": "workflow_capacity_reached"}
+        except WorkflowConcurrencyConflict as error:
+            return {
+                "error": "workflow_capacity_reached",
+                "reason_code": error.reason_code,
+            }
         except WorkflowStartFailed as error:
             return _bounded_run_response(
                 {

@@ -58,7 +58,7 @@ class D6WorkflowVariableRuntimeAdapter(StrictWorkflowVariableRuntimeAdapter):
             if max_tasks is not None and (type(max_tasks) is not int or max_tasks < 1):
                 raise D6VariableRuntimeError()
             if max_live_codex_jobs is not None and (
-                type(max_live_codex_jobs) is not int or max_live_codex_jobs not in {1, 2, 3}
+                type(max_live_codex_jobs) is not int or not 1 <= max_live_codex_jobs <= 10
             ):
                 raise D6VariableRuntimeError()
             self._d6_checkpoint_identity_json = canonical_json(checkpoint_identity)
@@ -149,7 +149,7 @@ def d6_variable_checkpoint_context_json(
                 or type(max_tasks) is not int
                 or max_tasks < 1
                 or type(max_live_codex_jobs) is not int
-                or max_live_codex_jobs not in {1, 2, 3}
+                or not 1 <= max_live_codex_jobs <= 10
             ):
                 raise D6VariableRuntimeError()
             context["version"] = 3
@@ -747,7 +747,7 @@ def _parse_checkpoint_context(payload: str) -> dict[str, Any]:
                 type(value["max_tasks"]) is not int
                 or value["max_tasks"] < 1
                 or type(value["max_live_codex_jobs"]) is not int
-                or value["max_live_codex_jobs"] not in {1, 2, 3}
+                or not 1 <= value["max_live_codex_jobs"] <= 10
             )
         )
         or canonical_json(value) != payload

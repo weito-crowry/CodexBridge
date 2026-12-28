@@ -108,7 +108,7 @@ def _database(state_root: Path) -> Path:
     return state_root / "definitions.sqlite"
 
 
-def test_new_v2_initialization_is_explicit_and_legacy_repository_stays_v1_only(
+def test_new_v3_initialization_is_explicit_and_legacy_repository_stays_v1_only(
     tmp_path: Path,
 ) -> None:
     state_root = tmp_path / "state"
@@ -116,7 +116,7 @@ def test_new_v2_initialization_is_explicit_and_legacy_repository_stays_v1_only(
     store.initialize_new_database()
 
     with sqlite3.connect(_database(state_root)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
         names = {
             row[0]
             for row in connection.execute(
@@ -131,6 +131,72 @@ def test_new_v2_initialization_is_explicit_and_legacy_repository_stays_v1_only(
     }
     with pytest.raises(DefinitionRepositoryUnavailable):
         _legacy(state_root).get("00000000-0000-4000-8000-000000000001")
+
+
+def test_v1_to_v3_migration_preserves_legacy_hashes_and_writes_profile_ten(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "legacy-state"
+    legacy = _legacy(state_root)
+    original = legacy.create(
+        mutation_request_id="legacy-profile-one",
+        source_yaml=VALID_YAML,
+        max_live_codex_jobs=1,
+    )
+    store = _strict(state_root)
+    store.migrate_v1_to_v3(backup_path=state_root / "definitions-v1.snapshot")
+
+    migrated = store.get(original.definition_id, revision=1)
+    profile_ten = store.create(
+        mutation_request_id="profile-ten-create",
+        source_yaml=VALID_YAML,
+        max_live_codex_jobs=10,
+    )
+
+    assert migrated.source_yaml == original.source_yaml
+    assert migrated.source_sha256 == original.source_sha256
+    assert migrated.canonical_sha256 == original.canonical_sha256
+    assert migrated.etag == original.etag
+    assert migrated.max_live_codex_jobs == 1
+    assert (
+        profile_ten.max_live_codex_jobs
+        == store.get(profile_ten.definition_id).max_live_codex_jobs
+        == 10
+    )
+    with sqlite3.connect(_database(state_root)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
+
+
+def test_v2_to_v3_migration_preserves_contract_rows_and_allows_profile_ten(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "strict-v2-state"
+    store = StrictWorkflowDefinitionStore(state_root, schema_version=2)
+    store.initialize_new_database()
+    original = store.create(
+        mutation_request_id="strict-v2-create",
+        source_yaml=VALID_YAML,
+        max_live_codex_jobs=1,
+        contract=_contract(),
+    )
+    identity_before = store.create_verified_backup(state_root / "before-v3.snapshot", version=2)
+
+    store.migrate_v2_to_v3(backup_path=state_root / "definitions-v2.snapshot")
+    migrated = store.get(original.definition_id, revision=1)
+    profile_ten = store.create(
+        mutation_request_id="strict-v3-profile-ten",
+        source_yaml=VALID_YAML,
+        max_live_codex_jobs=10,
+        contract=_contract(default="profile-ten"),
+    )
+
+    assert migrated == original
+    assert migrated.max_live_codex_jobs == 1
+    assert profile_ten.max_live_codex_jobs == 10
+    assert identity_before.definition_count == 1
+    assert identity_before.revision_count == 1
+    with sqlite3.connect(_database(state_root)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
 
 
 def test_migration_preserves_legacy_revisions_etags_hashes_and_replays(tmp_path: Path) -> None:

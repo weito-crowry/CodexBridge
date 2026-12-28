@@ -459,7 +459,7 @@ class WorkflowDefinitionEditorWidget(QWidget):
         settings_row = QHBoxLayout()
         settings_row.addWidget(QLabel(tr("Maximum live Codex jobs"), edit_group))
         self.job_count_spin = QSpinBox(edit_group)
-        self.job_count_spin.setRange(1, 3)
+        self.job_count_spin.setRange(1, 10)
         self.job_count_spin.valueChanged.connect(self._draft_changed)
         settings_row.addWidget(self.job_count_spin)
         settings_row.addStretch(1)

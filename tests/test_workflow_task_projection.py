@@ -263,7 +263,7 @@ class FakeWorkerManager:
     ) -> object:
         assert mode == "start"
         assert workspace_root is not None
-        assert max_live_codex_jobs in {1, 2, 3}
+        assert type(max_live_codex_jobs) is int and 1 <= max_live_codex_jobs <= 10
         (run_dir / "worker-entry-status.json").write_text(
             json.dumps({"state": "running", "exit_code": None, "error_code": None}),
             encoding="utf-8",
@@ -1258,6 +1258,69 @@ async def test_three_job_v2_ledger_projects_repeated_loop_node_executions(tmp_pa
     assert node["state"] == "running"
     assert len(node["executions"]) == 3
     assert [item["job_id"] for item in node["executions"]] == [job["job_id"] for job in jobs]
+
+
+@pytest.mark.asyncio
+async def test_profile_ten_persists_and_projects_all_static_job_rows(tmp_path: Path) -> None:
+    definition = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "codexbridge",
+            "name": "profile-ten-projection",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [
+            {
+                f"job{index}": {
+                    "call": "codex-job",
+                    "with": {"prompt": f"projection prompt {index}"},
+                }
+            }
+            for index in range(10)
+        ],
+    }
+    service, snapshot, run_dir = await _running_service(
+        tmp_path,
+        definition,
+        max_live_codex_jobs=10,
+    )
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["control"]["max_live_codex_jobs"] == 10
+    adapter = CodexJobAdapter(run_dir / "codex_jobs.sqlite")
+    jobs = [
+        adapter.prepare_job(
+            snapshot.workflow_id,
+            f"do[{index}].job{index}",
+            f"projection prompt {index}",
+            run_dir,
+            port=18001,
+            workspace_root=tmp_path / "workspace",
+            allowed_roots=(str(tmp_path),),
+            max_jobs_per_workflow=10,
+        )
+        for index in range(10)
+    ]
+    writer = NodeEventWriter(run_dir, workflow_id=snapshot.workflow_id, run_id=snapshot.run_id)
+    for index in range(10):
+        writer.observe(
+            _InterpreterEvent(
+                "task_started",
+                node_id=f"/do/{index}/job{index}",
+                task_identity=f"do[{index}].job{index}",
+                operation="call",
+            )
+        )
+    writer.close()
+
+    projection = await service.get_workflow_tasks(snapshot.workflow_id)
+    by_id = {node["node_id"]: node for node in projection["nodes"]}
+
+    assert len(jobs) == 10
+    for index, job in enumerate(jobs):
+        node = by_id[f"/do/{index}/job{index}"]
+        assert node["state"] == "running"
+        assert node["executions"][0]["job_id"] == job["job_id"]
 
 
 async def _successful_fake_run(

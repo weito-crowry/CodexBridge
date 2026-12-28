@@ -298,7 +298,7 @@ def register_workflow_definition_tools(
                 return {"error": "workflow_definition_invalid"}
             if not isinstance(source_yaml, str):
                 return {"error": "invalid_workflow_definition"}
-            if type(max_live_codex_jobs) is not int or max_live_codex_jobs not in {1, 2, 3}:
+            if type(max_live_codex_jobs) is not int or not 1 <= max_live_codex_jobs <= 10:
                 return {"error": "invalid_workflow_definition"}
             assert repository is not None
             try:
@@ -344,7 +344,7 @@ def register_workflow_definition_tools(
                 return {"error": "workflow_definition_invalid"}
             if not isinstance(source_yaml, str):
                 return {"error": "invalid_workflow_definition"}
-            if type(max_live_codex_jobs) is not int or max_live_codex_jobs not in {1, 2, 3}:
+            if type(max_live_codex_jobs) is not int or not 1 <= max_live_codex_jobs <= 10:
                 return {"error": "invalid_workflow_definition"}
             assert repository is not None
             try:
@@ -418,7 +418,7 @@ def register_workflow_definition_tools(
                 not isinstance(mutation_request_id, str)
                 or not isinstance(source_yaml, str)
                 or type(max_live_codex_jobs) is not int
-                or max_live_codex_jobs not in {1, 2, 3}
+                or not 1 <= max_live_codex_jobs <= 10
             ):
                 return {"error": "invalid_workflow_definition"}
             assert repository is not None
@@ -477,7 +477,7 @@ def register_workflow_definition_tools(
                 or not isinstance(mutation_request_id, str)
                 or not isinstance(source_yaml, str)
                 or type(max_live_codex_jobs) is not int
-                or max_live_codex_jobs not in {1, 2, 3}
+                or not 1 <= max_live_codex_jobs <= 10
             ):
                 return {"error": "invalid_workflow_definition"}
             assert repository is not None

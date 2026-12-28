@@ -99,8 +99,8 @@ def create_workflow_routes(
             if not isinstance(workspace_root, str):
                 raise WorkflowRequestError("workspace_root must be an absolute path")
             max_live_codex_jobs = payload.get("max_live_codex_jobs", 1)
-            if type(max_live_codex_jobs) is not int or max_live_codex_jobs not in {1, 2, 3}:
-                raise WorkflowRequestError("max_live_codex_jobs must be the integer 1, 2, or 3")
+            if type(max_live_codex_jobs) is not int or not 1 <= max_live_codex_jobs <= 10:
+                raise WorkflowRequestError("max_live_codex_jobs must be an integer from 1 to 10")
             if not ready():
                 return JSONResponse({"error": "bridge_not_ready"}, status_code=503)
             snapshot = await service.start_workflow(
@@ -115,8 +115,11 @@ def create_workflow_routes(
             return JSONResponse({"error": "invalid_workflow_request"}, status_code=400)
         except WorkflowRequestConflict:
             return JSONResponse({"error": "request_id_conflict"}, status_code=409)
-        except WorkflowConcurrencyConflict:
-            return JSONResponse({"error": "workflow_capacity_reached"}, status_code=409)
+        except WorkflowConcurrencyConflict as error:
+            return JSONResponse(
+                {"error": "workflow_capacity_reached", "reason_code": error.reason_code},
+                status_code=409,
+            )
         except WorkflowStartFailed as error:
             return JSONResponse(
                 {
@@ -777,7 +780,7 @@ def _snapshot_json(snapshot: WorkflowSnapshot) -> dict[str, object]:
         result["job_id"] = snapshot.job_id
     if snapshot.thread_id is not None:
         result["thread_id"] = snapshot.thread_id
-    if snapshot.max_live_codex_jobs in {2, 3}:
+    if snapshot.max_live_codex_jobs > 1:
         result["max_live_codex_jobs"] = snapshot.max_live_codex_jobs
         result["jobs"] = [
             {
