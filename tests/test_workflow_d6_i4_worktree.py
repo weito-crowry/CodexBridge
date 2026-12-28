@@ -1,0 +1,603 @@
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from codex_bridge.workflows.d6_git_branch_runtime import run_d6_git_branch_action
+from codex_bridge.workflows.git_worktree import (
+    WorktreeClaimStore,
+    WorktreeFailure,
+    prepare_worktree_operation,
+    release_worktree_claims_after_terminal,
+)
+
+
+def _git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", os.fspath(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    return result.stdout.strip()
+
+
+def _repository(tmp_path: Path) -> tuple[Path, str]:
+    repository = tmp_path / "repo"
+    remote = tmp_path / "remote.git"
+    subprocess.run(
+        ["git", "init", "--initial-branch=main", os.fspath(repository)],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["git", "init", "--bare", os.fspath(remote)],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    _git(repository, "config", "user.name", "Workflow Test")
+    _git(repository, "config", "user.email", "workflow-test@example.invalid")
+    (repository / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(repository, "add", "--", "base.txt")
+    _git(repository, "commit", "-m", "base")
+    _git(repository, "remote", "add", "origin", os.fspath(remote))
+    _git(repository, "push", "-u", "origin", "main")
+    _git(repository, "fetch", "origin")
+    (tmp_path / "worktrees").mkdir()
+    return repository, _git(repository, "rev-parse", "HEAD")
+
+
+def _identity(
+    run_id: str = "worktree-run-1", workflow_id: str = "worktree-workflow-1"
+) -> dict[str, str]:
+    return {
+        "execution_kind": "d6-root-v1",
+        "run_id": run_id,
+        "workflow_id": workflow_id,
+        "source_sha256": "1" * 64,
+        "contract_sha256": "2" * 64,
+        "binding_digest": "3" * 64,
+        "graph_sha256": "4" * 64,
+    }
+
+
+def _runtime_args(
+    repo: Path,
+    state_root: Path,
+    *,
+    run_id: str = "worktree-run-1",
+    workflow_id: str = "worktree-workflow-1",
+    worktree_path: Path | None = None,
+    branch_ref: str = "refs/heads/topic/worktree",
+) -> dict[str, object]:
+    path = worktree_path or repo.parent / "worktrees" / "topic-worktree"
+    arguments = {
+        "operation": "prepare_worktree",
+        "worktree_path": os.fspath(path),
+        "branch_ref": branch_ref,
+        "base_ref": "refs/remotes/origin/main",
+    }
+    return {
+        "execution_identity": _identity(run_id, workflow_id),
+        "source_sha256": "1" * 64,
+        "contract_sha256": "2" * 64,
+        "binding_digest": "3" * 64,
+        "graph_sha256": "4" * 64,
+        "node_pointer": "/do/0",
+        "iteration_vector": (),
+        "task_name": "prepare-worktree",
+        "task_identity": "$[0].prepare-worktree",
+        "task_spec": {"call": "codexbridge-git", "with": arguments},
+        "arguments": arguments,
+        "workspace_root": os.fspath(repo),
+        "allowed_roots": (os.fspath(repo.parent),),
+        "state_root": os.fspath(state_root),
+    }
+
+
+def _install_memory_steps(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    from codex_bridge.workflows import d6_git_branch_runtime
+
+    journal: dict[str, str] = {}
+
+    def memory_step(step_name: str):
+        def invoke(**kwargs: object) -> str:
+            if step_name not in journal:
+                journal[step_name] = d6_git_branch_runtime._git_branch_step_body(**kwargs)
+            return journal[step_name]
+
+        return invoke
+
+    monkeypatch.setattr(d6_git_branch_runtime, "_git_branch_step", memory_step)
+    return journal
+
+
+def _direct_prepare(
+    repo: Path,
+    state_root: Path,
+    *,
+    run_id: str,
+    workflow_id: str,
+    worktree_path: Path,
+    branch_ref: str,
+    operation_digest: str = "a" * 64,
+) -> dict[str, object]:
+    return prepare_worktree_operation(
+        os.fspath(repo),
+        allowed_roots=(os.fspath(repo.parent),),
+        state_root=state_root,
+        run_id=run_id,
+        workflow_id=workflow_id,
+        operation_identity_digest=operation_digest,
+        arguments={
+            "operation": "prepare_worktree",
+            "worktree_path": os.fspath(worktree_path),
+            "branch_ref": branch_ref,
+            "base_ref": "refs/remotes/origin/main",
+        },
+    )
+
+
+def test_worktree_claim_keys_are_atomic_and_distinct_claims_can_run_in_parallel(
+    tmp_path: Path,
+) -> None:
+    repository, _ = _repository(tmp_path)
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    worktrees = tmp_path / "worktrees"
+
+    def claim(run_id: str, path: Path, branch: str) -> dict[str, object]:
+        return _direct_prepare(
+            repository,
+            state_root,
+            run_id=run_id,
+            workflow_id=f"workflow-{run_id}",
+            worktree_path=path,
+            branch_ref=branch,
+        )
+
+    shared_path = worktrees / "shared"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = tuple(
+            pool.map(
+                lambda pair: claim(*pair),
+                (
+                    ("claim-run-a", shared_path, "refs/heads/topic/shared"),
+                    ("claim-run-b", shared_path, "refs/heads/topic/shared"),
+                ),
+            )
+        )
+    assert sum(result["ok"] is True for result in outcomes) == 1
+    assert sum(result["status"] == "blocked" for result in outcomes) == 1
+
+    same_branch_other_path = claim(
+        "claim-run-c", worktrees / "different-path", "refs/heads/topic/shared"
+    )
+    same_path_other_branch = claim("claim-run-d", shared_path, "refs/heads/topic/other")
+    assert same_branch_other_path["status"] == "blocked"
+    assert same_path_other_branch["status"] == "blocked"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        distinct = tuple(
+            pool.map(
+                lambda pair: claim(*pair),
+                (
+                    ("parallel-run-a", worktrees / "parallel-a", "refs/heads/topic/a"),
+                    ("parallel-run-b", worktrees / "parallel-b", "refs/heads/topic/b"),
+                ),
+            )
+        )
+    assert all(result["ok"] is True for result in distinct)
+
+
+def test_worktree_claim_replay_is_idempotent_and_same_run_different_request_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, _ = _repository(tmp_path)
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    worktree_path = tmp_path / "worktrees" / "topic"
+    _install_memory_steps(monkeypatch)
+    arguments = _runtime_args(repository, state_root, worktree_path=worktree_path)
+
+    first = run_d6_git_branch_action(**arguments)
+    replay = run_d6_git_branch_action(**arguments)
+
+    assert first["ok"] is True
+    assert first["status"] == "prepared"
+    assert first["worktree_path"] == os.fspath(worktree_path.resolve())
+    assert replay == first
+    assert _git(worktree_path, "branch", "--show-current") == "topic/worktree"
+
+    different = _direct_prepare(
+        repository,
+        state_root,
+        run_id="worktree-run-1",
+        workflow_id="worktree-workflow-1",
+        worktree_path=tmp_path / "worktrees" / "different",
+        branch_ref="refs/heads/topic/different",
+        operation_digest="a" * 64,
+    )
+    assert different["status"] == "blocked"
+
+
+def test_existing_matching_worktree_is_reused_without_moving_its_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, base_oid = _repository(tmp_path)
+    worktree_path = tmp_path / "worktrees" / "existing"
+    _git(
+        repository,
+        "worktree",
+        "add",
+        "-b",
+        "topic/existing",
+        "--",
+        os.fspath(worktree_path),
+        "refs/remotes/origin/main",
+    )
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    _install_memory_steps(monkeypatch)
+
+    result = run_d6_git_branch_action(
+        **_runtime_args(
+            repository,
+            state_root,
+            worktree_path=worktree_path,
+            branch_ref="refs/heads/topic/existing",
+        )
+    )
+
+    assert result["ok"] is True
+    assert result["status"] == "reused"
+    assert result["head"] == base_oid
+    assert _git(repository, "rev-parse", "refs/heads/topic/existing") == base_oid
+
+
+def test_prunable_worktree_record_is_blocked_without_recreating_its_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, _ = _repository(tmp_path)
+    worktree_path = tmp_path / "worktrees" / "prunable"
+    _git(
+        repository,
+        "worktree",
+        "add",
+        "-b",
+        "topic/prunable",
+        "--",
+        os.fspath(worktree_path),
+        "refs/remotes/origin/main",
+    )
+    shutil.rmtree(worktree_path)
+    listing = subprocess.run(
+        ["git", "-C", os.fspath(repository), "worktree", "list", "--porcelain", "-z"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    assert b"prunable\0" in listing
+
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    _install_memory_steps(monkeypatch)
+    result = run_d6_git_branch_action(
+        **_runtime_args(
+            repository,
+            state_root,
+            worktree_path=worktree_path,
+            branch_ref="refs/heads/topic/prunable",
+        )
+    )
+
+    assert result["ok"] is False
+    assert result["status"] == "blocked"
+    assert not worktree_path.exists()
+
+
+def test_foreign_repository_path_and_branch_checked_out_elsewhere_are_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, _ = _repository(tmp_path)
+    foreign, _ = _repository(tmp_path / "foreign")
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    _install_memory_steps(monkeypatch)
+
+    foreign_result = run_d6_git_branch_action(
+        **_runtime_args(
+            repository,
+            state_root,
+            worktree_path=foreign,
+            branch_ref="refs/heads/topic/foreign",
+        )
+    )
+    active_branch_result = run_d6_git_branch_action(
+        **_runtime_args(
+            repository,
+            state_root,
+            run_id="worktree-run-main",
+            workflow_id="worktree-workflow-main",
+            worktree_path=tmp_path / "worktrees" / "main",
+            branch_ref="refs/heads/main",
+        )
+    )
+
+    assert foreign_result["ok"] is False
+    assert foreign_result["status"] == "blocked"
+    assert active_branch_result["ok"] is False
+    assert active_branch_result["status"] == "blocked"
+    assert _git(repository, "branch", "--show-current") == "main"
+    assert not (tmp_path / "worktrees" / "main").exists()
+
+
+def test_existing_branch_change_is_not_overwritten_or_switched(tmp_path: Path) -> None:
+    repository, base_oid = _repository(tmp_path)
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    worktree_path = tmp_path / "worktrees" / "existing-branch"
+    _git(repository, "branch", "topic/existing", base_oid)
+    prepared = _direct_prepare(
+        repository,
+        state_root,
+        run_id="existing-branch-run",
+        workflow_id="existing-branch-workflow",
+        worktree_path=worktree_path,
+        branch_ref="refs/heads/topic/existing",
+    )
+    assert prepared["ok"] is True
+    (repository / "second.txt").write_text("second\n", encoding="utf-8")
+    _git(repository, "add", "--", "second.txt")
+    _git(repository, "commit", "-m", "second")
+    other_oid = _git(repository, "rev-parse", "HEAD")
+    _git(repository, "update-ref", "refs/heads/topic/existing", other_oid)
+    from codex_bridge.workflows.git_worktree import apply_prepared_worktree_operation
+
+    applied = apply_prepared_worktree_operation(
+        prepared,
+        os.fspath(repository),
+        allowed_roots=(os.fspath(repository.parent),),
+        state_root=state_root,
+        run_id="existing-branch-run",
+        workflow_id="existing-branch-workflow",
+        operation_identity_digest="a" * 64,
+        arguments={
+            "operation": "prepare_worktree",
+            "worktree_path": os.fspath(worktree_path),
+            "branch_ref": "refs/heads/topic/existing",
+            "base_ref": "refs/remotes/origin/main",
+        },
+    )
+
+    assert applied["ok"] is False
+    assert applied["status"] == "blocked"
+    assert _git(repository, "rev-parse", "refs/heads/topic/existing") == other_oid
+    assert _git(repository, "branch", "--show-current") == "main"
+    assert _git(repository, "rev-parse", "HEAD") == other_oid
+
+
+def test_crash_after_git_add_reconciles_from_porcelain_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, _ = _repository(tmp_path)
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    journal = _install_memory_steps(monkeypatch)
+    from codex_bridge.workflows import git_worktree
+
+    original_run = git_worktree._git_run
+    lost_response = False
+
+    def lose_worktree_add_response(args, **kwargs):
+        nonlocal lost_response
+        output = original_run(args, **kwargs)
+        if args[:2] == ["worktree", "add"] and output.returncode == 0 and not lost_response:
+            lost_response = True
+            raise KeyboardInterrupt
+        return output
+
+    monkeypatch.setattr(git_worktree, "_git_run", lose_worktree_add_response)
+    arguments = _runtime_args(repository, state_root)
+    with pytest.raises(KeyboardInterrupt):
+        run_d6_git_branch_action(**arguments)
+
+    recovered = run_d6_git_branch_action(**arguments)
+
+    assert recovered["ok"] is True
+    assert recovered["status"] == "reused"
+    assert lost_response is True
+    assert len(journal) == 2
+    assert _git(Path(recovered["worktree_path"]), "branch", "--show-current") == "topic/worktree"
+
+
+def test_dirty_source_checkout_is_preserved_and_worktree_cwd_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, _ = _repository(tmp_path)
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    modified = repository / "base.txt"
+    modified.write_text("dirty source\n", encoding="utf-8")
+    untracked = repository / "untracked source.txt"
+    untracked.write_text("keep\n", encoding="utf-8")
+    before = _git(repository, "status", "--porcelain=v1", "-z")
+    _install_memory_steps(monkeypatch)
+    result = run_d6_git_branch_action(**_runtime_args(repository, state_root))
+    after = _git(repository, "status", "--porcelain=v1", "-z")
+
+    assert result["ok"] is True
+    assert after == before
+    assert modified.read_text(encoding="utf-8") == "dirty source\n"
+    assert untracked.read_text(encoding="utf-8") == "keep\n"
+    assert Path(result["worktree_path"]).is_dir()
+
+    from codex_bridge.workflows.agent_contracts import AgentRequest
+    from codex_bridge.workflows.codex_agent_provider import CodexAgentProvider
+
+    provider = CodexAgentProvider(
+        port=18001,
+        allowed_roots=(os.fspath(tmp_path),),
+        workspace_root=os.fspath(repository),
+        http_client=SimpleNamespace(port=18001),
+    )
+    context = provider.capabilities("default").target_context
+    request = AgentRequest(
+        operation="invoke",
+        provider="codex",
+        target="default",
+        target_context=context,
+        session={"mode": "new"},
+        handle=None,
+        options={"cwd": result["worktree_path"]},
+        prompt="inspect the worktree",
+        response={"format": "text"},
+        wait=False,
+        timeout_seconds=None,
+    )
+    assert provider.prepare(request, context).options == {"cwd": result["worktree_path"]}
+
+
+def test_claim_survives_store_restart_and_only_verified_terminal_releases_it(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    database = WorktreeClaimStore(state_root)
+    database.claim(
+        run_id="terminal-run",
+        workflow_id="terminal-workflow",
+        repository_common_dir=os.fspath(tmp_path / "repo" / ".git"),
+        worktree_path=os.fspath(tmp_path / "worktrees" / "terminal"),
+        branch_ref="refs/heads/topic/terminal",
+        base_ref="refs/remotes/origin/main",
+        base_oid="1" * 40,
+        request_digest="2" * 64,
+    )
+
+    reopened = WorktreeClaimStore(state_root)
+    assert reopened.find_run("terminal-run") is not None
+    assert release_worktree_claims_after_terminal(state_root, None) is False
+    assert reopened.find_run("terminal-run") is not None
+    with pytest.raises(WorktreeFailure) as error:
+        reopened.claim(
+            run_id="another-run",
+            workflow_id="another-workflow",
+            repository_common_dir=os.fspath(tmp_path / "repo" / ".git"),
+            worktree_path=os.fspath(tmp_path / "worktrees" / "elsewhere"),
+            branch_ref="refs/heads/topic/terminal",
+            base_ref="refs/remotes/origin/main",
+            base_oid="1" * 40,
+            request_digest="3" * 64,
+        )
+    assert error.value.reason == "worktree_claim_conflict"
+
+    assert (
+        release_worktree_claims_after_terminal(state_root, ("terminal-workflow", "terminal-run"))
+        is True
+    )
+    assert WorktreeClaimStore(state_root).find_run("terminal-run") is None
+
+
+def test_worktree_operation_is_registered_in_d6_checkpoint_and_console_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, _ = _repository(tmp_path)
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    journal = _install_memory_steps(monkeypatch)
+    arguments = _runtime_args(repository, state_root)
+    run_d6_git_branch_action(**arguments)
+
+    from codex_bridge.console.workflow_execution_projection import _checkpoint_operations
+    from codex_bridge.workflows.contracts import canonical_json, parse_strict_json
+    from codex_bridge.workflows.d6_checkpoint_evidence import _CheckpointScope, _decode_git_branch
+    from codex_bridge.workflows.d6_execution_projection import _checkpoint_json
+    from codex_bridge.workflows.d6_git_branch_runtime import _logical_identity, _step_name
+
+    identity = arguments["execution_identity"]
+    task_spec = arguments["task_spec"]
+    assert type(identity) is dict and type(task_spec) is dict
+    logical = _logical_identity(identity, "/do/0", [])
+    step_name = _step_name("prepare_worktree", "prepare", logical)
+    envelope = parse_strict_json(journal[step_name])
+    assert type(envelope) is dict
+    revision = SimpleNamespace(
+        source_sha256=identity["source_sha256"],
+        contract_sha256=identity["contract_sha256"],
+        binding_digest=identity["binding_digest"],
+    )
+    scope = _CheckpointScope(
+        execution_identity=identity,
+        execution_identity_json=canonical_json(identity),
+        execution_id=identity["run_id"],
+        workflow_id=identity["workflow_id"],
+        definition_id="00000000-0000-4000-8000-000000000001",
+        definition_revision=1,
+        revision=revision,
+        task_map={"/do/0": ("prepare-worktree", "call", task_spec)},
+        loop_plan=SimpleNamespace(
+            is_d5_revision=True,
+            task_scopes=(SimpleNamespace(node_pointer="/do/0", enclosing_loop_pointers=()),),
+        ),
+        workspace_root=os.fspath(repository),
+        max_tasks=10,
+    )
+    evidence = _decode_git_branch(
+        SimpleNamespace(function_id=7, function_name=step_name),
+        scope,
+        "git_worktree_prepare",
+        envelope,
+    )
+
+    assert evidence.operation_kind == "git_worktree_prepare"
+    assert evidence.phase == "prepare"
+    assert evidence.operation_ok is True
+    projected = _checkpoint_json(evidence)
+    console_checkpoint = _checkpoint_operations([projected], identity["run_id"], {})
+    assert console_checkpoint is not None
+    assert console_checkpoint[0].operation_kind == "git_worktree_prepare"
+
+
+def test_worktree_definition_requires_an_explicit_remote_base_ref() -> None:
+    from codex_bridge.workflows.contracts import DRAFT_2020_12, compile_contract
+    from codex_bridge.workflows.interpreter import OwsError, _validate_d6_git_call
+
+    schema = {
+        "$schema": DRAFT_2020_12,
+        "type": "object",
+        "additionalProperties": False,
+    }
+    contract = compile_contract(
+        {
+            "contract_version": 1,
+            "input_schema": schema,
+            "output_schema": schema,
+            "variables": [],
+        }
+    )
+    valid = {
+        "operation": "prepare_worktree",
+        "worktree_path": os.fspath(Path.cwd() / "worktree-test"),
+        "branch_ref": "refs/heads/topic/test",
+        "base_ref": "refs/remotes/origin/main",
+    }
+    _validate_d6_git_call(valid, "task", frozenset(), contract)
+
+    with pytest.raises(OwsError):
+        _validate_d6_git_call(
+            {**valid, "base_ref": "refs/heads/main"},
+            "task",
+            frozenset(),
+            contract,
+        )

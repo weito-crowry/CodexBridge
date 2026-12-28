@@ -1020,9 +1020,20 @@ def _make_runtime_handlers(
                     workspace_root=snapshot.context.manifest.workspace_root,
                     allowed_roots=tuple(allowed_roots),
                 )
-            if operation in {"fetch", "inspect_branch", "create_branch", "switch_branch"}:
+            if operation in {
+                "fetch",
+                "inspect_branch",
+                "create_branch",
+                "switch_branch",
+                "prepare_worktree",
+            }:
                 from .d6_git_branch_runtime import run_d6_git_branch_action
 
+                state_root = (
+                    str(Path(root_directory).resolve(strict=True).parent)
+                    if operation == "prepare_worktree"
+                    else None
+                )
                 return run_d6_git_branch_action(
                     execution_identity=execution_identity,
                     source_sha256=str(execution_identity["source_sha256"]),
@@ -1037,6 +1048,7 @@ def _make_runtime_handlers(
                     arguments=arguments,
                     workspace_root=snapshot.context.manifest.workspace_root,
                     allowed_roots=tuple(allowed_roots),
+                    state_root=state_root,
                 )
             if operation == "execute":
                 if task_spec.get("call") != "codexbridge-command":

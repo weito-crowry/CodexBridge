@@ -145,6 +145,7 @@
   "git_branch_create": "Git branch create",
   "git_branch_inspect": "Git branch inspect",
   "git_branch_switch": "Git branch switch",
+  "git_worktree_prepare": "Git worktree prepare",
   "git_fetch": "Git fetch",
   "git_observe": "Git observe",
   "command_execute": "コマンド実行",

@@ -367,6 +367,8 @@ def _checkpoint_kind(function_name: object) -> CheckpointOperationKind | None:
         return "git_branch_create"
     if function_name.startswith("d6-git-switch-branch-"):
         return "git_branch_switch"
+    if function_name.startswith("d6-git-prepare-worktree-"):
+        return "git_worktree_prepare"
     if function_name.startswith("d6-command-"):
         return "command_execute"
     return None
@@ -406,6 +408,7 @@ def _decode_git_branch(
         "git_branch_inspect": "inspect_branch",
         "git_branch_create": "create_branch",
         "git_branch_switch": "switch_branch",
+        "git_worktree_prepare": "prepare_worktree",
     }
     operation = operation_by_kind.get(kind)
     if operation is None or envelope.get("version") != 1 or set(envelope) != _GIT_BRANCH_KEYS:

@@ -4363,7 +4363,13 @@ def _inspect_run(
                 worker_status=worker_status,
                 **inspect_kwargs,
             )
-            return _mark_terminal_evidence_verified(inspection)
+            inspection = _mark_terminal_evidence_verified(inspection)
+            terminal_identity = _verified_terminal_evidence_identity(row, inspection)
+            if terminal_identity is not None:
+                from .git_worktree import release_worktree_claims_after_terminal
+
+                release_worktree_claims_after_terminal(state_root, terminal_identity)
+            return inspection
         strict_verification = verify_strict_reserved_readonly(
             state_root,
             row.run_id,
