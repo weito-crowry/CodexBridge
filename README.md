@@ -268,6 +268,9 @@ a stable `mutation_id` and a `change` object. Use `{"action":"import","source":.
 the returned PRE or POST source. Saves that exceed the complete profile response budget return
 `debug_profile_too_large`. For oversized profiles saved by earlier versions, use
 `workflow_debug_profile_metadata` to find the revision and pin keys for targeted edits or removal.
+`workflow_execution_preview` uses one exact profile revision and invocation to show a read-only
+Single, To, From or Resume plan. HTTP `/ui-api/control/workflow-debug/preview` and MCP share the
+same bounded result; preview does not start a worker or write run state.
 See the [R2 contract](docs/workflow-design/phases/R2-data-inspector-and-debug-profiles.md)
 for the response budget, recovery procedure and matching local UI endpoints.
 

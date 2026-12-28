@@ -51,6 +51,7 @@ UI API は既存の認証付き loopback に `POST /ui-api/control/workflow-debu
 | profiles | `workflow_debug_profiles_list` | definition_id、任意の profile_id、limit、offset。値を含まない履歴 |
 | profile | `workflow_debug_profile_get` | definition_id、profile_id、任意の revision。省略時は最新の固定値を返す |
 | profile_metadata | `workflow_debug_profile_metadata` | definition_id、profile_id、任意の revision。offset で固定キーを100件ずつ取得、または pin_keys で最大2件の一致を確認 |
+| preview | `workflow_execution_preview` | workflow_id、run_id、任意の execution_id、profile_id と exact profile_revision、mode、invocation、任意の explicit_inputs |
 | save | `workflow_debug_profile_save` | definition_id、definition_revision、profile_id、expected_revision、mutation_id、change |
 
 保存は `write`、ほかは `read`。応答上限は HTTP 256 KiB、MCP 64 KiB。上限超過は `response_too_large`。変数を含められないときは GUI が変数なしで再読込する。実行開始権限を付与しない。
@@ -93,7 +94,7 @@ INPUT は `input.from` の評価後にノードへ渡る値。OUTPUT は `output
 
 ### R3 との分担
 
-通常の Full 実行は保存済み profile を参照しない。将来の明示的なデバッグ実行は新 Run に profile revision・digest と値を固定し、明示入力、固定値、継承、通常の上流処理の順で解決する。固定 INPUT ではその値を作る上流処理を省き、固定 OUTPUT では対象の外部処理と出力変換を省く。後続の export と制御には変換済みの値を一度だけ渡す。部分実行計画、dispatch が発生しないことの実証、新 Run への lineage 記録は R3 #894 の対象。
+通常の Full 実行は保存済み profile を参照しない。R3-A は `workflow_execution_preview` と HTTP `/ui-api/control/workflow-debug/preview` で、同じ読み取り専用 planner の結果を返す。Single は指定 invocation のみ、To は先頭から対象を含む境界まで、From は対象から後続、Resume は検証済み POST `next_position` から計画する。PRE の保存順を scope・call path・iteration・control と照合し、明示入力、固定値、継承、通常評価の順に表示する。JSON null と欠落は区別する。入力 PIN は固定入力値として計画に表示し、呼び出しを含むノードの実行可否は状態証拠に沿って判定する。出力 PIN は POST 状態証拠がある場合だけ skip 候補とし、証拠不足や未確定副作用は未解決で返す。分岐・loop・child の未確定な後続経路は推測しない。完了済み副作用は保存結果を再利用候補とし、入力変更で再利用できない場合は未解決にする。Preview は worker を起動せず、run state を書き換えない。新 Run の開始、派生 lineage、実際の復元は R3 後続範囲。
 
 ## R2-E の隔離検証
 

@@ -16,7 +16,11 @@ from codex_bridge.workflows.service import WorkflowService
 from tests.test_workflow_data_inspector import _invocation
 from tests.test_workflow_debug_profiles import _legacy_profile, _pin
 from tests.test_workflow_mcp import _TOKEN, FakeRuntime, _config, _mcp_client
-from tests.test_workflow_recovery_analyzer import _ped_binding, _strict_run
+from tests.test_workflow_recovery_analyzer import (
+    _logical_snapshot,
+    _ped_binding,
+    _strict_run,
+)
 from tests.test_workflows_api import FakeBridge, FakeWorkerManager
 
 _BASE = "/ui-api/control/workflow-debug/"
@@ -92,6 +96,22 @@ async def test_debug_http_and_mcp_share_values_and_profile_history(tmp_path: Pat
         assert (
             await mcp.call_tool("workflow_debug_profile_get", profile)
         ).structured_content == fetched.json()
+        preview_request = {
+            **request,
+            "profile_id": profile["profile_id"],
+            "profile_revision": 1,
+            "mode": "single",
+            "invocation": listing.json()["items"][0],
+        }
+        databases = sorted(run.state_root.rglob("*.sqlite"))
+        before_preview = {path: _logical_snapshot(path) for path in databases}
+        preview = await http.post(_BASE + "preview", json=preview_request)
+        assert preview.status_code == 200
+        assert preview.json()["items"][0]["action"] == "skip_candidate"
+        assert (
+            await mcp.call_tool("workflow_execution_preview", preview_request)
+        ).structured_content == preview.json()
+        assert before_preview == {path: _logical_snapshot(path) for path in databases}
         mismatch = await http.post(_BASE + "invocations", json=dict(request, workflow_id="other"))
         assert mismatch.status_code == 409
         invalid = await http.post(
@@ -109,6 +129,7 @@ async def test_debug_http_and_mcp_share_values_and_profile_history(tmp_path: Pat
         object.__setattr__(config, "workflow_mcp_permissions", ())
         for tool, args in (
             ("workflow_invocation_get", detail),
+            ("workflow_execution_preview", preview_request),
             ("workflow_debug_profile_metadata", profile),
             ("workflow_debug_profile_save", save),
         ):
@@ -126,6 +147,7 @@ def test_catalog_respects_separate_permissions(
     for name in (
         "workflow_invocations_list",
         "workflow_invocation_get",
+        "workflow_execution_preview",
         "workflow_debug_profiles_list",
         "workflow_debug_profile_get",
         "workflow_debug_profile_metadata",

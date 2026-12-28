@@ -302,6 +302,33 @@ async def _assert_child_profile_imports(
         verdicts[iteration] = pin["value"]["verdict"]
     assert verdicts == {0: "NG", 1: "OK"}
 
+    for child in children:
+        selected_target = {
+            "workflow_id": workflow_id,
+            "run_id": run_id,
+            "execution_id": child.child_execution_id,
+        }
+        listed = await service.workflow_debug(
+            "invocations", {**selected_target, "node_pointer": "/do/2/result"}
+        )
+        (invocation,) = listed["items"]
+        preview = await service.workflow_debug(
+            "preview",
+            {
+                **selected_target,
+                "profile_id": "child-fixtures",
+                "profile_revision": len(children),
+                "mode": "single",
+                "invocation": invocation,
+            },
+        )
+        assert "error" not in preview, preview
+        (planned,) = preview["items"]
+        assert planned["action"] == "skip_candidate"
+        (call,) = planned["call_path"]
+        assert call["node_pointer"] == "/do/2/repair-loop/do/1/repair-child"
+        assert call["iteration_vector"] in ([0], [1])
+
 
 def _contract(*, child: bool = False) -> dict[str, Any]:
     from codex_bridge.workflows.contracts import DRAFT_2020_12
