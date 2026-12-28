@@ -1713,6 +1713,54 @@ def _validate_d6_git_call(
                 "codexbridge-git remote must be a registered remote name or jq expression"
             )
         return
+    if operation == "prepare_worktree":
+        required = {"operation", "worktree_path", "branch_ref", "base_ref"}
+        if set(wire) != required:
+            raise OwsError("codexbridge-git prepare_worktree arguments are invalid")
+        worktree_path = wire["worktree_path"]
+        if not _compile_git_argument_expression(
+            worktree_path,
+            f"{task_path}.with.worktree_path",
+            jq_variables,
+            strict_contract,
+        ) and (
+            type(worktree_path) is not str
+            or not worktree_path
+            or "\x00" in worktree_path
+            or len(worktree_path) > 32768
+        ):
+            raise OwsError(
+                "codexbridge-git worktree_path must be an absolute path or jq expression"
+            )
+        branch_ref = wire["branch_ref"]
+        if not _compile_git_argument_expression(
+            branch_ref,
+            f"{task_path}.with.branch_ref",
+            jq_variables,
+            strict_contract,
+        ) and (
+            type(branch_ref) is not str
+            or not branch_ref.startswith("refs/heads/")
+            or any(part in {"", ".", ".."} for part in branch_ref.split("/"))
+            or any(character in branch_ref for character in " ~^:?*[\\")
+            or branch_ref.endswith((".", ".lock", "/"))
+            or ".." in branch_ref
+            or "@{" in branch_ref
+        ):
+            raise OwsError(
+                "codexbridge-git branch_ref must be a full local branch ref or jq expression"
+            )
+        base_ref = wire["base_ref"]
+        if not _compile_git_argument_expression(
+            base_ref,
+            f"{task_path}.with.base_ref",
+            jq_variables,
+            strict_contract,
+        ) and (type(base_ref) is not str or not base_ref.startswith("refs/remotes/")):
+            raise OwsError(
+                "codexbridge-git base_ref must be an explicit remote-tracking ref or jq expression"
+            )
+        return
     if operation in {"inspect_branch", "create_branch", "switch_branch"}:
         if operation == "inspect_branch":
             required = {"operation", "remote", "branch_ref"}

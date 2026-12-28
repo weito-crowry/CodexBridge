@@ -74,6 +74,7 @@ _CHECKPOINT_KINDS = frozenset(
         "git_branch_inspect",
         "git_branch_create",
         "git_branch_switch",
+        "git_worktree_prepare",
         "command_execute",
     }
 )
@@ -1255,6 +1256,7 @@ def _checkpoint_operations(
                 kind in {"git_fetch", "git_branch_create", "git_branch_switch"}
                 and phase not in {"prepare", "apply"}
             )
+            or (kind == "git_worktree_prepare" and phase not in {"prepare", "apply"})
             or (kind == "command_execute" and phase not in {"prepare", "apply"})
         ):
             return None

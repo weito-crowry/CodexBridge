@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from functools import cache
+from pathlib import Path
 from typing import Any
 
 from dbos import DBOS
@@ -21,7 +22,9 @@ from .git_branch import (
 )
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
-_OPERATIONS = frozenset({"fetch", "inspect_branch", "create_branch", "switch_branch"})
+_OPERATIONS = frozenset(
+    {"fetch", "inspect_branch", "create_branch", "switch_branch", "prepare_worktree"}
+)
 _STEP_DOMAIN = "codexbridge-d6-git-branch-step-v1"
 _OPERATION_DOMAIN = "codexbridge-d6-git-branch-operation-v1"
 _ENVELOPE_KEYS = frozenset(
@@ -91,6 +94,18 @@ _FAILURE_ERRORS = frozenset(
         "unborn_head",
         "workspace_invalid",
         "workspace_outside_allowed_roots",
+        "worktree_base_ref_invalid",
+        "worktree_base_unavailable",
+        "worktree_branch_changed",
+        "worktree_branch_conflict",
+        "worktree_branch_invalid",
+        "worktree_claim_conflict",
+        "worktree_claim_store_unavailable",
+        "worktree_claim_unknown",
+        "worktree_creation_failed",
+        "worktree_path_conflict",
+        "worktree_path_invalid",
+        "worktree_state_unavailable",
     }
 )
 
@@ -170,6 +185,13 @@ def _valid_arguments(arguments: object) -> bool:
             and type(arguments["branch_ref"]) is str
             and type(arguments["base_oid"]) is str
         )
+    if operation == "prepare_worktree":
+        return (
+            set(arguments) == {"operation", "worktree_path", "branch_ref", "base_ref"}
+            and type(arguments["worktree_path"]) is str
+            and type(arguments["branch_ref"]) is str
+            and type(arguments["base_ref"]) is str
+        )
     return (
         set(arguments) == {"operation", "branch_ref", "expected_head"}
         and type(arguments["branch_ref"]) is str
@@ -194,7 +216,7 @@ def _verify_result(value: object, *, operation: str, phase: str) -> dict[str, An
             }
         if (
             set(value) != expected_failure_keys
-            or value.get("status") not in {"unknown", "precondition_failed"}
+            or value.get("status") not in {"unknown", "precondition_failed", "blocked"}
             or value.get("error") not in _FAILURE_ERRORS
             or (
                 phase == "apply"
@@ -256,6 +278,18 @@ def _verify_result(value: object, *, operation: str, phase: str) -> dict[str, An
                 "remote_refs_digest_before",
                 "prepared_digest",
             }
+        elif operation == "prepare_worktree":
+            expected = common | {
+                "repository_common_dir",
+                "worktree_path",
+                "branch_ref",
+                "base_ref",
+                "base_oid",
+                "branch_existed",
+                "branch_head",
+                "request_digest",
+                "prepared_digest",
+            }
         elif operation == "create_branch":
             expected = common | {"branch_ref", "base_oid", "prepared_digest"}
         else:
@@ -277,6 +311,7 @@ def _verify_result(value: object, *, operation: str, phase: str) -> dict[str, An
                 and value.get("prepared_digest") is not None
             )
             or status not in {"prepared", "already_exists", "already_on_branch"}
+            or (operation == "prepare_worktree" and status != "prepared")
             or (operation == "fetch" and status != "prepared")
             or (operation == "create_branch" and status == "already_on_branch")
             or (operation == "switch_branch" and status == "already_exists")
@@ -287,6 +322,21 @@ def _verify_result(value: object, *, operation: str, phase: str) -> dict[str, An
                 type(value.get("remote")) is not str
                 or not _valid_digest(value.get("remote_url_digest"))
                 or not _valid_digest(value.get("remote_refs_digest_before"))
+            ):
+                raise D6GitBranchRuntimeError()
+        elif operation == "prepare_worktree":
+            if (
+                any(
+                    type(value.get(key)) is not str or not value.get(key)
+                    for key in ("repository_common_dir", "worktree_path", "branch_ref", "base_ref")
+                )
+                or not value["branch_ref"].startswith("refs/heads/")
+                or not value["base_ref"].startswith("refs/remotes/")
+                or not _valid_oid(value.get("base_oid"))
+                or type(value.get("branch_existed")) is not bool
+                or (value.get("branch_head") is not None and not _valid_oid(value["branch_head"]))
+                or (value["branch_existed"] != (value.get("branch_head") is not None))
+                or not _valid_digest(value.get("request_digest"))
             ):
                 raise D6GitBranchRuntimeError()
         elif operation == "create_branch":
@@ -321,6 +371,14 @@ def _verify_result(value: object, *, operation: str, phase: str) -> dict[str, An
         if operation == "fetch":
             expected.add("remote")
             statuses = {"fetched", "already_applied"}
+        elif operation == "prepare_worktree":
+            expected |= {
+                "worktree_path",
+                "branch_ref",
+                "base_ref",
+                "head",
+            }
+            statuses = {"prepared", "reused"}
         elif operation == "create_branch":
             expected |= {"branch_ref", "base_oid"}
             statuses = {"created", "already_applied"}
@@ -336,7 +394,18 @@ def _verify_result(value: object, *, operation: str, phase: str) -> dict[str, An
             or not _valid_digest(value.get("prepared_digest"))
         ):
             raise D6GitBranchRuntimeError()
-        if operation == "fetch":
+        if operation == "prepare_worktree":
+            if (
+                any(
+                    type(value.get(key)) is not str or not value.get(key)
+                    for key in ("worktree_path", "branch_ref", "base_ref")
+                )
+                or not value["branch_ref"].startswith("refs/heads/")
+                or not value["base_ref"].startswith("refs/remotes/")
+                or not _valid_oid(value.get("head"))
+            ):
+                raise D6GitBranchRuntimeError()
+        elif operation == "fetch":
             if type(value.get("remote")) is not str:
                 raise D6GitBranchRuntimeError()
         elif operation == "create_branch":
@@ -381,6 +450,7 @@ def _step_body(
     workspace_root: str,
     allowed_roots_json: str,
     operation_identity_digest: str,
+    state_root: str | None = None,
     prepared_json: str | None = None,
 ) -> str:
     try:
@@ -420,6 +490,36 @@ def _step_body(
                 allowed_roots=roots,
                 remote=arguments["remote"],
                 branch_ref=arguments["branch_ref"],
+            )
+        elif operation == "prepare_worktree" and phase == "prepare":
+            if type(state_root) is not str or not state_root:
+                raise D6GitBranchRuntimeError()
+            from .git_worktree import prepare_worktree_operation
+
+            result = prepare_worktree_operation(
+                workspace_root,
+                allowed_roots=roots,
+                state_root=Path(state_root),
+                run_id=identity["run_id"],
+                workflow_id=identity["workflow_id"],
+                operation_identity_digest=operation_identity_digest,
+                arguments=arguments,
+            )
+        elif operation == "prepare_worktree" and phase == "apply" and prepared_json is not None:
+            if type(state_root) is not str or not state_root:
+                raise D6GitBranchRuntimeError()
+            from .git_worktree import apply_prepared_worktree_operation
+
+            prepared = _parse_canonical_json(prepared_json)
+            result = apply_prepared_worktree_operation(
+                prepared,
+                workspace_root,
+                allowed_roots=roots,
+                state_root=Path(state_root),
+                run_id=identity["run_id"],
+                workflow_id=identity["workflow_id"],
+                operation_identity_digest=operation_identity_digest,
+                arguments=arguments,
             )
         elif phase == "prepare":
             result = prepare_branch_operation(
@@ -572,6 +672,7 @@ def run_d6_git_branch_action(
     arguments: dict[str, Any],
     workspace_root: str,
     allowed_roots: tuple[str, ...],
+    state_root: str | None = None,
 ) -> dict[str, Any]:
     try:
         if not _valid_arguments(arguments):
@@ -607,6 +708,10 @@ def run_d6_git_branch_action(
             "allowed_roots_json": roots_json,
             "operation_identity_digest": operation_digest,
         }
+        if operation == "prepare_worktree":
+            if type(state_root) is not str or not state_root:
+                raise D6GitBranchRuntimeError()
+            common["state_root"] = state_root
         if operation == "inspect_branch":
             phase = "observe"
             checkpoint_json = _git_branch_step(_step_name(operation, phase, logical))(

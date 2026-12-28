@@ -579,6 +579,7 @@ def _checkpoint_json(item: Any) -> dict[str, Any]:
                 "git_branch_inspect",
                 "git_branch_create",
                 "git_branch_switch",
+                "git_worktree_prepare",
                 "command_execute",
             },
         ),

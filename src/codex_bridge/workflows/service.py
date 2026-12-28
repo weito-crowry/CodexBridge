@@ -4363,7 +4363,13 @@ def _inspect_run(
                 worker_status=worker_status,
                 **inspect_kwargs,
             )
-            return _mark_terminal_evidence_verified(inspection)
+            inspection = _mark_terminal_evidence_verified(inspection)
+            terminal_identity = _verified_terminal_evidence_identity(row, inspection)
+            if terminal_identity is not None:
+                from .git_worktree import release_worktree_claims_after_terminal
+
+                release_worktree_claims_after_terminal(state_root, terminal_identity)
+            return inspection
         strict_verification = verify_strict_reserved_readonly(
             state_root,
             row.run_id,
@@ -5135,6 +5141,7 @@ def _inspect_d6_reserved_run_impl(
                 _strict_metadata=replace(metadata, reason_code=None),
                 _d6_agent_invocations=projection.agent_invocations,
                 _d6_execution_evidence=projection._execution_evidence,
+                _execution_occupied=projection._execution_occupied,
                 _verified_workspace=verified_workspace,
             )
 
@@ -5164,6 +5171,7 @@ def _inspect_d6_reserved_run_impl(
                 _strict_metadata=replace(metadata, reason_code=reason_code),
                 _d6_agent_invocations=projection.agent_invocations,
                 _d6_execution_evidence=projection._execution_evidence,
+                _execution_occupied=projection._execution_occupied,
                 _verified_workspace=verified_workspace,
             )
         return reconciliation(worker_state)
@@ -7160,9 +7168,12 @@ def _verified_terminal_evidence_identity(
     if (
         inspection._strict_metadata is not None
         and inspection._strict_metadata.run_format_version == 3
-        and not _d6_agent_evidence_is_terminal(inspection._d6_agent_invocations)
     ):
-        return None
+        # A clear D6 projection has verified DBOS, worker, child, and Agent state.
+        if inspection._execution_occupied is not False and not _d6_agent_evidence_is_terminal(
+            inspection._d6_agent_invocations
+        ):
+            return None
     if inspection.status == "succeeded":
         result = inspection.result
         if (
@@ -7246,9 +7257,12 @@ def _mark_terminal_evidence_verified(
     if (
         inspection._strict_metadata is not None
         and inspection._strict_metadata.run_format_version == 3
-        and not _d6_agent_evidence_is_terminal(inspection._d6_agent_invocations)
     ):
-        return inspection
+        # A clear D6 projection has verified DBOS, worker, child, and Agent state.
+        if inspection._execution_occupied is not False and not _d6_agent_evidence_is_terminal(
+            inspection._d6_agent_invocations
+        ):
+            return inspection
     return replace(inspection, _terminal_evidence_verified=True)
 
 
