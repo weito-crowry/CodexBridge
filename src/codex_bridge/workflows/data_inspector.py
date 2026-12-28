@@ -106,14 +106,29 @@ class DataInspector:
         self, target: InspectionTarget, invocation: NodeInvocationIdentity
     ) -> InvocationData:
         """Read PRE and any POST without inferring an output or a terminal state."""
+        data, _, _ = self.inspect_records(target, invocation)
+        return data
+
+    def inspect_records(
+        self, target: InspectionTarget, invocation: NodeInvocationIdentity
+    ) -> tuple[InvocationData, ExecutionCheckpointRecord, ExecutionCheckpointRecord | None]:
+        """Read the exact phase records when a caller needs their control evidence."""
         store, binding = self._open(target)
         _match_invocation(binding, invocation)
-        pre = _phase(target, binding, store.get_checkpoint(invocation, "PRE"))
+        pre_record = store.get_checkpoint(invocation, "PRE")
+        pre = _phase(target, binding, pre_record)
         try:
-            post = _phase(target, binding, store.get_checkpoint(invocation, "POST"))
+            post_record = store.get_checkpoint(invocation, "POST")
+            post = _phase(target, binding, post_record)
         except ExecutionCheckpointNotFound:
+            post_record = None
             post = None
-        return InvocationData(pre, post)
+        return InvocationData(pre, post), pre_record, post_record
+
+    def binding(self, target: InspectionTarget) -> ExecutionCheckpointRunBinding:
+        """Return the verified binding of an existing execution without changing it."""
+        _, binding = self._open(target)
+        return binding
 
     def read_source(self, source: CheckpointSource) -> InspectedPhase:
         """Revalidate the selected source and return its persisted value for import."""

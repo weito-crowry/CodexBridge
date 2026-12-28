@@ -72,6 +72,30 @@ def register_debug_tools(
             )
 
         @mcp.tool()
+        async def workflow_execution_preview(
+            workflow_id: str,
+            run_id: str,
+            profile_id: str,
+            profile_revision: int,
+            mode: str,
+            invocation: dict[str, Any],
+            execution_id: str | None = None,
+            explicit_inputs: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any]:
+            """Preview one exact debug execution range without starting a worker."""
+            return await request(
+                "preview",
+                workflow_id=workflow_id,
+                run_id=run_id,
+                profile_id=profile_id,
+                profile_revision=profile_revision,
+                mode=mode,
+                invocation=invocation,
+                execution_id=execution_id,
+                explicit_inputs=explicit_inputs,
+            )
+
+        @mcp.tool()
         async def workflow_debug_profiles_list(
             definition_id: str,
             profile_id: str | None = None,

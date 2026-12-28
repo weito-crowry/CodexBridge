@@ -30,9 +30,13 @@ from .execution_checkpoints import (
     ExecutionCheckpointInvalidMetadata,
     ExecutionCheckpointNotFound,
 )
+from .execution_plan import WorkflowExecutionPlanner
+from .mcp_response import MAX_MCP_RESPONSE_BYTES
 from .strict_requests import StrictWorkflowRequestStore
 
-READ_OPERATIONS = frozenset({"invocations", "inspect", "profiles", "profile", "profile_metadata"})
+READ_OPERATIONS = frozenset(
+    {"invocations", "inspect", "profiles", "profile", "profile_metadata", "preview"}
+)
 WRITE_OPERATIONS = frozenset({"save"})
 ERROR_STATUS = {
     "debug_not_found": 404,
@@ -66,6 +70,9 @@ class WorkflowDebugService:
         self._inspector = DataInspector(root, allowed_roots)
         self._profiles = DebugProfileStore(root, allowed_roots)
         self._pins = DebugPins(root, allowed_roots)
+        self._planner = WorkflowExecutionPlanner(
+            root, self._inspector, self._profiles, self._pins, allowed_roots
+        )
 
     def request(self, operation: str, payload: Json) -> Json:
         try:
@@ -83,9 +90,12 @@ class WorkflowDebugService:
                 result = profile.response(profile.data)
             elif operation == "profile_metadata":
                 result = self._profile_metadata(**payload)
+            elif operation == "preview":
+                result = self._preview(**payload)
             else:
                 result = self._inspect(operation, **payload)
-            if len(canonical_json(result).encode("utf-8")) > 256 * 1024:
+            response_limit = MAX_MCP_RESPONSE_BYTES if operation == "preview" else 256 * 1024
+            if len(canonical_json(result).encode("utf-8")) > response_limit:
                 return {"error": "response_too_large"}
             return result
         except (
@@ -157,6 +167,39 @@ class WorkflowDebugService:
             "pin_keys": keys,
             "next_offset": next_offset,
         }
+
+    def _preview(
+        self,
+        *,
+        workflow_id: str,
+        run_id: str,
+        profile_id: str,
+        profile_revision: int,
+        mode: str,
+        invocation: Json,
+        execution_id: str | None = None,
+        explicit_inputs: list[Json] | None = None,
+    ) -> Json:
+        reservation = self._requests.read_binding(run_id)
+        if reservation is None:
+            raise UnsupportedInspectionRun()
+        if workflow_id != reservation.workflow_id:
+            raise ExecutionCheckpointBindingMismatch()
+        target = InspectionTarget(
+            run_id,
+            workflow_id,
+            reservation.request_digest,
+            run_id if execution_id is None else execution_id,
+        )
+        selected = parse_invocation(invocation)
+        return self._planner.preview(
+            target,
+            profile_id=profile_id,
+            profile_revision=profile_revision,
+            mode=mode,
+            invocation=selected,
+            explicit_inputs=explicit_inputs,
+        )
 
     def _inspect(
         self,

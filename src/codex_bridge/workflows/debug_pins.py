@@ -7,7 +7,13 @@ from pathlib import Path
 from typing import Any
 
 from .agent_contracts import AgentResult
-from .contracts import canonical_json, sha256_json, validate_json_value_schema, validate_output
+from .contracts import (
+    canonical_json,
+    parse_strict_json,
+    sha256_json,
+    validate_json_value_schema,
+    validate_output,
+)
 from .d6_child_ledger_v2 import ChildInvocationLedgerV2
 from .d6_reservation import D6RootReservationCoordinator
 from .data_inspector import CheckpointSource, DataInspector, InspectionTarget
@@ -181,6 +187,29 @@ class DebugPins:
             "kind": source.kind,
         }
         return address
+
+    def resolve_address(
+        self, root: StrictDefinitionRevision, address: Json
+    ) -> tuple[StrictDefinitionRevision, Json, str]:
+        """Resolve one exact profile address through its pinned child revisions."""
+        return _resolve(self._definitions, root, address)
+
+    def validate_pin(self, root: StrictDefinitionRevision, pin: Json) -> Json:
+        """Recheck a stored pin against its exact definition and value contract."""
+        checked = parse_strict_json(canonical_json(pin))
+        if type(checked) is not dict:
+            raise InvalidPin()
+        self._validate(root, checked)
+        if canonical_json(checked) != canonical_json(pin):
+            raise InvalidPin()
+        return checked
+
+    def validate_value(self, root: StrictDefinitionRevision, address: Json, value: Any) -> str:
+        """Validate an explicit input using the selected node's current exact contract."""
+        owner, node, _ = self.resolve_address(root, address)
+        if owner.definition_id != root.definition_id and not owner.is_strict:
+            raise InvalidPin()
+        return _validate_value(self._definitions, node, address["kind"], value, None)
 
     def _historical(self, source: CheckpointSource, root: StrictDefinitionRevision) -> Json:
         phase = self._inspector.read_source(source)
