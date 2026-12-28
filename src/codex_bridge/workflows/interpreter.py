@@ -2624,6 +2624,9 @@ class Interpreter:
         _allow_d6_calls: bool = False,
         _persisted_operation_failure_observation_enabled: bool = False,
         _d6_observation_enabled: bool = False,
+        _execution_definition: dict[str, Any] | None = None,
+        _partial_output: bool = False,
+        _execution_plan_hook: Callable[[str, Mapping[str, Any]], None] | None = None,
     ) -> None:
         strict_contract = (
             strict_variable_runtime.compiled_contract
@@ -2763,6 +2766,11 @@ class Interpreter:
         if max_tasks < 1:
             raise ValueError("max_tasks must be positive")
         self.definition = definition
+        self._execution_definition = (
+            definition if _execution_definition is None else _execution_definition
+        )
+        self._partial_output = _partial_output is True
+        self._execution_plan_hook = _execution_plan_hook
         self.max_tasks = max_tasks
         self.step_runner = step_runner
         self.max_live_codex_jobs = max_live_codex_jobs
@@ -2863,7 +2871,8 @@ class Interpreter:
                 input_kind=three_live_codex_job_input_kind(self.definition),
             )
         workflow_input = input_data
-        workflow_input_config = self.definition.get("input", {})
+        run_definition = self._execution_definition
+        workflow_input_config = run_definition.get("input", {})
         if "from" in workflow_input_config:
             workflow_input = evaluate_jq(
                 workflow_input_config["from"],
@@ -2873,11 +2882,13 @@ class Interpreter:
         context = _WorkflowContext(workflow_input)
         try:
             result = self._run_scope(
-                self.definition["do"], workflow_input, {}, context, "do", "/do", ()
+                run_definition["do"], workflow_input, {}, context, "do", "/do", ()
             ).value
         except _StructuredLoopControlSignal:
             raise OwsError("D5 loop control escaped its planned loop") from None
-        workflow_output_config = self.definition.get("output", {})
+        if self._partial_output:
+            return result
+        workflow_output_config = run_definition.get("output", {})
         if "as" in workflow_output_config:
             output_variables: dict[str, Any] = {"context": context.value}
             output_variables = self._strict_phase_variables(
@@ -3146,28 +3157,28 @@ class Interpreter:
                         "target_loop_pointer": d5_control.target_loop_pointer,
                         "post_unavailable_reason": "loop_control_transfer",
                     }
-                pre_checkpoint_recorded = self._record_execution_checkpoint(
-                    "PRE",
-                    {
-                        "task_identity": task_path,
-                        "operation": operation,
-                        "node_pointer": node_id,
-                        "iteration_vector": list(iteration_vector),
-                        "ordinal": task_ordinal,
-                        "scope": scope_path,
-                        "control_version": control_version,
-                        "scope_node_pointer": scope_node_pointer,
-                        "task_index": index,
-                        "effective_input": task_input,
-                        "variables": {
-                            "scope": variables,
-                            "context": context.value,
-                            "input": task_input,
-                            "phases": pre_phases,
-                        },
-                        "control": pre_control,
+                pre_payload = {
+                    "task_identity": task_path,
+                    "operation": operation,
+                    "node_pointer": node_id,
+                    "iteration_vector": list(iteration_vector),
+                    "ordinal": task_ordinal,
+                    "scope": scope_path,
+                    "control_version": control_version,
+                    "scope_node_pointer": scope_node_pointer,
+                    "task_index": index,
+                    "effective_input": task_input,
+                    "variables": {
+                        "scope": variables,
+                        "context": context.value,
+                        "input": task_input,
+                        "phases": pre_phases,
                     },
-                )
+                    "control": pre_control,
+                }
+                if self._execution_plan_hook is not None:
+                    self._execution_plan_hook("PRE", pre_payload)
+                pre_checkpoint_recorded = self._record_execution_checkpoint("PRE", pre_payload)
             try:
                 if d5_control is not None:
                     raise _StructuredLoopControlSignal(
@@ -3591,38 +3602,38 @@ class Interpreter:
                         post_phases["output"] = output_phase_variables
                     if export_phase_variables is not None:
                         post_phases["export"] = export_phase_variables
-                    self._record_execution_checkpoint(
-                        "POST",
-                        {
-                            "task_identity": task_path,
-                            "operation": operation,
-                            "node_pointer": node_id,
-                            "iteration_vector": list(iteration_vector),
-                            "ordinal": task_ordinal,
+                    post_payload = {
+                        "task_identity": task_path,
+                        "operation": operation,
+                        "node_pointer": node_id,
+                        "iteration_vector": list(iteration_vector),
+                        "ordinal": task_ordinal,
+                        "scope": scope_path,
+                        "scope_node_pointer": scope_node_pointer,
+                        "task_index": index,
+                        "effective_output": transformed_task_output,
+                        "variables": {
+                            "scope": variables,
+                            "context": context.value,
+                            "input": task_input,
+                            "output": transformed_task_output,
+                            "phases": post_phases,
+                        },
+                        "control": {
+                            "state": "after_branch",
                             "scope": scope_path,
                             "scope_node_pointer": scope_node_pointer,
                             "task_index": index,
-                            "effective_output": transformed_task_output,
-                            "variables": {
-                                "scope": variables,
-                                "context": context.value,
-                                "input": task_input,
-                                "output": transformed_task_output,
-                                "phases": post_phases,
-                            },
-                            "control": {
-                                "state": "after_branch",
-                                "scope": scope_path,
-                                "scope_node_pointer": scope_node_pointer,
-                                "task_index": index,
-                                "node_pointer": node_id,
-                                "task_ordinal": task_ordinal,
-                                "branch": directive,
-                                "next_position": next_position,
-                            },
+                            "node_pointer": node_id,
+                            "task_ordinal": task_ordinal,
+                            "branch": directive,
                             "next_position": next_position,
                         },
-                    )
+                        "next_position": next_position,
+                    }
+                    if self._execution_plan_hook is not None:
+                        self._execution_plan_hook("POST", post_payload)
+                    self._record_execution_checkpoint("POST", post_payload)
                 if directive == "exit":
                     return _ScopeResult(current, exited=True)
                 if directive == "continue":
@@ -3727,30 +3738,30 @@ class Interpreter:
                         loop_owner["iteration_result_count"] = action_result["iterations"]
                     post_control["loop_owner"] = loop_owner
                     post_control_version = 2
-                self._record_execution_checkpoint(
-                    "POST",
-                    {
-                        "task_identity": task_path,
-                        "operation": operation,
-                        "node_pointer": node_id,
-                        "iteration_vector": list(iteration_vector),
-                        "ordinal": task_ordinal,
-                        "scope": scope_path,
-                        "control_version": post_control_version,
-                        "scope_node_pointer": scope_node_pointer,
-                        "task_index": index,
-                        "effective_output": transformed_task_output,
-                        "variables": {
-                            "scope": variables,
-                            "context": context.value,
-                            "input": task_input,
-                            "output": transformed_task_output,
-                            "phases": post_phases,
-                        },
-                        "control": post_control,
-                        "next_position": next_position,
+                post_payload = {
+                    "task_identity": task_path,
+                    "operation": operation,
+                    "node_pointer": node_id,
+                    "iteration_vector": list(iteration_vector),
+                    "ordinal": task_ordinal,
+                    "scope": scope_path,
+                    "control_version": post_control_version,
+                    "scope_node_pointer": scope_node_pointer,
+                    "task_index": index,
+                    "effective_output": transformed_task_output,
+                    "variables": {
+                        "scope": variables,
+                        "context": context.value,
+                        "input": task_input,
+                        "output": transformed_task_output,
+                        "phases": post_phases,
                     },
-                )
+                    "control": post_control,
+                    "next_position": next_position,
+                }
+                if self._execution_plan_hook is not None:
+                    self._execution_plan_hook("POST", post_payload)
+                self._record_execution_checkpoint("POST", post_payload)
             if directive == "exit":
                 return _ScopeResult(current, exited=True)
             if directive == "continue":

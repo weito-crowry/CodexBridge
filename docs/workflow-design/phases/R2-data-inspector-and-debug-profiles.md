@@ -94,7 +94,9 @@ INPUT は `input.from` の評価後にノードへ渡る値。OUTPUT は `output
 
 ### R3 との分担
 
-通常の Full 実行は保存済み profile を参照しない。R3-A は `workflow_execution_preview` と HTTP `/ui-api/control/workflow-debug/preview` で、同じ読み取り専用 planner の結果を返す。Single は指定 invocation のみ、To は先頭から対象を含む境界まで、From は対象から後続、Resume は検証済み POST `next_position` から計画する。PRE の保存順を scope・call path・iteration・control と照合し、明示入力、固定値、継承、通常評価の順に表示する。JSON null と欠落は区別する。入力 PIN は固定入力値として計画に表示し、呼び出しを含むノードの実行可否は状態証拠に沿って判定する。出力 PIN は POST の出力・由来に加え、変数スナップショットと検証済み control、呼び出し対象では必要な副作用証跡が確認できる場合だけ skip 候補とし、証拠カテゴリごとの不足・不一致・未確認を未解決で返す。分岐・loop・child の未確定な後続経路は推測しない。完了済み副作用は保存結果を再利用候補とし、入力変更や入力未確定で再利用できない場合は未解決にする。Preview は worker を起動せず、run state を書き換えない。新 Run の開始、派生 lineage、実際の復元は R3 後続範囲。
+通常の Full 実行は保存済み profile を参照しない。R3-A は `workflow_execution_preview` と HTTP `/ui-api/control/workflow-debug/preview` で、同じ読み取り専用 planner の結果を返す。Single は指定 invocation のみ、To は先頭から対象を含む境界まで、From は対象から後続、Resume は検証済み POST `next_position` から計画する。PRE の保存順を scope・call path・iteration・control と照合し、明示入力、固定値、継承、通常評価の順に表示する。JSON null と欠落は区別する。入力 PIN は固定入力値として計画に表示し、呼び出しを含むノードの実行可否は状態証拠に沿って判定する。出力 PIN は POST の出力・由来に加え、変数スナップショットと検証済み control、呼び出し対象では必要な副作用証跡が確認できる場合だけ skip 候補とし、証拠カテゴリごとの不足・不一致・未確認を未解決で返す。分岐・loop・child の未確定な後続経路は推測しない。完了済み副作用は保存結果を再利用候補とし、入力変更や入力未確定で再利用できない場合は未解決にする。Preview は worker を起動せず、run state を書き換えない。
+
+R3-B は `workflow_execution_start` を execute 権限に追加し、解決済み Single／To／From／Resume 計画から新しい strict Run を開始する。元Runとdefinition revisionを固定し、profile revision、plan digest、contract／binding、元Run ID、対象checkpoint identityと参照checkpoint digestを `derived_execution.json` に保存して manifest とrequest digestへ結び付ける。派生Runは保存済みPRE／POSTを再生し、入力、出力、変数、controlを実行時に照合する。完了済み副作用の再利用と出力PINによるskipは元RunのPOSTおよびR3-A証跡が検証できる場合だけ行う。派生Runへのlineage追記を除いて元Runは変更しない。現行interpreterへ固定できない入れ子・分岐・loop・child経路や未解決計画はdispatch前に拒否する。R3-C は追加継承と原文再解析、R3-D はConsole操作を担当する。
 
 ## R2-E の隔離検証
 

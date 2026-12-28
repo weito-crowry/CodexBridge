@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,7 @@ from .debug_profiles import (
     ProfileTooLarge,
 )
 from .definitions import DefinitionError, DefinitionNotFound, DefinitionRepositoryUnavailable
+from .derived_execution import DerivedExecutionError, prepare_derived_execution
 from .execution_checkpoints import (
     ExecutionCheckpointBindingMismatch,
     ExecutionCheckpointDatabaseMissing,
@@ -32,6 +33,7 @@ from .execution_checkpoints import (
 )
 from .execution_plan import WorkflowExecutionPlanner
 from .mcp_response import MAX_MCP_RESPONSE_BYTES
+from .strict_manifest import StrictWorkflowSnapshotVerifier
 from .strict_requests import StrictWorkflowRequestStore
 
 READ_OPERATIONS = frozenset(
@@ -45,6 +47,9 @@ ERROR_STATUS = {
     "debug_revision_conflict": 409,
     "debug_invalid": 400,
     "debug_integrity": 409,
+    "debug_plan_unresolved": 409,
+    "debug_request_conflict": 409,
+    "debug_needs_reconciliation": 409,
     "debug_unavailable": 503,
     "debug_profile_too_large": 413,
     "response_too_large": 413,
@@ -64,14 +69,110 @@ def _phase(data: InspectedPhase, variables: bool) -> Json:
     return result
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class PreparedDerivedExecution:
+    client_request_id: str
+    source_definition: Any = field(repr=False)
+    source_input: Json = field(repr=False)
+    workspace_root: str
+    execution: Json = field(repr=False)
+
+    def __repr__(self) -> str:
+        return "PreparedDerivedExecution(<verified>)"
+
+
 class WorkflowDebugService:
     def __init__(self, root: Path, allowed_roots: tuple[str, ...]) -> None:
+        self._root = Path(root)
+        self._allowed_roots = tuple(allowed_roots)
         self._requests = StrictWorkflowRequestStore(root)
         self._inspector = DataInspector(root, allowed_roots)
         self._profiles = DebugProfileStore(root, allowed_roots)
         self._pins = DebugPins(root, allowed_roots)
         self._planner = WorkflowExecutionPlanner(
             root, self._inspector, self._profiles, self._pins, allowed_roots
+        )
+
+    def prepare_derived(self, payload: Json) -> PreparedDerivedExecution:
+        """Resolve and freeze one executable subset from an exact strict-v2 source run."""
+        if type(payload) is not dict or set(payload) - {
+            "client_request_id",
+            "workflow_id",
+            "run_id",
+            "profile_id",
+            "profile_revision",
+            "mode",
+            "invocation",
+            "execution_id",
+            "explicit_inputs",
+        }:
+            raise DerivedExecutionError()
+        required = {
+            "client_request_id",
+            "workflow_id",
+            "run_id",
+            "profile_id",
+            "profile_revision",
+            "mode",
+            "invocation",
+        }
+        if not required <= set(payload):
+            raise DerivedExecutionError()
+        client_request_id = payload["client_request_id"]
+        workflow_id = payload["workflow_id"]
+        run_id = payload["run_id"]
+        if (
+            type(client_request_id) is not str
+            or type(workflow_id) is not str
+            or type(run_id) is not str
+        ):
+            raise DerivedExecutionError()
+        reservation = self._requests.read_binding(run_id)
+        if reservation is None or reservation.workflow_id != workflow_id:
+            raise UnsupportedInspectionRun()
+        target = InspectionTarget(
+            run_id,
+            workflow_id,
+            reservation.request_digest,
+            run_id if payload.get("execution_id") is None else payload["execution_id"],
+        )
+        selected = parse_invocation(payload["invocation"])
+        plan = self._planner.preview(
+            target,
+            profile_id=payload["profile_id"],
+            profile_revision=payload["profile_revision"],
+            mode=payload["mode"],
+            invocation=selected,
+            explicit_inputs=payload.get("explicit_inputs"),
+        )
+        if plan.get("truncated"):
+            raise DerivedExecutionError()
+        source = StrictWorkflowSnapshotVerifier(self._root, self._allowed_roots).verify_reserved(
+            run_id
+        )
+        manifest = source.manifest
+        if (
+            manifest.workflow_id != workflow_id
+            or manifest.run_id != run_id
+            or source._definition is None
+            or source._normalized_input is None
+        ):
+            raise ExecutionCheckpointBindingMismatch()
+        binding = self._inspector.binding(target)
+        execution = prepare_derived_execution(
+            plan=plan,
+            inspector=self._inspector,
+            target=target,
+            selected=selected,
+            binding=binding,
+            definition=source._definition.definition,
+        )
+        return PreparedDerivedExecution(
+            client_request_id=client_request_id,
+            source_definition=source._definition,
+            source_input=source._normalized_input,
+            workspace_root=manifest.workspace_root,
+            execution=execution,
         )
 
     def request(self, operation: str, payload: Json) -> Json:
@@ -130,6 +231,8 @@ class WorkflowDebugService:
             return {"error": "debug_invalid"}
         except ExecutionCheckpointError:
             return {"error": "debug_unavailable"}
+        except DerivedExecutionError:
+            return {"error": "debug_plan_unresolved"}
         except Exception:
             return {"error": "debug_unavailable"}
 

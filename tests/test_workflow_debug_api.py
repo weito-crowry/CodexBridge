@@ -181,6 +181,7 @@ def test_catalog_respects_separate_permissions(
     ):
         assert (name in names) == ("read" in permissions)
     assert ("workflow_debug_profile_save" in names) == ("write" in permissions)
+    assert ("workflow_execution_start" in names) == ("execute" in permissions)
 
 
 async def test_debug_oversize_and_invalid_payloads_do_not_echo_values(tmp_path: Path) -> None:

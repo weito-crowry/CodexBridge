@@ -48,8 +48,15 @@ from .contracts import (
     sha256_json,
     validate_output,
 )
+from .derived_execution import (
+    DerivedExecutionError,
+    _root_task_index,
+    project_derived_definition,
+    validate_derived_execution,
+)
 from .execution_checkpoints import (
     EvidenceReference,
+    ExecutionCheckpointRecord,
     ExecutionCheckpointRunBinding,
     ExecutionCheckpointStore,
     NodeInvocationIdentity,
@@ -65,6 +72,12 @@ from .interpreter import (
     evaluate_jq,
     evaluate_jq_single_result,
     validate_workflow,
+)
+from .strict_manifest import (
+    _DERIVED_EXECUTION_FILENAME,
+    _MAX_DERIVED_EXECUTION_BYTES,
+    StrictWorkflowSnapshotVerifier,
+    _read_regular_snapshot_file,
 )
 from .strict_v2_observation import (
     open_strict_v2_node_observation_attempt,
@@ -2023,6 +2036,15 @@ class _ExecutionCheckpointRecorder:
         if invocation_key is not None:
             self.variable_mutations[invocation_key] = mutation
 
+    def variable_mutation_for(self, payload: Mapping[str, Any]) -> dict[str, Any] | None:
+        node_pointer = payload.get("node_pointer")
+        iteration_vector = payload.get("iteration_vector")
+        if type(node_pointer) is not str or type(iteration_vector) is not list:
+            return None
+        node_key = (node_pointer, tuple(iteration_vector))
+        invocation_key = self.active_invocation.get(node_key)
+        return self.variable_mutations.get(invocation_key) if invocation_key is not None else None
+
     def _invocation(self, payload: Mapping[str, Any]) -> NodeInvocationIdentity | None:
         try:
             task_identity = payload.get("task_identity")
@@ -2242,6 +2264,437 @@ def _record_verified_d5_checkpoint_evidence(
         )
 
 
+def _load_verified_derived_execution(
+    *,
+    state_root: str,
+    run_id: str,
+    allowed_roots: list[str],
+    manifest: Any,
+    definition: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        payload = _read_regular_snapshot_file(
+            Path(state_root) / run_id,
+            _DERIVED_EXECUTION_FILENAME,
+            _MAX_DERIVED_EXECUTION_BYTES,
+        )
+        value = parse_strict_json(payload)
+        if canonical_json(value).encode("utf-8") != payload:
+            raise DerivedExecutionError()
+        execution = validate_derived_execution(value)
+        if sha256_json(execution) != manifest.derived_execution_sha256:
+            raise DerivedExecutionError()
+        source = execution["source"]
+        verification = StrictWorkflowSnapshotVerifier(
+            Path(state_root), tuple(allowed_roots)
+        ).verify_reserved(source["run_id"])
+        source_manifest = verification.manifest
+        if (
+            source_manifest.run_id != source["run_id"]
+            or source_manifest.workflow_id != source["workflow_id"]
+            or source_manifest.definition_id != source["definition_id"]
+            or source_manifest.definition_revision != source["definition_revision"]
+            or source_manifest.contract_sha256 != source["contract_sha256"]
+            or source_manifest.binding_digest != source["binding_digest"]
+            or source_manifest.normalized_input_sha256 != source["normalized_input_sha256"]
+            or verification._definition is None
+            or canonical_json(verification._definition.definition) != canonical_json(definition)
+        ):
+            raise DerivedExecutionError()
+        return execution
+    except Exception:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain") from None
+
+
+def _project_verified_derived_execution(
+    *,
+    state_root: str,
+    allowed_roots: list[str],
+    execution: dict[str, Any],
+    definition: dict[str, Any],
+) -> tuple[
+    dict[str, Any],
+    dict[str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord]],
+    dict[str, dict[str, Any]],
+    dict[str, str | None],
+    dict[str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord]],
+]:
+    try:
+        source = execution["source"]
+        source_verification = StrictWorkflowSnapshotVerifier(
+            Path(state_root), tuple(allowed_roots)
+        ).verify_reserved(source["run_id"])
+        source_manifest = source_verification.manifest
+        store = ExecutionCheckpointStore.open_read_only(
+            Path(state_root) / source["run_id"],
+            _execution_checkpoint_binding(source_manifest),
+        )
+        source_records: dict[
+            str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord | None]
+        ] = {}
+        for reference in execution["source_checkpoints"]:
+            identity = _derived_identity(reference["identity"])
+            pre = store.get_checkpoint(identity, "PRE")
+            if pre.checkpoint_sha256 != reference["pre_checkpoint_sha256"]:
+                raise DerivedExecutionError()
+            post_hash = reference["post_checkpoint_sha256"]
+            post = store.get_checkpoint(identity, "POST") if post_hash is not None else None
+            if post is not None and post.checkpoint_sha256 != post_hash:
+                raise DerivedExecutionError()
+            if identity.node_pointer in source_records:
+                raise DerivedExecutionError()
+            source_records[identity.node_pointer] = (pre, post)
+        projected, expected_replay_records = project_derived_definition(
+            definition, execution, source_records
+        )
+        replay_records = {
+            pointer: (pre, post) for pointer, (pre, post) in expected_replay_records.items()
+        }
+        plan_items: dict[str, dict[str, Any]] = {}
+        planned_records: dict[str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord]] = {}
+        ordered_items = execution["plan"]["items"]
+        definition_tasks = definition.get("do")
+        if type(definition_tasks) is not list:
+            raise DerivedExecutionError()
+        expected_control: dict[str, str | None] = {}
+        for index, item in enumerate(ordered_items):
+            pointer = item["identity"].get("node_pointer")
+            if type(pointer) is not str or pointer in plan_items:
+                raise DerivedExecutionError()
+            node_index = _root_task_index(_derived_identity(item["identity"]))
+            if node_index is None or node_index >= len(definition_tasks):
+                raise DerivedExecutionError()
+            task_entry = definition_tasks[node_index]
+            if type(task_entry) is not dict or len(task_entry) != 1:
+                raise DerivedExecutionError()
+            task_spec = next(iter(task_entry.values()))
+            if type(task_spec) is not dict:
+                raise DerivedExecutionError()
+            source_record = source_records.get(pointer)
+            if source_record is None:
+                raise DerivedExecutionError()
+            source_post = source_record[1]
+            item_state = dict(item)
+            output_pin_changed = False
+            if item.get("action") in {"reuse", "skip_candidate"}:
+                if source_post is None or not source_post.variables.present:
+                    raise DerivedExecutionError()
+                planned_records[pointer] = (source_record[0], source_post)
+                output = item.get("output")
+                if type(output) is not dict:
+                    raise DerivedExecutionError()
+                output_pin_changed = (
+                    item.get("action") == "skip_candidate"
+                    and output.get("source") == "PIN"
+                    and source_post.effective_output is not None
+                    and source_post.effective_output.present
+                    and canonical_json(output.get("value"))
+                    != canonical_json(source_post.effective_output.value)
+                )
+            item_state["_output_pin_changed"] = output_pin_changed
+            item_state["_allow_context_pin_change"] = output_pin_changed and "export" in task_spec
+            item_state["_preserve_operation_phase"] = (
+                source_post is not None
+                and source_post.variables.present
+                and type(source_post.variables.value) is dict
+                and "durable_mutation" in source_post.variables.value
+            )
+            plan_items[pointer] = item_state
+            expected_control[pointer] = (
+                ordered_items[index + 1]["identity"]["node_pointer"]
+                if index + 1 < len(ordered_items)
+                else None
+            )
+        return projected, replay_records, plan_items, expected_control, planned_records
+    except Exception:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain") from None
+
+
+def _derived_identity(value: object) -> NodeInvocationIdentity:
+    if type(value) is not dict:
+        raise DerivedExecutionError()
+    try:
+        identity = NodeInvocationIdentity(
+            execution_id=value["execution_id"],
+            definition_id=value["definition_id"],
+            definition_revision=value["definition_revision"],
+            node_pointer=value["node_pointer"],
+            iteration_vector=tuple(value["iteration_vector"]),
+            invocation_id=value["invocation_id"],
+            ordinal=value["ordinal"],
+            scope=value["scope"],
+        )
+    except (KeyError, TypeError, ValueError):
+        raise DerivedExecutionError() from None
+    if (
+        type(identity.execution_id) is not str
+        or type(identity.definition_id) is not str
+        or type(identity.definition_revision) is not int
+        or type(identity.node_pointer) is not str
+        or type(identity.invocation_id) is not str
+        or type(identity.ordinal) is not int
+        or type(identity.scope) is not str
+        or any(type(index) is not int or index < 0 for index in identity.iteration_vector)
+    ):
+        raise DerivedExecutionError()
+    return identity
+
+
+def _derived_execution_checkpoint_hook(
+    expected_replays: dict[str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord]],
+    plan_items: dict[str, dict[str, Any]],
+    expected_control: dict[str, str | None],
+    planned_records: dict[str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord]],
+    mutation_for_checkpoint: Callable[[Mapping[str, Any]], dict[str, Any] | None],
+) -> Callable[[str, Mapping[str, Any]], None]:
+    def verify(phase: str, payload: Mapping[str, Any]) -> None:
+        pointer = payload.get("node_pointer")
+        if type(pointer) is not str:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        replay = expected_replays.get(pointer)
+        if replay is not None:
+            record = replay[0] if phase == "PRE" else replay[1]
+            _verify_derived_checkpoint_payload(
+                payload,
+                record,
+                phase,
+                actual_mutation=mutation_for_checkpoint(payload) if phase == "POST" else None,
+            )
+        item = plan_items.get(pointer)
+        if item is None:
+            return
+        planned = planned_records.get(pointer)
+        if planned is not None:
+            record = planned[0] if phase == "PRE" else planned[1]
+            _verify_derived_checkpoint_payload(
+                payload,
+                record,
+                phase,
+                allow_output_pin_change=(
+                    phase == "POST" and item.get("_output_pin_changed") is True
+                ),
+                allow_context_pin_change=(
+                    phase == "POST" and item.get("_allow_context_pin_change") is True
+                ),
+                preserve_operation_phase=item.get("_preserve_operation_phase") is True,
+                actual_mutation=mutation_for_checkpoint(payload) if phase == "POST" else None,
+                allow_terminal_boundary_change=(
+                    phase == "POST" and expected_control.get(pointer) is None
+                ),
+            )
+        if phase == "PRE":
+            planned_input = item.get("input")
+            if type(planned_input) is dict and planned_input.get("source") in {
+                "explicit",
+                "PIN",
+                "inherited",
+            }:
+                _verify_planned_value(payload.get("effective_input"), planned_input)
+        elif phase == "POST" and item.get("action") in {"reuse", "skip_candidate"}:
+            output = item.get("output")
+            if type(output) is not dict:
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            _verify_planned_value(payload.get("effective_output"), output)
+        if phase == "POST":
+            control = payload.get("control")
+            next_position = payload.get("next_position")
+            expected_next = expected_control[pointer]
+            if (
+                type(control) is not dict
+                or control.get("branch") != "continue"
+                or type(next_position) is not dict
+                or next_position.get("scope_terminal") is not (expected_next is None)
+                or next_position.get("node_pointer") != expected_next
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+    return verify
+
+
+def _verify_derived_checkpoint_payload(
+    payload: Mapping[str, Any],
+    record: ExecutionCheckpointRecord,
+    phase: str,
+    *,
+    allow_output_pin_change: bool = False,
+    allow_context_pin_change: bool = False,
+    preserve_operation_phase: bool = False,
+    actual_mutation: dict[str, Any] | None = None,
+    allow_terminal_boundary_change: bool = False,
+) -> None:
+    invocation = record.invocation
+    if (
+        (phase == "PRE" and record.kind != "PRE")
+        or (phase == "POST" and record.kind != "POST")
+        or payload.get("node_pointer") != invocation.node_pointer
+        or payload.get("iteration_vector") != list(invocation.iteration_vector)
+        or payload.get("scope") != invocation.scope
+        or payload.get("control_version") != record.control.version
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    stored_variables = record.variables.value
+    actual_variables = payload.get("variables")
+    if type(stored_variables) is not dict or type(actual_variables) is not dict:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    for name in ("scope", "input"):
+        if name in stored_variables and (
+            name not in actual_variables
+            or canonical_json(actual_variables[name]) != canonical_json(stored_variables[name])
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    for name, allow_change in (
+        ("context", allow_context_pin_change),
+        ("output", allow_output_pin_change),
+    ):
+        if (
+            name in stored_variables
+            and not allow_change
+            and (
+                name not in actual_variables
+                or canonical_json(actual_variables[name]) != canonical_json(stored_variables[name])
+            )
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    actual_control = payload.get("control")
+    if canonical_json(actual_control) != canonical_json(record.control.state):
+        if not allow_terminal_boundary_change or not _terminal_boundary_matches(
+            record.control.state, actual_control, payload.get("next_position")
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    if phase == "POST":
+        _verify_derived_post_variables(
+            stored_variables,
+            actual_variables,
+            allow_output_pin_change=allow_output_pin_change,
+            allow_context_pin_change=allow_context_pin_change,
+            preserve_operation_phase=preserve_operation_phase,
+            actual_mutation=actual_mutation,
+        )
+    if phase == "PRE":
+        if (
+            record.effective_input is None
+            or not record.effective_input.present
+            or canonical_json(payload.get("effective_input"))
+            != canonical_json(record.effective_input.value)
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    elif phase == "POST":
+        if (
+            (
+                not allow_output_pin_change
+                and (
+                    record.effective_output is None
+                    or not record.effective_output.present
+                    or canonical_json(payload.get("effective_output"))
+                    != canonical_json(record.effective_output.value)
+                )
+            )
+            or record.next_position is None
+            or not record.next_position.present
+            or (
+                not allow_terminal_boundary_change
+                and canonical_json(payload.get("next_position"))
+                != canonical_json(record.next_position.value)
+            )
+            or (
+                allow_terminal_boundary_change
+                and not _terminal_position_matches(
+                    record.next_position.value, payload.get("next_position")
+                )
+            )
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+
+def _terminal_boundary_matches(
+    stored_control: object,
+    actual_control: object,
+    actual_next_position: object,
+) -> bool:
+    if type(stored_control) is not dict or type(actual_control) is not dict:
+        return False
+    if {key: value for key, value in stored_control.items() if key != "next_position"} != {
+        key: value for key, value in actual_control.items() if key != "next_position"
+    }:
+        return False
+    return _terminal_position_matches(
+        stored_control.get("next_position"), actual_control.get("next_position")
+    ) and canonical_json(actual_control.get("next_position")) == canonical_json(
+        actual_next_position
+    )
+
+
+def _terminal_position_matches(stored_position: object, actual_position: object) -> bool:
+    if type(stored_position) is not dict or type(actual_position) is not dict:
+        return False
+    if stored_position.get("scope_terminal") is True:
+        return canonical_json(stored_position) == canonical_json(actual_position)
+    return (
+        set(actual_position)
+        == {"scope_node_pointer", "task_index", "node_pointer", "scope_terminal"}
+        and actual_position.get("scope_node_pointer") == stored_position.get("scope_node_pointer")
+        and actual_position.get("task_index") is None
+        and actual_position.get("node_pointer") is None
+        and actual_position.get("scope_terminal") is True
+    )
+
+
+def _verify_derived_post_variables(
+    stored: Mapping[str, Any],
+    actual: Mapping[str, Any],
+    *,
+    allow_output_pin_change: bool,
+    allow_context_pin_change: bool,
+    preserve_operation_phase: bool,
+    actual_mutation: dict[str, Any] | None,
+) -> None:
+    stored_mutation = stored.get("durable_mutation")
+    if stored_mutation is None:
+        if actual_mutation is not None:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    elif (
+        type(stored_mutation) is not dict
+        or type(actual_mutation) is not dict
+        or {key: value for key, value in stored_mutation.items() if key != "execution_key"}
+        != {key: value for key, value in actual_mutation.items() if key != "execution_key"}
+        or type(actual_mutation.get("execution_key")) is not str
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+    stored_phases = stored.get("phases", {})
+    actual_phases = actual.get("phases", {})
+    if type(stored_phases) is not dict or type(actual_phases) is not dict:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    for phase_name in ("export", "operation") if preserve_operation_phase else ("export",):
+        stored_present = phase_name in stored_phases
+        actual_present = phase_name in actual_phases
+        if stored_present != actual_present:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        if not stored_present:
+            continue
+        stored_phase = stored_phases[phase_name]
+        actual_phase = actual_phases[phase_name]
+        if phase_name == "export" and allow_output_pin_change:
+            if type(stored_phase) is not dict or type(actual_phase) is not dict:
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            stored_phase = {key: value for key, value in stored_phase.items() if key != "output"}
+            actual_phase = {key: value for key, value in actual_phase.items() if key != "output"}
+        if canonical_json(stored_phase) != canonical_json(actual_phase):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+    if allow_context_pin_change and "export" not in stored_phases:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+
+def _verify_planned_value(actual: object, planned: Mapping[str, Any]) -> None:
+    if (
+        planned.get("present") is not True
+        or "value" not in planned
+        or canonical_json(actual) != canonical_json(planned["value"])
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+
 def _execute_verified_run(
     adapter: StrictWorkflowVariableRuntimeAdapter,
     *,
@@ -2318,6 +2771,45 @@ def _execute_verified_run(
 
         def execution_checkpoint_hook(phase: str, payload: Mapping[str, Any]) -> bool:
             return checkpoint_recorder.record(phase, payload) if checkpoint_recorder else False
+
+        run_definition = definition
+        execution_task_map = strict_task_map
+        derived_execution: dict[str, Any] | None = None
+        derived_plan_hook: Callable[[str, Mapping[str, Any]], None] | None = None
+        if manifest is not None and manifest.derived_execution_sha256 is not None:
+            derived_execution = _load_verified_derived_execution(
+                state_root=state_root,
+                run_id=run_id,
+                allowed_roots=roots,
+                manifest=manifest,
+                definition=definition,
+            )
+            (
+                run_definition,
+                expected_replays,
+                plan_items,
+                expected_control,
+                planned_records,
+            ) = _project_verified_derived_execution(
+                state_root=state_root,
+                allowed_roots=roots,
+                execution=derived_execution,
+                definition=definition,
+            )
+            execution_task_map = _strict_task_map(run_definition, execution_mode=execution_mode)
+
+            def mutation_for_checkpoint(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+                if checkpoint_recorder is None:
+                    return None
+                return checkpoint_recorder.variable_mutation_for(payload)
+
+            derived_plan_hook = _derived_execution_checkpoint_hook(
+                expected_replays,
+                plan_items,
+                expected_control,
+                planned_records,
+                mutation_for_checkpoint,
+            )
 
         def projection_provider(
             phase: str, node_id: str, iteration_vector: tuple[int, ...], phase_id: str
@@ -2755,7 +3247,7 @@ def _execute_verified_run(
                     expected_identity=identity,
                     expected_version=2,
                 )
-                pinned_task = strict_task_map.get(node_id)
+                pinned_task = execution_task_map.get(node_id)
                 if (
                     checkpoint["checkpoint_version"] != 2
                     or checkpoint["input_sha256"] != sha256_json(input_data)
@@ -2801,8 +3293,20 @@ def _execute_verified_run(
             execution_checkpoint_hook=(
                 execution_checkpoint_hook if execution_checkpoint_store is not None else None
             ),
+            _execution_definition=run_definition,
+            _partial_output=derived_execution is not None,
+            _execution_plan_hook=derived_plan_hook,
         ).run(adapter.normalized_input())
-        validated = _validated_output(adapter.compiled_contract, result)
+        if derived_execution is not None:
+            result_value: Any = {
+                "partial": True,
+                "mode": derived_execution["mode"],
+                "source_run_id": derived_execution["source"]["run_id"],
+                "plan_digest": derived_execution["plan_digest"],
+                "output": result,
+            }
+        else:
+            result_value = _validated_output(adapter.compiled_contract, result)
         return {
             "format_version": 1,
             "status": "succeeded",
@@ -2810,7 +3314,7 @@ def _execute_verified_run(
             "run_id": run_id,
             "workflow_id": identity["workflow_id"],
             "binding": identity,
-            "result": validated,
+            "result": result_value,
         }
     except Exception as error:
         raise _safe_execution_error(error) from None

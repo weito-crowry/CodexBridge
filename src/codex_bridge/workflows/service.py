@@ -321,6 +321,7 @@ class _SavedWorkflowReference:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _PreparedStrictSavedRun:
+    client_request_id: str
     request_digest: str
     workspace_root: str
     definition_id: str
@@ -334,6 +335,8 @@ class _PreparedStrictSavedRun:
     source_yaml: str = field(repr=False)
     definition: dict[str, Any] = field(repr=False)
     normalized_input: dict[str, Any] = field(repr=False)
+    derived_execution_sha256: str | None = None
+    derived_execution: dict[str, Any] | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return "_PreparedStrictSavedRun(<redacted>)"
@@ -451,10 +454,145 @@ class WorkflowService:
         return tuple(self._worker_manager.allowed_roots)
 
     async def workflow_debug(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
-        from .debug_api import WorkflowDebugService
+        from .debug_api import PreparedDerivedExecution, WorkflowDebugService
+        from .derived_execution import DerivedExecutionError
 
         debug = WorkflowDebugService(self._state_root, self._allowed_roots)
+        if operation == "start":
+            try:
+                prepared = await asyncio.to_thread(debug.prepare_derived, payload)
+                if not isinstance(prepared, PreparedDerivedExecution):
+                    return {"error": "debug_invalid"}
+                snapshot = await self._start_derived_execution(prepared)
+                return {
+                    "workflow_id": snapshot.workflow_id,
+                    "run_id": snapshot.run_id,
+                    "status": snapshot.status,
+                    "source_run_id": prepared.execution["source"]["run_id"],
+                    "mode": prepared.execution["mode"],
+                    "plan_digest": prepared.execution["plan_digest"],
+                }
+            except DerivedExecutionError:
+                return {"error": "debug_plan_unresolved"}
+            except WorkflowRequestConflict:
+                return {"error": "debug_request_conflict"}
+            except WorkflowReconciliationRequired as error:
+                return {
+                    "error": "debug_needs_reconciliation",
+                    "workflow_id": error.snapshot.workflow_id,
+                    "run_id": error.snapshot.run_id,
+                    "status": error.snapshot.status,
+                }
+            except (WorkflowRequestError, WorkflowContractUnavailable):
+                return {"error": "debug_invalid"}
+            except (WorkflowStartFailed, WorkflowServiceUnavailable, WorkflowConcurrencyConflict):
+                return {"error": "debug_unavailable"}
+            except Exception:
+                return {"error": "debug_unavailable"}
         return await asyncio.to_thread(debug.request, operation, payload)
+
+    async def _start_derived_execution(self, request: Any) -> WorkflowSnapshot:
+        missing = await asyncio.to_thread(missing_workflow_dependencies)
+        if missing:
+            raise WorkflowServiceUnavailable("workflow dependencies are unavailable")
+        prepared = await asyncio.to_thread(
+            self._prepare_strict_saved_run,
+            request.source_definition,
+            request.client_request_id,
+            request.source_input,
+            request.workspace_root,
+        )
+        if definition_has_d6_runtime_call(prepared.definition):
+            raise WorkflowContractUnavailable()
+        derived_execution = copy.deepcopy(request.execution)
+        derived_digest = sha256_json(derived_execution)
+        request_digest = strict_request_digest_v2(
+            workflow=prepared.definition,
+            workspace_root=prepared.workspace_root,
+            max_live_codex_jobs=prepared.max_live_codex_jobs,
+            definition_id=prepared.definition_id,
+            definition_revision=prepared.revision,
+            source_sha256=prepared.source_sha256,
+            contract_version=prepared.contract_version,
+            contract_sha256=prepared.contract_sha256,
+            binding_digest=prepared.binding_digest,
+            normalized_input_sha256=prepared.normalized_input_sha256,
+            derived_execution_sha256=derived_digest,
+        )
+        prepared = replace(
+            prepared,
+            request_digest=request_digest,
+            derived_execution_sha256=derived_digest,
+            derived_execution=derived_execution,
+        )
+        async with self._start_lock:
+            try:
+                existing = await asyncio.to_thread(
+                    _find_request_with_initialization_retry,
+                    _find_request_base,
+                    self._state_root,
+                    prepared.client_request_id,
+                )
+            except (OSError, sqlite3.Error, ValueError, WorkflowServiceUnavailable):
+                raise WorkflowServiceUnavailable("workflow request ledger is unavailable") from None
+            if existing is not None:
+                if not await asyncio.to_thread(
+                    _strict_request_candidate, self._state_root, existing.run_id
+                ):
+                    raise WorkflowRequestConflict(
+                        "request ID is already bound to a different workflow mode"
+                    )
+                if existing.request_digest != prepared.request_digest:
+                    raise WorkflowRequestConflict(
+                        "request ID is already bound to different workflow content"
+                    )
+                try:
+                    verification = await asyncio.to_thread(
+                        _verify_existing_strict_request,
+                        self._state_root,
+                        existing,
+                        prepared,
+                        self._allowed_roots,
+                    )
+                except (OSError, StrictReaderGateError, ValueError, WorkflowServiceUnavailable):
+                    raise WorkflowReconciliationRequired(
+                        _invalid_strict_snapshot(existing)
+                    ) from None
+                if verification is None or not _verification_matches_prepared(
+                    verification, prepared, existing
+                ):
+                    raise WorkflowReconciliationRequired(_invalid_strict_snapshot(existing))
+                inspection = await asyncio.to_thread(
+                    _inspect_run,
+                    self._state_root,
+                    existing,
+                    allowed_roots=self._allowed_roots,
+                    worker_status=self._worker_status_for_run(existing.run_id),
+                )
+                snapshot = _snapshot_from_inspection(
+                    existing, inspection, state_root=self._state_root
+                )
+                if inspection.status == "needs_reconciliation":
+                    raise WorkflowReconciliationRequired(snapshot)
+                return snapshot
+
+            if not self._enable_isolated_strict_runtime:
+                raise WorkflowServiceUnavailable("strict workflow execution is not available")
+            try:
+                classification = classify_task_tree(prepared.definition, strict_contract=True)
+            except TaskTreeClassificationError:
+                raise WorkflowContractUnavailable() from None
+            if classification.kind is StrictTaskTreeKind.STRICT_AGENT:
+                if not self._enable_strict_agent or prepared.max_live_codex_jobs != 1:
+                    raise WorkflowServiceUnavailable("strict Agent execution is not available")
+            if classification.kind is StrictTaskTreeKind.STRICT_CODEX_JOB and (
+                not self._enable_isolated_strict_codex_jobs
+            ):
+                raise WorkflowServiceUnavailable("strict codex-job execution is not available")
+            return await self._admit_strict_saved_run(
+                prepared,
+                client_request_id=prepared.client_request_id,
+            )
 
     def set_terminal_publisher(self, publisher: Callable[[str, str, str], None] | None) -> None:
         self._terminal_publisher = publisher
@@ -860,6 +998,7 @@ class WorkflowService:
         except StrictWorkflowSnapshotError:
             raise WorkflowContractUnavailable() from None
         return _PreparedStrictSavedRun(
+            client_request_id=client_request_id,
             request_digest=request_digest,
             workspace_root=canonical_workspace,
             definition_id=saved.definition_id,
@@ -1290,6 +1429,7 @@ class WorkflowService:
                 workspace_root=prepared.workspace_root,
                 normalized_input=normalized,
                 created_at=created_at,
+                derived_execution=prepared.derived_execution,
             )
             is_agent = classify_task_tree(prepared.definition, strict_contract=True).kind is (
                 StrictTaskTreeKind.STRICT_AGENT
@@ -1412,6 +1552,50 @@ class WorkflowService:
                 canonical_run_dir,
                 reserved.verification.manifest,
             )
+            if prepared.derived_execution is not None:
+                try:
+                    from .execution_checkpoints import (
+                        ExecutionCheckpointStore,
+                        NodeInvocationIdentity,
+                    )
+                    from .strict_executor import _execution_checkpoint_binding
+
+                    lineage_store = ExecutionCheckpointStore.open_existing(
+                        canonical_run_dir,
+                        _execution_checkpoint_binding(reserved.verification.manifest),
+                    )
+                    source = prepared.derived_execution["source"]
+                    for reference in prepared.derived_execution["source_checkpoints"]:
+                        raw_identity = reference["identity"]
+                        source_identity = NodeInvocationIdentity(
+                            execution_id=raw_identity["execution_id"],
+                            definition_id=raw_identity["definition_id"],
+                            definition_revision=raw_identity["definition_revision"],
+                            node_pointer=raw_identity["node_pointer"],
+                            iteration_vector=tuple(raw_identity["iteration_vector"]),
+                            invocation_id=raw_identity["invocation_id"],
+                            ordinal=raw_identity["ordinal"],
+                            scope=raw_identity["scope"],
+                        )
+                        checkpoint_kinds: tuple[tuple[str, str], ...] = (
+                            ("PRE", "pre_checkpoint_sha256"),
+                            ("POST", "post_checkpoint_sha256"),
+                        )
+                        for kind_text, digest_name in checkpoint_kinds:
+                            checkpoint_digest = reference.get(digest_name)
+                            if checkpoint_digest is None:
+                                continue
+                            lineage_store.append_lineage(
+                                source_run_id=source["run_id"],
+                                source_binding_digest=source["binding_digest"],
+                                source_checkpoint_identity=source_identity,
+                                source_checkpoint_kind=("PRE" if kind_text == "PRE" else "POST"),
+                                source_checkpoint_sha256=checkpoint_digest,
+                            )
+                except Exception:
+                    raise WorkflowReconciliationRequired(
+                        _strict_reconciliation_snapshot(row, reserved.verification)
+                    ) from None
 
         append_lifecycle_event(
             canonical_run_dir,
@@ -7477,6 +7661,7 @@ def _verification_matches_prepared(
         and manifest.contract_sha256 == prepared.contract_sha256
         and manifest.binding_digest == prepared.binding_digest
         and manifest.normalized_input_sha256 == prepared.normalized_input_sha256
+        and manifest.derived_execution_sha256 == prepared.derived_execution_sha256
         and manifest.workspace_root == prepared.workspace_root
         and manifest.max_live_codex_jobs == prepared.max_live_codex_jobs
         and definition.definition_id == prepared.definition_id
