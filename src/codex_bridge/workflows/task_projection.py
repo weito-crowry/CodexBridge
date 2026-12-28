@@ -326,7 +326,7 @@ def project_workflow_tasks(
     jobs: list[_Job] = []
     ledger_reason: str | None = None
     try:
-        jobs = _read_jobs(run_dir, row.workflow_id)
+        jobs = _read_jobs(run_dir, row.workflow_id, max_jobs=max_jobs)
     except _ProjectionIssue as issue:
         ledger_reason = issue.reason
     dbos_status: str | None = None
@@ -838,7 +838,7 @@ def project_workflow_task_events(
     jobs: list[_Job] = []
     ledger_reason: str | None = None
     try:
-        jobs = _read_jobs(run_dir, row.workflow_id)
+        jobs = _read_jobs(run_dir, row.workflow_id, max_jobs=max_jobs)
     except _ProjectionIssue as issue:
         ledger_reason = issue.reason
     dbos_status: str | None = None
@@ -1005,7 +1005,7 @@ def _verified_run_source(
             raise _ProjectionIssue("run_integrity_invalid")
         bridge_port = control.get("codex_bridge_port")
         if (
-            max_jobs not in {1, 2, 3}
+            not 1 <= max_jobs <= 10
             or control.get("codex_job_live") is not True
             or type(bridge_port) is not int
             or not 1 <= bridge_port <= 65535
@@ -1029,7 +1029,7 @@ def _verified_run_source(
             "input": input_data,
             "workspace_root": workspace,
         }
-        if max_jobs in {2, 3}:
+        if max_jobs > 1:
             digest_payload["max_live_codex_jobs"] = max_jobs
         if (
             hashlib.sha256(_canonical_json(digest_payload).encode("utf-8")).hexdigest()
@@ -1535,7 +1535,9 @@ def _validate_event_metadata(event_type: str, metadata: dict[str, str | int]) ->
         raise _ProjectionIssue("journal_invalid")
 
 
-def _read_jobs(run_dir: Path, workflow_id: str) -> list[_Job]:
+def _read_jobs(run_dir: Path, workflow_id: str, *, max_jobs: int) -> list[_Job]:
+    if type(max_jobs) is not int or not 1 <= max_jobs <= 10:
+        raise _ProjectionIssue("ledger_unavailable")
     database = run_dir / "codex_jobs.sqlite"
     if not database.exists() and not database.is_symlink():
         return []
@@ -1559,16 +1561,16 @@ def _read_jobs(run_dir: Path, workflow_id: str) -> list[_Job]:
         rows = connection.execute(
             "SELECT job_id, workflow_id, task_identity, state, thread_id, turn_id, "
             "remote_state, receipt_json "
-            "FROM jobs WHERE workflow_id = ? ORDER BY created_at ASC, job_id ASC LIMIT 4",
-            (workflow_id,),
+            "FROM jobs WHERE workflow_id = ? ORDER BY created_at ASC, job_id ASC LIMIT ?",
+            (workflow_id, max_jobs + 1),
         ).fetchall()
         markers = {
             str(item[0])
             for item in connection.execute(
-                "SELECT job_id FROM job_reconciliation LIMIT 4"
+                "SELECT job_id FROM job_reconciliation LIMIT ?", (max_jobs + 1,)
             ).fetchall()
         }
-        if len(rows) > 3:
+        if len(rows) > max_jobs or len(markers) > max_jobs:
             raise _ProjectionIssue("ledger_unavailable")
         jobs: list[_Job] = []
         job_ids: set[str] = set()

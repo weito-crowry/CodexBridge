@@ -56,7 +56,7 @@ from .definitions import (
 )
 from .interpreter import parse_workflow_text
 
-_STRICT_DATABASE_SCHEMA_VERSION = 2
+_STRICT_DATABASE_SCHEMA_VERSION = 3
 _BUSY_TIMEOUT_MS = 10_000
 _STRICT_ETAG_DOMAIN = "codexbridge-workflow-definition-etag-v2"
 _STRICT_MUTATION_DOMAIN = "codexbridge-workflow-definition-mutation-v2"
@@ -73,7 +73,7 @@ CREATE TABLE workflow_definitions (
     updated_at TEXT NOT NULL
 )
 """
-_CREATE_REVISIONS = """
+_CREATE_REVISIONS_V2 = """
 CREATE TABLE workflow_definition_revisions (
     definition_id TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK (revision >= 1),
@@ -82,6 +82,21 @@ CREATE TABLE workflow_definition_revisions (
     canonical_sha256 TEXT NOT NULL,
     max_live_codex_jobs INTEGER NOT NULL
         CHECK (max_live_codex_jobs IN (1, 2, 3)),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (definition_id, revision),
+    FOREIGN KEY (definition_id)
+        REFERENCES workflow_definitions (definition_id)
+)
+"""
+_CREATE_REVISIONS = """
+CREATE TABLE workflow_definition_revisions (
+    definition_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    source_yaml TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    canonical_sha256 TEXT NOT NULL,
+    max_live_codex_jobs INTEGER NOT NULL
+        CHECK (max_live_codex_jobs BETWEEN 1 AND 10),
     created_at TEXT NOT NULL,
     PRIMARY KEY (definition_id, revision),
     FOREIGN KEY (definition_id)
@@ -121,14 +136,16 @@ def _normalize_sql(sql: object) -> str | None:
     return re.sub(r"\s+", "", sql).casefold()
 
 
-def _expected_objects(*, include_contracts: bool) -> set[tuple[str, str, str, str]]:
+def _expected_objects(
+    *, include_contracts: bool, revisions_sql: str = _CREATE_REVISIONS
+) -> set[tuple[str, str, str, str]]:
     statements = [
         ("table", "workflow_definitions", "workflow_definitions", _CREATE_DEFINITIONS),
         (
             "table",
             "workflow_definition_revisions",
             "workflow_definition_revisions",
-            _CREATE_REVISIONS,
+            revisions_sql,
         ),
         (
             "table",
@@ -243,16 +260,19 @@ class _LegacyIdentity:
 
 
 class StrictWorkflowDefinitionStore:
-    """Internal, opt-in CRUD store for an explicitly prepared definitions v2 DB."""
+    """Internal CRUD store for an explicitly prepared definitions database."""
 
-    def __init__(self, state_root: Path) -> None:
+    def __init__(self, state_root: Path, *, schema_version: int = 3) -> None:
+        if schema_version not in {2, 3}:
+            raise ValueError("unsupported workflow definition schema version")
         self._state_root = Path(state_root)
+        self._schema_version = schema_version
         # Reuse the existing root and source validation boundary. No legacy
         # repository method is called for database initialization or migration.
         self._validator = WorkflowDefinitionRepository(self._state_root)
 
     def initialize_new_database(self) -> None:
-        """Explicitly create a new, empty definitions.sqlite schema v2."""
+        """Explicitly create a new, empty definitions.sqlite schema."""
         root = self._validator._resolve_state_root(create=True)
         if root is None:
             raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
@@ -276,9 +296,14 @@ class StrictWorkflowDefinitionStore:
             self._configure_writable_connection(connection)
             connection.execute("BEGIN IMMEDIATE")
             _expect_empty_database(connection)
-            _create_v2_schema(connection)
-            connection.execute("PRAGMA user_version=2")
-            _check_v2_schema(connection)
+            if self._schema_version == 2:
+                _create_v2_schema(connection)
+                connection.execute("PRAGMA user_version=2")
+                _check_v2_schema(connection)
+            else:
+                _create_v3_schema(connection)
+                connection.execute("PRAGMA user_version=3")
+                _check_v3_schema(connection)
             _check_integrity(connection)
             connection.execute("COMMIT")
             initialized = True
@@ -356,7 +381,7 @@ class StrictWorkflowDefinitionStore:
 
         # Read back after commit to verify the durable state, including the
         # legacy identity that must remain byte-for-byte stable.
-        with self._read_connection(required=True) as read_connection:
+        with self._read_connection(required=True, version=2) as read_connection:
             if read_connection is None:
                 raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
             _check_v2_schema(read_connection)
@@ -370,9 +395,74 @@ class StrictWorkflowDefinitionStore:
                 != 0
             ):
                 raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+        self._schema_version = 2
 
-    def create_verified_backup(self, destination: Path) -> _LegacyIdentity:
-        """Create and validate a consistent online backup of an isolated v1 DB."""
+    def migrate_v1_to_v3(self, *, backup_path: Path) -> None:
+        """Back up and widen an isolated legacy definitions v1 database to v3."""
+        self._migrate_to_v3(source_version=1, backup_path=backup_path)
+
+    def migrate_v2_to_v3(self, *, backup_path: Path) -> None:
+        """Back up and widen an isolated strict definitions v2 database to v3."""
+        self._migrate_to_v3(source_version=2, backup_path=backup_path)
+
+    def _migrate_to_v3(self, *, source_version: int, backup_path: Path) -> None:
+        database = self._database_path(create=False, required=True)
+        if database is None:
+            raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+        backup_identity = self.create_verified_backup(backup_path, version=source_version)
+
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = sqlite3.connect(
+                database,
+                timeout=_BUSY_TIMEOUT_MS / 1000,
+                isolation_level=None,
+            )
+            connection.row_factory = sqlite3.Row
+            self._configure_writable_connection(connection)
+            connection.execute("PRAGMA foreign_keys=OFF")
+            connection.execute("BEGIN IMMEDIATE")
+            _check_schema(connection, version=source_version)
+            before = _legacy_identity(connection, self._validator)
+            if before != backup_identity:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+
+            if source_version == 1:
+                connection.execute(_CREATE_CONTRACTS)
+            _widen_revision_job_limit(connection)
+            connection.execute("PRAGMA user_version=3")
+            _check_v3_schema(connection)
+            _check_integrity(connection)
+            if _legacy_identity(connection, self._validator) != before:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            connection.execute("COMMIT")
+        except DefinitionError:
+            if connection is not None and connection.in_transaction:
+                _rollback(connection)
+            raise
+        except Exception:
+            if connection is not None and connection.in_transaction:
+                _rollback(connection)
+            raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
+        finally:
+            if connection is not None:
+                try:
+                    connection.execute("PRAGMA foreign_keys=ON")
+                except sqlite3.Error:
+                    pass
+                connection.close()
+
+        with _readonly_connection(database) as read_connection:
+            _check_v3_schema(read_connection)
+            _check_integrity(read_connection)
+            if _legacy_identity(read_connection, self._validator) != backup_identity:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+        self._schema_version = 3
+
+    def create_verified_backup(self, destination: Path, *, version: int = 1) -> _LegacyIdentity:
+        """Create and validate a consistent online backup of a definitions DB."""
+        if version not in {1, 2, 3}:
+            raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
         database = self._database_path(create=False, required=True)
         if database is None:
             raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
@@ -381,7 +471,7 @@ class StrictWorkflowDefinitionStore:
         if backup.exists():
             raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
 
-        with self._read_connection(required=True, version=1) as source:
+        with self._read_connection(required=True, version=version) as source:
             if source is None:
                 raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
             identity = _legacy_identity(source, self._validator)
@@ -404,7 +494,7 @@ class StrictWorkflowDefinitionStore:
 
         try:
             with _readonly_connection(backup) as restored:
-                _check_v1_schema(restored)
+                _check_schema(restored, version=version)
                 _check_integrity(restored)
                 if _legacy_identity(restored, self._validator) != identity:
                     raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
@@ -1692,15 +1782,16 @@ class StrictWorkflowDefinitionStore:
 
     @contextmanager
     def _read_connection(
-        self, *, required: bool, version: int = _STRICT_DATABASE_SCHEMA_VERSION
+        self, *, required: bool, version: int | None = None
     ) -> Iterator[sqlite3.Connection | None]:
+        expected_version = self._schema_version if version is None else version
         try:
             database = self._database_path(create=False, required=required)
             if database is None:
                 yield None
                 return
             with _readonly_connection(database) as connection:
-                _check_schema(connection, version=version)
+                _check_schema(connection, version=expected_version)
                 yield connection
         except DefinitionError:
             raise
@@ -1722,7 +1813,7 @@ class StrictWorkflowDefinitionStore:
             connection.row_factory = sqlite3.Row
             self._configure_writable_connection(connection)
             connection.execute("BEGIN IMMEDIATE")
-            _check_v2_schema(connection)
+            _check_schema(connection, version=self._schema_version)
             yield connection
             connection.execute("COMMIT")
         except DefinitionError:
@@ -1922,7 +2013,7 @@ def _d6_caller_revision_base(
             or type(canonical_sha256) is not str
             or not _SHA256.fullmatch(canonical_sha256)
             or type(max_live_codex_jobs) is not int
-            or max_live_codex_jobs not in {1, 2, 3}
+            or not 1 <= max_live_codex_jobs <= 10
             or type(created_at) is not str
         ):
             raise ValueError
@@ -2115,6 +2206,8 @@ def _check_schema(connection: sqlite3.Connection, *, version: int) -> None:
         _check_v1_schema(connection)
     elif version == 2:
         _check_v2_schema(connection)
+    elif version == 3:
+        _check_v3_schema(connection)
     else:
         raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
 
@@ -2125,6 +2218,10 @@ def _check_v1_schema(connection: sqlite3.Connection) -> None:
 
 def _check_v2_schema(connection: sqlite3.Connection) -> None:
     _check_schema_objects(connection, version=2, include_contracts=True)
+
+
+def _check_v3_schema(connection: sqlite3.Connection) -> None:
+    _check_schema_objects(connection, version=3, include_contracts=True)
 
 
 def _check_schema_objects(
@@ -2144,7 +2241,15 @@ def _check_schema_objects(
             """
         ).fetchall()
     }
-    if actual_objects != _expected_objects(include_contracts=include_contracts):
+    allowed_objects = [_expected_objects(include_contracts=include_contracts)]
+    if version in {1, 2}:
+        allowed_objects.append(
+            _expected_objects(
+                include_contracts=include_contracts,
+                revisions_sql=_CREATE_REVISIONS_V2,
+            )
+        )
+    if not any(actual_objects == expected for expected in allowed_objects):
         raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
 
     table_names = [
@@ -2291,6 +2396,16 @@ def _expect_empty_database(connection: sqlite3.Connection) -> None:
 def _create_v2_schema(connection: sqlite3.Connection) -> None:
     for statement in (
         _CREATE_DEFINITIONS,
+        _CREATE_REVISIONS_V2,
+        _CREATE_MUTATIONS,
+        _CREATE_CONTRACTS,
+    ):
+        connection.execute(statement)
+
+
+def _create_v3_schema(connection: sqlite3.Connection) -> None:
+    for statement in (
+        _CREATE_DEFINITIONS,
         _CREATE_REVISIONS,
         _CREATE_MUTATIONS,
         _CREATE_CONTRACTS,
@@ -2298,10 +2413,90 @@ def _create_v2_schema(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+def _widen_revision_job_limit(connection: sqlite3.Connection) -> None:
+    row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'workflow_definition_revisions'"
+    ).fetchone()
+    if row is None:
+        raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+    actual_sql = _normalize_sql(row[0])
+    wide_sql = _normalize_sql(_CREATE_REVISIONS)
+    if actual_sql == wide_sql:
+        return
+    if actual_sql != _normalize_sql(_CREATE_REVISIONS_V2):
+        raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+    widened_table_sql = _CREATE_REVISIONS.replace(
+        "workflow_definition_revisions", "workflow_definition_revisions_widened", 1
+    )
+    connection.execute(widened_table_sql)
+    connection.execute(
+        "INSERT INTO workflow_definition_revisions_widened "
+        "(definition_id, revision, source_yaml, source_sha256, canonical_sha256, "
+        "max_live_codex_jobs, created_at) "
+        "SELECT definition_id, revision, source_yaml, source_sha256, canonical_sha256, "
+        "max_live_codex_jobs, created_at FROM workflow_definition_revisions"
+    )
+    connection.execute("DROP TABLE workflow_definition_revisions")
+    connection.execute(_CREATE_REVISIONS)
+    connection.execute(
+        "INSERT INTO workflow_definition_revisions "
+        "(definition_id, revision, source_yaml, source_sha256, canonical_sha256, "
+        "max_live_codex_jobs, created_at) "
+        "SELECT definition_id, revision, source_yaml, source_sha256, canonical_sha256, "
+        "max_live_codex_jobs, created_at FROM workflow_definition_revisions_widened"
+    )
+    connection.execute("DROP TABLE workflow_definition_revisions_widened")
+
+
 def _legacy_identity(
     connection: sqlite3.Connection, validator: WorkflowDefinitionRepository
 ) -> _LegacyIdentity:
     _check_integrity(connection)
+    contract_rows: dict[tuple[str, int], tuple[CompiledContract, str, str, str, str]] = {}
+    contract_table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'workflow_definition_contracts'"
+    ).fetchone()
+    if contract_table is not None:
+        contract_raw_rows = connection.execute(
+            "SELECT definition_id, revision, contract_json_canonical, contract_sha256, "
+            "binding_digest, created_at FROM workflow_definition_contracts "
+            "ORDER BY definition_id, revision"
+        ).fetchall()
+        for row in contract_raw_rows:
+            definition_id = row["definition_id"]
+            revision = row["revision"]
+            canonical = row["contract_json_canonical"]
+            contract_sha = row["contract_sha256"]
+            binding = row["binding_digest"]
+            created_at = row["created_at"]
+            if (
+                not _is_canonical_uuid(definition_id)
+                or type(revision) is not int
+                or revision < 1
+                or not isinstance(canonical, str)
+                or not isinstance(contract_sha, str)
+                or not _SHA256.fullmatch(contract_sha)
+                or not isinstance(binding, str)
+                or not _SHA256.fullmatch(binding)
+                or not isinstance(created_at, str)
+            ):
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            try:
+                parsed = parse_strict_json(canonical)
+                compiled = compile_contract(parsed)
+            except (ContractError, TypeError, ValueError):
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
+            if canonical_json(parsed) != canonical or compiled.contract_sha256 != contract_sha:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            contract_rows[(definition_id, revision)] = (
+                compiled,
+                canonical,
+                contract_sha,
+                binding,
+                created_at,
+            )
     definitions = connection.execute(
         """
         SELECT definition_id, latest_revision, created_at, updated_at
@@ -2310,6 +2505,8 @@ def _legacy_identity(
         """
     ).fetchall()
     revisions_by_key: dict[tuple[str, int], DefinitionRevision] = {}
+    revision_etags: dict[tuple[str, int], str] = {}
+    strict_contracts: dict[tuple[str, int], CompiledContract] = {}
     digest = hashlib.sha256()
     revision_count = 0
 
@@ -2340,10 +2537,50 @@ def _legacy_identity(
         for expected_revision, row in enumerate(rows, start=1):
             if row["revision"] != expected_revision:
                 raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            key = (definition_id, expected_revision)
+            contract_record = contract_rows.get(key)
             try:
-                checked = validator._revision_from_row(row)
+                base = validator._revision_from_row(
+                    row,
+                    strict_contract=contract_record[0] if contract_record is not None else None,
+                )
             except DefinitionError:
-                raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
+                if contract_record is None:
+                    raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
+                try:
+                    base = _d6_caller_revision_base(row, contract_record[0])
+                except DefinitionError:
+                    raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
+            if contract_record is None:
+                checked = base
+                expected_etag = base.etag
+            else:
+                contract, _, contract_sha, stored_binding, contract_created_at = contract_record
+                if contract_created_at != base.created_at:
+                    raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+                expected_binding = _binding_digest(
+                    base.definition_id,
+                    base.revision,
+                    base.source_sha256,
+                    base.canonical_sha256,
+                    base.max_live_codex_jobs,
+                    contract.contract_version,
+                    contract_sha,
+                )
+                if expected_binding != stored_binding:
+                    raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+                checked = base
+                expected_etag = _strict_etag(
+                    base.definition_id,
+                    base.revision,
+                    base.source_sha256,
+                    base.canonical_sha256,
+                    base.max_live_codex_jobs,
+                    contract_sha,
+                    expected_binding,
+                )
+                strict_contracts[key] = contract
+            revision_etags[key] = expected_etag
             revisions_by_key[(definition_id, expected_revision)] = checked
             definition_revisions.append(checked)
             revision_count += 1
@@ -2367,9 +2604,12 @@ def _legacy_identity(
                     checked.canonical_sha256,
                     checked.max_live_codex_jobs,
                     checked.created_at,
-                    checked.etag,
+                    revision_etags[(checked.definition_id, checked.revision)],
                 ),
             )
+
+    if any(key not in revisions_by_key for key in contract_rows):
+        raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
 
     mutations = connection.execute(
         """
@@ -2398,31 +2638,56 @@ def _legacy_identity(
         ):
             raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
         mutation_revision = revisions_by_key.get((definition_id, revision))
-        if mutation_revision is None or row["result_etag"] != mutation_revision.etag:
+        key = (definition_id, revision)
+        if mutation_revision is None or row["result_etag"] != revision_etags.get(key):
             raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+        mutation_contract = strict_contracts.get(key)
         if operation == "create":
             if revision != 1:
                 raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
-            expected_digest = _mutation_digest(
-                operation="create",
-                definition_id=None,
-                expected_revision=None,
-                source_yaml=mutation_revision.source_yaml,
-                max_live_codex_jobs=mutation_revision.max_live_codex_jobs,
-            )
-            if request_digest != expected_digest:
-                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
-        else:
-            candidate_digests = {
+            expected_digests = {
                 _mutation_digest(
-                    operation="update",
-                    definition_id=definition_id,
-                    expected_revision=candidate_revision,
+                    operation="create",
+                    definition_id=None,
+                    expected_revision=None,
                     source_yaml=mutation_revision.source_yaml,
                     max_live_codex_jobs=mutation_revision.max_live_codex_jobs,
                 )
-                for candidate_revision in {revision, max(1, revision - 1)}
             }
+            if mutation_contract is not None:
+                strict_digest = _strict_mutation_digest(
+                    operation="create",
+                    definition_id=None,
+                    expected_revision=None,
+                    source_yaml=mutation_revision.source_yaml,
+                    max_live_codex_jobs=mutation_revision.max_live_codex_jobs,
+                    contract=mutation_contract,
+                )
+                expected_digests.update({strict_digest, _d6_mutation_digest(strict_digest)})
+            if request_digest not in expected_digests:
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+        else:
+            candidate_digests: set[str] = set()
+            for candidate_revision in {revision, max(1, revision - 1)}:
+                candidate_digests.add(
+                    _mutation_digest(
+                        operation="update",
+                        definition_id=definition_id,
+                        expected_revision=candidate_revision,
+                        source_yaml=mutation_revision.source_yaml,
+                        max_live_codex_jobs=mutation_revision.max_live_codex_jobs,
+                    )
+                )
+                if mutation_contract is not None:
+                    strict_digest = _strict_mutation_digest(
+                        operation="update",
+                        definition_id=definition_id,
+                        expected_revision=candidate_revision,
+                        source_yaml=mutation_revision.source_yaml,
+                        max_live_codex_jobs=mutation_revision.max_live_codex_jobs,
+                        contract=mutation_contract,
+                    )
+                    candidate_digests.update({strict_digest, _d6_mutation_digest(strict_digest)})
             if request_digest not in candidate_digests:
                 raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
         _update_identity_digest(
@@ -2437,6 +2702,24 @@ def _legacy_identity(
                 created_at,
             ),
         )
+    if contract_table is not None:
+        for row in contract_raw_rows:
+            if any(
+                not isinstance(row[key], str) for key in ("contract_json_canonical", "created_at")
+            ):
+                raise DefinitionRepositoryUnavailable(_UNAVAILABLE)
+            _update_identity_digest(
+                digest,
+                (
+                    "contract",
+                    row["definition_id"],
+                    row["revision"],
+                    row["contract_json_canonical"],
+                    row["contract_sha256"],
+                    row["binding_digest"],
+                    row["created_at"],
+                ),
+            )
     return _LegacyIdentity(
         digest=digest.hexdigest(),
         definition_count=len(definitions),

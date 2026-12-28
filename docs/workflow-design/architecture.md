@@ -13,7 +13,7 @@
 - データフローは現行の input_data、各taskのjq input/output/export、contextを使います。contextは単一のWorkflow context値です。set taskは型付き変数領域への代入ではなく、データフロー上の値を生成します。
 - 現行directiveにはcontinue、exit、および同じdo scope内の名前付きジャンプがあります。ジャンプ先は同一scopeに限定され、ジャンプ循環は拒否されます。
 - for は配列を反復してtask scopeを実行できますが、汎用のAttempt scopeや構造化Break/Continueではありません。
-- codex-job liveはmax_live_codex_jobsの1/2/3設定ごとに固定の検証形を持ちます。3-job形では一つのtop-level forと既定の3 taskパターンなどを検証します。任意の汎用ループ中で任意数のCodex jobを実行する機能ではありません。
+- codex-job liveのmax_live_codex_jobsは1..10で、既定値は1です。旧2-jobの依存prompt列と3-jobの固定loop形は維持し、4..10はinput/outputやloopを含まないtop-level codex-job列を検証します。job ledgerはSQLiteのwrite transaction内で非終端job数を照合し、各Workflowのactive job数を設定値以下に保ちます。OWS task自体の実行順は逐次です。
 
 ### workerと回復
 
@@ -24,7 +24,8 @@
 ### 定義・起動・操作
 
 - definitions.py はOWS YAMLを検証し、definition revision、source SHA-256、canonical SHA-256を保存します。更新はexpected revisionを照合し、新しいrevisionとして追記します。
-- service.py はclient request id、request digest、workflow runの予約と再送時の同一request確認を行います。同じrequest idで内容が異なるとconflictになります。起動履歴はsaved definition ID/revision/source hashに結び付きます。
+- service.py はclient request id、request digest、workflow runの予約と再送時の同一request確認を行います。同じrequest idで内容が異なるとconflictになります。起動履歴はsaved definition ID/revision/source hashに結び付きます。active Workflowは最大5件で、workspace重複防止と終端証拠確認を維持します。
+- definitions.sqlite schema v3はmax_live_codex_jobs 1..10を保存します。v1/v2の既存rowとhashを保持する明示migrationを用意し、migration前のDBは旧制約のまま読み書きします。
 - HTTP APIとMCPにはdefinitionのvalidate/create/update/get/list、saved revisionのrun start、run/list/detail/result/status、task graph/eventの操作があります。
 - ConsoleにはYAMLからWorkflowを起動する画面、状態・結果・実行グラフの表示があります。GUIでtask graphを作成・編集するエディターや汎用Loopの操作面は現行機能ではありません。
 

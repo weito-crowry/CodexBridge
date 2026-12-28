@@ -633,53 +633,51 @@ async def test_gui_workflow_summary_exposes_only_allowlisted_business_status(
 
 
 @pytest.mark.asyncio
-async def test_workflow_http_api_accepts_two_runs_and_returns_409_for_third(
+async def test_workflow_http_api_accepts_five_runs_and_returns_409_for_sixth(
     tmp_path: Path,
 ) -> None:
     app, manager, workspace_a = _app(tmp_path)
-    workspace_b = tmp_path / "workspace-b"
-    workspace_c = tmp_path / "workspace-c"
-    workspace_b.mkdir()
-    workspace_c.mkdir()
+    workspaces = [workspace_a]
+    for index in range(2, 7):
+        workspace = tmp_path / f"workspace-{index}"
+        workspace.mkdir()
+        workspaces.append(workspace)
     headers = {"authorization": f"Bearer {_TOKEN}"}
     async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
-        first_payload = _valid_payload(workspace_a)
-        first_payload["client_request_id"] = "phase5f4-api-workflow-a"
-        second_payload = _valid_payload(workspace_b)
-        second_payload["client_request_id"] = "phase5f4-api-workflow-b"
-        third_payload = _valid_payload(workspace_c)
-        third_payload["client_request_id"] = "phase5f4-api-workflow-c"
-
-        first = await client.post(_PATH, headers=headers, json=first_payload)
-        second = await client.post(_PATH, headers=headers, json=second_payload)
-        third = await client.post(_PATH, headers=headers, json=third_payload)
-        first_id = first.json()["workflow_id"]
-        second_id = second.json()["workflow_id"]
+        accepted = []
+        for index, workspace in enumerate(workspaces[:5], start=1):
+            payload = _valid_payload(workspace)
+            payload["client_request_id"] = f"w6a-api-workflow-{index}"
+            accepted.append(await client.post(_PATH, headers=headers, json=payload))
+        rejected_payload = _valid_payload(workspaces[5])
+        rejected_payload["client_request_id"] = "w6a-api-workflow-6"
+        rejected = await client.post(_PATH, headers=headers, json=rejected_payload)
+        workflow_ids = [response.json()["workflow_id"] for response in accepted]
         details = [
             await client.get(_PATH + "/" + workflow_id, headers=headers)
-            for workflow_id in (first_id, second_id)
+            for workflow_id in workflow_ids[:2]
         ]
         results = [
             await client.get(_PATH + "/" + workflow_id + "/result", headers=headers)
-            for workflow_id in (first_id, second_id)
+            for workflow_id in workflow_ids[:2]
         ]
         listing = await client.get(_PATH, headers=headers)
 
-    assert first.status_code == second.status_code == 202
-    assert third.status_code == 409
-    assert third.json() == {"error": "workflow_capacity_reached"}
-    assert first_id != second_id
-    assert [response.status_code for response in details] == [200, 200]
-    assert [response.json()["workflow_id"] for response in details] == [first_id, second_id]
-    assert [response.status_code for response in results] == [202, 202]
-    assert [response.json()["workflow_id"] for response in results] == [first_id, second_id]
-    assert listing.status_code == 200
-    assert {item["workflow_id"] for item in listing.json()["workflows"]} == {
-        first_id,
-        second_id,
+    assert [response.status_code for response in accepted] == [202] * 5
+    assert len(set(workflow_ids)) == 5
+    assert rejected.status_code == 409
+    assert rejected.json() == {
+        "error": "workflow_capacity_reached",
+        "reason_code": "workflow_count_limit",
     }
-    assert len(manager.start_calls) == 2
-    for response in (first, second, third, *details, *results, listing):
+    assert [response.status_code for response in details] == [200, 200]
+    assert [response.json()["workflow_id"] for response in details] == workflow_ids[:2]
+    assert [response.status_code for response in results] == [202, 202]
+    assert [response.json()["workflow_id"] for response in results] == workflow_ids[:2]
+    assert listing.status_code == 200
+    assert {item["workflow_id"] for item in listing.json()["workflows"]} == set(workflow_ids)
+    assert len(manager.start_calls) == 5
+    for response in (*accepted, rejected, *details, *results, listing):
         assert _TOKEN not in response.text
 
 

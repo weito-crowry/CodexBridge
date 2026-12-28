@@ -120,6 +120,82 @@ async def test_http_saved_execution_uses_the_selected_revision_profile_and_input
 
 
 @pytest.mark.asyncio
+async def test_http_saved_profile_ten_persists_restores_and_projects_its_limit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "missing_workflow_dependencies", lambda: [])
+    app, repository, manager, workspace = _app(tmp_path)
+    saved = _save(repository, source=_workflow_yaml("profile ten prompt"), profile=10)
+    persisted = repository.get(saved.definition_id, revision=1)
+
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        response = await client.post(
+            f"{_BASE}/{saved.definition_id}/runs",
+            headers=_headers(),
+            json=_run_payload(workspace),
+        )
+        detail = await client.get(
+            f"{_INLINE_RUNS}/{response.json()['workflow_id']}", headers=_headers()
+        )
+
+    assert persisted.max_live_codex_jobs == 10
+    assert response.status_code == 202
+    assert detail.status_code == 200
+    assert detail.json()["max_live_codex_jobs"] == 10
+    assert manager.start_calls[0][2] == 10
+    manifest = json.loads((manager.start_calls[0][0] / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["control"]["max_live_codex_jobs"] == 10
+
+
+@pytest.mark.asyncio
+async def test_http_saved_route_accepts_five_workspaces_and_rejects_the_sixth(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "missing_workflow_dependencies", lambda: [])
+    app, repository, manager, first_workspace = _app(tmp_path)
+    saved = _save(repository, source=_workflow_yaml("saved capacity prompt"))
+    workspaces = [first_workspace]
+    for index in range(2, 7):
+        workspace = tmp_path / f"saved-workspace-{index}"
+        workspace.mkdir()
+        workspaces.append(workspace)
+
+    async with httpx.AsyncClient(transport=_transport(app), base_url="http://localhost") as client:
+        accepted = []
+        for index, workspace in enumerate(workspaces[:5], start=1):
+            accepted.append(
+                await client.post(
+                    f"{_BASE}/{saved.definition_id}/runs",
+                    headers=_headers(),
+                    json=_run_payload(
+                        workspace,
+                        client_request_id=f"w6a-saved-capacity-{index:02d}",
+                    ),
+                )
+            )
+        rejected = await client.post(
+            f"{_BASE}/{saved.definition_id}/runs",
+            headers=_headers(),
+            json=_run_payload(
+                workspaces[5],
+                client_request_id="w6a-saved-capacity-06",
+            ),
+        )
+
+    assert [response.status_code for response in accepted] == [202] * 5
+    assert rejected.status_code == 409
+    assert rejected.json() == {
+        "error": "workflow_capacity_reached",
+        "reason_code": "workflow_count_limit",
+    }
+    assert len(manager.start_calls) == 5
+
+
+@pytest.mark.asyncio
 async def test_http_saved_execution_can_start_an_older_fixed_revision(
     tmp_path: Path, monkeypatch
 ) -> None:

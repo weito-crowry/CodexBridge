@@ -788,7 +788,7 @@ class WorkflowDefinitionRepository:
             or not isinstance(canonical_sha256, str)
             or not _SHA256.fullmatch(canonical_sha256)
             or type(max_live_codex_jobs) is not int
-            or max_live_codex_jobs not in {1, 2, 3}
+            or not 1 <= max_live_codex_jobs <= 10
             or not isinstance(created_at, str)
         ):
             raise DefinitionRepositoryUnavailable("workflow definition storage is unavailable")
@@ -934,8 +934,8 @@ class WorkflowDefinitionRepository:
 def _validate_source_fields(source_yaml: str, max_live_codex_jobs: int) -> bytes:
     if not isinstance(source_yaml, str) or not source_yaml.strip():
         raise DefinitionInvalid("workflow source YAML is invalid")
-    if type(max_live_codex_jobs) is not int or max_live_codex_jobs not in {1, 2, 3}:
-        raise DefinitionInvalid("max_live_codex_jobs must be the integer 1, 2, or 3")
+    if type(max_live_codex_jobs) is not int or not 1 <= max_live_codex_jobs <= 10:
+        raise DefinitionInvalid("max_live_codex_jobs must be an integer from 1 to 10")
     try:
         source_bytes = source_yaml.encode("utf-8", errors="strict")
     except UnicodeEncodeError:
@@ -1165,7 +1165,7 @@ def _initialize_or_check_database_schema(connection: sqlite3.Connection) -> None
                 source_sha256 TEXT NOT NULL,
                 canonical_sha256 TEXT NOT NULL,
                 max_live_codex_jobs INTEGER NOT NULL
-                    CHECK (max_live_codex_jobs IN (1, 2, 3)),
+                    CHECK (max_live_codex_jobs BETWEEN 1 AND 10),
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (definition_id, revision),
                 FOREIGN KEY (definition_id)

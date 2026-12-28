@@ -633,7 +633,7 @@ def _graph_value(
             type(node.contract_version) is not int
             or node.contract_version != 1
             or type(node.max_live_codex_jobs) is not int
-            or node.max_live_codex_jobs not in {1, 2, 3}
+            or not 1 <= node.max_live_codex_jobs <= 10
             or type(node.local_capability) is not str
         ):
             raise D6BindingError("D6 graph node values are invalid")
@@ -862,7 +862,7 @@ def _validate_child_binding_values(binding: ChildInvocationBindingV1) -> None:
         type(binding.child_contract_version) is not int
         or binding.child_contract_version != 1
         or type(binding.child_max_live_codex_jobs) is not int
-        or binding.child_max_live_codex_jobs not in {1, 2, 3}
+        or not 1 <= binding.child_max_live_codex_jobs <= 10
     ):
         raise D6BindingError("D6 child contract or limit is invalid")
     if _child_binding_digest(_child_binding_payload(binding)) != binding.binding_sha256:

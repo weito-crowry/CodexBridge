@@ -22,7 +22,7 @@ _UNAVAILABLE = "workflow definition storage is unavailable"
 def select_workflow_definition_repository(
     state_root: Path,
 ) -> WorkflowDefinitionRepository:
-    """Select only a verified, already-prepared v1 or v2 database.
+    """Select only a verified, already-prepared v1, v2, or v3 database.
 
     The probe is read-only. Missing storage retains the legacy repository's
     existing lazy behavior. Unknown, unsafe, or malformed storage is surfaced
@@ -48,8 +48,12 @@ def select_workflow_definition_repository(
             legacy.list(limit=1)
             return legacy
         if version == 2:
-            store = StrictWorkflowDefinitionStore(root)
+            store = StrictWorkflowDefinitionStore(root, schema_version=2)
             # The strict read path checks the v2 schema and its persisted rows.
+            store.list(limit=1)
+            return StrictWorkflowDefinitionRepository(root, store=store)
+        if version == 3:
+            store = StrictWorkflowDefinitionStore(root)
             store.list(limit=1)
             return StrictWorkflowDefinitionRepository(root, store=store)
         raise DefinitionRepositoryUnavailable(_UNAVAILABLE)

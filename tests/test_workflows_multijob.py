@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 
 import pytest
@@ -46,6 +48,27 @@ def _two_job_workflow(prompt_from: str = "${ .result.final_text }") -> dict[str,
                     },
                 }
             },
+        ],
+    }
+
+
+def _flat_live_jobs(count: int) -> dict[str, Any]:
+    return {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "codexbridge",
+            "name": f"flat-live-jobs-{count}",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [
+            {
+                f"job{index}": {
+                    "call": "codex-job",
+                    "with": {"prompt": f"literal prompt {index}"},
+                }
+            }
+            for index in range(count)
         ],
     }
 
@@ -624,7 +647,7 @@ def test_two_job_subset_rejects_invalid_prompt_from(prompt_from: Any) -> None:
         )
 
 
-@pytest.mark.parametrize("limit", [True, False, 0, 4, 9, "2", None])
+@pytest.mark.parametrize("limit", [True, False, 0, 11, "2", None])
 def test_workflow_rejects_invalid_max_live_codex_jobs(limit: Any) -> None:
     with pytest.raises(OwsError, match="max_live_codex_jobs"):
         validate_workflow(
@@ -632,6 +655,23 @@ def test_workflow_rejects_invalid_max_live_codex_jobs(limit: Any) -> None:
             codex_job_live=True,
             max_live_codex_jobs=limit,
         )
+
+
+@pytest.mark.parametrize("limit", [4, 10])
+def test_flat_multi_job_profiles_accept_four_through_ten_calls(limit: int) -> None:
+    definition = _flat_live_jobs(limit)
+
+    validate_workflow(definition, codex_job_live=True, max_live_codex_jobs=limit)
+
+    calls: list[str] = []
+    result = Interpreter(
+        definition,
+        step_runner=lambda identity, *_args: calls.append(identity) or {"status": "SUCCEEDED"},
+        codex_job_live=True,
+        max_live_codex_jobs=limit,
+    ).run(None)
+    assert calls == [f"do[{index}].job{index}" for index in range(limit)]
+    assert result == {"status": "SUCCEEDED"}
 
 
 def test_interpreter_passes_first_final_text_literally_into_second_prompt() -> None:
@@ -889,7 +929,7 @@ def test_v2_adapter_allows_three_jobs_with_stable_replay_and_capacity_limit(
         )
 
 
-@pytest.mark.parametrize("limit", [True, False, 0, 4, 7, "2", None])
+@pytest.mark.parametrize("limit", [True, False, 0, 11, "2", None])
 def test_adapter_rejects_invalid_per_workflow_job_limit(tmp_path: Path, limit: Any) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -904,6 +944,60 @@ def test_adapter_rejects_invalid_per_workflow_job_limit(tmp_path: Path, limit: A
             port=18001,
             max_jobs_per_workflow=limit,
         )
+
+
+def test_adapter_atomically_caps_ten_active_jobs_and_releases_terminal_slots(
+    tmp_path: Path,
+) -> None:
+    run_dir = tmp_path / "run-ten"
+    run_dir.mkdir()
+    adapter = CodexJobAdapter(run_dir / "codex_jobs.sqlite")
+    workflow_id = "workflow-capacity-10"
+    barrier = Barrier(12)
+
+    def prepare(index: int) -> dict[str, Any]:
+        barrier.wait(timeout=5)
+        return adapter.prepare_job(
+            workflow_id,
+            f"do[{index}].job{index}",
+            f"literal prompt {index}",
+            run_dir,
+            port=18001,
+            max_jobs_per_workflow=10,
+        )
+
+    def prepare_outcome(index: int) -> dict[str, Any] | Exception:
+        try:
+            return prepare(index)
+        except CodexJobConflictError as error:
+            return error
+
+    with ThreadPoolExecutor(max_workers=12) as executor:
+        outcomes = list(executor.map(prepare_outcome, range(12)))
+
+    jobs = [outcome for outcome in outcomes if isinstance(outcome, dict)]
+    conflicts = [outcome for outcome in outcomes if isinstance(outcome, CodexJobConflictError)]
+    assert len(jobs) == 10
+    assert len(conflicts) == 2
+    assert all("workflow job limit (10)" in str(error) for error in conflicts)
+    assert len({job["task_identity"] for job in jobs}) == 10
+
+    terminal = jobs[0]
+    assert adapter.claim_post(terminal["job_id"])
+    adapter.mark_accepted(
+        terminal["job_id"], "terminal-thread-01", "terminal-turn-01", "in_progress"
+    )
+    adapter._mark_succeeded(terminal["job_id"], "finished")
+    replacement = adapter.prepare_job(
+        workflow_id,
+        "do[12].replacement",
+        "replacement prompt",
+        run_dir,
+        port=18001,
+        max_jobs_per_workflow=10,
+    )
+    assert replacement["task_identity"] == "do[12].replacement"
+    assert len(adapter.get_jobs_for_workflow(workflow_id)) == 11
 
 
 def test_shutdown_ownership_is_incomplete_when_either_job_may_have_been_sent(
@@ -1585,7 +1679,7 @@ def test_worker_never_creates_second_job_when_first_is_not_succeeded(
     )
 
 
-@pytest.mark.parametrize("value", [True, 0, 4, 9, "2", None])
+@pytest.mark.parametrize("value", [True, False, 0, 11, "2", None])
 def test_worker_rejects_invalid_max_live_codex_jobs_control(
     tmp_path: Path,
     value: Any,
@@ -1611,9 +1705,10 @@ def test_worker_entry_defaults_manifest_limit_to_one_and_accepts_internal_two() 
     assert _max_live_codex_jobs({}) == 1
     assert _max_live_codex_jobs({"max_live_codex_jobs": 2}) == 2
     assert _max_live_codex_jobs({"max_live_codex_jobs": 3}) == 3
+    assert _max_live_codex_jobs({"max_live_codex_jobs": 10}) == 10
 
 
-@pytest.mark.parametrize("value", [True, 0, 4, 10, "2", None])
+@pytest.mark.parametrize("value", [True, False, 0, 11, "2", None])
 def test_worker_entry_rejects_invalid_manifest_job_limit(value: Any) -> None:
     from codex_bridge.workflows.worker_entry import (
         WorkflowWorkerEntryError,
@@ -1637,15 +1732,15 @@ def test_public_worker_manager_rejects_internal_multijob_manifest_control() -> N
             }
         )
 
-    three_job_manifest = {
+    multi_job_manifest = {
         "control": {
             "codex_job_live": True,
             "codex_bridge_port": 18001,
             "codex_job_max_polls": 600,
             "codex_job_poll_interval_seconds": 0.2,
-            "max_live_codex_jobs": 3,
+            "max_live_codex_jobs": 10,
         },
         "codex_bridge_port": 18001,
         "max_tasks": 10_000,
     }
-    assert _codex_job_live(three_job_manifest, max_live_codex_jobs=3)
+    assert _codex_job_live(multi_job_manifest, max_live_codex_jobs=10)

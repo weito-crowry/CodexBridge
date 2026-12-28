@@ -547,8 +547,8 @@ def _validate_dataflow_config(
 
 
 def _validate_max_live_codex_jobs(value: object) -> int:
-    if type(value) is not int or value not in {1, 2, 3}:
-        raise OwsError("max_live_codex_jobs must be the integer 1, 2, or 3")
+    if type(value) is not int or not 1 <= value <= 10:
+        raise OwsError("max_live_codex_jobs must be an integer from 1 to 10")
     return value
 
 
@@ -816,6 +816,34 @@ def _validate_two_live_codex_job_shape(definition: dict[str, Any], tasks: list[A
             raise OwsError("second codex-job prompt must be a literal string prefix")
 
 
+def _validate_multi_live_codex_job_shape(
+    definition: dict[str, Any], tasks: list[Any], max_live_codex_jobs: int
+) -> None:
+    if "input" in definition or "output" in definition:
+        raise OwsError("multi-job live mode does not support top-level input or output")
+    if not 1 <= len(tasks) <= max_live_codex_jobs:
+        raise OwsError("multi-job live mode requires between one and its job limit calls")
+    task_names: set[str] = set()
+    for item in tasks:
+        if not isinstance(item, dict) or len(item) != 1:
+            raise OwsError("multi-job live mode requires named top-level codex-job calls")
+        task_name, task_spec = next(iter(item.items()))
+        if not isinstance(task_name, str) or not task_name or task_name in task_names:
+            raise OwsError("multi-job live mode requires distinct non-empty task names")
+        task_names.add(task_name)
+        if not isinstance(task_spec, dict) or set(task_spec) != {"call", "with"}:
+            raise OwsError("multi-job live tasks may contain only call and with")
+        arguments = task_spec.get("with")
+        if task_spec.get("call") != "codex-job" or not isinstance(arguments, dict):
+            raise OwsError("multi-job live mode permits only codex-job calls")
+        if set(arguments) not in ({"prompt"}, {"prompt", "prompt_from"}):
+            raise OwsError("multi-job live mode has an invalid codex-job argument shape")
+        if not isinstance(arguments.get("prompt"), str):
+            raise OwsError("multi-job live prompts must be literal strings")
+        if "prompt_from" not in arguments:
+            validate_codex_job_prompt(arguments["prompt"])
+
+
 def _validate_subset(
     definition: Any,
     *,
@@ -834,7 +862,7 @@ def _validate_subset(
     if strict_contract is not None and not isinstance(strict_contract, CompiledContract):
         raise OwsError("strict workflow validation context is invalid")
     max_live_codex_jobs = _validate_max_live_codex_jobs(max_live_codex_jobs)
-    if max_live_codex_jobs in {2, 3} and not codex_job_live:
+    if max_live_codex_jobs > 1 and not codex_job_live:
         raise OwsError(f"max_live_codex_jobs={max_live_codex_jobs} requires codex-job live mode")
     if not isinstance(definition, dict):
         raise OwsError("workflow definition must be an object")
@@ -912,8 +940,12 @@ def _validate_subset(
                 raise OwsError(
                     "three-job live mode requires one codex-job call inside its fixed loop"
                 )
+        if max_live_codex_jobs >= 4:
+            _validate_multi_live_codex_job_shape(definition, tasks, max_live_codex_jobs)
         if mock_calls:
             raise OwsError("codex-job live mode cannot be mixed with mock-job")
+        if max_live_codex_jobs >= 4 and len(codex_calls) > max_live_codex_jobs:
+            raise OwsError("codex-job call count exceeds max_live_codex_jobs")
         if looped_codex_calls and max_live_codex_jobs != 3:
             raise OwsError("codex-job may not be nested under for")
     _validate_task_list(
@@ -1163,6 +1195,12 @@ def _strict_codex_job_task_identities(
             names.append(name)
         return (f"do[0].{names[0]}", f"do[1].{names[1]}")
 
+    if max_live_codex_jobs >= 4:
+        identities = _non_looped_codex_job_task_identities(definition)
+        if not 1 <= len(identities) <= max_live_codex_jobs:
+            raise ValueError("multi-job workflow task list is invalid")
+        return identities
+
     if max_live_codex_jobs != 3:
         raise ValueError("strict workflow job limit is invalid")
     if not isinstance(tasks, list) or len(tasks) != 1 or not isinstance(tasks[0], dict):
@@ -1245,7 +1283,7 @@ def _validate_action(
             if not isinstance(arguments, dict):
                 raise OwsError("codex-job with must be an argument map")
             allowed_arguments = {"prompt"}
-            if max_live_codex_jobs in {2, 3}:
+            if max_live_codex_jobs > 1:
                 allowed_arguments.add("prompt_from")
             unsupported = set(arguments) - allowed_arguments
             if unsupported:
@@ -1256,8 +1294,8 @@ def _validate_action(
             if "prompt_from" not in arguments:
                 validate_codex_job_prompt(arguments["prompt"])
             else:
-                if max_live_codex_jobs not in {2, 3}:
-                    raise OwsError("codex-job prompt_from requires max_live_codex_jobs=2 or 3")
+                if max_live_codex_jobs <= 1:
+                    raise OwsError("codex-job prompt_from requires a multi-job live profile")
                 if not isinstance(arguments["prompt"], str):
                     raise OwsError("second codex-job prompt must be a literal string prefix")
                 _compile_required_expression(
@@ -2584,8 +2622,8 @@ def compute_codex_job_request(
         raise OwsError("codex-job with must be an argument map")
     if set(arguments) == {"prompt"}:
         return {"prompt": validate_codex_job_prompt(arguments["prompt"])}
-    if max_live_codex_jobs not in {2, 3} or set(arguments) != {"prompt", "prompt_from"}:
-        raise OwsError("codex-job prompt_from requires the two-job or three-job live subset")
+    if max_live_codex_jobs < 2 or set(arguments) != {"prompt", "prompt_from"}:
+        raise OwsError("codex-job prompt_from requires a multi-job live profile")
     prefix = arguments["prompt"]
     if not isinstance(prefix, str):
         raise OwsError("second codex-job prompt must be a literal string prefix")

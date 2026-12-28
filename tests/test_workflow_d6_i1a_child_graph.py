@@ -531,7 +531,8 @@ def test_d5_caller_is_valid_only_in_private_graph_path_and_checks_loop_scope() -
     assert agent_plan.requires_agent is True
 
 
-def test_legacy_job_leaf_and_agent_without_sentinel_are_rejected() -> None:
+@pytest.mark.parametrize("profile", [2, 10])
+def test_legacy_job_leaf_and_agent_without_sentinel_are_rejected(profile: int) -> None:
     root = _revision(ROOT_ID, _definition([_child_task("job", ALPHA_ID)], name="root"))
     job = _revision(
         ALPHA_ID,
@@ -571,7 +572,7 @@ def test_legacy_job_leaf_and_agent_without_sentinel_are_rejected() -> None:
             ],
             name="agent",
         ),
-        max_live_codex_jobs=2,
+        max_live_codex_jobs=profile,
     )
     with pytest.raises(ValueError):
         _compile(root, {(ALPHA_ID, 1): agent})

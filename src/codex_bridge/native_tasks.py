@@ -493,7 +493,7 @@ def _safe_result(result: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value):
             safe[key] = value
     max_jobs = result.get("max_live_codex_jobs")
-    if type(max_jobs) is int and max_jobs in {1, 2, 3}:
+    if type(max_jobs) is int and 1 <= max_jobs <= 10:
         safe["max_live_codex_jobs"] = max_jobs
     contract_version = result.get("contract_version")
     if type(contract_version) is int and 1 <= contract_version <= 1000:

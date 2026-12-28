@@ -195,7 +195,7 @@ def strict_request_digest_v2(
         _validate_uuid(definition_id)
         if type(definition_revision) is not int or definition_revision < 1:
             _raise_snapshot_error()
-        if type(max_live_codex_jobs) is not int or max_live_codex_jobs not in {1, 2, 3}:
+        if type(max_live_codex_jobs) is not int or not 1 <= max_live_codex_jobs <= 10:
             _raise_snapshot_error()
         if type(contract_version) is not int or contract_version != 1:
             _raise_snapshot_error()
@@ -713,7 +713,7 @@ def _is_strict_definition(definition: StrictDefinitionRevision) -> bool:
         and _is_sha256(definition.contract_sha256)
         and _is_sha256(definition.binding_digest)
         and type(definition.max_live_codex_jobs) is int
-        and definition.max_live_codex_jobs in {1, 2, 3}
+        and 1 <= definition.max_live_codex_jobs <= 10
     )
 
 
@@ -795,7 +795,7 @@ def _validate_manifest_mapping(value: dict[str, Any]) -> None:
         or not Path(value["workspace_root"]).is_absolute()
         or ".." in Path(value["workspace_root"]).parts
         or type(value["max_live_codex_jobs"]) is not int
-        or value["max_live_codex_jobs"] not in {1, 2, 3}
+        or not 1 <= value["max_live_codex_jobs"] <= 10
         or type(value["max_tasks"]) is not int
         or value["max_tasks"] != _MAX_TASKS
         or type(value["created_at"]) is not str

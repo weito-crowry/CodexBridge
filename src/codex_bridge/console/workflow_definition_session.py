@@ -359,7 +359,7 @@ class DefinitionEditingSession:
             or payload.get("revision") != selected_revision
             or not isinstance(source, str)
             or type(profile) is not int
-            or not 1 <= profile <= 3
+            or not 1 <= profile <= 10
             or not isinstance(etag, str)
             or _SAFE_ETAG.fullmatch(etag) is None
             or not isinstance(payload.get("document_name"), str)
@@ -589,7 +589,7 @@ class DefinitionEditingSession:
         if source_size > _MAX_SOURCE_YAML_BYTES:
             return None, "source_too_large"
         profile = self._draft.max_live_codex_jobs
-        if type(profile) is not int or not 1 <= profile <= 3:
+        if type(profile) is not int or not 1 <= profile <= 10:
             return None, "invalid_profile"
         payload: dict[str, object] = {
             "source_yaml": source_yaml,

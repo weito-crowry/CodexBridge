@@ -1,4 +1,4 @@
-"""Public-definition adapter for explicitly prepared definitions.sqlite v2."""
+"""Public-definition adapter for explicitly prepared strict definitions storage."""
 
 from __future__ import annotations
 
@@ -28,10 +28,10 @@ from .strict_definitions import StrictDefinitionRevision, StrictWorkflowDefiniti
 
 
 class StrictWorkflowDefinitionRepository(WorkflowDefinitionRepository):
-    """Expose the existing strict v2 store through the definition repository shape.
+    """Expose strict definitions storage through the repository shape.
 
     Construction never creates, migrates, or selects a database. The caller must
-    explicitly prepare a v2 definitions database before using write operations.
+    explicitly prepare a strict definitions database before using write operations.
     """
 
     supports_contracts = True
