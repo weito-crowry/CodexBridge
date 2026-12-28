@@ -2545,7 +2545,12 @@ def _legacy_identity(
                     strict_contract=contract_record[0] if contract_record is not None else None,
                 )
             except DefinitionError:
-                raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
+                if contract_record is None:
+                    raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
+                try:
+                    base = _d6_caller_revision_base(row, contract_record[0])
+                except DefinitionError:
+                    raise DefinitionRepositoryUnavailable(_UNAVAILABLE) from None
             if contract_record is None:
                 checked = base
                 expected_etag = base.etag

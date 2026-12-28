@@ -8,6 +8,7 @@ from threading import Barrier
 from typing import Any
 
 import pytest
+import yaml
 
 from codex_bridge.workflows import strict_definitions as strict_module
 from codex_bridge.workflows.contracts import canonical_json
@@ -108,6 +109,23 @@ def _database(state_root: Path) -> Path:
     return state_root / "definitions.sqlite"
 
 
+def _workflow_yaml(name: str, tasks: list[dict[str, object]]) -> str:
+    return yaml.safe_dump(
+        {
+            "document": {
+                "dsl": "1.0.3",
+                "namespace": "codexbridge",
+                "name": name,
+                "version": "1.0.0",
+            },
+            "evaluate": {"language": "jq", "mode": "strict"},
+            "do": tasks,
+        },
+        sort_keys=False,
+        allow_unicode=True,
+    )
+
+
 def test_new_v3_initialization_is_explicit_and_legacy_repository_stays_v1_only(
     tmp_path: Path,
 ) -> None:
@@ -197,6 +215,212 @@ def test_v2_to_v3_migration_preserves_contract_rows_and_allows_profile_ten(
     assert identity_before.revision_count == 1
     with sqlite3.connect(_database(state_root)) as connection:
         assert connection.execute("PRAGMA user_version").fetchone() == (3,)
+
+
+def test_v2_migration_preserves_d6_caller_history_replay_and_child_bindings(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "strict-v2-d6-state"
+    store = StrictWorkflowDefinitionStore(state_root, schema_version=2)
+    store.initialize_new_database()
+
+    def agent_child_source(name: str, prompt: str) -> str:
+        return _workflow_yaml(
+            name,
+            [
+                {
+                    "agent": {
+                        "call": "codexbridge-agent",
+                        "with": {
+                            "provider": "codex",
+                            "target": "default",
+                            "session": {"mode": "new"},
+                            "prompt": prompt,
+                            "bindings": {},
+                            "response": {
+                                "format": "json",
+                                "schema": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                },
+                            },
+                            "wait": False,
+                        },
+                    }
+                }
+            ],
+        )
+
+    child_v1_source = agent_child_source(
+        "d6-migration-child-v1", "Use the first pinned agent child."
+    )
+    child_v1 = store.create(
+        mutation_request_id="d6-v2mig-child-create-01",
+        source_yaml=child_v1_source,
+        max_live_codex_jobs=1,
+        contract=_contract(),
+    )
+
+    def caller_source(name: str, child_revision: int) -> str:
+        return _workflow_yaml(
+            name,
+            [
+                {
+                    "invoke-child": {
+                        "call": "codexbridge-workflow",
+                        "with": {
+                            "definition_id": child_v1.definition_id,
+                            "revision": child_revision,
+                            "input": {},
+                        },
+                    }
+                }
+            ],
+        )
+
+    caller_v1_source = caller_source("d6-migration-root-v1", child_v1.revision)
+    caller_v1 = store.create_d6(
+        mutation_request_id="d6-v2mig-root-create-01",
+        source_yaml=caller_v1_source,
+        max_live_codex_jobs=1,
+        contract=_contract(),
+        resolver=store.get_d6_exact,
+    )
+    child_v2_source = agent_child_source(
+        "d6-migration-child-v2", "Use the second pinned agent child."
+    )
+    child_v2 = store.update(
+        definition_id=child_v1.definition_id,
+        expected_revision=1,
+        mutation_request_id="d6-v2mig-child-update-02",
+        source_yaml=child_v2_source,
+        max_live_codex_jobs=1,
+        contract=_contract(default="child-v2"),
+    )
+    caller_v2_source = caller_source("d6-migration-root-v2", child_v2.revision)
+    caller_v2 = store.update_d6(
+        definition_id=caller_v1.definition_id,
+        expected_revision=1,
+        mutation_request_id="d6-v2mig-root-update-02",
+        source_yaml=caller_v2_source,
+        max_live_codex_jobs=1,
+        contract=_contract(default="root-v2"),
+        resolver=store.get_d6_exact,
+    )
+
+    revisions_before = (
+        store.get(child_v1.definition_id, revision=1),
+        store.get(child_v1.definition_id, revision=2),
+        store.get_d6_exact(caller_v1.definition_id, revision=1),
+        store.get_d6_exact(caller_v1.definition_id, revision=2),
+    )
+    backup_identity = store.create_verified_backup(state_root / "verified-d6-v2.sqlite", version=2)
+    assert backup_identity.definition_count == 2
+    assert backup_identity.revision_count == 4
+    assert backup_identity.mutation_count == 4
+
+    store.migrate_v2_to_v3(backup_path=state_root / "migration-d6-v2.sqlite")
+
+    revisions_after = (
+        store.get(child_v1.definition_id, revision=1),
+        store.get(child_v1.definition_id, revision=2),
+        store.get_d6_exact(caller_v1.definition_id, revision=1),
+        store.get_d6_exact(caller_v1.definition_id, revision=2),
+    )
+    assert revisions_after == revisions_before
+    for before, after in zip(revisions_before, revisions_after, strict=True):
+        assert after.source_sha256 == before.source_sha256
+        assert after.canonical_sha256 == before.canonical_sha256
+        assert after.etag == before.etag
+        assert after.contract_sha256 == before.contract_sha256
+        assert after.binding_digest == before.binding_digest
+
+    assert (
+        store.create(
+            mutation_request_id="d6-v2mig-child-create-01",
+            source_yaml=child_v1_source,
+            max_live_codex_jobs=1,
+            contract=_contract(),
+        )
+        == child_v1
+    )
+    assert (
+        store.update(
+            definition_id=child_v1.definition_id,
+            expected_revision=1,
+            mutation_request_id="d6-v2mig-child-update-02",
+            source_yaml=child_v2_source,
+            max_live_codex_jobs=1,
+            contract=_contract(default="child-v2"),
+        )
+        == child_v2
+    )
+    assert (
+        store.create_d6(
+            mutation_request_id="d6-v2mig-root-create-01",
+            source_yaml=caller_v1_source,
+            max_live_codex_jobs=1,
+            contract=_contract(),
+            resolver=store.get_d6_exact,
+        )
+        == caller_v1
+    )
+    assert (
+        store.update_d6(
+            definition_id=caller_v1.definition_id,
+            expected_revision=1,
+            mutation_request_id="d6-v2mig-root-update-02",
+            source_yaml=caller_v2_source,
+            max_live_codex_jobs=1,
+            contract=_contract(default="root-v2"),
+            resolver=store.get_d6_exact,
+        )
+        == caller_v2
+    )
+
+    store._validate_d6_graph(revisions_after[2], store.get_d6_exact)
+    store._validate_d6_graph(revisions_after[3], store.get_d6_exact)
+    page = store.list(limit=10, allow_d6_calls=True)
+    assert {item.definition_id for item in page.items} == {
+        child_v1.definition_id,
+        caller_v1.definition_id,
+    }
+    assert (
+        next(
+            item for item in page.items if item.definition_id == caller_v1.definition_id
+        ).latest_revision
+        == 2
+    )
+    assert (
+        store.create_verified_backup(state_root / "verified-d6-v3.sqlite", version=3)
+        == backup_identity
+    )
+
+
+def test_v2_backup_rejects_non_d6_when_strict_validation_requires_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root = tmp_path / "strict-v2-non-d6-state"
+    store = StrictWorkflowDefinitionStore(state_root, schema_version=2)
+    store.initialize_new_database()
+    store.create(
+        mutation_request_id="d6-v2mig-nond6-create",
+        source_yaml=VALID_YAML,
+        max_live_codex_jobs=1,
+        contract=_contract(),
+    )
+    original_revision_reader = store._validator._revision_from_row
+
+    def reject_strict_revision(
+        row: sqlite3.Row, *, strict_contract: object | None = None
+    ) -> object:
+        if strict_contract is not None:
+            raise DefinitionInvalid("strict validation failed")
+        return original_revision_reader(row, strict_contract=None)
+
+    monkeypatch.setattr(store._validator, "_revision_from_row", reject_strict_revision)
+    with pytest.raises(DefinitionRepositoryUnavailable):
+        store.create_verified_backup(state_root / "must-not-backup.sqlite", version=2)
 
 
 def test_migration_preserves_legacy_revisions_etags_hashes_and_replays(tmp_path: Path) -> None:
