@@ -16,15 +16,22 @@ from codex_bridge.workflows.derived_execution import (
     project_derived_definition,
 )
 from codex_bridge.workflows.execution_checkpoints import (
+    CheckpointValue,
     ExecutionCheckpointStore,
     NodeInvocationIdentity,
     VersionedControlPayload,
 )
 from codex_bridge.workflows.manager import WorkflowWorkerStatus
 from codex_bridge.workflows.service import WorkflowService
-from codex_bridge.workflows.strict_executor import _execute_verified_run, _verified_adapter
+from codex_bridge.workflows.strict_executor import (
+    _execute_verified_run,
+    _execution_checkpoint_binding,
+    _verified_adapter,
+)
 from codex_bridge.workflows.strict_manifest import StrictWorkflowSnapshotVerifier
 from codex_bridge.workflows.strict_requests import StrictWorkflowRequestStore
+from tests.test_workflow_d1_i7b_variable_runtime import _call, _contract, _reserved_adapter
+from tests.test_workflow_d1_i7c2_execution_checkpoints import _initialize_ped, _run_strict
 from tests.test_workflow_data_inspector import _invocation
 from tests.test_workflow_recovery_analyzer import (
     _logical_snapshot,
@@ -374,6 +381,132 @@ def test_output_pin_skip_requires_verified_r3a_state_evidence(tmp_path: Path) ->
         binding=binding,
     )
     assert derived["plan"]["items"][0]["state_evidence"]["sufficient"] is True
+    changed_input_plan = {
+        **plan,
+        "dynamic": True,
+        "dynamic_frontier": {
+            "position": 1,
+            "node_pointer": identity.node_pointer,
+            "scope": identity.scope,
+            "iteration_vector": [],
+            "reason": "upstream_value_overridden",
+        },
+        "unresolved": [
+            {
+                "position": 1,
+                "node_pointer": identity.node_pointer,
+                "reason": "upstream_value_overridden",
+                "retryable": False,
+            }
+        ],
+        "items": [
+            {
+                **plan["items"][0],
+                "input": {
+                    "source": "PIN",
+                    "present": True,
+                    "value": {"different": True},
+                    "status": "planned",
+                },
+            }
+        ],
+    }
+    with pytest.raises(DerivedExecutionError):
+        prepare_derived_execution(
+            plan=changed_input_plan,
+            inspector=_Inspector(identities, records),
+            target=target,
+            selected=identity,
+            binding=binding,
+        )
+
+
+def test_derived_admission_rejects_unrestorable_prefix_mutation(tmp_path: Path) -> None:
+    run = _strict_run(tmp_path)
+    identities = _add_checkpoints(run)
+    store = ExecutionCheckpointStore.open_read_only(run.run_directory, _ped_binding(run))
+    records = {
+        identity.node_pointer: (
+            store.get_checkpoint(identity, "PRE"),
+            store.get_checkpoint(identity, "POST"),
+        )
+        for identity in identities
+    }
+    prefix_identity = identities[0]
+    prefix_pre, prefix_post = records[prefix_identity.node_pointer]
+    assert prefix_post is not None
+    mutation = {
+        "execution_key": "mutation-" + "a" * 64,
+        "declaration_id": "count",
+        "operation": "increment",
+        "evaluated_arguments_sha256": "b" * 64,
+        "after": {"present": True, "value": 1},
+    }
+    prefix_variables = {
+        **prefix_post.variables.value,
+        "durable_mutation": mutation,
+    }
+    records[prefix_identity.node_pointer] = (
+        prefix_pre,
+        replace(prefix_post, variables=CheckpointValue(True, prefix_variables)),
+    )
+
+    selected = identities[1]
+    plan = {
+        "mode": "single",
+        "profile": {
+            "profile_id": "derived-test",
+            "revision": 1,
+            "digest": "a" * 64,
+            "definition_id": selected.definition_id,
+            "definition_revision": selected.definition_revision,
+        },
+        "target": {
+            "run_id": run.manifest["run_id"],
+            "workflow_id": run.manifest["workflow_id"],
+            "execution_id": run.manifest["run_id"],
+            "selected": {**asdict(selected), "iteration_vector": []},
+        },
+        "dynamic": False,
+        "truncated": False,
+        "unresolved": [],
+        "items": [
+            {
+                "identity": {**asdict(selected), "iteration_vector": []},
+                "input": {"source": "evaluation", "present": False, "status": "planned"},
+                "action": "execute",
+                "task_kind": "set",
+            }
+        ],
+    }
+    target = SimpleNamespace(
+        run_id=run.manifest["run_id"],
+        workflow_id=run.manifest["workflow_id"],
+        execution_id=run.manifest["run_id"],
+    )
+    binding = SimpleNamespace(
+        definition_id=selected.definition_id,
+        definition_revision=selected.definition_revision,
+        contract_sha256=run.manifest["contract_sha256"],
+        binding_digest=run.manifest["binding_digest"],
+        normalized_input_sha256=run.manifest["normalized_input_sha256"],
+    )
+    definition = {
+        "do": [
+            {f"task{index}": {"set": {"result": index}, "export": {"as": "${ . }"}}}
+            for index in range(3)
+        ]
+    }
+
+    with pytest.raises(DerivedExecutionError):
+        prepare_derived_execution(
+            plan=plan,
+            inspector=_Inspector(identities, records),
+            target=target,
+            selected=selected,
+            binding=binding,
+            definition=definition,
+        )
 
 
 @pytest.mark.asyncio
@@ -517,3 +650,206 @@ async def test_unresolved_resume_is_rejected_before_worker_dispatch(tmp_path: Pa
     )
     assert result == {"error": "debug_plan_unresolved"}
     assert manager.start_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "selected_index", "expected_output", "expected_count", "expected_action"),
+    [
+        ("single", 2, 99, 5, "skip_candidate"),
+        ("to", 1, 3, 3, "reuse"),
+        ("from", 2, 99, 5, "skip_candidate"),
+        ("resume", 1, 99, 5, "skip_candidate"),
+    ],
+)
+async def test_derived_strict_execution_restores_variable_mutations_for_all_modes(
+    tmp_path: Path,
+    mode: str,
+    selected_index: int,
+    expected_output: int,
+    expected_count: int,
+    expected_action: str,
+) -> None:
+    tasks = [
+        {
+            "seed": {
+                "set": '${ {"seed": 3} }',
+                "export": {"as": '${ {"seed": .seed} }'},
+            }
+        },
+        {
+            "initialize": {
+                "call": "codexbridge-variable",
+                "with": _call("initialize", "count", value="${ .seed }"),
+                "output": {"as": "${ .value }"},
+                "export": {"as": '${ {"seed": $context.seed, "count": .} }'},
+            }
+        },
+        {
+            "increment": {
+                "call": "codexbridge-variable",
+                "with": _call("increment", "count", by=2),
+                "output": {"as": "${ .value }"},
+                "export": {"as": '${ {"seed": $context.seed, "count": .} }'},
+            }
+        },
+    ]
+    source_adapter, source_dir = _reserved_adapter(
+        tmp_path,
+        tasks=tasks,
+        output="${ {} }",
+        contract=_contract(),
+    )
+    _initialize_ped(source_adapter, source_dir)
+    state_root = source_dir.parent
+    workspace = state_root.parent / "workspace"
+    source_id = source_dir.name
+    source_result = _run_strict(source_adapter, source_dir, (str(workspace.resolve()),))
+    assert source_result["status"] == "succeeded"
+    StrictWorkflowRequestStore(state_root).update_state(source_id, "succeeded")
+
+    source_manifest = source_adapter._verified_manifest
+    assert source_manifest is not None
+    source_store = ExecutionCheckpointStore.open_read_only(
+        source_dir,
+        _execution_checkpoint_binding(source_manifest),
+    )
+    records = source_store.list_checkpoints(limit=100)
+    selected_identity = next(
+        record.invocation
+        for record in records
+        if record.kind == "PRE"
+        and record.invocation.node_pointer.startswith(f"/do/{selected_index}/")
+    )
+    increment_identity = next(
+        record.invocation
+        for record in records
+        if record.kind == "PRE" and record.invocation.node_pointer == "/do/2/increment"
+    )
+    initialize_identity = next(
+        record.invocation
+        for record in records
+        if record.kind == "PRE" and record.invocation.node_pointer == "/do/1/initialize"
+    )
+    profile = DebugProfileStore(state_root, (str(workspace),))
+    profile.save(
+        source_manifest.definition_id,
+        source_manifest.definition_revision,
+        "derived-variable-profile",
+        0,
+        "derived-variable-pin-0001",
+        {
+            "action": "pin",
+            "address": {
+                "calls": [],
+                "node_pointer": increment_identity.node_pointer,
+                "iteration_vector": list(increment_identity.iteration_vector),
+                "scope": increment_identity.scope,
+                "ordinal": increment_identity.ordinal,
+                "kind": "POST",
+            },
+            "value": 99,
+        },
+    )
+    profile_revision = 1
+    if mode == "to":
+        initialize_pre = source_store.get_checkpoint(initialize_identity, "PRE")
+        assert initialize_pre.effective_input is not None
+        profile.save(
+            source_manifest.definition_id,
+            source_manifest.definition_revision,
+            "derived-variable-profile",
+            1,
+            "derived-variable-input-pin-0001",
+            {
+                "action": "pin",
+                "address": {
+                    "calls": [],
+                    "node_pointer": initialize_identity.node_pointer,
+                    "iteration_vector": list(initialize_identity.iteration_vector),
+                    "scope": initialize_identity.scope,
+                    "ordinal": initialize_identity.ordinal,
+                    "kind": "PRE",
+                },
+                "value": initialize_pre.effective_input.value,
+            },
+        )
+        profile_revision = 2
+    source_before = {path.name: _logical_snapshot(path) for path in source_dir.glob("*.sqlite")}
+    manager = _StrictWorkerManager(state_root, workspace)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+    )
+    payload = {
+        "workflow_id": source_manifest.workflow_id,
+        "run_id": source_id,
+        "client_request_id": f"derived-variable-{mode}-request-01",
+        "profile_id": "derived-variable-profile",
+        "profile_revision": profile_revision,
+        "mode": mode,
+        "invocation": {
+            **asdict(selected_identity),
+            "iteration_vector": list(selected_identity.iteration_vector),
+        },
+    }
+
+    preview_payload = {key: value for key, value in payload.items() if key != "client_request_id"}
+    preview = WorkflowDebugService(state_root, (str(workspace),)).request(
+        "preview", preview_payload
+    )
+    if mode == "to":
+        assert preview["unresolved"] == []
+    else:
+        assert preview["unresolved"][0]["reason"] == "upstream_value_overridden"
+    prepared = WorkflowDebugService(state_root, (str(workspace),)).prepare_derived(payload)
+    if mode == "to":
+        assert "resolved_frontier" not in prepared.execution["plan"]
+    else:
+        assert prepared.execution["plan"]["resolved_frontier"]["reason"] == "terminal_output_pin"
+    first = await service.workflow_debug("start", payload)
+    assert "run_id" in first, (preview, first)
+    replay = await service.workflow_debug("start", payload)
+    assert replay["run_id"] == first["run_id"]
+    assert len(manager.start_calls) == 1
+    fixed_plan = json.loads(
+        (state_root / first["run_id"] / "derived_execution.json").read_text(encoding="utf-8")
+    )
+    assert fixed_plan["plan"]["items"][-1]["action"] == expected_action
+    assert {
+        path.name: _logical_snapshot(path) for path in source_dir.glob("*.sqlite")
+    } == source_before
+
+    adapter = _verified_adapter(str(state_root), first["run_id"], [str(workspace.resolve())])
+    result = _execute_verified_run(
+        adapter,
+        state_root=str(state_root),
+        run_id=first["run_id"],
+        allowed_roots=[str(workspace.resolve())],
+    )
+    assert result["status"] == "succeeded", result
+    assert result["result"]["output"] == expected_output
+    assert adapter._store.read_root_projection() == {"count": expected_count}
+    expected_mutations = 1 if mode == "to" else 2
+    assert adapter._store.inspect_ledger().mutation_count == expected_mutations
+    assert {
+        path.name: _logical_snapshot(path) for path in source_dir.glob("*.sqlite")
+    } == source_before
+
+    derived_store = ExecutionCheckpointStore.open_read_only(
+        state_root / first["run_id"],
+        _execution_checkpoint_binding(adapter._verified_manifest),
+    )
+    checked_node_index = 1 if mode == "to" else 2
+    checked_post = next(
+        record
+        for record in derived_store.list_checkpoints(limit=100)
+        if record.kind == "POST"
+        and record.invocation.node_pointer.startswith(f"/do/{checked_node_index}/")
+    )
+    assert checked_post.variables.value["durable_mutation"]["after"] == {
+        "present": True,
+        "value": expected_count,
+    }
+    assert checked_post.variables.value["context"] == {"seed": 3, "count": expected_output}

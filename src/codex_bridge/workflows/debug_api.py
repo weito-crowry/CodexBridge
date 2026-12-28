@@ -145,11 +145,7 @@ class WorkflowDebugService:
             invocation=selected,
             explicit_inputs=payload.get("explicit_inputs"),
         )
-        if (
-            plan.get("dynamic") is not False
-            or plan.get("unresolved") != []
-            or plan.get("truncated")
-        ):
+        if plan.get("truncated"):
             raise DerivedExecutionError()
         source = StrictWorkflowSnapshotVerifier(self._root, self._allowed_roots).verify_reserved(
             run_id
@@ -169,6 +165,7 @@ class WorkflowDebugService:
             target=target,
             selected=selected,
             binding=binding,
+            definition=source._definition.definition,
         )
         return PreparedDerivedExecution(
             client_request_id=client_request_id,

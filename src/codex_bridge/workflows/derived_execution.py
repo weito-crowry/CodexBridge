@@ -15,7 +15,9 @@ if TYPE_CHECKING:
 
 Json = dict[str, Any]
 _ROOT_POINTER = re.compile(r"/do/(0|[1-9][0-9]*)/([^/]+)\Z", re.ASCII)
+_MUTATION_KEY = re.compile(r"mutation-[0-9a-f]{64}\Z", re.ASCII)
 _SUPPORTED_MODES = frozenset({"single", "to", "from", "resume"})
+_NO_OUTPUT_OVERRIDE = object()
 
 
 class DerivedExecutionError(ValueError):
@@ -29,8 +31,10 @@ def prepare_derived_execution(
     target: InspectionTarget,
     selected: NodeInvocationIdentity,
     binding: Any,
+    definition: Json | None = None,
 ) -> Json:
     """Bind a resolved preview to exact source checkpoints without writing the source run."""
+    plan = _resolve_terminal_output_pin_frontier(plan, inspector, target)
     if (
         type(plan) is not dict
         or plan.get("mode") not in _SUPPORTED_MODES
@@ -93,6 +97,10 @@ def prepare_derived_execution(
         != root_indices_in_source[root_indices_in_source.index(selected_root_index) :]
     ):
         raise DerivedExecutionError()
+    if plan.get("resolved_frontier") is not None and not _valid_terminal_output_pin_frontier(
+        plan.get("resolved_frontier"), plan.get("items")
+    ):
+        raise DerivedExecutionError()
     if plan["mode"] == "resume":
         _, selected_post_for_resume = inspector.inspect_records(target, selected)[1:]
         resume_position = (
@@ -124,6 +132,9 @@ def prepare_derived_execution(
         prefix_identities.append(prefix_identity)
 
     source_refs: dict[str, Json] = {}
+    source_records: dict[
+        str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord | None]
+    ] = {}
 
     def add_reference(
         identity: NodeInvocationIdentity,
@@ -168,6 +179,7 @@ def prepare_derived_execution(
         else:
             reference["roles"] = [role]
             source_refs[key] = reference
+        source_records[identity.node_pointer] = (pre, post)
         return pre, post
 
     prefix_refs: list[Json] = []
@@ -264,6 +276,8 @@ def prepare_derived_execution(
     }
     result = {**body, "plan_digest": sha256_json(body)}
     validate_derived_execution(result)
+    if definition is not None:
+        project_derived_definition(definition, result, source_records)
     return result
 
 
@@ -319,6 +333,11 @@ def validate_derived_execution(value: object) -> Json:
         or plan.get("unresolved") != []
         or type(plan.get("items")) is not list
         or not plan["items"]
+    ):
+        raise DerivedExecutionError()
+    if plan.get("resolved_frontier") is not None and (
+        plan.get("dynamic_frontier") is not None
+        or not _valid_terminal_output_pin_frontier(plan.get("resolved_frontier"), plan.get("items"))
     ):
         raise DerivedExecutionError()
     profile = plan.get("profile")
@@ -529,6 +548,15 @@ def project_derived_definition(
         input_value = item.get("input")
         if type(input_value) is not dict or input_value.get("status") != "planned":
             raise DerivedExecutionError()
+        records = source_records.get(pointer)
+        if records is None:
+            raise DerivedExecutionError()
+        source_post = records[1]
+        recorded_mutation = (
+            _has_restorable_variable_mutation(task_spec, source_post)
+            if source_post is not None
+            else False
+        )
         if action in {"reuse", "skip_candidate"}:
             output = item.get("output")
             if (
@@ -537,10 +565,22 @@ def project_derived_definition(
                 or "value" not in output
             ):
                 raise DerivedExecutionError()
-            projected_tasks.append(
-                _pinned_output_task(task_name, task_spec, input_value, output["value"])
-            )
+            if recorded_mutation:
+                projected_tasks.append(
+                    _variable_mutation_task(
+                        task_name,
+                        task_spec,
+                        input_value,
+                        output_override=output["value"],
+                    )
+                )
+            else:
+                projected_tasks.append(
+                    _pinned_output_task(task_name, task_spec, input_value, output["value"])
+                )
         elif action == "execute":
+            if recorded_mutation:
+                raise DerivedExecutionError()
             projected_tasks.append(_planned_input_task(task_name, task_spec, input_value))
         else:
             raise DerivedExecutionError()
@@ -569,12 +609,74 @@ def _replay_task(
     state = post.control.state if type(post.control.state) is dict else {}
     if state.get("branch") != "continue":
         raise DerivedExecutionError()
+    if _has_restorable_variable_mutation(task_spec, post):
+        return _variable_mutation_task(
+            task_name,
+            task_spec,
+            {"source": "inherited", "present": True, "value": pre.effective_input.value},
+        )
     return _pinned_output_task(
         task_name,
         task_spec,
         {"source": "inherited", "present": True, "value": pre.effective_input.value},
         post.effective_output.value,
     )
+
+
+def _has_restorable_variable_mutation(
+    task_spec: Json,
+    post: ExecutionCheckpointRecord,
+) -> bool:
+    if not post.variables.present or type(post.variables.value) is not dict:
+        raise DerivedExecutionError()
+    variables = post.variables.value
+    has_mutation = "durable_mutation" in variables
+    is_variable_call = task_spec.get("call") == "codexbridge-variable"
+    if has_mutation != is_variable_call:
+        raise DerivedExecutionError()
+    if not has_mutation:
+        return False
+    mutation = variables["durable_mutation"]
+    if (
+        type(mutation) is not dict
+        or set(mutation)
+        != {
+            "execution_key",
+            "declaration_id",
+            "operation",
+            "evaluated_arguments_sha256",
+            "after",
+        }
+        or type(mutation.get("execution_key")) is not str
+        or _MUTATION_KEY.fullmatch(mutation["execution_key"]) is None
+        or type(mutation.get("declaration_id")) is not str
+        or not mutation["declaration_id"]
+        or type(mutation.get("operation")) is not str
+        or not mutation["operation"]
+        or not _is_sha256(mutation.get("evaluated_arguments_sha256"))
+        or type(mutation.get("after")) is not dict
+        or type(mutation["after"].get("present")) is not bool
+        or (mutation["after"]["present"] and "value" not in mutation["after"])
+        or (not mutation["after"]["present"] and "value" in mutation["after"])
+    ):
+        raise DerivedExecutionError()
+    return True
+
+
+def _variable_mutation_task(
+    task_name: str,
+    source_spec: Json,
+    input_value: Json,
+    *,
+    output_override: Any = _NO_OUTPUT_OVERRIDE,
+) -> Json:
+    if source_spec.get("call") != "codexbridge-variable":
+        raise DerivedExecutionError()
+    spec = copy.deepcopy(source_spec)
+    _apply_input_override(spec, input_value)
+    if output_override is not _NO_OUTPUT_OVERRIDE:
+        spec["output"] = {"as": "${" + canonical_json(output_override) + "}"}
+    return {task_name: spec}
 
 
 def _pinned_output_task(
@@ -696,6 +798,121 @@ def _is_sha256(value: object) -> bool:
         type(value) is str
         and len(value) == 64
         and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _resolve_terminal_output_pin_frontier(
+    plan: Json,
+    inspector: DataInspector,
+    target: InspectionTarget,
+) -> Json:
+    if type(plan) is not dict or plan.get("dynamic") is not True:
+        return plan
+    items = plan.get("items")
+    frontier = plan.get("dynamic_frontier")
+    unresolved = plan.get("unresolved")
+    if (
+        type(items) is not list
+        or not items
+        or type(frontier) is not dict
+        or type(unresolved) is not list
+        or len(unresolved) != 1
+    ):
+        return plan
+    last = items[-1]
+    if type(last) is not dict or type(last.get("identity")) is not dict:
+        return plan
+    pointer = last["identity"].get("node_pointer")
+    pin = last.get("output")
+    evidence = last.get("state_evidence")
+    unresolved_item = unresolved[0]
+    if (
+        type(pointer) is not str
+        or frontier.get("node_pointer") != pointer
+        or frontier.get("position") != last.get("position")
+        or last.get("position") != len(items)
+        or frontier.get("reason") != "upstream_value_overridden"
+        or type(pin) is not dict
+        or pin.get("source") != "PIN"
+        or pin.get("present") is not True
+        or "value" not in pin
+        or last.get("action") != "skip_candidate"
+        or type(evidence) is not dict
+        or evidence.get("sufficient") is not True
+        or type(unresolved_item) is not dict
+        or unresolved_item.get("node_pointer") != pointer
+        or unresolved_item.get("position") != last.get("position")
+        or unresolved_item.get("reason") != frontier.get("reason")
+        or unresolved_item.get("retryable") is not False
+    ):
+        return plan
+    try:
+        source_pre = inspector.inspect_records(target, _identity_from_json(last["identity"]))[1]
+    except DerivedExecutionError:
+        return plan
+    planned_input = last.get("input")
+    if (
+        type(planned_input) is not dict
+        or planned_input.get("status") != "planned"
+        or type(planned_input.get("present")) is not bool
+        or source_pre.effective_input is None
+        or planned_input["present"] != source_pre.effective_input.present
+        or (
+            planned_input["present"]
+            and canonical_json(planned_input.get("value"))
+            != canonical_json(source_pre.effective_input.value)
+        )
+        or (not planned_input["present"] and "value" in planned_input)
+    ):
+        return plan
+    resolved = copy.deepcopy(plan)
+    resolved["resolved_frontier"] = {
+        "reason": "terminal_output_pin",
+        "position": last["position"],
+        "node_pointer": pointer,
+        "planner_frontier": copy.deepcopy(frontier),
+    }
+    resolved["dynamic"] = False
+    resolved["dynamic_frontier"] = None
+    resolved["unresolved"] = []
+    return resolved
+
+
+def _valid_terminal_output_pin_frontier(value: object, items: object) -> bool:
+    if (
+        type(value) is not dict
+        or set(value) != {"reason", "position", "node_pointer", "planner_frontier"}
+        or value.get("reason") != "terminal_output_pin"
+        or type(value.get("position")) is not int
+        or type(value.get("node_pointer")) is not str
+        or type(value.get("planner_frontier")) is not dict
+        or type(items) is not list
+        or not items
+    ):
+        return False
+    frontier = value["planner_frontier"]
+    last = items[-1]
+    if type(last) is not dict or type(last.get("identity")) is not dict:
+        return False
+    output = last.get("output")
+    evidence = last.get("state_evidence")
+    return (
+        value["position"] == len(items)
+        and value["position"] == last.get("position")
+        and value["node_pointer"] == last["identity"].get("node_pointer")
+        and type(frontier) is dict
+        and frontier.get("position") == value["position"]
+        and frontier.get("node_pointer") == value["node_pointer"]
+        and frontier.get("reason") == "upstream_value_overridden"
+        and type(output) is dict
+        and output.get("source") == "PIN"
+        and output.get("present") is True
+        and "value" in output
+        and last.get("action") == "skip_candidate"
+        and type(evidence) is dict
+        and evidence.get("sufficient") is True
+        and type(last.get("task_kind")) is str
+        and last.get("task_kind") not in {"switch", "for", "do", "codexbridge-workflow"}
     )
 
 
