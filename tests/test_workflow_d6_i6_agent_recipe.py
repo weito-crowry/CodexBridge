@@ -18,7 +18,7 @@ import yaml
 from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
 from codex_bridge.ui_api import create_ui_app
-from codex_bridge.workflows.manager import WorkflowWorkerManager
+from codex_bridge.workflows.manager import WorkflowWorkerManager, WorkflowWorkerStatus
 from codex_bridge.workflows.service import WorkflowService
 from codex_bridge.workflows.strict_definition_repository import StrictWorkflowDefinitionRepository
 from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
@@ -345,8 +345,12 @@ def test_saved_i6_structured_review_invalid_finding_type_stays_unknown(
 @pytest.mark.asyncio
 async def test_saved_d6_agent_api_reads_root_and_child_ledgers_readonly(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from codex_bridge.workflows import process_identity
+    from codex_bridge.workflows import service as service_module
     from codex_bridge.workflows.contracts import canonical_json
+    from codex_bridge.workflows.git_worktree import WorktreeClaimStore
     from codex_bridge.workflows.worker import _d6_terminal_envelope, _write_d6_terminal
     from codex_bridge.workflows.worker_entry import _write_status
 
@@ -438,6 +442,88 @@ async def test_saved_d6_agent_api_reads_root_and_child_ledgers_readonly(
         ),
     )
     _write_status(run_directory, state="completed", exit_code=0, error_code=None)
+    worker_status = WorkflowWorkerStatus(
+        run_id=reserved.reservation.run_id,
+        state="completed",
+        pid=4321,
+        returncode=0,
+        workflow_id=reserved.reservation.workflow_id,
+    )
+    (run_directory / "start-worker.json").write_text(
+        canonical_json(
+            {
+                "mode": "start",
+                "pid": 1234,
+                "parent_pid": worker_status.pid,
+                "run_dir": str(run_directory),
+                "workflow_id": reserved.reservation.workflow_id,
+                "creation_time_100ns": 123456789,
+                "image_path": sys.executable,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(process_identity, "get_process_identity", lambda _pid: None)
+
+    claim_store = WorktreeClaimStore(state_root)
+    claim_store.claim(
+        run_id=reserved.reservation.run_id,
+        workflow_id=reserved.reservation.workflow_id,
+        repository_common_dir=str(tmp_path / "saved-agent-repository" / ".git"),
+        worktree_path=str(tmp_path / "saved-agent-worktree"),
+        branch_ref="refs/heads/topic/saved-agent-terminal-release",
+        base_ref="refs/remotes/origin/main",
+        base_oid="1" * 40,
+        request_digest=reserved.reservation.request_digest,
+    )
+    claim_store.mark_prepared(
+        run_id=reserved.reservation.run_id,
+        workflow_id=reserved.reservation.workflow_id,
+        request_digest=reserved.reservation.request_digest,
+        head_oid="1" * 40,
+    )
+    request_row = service_module._find_request_base(
+        state_root,
+        "d6-i6-api-agent-request-01",
+    )
+    assert request_row is not None
+    terminal = service_module._inspect_run(
+        state_root,
+        request_row,
+        allowed_roots=(str(tmp_path),),
+        worker_status=worker_status,
+        include_execution_evidence=True,
+    )
+    assert terminal.status == "succeeded"
+    assert terminal._execution_occupied is False
+    assert terminal._terminal_evidence_verified is True
+    assert claim_store.find_run(reserved.reservation.run_id) is None
+
+    claim_store.claim(
+        run_id=reserved.reservation.run_id,
+        workflow_id=reserved.reservation.workflow_id,
+        repository_common_dir=str(tmp_path / "saved-agent-repository" / ".git"),
+        worktree_path=str(tmp_path / "saved-agent-worktree"),
+        branch_ref="refs/heads/topic/saved-agent-terminal-release",
+        base_ref="refs/remotes/origin/main",
+        base_oid="1" * 40,
+        request_digest=reserved.reservation.request_digest,
+    )
+    claim_store.mark_unknown(
+        run_id=reserved.reservation.run_id,
+        workflow_id=reserved.reservation.workflow_id,
+        request_digest=reserved.reservation.request_digest,
+    )
+    unknown = service_module._inspect_run(
+        state_root,
+        request_row,
+        allowed_roots=(str(tmp_path),),
+        worker_status=worker_status,
+        include_execution_evidence=True,
+    )
+    retained_claim = claim_store.find_run(reserved.reservation.run_id)
+    assert unknown._terminal_evidence_verified is True
+    assert retained_claim is not None and retained_claim.state == "unknown"
 
     app = create_ui_app(
         _ReadyBridge(),

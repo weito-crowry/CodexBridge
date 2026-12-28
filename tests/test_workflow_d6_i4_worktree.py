@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -662,44 +664,133 @@ def test_existing_branch_change_is_not_overwritten_or_switched(tmp_path: Path) -
     assert _git(repository, "rev-parse", "HEAD") == other_oid
 
 
-def test_crash_after_git_add_reconciles_from_porcelain_list(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_dbos_crash_after_git_add_reconciles_and_reacquires_real_worktree(tmp_path: Path) -> None:
     repository, _ = _repository(tmp_path)
     state_root = tmp_path / "runs"
     state_root.mkdir()
-    journal = _install_memory_steps(monkeypatch)
-    from codex_bridge.workflows import git_worktree
+    worker = Path(__file__).with_name("d6_i4_worktree_recovery_worker.py")
+    arguments_path = tmp_path / "worktree-worker-arguments.json"
+    crash_marker = tmp_path / "worktree-add-completed.txt"
+    run_id = "run-11111111111111111111111111111111"
+    workflow_id = "00000000-0000-4000-8000-000000000001"
+    run_directory = state_root / run_id
+    run_directory.mkdir()
+    database = run_directory / "dbos.sqlite"
 
-    original_run = git_worktree._git_run
-    lost_response = False
+    def run_dbos_worker(
+        mode: str,
+        selected_workflow_id: str,
+        arguments: dict[str, object],
+        selected_database: Path = database,
+    ) -> subprocess.CompletedProcess[str]:
+        arguments_path.write_text(json.dumps(arguments), encoding="utf-8")
+        repository_root = Path(__file__).resolve().parents[1]
+        environment = os.environ.copy()
+        source_path = os.fspath(repository_root / "src")
+        inherited_path = environment.get("PYTHONPATH")
+        environment["PYTHONPATH"] = os.pathsep.join(
+            [source_path, *([inherited_path] if inherited_path else [])]
+        )
+        return subprocess.run(
+            [
+                sys.executable,
+                os.fspath(worker),
+                mode,
+                os.fspath(selected_database),
+                selected_workflow_id,
+                os.fspath(arguments_path),
+                os.fspath(crash_marker),
+            ],
+            cwd=repository_root,
+            env=environment,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=90,
+            check=False,
+        )
 
-    def lose_worktree_add_response(args, **kwargs):
-        nonlocal lost_response
-        output = original_run(args, **kwargs)
-        if args[:2] == ["worktree", "add"] and output.returncode == 0 and not lost_response:
-            lost_response = True
-            raise KeyboardInterrupt
-        return output
-
-    monkeypatch.setattr(git_worktree, "_git_run", lose_worktree_add_response)
-    arguments = _runtime_args(repository, state_root)
-    with pytest.raises(KeyboardInterrupt):
-        run_d6_git_branch_action(**arguments)
-    applying_claim = WorktreeClaimStore(state_root).find_run("worktree-run-1")
+    arguments = _runtime_args(
+        repository,
+        state_root,
+        run_id=run_id,
+        workflow_id=workflow_id,
+    )
+    crashed = run_dbos_worker("crash", workflow_id, arguments)
+    assert crashed.returncode == 86, crashed.stdout + crashed.stderr
+    assert crash_marker.read_text(encoding="utf-8") == "git worktree add completed\n"
+    applying_claim = WorktreeClaimStore(state_root).find_run(run_id)
     assert applying_claim is not None
     assert applying_claim.state == "applying"
+    with sqlite3.connect(database) as connection:
+        dbos_status = connection.execute(
+            "SELECT status FROM workflow_status WHERE workflow_uuid = ?",
+            (workflow_id,),
+        ).fetchone()
+    assert dbos_status == ("PENDING",)
 
-    recovered = run_d6_git_branch_action(**arguments)
+    recovered_process = run_dbos_worker("recover", workflow_id, arguments)
+    assert recovered_process.returncode == 0, recovered_process.stdout + recovered_process.stderr
+    result_line = next(
+        line
+        for line in recovered_process.stdout.splitlines()
+        if line.startswith("D6_WORKTREE_RESULT=")
+    )
+    recovered = json.loads(result_line.partition("=")[2])
 
     assert recovered["ok"] is True
     assert recovered["status"] == "reused"
-    assert lost_response is True
-    recovered_claim = WorktreeClaimStore(state_root).find_run("worktree-run-1")
+    recovered_path = Path(recovered["worktree_path"])
+    recovered_claim = WorktreeClaimStore(state_root).find_run(run_id)
     assert recovered_claim is not None
     assert recovered_claim.state == "prepared"
-    assert len(journal) == 2
-    assert _git(Path(recovered["worktree_path"]), "branch", "--show-current") == "topic/worktree"
+    assert _git(recovered_path, "branch", "--show-current") == "topic/worktree"
+    dirty_marker = recovered_path / "keep-after-reconcile.txt"
+    dirty_marker.write_text("preserve after crash reconciliation\n", encoding="utf-8")
+    assert (
+        release_worktree_claims_after_terminal(
+            state_root,
+            (workflow_id, run_id),
+        )
+        is True
+    )
+    assert WorktreeClaimStore(state_root).find_run(run_id) is None
+
+    reacquired_run_id = "run-22222222222222222222222222222222"
+    reacquired_workflow_id = "00000000-0000-4000-8000-000000000002"
+    reacquired_run_directory = state_root / reacquired_run_id
+    reacquired_run_directory.mkdir()
+    reacquired_database = reacquired_run_directory / "dbos.sqlite"
+    reacquire_arguments = _runtime_args(
+        repository,
+        state_root,
+        run_id=reacquired_run_id,
+        workflow_id=reacquired_workflow_id,
+        worktree_path=recovered_path,
+    )
+    reacquired_process = run_dbos_worker(
+        "start",
+        reacquired_workflow_id,
+        reacquire_arguments,
+        reacquired_database,
+    )
+    if reacquired_process.returncode != 0:
+        pytest.fail(reacquired_process.stdout + reacquired_process.stderr)
+    reacquire_line = next(
+        line
+        for line in reacquired_process.stdout.splitlines()
+        if line.startswith("D6_WORKTREE_RESULT=")
+    )
+    reacquired = json.loads(reacquire_line.partition("=")[2])
+
+    assert reacquired["ok"] is True
+    assert reacquired["status"] == "reused"
+    assert Path(reacquired["worktree_path"]) == recovered_path
+    assert dirty_marker.read_text(encoding="utf-8") == "preserve after crash reconciliation\n"
+    assert _git(recovered_path, "branch", "--show-current") == "topic/worktree"
+    reacquired_claim = WorktreeClaimStore(state_root).find_run(reacquired_run_id)
+    assert reacquired_claim is not None
+    assert reacquired_claim.state == "prepared"
 
 
 def test_dirty_source_checkout_is_preserved_and_worktree_cwd_is_accepted(
