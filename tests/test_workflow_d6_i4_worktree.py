@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from codex_bridge.workflows import service as workflow_service_module
 from codex_bridge.workflows.d6_git_branch_runtime import run_d6_git_branch_action
 from codex_bridge.workflows.git_worktree import (
     WorktreeClaimStore,
@@ -16,6 +18,7 @@ from codex_bridge.workflows.git_worktree import (
     prepare_worktree_operation,
     release_worktree_claims_after_terminal,
 )
+from codex_bridge.workflows.service import _RequestRow, _RunInspection
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -306,6 +309,278 @@ def test_prunable_worktree_record_is_blocked_without_recreating_its_path(
     assert not worktree_path.exists()
 
 
+def test_locked_missing_worktree_registration_is_blocked_without_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, _ = _repository(tmp_path)
+    worktree_path = tmp_path / "worktrees" / "locked-missing"
+    _git(
+        repository,
+        "worktree",
+        "add",
+        "-b",
+        "topic/locked-missing",
+        "--",
+        os.fspath(worktree_path),
+        "refs/remotes/origin/main",
+    )
+    _git(repository, "worktree", "lock", os.fspath(worktree_path))
+    shutil.rmtree(worktree_path)
+    listing = subprocess.run(
+        ["git", "-C", os.fspath(repository), "worktree", "list", "--porcelain", "-z"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    assert b"locked" in listing
+
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    _install_memory_steps(monkeypatch)
+    arguments = _runtime_args(
+        repository,
+        state_root,
+        run_id="locked-missing-run",
+        workflow_id="locked-missing-workflow",
+        worktree_path=worktree_path,
+        branch_ref="refs/heads/topic/locked-missing",
+    )
+    result = run_d6_git_branch_action(**arguments)
+
+    assert result["ok"] is False
+    assert result["status"] == "blocked"
+    assert not worktree_path.exists()
+    assert WorktreeClaimStore(state_root).find_run("locked-missing-run") is None
+
+
+def test_registered_path_replaced_by_foreign_repository_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, _ = _repository(tmp_path)
+    worktree_path = tmp_path / "worktrees" / "replaced"
+    _git(
+        repository,
+        "worktree",
+        "add",
+        "-b",
+        "topic/replaced",
+        "--",
+        os.fspath(worktree_path),
+        "refs/remotes/origin/main",
+    )
+    foreign_repository, _ = _repository(tmp_path / "foreign")
+    shutil.rmtree(worktree_path)
+    shutil.copytree(foreign_repository, worktree_path)
+
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    _install_memory_steps(monkeypatch)
+    result = run_d6_git_branch_action(
+        **_runtime_args(
+            repository,
+            state_root,
+            run_id="replaced-run",
+            workflow_id="replaced-workflow",
+            worktree_path=worktree_path,
+            branch_ref="refs/heads/topic/replaced",
+        )
+    )
+
+    assert result["ok"] is False
+    assert result["status"] == "blocked"
+    assert _git(worktree_path, "rev-parse", "--git-common-dir") == ".git"
+    assert WorktreeClaimStore(state_root).find_run("replaced-run") is None
+
+
+def test_blocked_preflight_leaves_no_claim_for_another_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, _ = _repository(tmp_path)
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    _install_memory_steps(monkeypatch)
+    worktree_path = tmp_path / "worktrees" / "temporarily-occupied"
+    worktree_path.mkdir()
+    occupied_file = worktree_path / "keep-until-preflight.txt"
+    occupied_file.write_text("occupied\n", encoding="utf-8")
+
+    blocked = run_d6_git_branch_action(
+        **_runtime_args(
+            repository,
+            state_root,
+            run_id="preflight-blocked-run",
+            workflow_id="preflight-blocked-workflow",
+            worktree_path=worktree_path,
+            branch_ref="refs/heads/topic/preflight-retry",
+        )
+    )
+
+    assert blocked["ok"] is False
+    assert blocked["status"] == "blocked"
+    assert WorktreeClaimStore(state_root).find_run("preflight-blocked-run") is None
+    occupied_file.unlink()
+    worktree_path.rmdir()
+
+    retried = run_d6_git_branch_action(
+        **_runtime_args(
+            repository,
+            state_root,
+            run_id="preflight-retry-run",
+            workflow_id="preflight-retry-workflow",
+            worktree_path=worktree_path,
+            branch_ref="refs/heads/topic/preflight-retry",
+        )
+    )
+
+    assert retried["ok"] is True
+    assert retried["status"] == "prepared"
+    assert WorktreeClaimStore(state_root).find_run("preflight-retry-run") is not None
+
+
+def test_apply_unknown_claim_is_persisted_and_not_released_at_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, _ = _repository(tmp_path)
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    _install_memory_steps(monkeypatch)
+    from codex_bridge.workflows import git_worktree
+
+    original_list = git_worktree._list_worktrees
+    list_calls = 0
+
+    def unknown_during_apply(repository_root: str):
+        nonlocal list_calls
+        list_calls += 1
+        if list_calls == 2:
+            raise WorktreeFailure("worktree_state_unavailable", "unknown")
+        return original_list(repository_root)
+
+    monkeypatch.setattr(git_worktree, "_list_worktrees", unknown_during_apply)
+    result = run_d6_git_branch_action(
+        **_runtime_args(
+            repository,
+            state_root,
+            run_id="apply-unknown-run",
+            workflow_id="apply-unknown-workflow",
+        )
+    )
+
+    assert result["ok"] is False
+    assert result["status"] == "unknown"
+    claim = WorktreeClaimStore(state_root).find_run("apply-unknown-run")
+    assert claim is not None
+    assert claim.state == "unknown"
+    assert (
+        release_worktree_claims_after_terminal(
+            state_root, ("apply-unknown-workflow", "apply-unknown-run")
+        )
+        is False
+    )
+
+
+def test_service_unknown_keeps_claim_and_verified_terminal_releases_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root = tmp_path / "workflow-state"
+    state_root.mkdir()
+    workflow_id = "03cdbf21-70e2-49f6-8894-161f326297f1"
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    run_directory = state_root / run_id
+    run_directory.mkdir()
+    (run_directory / "manifest.json").write_text('{"run_format_version":3}\n', encoding="utf-8")
+    claims = WorktreeClaimStore(state_root)
+    claims.claim(
+        run_id=run_id,
+        workflow_id=workflow_id,
+        repository_common_dir=os.fspath(tmp_path / "repo" / ".git"),
+        worktree_path=os.fspath(tmp_path / "worktrees" / "terminal-release"),
+        branch_ref="refs/heads/topic/terminal-release",
+        base_ref="refs/remotes/origin/main",
+        base_oid="1" * 40,
+        request_digest="2" * 64,
+    )
+    row = _RequestRow(
+        client_request_id="worktree-terminal-release",
+        workflow_id=workflow_id,
+        run_id=run_id,
+        request_digest="3" * 64,
+        state="failed",
+        created_at="2026-12-28T00:00:00Z",
+        updated_at="2026-12-28T00:00:01Z",
+    )
+    inspected = {
+        "value": _RunInspection(
+            "needs_reconciliation",
+            "unknown",
+            None,
+            None,
+            None,
+            row.updated_at,
+        )
+    }
+    monkeypatch.setattr(
+        workflow_service_module,
+        "_inspect_d6_reserved_run",
+        lambda *args, **kwargs: inspected["value"],
+    )
+
+    unknown = workflow_service_module._inspect_run(state_root, row)
+    assert unknown._terminal_evidence_verified is False
+    assert claims.find_run(run_id) is not None
+
+    inspected["value"] = _RunInspection("failed", "failed", None, None, None, row.updated_at)
+    terminal = workflow_service_module._inspect_run(state_root, row)
+
+    assert terminal._terminal_evidence_verified is True
+    assert WorktreeClaimStore(state_root).find_run(run_id) is None
+
+    for suffix, persistent_state, mark_state in (
+        ("a", "applying", claims.mark_applying),
+        ("b", "unknown", claims.mark_unknown),
+    ):
+        uncertain_run_id = f"run-{suffix * 32}"
+        uncertain_workflow_id = (
+            "03cdbf21-70e2-49f6-8894-161f326297a1"
+            if suffix == "a"
+            else "03cdbf21-70e2-49f6-8894-161f326297b2"
+        )
+        uncertain_directory = state_root / uncertain_run_id
+        uncertain_directory.mkdir()
+        (uncertain_directory / "manifest.json").write_text(
+            '{"run_format_version":3}\n', encoding="utf-8"
+        )
+        request_digest = f"{suffix}" * 64
+        claims.claim(
+            run_id=uncertain_run_id,
+            workflow_id=uncertain_workflow_id,
+            repository_common_dir=os.fspath(tmp_path / f"repo-{suffix}" / ".git"),
+            worktree_path=os.fspath(tmp_path / "worktrees" / f"uncertain-{suffix}"),
+            branch_ref=f"refs/heads/topic/uncertain-{suffix}",
+            base_ref="refs/remotes/origin/main",
+            base_oid="1" * 40,
+            request_digest=request_digest,
+        )
+        mark_state(
+            run_id=uncertain_run_id,
+            workflow_id=uncertain_workflow_id,
+            request_digest=request_digest,
+        )
+        uncertain_row = _RequestRow(
+            client_request_id=f"worktree-terminal-uncertain-{suffix}",
+            workflow_id=uncertain_workflow_id,
+            run_id=uncertain_run_id,
+            request_digest="4" * 64,
+            state="failed",
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+        retained = workflow_service_module._inspect_run(state_root, uncertain_row)
+        assert retained._terminal_evidence_verified is True
+        retained_claim = WorktreeClaimStore(state_root).find_run(uncertain_run_id)
+        assert retained_claim is not None
+        assert retained_claim.state == persistent_state
+
+
 def test_foreign_repository_path_and_branch_checked_out_elsewhere_are_blocked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -411,12 +686,18 @@ def test_crash_after_git_add_reconciles_from_porcelain_list(
     arguments = _runtime_args(repository, state_root)
     with pytest.raises(KeyboardInterrupt):
         run_d6_git_branch_action(**arguments)
+    applying_claim = WorktreeClaimStore(state_root).find_run("worktree-run-1")
+    assert applying_claim is not None
+    assert applying_claim.state == "applying"
 
     recovered = run_d6_git_branch_action(**arguments)
 
     assert recovered["ok"] is True
     assert recovered["status"] == "reused"
     assert lost_response is True
+    recovered_claim = WorktreeClaimStore(state_root).find_run("worktree-run-1")
+    assert recovered_claim is not None
+    assert recovered_claim.state == "prepared"
     assert len(journal) == 2
     assert _git(Path(recovered["worktree_path"]), "branch", "--show-current") == "topic/worktree"
 
@@ -507,6 +788,63 @@ def test_claim_survives_store_restart_and_only_verified_terminal_releases_it(
         is True
     )
     assert WorktreeClaimStore(state_root).find_run("terminal-run") is None
+
+
+def test_v1_claim_store_migrates_without_dropping_persistent_claim(tmp_path: Path) -> None:
+    state_root = tmp_path / "runs"
+    state_root.mkdir()
+    database_path = state_root / "worktree-claims.sqlite3"
+    connection = sqlite3.connect(database_path)
+    connection.execute(
+        """CREATE TABLE worktree_claims (
+               run_id TEXT PRIMARY KEY,
+               workflow_id TEXT NOT NULL,
+               repository_common_dir TEXT NOT NULL,
+               repository_key TEXT NOT NULL,
+               worktree_path TEXT NOT NULL,
+               worktree_path_key TEXT NOT NULL UNIQUE,
+               branch_ref TEXT NOT NULL,
+               branch_key TEXT NOT NULL,
+               base_ref TEXT NOT NULL,
+               base_oid TEXT NOT NULL,
+               request_digest TEXT NOT NULL,
+               state TEXT NOT NULL CHECK (state IN ('claimed', 'prepared')),
+               head_oid TEXT,
+               created_ms INTEGER NOT NULL,
+               updated_ms INTEGER NOT NULL,
+               UNIQUE (repository_key, branch_key)
+           )"""
+    )
+    connection.execute("PRAGMA user_version = 1")
+    connection.execute(
+        """INSERT INTO worktree_claims VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            "migration-run",
+            "migration-workflow",
+            os.fspath(tmp_path / "repo" / ".git"),
+            os.path.normcase(os.fspath(tmp_path / "repo" / ".git")),
+            os.fspath(tmp_path / "worktrees" / "migration"),
+            os.path.normcase(os.fspath(tmp_path / "worktrees" / "migration")),
+            "refs/heads/topic/migration",
+            "refs/heads/topic/migration",
+            "refs/remotes/origin/main",
+            "1" * 40,
+            "2" * 64,
+            "claimed",
+            None,
+            1,
+            1,
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+    migrated = WorktreeClaimStore(state_root).find_run("migration-run")
+
+    assert migrated is not None
+    assert migrated.workflow_id == "migration-workflow"
+    assert migrated.branch_ref == "refs/heads/topic/migration"
+    assert migrated.state == "claimed"
 
 
 def test_worktree_operation_is_registered_in_d6_checkpoint_and_console_projection(

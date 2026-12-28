@@ -28,7 +28,7 @@ from .strict_variables import _is_symlink_or_junction
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", re.ASCII)
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _DATABASE_NAME = "worktree-claims.sqlite3"
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _REQUEST_DOMAIN = "codexbridge-d6-worktree-claim-v1"
 _PREPARED_DOMAIN = "codexbridge-d6-worktree-prepared-v1"
 
@@ -178,6 +178,8 @@ class WorktreeClaimStore:
             or claim.request_digest != request_digest
         ):
             raise WorktreeFailure("worktree_claim_unknown", "blocked")
+        if claim.state == "unknown":
+            raise WorktreeFailure("worktree_claim_unknown", "unknown")
         return claim
 
     def mark_prepared(
@@ -194,11 +196,59 @@ class WorktreeClaimStore:
                 cursor = connection.execute(
                     """UPDATE worktree_claims
                        SET state = 'prepared', head_oid = ?, updated_ms = ?
-                       WHERE run_id = ? AND workflow_id = ? AND request_digest = ?""",
+                       WHERE run_id = ? AND workflow_id = ? AND request_digest = ?
+                         AND state != 'unknown'""",
                     (head_oid, int(time.time() * 1000), run_id, workflow_id, request_digest),
                 )
                 if cursor.rowcount != 1:
                     raise WorktreeFailure("worktree_claim_unknown", "blocked")
+                connection.commit()
+        except WorktreeFailure:
+            raise
+        except Exception:
+            raise WorktreeFailure("worktree_claim_store_unavailable", "unknown") from None
+
+    def mark_applying(
+        self,
+        *,
+        run_id: str,
+        workflow_id: str,
+        request_digest: str,
+    ) -> None:
+        try:
+            with self._connection(create=False) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                cursor = connection.execute(
+                    """UPDATE worktree_claims SET state = 'applying', updated_ms = ?
+                       WHERE run_id = ? AND workflow_id = ? AND request_digest = ?
+                         AND state IN ('claimed', 'applying')""",
+                    (int(time.time() * 1000), run_id, workflow_id, request_digest),
+                )
+                if cursor.rowcount != 1:
+                    raise WorktreeFailure("worktree_claim_unknown", "unknown")
+                connection.commit()
+        except WorktreeFailure:
+            raise
+        except Exception:
+            raise WorktreeFailure("worktree_claim_store_unavailable", "unknown") from None
+
+    def mark_unknown(
+        self,
+        *,
+        run_id: str,
+        workflow_id: str,
+        request_digest: str,
+    ) -> None:
+        try:
+            with self._connection(create=False) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                cursor = connection.execute(
+                    """UPDATE worktree_claims SET state = 'unknown', updated_ms = ?
+                       WHERE run_id = ? AND workflow_id = ? AND request_digest = ?""",
+                    (int(time.time() * 1000), run_id, workflow_id, request_digest),
+                )
+                if cursor.rowcount != 1:
+                    raise WorktreeFailure("worktree_claim_unknown", "unknown")
                 connection.commit()
         except WorktreeFailure:
             raise
@@ -221,7 +271,9 @@ class WorktreeClaimStore:
             with self._connection(create=False) as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 cursor = connection.execute(
-                    "DELETE FROM worktree_claims WHERE workflow_id = ? AND run_id = ?",
+                    """DELETE FROM worktree_claims
+                       WHERE workflow_id = ? AND run_id = ?
+                         AND state IN ('claimed', 'prepared')""",
                     (workflow_id, run_id),
                 )
                 connection.commit()
@@ -239,10 +291,11 @@ class WorktreeClaimStore:
                 raise WorktreeFailure("worktree_claim_store_unavailable", "unknown")
             connection = sqlite3.connect(self._database, timeout=10.0, isolation_level=None)
             connection.execute("PRAGMA busy_timeout = 10000")
-            if create:
-                _ensure_schema(connection)
-            else:
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if not create and version == _SCHEMA_VERSION:
                 _verify_schema(connection)
+            else:
+                _ensure_schema(connection)
             yield connection
         except WorktreeFailure:
             raise
@@ -272,9 +325,10 @@ def prepare_worktree_operation(
         base_ref = _validated_base_ref(arguments.get("base_ref"), cwd=repository_root)
         if _path_key(worktree_path) == _path_key(repository_root):
             raise WorktreeFailure("worktree_path_conflict", "blocked")
+        repository_common_dir = _common_dir(repository_root)
         request_digest = _request_digest(
             operation_identity_digest=operation_identity_digest,
-            repository_common_dir=_common_dir(repository_root),
+            repository_common_dir=repository_common_dir,
             worktree_path=worktree_path,
             branch_ref=branch_ref,
             base_ref=base_ref,
@@ -282,32 +336,41 @@ def prepare_worktree_operation(
         store = WorktreeClaimStore(state_root)
         previous = store.find_run(run_id)
         if previous is not None:
+            if previous.state == "unknown":
+                raise WorktreeFailure("worktree_claim_unknown", "unknown")
             if (
                 previous.workflow_id != workflow_id
                 or previous.request_digest != request_digest
-                or _path_key(previous.repository_common_dir)
-                != _path_key(_common_dir(repository_root))
+                or _path_key(previous.repository_common_dir) != _path_key(repository_common_dir)
                 or _path_key(previous.worktree_path) != _path_key(worktree_path)
                 or os.path.normcase(previous.branch_ref) != os.path.normcase(branch_ref)
                 or previous.base_ref != base_ref
             ):
                 raise WorktreeFailure("worktree_claim_conflict", "blocked")
+        entries = _list_worktrees(repository_root)
+        _preflight_worktree(
+            entries,
+            repository_common_dir=repository_common_dir,
+            worktree_path=worktree_path,
+            branch_ref=branch_ref,
+            repository_root=repository_root,
+            allowed_roots=allowed_roots,
+        )
+        branch_head = _read_local_ref(branch_ref, cwd=repository_root)
+        if previous is not None:
             claim = previous
         else:
             base_oid = _resolve_commit_ref(base_ref, cwd=repository_root)
             claim = store.claim(
                 run_id=run_id,
                 workflow_id=workflow_id,
-                repository_common_dir=_common_dir(repository_root),
+                repository_common_dir=repository_common_dir,
                 worktree_path=worktree_path,
                 branch_ref=branch_ref,
                 base_ref=base_ref,
                 base_oid=base_oid,
                 request_digest=request_digest,
             )
-        entries = _list_worktrees(repository_root)
-        _preflight_worktree(entries, claim, repository_root=repository_root)
-        branch_head = _read_local_ref(claim.branch_ref, cwd=repository_root)
         prepared: dict[str, object] = {
             "version": 1,
             "ok": True,
@@ -347,6 +410,9 @@ def apply_prepared_worktree_operation(
     operation_identity_digest: str,
     arguments: dict[str, Any],
 ) -> dict[str, object]:
+    store: WorktreeClaimStore | None = None
+    claim: WorktreeClaim | None = None
+    git_side_effect_started = False
     try:
         canonical_workspace, repository_root, operation_identity_digest = _validated_repository(
             workspace_root, allowed_roots, operation_identity_digest
@@ -382,19 +448,29 @@ def apply_prepared_worktree_operation(
         entries = _list_worktrees(repository_root)
         target_entry = _entry_at_path(entries, worktree_path)
         if target_entry is not None:
-            if (
-                target_entry.prunable
-                or target_entry.branch_ref != branch_ref
-                or target_entry.head_oid is None
-            ):
+            if target_entry.branch_ref != branch_ref or target_entry.head_oid is None:
                 raise WorktreeFailure("worktree_path_conflict", "blocked")
+            actual_head = _verify_registered_worktree(
+                target_entry,
+                repository_common_dir=str(value["repository_common_dir"]),
+                worktree_path=worktree_path,
+                branch_ref=branch_ref,
+                allowed_roots=allowed_roots,
+            )
+            expected_head = (
+                str(value["branch_head"])
+                if value["branch_existed"] is True
+                else str(value["base_oid"])
+            )
+            if actual_head != expected_head:
+                raise WorktreeFailure("worktree_branch_changed", "blocked")
             store.mark_prepared(
                 run_id=run_id,
                 workflow_id=workflow_id,
                 request_digest=request_digest,
-                head_oid=target_entry.head_oid,
+                head_oid=actual_head,
             )
-            return _success(value, "reused", target_entry.head_oid)
+            return _success(value, "reused", actual_head)
         if any(entry.branch_ref == branch_ref for entry in entries):
             raise WorktreeFailure("worktree_branch_conflict", "blocked")
 
@@ -418,30 +494,56 @@ def apply_prepared_worktree_operation(
                 str(value["base_oid"]),
             ]
         _ensure_target_path_available(worktree_path)
+        store.mark_applying(
+            run_id=run_id,
+            workflow_id=workflow_id,
+            request_digest=request_digest,
+        )
+        git_side_effect_started = True
         output = _git_run(command, cwd=repository_root, output_limit=MAX_GIT_OUTPUT_BYTES)
         entries_after = _list_worktrees(repository_root)
         target_after = _entry_at_path(entries_after, worktree_path)
-        if (
-            target_after is not None
-            and target_after.branch_ref == branch_ref
-            and target_after.head_oid
-        ):
+        if target_after is not None and target_after.branch_ref == branch_ref:
+            actual_head = _verify_registered_worktree(
+                target_after,
+                repository_common_dir=str(value["repository_common_dir"]),
+                worktree_path=worktree_path,
+                branch_ref=branch_ref,
+                allowed_roots=allowed_roots,
+            )
+            expected_head = (
+                str(value["branch_head"])
+                if value["branch_existed"] is True
+                else str(value["base_oid"])
+            )
+            if actual_head != expected_head:
+                raise WorktreeFailure("worktree_branch_changed", "blocked")
             status = "prepared" if output.returncode == 0 and not output.timed_out else "reused"
             store.mark_prepared(
                 run_id=run_id,
                 workflow_id=workflow_id,
                 request_digest=request_digest,
-                head_oid=target_after.head_oid,
+                head_oid=actual_head,
             )
-            return _success(value, status, target_after.head_oid)
+            return _success(value, status, actual_head)
         if output.timed_out or output.truncated or output.launch_failed:
             raise WorktreeFailure("worktree_state_unavailable", "unknown")
         raise WorktreeFailure("worktree_creation_failed", "blocked")
     except WorktreeFailure as error:
+        if (
+            claim is not None
+            and store is not None
+            and (error.status == "unknown" or git_side_effect_started)
+        ):
+            _mark_claim_unknown(store, claim)
         return _apply_failure(error.reason, error.status, prepared)
     except _CommitPrimitiveFailure as error:
+        if claim is not None and store is not None:
+            _mark_claim_unknown(store, claim)
         return _apply_failure(error.reason, "unknown", prepared)
     except Exception:
+        if claim is not None and store is not None:
+            _mark_claim_unknown(store, claim)
         return _apply_failure("worktree_state_unavailable", "unknown", prepared)
 
 
@@ -453,6 +555,17 @@ def release_worktree_claims_after_terminal(
         return WorktreeClaimStore(state_root).release_terminal_verified(terminal_identity)
     except Exception:
         return False
+
+
+def _mark_claim_unknown(store: WorktreeClaimStore, claim: WorktreeClaim) -> None:
+    try:
+        store.mark_unknown(
+            run_id=claim.run_id,
+            workflow_id=claim.workflow_id,
+            request_digest=claim.request_digest,
+        )
+    except Exception:
+        pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,6 +599,8 @@ def _canonical_worktree_path(value: object, allowed_roots: tuple[str, ...]) -> s
     candidate = Path(value)
     if not candidate.is_absolute() or ".." in candidate.parts or candidate.name in {"", ".", ".."}:
         raise WorktreeFailure("worktree_path_invalid")
+    if _is_symlink_or_junction(candidate):
+        raise WorktreeFailure("worktree_path_conflict", "blocked")
     try:
         parent = candidate.parent.resolve(strict=True)
         if not parent.is_dir():
@@ -582,6 +697,20 @@ def _read_local_ref(branch_ref: str, *, cwd: str) -> str | None:
     return oid
 
 
+def _read_head(*, cwd: str) -> str:
+    output = _git_run(
+        ["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"],
+        cwd=cwd,
+        output_limit=128,
+    )
+    if output.timed_out or output.truncated or output.launch_failed or output.returncode != 0:
+        raise WorktreeFailure("worktree_state_unavailable", "unknown")
+    oid = _single_line(output.stdout).lower()
+    if _OID.fullmatch(oid) is None:
+        raise WorktreeFailure("worktree_state_unavailable", "unknown")
+    return oid
+
+
 def _list_worktrees(repository_root: str) -> tuple[_WorktreeEntry, ...]:
     output = _git_run(
         ["worktree", "list", "--porcelain", "-z"],
@@ -644,24 +773,84 @@ def _entry_from_fields(fields: dict[str, str | None]) -> _WorktreeEntry:
 
 def _preflight_worktree(
     entries: tuple[_WorktreeEntry, ...],
-    claim: WorktreeClaim,
     *,
+    repository_common_dir: str,
+    worktree_path: str,
+    branch_ref: str,
     repository_root: str,
+    allowed_roots: tuple[str, ...],
 ) -> None:
-    target = _entry_at_path(entries, claim.worktree_path)
-    if target is not None and (target.prunable or target.branch_ref != claim.branch_ref):
-        raise WorktreeFailure("worktree_path_conflict", "blocked")
+    target = _entry_at_path(entries, worktree_path)
+    if target is not None:
+        if target.branch_ref != branch_ref or target.head_oid is None:
+            raise WorktreeFailure("worktree_path_conflict", "blocked")
+        _verify_registered_worktree(
+            target,
+            repository_common_dir=repository_common_dir,
+            worktree_path=worktree_path,
+            branch_ref=branch_ref,
+            allowed_roots=allowed_roots,
+        )
     other = next(
-        (entry for entry in entries if entry.branch_ref == claim.branch_ref and entry != target),
-        None,
+        (entry for entry in entries if entry.branch_ref == branch_ref and entry != target), None
     )
     if other is not None:
         raise WorktreeFailure("worktree_branch_conflict", "blocked")
     if target is None:
-        _ensure_target_path_available(claim.worktree_path)
-        if _read_local_ref(claim.branch_ref, cwd=repository_root) is not None:
+        _ensure_target_path_available(worktree_path)
+        if _read_local_ref(branch_ref, cwd=repository_root) is not None:
             # Attach an existing branch only after confirming it is not checked out elsewhere.
             return
+
+
+def _verify_registered_worktree(
+    entry: _WorktreeEntry,
+    *,
+    repository_common_dir: str,
+    worktree_path: str,
+    branch_ref: str,
+    allowed_roots: tuple[str, ...],
+) -> str:
+    path = Path(entry.path)
+    if entry.prunable or _is_symlink_or_junction(path) or not path.is_dir():
+        raise WorktreeFailure("worktree_path_conflict", "blocked")
+    try:
+        from ..paths import AllowedPathPolicy
+
+        canonical_cwd = AllowedPathPolicy(allowed_roots).validate_cwd(entry.path)
+    except Exception:
+        raise WorktreeFailure("worktree_path_conflict", "blocked") from None
+    if _path_key(canonical_cwd) != _path_key(worktree_path):
+        raise WorktreeFailure("worktree_path_conflict", "blocked")
+    root_result = _git_run(["rev-parse", "--show-toplevel"], cwd=canonical_cwd, output_limit=4096)
+    if root_result.timed_out or root_result.truncated or root_result.launch_failed:
+        raise WorktreeFailure("worktree_state_unavailable", "unknown")
+    if root_result.returncode != 0:
+        raise WorktreeFailure("worktree_path_conflict", "blocked")
+    try:
+        actual_root = Path(_single_line(root_result.stdout)).resolve(strict=True)
+    except Exception:
+        raise WorktreeFailure("worktree_state_unavailable", "unknown") from None
+    if _path_key(os.fspath(actual_root)) != _path_key(worktree_path):
+        raise WorktreeFailure("worktree_path_conflict", "blocked")
+    actual_common_dir = _common_dir(os.fspath(actual_root))
+    if _path_key(actual_common_dir) != _path_key(repository_common_dir):
+        raise WorktreeFailure("worktree_path_conflict", "blocked")
+    branch_result = _git_run(
+        ["symbolic-ref", "--quiet", "HEAD"], cwd=os.fspath(actual_root), output_limit=4096
+    )
+    if branch_result.timed_out or branch_result.truncated or branch_result.launch_failed:
+        raise WorktreeFailure("worktree_state_unavailable", "unknown")
+    if branch_result.returncode != 0:
+        raise WorktreeFailure("worktree_branch_conflict", "blocked")
+    actual_branch = _single_line(branch_result.stdout)
+    if actual_branch != branch_ref or actual_branch != entry.branch_ref:
+        raise WorktreeFailure("worktree_branch_conflict", "blocked")
+    head = _read_head(cwd=os.fspath(actual_root))
+    branch_head = _read_local_ref(branch_ref, cwd=os.fspath(actual_root))
+    if head != entry.head_oid or branch_head != head:
+        raise WorktreeFailure("worktree_branch_changed", "blocked")
+    return head
 
 
 def _ensure_target_path_available(worktree_path: str) -> None:
@@ -850,13 +1039,53 @@ def _ensure_schema(connection: sqlite3.Connection) -> None:
                    base_ref TEXT NOT NULL,
                    base_oid TEXT NOT NULL,
                    request_digest TEXT NOT NULL,
-                   state TEXT NOT NULL CHECK (state IN ('claimed', 'prepared')),
+                   state TEXT NOT NULL CHECK (
+                       state IN ('claimed', 'applying', 'prepared', 'unknown')
+                   ),
                    head_oid TEXT,
                    created_ms INTEGER NOT NULL,
                    updated_ms INTEGER NOT NULL,
                    UNIQUE (repository_key, branch_key)
                )"""
         )
+        connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+    elif version == 1:
+        connection.execute(
+            """CREATE TABLE worktree_claims_v2 (
+                   run_id TEXT PRIMARY KEY,
+                   workflow_id TEXT NOT NULL,
+                   repository_common_dir TEXT NOT NULL,
+                   repository_key TEXT NOT NULL,
+                   worktree_path TEXT NOT NULL,
+                   worktree_path_key TEXT NOT NULL UNIQUE,
+                   branch_ref TEXT NOT NULL,
+                   branch_key TEXT NOT NULL,
+                   base_ref TEXT NOT NULL,
+                   base_oid TEXT NOT NULL,
+                   request_digest TEXT NOT NULL,
+                   state TEXT NOT NULL CHECK (
+                       state IN ('claimed', 'applying', 'prepared', 'unknown')
+                   ),
+                   head_oid TEXT,
+                   created_ms INTEGER NOT NULL,
+                   updated_ms INTEGER NOT NULL,
+                   UNIQUE (repository_key, branch_key)
+               )"""
+        )
+        connection.execute(
+            """INSERT INTO worktree_claims_v2 (
+                   run_id, workflow_id, repository_common_dir, repository_key,
+                   worktree_path, worktree_path_key, branch_ref, branch_key,
+                   base_ref, base_oid, request_digest, state, head_oid,
+                   created_ms, updated_ms
+               ) SELECT run_id, workflow_id, repository_common_dir, repository_key,
+                        worktree_path, worktree_path_key, branch_ref, branch_key,
+                        base_ref, base_oid, request_digest, state, head_oid,
+                        created_ms, updated_ms
+                 FROM worktree_claims"""
+        )
+        connection.execute("DROP TABLE worktree_claims")
+        connection.execute("ALTER TABLE worktree_claims_v2 RENAME TO worktree_claims")
         connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
     elif version != _SCHEMA_VERSION:
         raise WorktreeFailure("worktree_claim_store_unavailable", "unknown")
@@ -886,6 +1115,10 @@ def _verify_schema(connection: sqlite3.Connection) -> None:
             "updated_ms",
         )
         indexes = connection.execute("PRAGMA index_list(worktree_claims)").fetchall()
+        table_sql_row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'worktree_claims'"
+        ).fetchone()
+        table_sql = "" if table_sql_row is None else "".join(str(table_sql_row[0]).lower().split())
         unique_sets: set[tuple[str, ...]] = set()
         for index in indexes:
             if index[2] == 1:
@@ -897,6 +1130,8 @@ def _verify_schema(connection: sqlite3.Connection) -> None:
         if (
             version != _SCHEMA_VERSION
             or columns != expected
+            or "'applying'" not in table_sql
+            or "'unknown'" not in table_sql
             or ("repository_key", "branch_key") not in unique_sets
             or ("worktree_path_key",) not in unique_sets
             or ("run_id",) not in unique_sets
