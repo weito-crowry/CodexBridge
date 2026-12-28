@@ -222,8 +222,6 @@ def _ledger(snapshot: D6VerifiedPinnedSnapshotV1) -> ChildInvocationLedgerV2:
 def _verify_i3a_graph(snapshot: D6VerifiedPinnedSnapshotV1) -> bool:
     try:
         _verify_context_shape(snapshot.context)
-        if not snapshot.context.graph_plan.edges:
-            raise D6NativeExecutionError()
         uses_git = False
         for node in snapshot.context.graph_plan.nodes:
             revision = snapshot.revision(node.definition_id, node.revision)

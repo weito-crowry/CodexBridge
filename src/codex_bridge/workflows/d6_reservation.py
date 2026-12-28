@@ -175,8 +175,6 @@ class D6RootReservationCoordinator:
             )
             resolver = self._definitions.get_d6_exact
             plan = validate_d6_definition(root, resolver)
-            if not plan.edges:
-                raise D6ReservationError()
             workspace_root = self._validate_workspace(prepared.workspace_root, state_root)
             normalized_input = normalize_input(contract, prepared.normalized_input)
             if (

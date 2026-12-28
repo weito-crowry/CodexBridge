@@ -576,8 +576,8 @@ def _verify_graph_plan_integrity(plan: ChildWorkflowGraphPlan) -> None:
         or (plan.root.definition_id, plan.root.revision) not in node_keys
     ):
         raise D6BindingError("D6 graph node membership is invalid")
-    if not plan.edges:
-        raise D6BindingError("D6 root graph has no child edge")
+    if not plan.edges and len(node_keys) != 1:
+        raise D6BindingError("D6 root-only graph must contain only its root node")
     if any(
         (edge.caller.definition_id, edge.caller.revision) not in node_keys
         or (edge.callee.definition_id, edge.callee.revision) not in node_keys
@@ -689,8 +689,8 @@ def _root_node(plan: ChildWorkflowGraphPlan) -> ChildWorkflowGraphNode:
         for node in plan.nodes
         if (node.definition_id, node.revision) == (plan.root.definition_id, plan.root.revision)
     ]
-    if len(matches) != 1 or len(plan.edges) < 1:
-        raise D6BindingError("D6 root graph must contain a pinned child edge")
+    if len(matches) != 1 or (not plan.edges and len(plan.nodes) != 1):
+        raise D6BindingError("D6 root graph shape is invalid")
     return matches[0]
 
 

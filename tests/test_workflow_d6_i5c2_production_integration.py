@@ -1971,6 +1971,105 @@ async def test_d6_manager_start_failure_remains_failed_to_start_in_status_projec
 
 
 @pytest.mark.asyncio
+async def test_root_only_command_runs_from_pinned_snapshot_to_terminal(tmp_path: Path) -> None:
+    state_root = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    marker = workspace / "command-runs.txt"
+    state_root.mkdir()
+    workspace.mkdir()
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    command_script = "import sys; open(sys.argv[1], 'a', encoding='utf-8').write('x')"
+    command_source = _yaml(
+        "root-only-command",
+        [
+            {
+                "run-command": {
+                    "call": "codexbridge-command",
+                    "with": {
+                        "operation": "execute",
+                        "argv": [
+                            sys.executable,
+                            "-c",
+                            command_script,
+                            str(marker),
+                        ],
+                    },
+                }
+            },
+            {"result": {"set": {"accepted": True, "seen": 1}}},
+        ],
+    )
+    root = repository.create_d6(
+        mutation_request_id="d6-root-only-command-create-01",
+        source_yaml=command_source,
+        max_live_codex_jobs=1,
+        contract=_contract(),
+    )
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(tmp_path),),
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    request = {
+        "repository": repository,
+        "definition_id": root.definition_id,
+        "revision": 1,
+        "client_request_id": "d6-root-only-command-start-01",
+        "input_data": {"items": []},
+        "workspace_root": str(workspace),
+    }
+    try:
+        started = await service.start_saved_workflow(**request)
+        run_directory = state_root / started.run_id
+        graph = json.loads(
+            (run_directory / "d6-pinned-snapshot-v1" / "child-workflow-graph.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert len(graph["nodes"]) == 1
+        assert graph["edges"] == []
+
+        result = None
+        deadline = time.monotonic() + 35
+        while time.monotonic() < deadline:
+            result = await service.get_result(started.workflow_id)
+            if result.workflow.terminal:
+                break
+            await asyncio.sleep(0.1)
+        assert result is not None
+        assert result.workflow.status == "succeeded"
+        assert result.result is not None
+        assert result.result["result"] == {"accepted": True, "seen": 1}
+        assert marker.read_text(encoding="utf-8") == "x"
+        assert (run_directory / "manifest.json").is_file()
+        assert (run_directory / "execution_checkpoints.sqlite").is_file()
+        assert (run_directory / "d6-terminal.json").is_file()
+        with sqlite3.connect(run_directory / "dbos.sqlite") as connection:
+            rows = connection.execute(
+                "SELECT workflow_uuid, status, parent_workflow_id FROM workflow_status"
+            ).fetchall()
+        assert rows == [(started.workflow_id, "SUCCESS", None)]
+
+        replay = await service.start_saved_workflow(**request)
+        assert replay.workflow_id == started.workflow_id
+        assert replay.run_id == started.run_id
+        assert marker.read_text(encoding="utf-8") == "x"
+        assert len([path for path in state_root.iterdir() if path.name.startswith("run-")]) == 1
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_gates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
