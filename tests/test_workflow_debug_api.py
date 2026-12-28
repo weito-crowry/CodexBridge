@@ -10,7 +10,10 @@ from codex_bridge.server import create_app
 from codex_bridge.ui_api import create_ui_app
 from codex_bridge.workflows.contracts import sha256_json
 from codex_bridge.workflows.debug_profiles import DebugProfileStore
-from codex_bridge.workflows.execution_checkpoints import ExecutionCheckpointStore
+from codex_bridge.workflows.execution_checkpoints import (
+    ExecutionCheckpointStore,
+    VersionedControlPayload,
+)
 from codex_bridge.workflows.mcp_response import _MCP_FRAMING_BYTES, MAX_MCP_RESPONSE_BYTES
 from codex_bridge.workflows.service import WorkflowService
 from tests.test_workflow_data_inspector import _invocation
@@ -57,7 +60,31 @@ async def test_debug_http_and_mcp_share_values_and_profile_history(tmp_path: Pat
         ped = ExecutionCheckpointStore.initialize_new_database(run.run_directory, binding)
         node = _invocation(run)
         ped.append_pre(node, effective_input=None, variables={"count": 1}, input_origin="EXECUTED")
-        ped.append_post(node, effective_output={"ok": True}, output_origin="EXECUTED")
+        terminal = {
+            "scope_node_pointer": "/do",
+            "task_index": None,
+            "node_pointer": None,
+            "scope_terminal": True,
+        }
+        ped.append_post(
+            node,
+            effective_output={"ok": True},
+            variables={"count": 1},
+            control=VersionedControlPayload(
+                1,
+                {
+                    "state": "after_branch",
+                    "scope": node.scope,
+                    "scope_node_pointer": "/do",
+                    "task_index": 0,
+                    "node_pointer": node.node_pointer,
+                    "task_ordinal": node.ordinal,
+                    "next_position": terminal,
+                },
+            ),
+            next_position=terminal,
+            output_origin="EXECUTED",
+        )
         listing = await http.post(_BASE + "invocations", json=request)
         assert listing.status_code == 200
         assert listing.headers["cache-control"] == "no-store"

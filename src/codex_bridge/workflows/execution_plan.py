@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from .execution_checkpoints import (
     ExecutionCheckpointRecord,
     NodeInvocationIdentity,
 )
+from .recovery_analyzer import RecoveryAnalysis, RecoveryAnalyzer
 from .strict_definitions import StrictDefinitionRevision, StrictWorkflowDefinitionStore
 
 Json = dict[str, Any]
@@ -36,11 +38,13 @@ class WorkflowExecutionPlanner:
         inspector: DataInspector,
         profiles: DebugProfileStore,
         pins: DebugPins,
+        allowed_roots: tuple[str, ...],
     ) -> None:
         self._definitions = StrictWorkflowDefinitionStore(state_root)
         self._inspector = inspector
         self._profiles = profiles
         self._pins = pins
+        self._recovery = RecoveryAnalyzer(state_root, allowed_roots)
 
     def preview(
         self,
@@ -127,6 +131,22 @@ class WorkflowExecutionPlanner:
         records: dict[NodeInvocationIdentity, tuple[Any, Any, Any]] = {invocation: identity_data}
         item_values: dict[NodeInvocationIdentity, Json] = {}
         dynamic_frontier: Json | None = None
+        recovery_analysis: RecoveryAnalysis | None = None
+        recovery_analysis_attempted = False
+
+        def analyze_recovery() -> RecoveryAnalysis | None:
+            nonlocal recovery_analysis, recovery_analysis_attempted
+            if not recovery_analysis_attempted:
+                recovery_analysis_attempted = True
+                try:
+                    recovery_analysis = self._recovery.analyze(
+                        target.run_id,
+                        expected_workflow_id=target.workflow_id,
+                        expected_request_digest=target.request_digest,
+                    )
+                except Exception:
+                    recovery_analysis = None
+            return recovery_analysis
 
         def record_for(identity: NodeInvocationIdentity) -> tuple[Any, Any, Any]:
             cached = records.get(identity)
@@ -177,9 +197,7 @@ class WorkflowExecutionPlanner:
                 root,
                 record_for,
                 address_for,
-            )
-            output_resolution, action, action_reason, state_evidence = self._output_resolution(
-                post_pin, post_record
+                analyze_recovery,
             )
             control = self._control_summary(
                 identity,
@@ -189,11 +207,19 @@ class WorkflowExecutionPlanner:
             )
             task_kind = _task_kind(task)
             saved_input = pre_record.effective_input
-            input_changed = input_resolution["source"] in {"explicit", "PIN"} and (
-                saved_input is None
-                or not saved_input.present
-                or canonical_json(input_resolution.get("value"))
-                != canonical_json(saved_input.value)
+            input_known = (
+                input_resolution["source"] in {"explicit", "PIN", "inherited"}
+                and input_resolution.get("status") == "planned"
+                and type(input_resolution.get("present")) is bool
+            )
+            saved_present = saved_input is not None and saved_input.present
+            input_changed = input_known and (
+                saved_present != input_resolution["present"]
+                or (
+                    saved_present
+                    and canonical_json(input_resolution.get("value"))
+                    != canonical_json(saved_input.value)
+                )
             )
             output_changed = post_pin is not None and (
                 post_record is None
@@ -202,17 +228,30 @@ class WorkflowExecutionPlanner:
                 or canonical_json(post_pin["value"])
                 != canonical_json(post_record.effective_output.value)
             )
+            output_resolution, action, action_reason, state_evidence = self._output_resolution(
+                post_pin, post_record, task, control, identity, analyze_recovery
+            )
+
+            new_frontier: Json | None = None
             if task.get("call") is not None and post_pin is None:
-                evidence = _post_evidence(post_record)
+                evidence = _post_evidence(post_record, task, control, identity, analyze_recovery)
                 if post_record is None:
                     action = "unresolved"
                     action_reason = "side_effect_state_unknown"
                 elif not evidence["sufficient"]:
                     action = "unresolved"
-                    action_reason = "completed_side_effect_output_missing"
+                    action_reason = "completed_side_effect_state_evidence_missing"
                     output_resolution = {
                         "source": "checkpoint",
-                        "present": False,
+                        "present": post_record.effective_output.present
+                        if post_record.effective_output is not None
+                        else False,
+                        **(
+                            {"value": post_record.effective_output.value}
+                            if post_record.effective_output is not None
+                            and post_record.effective_output.present
+                            else {}
+                        ),
                         "status": "unresolved",
                     }
                     state_evidence = evidence
@@ -223,6 +262,17 @@ class WorkflowExecutionPlanner:
                         "source": "checkpoint",
                         "present": True,
                         "value": post_record.effective_output.value,
+                        "status": "unresolved",
+                    }
+                    state_evidence = evidence
+                elif not input_known:
+                    action = "unresolved"
+                    action_reason = "completed_side_effect_input_unresolved"
+                    output_resolution = {
+                        "source": "checkpoint",
+                        "present": True,
+                        "value": post_record.effective_output.value,
+                        "origin": post_record.output_origin,
                         "status": "unresolved",
                     }
                     state_evidence = evidence
@@ -238,29 +288,26 @@ class WorkflowExecutionPlanner:
                     }
                     state_evidence = evidence
             if input_changed or output_changed:
-                dynamic_frontier = {
+                new_frontier = {
                     "position": position,
                     "node_pointer": identity.node_pointer,
                     "scope": identity.scope,
                     "iteration_vector": list(identity.iteration_vector),
-                    "reason": "upstream_value_overridden",
+                    "reason": (
+                        "control_input_overridden"
+                        if task_kind in _STATEFUL_CONTROL_KINDS
+                        else "upstream_value_overridden"
+                    ),
                 }
             if task_kind in _STATEFUL_CONTROL_KINDS and (input_changed or output_changed):
                 control["status"] = "dynamic"
                 control["reason"] = "control_input_overridden"
-                dynamic_frontier = {
-                    "position": position,
-                    "node_pointer": identity.node_pointer,
-                    "scope": identity.scope,
-                    "iteration_vector": list(identity.iteration_vector),
-                    "reason": "control_input_overridden",
-                }
             if (
                 task_kind in _STATEFUL_CONTROL_KINDS
                 and post_record is None
                 and (mode in {"from", "resume"} or list_index < selected_index)
             ):
-                dynamic_frontier = {
+                new_frontier = {
                     "position": position,
                     "node_pointer": identity.node_pointer,
                     "scope": identity.scope,
@@ -327,6 +374,8 @@ class WorkflowExecutionPlanner:
                     }
                 )
             item_values[identity]["item"] = item
+            if new_frontier is not None:
+                dynamic_frontier = _earlier_frontier(dynamic_frontier, new_frontier)
 
         # Check recorded control edges against the next PRE in the same call path,
         # scope, and iteration. PRE storage order is used only after this identity
@@ -351,13 +400,16 @@ class WorkflowExecutionPlanner:
                 "node_pointer"
             ):
                 if mode in {"from", "resume"} or list_index < selected_index:
-                    dynamic_frontier = {
-                        "position": position,
-                        "node_pointer": next_position.get("node_pointer"),
-                        "scope": identity.scope,
-                        "iteration_vector": list(identity.iteration_vector),
-                        "reason": "future_control_path_unobserved",
-                    }
+                    dynamic_frontier = _earlier_frontier(
+                        dynamic_frontier,
+                        {
+                            "position": position,
+                            "node_pointer": next_position.get("node_pointer"),
+                            "scope": identity.scope,
+                            "iteration_vector": list(identity.iteration_vector),
+                            "reason": "future_control_path_unobserved",
+                        },
+                    )
 
         if dynamic_frontier is not None:
             for item_values_entry in item_values.values():
@@ -574,6 +626,7 @@ class WorkflowExecutionPlanner:
         root: StrictDefinitionRevision,
         record_for: Any,
         address_for: Any,
+        analyze_recovery: Any,
     ) -> Json:
         if explicit is not None:
             return {"source": "explicit", **explicit, "status": "planned"}
@@ -649,11 +702,15 @@ class WorkflowExecutionPlanner:
             return pending_evaluation("upstream_node_planned")
 
         _, _, prior_post = record_for(prior)
-        _, prior_post_address, _ = address_for(prior)
+        prior_pre_address, prior_post_address, _ = address_for(prior)
         prior_post_pin = pins.get(sha256_json(prior_post_address))
         if prior_post_pin is not None:
             checked = self._pins.validate_pin(root, prior_post_pin)
-            evidence = _post_evidence(prior_post)
+            _, prior_task, _ = self._pins.resolve_address(root, prior_pre_address)
+            prior_control = self._control_summary(prior, prior_post, root, prior_pre_address)
+            evidence = _post_evidence(
+                prior_post, prior_task, prior_control, prior, analyze_recovery
+            )
             if not evidence["sufficient"]:
                 return {
                     "source": "inherited",
@@ -702,10 +759,14 @@ class WorkflowExecutionPlanner:
         self,
         output_pin: Json | None,
         post: ExecutionCheckpointRecord | None,
+        task: Json,
+        control: Json,
+        identity: NodeInvocationIdentity,
+        analyze_recovery: Any,
     ) -> tuple[Json | None, str, str | None, Json | None]:
         if output_pin is None:
             return None, "execute", None, None
-        evidence = _post_evidence(post)
+        evidence = _post_evidence(post, task, control, identity, analyze_recovery)
         output = {
             "source": "PIN",
             "present": True,
@@ -777,27 +838,177 @@ def _next_same_scope_identity(
     )
 
 
-def _post_evidence(post: ExecutionCheckpointRecord | None) -> Json:
+def _post_evidence(
+    post: ExecutionCheckpointRecord | None,
+    task: Json,
+    control: Json,
+    identity: NodeInvocationIdentity,
+    analyze_recovery: Callable[[], RecoveryAnalysis | None],
+) -> Json:
     if post is None:
-        return {"sufficient": False, "reason": "post_checkpoint_missing"}
-    if post.effective_output is None or not post.effective_output.present:
         return {
             "sufficient": False,
-            "reason": "post_output_missing",
-            "checkpoint_sha256": post.checkpoint_sha256,
+            "reason": "post_checkpoint_missing",
+            "checks": {
+                "output": {"status": "missing"},
+                "origin": {"status": "missing"},
+                "variables": {"status": "missing"},
+                "control": {"status": "missing"},
+                "side_effect": {"status": "unknown"},
+            },
         }
-    if post.output_origin is None:
-        return {
-            "sufficient": False,
-            "reason": "post_origin_missing",
-            "checkpoint_sha256": post.checkpoint_sha256,
-        }
-    return {
-        "sufficient": True,
+
+    output_present = post.effective_output is not None and post.effective_output.present
+    origin_present = post.output_origin is not None
+    variables_present = post.variables.present
+    control_status = control.get("status")
+    side_effect = _side_effect_evidence(task, post, identity, analyze_recovery)
+    checks = {
+        "output": {"status": "verified" if output_present else "missing"},
+        "origin": {"status": "verified" if origin_present else "missing"},
+        "variables": {"status": "verified" if variables_present else "missing"},
+        "control": {
+            "status": control_status if control_status in {"verified", "invalid"} else "missing",
+            **({"reason": control["reason"]} if "reason" in control else {}),
+        },
+        "side_effect": side_effect,
+    }
+    if not output_present:
+        reason = "post_output_missing"
+    elif not origin_present:
+        reason = "post_origin_missing"
+    elif not variables_present:
+        reason = "post_variables_missing"
+    elif checks["control"]["status"] != "verified":
+        reason = "post_control_invalid" if control_status == "invalid" else "post_control_missing"
+    elif side_effect["status"] not in {"verified", "not_required"}:
+        reason = f"side_effect_evidence_{side_effect['status']}"
+    else:
+        reason = None
+
+    evidence: Json = {
+        "sufficient": reason is None,
+        "checks": checks,
         "checkpoint_sha256": post.checkpoint_sha256,
-        "output_origin": post.output_origin,
         "evidence_count": len(post.evidence_refs),
     }
+    if post.output_origin is not None:
+        evidence["output_origin"] = post.output_origin
+    if reason is not None:
+        evidence["reason"] = reason
+    return evidence
+
+
+def _side_effect_evidence(
+    task: Json,
+    post: ExecutionCheckpointRecord,
+    identity: NodeInvocationIdentity,
+    analyze_recovery: Callable[[], RecoveryAnalysis | None],
+) -> Json:
+    call = task.get("call")
+    evidence_types = sorted({reference.evidence_type for reference in post.evidence_refs})
+    if type(call) is not str or call == "codexbridge-loop-control":
+        return {
+            "status": "not_required",
+            "required_types": [],
+            "present_types": evidence_types,
+        }
+
+    required_by_call = {
+        "codexbridge-variable": {"variable-mutation"},
+        "codexbridge-workflow": {"d6-child-ledger-receipt", "d6-child-dbos-workflow"},
+    }
+    required: set[str] | None
+    if call == "codexbridge-agent":
+        call_options = task.get("with")
+        operation = (
+            call_options.get("operation", "invoke") if type(call_options) is dict else "invoke"
+        )
+        required = {"agent-request", "agent-result"}
+        if operation in {"invoke", "interrupt"}:
+            required.add("agent-dispatch-receipt")
+    else:
+        required = required_by_call.get(call)
+    if required is None:
+        required = set(evidence_types)
+    if not required:
+        return {
+            "status": "missing",
+            "required_types": ["any-checkpoint-evidence"],
+            "present_types": evidence_types,
+            "missing_types": ["any-checkpoint-evidence"],
+            "verification": {},
+        }
+
+    analysis: RecoveryAnalysis | None = None
+    analysis_loaded = False
+    verification: dict[str, str] = {}
+    for evidence_type in sorted(required):
+        references = [
+            reference
+            for reference in post.evidence_refs
+            if reference.evidence_type == evidence_type
+        ]
+        if not references:
+            verification[evidence_type] = "missing"
+            continue
+        if not analysis_loaded:
+            analysis = analyze_recovery()
+            analysis_loaded = True
+        if analysis is None:
+            verification[evidence_type] = "unavailable"
+            continue
+        if analysis.binding_status != "verified":
+            verification[evidence_type] = analysis.binding_status
+            continue
+        reference_statuses: list[str] = []
+        for reference in references:
+            findings = [
+                finding
+                for finding in analysis.evidence
+                if finding.evidence_type == evidence_type
+                and finding.execution_id == identity.execution_id
+                and finding.invocation_id == identity.invocation_id
+                and finding.node_pointer == identity.node_pointer
+                and finding.digest_sha256 == reference.digest_sha256
+            ]
+            if not findings:
+                reference_statuses.append("missing")
+            else:
+                reference_statuses.extend(finding.status for finding in findings)
+        verification[evidence_type] = next(
+            (
+                status
+                for status in ("mismatch", "unavailable", "unsupported", "missing")
+                if status in reference_statuses
+            ),
+            "verified",
+        )
+
+    status = next(
+        (
+            value
+            for value in ("mismatch", "unavailable", "unsupported", "missing")
+            if value in verification.values()
+        ),
+        "verified",
+    )
+    missing = sorted(
+        evidence_type for evidence_type, value in verification.items() if value == "missing"
+    )
+    return {
+        "status": status,
+        "required_types": sorted(required),
+        "present_types": evidence_types,
+        **({"missing_types": missing} if missing else {}),
+        "verification": verification,
+    }
+
+
+def _earlier_frontier(current: Json | None, candidate: Json) -> Json:
+    if current is None or candidate["position"] < current["position"]:
+        return candidate
+    return current
 
 
 def _unresolved(reason: str, start: Json | None = None) -> Json:

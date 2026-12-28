@@ -2,17 +2,22 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from codex_bridge.workflows.contracts import parse_strict_json
 from codex_bridge.workflows.debug_api import WorkflowDebugService
 from codex_bridge.workflows.debug_pins import DebugPins
 from codex_bridge.workflows.debug_profiles import DebugProfileStore
 from codex_bridge.workflows.execution_checkpoints import (
+    EvidenceReference,
     ExecutionCheckpointStore,
     NodeInvocationIdentity,
     VersionedControlPayload,
 )
+from codex_bridge.workflows.recovery_analyzer import RecoveryAnalyzer
 from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
 from tests.test_workflow_data_inspector import _invocation
 from tests.test_workflow_recovery_analyzer import (
@@ -58,7 +63,13 @@ def _control(
     )
 
 
-def _fixture(tmp_path: Path) -> tuple[Any, list[NodeInvocationIdentity]]:
+def _fixture(
+    tmp_path: Path,
+    *,
+    include_post_variables: bool = True,
+    include_post_control: bool = True,
+    include_post_evidence: bool = False,
+) -> tuple[Any, list[NodeInvocationIdentity]]:
     run = _strict_run(tmp_path)
     first = _invocation(run)
     second = replace(first, invocation_id="second", ordinal=2)
@@ -71,29 +82,95 @@ def _fixture(tmp_path: Path) -> tuple[Any, list[NodeInvocationIdentity]]:
         "node_pointer": first.node_pointer,
         "scope_terminal": False,
     }
-    store.append_post(
-        first,
-        effective_output=None,
-        output_origin="EXECUTED",
-        next_position=first_next,
-        control=_control(first, first_next),
-    )
-    store.append_pre(second, effective_input="recorded", input_origin="EXECUTED")
     terminal = {
         "scope_node_pointer": "/do",
         "task_index": None,
         "node_pointer": None,
         "scope_terminal": True,
     }
+    first_post: dict[str, Any] = {
+        "effective_output": None,
+        "output_origin": "EXECUTED",
+    }
+    second_post: dict[str, Any] = {
+        "effective_output": {"from": "second"},
+        "output_origin": "EXECUTED",
+    }
+    if include_post_variables:
+        first_post["variables"] = {}
+        second_post["variables"] = {}
+    if include_post_control:
+        first_post.update(next_position=first_next, control=_control(first, first_next))
+        second_post.update(next_position=terminal, control=_control(second, terminal))
+    if include_post_evidence:
+        first_post["evidence_refs"] = _agent_evidence()
+    store.append_post(first, **first_post)
+    store.append_pre(second, effective_input="recorded", input_origin="EXECUTED")
+    store.append_post(second, **second_post)
+    store.append_pre(third, effective_input={"from": "second"}, input_origin="EXECUTED")
+    return run, [first, second, third]
+
+
+def _agent_evidence() -> tuple[EvidenceReference, ...]:
+    return (
+        EvidenceReference("agent-request", {"id": "request-1"}, "a" * 64),
+        EvidenceReference("agent-dispatch-receipt", {"dispatch_state": "ACCEPTED"}, "b" * 64),
+        EvidenceReference("agent-result", {"dispatch_state": "ACCEPTED"}, "c" * 64),
+    )
+
+
+def _complete_agent_post(run: Any, identity: NodeInvocationIdentity) -> None:
+    terminal = {
+        "scope_node_pointer": "/do",
+        "task_index": None,
+        "node_pointer": None,
+        "scope_terminal": True,
+    }
+    store = ExecutionCheckpointStore.open_existing(run.run_directory, _ped_binding(run))
     store.append_post(
-        second,
-        effective_output={"from": "second"},
+        identity,
+        effective_output={"finished": True},
+        variables={},
         output_origin="EXECUTED",
         next_position=terminal,
-        control=_control(second, terminal),
+        control=_control(identity, terminal),
+        evidence_refs=_agent_evidence(),
     )
-    store.append_pre(third, input_origin="EXECUTED")
-    return run, [first, second, third]
+
+
+def _stub_verified_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    run: Any,
+    identity: NodeInvocationIdentity,
+    *,
+    status: str = "verified",
+) -> None:
+    store = ExecutionCheckpointStore.open_existing(run.run_directory, _ped_binding(run))
+    post = store.get_checkpoint(identity, "POST")
+    findings = tuple(
+        SimpleNamespace(
+            evidence_type=reference.evidence_type,
+            status=status,
+            execution_id=identity.execution_id,
+            invocation_id=identity.invocation_id,
+            node_pointer=identity.node_pointer,
+            digest_sha256=reference.digest_sha256,
+        )
+        for reference in post.evidence_refs
+    )
+    analysis = SimpleNamespace(binding_status="verified", evidence=findings)
+
+    def analyze(
+        self: RecoveryAnalyzer,
+        run_id: str,
+        *,
+        expected_workflow_id: str,
+        expected_request_digest: str,
+    ) -> Any:
+        del self, run_id, expected_workflow_id, expected_request_digest
+        return analysis
+
+    monkeypatch.setattr(RecoveryAnalyzer, "analyze", analyze)
 
 
 def _save_profile(run: Any, profile_id: str, changes: list[dict[str, Any]]) -> DebugProfileStore:
@@ -261,7 +338,200 @@ def test_changed_branch_input_marks_later_path_dynamic(tmp_path: Path) -> None:
     assert result["dynamic_frontier"]["reason"] == "control_input_overridden"
 
 
-def test_side_effect_without_post_is_unresolved_and_preview_does_not_write(tmp_path: Path) -> None:
+def test_first_dynamic_frontier_is_kept_for_all_later_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run, identities = _fixture(tmp_path)
+    first, second, third = identities
+    _save_profile(
+        run,
+        "frontier",
+        [_pin(first, "PRE", "changed-first"), _pin(second, "PRE", "changed-second")],
+    )
+    original_resolve = DebugPins.resolve_address
+
+    def branch_resolve(
+        self: DebugPins, root: Any, address: dict[str, Any]
+    ) -> tuple[Any, dict[str, Any], str]:
+        if address["ordinal"] == first.ordinal:
+            return root, {"switch": [{"case": {"value": True}, "then": "first"}]}, "test-signature"
+        return original_resolve(self, root, address)
+
+    monkeypatch.setattr(DebugPins, "resolve_address", branch_resolve)
+    result = _preview(run, third, mode="to", profile_id="frontier", profile_revision=2)
+
+    assert result["dynamic_frontier"]["position"] == 1
+    assert [item["reachability"] for item in result["items"]] == [
+        "observed",
+        "dynamic",
+        "dynamic",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("missing", "expected_reason"),
+    [
+        ("variables", "post_variables_missing"),
+        ("control", "post_control_missing"),
+        ("side_effect", "side_effect_evidence_missing"),
+    ],
+)
+def test_output_pin_reports_each_missing_state_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing: str,
+    expected_reason: str,
+) -> None:
+    run, identities = _fixture(
+        tmp_path,
+        include_post_variables=missing != "variables",
+        include_post_control=missing != "control",
+    )
+    first = identities[0]
+    _save_profile(run, "evidence", [_pin(first, "POST", "fixed-output")])
+    if missing == "side_effect":
+        original_resolve = DebugPins.resolve_address
+
+        def side_effect_resolve(
+            self: DebugPins, root: Any, address: dict[str, Any]
+        ) -> tuple[Any, dict[str, Any], str]:
+            if address["ordinal"] == first.ordinal:
+                return (
+                    root,
+                    {"call": "codexbridge-agent", "with": {"operation": "invoke"}},
+                    "test-signature",
+                )
+            return original_resolve(self, root, address)
+
+        monkeypatch.setattr(DebugPins, "resolve_address", side_effect_resolve)
+
+    result = _preview(run, first, mode="single", profile_id="evidence", profile_revision=1)
+    item = result["items"][0]
+
+    assert item["action"] == "unresolved"
+    assert item["reason"] == expected_reason
+    assert item["state_evidence"]["sufficient"] is False
+    assert item["state_evidence"]["checks"][missing]["status"] == "missing"
+
+
+def test_output_pin_rejects_mismatched_side_effect_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run, identities = _fixture(tmp_path, include_post_evidence=True)
+    first = identities[0]
+    _save_profile(run, "evidence-mismatch", [_pin(first, "POST", "fixed-output")])
+    _stub_verified_recovery(monkeypatch, run, first, status="mismatch")
+    original_resolve = DebugPins.resolve_address
+
+    def side_effect_resolve(
+        self: DebugPins, root: Any, address: dict[str, Any]
+    ) -> tuple[Any, dict[str, Any], str]:
+        if address["ordinal"] == first.ordinal:
+            return (
+                root,
+                {"call": "codexbridge-agent", "with": {"operation": "invoke"}},
+                "test-signature",
+            )
+        return original_resolve(self, root, address)
+
+    monkeypatch.setattr(DebugPins, "resolve_address", side_effect_resolve)
+    result = _preview(
+        run,
+        first,
+        mode="single",
+        profile_id="evidence-mismatch",
+        profile_revision=1,
+    )
+    item = result["items"][0]
+
+    assert item["action"] == "unresolved"
+    assert item["reason"] == "side_effect_evidence_mismatch"
+    assert item["state_evidence"]["checks"]["side_effect"]["status"] == "mismatch"
+
+
+def test_completed_side_effect_does_not_reuse_while_upstream_is_unresolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run, identities = _fixture(tmp_path)
+    third = identities[2]
+    _complete_agent_post(run, third)
+    _stub_verified_recovery(monkeypatch, run, third)
+    profile = _save_profile(run, "empty", [_pin(identities[0], "PRE", "temporary")])
+    first_pin = next(iter(profile.get(run.manifest["definition_id"], "empty").data["pins"]))
+    profile.save(
+        run.manifest["definition_id"],
+        1,
+        "empty",
+        1,
+        "remove-temporary-pin",
+        {"action": "remove", "key": first_pin},
+    )
+    original_resolve = DebugPins.resolve_address
+
+    def side_effect_resolve(
+        self: DebugPins, root: Any, address: dict[str, Any]
+    ) -> tuple[Any, dict[str, Any], str]:
+        if address["ordinal"] == third.ordinal:
+            return (
+                root,
+                {"call": "codexbridge-agent", "with": {"operation": "invoke"}},
+                "test-signature",
+            )
+        return original_resolve(self, root, address)
+
+    monkeypatch.setattr(DebugPins, "resolve_address", side_effect_resolve)
+    result = _preview(run, third, mode="to", profile_id="empty", profile_revision=2)
+    item = result["items"][-1]
+
+    assert item["input"]["source"] == "evaluation"
+    assert item["input"]["reason"] == "upstream_node_planned"
+    assert item["action"] == "unresolved"
+    assert item["reason"] == "completed_side_effect_input_unresolved", str(
+        item["state_evidence"]["checks"]["side_effect"]
+    )
+
+
+def test_changed_upstream_output_pin_blocks_completed_side_effect_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run, identities = _fixture(tmp_path)
+    second, third = identities[1], identities[2]
+    _complete_agent_post(run, third)
+    _stub_verified_recovery(monkeypatch, run, third)
+    _save_profile(run, "upstream-output", [_pin(second, "POST", {"changed": True})])
+    original_resolve = DebugPins.resolve_address
+
+    def side_effect_resolve(
+        self: DebugPins, root: Any, address: dict[str, Any]
+    ) -> tuple[Any, dict[str, Any], str]:
+        if address["ordinal"] == third.ordinal:
+            return (
+                root,
+                {"call": "codexbridge-agent", "with": {"operation": "invoke"}},
+                "test-signature",
+            )
+        return original_resolve(self, root, address)
+
+    monkeypatch.setattr(DebugPins, "resolve_address", side_effect_resolve)
+    result = _preview(
+        run,
+        third,
+        mode="single",
+        profile_id="upstream-output",
+        profile_revision=1,
+    )
+    item = result["items"][0]
+
+    assert item["input"]["source"] == "inherited"
+    assert item["input"]["via"] == "OUTPUT_PIN"
+    assert item["input"]["value"] == {"changed": True}
+    assert item["action"] == "unresolved"
+    assert item["reason"] == "completed_side_effect_input_changed"
+
+
+def test_side_effect_without_post_is_unresolved_and_preview_does_not_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     run, identities = _fixture(tmp_path)
     first, _, third = identities
     store = _save_profile(run, "empty", [_pin(first, "PRE", "temporary")])
@@ -280,7 +550,7 @@ def test_side_effect_without_post_is_unresolved_and_preview_does_not_write(tmp_p
             return root, {"call": "codexbridge-agent"}, "test-signature"
         return original_resolve(self, root, address)
 
-    DebugPins.resolve_address = stateful_resolve
+    monkeypatch.setattr(DebugPins, "resolve_address", stateful_resolve)
     try:
         databases = sorted(run.state_root.rglob("*.sqlite"))
         before = {path: _logical_snapshot(path) for path in databases}
@@ -290,20 +560,8 @@ def test_side_effect_without_post_is_unresolved_and_preview_does_not_write(tmp_p
         assert result["items"][0]["reason"] == "side_effect_state_unknown"
         assert before == after
 
-        ped = ExecutionCheckpointStore.open_existing(run.run_directory, _ped_binding(run))
-        terminal = {
-            "scope_node_pointer": "/do",
-            "task_index": None,
-            "node_pointer": None,
-            "scope_terminal": True,
-        }
-        ped.append_post(
-            third,
-            effective_output={"finished": True},
-            output_origin="EXECUTED",
-            next_position=terminal,
-            control=_control(third, terminal),
-        )
+        _complete_agent_post(run, third)
+        _stub_verified_recovery(monkeypatch, run, third)
         before_reuse = {
             path: _logical_snapshot(path) for path in sorted(run.state_root.rglob("*.sqlite"))
         }

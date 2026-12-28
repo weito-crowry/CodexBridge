@@ -70,7 +70,9 @@ class WorkflowDebugService:
         self._inspector = DataInspector(root, allowed_roots)
         self._profiles = DebugProfileStore(root, allowed_roots)
         self._pins = DebugPins(root, allowed_roots)
-        self._planner = WorkflowExecutionPlanner(root, self._inspector, self._profiles, self._pins)
+        self._planner = WorkflowExecutionPlanner(
+            root, self._inspector, self._profiles, self._pins, allowed_roots
+        )
 
     def request(self, operation: str, payload: Json) -> Json:
         try:

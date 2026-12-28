@@ -329,6 +329,27 @@ async def _assert_child_profile_imports(
         assert call["node_pointer"] == "/do/2/repair-loop/do/1/repair-child"
         assert call["iteration_vector"] in ([0], [1])
 
+    root_target = {"workflow_id": workflow_id, "run_id": run_id}
+    parent_calls = await service.workflow_debug(
+        "invocations",
+        {**root_target, "node_pointer": "/do/2/repair-loop/do/1/repair-child"},
+    )
+    assert len(parent_calls["items"]) == len(children)
+    parent_preview = await service.workflow_debug(
+        "preview",
+        {
+            **root_target,
+            "profile_id": "child-fixtures",
+            "profile_revision": len(children),
+            "mode": "single",
+            "invocation": parent_calls["items"][0],
+        },
+    )
+    assert "error" not in parent_preview, parent_preview
+    (parent_call,) = parent_preview["items"]
+    assert parent_call["action"] == "reuse"
+    assert parent_call["state_evidence"]["checks"]["side_effect"]["status"] == "verified"
+
 
 def _contract(*, child: bool = False) -> dict[str, Any]:
     from codex_bridge.workflows.contracts import DRAFT_2020_12

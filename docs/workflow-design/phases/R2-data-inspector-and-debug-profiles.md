@@ -94,7 +94,7 @@ INPUT は `input.from` の評価後にノードへ渡る値。OUTPUT は `output
 
 ### R3 との分担
 
-通常の Full 実行は保存済み profile を参照しない。R3-A は `workflow_execution_preview` と HTTP `/ui-api/control/workflow-debug/preview` で、同じ読み取り専用 planner の結果を返す。Single は指定 invocation のみ、To は先頭から対象を含む境界まで、From は対象から後続、Resume は検証済み POST `next_position` から計画する。PRE の保存順を scope・call path・iteration・control と照合し、明示入力、固定値、継承、通常評価の順に表示する。JSON null と欠落は区別する。入力 PIN は固定入力値として計画に表示し、呼び出しを含むノードの実行可否は状態証拠に沿って判定する。出力 PIN は POST 状態証拠がある場合だけ skip 候補とし、証拠不足や未確定副作用は未解決で返す。分岐・loop・child の未確定な後続経路は推測しない。完了済み副作用は保存結果を再利用候補とし、入力変更で再利用できない場合は未解決にする。Preview は worker を起動せず、run state を書き換えない。新 Run の開始、派生 lineage、実際の復元は R3 後続範囲。
+通常の Full 実行は保存済み profile を参照しない。R3-A は `workflow_execution_preview` と HTTP `/ui-api/control/workflow-debug/preview` で、同じ読み取り専用 planner の結果を返す。Single は指定 invocation のみ、To は先頭から対象を含む境界まで、From は対象から後続、Resume は検証済み POST `next_position` から計画する。PRE の保存順を scope・call path・iteration・control と照合し、明示入力、固定値、継承、通常評価の順に表示する。JSON null と欠落は区別する。入力 PIN は固定入力値として計画に表示し、呼び出しを含むノードの実行可否は状態証拠に沿って判定する。出力 PIN は POST の出力・由来に加え、変数スナップショットと検証済み control、呼び出し対象では必要な副作用証跡が確認できる場合だけ skip 候補とし、証拠カテゴリごとの不足・不一致・未確認を未解決で返す。分岐・loop・child の未確定な後続経路は推測しない。完了済み副作用は保存結果を再利用候補とし、入力変更や入力未確定で再利用できない場合は未解決にする。Preview は worker を起動せず、run state を書き換えない。新 Run の開始、派生 lineage、実際の復元は R3 後続範囲。
 
 ## R2-E の隔離検証
 
