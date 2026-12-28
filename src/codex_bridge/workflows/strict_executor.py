@@ -48,8 +48,14 @@ from .contracts import (
     sha256_json,
     validate_output,
 )
+from .derived_execution import (
+    DerivedExecutionError,
+    project_derived_definition,
+    validate_derived_execution,
+)
 from .execution_checkpoints import (
     EvidenceReference,
+    ExecutionCheckpointRecord,
     ExecutionCheckpointRunBinding,
     ExecutionCheckpointStore,
     NodeInvocationIdentity,
@@ -65,6 +71,12 @@ from .interpreter import (
     evaluate_jq,
     evaluate_jq_single_result,
     validate_workflow,
+)
+from .strict_manifest import (
+    _DERIVED_EXECUTION_FILENAME,
+    _MAX_DERIVED_EXECUTION_BYTES,
+    StrictWorkflowSnapshotVerifier,
+    _read_regular_snapshot_file,
 )
 from .strict_v2_observation import (
     open_strict_v2_node_observation_attempt,
@@ -2242,6 +2254,240 @@ def _record_verified_d5_checkpoint_evidence(
         )
 
 
+def _load_verified_derived_execution(
+    *,
+    state_root: str,
+    run_id: str,
+    allowed_roots: list[str],
+    manifest: Any,
+    definition: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        payload = _read_regular_snapshot_file(
+            Path(state_root) / run_id,
+            _DERIVED_EXECUTION_FILENAME,
+            _MAX_DERIVED_EXECUTION_BYTES,
+        )
+        value = parse_strict_json(payload)
+        if canonical_json(value).encode("utf-8") != payload:
+            raise DerivedExecutionError()
+        execution = validate_derived_execution(value)
+        if sha256_json(execution) != manifest.derived_execution_sha256:
+            raise DerivedExecutionError()
+        source = execution["source"]
+        verification = StrictWorkflowSnapshotVerifier(
+            Path(state_root), tuple(allowed_roots)
+        ).verify_reserved(source["run_id"])
+        source_manifest = verification.manifest
+        if (
+            source_manifest.run_id != source["run_id"]
+            or source_manifest.workflow_id != source["workflow_id"]
+            or source_manifest.definition_id != source["definition_id"]
+            or source_manifest.definition_revision != source["definition_revision"]
+            or source_manifest.contract_sha256 != source["contract_sha256"]
+            or source_manifest.binding_digest != source["binding_digest"]
+            or source_manifest.normalized_input_sha256 != source["normalized_input_sha256"]
+            or verification._definition is None
+            or canonical_json(verification._definition.definition) != canonical_json(definition)
+        ):
+            raise DerivedExecutionError()
+        return execution
+    except Exception:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain") from None
+
+
+def _project_verified_derived_execution(
+    *,
+    state_root: str,
+    allowed_roots: list[str],
+    execution: dict[str, Any],
+    definition: dict[str, Any],
+) -> tuple[
+    dict[str, Any],
+    dict[str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord]],
+    dict[str, dict[str, Any]],
+    dict[str, str | None],
+]:
+    try:
+        source = execution["source"]
+        source_verification = StrictWorkflowSnapshotVerifier(
+            Path(state_root), tuple(allowed_roots)
+        ).verify_reserved(source["run_id"])
+        source_manifest = source_verification.manifest
+        store = ExecutionCheckpointStore.open_read_only(
+            Path(state_root) / source["run_id"],
+            _execution_checkpoint_binding(source_manifest),
+        )
+        source_records: dict[
+            str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord | None]
+        ] = {}
+        for reference in execution["source_checkpoints"]:
+            identity = _derived_identity(reference["identity"])
+            pre = store.get_checkpoint(identity, "PRE")
+            if pre.checkpoint_sha256 != reference["pre_checkpoint_sha256"]:
+                raise DerivedExecutionError()
+            post_hash = reference["post_checkpoint_sha256"]
+            post = store.get_checkpoint(identity, "POST") if post_hash is not None else None
+            if post is not None and post.checkpoint_sha256 != post_hash:
+                raise DerivedExecutionError()
+            if identity.node_pointer in source_records:
+                raise DerivedExecutionError()
+            source_records[identity.node_pointer] = (pre, post)
+        projected, expected_replay_records = project_derived_definition(
+            definition, execution, source_records
+        )
+        replay_records = {
+            pointer: (pre, post) for pointer, (pre, post) in expected_replay_records.items()
+        }
+        plan_items: dict[str, dict[str, Any]] = {}
+        ordered_items = execution["plan"]["items"]
+        expected_control: dict[str, str | None] = {}
+        for index, item in enumerate(ordered_items):
+            pointer = item["identity"].get("node_pointer")
+            if type(pointer) is not str or pointer in plan_items:
+                raise DerivedExecutionError()
+            plan_items[pointer] = item
+            expected_control[pointer] = (
+                ordered_items[index + 1]["identity"]["node_pointer"]
+                if index + 1 < len(ordered_items)
+                else None
+            )
+        return projected, replay_records, plan_items, expected_control
+    except Exception:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain") from None
+
+
+def _derived_identity(value: object) -> NodeInvocationIdentity:
+    if type(value) is not dict:
+        raise DerivedExecutionError()
+    try:
+        identity = NodeInvocationIdentity(
+            execution_id=value["execution_id"],
+            definition_id=value["definition_id"],
+            definition_revision=value["definition_revision"],
+            node_pointer=value["node_pointer"],
+            iteration_vector=tuple(value["iteration_vector"]),
+            invocation_id=value["invocation_id"],
+            ordinal=value["ordinal"],
+            scope=value["scope"],
+        )
+    except (KeyError, TypeError, ValueError):
+        raise DerivedExecutionError() from None
+    if (
+        type(identity.execution_id) is not str
+        or type(identity.definition_id) is not str
+        or type(identity.definition_revision) is not int
+        or type(identity.node_pointer) is not str
+        or type(identity.invocation_id) is not str
+        or type(identity.ordinal) is not int
+        or type(identity.scope) is not str
+        or any(type(index) is not int or index < 0 for index in identity.iteration_vector)
+    ):
+        raise DerivedExecutionError()
+    return identity
+
+
+def _derived_execution_checkpoint_hook(
+    expected_replays: dict[str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord]],
+    plan_items: dict[str, dict[str, Any]],
+    expected_control: dict[str, str | None],
+) -> Callable[[str, Mapping[str, Any]], None]:
+    def verify(phase: str, payload: Mapping[str, Any]) -> None:
+        pointer = payload.get("node_pointer")
+        if type(pointer) is not str:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        replay = expected_replays.get(pointer)
+        if replay is not None:
+            record = replay[0] if phase == "PRE" else replay[1]
+            _verify_derived_checkpoint_payload(payload, record, phase)
+        item = plan_items.get(pointer)
+        if item is None:
+            return
+        if phase == "PRE":
+            planned_input = item.get("input")
+            if type(planned_input) is dict and planned_input.get("source") in {
+                "explicit",
+                "PIN",
+                "inherited",
+            }:
+                _verify_planned_value(payload.get("effective_input"), planned_input)
+        elif phase == "POST" and item.get("action") in {"reuse", "skip_candidate"}:
+            output = item.get("output")
+            if type(output) is not dict:
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            _verify_planned_value(payload.get("effective_output"), output)
+        if phase == "POST":
+            control = payload.get("control")
+            next_position = payload.get("next_position")
+            expected_next = expected_control[pointer]
+            if (
+                type(control) is not dict
+                or control.get("branch") != "continue"
+                or type(next_position) is not dict
+                or next_position.get("scope_terminal") is not (expected_next is None)
+                or next_position.get("node_pointer") != expected_next
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+    return verify
+
+
+def _verify_derived_checkpoint_payload(
+    payload: Mapping[str, Any], record: ExecutionCheckpointRecord, phase: str
+) -> None:
+    invocation = record.invocation
+    if (
+        (phase == "PRE" and record.kind != "PRE")
+        or (phase == "POST" and record.kind != "POST")
+        or payload.get("node_pointer") != invocation.node_pointer
+        or payload.get("iteration_vector") != list(invocation.iteration_vector)
+        or payload.get("scope") != invocation.scope
+        or payload.get("control_version") != record.control.version
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    stored_variables = record.variables.value
+    actual_variables = payload.get("variables")
+    if type(stored_variables) is not dict or type(actual_variables) is not dict:
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    for name in ("scope", "context", "input", "output"):
+        if name in stored_variables and (
+            name not in actual_variables
+            or canonical_json(actual_variables[name]) != canonical_json(stored_variables[name])
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    if canonical_json(payload.get("control")) != canonical_json(record.control.state):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    if phase == "PRE":
+        if (
+            record.effective_input is None
+            or not record.effective_input.present
+            or canonical_json(payload.get("effective_input"))
+            != canonical_json(record.effective_input.value)
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+    else:
+        if (
+            record.effective_output is None
+            or not record.effective_output.present
+            or canonical_json(payload.get("effective_output"))
+            != canonical_json(record.effective_output.value)
+            or record.next_position is None
+            or not record.next_position.present
+            or canonical_json(payload.get("next_position"))
+            != canonical_json(record.next_position.value)
+        ):
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+
+def _verify_planned_value(actual: object, planned: Mapping[str, Any]) -> None:
+    if (
+        planned.get("present") is not True
+        or "value" not in planned
+        or canonical_json(actual) != canonical_json(planned["value"])
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+
 def _execute_verified_run(
     adapter: StrictWorkflowVariableRuntimeAdapter,
     *,
@@ -2318,6 +2564,34 @@ def _execute_verified_run(
 
         def execution_checkpoint_hook(phase: str, payload: Mapping[str, Any]) -> bool:
             return checkpoint_recorder.record(phase, payload) if checkpoint_recorder else False
+
+        run_definition = definition
+        execution_task_map = strict_task_map
+        derived_execution: dict[str, Any] | None = None
+        derived_plan_hook: Callable[[str, Mapping[str, Any]], None] | None = None
+        if manifest is not None and manifest.derived_execution_sha256 is not None:
+            derived_execution = _load_verified_derived_execution(
+                state_root=state_root,
+                run_id=run_id,
+                allowed_roots=roots,
+                manifest=manifest,
+                definition=definition,
+            )
+            (
+                run_definition,
+                expected_replays,
+                plan_items,
+                expected_control,
+            ) = _project_verified_derived_execution(
+                state_root=state_root,
+                allowed_roots=roots,
+                execution=derived_execution,
+                definition=definition,
+            )
+            execution_task_map = _strict_task_map(run_definition, execution_mode=execution_mode)
+            derived_plan_hook = _derived_execution_checkpoint_hook(
+                expected_replays, plan_items, expected_control
+            )
 
         def projection_provider(
             phase: str, node_id: str, iteration_vector: tuple[int, ...], phase_id: str
@@ -2755,7 +3029,7 @@ def _execute_verified_run(
                     expected_identity=identity,
                     expected_version=2,
                 )
-                pinned_task = strict_task_map.get(node_id)
+                pinned_task = execution_task_map.get(node_id)
                 if (
                     checkpoint["checkpoint_version"] != 2
                     or checkpoint["input_sha256"] != sha256_json(input_data)
@@ -2801,8 +3075,20 @@ def _execute_verified_run(
             execution_checkpoint_hook=(
                 execution_checkpoint_hook if execution_checkpoint_store is not None else None
             ),
+            _execution_definition=run_definition,
+            _partial_output=derived_execution is not None,
+            _execution_plan_hook=derived_plan_hook,
         ).run(adapter.normalized_input())
-        validated = _validated_output(adapter.compiled_contract, result)
+        if derived_execution is not None:
+            result_value: Any = {
+                "partial": True,
+                "mode": derived_execution["mode"],
+                "source_run_id": derived_execution["source"]["run_id"],
+                "plan_digest": derived_execution["plan_digest"],
+                "output": result,
+            }
+        else:
+            result_value = _validated_output(adapter.compiled_contract, result)
         return {
             "format_version": 1,
             "status": "succeeded",
@@ -2810,7 +3096,7 @@ def _execute_verified_run(
             "run_id": run_id,
             "workflow_id": identity["workflow_id"],
             "binding": identity,
-            "result": validated,
+            "result": result_value,
         }
     except Exception as error:
         raise _safe_execution_error(error) from None

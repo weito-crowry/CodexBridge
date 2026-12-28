@@ -16,7 +16,13 @@ def register_debug_tools(
     mcp: MCPServer, config: BridgeConfig, runtime_lookup: Callable[[], object | None]
 ) -> None:
     async def request(operation: str, **payload: Any) -> dict[str, Any]:
-        permission = "write" if operation in WRITE_OPERATIONS else "read"
+        permission = (
+            "execute"
+            if operation == "start"
+            else "write"
+            if operation in WRITE_OPERATIONS
+            else "read"
+        )
         if permission not in config.workflow_mcp_permissions:
             return {"error": "workflow_permission_denied"}
         try:
@@ -160,4 +166,32 @@ def register_debug_tools(
                 expected_revision=expected_revision,
                 mutation_id=mutation_id,
                 change=change,
+            )
+
+    if "execute" in config.workflow_mcp_permissions:
+
+        @mcp.tool()
+        async def workflow_execution_start(
+            workflow_id: str,
+            run_id: str,
+            client_request_id: str,
+            profile_id: str,
+            profile_revision: int,
+            mode: str,
+            invocation: dict[str, Any],
+            execution_id: str | None = None,
+            explicit_inputs: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any]:
+            """Start one resolved Single/To/From/Resume plan as a new fixed run."""
+            return await request(
+                "start",
+                workflow_id=workflow_id,
+                run_id=run_id,
+                client_request_id=client_request_id,
+                profile_id=profile_id,
+                profile_revision=profile_revision,
+                mode=mode,
+                invocation=invocation,
+                execution_id=execution_id,
+                explicit_inputs=explicit_inputs,
             )

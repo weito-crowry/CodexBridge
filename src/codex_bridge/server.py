@@ -737,7 +737,7 @@ def create_app(
     if "read" in config.workflow_mcp_permissions:
         register_workflow_tools(mcp, config, lambda: runtime_holder["runtime"])
         register_workflow_task_tools(mcp, config, lambda: runtime_holder["runtime"])
-    if {"read", "write"} & set(config.workflow_mcp_permissions):
+    if {"read", "write", "execute"} & set(config.workflow_mcp_permissions):
         register_workflow_definition_tools(mcp, config, lambda: runtime_holder["runtime"])
         register_debug_tools(mcp, config, lambda: runtime_holder["runtime"])
     if "execute" in config.workflow_mcp_permissions:

@@ -22,6 +22,7 @@ import yaml
 
 from ..paths import AllowedPathPolicy
 from .contracts import canonical_json, normalize_input, parse_strict_json, sha256_json
+from .derived_execution import validate_derived_execution
 from .strict_binding import (
     StrictWorkflowBindingVerifier,
     StrictWorkflowInputNormalization,
@@ -46,6 +47,8 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _MAX_WORKFLOW_BYTES = 64 * 1024
 _MAX_INPUT_BYTES = 96 * 1024
 _MAX_MANIFEST_BYTES = 32 * 1024
+_MAX_DERIVED_EXECUTION_BYTES = 16 * 1024 * 1024
+_DERIVED_EXECUTION_FILENAME = "derived_execution.json"
 _VARIABLE_STORE_FILENAME = "variables.sqlite"
 _MAX_TASKS = 10_000
 _ERROR = "strict workflow snapshot needs reconciliation"
@@ -75,6 +78,7 @@ _MANIFEST_FIELDS = frozenset(
         "variable_store_schema_version",
     }
 )
+_OPTIONAL_MANIFEST_FIELDS = frozenset({"derived_execution_sha256"})
 
 
 def _startup_measure(name: str) -> AbstractContextManager[None]:
@@ -117,6 +121,7 @@ class StrictWorkflowManifestV2:
     normalized_input_sha256: str = field(repr=False)
     variable_store_filename: str = field(repr=False)
     variable_store_schema_version: int = field(repr=False)
+    derived_execution_sha256: str | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return "StrictWorkflowManifestV2(<verified>)"
@@ -145,6 +150,8 @@ class StrictWorkflowManifestV2:
             "variable_store_filename": self.variable_store_filename,
             "variable_store_schema_version": self.variable_store_schema_version,
         }
+        if self.derived_execution_sha256 is not None:
+            value["derived_execution_sha256"] = self.derived_execution_sha256
         _validate_manifest_mapping(value)
         return value
 
@@ -177,6 +184,7 @@ def strict_request_digest_v2(
     contract_sha256: str,
     binding_digest: str,
     normalized_input_sha256: str,
+    derived_execution_sha256: str | None = None,
 ) -> str:
     """Return the one canonical, domain-separated strict v2 request digest."""
     try:
@@ -198,24 +206,27 @@ def strict_request_digest_v2(
             normalized_input_sha256,
         ):
             _validate_sha256(digest)
+        if derived_execution_sha256 is not None:
+            _validate_sha256(derived_execution_sha256)
         isolated_workflow = parse_strict_json(canonical_json(workflow))
         if type(isolated_workflow) is not dict:
             _raise_snapshot_error()
-        return sha256_json(
-            {
-                "domain": "codexbridge-workflow-request-v2",
-                "workflow": isolated_workflow,
-                "workspace_root": workspace_root,
-                "max_live_codex_jobs": max_live_codex_jobs,
-                "definition_id": definition_id,
-                "definition_revision": definition_revision,
-                "source_sha256": source_sha256,
-                "contract_version": contract_version,
-                "contract_sha256": contract_sha256,
-                "binding_digest": binding_digest,
-                "normalized_input_sha256": normalized_input_sha256,
-            }
-        )
+        digest_payload = {
+            "domain": "codexbridge-workflow-request-v2",
+            "workflow": isolated_workflow,
+            "workspace_root": workspace_root,
+            "max_live_codex_jobs": max_live_codex_jobs,
+            "definition_id": definition_id,
+            "definition_revision": definition_revision,
+            "source_sha256": source_sha256,
+            "contract_version": contract_version,
+            "contract_sha256": contract_sha256,
+            "binding_digest": binding_digest,
+            "normalized_input_sha256": normalized_input_sha256,
+        }
+        if derived_execution_sha256 is not None:
+            digest_payload["derived_execution_sha256"] = derived_execution_sha256
+        return sha256_json(digest_payload)
     except StrictWorkflowSnapshotError:
         raise
     except Exception:
@@ -273,6 +284,7 @@ class StrictWorkflowSnapshotWriter:
         normalized_input: StrictWorkflowInputNormalization,
         created_at: datetime,
         _d5_isolated: bool = False,
+        derived_execution: dict[str, Any] | None = None,
     ) -> StrictWorkflowManifestV2:
         """Write workflow.yaml, input.json and manifest.json exclusively.
 
@@ -338,6 +350,15 @@ class StrictWorkflowSnapshotWriter:
             if input_sha256 != verified_input.normalized_input_sha256:
                 _raise_snapshot_error()
 
+            derived_execution_bytes: bytes | None = None
+            derived_execution_sha256: str | None = None
+            if derived_execution is not None:
+                normalized_derived = validate_derived_execution(derived_execution)
+                derived_execution_bytes = canonical_json(normalized_derived).encode("utf-8")
+                if len(derived_execution_bytes) > _MAX_DERIVED_EXECUTION_BYTES:
+                    _raise_snapshot_error()
+                derived_execution_sha256 = sha256_json(normalized_derived)
+
             request_digest = strict_request_digest_v2(
                 workflow=workflow_value,
                 workspace_root=canonical_workspace,
@@ -349,6 +370,7 @@ class StrictWorkflowSnapshotWriter:
                 contract_sha256=contract_sha256,
                 binding_digest=binding_digest,
                 normalized_input_sha256=verified_input.normalized_input_sha256,
+                derived_execution_sha256=derived_execution_sha256,
             )
             manifest = StrictWorkflowManifestV2(
                 run_format_version=2,
@@ -372,6 +394,7 @@ class StrictWorkflowSnapshotWriter:
                 normalized_input_sha256=verified_input.normalized_input_sha256,
                 variable_store_filename=_VARIABLE_STORE_FILENAME,
                 variable_store_schema_version=1,
+                derived_execution_sha256=derived_execution_sha256,
             )
             manifest_bytes = serialize_strict_manifest_v2(manifest)
             if not source_bytes or len(source_bytes) > _MAX_WORKFLOW_BYTES:
@@ -390,6 +413,11 @@ class StrictWorkflowSnapshotWriter:
             _ensure_snapshot_targets_absent(run_directory)
             _write_exclusive(run_directory / "workflow.yaml", source_bytes)
             _write_exclusive(run_directory / "input.json", input_bytes)
+            if derived_execution_bytes is not None:
+                _write_exclusive(
+                    run_directory / _DERIVED_EXECUTION_FILENAME,
+                    derived_execution_bytes,
+                )
             _write_exclusive(run_directory / "manifest.json", manifest_bytes)
             return manifest
         except StrictWorkflowSnapshotError:
@@ -579,6 +607,29 @@ def _verify_snapshot_files(
     ):
         _raise_snapshot_error()
 
+    derived_execution: dict[str, Any] | None = None
+    if manifest.derived_execution_sha256 is not None:
+        derived_bytes = _read_regular_snapshot_file(
+            run_directory,
+            _DERIVED_EXECUTION_FILENAME,
+            _MAX_DERIVED_EXECUTION_BYTES,
+        )
+        try:
+            derived_value = parse_strict_json(derived_bytes)
+            if canonical_json(derived_value).encode("utf-8") != derived_bytes:
+                _raise_snapshot_error()
+            derived_execution = validate_derived_execution(derived_value)
+        except StrictWorkflowSnapshotError:
+            raise
+        except Exception:
+            _raise_snapshot_error()
+        if sha256_json(derived_execution) != manifest.derived_execution_sha256:
+            _raise_snapshot_error()
+    else:
+        unexpected_plan = run_directory / _DERIVED_EXECUTION_FILENAME
+        if _is_symlink_or_junction(unexpected_plan) or unexpected_plan.exists():
+            _raise_snapshot_error()
+
     definitions = StrictWorkflowDefinitionStore(state_root)
     checked_revision = definitions._get_strict_revision_with_identity(
         manifest.definition_id,
@@ -616,6 +667,7 @@ def _verify_snapshot_files(
         contract_sha256=contract_sha256,
         binding_digest=binding_digest,
         normalized_input_sha256=manifest.normalized_input_sha256,
+        derived_execution_sha256=manifest.derived_execution_sha256,
     )
     if request_digest != manifest.request_digest:
         _raise_snapshot_error()
@@ -724,7 +776,11 @@ def _parse_workflow_source(payload: bytes) -> dict[str, Any]:
 
 
 def _validate_manifest_mapping(value: dict[str, Any]) -> None:
-    if type(value) is not dict or set(value) != _MANIFEST_FIELDS:
+    if (
+        type(value) is not dict
+        or not _MANIFEST_FIELDS <= set(value)
+        or set(value) - _MANIFEST_FIELDS - _OPTIONAL_MANIFEST_FIELDS
+    ):
         _raise_snapshot_error()
     if (
         type(value["run_format_version"]) is not int
@@ -775,6 +831,8 @@ def _validate_manifest_mapping(value: dict[str, Any]) -> None:
         "normalized_input_sha256",
     ):
         _validate_sha256(value[name])
+    if "derived_execution_sha256" in value:
+        _validate_sha256(value["derived_execution_sha256"])
     if value["definition_sha256"] != value["source_sha256"]:
         _raise_snapshot_error()
     if value["input_sha256"] != value["normalized_input_sha256"]:
@@ -1051,7 +1109,12 @@ def _read_regular_snapshot_file(run_directory: Path, name: str, limit: int) -> b
 
 
 def _ensure_snapshot_targets_absent(run_directory: Path) -> None:
-    for name in ("workflow.yaml", "input.json", "manifest.json"):
+    for name in (
+        "workflow.yaml",
+        "input.json",
+        "manifest.json",
+        _DERIVED_EXECUTION_FILENAME,
+    ):
         path = run_directory / name
         if _is_symlink_or_junction(path) or path.exists():
             _raise_snapshot_error()
