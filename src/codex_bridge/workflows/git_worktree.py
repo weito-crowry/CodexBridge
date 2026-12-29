@@ -120,6 +120,11 @@ class WorktreeClaimStore:
                         raise WorktreeFailure("worktree_claim_conflict", "blocked")
                     connection.commit()
                     return existing
+                existing_paths = connection.execute(
+                    "SELECT worktree_path FROM worktree_claims",
+                ).fetchall()
+                if any(_paths_overlap(worktree_path, str(item[0])) for item in existing_paths):
+                    raise WorktreeFailure("worktree_claim_conflict", "blocked")
                 try:
                     connection.execute(
                         """INSERT INTO worktree_claims (
@@ -163,6 +168,92 @@ class WorktreeClaimStore:
             raise
         except Exception:
             raise WorktreeFailure("worktree_claim_store_unavailable", "unknown") from None
+
+    def bind_admission_base_oid(
+        self,
+        *,
+        run_id: str,
+        workflow_id: str,
+        request_digest: str,
+        base_oid: str,
+    ) -> WorktreeClaim:
+        """Bind the fetched remote base when a pre-admitted claim is prepared."""
+        if not _valid_oid(base_oid):
+            raise WorktreeFailure("worktree_base_unavailable")
+        try:
+            with self._connection(create=False) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    """SELECT run_id, workflow_id, repository_common_dir, worktree_path,
+                              branch_ref, base_ref, base_oid, request_digest, state, head_oid
+                       FROM worktree_claims WHERE run_id = ?""",
+                    (run_id,),
+                ).fetchone()
+                if row is None:
+                    raise WorktreeFailure("worktree_claim_unknown", "blocked")
+                claim = _claim_from_row(row)
+                if (
+                    claim.workflow_id != workflow_id
+                    or claim.request_digest != request_digest
+                    or claim.state not in {"claimed", "applying"}
+                ):
+                    raise WorktreeFailure("worktree_claim_unknown", "blocked")
+                if claim.base_oid not in {"", base_oid}:
+                    raise WorktreeFailure("worktree_branch_changed", "blocked")
+                if claim.base_oid == "":
+                    connection.execute(
+                        """UPDATE worktree_claims SET base_oid = ?, updated_ms = ?
+                           WHERE run_id = ? AND workflow_id = ? AND request_digest = ?
+                             AND base_oid = '' AND state IN ('claimed', 'applying')""",
+                        (
+                            base_oid,
+                            int(time.time() * 1000),
+                            run_id,
+                            workflow_id,
+                            request_digest,
+                        ),
+                    )
+                connection.commit()
+                return WorktreeClaim(
+                    run_id=claim.run_id,
+                    workflow_id=claim.workflow_id,
+                    repository_common_dir=claim.repository_common_dir,
+                    worktree_path=claim.worktree_path,
+                    branch_ref=claim.branch_ref,
+                    base_ref=claim.base_ref,
+                    base_oid=base_oid,
+                    request_digest=claim.request_digest,
+                    state=claim.state,
+                    head_oid=claim.head_oid,
+                )
+        except WorktreeFailure:
+            raise
+        except Exception:
+            raise WorktreeFailure("worktree_claim_store_unavailable", "unknown") from None
+
+    def release_uncommitted_admission_claim(
+        self,
+        *,
+        run_id: str,
+        workflow_id: str,
+        request_digest: str,
+    ) -> bool:
+        """Undo a reservation only while it is still an unprepared admission claim."""
+        try:
+            if not self._database.exists():
+                return False
+            with self._connection(create=False) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                cursor = connection.execute(
+                    """DELETE FROM worktree_claims
+                       WHERE run_id = ? AND workflow_id = ? AND request_digest = ?
+                         AND state = 'claimed' AND base_oid = ''""",
+                    (run_id, workflow_id, request_digest),
+                )
+                connection.commit()
+                return cursor.rowcount == 1
+        except Exception:
+            return False
 
     def verify_claim(
         self,
@@ -358,7 +449,16 @@ def prepare_worktree_operation(
         )
         branch_head = _read_local_ref(branch_ref, cwd=repository_root)
         if previous is not None:
-            claim = previous
+            if previous.base_oid == "":
+                resolved_base_oid = _resolve_commit_ref(base_ref, cwd=repository_root)
+                claim = store.bind_admission_base_oid(
+                    run_id=run_id,
+                    workflow_id=workflow_id,
+                    request_digest=request_digest,
+                    base_oid=resolved_base_oid,
+                )
+            else:
+                claim = previous
         else:
             base_oid = _resolve_commit_ref(base_ref, cwd=repository_root)
             claim = store.claim(
@@ -1161,6 +1261,19 @@ def _single_line(raw: bytes) -> str:
 
 def _path_key(value: str) -> str:
     return os.path.normcase(os.path.normpath(value))
+
+
+def _paths_overlap(first: str, second: str) -> bool:
+    first_path = Path(_path_key(first))
+    second_path = Path(_path_key(second))
+    try:
+        return (
+            first_path == second_path
+            or first_path.is_relative_to(second_path)
+            or second_path.is_relative_to(first_path)
+        )
+    except ValueError:
+        return False
 
 
 def _valid_oid(value: object) -> bool:

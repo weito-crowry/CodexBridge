@@ -44,6 +44,7 @@ from .contracts import (
 from .definitions import DefinitionRepositoryUnavailable, WorkflowDefinitionRepository
 from .diagnostic_log import append_lifecycle_event, read_lifecycle_events
 from .execution_layout_pins import WorkflowExecutionLayoutPinStore
+from .git_worktree import WorktreeClaimStore, WorktreeFailure
 from .manager import (
     WorkflowManagerError,
     WorkflowWorkerStatus,
@@ -75,8 +76,10 @@ from .strict_reader_gate import (
 )
 from .strict_request_terminal import transition_request_state_cas
 from .strict_requests import (
+    StrictWorkflowRequestAdmissionRejected,
     StrictWorkflowRequestConflict,
     StrictWorkflowRequestError,
+    StrictWorkflowRequestInput,
     StrictWorkflowRequestReservation,
     StrictWorkflowRequestStore,
 )
@@ -104,6 +107,13 @@ from .workflow_child_origins import (
 )
 from .workflow_child_origins import (
     record_workflow_child_origins as _record_workflow_child_origins,
+)
+from .worktree_admission import (
+    WorktreeAdmissionError,
+    WorktreeAdmissionV1,
+    prepare_worktree_admission,
+    reserve_admission_claim,
+    verify_admission_claim,
 )
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{7,99}\Z", re.ASCII)
@@ -343,6 +353,7 @@ class _PreparedStrictSavedRun:
     source_yaml: str = field(repr=False)
     definition: dict[str, Any] = field(repr=False)
     normalized_input: dict[str, Any] = field(repr=False)
+    worktree_admission: WorktreeAdmissionV1 | None = field(default=None, repr=False)
     derived_execution_sha256: str | None = None
     derived_execution: dict[str, Any] | None = field(default=None, repr=False)
 
@@ -990,6 +1001,19 @@ class WorkflowService:
             or workspace_path.is_relative_to(state_root)
         ):
             raise WorkflowRequestError("workflow state and workspace must be separate")
+        worktree_admission: WorktreeAdmissionV1 | None = None
+        admission_contract = contract.worktree_admission
+        if admission_contract is not None:
+            try:
+                worktree_admission = prepare_worktree_admission(
+                    admission_contract,
+                    saved.definition,
+                    normalized,
+                    canonical_workspace,
+                    self._allowed_roots,
+                )
+            except WorktreeAdmissionError:
+                raise WorkflowContractUnavailable() from None
         try:
             request_digest = strict_request_digest_v2(
                 workflow=saved.definition,
@@ -1020,6 +1044,7 @@ class WorkflowService:
             source_yaml=saved.source_yaml,
             definition=copy.deepcopy(saved.definition),
             normalized_input=copy.deepcopy(normalized),
+            worktree_admission=worktree_admission,
         )
 
     def _reserve_d6_root(
@@ -1060,12 +1085,30 @@ class WorkflowService:
             definition_store=definitions,
             run_directory_factory=self._worker_manager.create_run_directory,
         )
-        return coordinator.reserve_prepared_root(
-            saved,
-            prepared,
-            client_request_id=client_request_id,
-            agent_config=agent_config,
+        admission_callback = _strict_admission_reservation_callback(
+            self._state_root,
+            prepared.workspace_root,
+            self._allowed_roots,
+            worker_manager=self._worker_manager,
+            requested_worktree=prepared.worktree_admission,
         )
+        try:
+            return coordinator.reserve_prepared_root(
+                saved,
+                prepared,
+                client_request_id=client_request_id,
+                agent_config=agent_config,
+                admission_callback=admission_callback,
+            )
+        except StrictWorkflowRequestAdmissionRejected as error:
+            if error.unavailable:
+                raise WorkflowServiceUnavailable(
+                    "workflow admission state is unavailable"
+                ) from None
+            raise WorkflowConcurrencyConflict(
+                "workflow workspace is already occupied",
+                reason_code=error.reason_code,
+            ) from None
 
     async def _admit_d6_saved_run(
         self,
@@ -1161,6 +1204,7 @@ class WorkflowService:
                     promote_terminal_states=True,
                     request_schema_version=request_info.user_version,
                     worker_manager=self._worker_manager,
+                    requested_worktree=prepared.worktree_admission,
                 )
             except WorkflowConcurrencyConflict:
                 raise
@@ -1178,6 +1222,17 @@ class WorkflowService:
                     input_data=prepared.normalized_input,
                     workspace_root=prepared.workspace_root,
                 )
+            except WorkflowConcurrencyConflict:
+                raise
+            except StrictWorkflowRequestAdmissionRejected as error:
+                if error.unavailable:
+                    raise WorkflowServiceUnavailable(
+                        "workflow admission state is unavailable"
+                    ) from None
+                raise WorkflowConcurrencyConflict(
+                    "workflow workspace is already occupied",
+                    reason_code=error.reason_code,
+                ) from None
             except Exception as error:
                 from .d6_reservation import (
                     D6ReservationConflict,
@@ -1475,7 +1530,23 @@ class WorkflowService:
                 run_id,
                 client_request_id=client_request_id,
                 allowed_roots=self._allowed_roots,
+                admission_callback=_strict_admission_reservation_callback(
+                    self._state_root,
+                    prepared.workspace_root,
+                    self._allowed_roots,
+                    worker_manager=self._worker_manager,
+                    requested_worktree=None,
+                ),
             )
+        except StrictWorkflowRequestAdmissionRejected as error:
+            if error.unavailable:
+                raise WorkflowServiceUnavailable(
+                    "workflow admission state is unavailable"
+                ) from None
+            raise WorkflowConcurrencyConflict(
+                "workflow workspace is already occupied",
+                reason_code=error.reason_code,
+            ) from None
         except Exception:
             try:
                 existing = await asyncio.to_thread(
@@ -3625,14 +3696,18 @@ def _assert_strict_admission_capacity(
     promote_terminal_states: bool = False,
     request_schema_version: int | None = None,
     worker_manager: WorkflowWorkerStarter | None = None,
+    requested_worktree: WorktreeAdmissionV1 | None = None,
+    request_connection: sqlite3.Connection | None = None,
 ) -> None:
     if promote_terminal_states and request_schema_version not in {1, 2}:
         raise WorkflowServiceUnavailable("workflow request ledger is unavailable")
     root = _ensure_state_root(state_root, create=False)
     if root is None:
         raise WorkflowServiceUnavailable("workflow request ledger is unavailable")
-    database = root / "requests.sqlite"
-    connection = _connect_read(database)
+    connection = request_connection
+    owns_connection = connection is None
+    if connection is None:
+        connection = _connect_read(root / "requests.sqlite")
     try:
         candidates = connection.execute(
             "SELECT client_request_id, workflow_id, run_id, request_digest, state, "
@@ -3641,9 +3716,11 @@ def _assert_strict_admission_capacity(
             "ORDER BY created_at DESC"
         ).fetchall()
     finally:
-        connection.close()
+        if owns_connection:
+            connection.close()
     requested_workspace = Path(workspace_root)
     active_workspaces: list[Path] = []
+    active_worktree_admissions: list[WorktreeAdmissionV1 | None] = []
     for candidate_sql in candidates:
         candidate = _row_from_sql(candidate_sql)
         worker_status = (
@@ -3694,19 +3771,162 @@ def _assert_strict_admission_capacity(
                     "active workflow workspace cannot be verified",
                     reason_code="state_inconsistent",
                 ) from None
-        if any(_paths_overlap(active_workspace, active) for active in active_workspaces):
+        active_worktree = (
+            _verified_active_worktree_admission(
+                state_root,
+                candidate,
+                allowed_roots,
+                active_workspace,
+            )
+            if requested_worktree is not None
+            else None
+        )
+        if any(
+            _paths_overlap(active_workspace, active)
+            and not _compatible_worktree_admissions(active_worktree, previous_worktree)
+            for active, previous_worktree in zip(
+                active_workspaces,
+                active_worktree_admissions,
+                strict=True,
+            )
+        ):
             raise WorkflowConcurrencyConflict(
                 "workflow workspace is already occupied", reason_code="workspace_conflict"
             )
-        if _paths_overlap(active_workspace, requested_workspace):
+        if _paths_overlap(active_workspace, requested_workspace) and not (
+            _compatible_worktree_admissions(active_worktree, requested_worktree)
+        ):
             raise WorkflowConcurrencyConflict(
                 "workflow workspace is already occupied", reason_code="workspace_conflict"
             )
         active_workspaces.append(active_workspace)
+        active_worktree_admissions.append(active_worktree)
     if len(active_workspaces) >= _MAX_ACTIVE_WORKFLOWS:
         raise WorkflowConcurrencyConflict(
             "workflow capacity is occupied", reason_code="workflow_count_limit"
         )
+
+
+def _compatible_worktree_admissions(
+    first: WorktreeAdmissionV1 | None,
+    second: WorktreeAdmissionV1 | None,
+) -> bool:
+    return (
+        first is not None
+        and second is not None
+        and os.path.normcase(first.repository_common_dir)
+        == os.path.normcase(second.repository_common_dir)
+    )
+
+
+def _verified_active_worktree_admission(
+    state_root: Path,
+    row: _RequestRow,
+    allowed_roots: tuple[str, ...],
+    active_workspace: Path,
+) -> WorktreeAdmissionV1 | None:
+    try:
+        from .d6_reservation import D6RootReservationCoordinator
+
+        reserved = D6RootReservationCoordinator(state_root, allowed_roots).verify_reserved_d6(
+            row.run_id,
+            historical_readonly=True,
+        )
+        manifest = reserved.context.manifest
+        if (
+            reserved.reservation.workflow_id != row.workflow_id
+            or reserved.reservation.request_digest != row.request_digest
+            or os.path.normcase(manifest.workspace_root)
+            != os.path.normcase(os.fspath(active_workspace))
+        ):
+            return None
+        root_revision = reserved.snapshot.revision(
+            manifest.definition_id,
+            manifest.definition_revision,
+        )
+        if root_revision.contract is None:
+            return None
+        contract = root_revision.contract.worktree_admission
+        if contract is None:
+            return None
+        admission = prepare_worktree_admission(
+            contract,
+            root_revision.definition,
+            reserved.snapshot.root_input,
+            manifest.workspace_root,
+            allowed_roots,
+        )
+        verify_admission_claim(
+            state_root,
+            admission,
+            run_id=row.run_id,
+            workflow_id=row.workflow_id,
+        )
+        return admission
+    except Exception:
+        return None
+
+
+def _strict_admission_reservation_callback(
+    state_root: Path,
+    workspace_root: str,
+    allowed_roots: tuple[str, ...],
+    *,
+    worker_manager: WorkflowWorkerStarter,
+    requested_worktree: WorktreeAdmissionV1 | None,
+) -> Callable[[sqlite3.Connection, StrictWorkflowRequestInput], Callable[[], None] | None]:
+    def reserve(
+        connection: sqlite3.Connection,
+        request: StrictWorkflowRequestInput,
+    ) -> Callable[[], None] | None:
+        try:
+            _assert_strict_admission_capacity(
+                state_root,
+                workspace_root,
+                allowed_roots,
+                worker_manager=worker_manager,
+                requested_worktree=requested_worktree,
+                request_connection=connection,
+            )
+        except WorkflowConcurrencyConflict as error:
+            raise StrictWorkflowRequestAdmissionRejected(error.reason_code) from None
+        except Exception:
+            raise StrictWorkflowRequestAdmissionRejected(
+                "state_inconsistent",
+                unavailable=True,
+            ) from None
+        if requested_worktree is None:
+            return None
+        try:
+            claim = reserve_admission_claim(
+                state_root,
+                requested_worktree,
+                run_id=request.run_id,
+                workflow_id=request.workflow_id,
+            )
+        except WorktreeFailure as error:
+            raise StrictWorkflowRequestAdmissionRejected(
+                "workspace_conflict"
+                if error.reason == "worktree_claim_conflict"
+                else "state_inconsistent",
+                unavailable=error.reason != "worktree_claim_conflict",
+            ) from None
+        except Exception:
+            raise StrictWorkflowRequestAdmissionRejected(
+                "state_inconsistent",
+                unavailable=True,
+            ) from None
+
+        def cleanup() -> None:
+            WorktreeClaimStore(state_root).release_uncommitted_admission_claim(
+                run_id=request.run_id,
+                workflow_id=request.workflow_id,
+                request_digest=claim.request_digest,
+            )
+
+        return cleanup
+
+    return reserve
 
 
 def _promote_inspected_terminal_state(
@@ -5149,6 +5369,8 @@ def _inspect_d6_reserved_run_impl(
                 _strict_verified=True,
                 _strict_candidate=True,
                 _strict_metadata=replace(metadata, reason_code="strict_execution_invalid"),
+                _terminal_evidence_verified=True,
+                _execution_occupied=False,
                 _verified_workspace=verified_workspace,
             )
         projection_kwargs: dict[str, Any] = {}
@@ -7476,10 +7698,14 @@ def _verified_terminal_evidence_identity(
     row: _RequestRow,
     inspection: _RunInspection,
 ) -> tuple[str, str] | None:
+    worker_terminal_states = (
+        {"not_started"} if inspection.status == "failed_to_start" else {"completed", "failed"}
+    )
     if (
         not inspection._terminal_evidence_verified
-        or inspection.status not in {"succeeded", "failed", "interrupted", "timed_out"}
-        or inspection.worker_state not in {"completed", "failed"}
+        or inspection.status
+        not in {"succeeded", "failed", "interrupted", "timed_out", "failed_to_start"}
+        or inspection.worker_state not in worker_terminal_states
         or (inspection._strict_candidate and not inspection._strict_verified)
     ):
         return None

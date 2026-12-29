@@ -1,0 +1,27 @@
+document:
+  dsl: 1.0.3
+  namespace: codexbridge
+  name: w6-b-dedicated-worktree-v7
+  version: 1.0.0
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - prepare-worktree:
+      call: codexbridge-git
+      with:
+        operation: prepare_worktree
+        worktree_path: ${ .worktree_path }
+        branch_ref: ${ .branch_ref }
+        base_ref: refs/remotes/origin/main
+  - inspect-worktree:
+      call: codexbridge-command
+      with:
+        operation: execute
+        argv: [git, status, --short]
+        cwd: ${ .worktree_path }
+        timeout_seconds: 5
+        output_limit_bytes: 1024
+  - result:
+      set:
+        ready: true
