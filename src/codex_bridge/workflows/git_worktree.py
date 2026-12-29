@@ -83,6 +83,61 @@ class WorktreeClaimStore:
             ).fetchone()
         return None if row is None else _claim_from_row(row)
 
+    def matching_cleanup_claims(
+        self,
+        *,
+        repository_common_dir: str,
+        worktree_path: str,
+        branch_ref: str,
+    ) -> tuple[WorktreeClaim, ...]:
+        """Read claims that could overlap one managed worktree cleanup."""
+        repository_key = _path_key(repository_common_dir)
+        branch_key = os.path.normcase(branch_ref)
+        matches: list[WorktreeClaim] = []
+        with self._connection(create=False, migrate=False, read_only=True) as connection:
+            rows = connection.execute(
+                """SELECT run_id, workflow_id, repository_common_dir, worktree_path,
+                          branch_ref, base_ref, base_oid, request_digest, state, head_oid
+                   FROM worktree_claims"""
+            ).fetchall()
+        for row in rows:
+            claim = _claim_from_row(row)
+            if _paths_overlap(worktree_path, claim.worktree_path) or (
+                _path_key(claim.repository_common_dir) == repository_key
+                and os.path.normcase(claim.branch_ref) == branch_key
+            ):
+                matches.append(claim)
+        return tuple(matches)
+
+    @contextmanager
+    def cleanup_guard(
+        self,
+        *,
+        repository_common_dir: str,
+        worktree_path: str,
+        branch_ref: str,
+    ) -> Iterator[None]:
+        """Hold the existing claim database write reservation through worktree removal."""
+        repository_key = _path_key(repository_common_dir)
+        branch_key = os.path.normcase(branch_ref)
+        with self._connection(create=False, migrate=False) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                """SELECT repository_common_dir, worktree_path, branch_ref
+                   FROM worktree_claims"""
+            ).fetchall()
+            if any(
+                _paths_overlap(worktree_path, str(row[1]))
+                or (
+                    _path_key(str(row[0])) == repository_key
+                    and os.path.normcase(str(row[2])) == branch_key
+                )
+                for row in rows
+            ):
+                raise WorktreeFailure("worktree_claim_present", "blocked")
+            yield
+            connection.commit()
+
     def claim(
         self,
         *,
@@ -373,18 +428,36 @@ class WorktreeClaimStore:
             return False
 
     @contextmanager
-    def _connection(self, *, create: bool) -> Iterator[sqlite3.Connection]:
+    def _connection(
+        self,
+        *,
+        create: bool,
+        migrate: bool = True,
+        read_only: bool = False,
+    ) -> Iterator[sqlite3.Connection]:
         connection: sqlite3.Connection | None = None
         try:
             if _is_symlink_or_junction(self._database):
                 raise WorktreeFailure("worktree_claim_store_unavailable", "unknown")
             if not create and not self._database.is_file():
                 raise WorktreeFailure("worktree_claim_store_unavailable", "unknown")
-            connection = sqlite3.connect(self._database, timeout=10.0, isolation_level=None)
+            if read_only:
+                connection = sqlite3.connect(
+                    f"{self._database.as_uri()}?mode=ro",
+                    timeout=10.0,
+                    isolation_level=None,
+                    uri=True,
+                )
+            else:
+                connection = sqlite3.connect(self._database, timeout=10.0, isolation_level=None)
             connection.execute("PRAGMA busy_timeout = 10000")
+            if read_only:
+                connection.execute("PRAGMA query_only = ON")
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
             if not create and version == _SCHEMA_VERSION:
                 _verify_schema(connection)
+            elif not create and not migrate:
+                raise WorktreeFailure("worktree_claim_store_unavailable", "unknown")
             else:
                 _ensure_schema(connection)
             yield connection
