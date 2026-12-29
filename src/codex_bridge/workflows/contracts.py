@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -56,7 +57,13 @@ _SCHEMA_KEYWORDS = frozenset(
     }
 )
 _JSON_TYPES = frozenset({"string", "integer", "number", "boolean", "null", "array", "object"})
-_CONTRACT_KEYS = frozenset({"contract_version", "input_schema", "output_schema", "variables"})
+_CONTRACT_REQUIRED_KEYS = frozenset(
+    {"contract_version", "input_schema", "output_schema", "variables"}
+)
+_CONTRACT_OPTIONAL_KEYS = frozenset({"worktree_admission"})
+_CONTRACT_KEYS = _CONTRACT_REQUIRED_KEYS | _CONTRACT_OPTIONAL_KEYS
+_CONTRACT_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z", re.ASCII)
+_WORKTREE_NODE_POINTER = re.compile(r"/do/(?:0|[1-9][0-9]*)/[^/]+\Z", re.ASCII)
 _VARIABLE_REQUIRED_KEYS = frozenset(
     {"declaration_id", "name", "owner_scope", "value_schema", "sensitivity"}
 )
@@ -496,13 +503,16 @@ def _validate_contract(
 def _validate_contract_content(
     raw: dict[str, Any], canonical: str
 ) -> tuple[str, dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-    if set(raw) != _CONTRACT_KEYS:
+    keys = set(raw)
+    if not _CONTRACT_REQUIRED_KEYS <= keys or keys - _CONTRACT_KEYS:
         _raise(ContractInvalid)
     if type(raw["contract_version"]) is not int or raw["contract_version"] != CONTRACT_VERSION:
         _raise(ContractInvalid)
 
     input_schema = _validate_root_schema(raw["input_schema"], require_object_root=True)
     output_schema = _validate_root_schema(raw["output_schema"], require_object_root=True)
+    if "worktree_admission" in raw:
+        _validate_worktree_admission_contract(raw["worktree_admission"], input_schema)
     variables_value = raw["variables"]
     if type(variables_value) is not list:
         _raise(ContractInvalid)
@@ -564,6 +574,61 @@ def _validate_contract_content(
     return canonical, input_schema, output_schema, variables
 
 
+def _validate_worktree_admission_contract(
+    value: object,
+    input_schema: dict[str, Any],
+) -> None:
+    required_keys = {
+        "version",
+        "mode",
+        "node_pointer",
+        "taskhub_id_field",
+        "worktree_path_field",
+        "branch_ref_field",
+        "base_ref",
+    }
+    if type(value) is not dict or set(value) != required_keys:
+        _raise(ContractInvalid)
+    if (
+        type(value["version"]) is not int
+        or value["version"] != 1
+        or value["mode"] != "dedicated_git_worktree"
+        or type(value["node_pointer"]) is not str
+        or _WORKTREE_NODE_POINTER.fullmatch(value["node_pointer"]) is None
+        or type(value["base_ref"]) is not str
+        or not value["base_ref"].startswith("refs/remotes/")
+        or "\x00" in value["base_ref"]
+        or ".." in value["base_ref"]
+    ):
+        _raise(ContractInvalid)
+    fields = tuple(
+        value[key] for key in ("taskhub_id_field", "worktree_path_field", "branch_ref_field")
+    )
+    if any(
+        type(name) is not str or _CONTRACT_IDENTIFIER.fullmatch(name) is None for name in fields
+    ) or len(set(fields)) != len(fields):
+        _raise(ContractInvalid)
+    properties = input_schema.get("properties")
+    required = input_schema.get("required")
+    if (
+        type(properties) is not dict
+        or type(required) is not list
+        or any(type(name) is not str for name in required)
+    ):
+        _raise(ContractInvalid)
+    taskhub_id_field, worktree_path_field, branch_ref_field = fields
+    if (
+        not set(fields) <= set(required)
+        or type(properties.get(taskhub_id_field)) is not dict
+        or properties[taskhub_id_field].get("type") != "integer"
+        or type(properties.get(worktree_path_field)) is not dict
+        or properties[worktree_path_field].get("type") != "string"
+        or type(properties.get(branch_ref_field)) is not dict
+        or properties[branch_ref_field].get("type") != "string"
+    ):
+        _raise(ContractInvalid)
+
+
 def validate_schema_definition(schema: object) -> dict[str, Any]:
     """Validate and detach a schema using the existing Workflow subset.
 
@@ -605,6 +670,7 @@ class CompiledContract:
     _input_schema_json: str = field(repr=False)
     _output_schema_json: str = field(repr=False)
     _variables_json: str = field(repr=False)
+    _worktree_admission_json: str | None = field(default=None, repr=False)
 
     @property
     def contract_version(self) -> int:
@@ -622,6 +688,12 @@ class CompiledContract:
     def variables(self) -> list[dict[str, Any]]:
         return cast(list[dict[str, Any]], json.loads(self._variables_json))
 
+    @property
+    def worktree_admission(self) -> dict[str, Any] | None:
+        if self._worktree_admission_json is None:
+            return None
+        return cast(dict[str, Any], json.loads(self._worktree_admission_json))
+
 
 def _compiled_contract_from_validated(
     validated: tuple[str, dict[str, Any], dict[str, Any], list[dict[str, Any]]],
@@ -634,6 +706,11 @@ def _compiled_contract_from_validated(
         _input_schema_json=canonical_json(input_schema),
         _output_schema_json=canonical_json(output_schema),
         _variables_json=canonical_json(variables),
+        _worktree_admission_json=(
+            None
+            if "worktree_admission" not in json.loads(canonical)
+            else canonical_json(json.loads(canonical)["worktree_admission"])
+        ),
     )
 
 

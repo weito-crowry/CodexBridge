@@ -1,0 +1,31 @@
+{
+  "contract_version": 1,
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "taskhub_id": {"type": "integer", "minimum": 1},
+      "worktree_path": {"type": "string"},
+      "branch_ref": {"type": "string"}
+    },
+    "required": ["taskhub_id", "worktree_path", "branch_ref"],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {"ready": {"type": "boolean"}},
+    "required": ["ready"],
+    "additionalProperties": false
+  },
+  "variables": [],
+  "worktree_admission": {
+    "version": 1,
+    "mode": "dedicated_git_worktree",
+    "node_pointer": "/do/0/prepare-worktree",
+    "taskhub_id_field": "taskhub_id",
+    "worktree_path_field": "worktree_path",
+    "branch_ref_field": "branch_ref",
+    "base_ref": "refs/remotes/origin/main"
+  }
+}

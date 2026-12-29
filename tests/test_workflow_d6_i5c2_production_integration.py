@@ -2125,6 +2125,10 @@ async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_ga
     from codex_bridge.workflows import service as service_module
     from codex_bridge.workflows.d6_reservation import D6RootReservationCoordinator
 
+    # Exercise the generic capacity gate at a compact boundary. The W6-B
+    # regression separately checks the production five/six-root boundary.
+    monkeypatch.setattr(service_module, "_MAX_ACTIVE_WORKFLOWS", 2)
+
     state_root = tmp_path / "state"
     workspaces = [tmp_path / f"workspace-{index}" for index in range(1, 4)]
     for workspace in workspaces:

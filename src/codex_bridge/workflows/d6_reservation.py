@@ -65,6 +65,7 @@ from .strict_manifest import (
 from .strict_requests import (
     _REQUEST_ID,
     _RUN_ID,
+    StrictWorkflowRequestAdmissionRejected,
     StrictWorkflowRequestConflict,
     StrictWorkflowRequestError,
     StrictWorkflowRequestInput,
@@ -147,6 +148,8 @@ class D6RootReservationCoordinator:
         *,
         client_request_id: str,
         agent_config: D6AgentReservationConfigV1 | None = None,
+        admission_callback: Callable[[Any, StrictWorkflowRequestInput], Callable[[], None] | None]
+        | None = None,
     ) -> D6ReservedRootV1:
         """Prepare a saved D6 root, reserve format 3, then verify it read-only."""
         state_root: Path | None = None
@@ -304,8 +307,13 @@ class D6RootReservationCoordinator:
                 graph_sha256=manifest.graph_sha256,
             )
             try:
-                reservation = self._requests.reserve_strict(request)
+                reservation = self._requests.reserve_strict(
+                    request,
+                    admission_callback=admission_callback,
+                )
                 reserved = True
+            except StrictWorkflowRequestAdmissionRejected:
+                raise
             except StrictWorkflowRequestConflict:
                 return self._recover_conflicting_reservation(
                     client_request_id,
@@ -364,6 +372,10 @@ class D6RootReservationCoordinator:
                 run_directory=verified.run_directory,
                 replayed=reservation.replayed,
             )
+        except StrictWorkflowRequestAdmissionRejected:
+            if owns_run_directory and not reserved and run_directory is not None:
+                self._remove_owned_run_directory(run_directory, state_root)
+            raise
         except D6ReservationError:
             if owns_run_directory and not reserved and run_directory is not None:
                 self._remove_owned_run_directory(run_directory, state_root)

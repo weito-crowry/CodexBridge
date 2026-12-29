@@ -12,6 +12,7 @@ import json
 import re
 import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -120,6 +121,22 @@ class StrictWorkflowRequestError(RuntimeError):
 
 class StrictWorkflowRequestConflict(StrictWorkflowRequestError):
     """A safe conflict for a reused request or reserved identifier."""
+
+
+class StrictWorkflowRequestAdmissionRejected(RuntimeError):
+    """A root admission callback rejected a request inside the reservation lock."""
+
+    def __init__(self, reason_code: str, *, unavailable: bool = False) -> None:
+        self.reason_code = reason_code
+        self.unavailable = unavailable
+        super().__init__("strict workflow admission was rejected")
+
+
+def _run_admission_cleanup(cleanup: Callable[[], None]) -> None:
+    try:
+        cleanup()
+    except Exception:
+        return
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -490,12 +507,23 @@ class StrictWorkflowRequestStore:
             raise StrictWorkflowRequestError(_UNAVAILABLE) from None
 
     def reserve_strict(
-        self, request: StrictWorkflowRequestInput
+        self,
+        request: StrictWorkflowRequestInput,
+        *,
+        admission_callback: (
+            Callable[
+                [sqlite3.Connection, StrictWorkflowRequestInput],
+                Callable[[], None] | None,
+            ]
+            | None
+        ) = None,
     ) -> StrictWorkflowRequestReservation:
         """Atomically reserve request, saved source, and strict binding rows."""
         _validate_input(request)
         database = self._database_path(required=True)
         connection: sqlite3.Connection | None = None
+        cleanup_admission: Callable[[], None] | None = None
+        commit_attempted = False
         try:
             connection = _connect_write(database)
             connection.execute("BEGIN IMMEDIATE")
@@ -519,6 +547,9 @@ class StrictWorkflowRequestStore:
             ).fetchone()
             if collision is not None:
                 raise StrictWorkflowRequestConflict(_CONFLICT)
+
+            if admission_callback is not None:
+                cleanup_admission = admission_callback(connection, request)
 
             connection.execute(
                 "INSERT INTO workflow_requests ("
@@ -574,20 +605,39 @@ class StrictWorkflowRequestStore:
             result = _reservation_for_run(connection, request.run_id)
             if result is None:
                 raise StrictWorkflowRequestError(_UNAVAILABLE)
+            commit_attempted = True
             connection.execute("COMMIT")
             return result
+        except StrictWorkflowRequestAdmissionRejected:
+            if connection is not None and connection.in_transaction:
+                _rollback(connection)
+            if not commit_attempted and cleanup_admission is not None:
+                _run_admission_cleanup(cleanup_admission)
+            raise
         except StrictWorkflowRequestError:
             if connection is not None and connection.in_transaction:
                 _rollback(connection)
+            if not commit_attempted and cleanup_admission is not None:
+                _run_admission_cleanup(cleanup_admission)
             raise
         except sqlite3.Error:
             if connection is not None and connection.in_transaction:
                 _rollback(connection)
+            if not commit_attempted and cleanup_admission is not None:
+                _run_admission_cleanup(cleanup_admission)
             raise StrictWorkflowRequestError(_UNAVAILABLE) from None
         except Exception:
             if connection is not None and connection.in_transaction:
                 _rollback(connection)
+            if not commit_attempted and cleanup_admission is not None:
+                _run_admission_cleanup(cleanup_admission)
             raise StrictWorkflowRequestError(_UNAVAILABLE) from None
+        except BaseException:
+            if connection is not None and connection.in_transaction:
+                _rollback(connection)
+            if not commit_attempted and cleanup_admission is not None:
+                _run_admission_cleanup(cleanup_admission)
+            raise
         finally:
             if connection is not None:
                 connection.close()

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from contextlib import AbstractContextManager, closing
 from dataclasses import dataclass, field
 from enum import Enum
@@ -24,6 +25,7 @@ from .strict_manifest import (
     parse_strict_manifest_v2,
 )
 from .strict_requests import (
+    StrictWorkflowRequestAdmissionRejected,
     StrictWorkflowRequestInput,
     StrictWorkflowRequestReservation,
     StrictWorkflowRequestStore,
@@ -294,6 +296,13 @@ def _reserve_prepared_strict_run(
     *,
     client_request_id: str,
     allowed_roots: tuple[str, ...],
+    admission_callback: (
+        Callable[
+            [sqlite3.Connection, StrictWorkflowRequestInput],
+            Callable[[], None] | None,
+        ]
+        | None
+    ) = None,
 ) -> _VerifiedStrictReservation:
     """Reserve one verified prepared snapshot or read its existing replay.
 
@@ -319,7 +328,10 @@ def _reserve_prepared_strict_run(
                         prepared.manifest,
                     )
             request = _request_input_from_manifest(prepared.manifest, client_request_id)
-            reservation = store.reserve_strict(request)
+            reservation = store.reserve_strict(
+                request,
+                admission_callback=admission_callback,
+            )
         else:
             manifest_bytes = _read_manifest_bytes(state_root, run_id)
             manifest = parse_strict_manifest_v2(manifest_bytes)
@@ -344,6 +356,8 @@ def _reserve_prepared_strict_run(
         ):
             _fail()
         return _VerifiedStrictReservation(reservation, verification)
+    except StrictWorkflowRequestAdmissionRejected:
+        raise
     except Exception:
         raise StrictReaderGateError() from None
 
