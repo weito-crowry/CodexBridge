@@ -615,6 +615,54 @@ def test_d5_for_runs_through_interpreter_and_persists_scope_frame_lifecycle(
     assert adapter._store.inspect_ledger().frame_count == 4
 
 
+def test_derived_d5_for_stops_after_selected_loop_iteration(tmp_path: Path) -> None:
+    definition = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "codexbridge",
+            "name": "d5-derived-loop",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [
+            {
+                "loop": {
+                    "metadata": {"codexbridge-loop": _marker("for")},
+                    "for": {"in": "${ [10, 20, 30] }", "each": "item"},
+                    "do": [{"work": {"set": "${ $item }"}}],
+                }
+            }
+        ],
+    }
+    adapter, plan = _runtime(tmp_path / "variables", definition)
+    loop_spec = definition["do"][0]["loop"]
+    task_spec = loop_spec["do"][0]["work"]
+    overlay = {
+        ("/do/0/loop", "do", (), 1): loop_spec,
+        ("/do/0/loop/do/0/work", "do[0].loop.iteration[0].do", (0,), 2): task_spec,
+        ("/do/0/loop/do/0/work", "do[0].loop.iteration[1].do", (1,), 3): task_spec,
+    }
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    result = Interpreter(
+        definition,
+        strict_variable_runtime=adapter,
+        _structured_loop_plan=plan,
+        _partial_output=True,
+        _derived_execution_overlay=overlay,
+        _derived_execution_end=("/do/0/loop/do/0/work", "do[0].loop.iteration[1].do", (1,), 3),
+        execution_checkpoint_hook=lambda phase, payload: events.append((phase, payload)) or True,
+    ).run({})
+
+    assert result == [10, 20]
+    assert [
+        payload["iteration_vector"]
+        for phase, payload in events
+        if phase == "PRE" and payload["node_pointer"] == "/do/0/loop/do/0/work"
+    ] == [[0], [1]]
+    assert adapter._store.inspect_ledger().frame_count == 4
+
+
 def test_d5_interpreter_reads_and_mutates_iteration_owned_variable(
     tmp_path: Path,
 ) -> None:

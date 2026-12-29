@@ -521,8 +521,6 @@ class WorkflowService:
             request.source_input,
             request.workspace_root,
         )
-        if definition_has_d6_runtime_call(prepared.definition):
-            raise WorkflowContractUnavailable()
         derived_execution = copy.deepcopy(request.execution)
         derived_digest = sha256_json(derived_execution)
         request_digest = strict_request_digest_v2(
@@ -1624,7 +1622,10 @@ class WorkflowService:
         # This call is reached only after the new request row has been reserved.
         # Existing-run replay and worker restart paths never initialize PED here.
         task_list = prepared.definition.get("do")
-        if type(task_list) is list and not definition_has_d6_runtime_call(prepared.definition):
+        if type(task_list) is list and (
+            not definition_has_d6_runtime_call(prepared.definition)
+            or prepared.derived_execution is not None
+        ):
             from .strict_executor import _initialize_execution_checkpoint_store_for_new_strict_run
 
             _initialize_execution_checkpoint_store_for_new_strict_run(

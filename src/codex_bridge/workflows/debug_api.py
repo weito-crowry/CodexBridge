@@ -158,19 +158,43 @@ class WorkflowDebugService:
             or source._normalized_input is None
         ):
             raise ExecutionCheckpointBindingMismatch()
+        pinned_definition = source._definition
+        normalized_input = source._normalized_input
         binding = self._inspector.binding(target)
+        prefix_plan: Json | None = None
+        if plan.get("items"):
+            ordered_invocations = self._planner.invocations(target)
+            first_identity = parse_invocation(plan["items"][0]["identity"])
+            try:
+                first_index = ordered_invocations.index(first_identity)
+            except ValueError:
+                raise DerivedExecutionError() from None
+            if first_index > 0:
+                prefix_plan = self._planner.preview(
+                    target,
+                    profile_id=payload["profile_id"],
+                    profile_revision=payload["profile_revision"],
+                    mode="to",
+                    invocation=ordered_invocations[first_index - 1],
+                )
         execution = prepare_derived_execution(
             plan=plan,
             inspector=self._inspector,
             target=target,
             selected=selected,
             binding=binding,
-            definition=source._definition.definition,
+            definition=pinned_definition.definition,
+            prefix_plan=prefix_plan,
+            call_path_for=lambda identity: self._planner.invocation_call_path(
+                target,
+                identity,
+                pinned_definition,
+            ),
         )
         return PreparedDerivedExecution(
             client_request_id=client_request_id,
-            source_definition=source._definition,
-            source_input=source._normalized_input,
+            source_definition=pinned_definition,
+            source_input=normalized_input,
             workspace_root=manifest.workspace_root,
             execution=execution,
         )

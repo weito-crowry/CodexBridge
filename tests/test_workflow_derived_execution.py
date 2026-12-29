@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -8,12 +9,16 @@ from typing import Any
 
 import pytest
 
+from codex_bridge.workflows.contracts import compile_contract
 from codex_bridge.workflows.debug_api import WorkflowDebugService
 from codex_bridge.workflows.debug_profiles import DebugProfileStore
 from codex_bridge.workflows.derived_execution import (
     DerivedExecutionError,
+    _identity_key,
+    _verified_next_identity,
     prepare_derived_execution,
     project_derived_definition,
+    project_derived_execution_overlay,
 )
 from codex_bridge.workflows.execution_checkpoints import (
     CheckpointValue,
@@ -21,6 +26,7 @@ from codex_bridge.workflows.execution_checkpoints import (
     NodeInvocationIdentity,
     VersionedControlPayload,
 )
+from codex_bridge.workflows.interpreter import Interpreter
 from codex_bridge.workflows.manager import WorkflowWorkerStatus
 from codex_bridge.workflows.service import WorkflowService
 from codex_bridge.workflows.strict_executor import (
@@ -113,6 +119,59 @@ def _add_checkpoints(run: Any) -> list[NodeInvocationIdentity]:
     return identities
 
 
+def test_prefix_next_position_ignores_a_different_call_path(tmp_path: Path) -> None:
+    run = _strict_run(tmp_path)
+    base = _identity(run, 0)
+    current = replace(
+        base,
+        execution_id="child-execution",
+        node_pointer="/do/0/start",
+        invocation_id="start",
+        scope="child[0]",
+        iteration_vector=(0,),
+        ordinal=1,
+    )
+    wrong_path = replace(
+        current,
+        node_pointer="/do/2/work",
+        invocation_id="wrong-path",
+        ordinal=2,
+    )
+    matching_path = replace(
+        current,
+        node_pointer="/do/1/work",
+        invocation_id="matching-path",
+        ordinal=3,
+    )
+    next_position = {
+        "scope_node_pointer": "/do/1",
+        "task_index": 0,
+        "node_pointer": matching_path.node_pointer,
+        "scope_terminal": False,
+    }
+    control = {
+        "scope": current.scope,
+        "node_pointer": current.node_pointer,
+        "task_ordinal": current.ordinal,
+        "next_position": next_position,
+    }
+    post = SimpleNamespace(
+        next_position=SimpleNamespace(present=True, value=next_position),
+        control=SimpleNamespace(present=True, state=control),
+    )
+    inspector = SimpleNamespace(inspect_records=lambda _target, _identity: (None, None, post))
+    call_a = [{"node_pointer": "/do/0/child", "iteration_vector": [0]}]
+    call_b = [{"node_pointer": "/do/0/child", "iteration_vector": [1]}]
+
+    assert _verified_next_identity(
+        inspector,
+        SimpleNamespace(),
+        [current, wrong_path, matching_path],
+        0,
+        {current: call_a, wrong_path: call_b, matching_path: call_a},
+    )
+
+
 def _profile(run: Any, identity: NodeInvocationIdentity, *, value: Any = None) -> None:
     DebugProfileStore(run.state_root, (str(run.workspace),)).save(
         identity.definition_id,
@@ -160,7 +219,10 @@ class _Inspector:
     def inspect_records(
         self, _target: Any, identity: NodeInvocationIdentity
     ) -> tuple[Any, Any, Any]:
-        pre, post = self.records[identity.node_pointer]
+        records = self.records.get(identity)
+        if records is None:
+            records = self.records[identity.node_pointer]
+        pre, post = records
         return None, pre, post
 
 
@@ -299,6 +361,478 @@ def test_derived_projection_fixes_each_mode_and_preserves_json_null(
     else:
         assert projected["do"][1]["task1"]["input"] == {"from": '${{"upstream":0}}'}
     assert ("/do/0/task0" in replays) is (indices[0] > 0)
+
+
+def test_derived_overlay_separates_repeated_loop_invocations_by_scope_and_iteration(
+    tmp_path: Path,
+) -> None:
+    run = _strict_run(tmp_path)
+    base = _identity(run, 0)
+    pointer = "/do/0/loop/do/0/work"
+    identities = [
+        replace(
+            base,
+            node_pointer=pointer,
+            iteration_vector=(index,),
+            invocation_id=f"loop-{index}",
+            ordinal=index + 2,
+            scope=f"do[0].loop.iteration[{index}].do",
+        )
+        for index in range(2)
+    ]
+    store = ExecutionCheckpointStore.initialize_new_database(run.run_directory, _ped_binding(run))
+    terminal = {
+        "scope_node_pointer": "/do/0/loop/do",
+        "task_index": None,
+        "node_pointer": None,
+        "scope_terminal": True,
+    }
+    for index, identity in enumerate(identities):
+        value = {"iteration": index}
+        store.append_pre(
+            identity,
+            effective_input=value,
+            variables={"scope": {}, "context": None, "input": value, "phases": {}},
+            control=VersionedControlPayload(
+                1,
+                {
+                    "state": "before_action",
+                    "scope": identity.scope,
+                    "scope_node_pointer": "/do/0/loop/do",
+                    "task_index": 0,
+                    "node_pointer": identity.node_pointer,
+                    "task_ordinal": identity.ordinal,
+                },
+            ),
+            input_origin="EXECUTED",
+        )
+        store.append_post(
+            identity,
+            effective_output={"saved_iteration": index},
+            variables={
+                "scope": {},
+                "context": None,
+                "input": value,
+                "output": {"saved_iteration": index},
+                "phases": {},
+            },
+            control=VersionedControlPayload(1, _control(identity, terminal)),
+            next_position=terminal,
+            output_origin="EXECUTED",
+        )
+    records = {
+        identity: (
+            store.get_checkpoint(identity, "PRE"),
+            store.get_checkpoint(identity, "POST"),
+        )
+        for identity in identities
+    }
+    selected = identities[-1]
+    target = SimpleNamespace(
+        run_id=run.manifest["run_id"],
+        workflow_id=run.manifest["workflow_id"],
+        execution_id=run.manifest["run_id"],
+    )
+    binding = SimpleNamespace(
+        definition_id=selected.definition_id,
+        definition_revision=selected.definition_revision,
+        contract_sha256=run.manifest["contract_sha256"],
+        binding_digest=run.manifest["binding_digest"],
+        normalized_input_sha256=run.manifest["normalized_input_sha256"],
+    )
+    items = [
+        {
+            "identity": {**asdict(identity), "iteration_vector": list(identity.iteration_vector)},
+            "sequence": index + 1,
+            "call_path": [],
+            "input": {
+                "source": "explicit",
+                "present": True,
+                "value": {"iteration": index},
+                "status": "planned",
+            },
+            "action": "execute",
+            "task_kind": "set",
+        }
+        for index, identity in enumerate(identities)
+    ]
+    plan = {
+        "mode": "to",
+        "profile": {
+            "profile_id": "derived-loop",
+            "revision": 1,
+            "digest": "a" * 64,
+            "definition_id": selected.definition_id,
+            "definition_revision": selected.definition_revision,
+        },
+        "target": {
+            "run_id": target.run_id,
+            "workflow_id": target.workflow_id,
+            "execution_id": target.execution_id,
+            "selected": {
+                **asdict(selected),
+                "iteration_vector": list(selected.iteration_vector),
+            },
+        },
+        "dynamic": False,
+        "truncated": False,
+        "unresolved": [],
+        "items": items,
+    }
+    execution = prepare_derived_execution(
+        plan=plan,
+        inspector=_Inspector(
+            identities,
+            records,
+        ),
+        target=target,
+        selected=selected,
+        binding=binding,
+    )
+    source_records = {_identity_key(identity): records[identity] for identity in identities}
+    task_map = {pointer: ("work", "set", {"set": "${ . }"})}
+    overlay, end = project_derived_execution_overlay(execution, task_map, source_records)
+
+    assert len(overlay) == 2
+    assert len(set(overlay)) == 2
+    assert overlay[(pointer, identities[0].scope, (0,), identities[0].ordinal)]["input"] == {
+        "from": '${{"iteration":0}}'
+    }
+    assert overlay[(pointer, identities[1].scope, (1,), identities[1].ordinal)]["input"] == {
+        "from": '${{"iteration":1}}'
+    }
+    assert end == (pointer, identities[1].scope, (1,), identities[1].ordinal)
+
+
+def test_completed_child_call_is_projected_to_saved_output_without_dispatch(
+    tmp_path: Path,
+) -> None:
+    run = _strict_run(tmp_path)
+    identities = _add_checkpoints(run)
+    identity = identities[0]
+    store = ExecutionCheckpointStore.open_read_only(run.run_directory, _ped_binding(run))
+    records_by_identity = {
+        item: (store.get_checkpoint(item, "PRE"), store.get_checkpoint(item, "POST"))
+        for item in identities
+    }
+    pre, post = records_by_identity[identity]
+    assert post is not None
+    target = SimpleNamespace(
+        run_id=run.manifest["run_id"],
+        workflow_id=run.manifest["workflow_id"],
+        execution_id=run.manifest["run_id"],
+    )
+    binding = SimpleNamespace(
+        definition_id=identity.definition_id,
+        definition_revision=identity.definition_revision,
+        contract_sha256=run.manifest["contract_sha256"],
+        binding_digest=run.manifest["binding_digest"],
+        normalized_input_sha256=run.manifest["normalized_input_sha256"],
+    )
+    state_evidence = {
+        "sufficient": True,
+        "checkpoint_sha256": post.checkpoint_sha256,
+        "evidence_count": 1,
+        "checks": {
+            "output": {"status": "verified"},
+            "origin": {"status": "verified"},
+            "variables": {"status": "verified"},
+            "control": {"status": "verified"},
+            "side_effect": {"status": "verified"},
+        },
+    }
+    item = {
+        "identity": {**asdict(identity), "iteration_vector": []},
+        "sequence": 1,
+        "input": {
+            "source": "inherited",
+            "present": True,
+            "value": None,
+            "status": "planned",
+        },
+        "action": "reuse",
+        "task_kind": "codexbridge-workflow",
+        "output": {
+            "source": "checkpoint",
+            "present": True,
+            "value": post.effective_output.value,
+        },
+        "state_evidence": state_evidence,
+    }
+    plan = {
+        "mode": "single",
+        "profile": {
+            "profile_id": "derived-child",
+            "revision": 1,
+            "digest": "a" * 64,
+            "definition_id": identity.definition_id,
+            "definition_revision": identity.definition_revision,
+        },
+        "target": {
+            "run_id": target.run_id,
+            "workflow_id": target.workflow_id,
+            "execution_id": target.execution_id,
+            "selected": {**asdict(identity), "iteration_vector": []},
+        },
+        "dynamic": False,
+        "truncated": False,
+        "unresolved": [],
+        "items": [item],
+    }
+    execution = prepare_derived_execution(
+        plan=plan,
+        inspector=_Inspector(
+            identities,
+            {candidate.node_pointer: records_by_identity[candidate] for candidate in identities},
+        ),
+        target=target,
+        selected=identity,
+        binding=binding,
+    )
+    overlay, _end = project_derived_execution_overlay(
+        execution,
+        {
+            identity.node_pointer: (
+                "child",
+                "call",
+                {
+                    "call": "codexbridge-workflow",
+                    "with": {"definition_id": "child", "revision": 1, "input": {}},
+                },
+            )
+        },
+        {_identity_key(identity): records_by_identity[identity]},
+    )
+
+    task = overlay[(identity.node_pointer, identity.scope, (), identity.ordinal)]
+    assert task == {"set": '${{"result":0}}', "input": {"from": "${null}"}}
+
+    execute_item = {**item, "action": "execute"}
+    execute_item.pop("output")
+    execute_item.pop("state_evidence")
+    with pytest.raises(DerivedExecutionError):
+        prepare_derived_execution(
+            plan={**plan, "items": [execute_item]},
+            inspector=_Inspector(
+                identities,
+                {
+                    candidate.node_pointer: records_by_identity[candidate]
+                    for candidate in identities
+                },
+            ),
+            target=target,
+            selected=identity,
+            binding=binding,
+        )
+
+
+def test_loop_overlay_stops_at_selected_iteration_and_reuses_child_output() -> None:
+    definition = {
+        "document": {
+            "dsl": "1.0.3",
+            "namespace": "test",
+            "name": "derived-loop-child",
+            "version": "1.0.0",
+        },
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [
+            {
+                "loop": {
+                    "for": {"in": "${ [1, 2] }", "each": "item"},
+                    "do": [
+                        {
+                            "child": {
+                                "call": "codexbridge-workflow",
+                                "with": {
+                                    "definition_id": "3e2e3044-9405-4d0e-ac29-89abfd013a6b",
+                                    "revision": 1,
+                                    "input": {},
+                                },
+                            }
+                        }
+                    ],
+                }
+            }
+        ],
+    }
+    contract = compile_contract(_contract())
+    pointer = "/do/0/loop/do/0/child"
+    first_key = (pointer, "do[0].loop.iteration[0].do", (0,), 2)
+    second_key = (pointer, "do[0].loop.iteration[1].do", (1,), 3)
+    loop_spec = definition["do"][0]["loop"]
+    child_task = {"set": {"saved": True}}
+    events: list[tuple[str, dict[str, Any]]] = []
+    overlay = {
+        ("/do/0/loop", "do", (), 1): loop_spec,
+        first_key: child_task,
+        second_key: {"set": {"later": True}},
+    }
+
+    result = Interpreter(
+        definition,
+        _strict_contract_override=contract,
+        _partial_output=True,
+        execution_checkpoint_hook=lambda _phase, _payload: True,
+        _execution_plan_hook=lambda phase, payload: events.append((phase, dict(payload))),
+        _derived_execution_overlay=overlay,
+        _derived_execution_end=first_key,
+    ).run({})
+
+    assert result == [{"saved": True}]
+    assert [
+        (phase, payload["node_pointer"], payload["iteration_vector"]) for phase, payload in events
+    ] == [
+        ("PRE", "/do/0/loop", []),
+        ("PRE", pointer, [0]),
+        ("POST", pointer, [0]),
+        ("POST", "/do/0/loop", []),
+    ]
+
+
+def test_full_derived_run_replays_only_selected_loop_iteration_and_keeps_source_unchanged(
+    tmp_path: Path,
+) -> None:
+    tasks = [
+        {
+            "loop": {
+                "for": {"in": "${ [10, 20] }", "each": "item"},
+                "do": [{"work": {"set": "${ $item }"}}],
+            }
+        },
+        {"tail": {"set": '${ "finished" }', "then": "exit"}},
+    ]
+    source_adapter, source_dir = _reserved_adapter(tmp_path / "loop-source", tasks=tasks)
+    _initialize_ped(source_adapter, source_dir)
+    manifest = source_adapter._verified_manifest
+    assert manifest is not None
+    store = ExecutionCheckpointStore.open_existing(
+        source_dir,
+        _execution_checkpoint_binding(manifest),
+    )
+    identities: dict[tuple[str, str, tuple[int, ...], int], NodeInvocationIdentity] = {}
+
+    def record(phase: str, payload: dict[str, Any]) -> bool:
+        key = (
+            payload["node_pointer"],
+            payload["scope"],
+            tuple(payload["iteration_vector"]),
+            payload["ordinal"],
+        )
+        identity = identities.get(key)
+        if phase == "PRE":
+            identity = NodeInvocationIdentity(
+                execution_id=manifest.run_id,
+                definition_id=manifest.definition_id,
+                definition_revision=manifest.definition_revision,
+                node_pointer=payload["node_pointer"],
+                iteration_vector=tuple(payload["iteration_vector"]),
+                invocation_id=f"source-{payload['ordinal']:04d}",
+                ordinal=payload["ordinal"],
+                scope=payload["scope"],
+            )
+            identities[key] = identity
+            store.append_pre(
+                identity,
+                effective_input=payload["effective_input"],
+                variables=payload["variables"],
+                control=VersionedControlPayload(payload["control_version"], payload["control"]),
+                input_origin="EXECUTED",
+            )
+        else:
+            assert identity is not None
+            store.append_post(
+                identity,
+                effective_output=payload["effective_output"],
+                variables=payload["variables"],
+                control=VersionedControlPayload(payload["control_version"], payload["control"]),
+                next_position=payload["next_position"],
+                output_origin="EXECUTED",
+            )
+        return True
+
+    Interpreter(
+        source_adapter.pinned_definition,
+        _strict_contract_override=source_adapter.compiled_contract,
+        execution_checkpoint_hook=record,
+    ).run(source_adapter.normalized_input())
+    _write_dbos(
+        SimpleNamespace(
+            run_directory=source_dir,
+            manifest={"workflow_id": manifest.workflow_id},
+        ),
+        status="SUCCESS",
+    )
+    StrictWorkflowRequestStore(source_dir.parent).update_state(manifest.run_id, "succeeded")
+    source_before = {path.name: _logical_snapshot(path) for path in source_dir.glob("*.sqlite")}
+    selected = next(
+        identity
+        for identity in identities.values()
+        if identity.node_pointer == "/do/0/loop/do/0/work" and identity.iteration_vector == (0,)
+    )
+    source_store = ExecutionCheckpointStore.open_read_only(
+        source_dir,
+        _execution_checkpoint_binding(manifest),
+    )
+    selected_pre = source_store.get_checkpoint(selected, "PRE")
+    assert selected_pre.effective_input is not None
+    workspace = source_dir.parent.parent / "workspace"
+    profile = DebugProfileStore(source_dir.parent, (str(workspace.resolve()),))
+    profile.save(
+        manifest.definition_id,
+        manifest.definition_revision,
+        "derived-loop-profile",
+        0,
+        "derived-loop-profile-pin",
+        {
+            "action": "pin",
+            "address": {
+                "calls": [],
+                "node_pointer": selected.node_pointer,
+                "iteration_vector": list(selected.iteration_vector),
+                "scope": selected.scope,
+                "ordinal": selected.ordinal,
+                "kind": "PRE",
+            },
+            "value": selected_pre.effective_input.value,
+        },
+    )
+    service = WorkflowService(
+        _StrictWorkerManager(source_dir.parent, workspace),
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+    )
+    payload = {
+        "workflow_id": manifest.workflow_id,
+        "run_id": manifest.run_id,
+        "client_request_id": "derived-loop-request-01",
+        "profile_id": "derived-loop-profile",
+        "profile_revision": 1,
+        "mode": "single",
+        "invocation": {**asdict(selected), "iteration_vector": list(selected.iteration_vector)},
+    }
+    prepared = WorkflowDebugService(source_dir.parent, (str(workspace.resolve()),)).prepare_derived(
+        payload
+    )
+    assert prepared.execution["replay_prefix"]
+    started = asyncio.run(service.workflow_debug("start", payload))
+    assert "run_id" in started, started
+    derived_adapter = _verified_adapter(
+        str(source_dir.parent),
+        started["run_id"],
+        [str(workspace.resolve())],
+    )
+    result = _execute_verified_run(
+        derived_adapter,
+        state_root=str(source_dir.parent),
+        run_id=started["run_id"],
+        allowed_roots=[str(workspace.resolve())],
+    )
+
+    assert result["status"] == "succeeded", result
+    assert result["result"]["output"] == [10]
+    assert {
+        path.name: _logical_snapshot(path) for path in source_dir.glob("*.sqlite")
+    } == source_before
 
 
 def test_output_pin_skip_requires_verified_r3a_state_evidence(tmp_path: Path) -> None:
