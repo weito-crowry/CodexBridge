@@ -4778,6 +4778,7 @@ def _inspect_run(
     allowed_roots: tuple[str, ...] = (),
     worker_status: WorkflowWorkerStatus | None = None,
     include_execution_evidence: bool = False,
+    release_terminal_claims: bool = True,
 ) -> _RunInspection:
     base_updated = row.updated_at
     strict_candidate = False
@@ -4806,7 +4807,7 @@ def _inspect_run(
             )
             inspection = _mark_terminal_evidence_verified(inspection)
             terminal_identity = _verified_terminal_evidence_identity(row, inspection)
-            if terminal_identity is not None:
+            if terminal_identity is not None and release_terminal_claims:
                 from .git_worktree import release_worktree_claims_after_terminal
 
                 release_worktree_claims_after_terminal(state_root, terminal_identity)

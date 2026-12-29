@@ -292,6 +292,16 @@ MCP live parity, and loaded source SHA confirmation remain outstanding.
 `allowed_roots` is required at Bridge startup and every supplied or persisted working directory is
 validated as an absolute, existing, canonicalized directory inside one of those roots.
 
+The W7 worktree cleanup CLI checks saved Workflow run evidence, the native Git worktree registration,
+the implementation commit and its merge into the selected integration ref. It defaults to a JSON
+dry-run; cleanup requires an explicit `--apply` and task id. It keeps local branches and reports
+worktrees whose run evidence or untracked files cannot be verified:
+
+```powershell
+codex-bridge-worktree-cleanup --repo-root D:\CodexBridge --task-id 925 --task-id 926 --task-id 937 --task-id 938
+codex-bridge-worktree-cleanup --repo-root D:\CodexBridge --task-id 937 --apply
+```
+
 An explicit target configuration must contain exactly one local target. Without target tables,
 CodexBridge creates the legacy implicit target `local` named `Local PC`.
 
