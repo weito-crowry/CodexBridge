@@ -49,6 +49,21 @@ def _fixture() -> tuple[dict[str, Any], dict[str, Any]]:
     return definition, contract
 
 
+def _rev7_fixture() -> tuple[dict[str, Any], dict[str, Any]]:
+    fixture_root = Path(__file__).parent / "fixtures"
+    definition = yaml.safe_load(
+        (fixture_root / "workflow_w6_b_codexbridge_development_rev7.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    contract = json.loads(
+        (fixture_root / "workflow_w6_b_codexbridge_development_rev7.contract.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    return definition, contract
+
+
 def _task_input(tmp_path: Path, taskhub_id: int, *, path: Path | None = None) -> dict[str, Any]:
     worktree_parent = tmp_path / ".codexbridge-staging" / "worktrees"
     worktree_parent.mkdir(parents=True, exist_ok=True)
@@ -58,6 +73,30 @@ def _task_input(tmp_path: Path, taskhub_id: int, *, path: Path | None = None) ->
         "worktree_path": os.fspath(selected_path),
         "branch_ref": f"refs/heads/codex/task-{taskhub_id}",
     }
+
+
+def _rev7_input(workspace: Path, taskhub_id: int, branch_name: str) -> dict[str, Any]:
+    (workspace / ".codexbridge-staging" / "worktrees").mkdir(parents=True, exist_ok=True)
+    return {
+        "taskhub_id": taskhub_id,
+        "github_issue_id": 405,
+        "working_directory": os.fspath(workspace),
+        "base_branch": "main",
+        "git_branch": branch_name,
+    }
+
+
+def _named_task(definition: dict[str, Any], name: str) -> dict[str, Any]:
+    pending = [definition["do"]]
+    while pending:
+        tasks = pending.pop()
+        for task in tasks:
+            if name in task:
+                return task[name]
+            task_spec = next(iter(task.values()))
+            if type(task_spec.get("do")) is list:
+                pending.append(task_spec["do"])
+    raise AssertionError(f"task not found: {name}")
 
 
 def _git_repository(path: Path) -> Path:
@@ -90,7 +129,12 @@ def _git_repository(path: Path) -> Path:
     return path.resolve()
 
 
-def _saved_d6_service(tmp_path: Path) -> tuple[WorkflowService, Any, Any, Path]:
+def _saved_d6_service(
+    tmp_path: Path,
+    *,
+    fixture: tuple[dict[str, Any], dict[str, Any]] | None = None,
+    enable_strict_agent: bool = False,
+) -> tuple[WorkflowService, Any, Any, Path]:
     state_root = tmp_path / "state"
     state_root.mkdir()
     workspace = _git_repository(tmp_path / "repository")
@@ -98,7 +142,7 @@ def _saved_d6_service(tmp_path: Path) -> tuple[WorkflowService, Any, Any, Path]:
     definitions = StrictWorkflowDefinitionStore(state_root)
     definitions.initialize_new_database()
     repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
-    definition, contract = _fixture()
+    definition, contract = _fixture() if fixture is None else fixture
     root = repository.create_d6(
         mutation_request_id="w6b-dedicated-definition-01",
         source_yaml=yaml.safe_dump(definition, sort_keys=False),
@@ -111,12 +155,14 @@ def _saved_d6_service(tmp_path: Path) -> tuple[WorkflowService, Any, Any, Path]:
         state_root=state_root,
         allowed_roots=(os.fspath(tmp_path),),
         enable_isolated_strict_runtime=True,
+        enable_strict_agent=enable_strict_agent,
         enable_strict_child_workflows=True,
     )
     service = WorkflowService(
         manager,
         codex_bridge_port=18001,
         enable_isolated_strict_runtime=True,
+        enable_strict_agent=enable_strict_agent,
         enable_strict_child_workflows=True,
     )
     return service, manager, root, workspace
@@ -219,6 +265,160 @@ def test_worktree_contract_pins_task_node_and_rejects_shared_root_writes(
     invalid_contract["worktree_admission"]["branch_ref_field"] = "undefined_branch"
     with pytest.raises(ContractInvalid):
         compile_contract(invalid_contract)
+
+
+def test_rev7_profile_admits_variable_fetch_and_collect_loop_fixture(tmp_path: Path) -> None:
+    definition, contract = _rev7_fixture()
+    compiled = compile_contract(contract)
+    assert compiled.worktree_admission == contract["worktree_admission"]
+    missing_original_input = json.loads(json.dumps(contract))
+    missing_original_input["input_schema"]["required"].remove("github_issue_id")
+    with pytest.raises(ContractInvalid):
+        compile_contract(missing_original_input)
+    repository = _git_repository(tmp_path / "repository")
+    normalized_input = _rev7_input(repository, 965, "codex/w6-b-review-fix")
+
+    admission = prepare_worktree_admission(
+        contract["worktree_admission"],
+        definition,
+        normalized_input,
+        os.fspath(repository),
+        (os.fspath(tmp_path),),
+    )
+
+    assert admission.repository_root == os.fspath(repository)
+    assert admission.worktree_path == os.fspath(
+        repository / ".codexbridge-staging" / "worktrees" / "task-965"
+    )
+    assert admission.branch_ref == "refs/heads/codex/w6-b-review-fix"
+    assert admission.base_ref == "refs/remotes/origin/main"
+    dash_branch = prepare_worktree_admission(
+        contract["worktree_admission"],
+        definition,
+        _rev7_input(repository, 966, "-w6-arbitrary-branch"),
+        os.fspath(repository),
+        (os.fspath(tmp_path),),
+    )
+    assert dash_branch.branch_ref == "refs/heads/-w6-arbitrary-branch"
+    loop = _named_task(definition, "implementation_loop")
+    loop_task_names = {next(iter(task)) for task in loop["do"]}
+    assert {
+        "route_session",
+        "implement",
+        "repair",
+        "store_work",
+        "judge",
+        "normalize_review",
+        "store_review",
+    } <= loop_task_names
+
+
+@pytest.mark.asyncio
+async def test_rev7_profile_allows_distinct_tasks_but_rejects_branch_and_shared_root_conflicts(
+    tmp_path: Path,
+) -> None:
+    service, manager, root, workspace = _saved_d6_service(
+        tmp_path,
+        fixture=_rev7_fixture(),
+        enable_strict_agent=True,
+    )
+    first_input = _rev7_input(workspace, 965, "codex/w6-b-review-fix")
+    second_input = _rev7_input(workspace, 966, "codex/w6-b-review-fix-two")
+    try:
+        first = service._reserve_d6_root(
+            definition_id=root.definition_id,
+            revision=1,
+            client_request_id="w6b-rev7-task-965",
+            input_data=first_input,
+            workspace_root=os.fspath(workspace),
+        )
+        second = service._reserve_d6_root(
+            definition_id=root.definition_id,
+            revision=1,
+            client_request_id="w6b-rev7-task-966",
+            input_data=second_input,
+            workspace_root=os.fspath(workspace),
+        )
+        claims = WorktreeClaimStore(manager.state_root)
+        first_claim = claims.find_run(first.reservation.run_id)
+        second_claim = claims.find_run(second.reservation.run_id)
+        assert first_claim is not None
+        assert first_claim.branch_ref == "refs/heads/codex/w6-b-review-fix"
+        assert second_claim is not None
+        assert second_claim.branch_ref == "refs/heads/codex/w6-b-review-fix-two"
+
+        with pytest.raises(WorkflowConcurrencyConflict) as same_branch:
+            service._reserve_d6_root(
+                definition_id=root.definition_id,
+                revision=1,
+                client_request_id="w6b-rev7-task-967-same-branch",
+                input_data=_rev7_input(workspace, 967, "codex/w6-b-review-fix"),
+                workspace_root=os.fspath(workspace),
+            )
+        assert same_branch.value.reason_code == "workspace_conflict"
+
+        with pytest.raises(WorkflowConcurrencyConflict) as shared_root:
+            _assert_strict_admission_capacity(
+                manager.state_root,
+                os.fspath(workspace),
+                manager.allowed_roots,
+            )
+        assert shared_root.value.reason_code == "workspace_conflict"
+    finally:
+        await manager.shutdown()
+
+
+def test_rev7_profile_rejects_workspace_invariant_and_cwd_mismatches(tmp_path: Path) -> None:
+    definition, contract = _rev7_fixture()
+    repository = _git_repository(tmp_path / "repository")
+    normalized_input = _rev7_input(repository, 965, "codex/w6-b-review-fix")
+    cases: list[dict[str, Any]] = []
+
+    changed_workspace = json.loads(json.dumps(definition))
+    _named_task(changed_workspace, "plan_workspace")["with"]["value"] = "${ . }"
+    cases.append(changed_workspace)
+
+    changed_fetch_cwd = json.loads(json.dumps(definition))
+    _named_task(changed_fetch_cwd, "fetch_base")["with"]["cwd"] = (
+        "${ $cbvars.workflow.workspace.path }"
+    )
+    cases.append(changed_fetch_cwd)
+
+    changed_fetch_argv = json.loads(json.dumps(definition))
+    _named_task(changed_fetch_argv, "fetch_base")["with"]["argv"] = ["git", "status"]
+    cases.append(changed_fetch_argv)
+
+    changed_command_cwd = json.loads(json.dumps(definition))
+    _named_task(changed_command_cwd, "verify_worktree")["with"]["cwd"] = (
+        "${ $cbvars.workflow.args.working_directory }"
+    )
+    cases.append(changed_command_cwd)
+
+    changed_agent_cwd = json.loads(json.dumps(definition))
+    _named_task(changed_agent_cwd, "collect")["with"]["options"]["cwd"] = (
+        "${ $cbvars.workflow.args.working_directory }"
+    )
+    cases.append(changed_agent_cwd)
+
+    bypass_prepare = json.loads(json.dumps(definition))
+    _named_task(bypass_prepare, "route_branch")["switch"][0]["fetch"]["then"] = "collect"
+    cases.append(bypass_prepare)
+
+    changed_continue_thread = json.loads(json.dumps(definition))
+    _named_task(changed_continue_thread, "repair")["with"]["session"]["thread_id"] = (
+        "${ $cbvars.workflow.args.thread_id }"
+    )
+    cases.append(changed_continue_thread)
+
+    for candidate in cases:
+        with pytest.raises(WorktreeAdmissionError):
+            prepare_worktree_admission(
+                contract["worktree_admission"],
+                candidate,
+                normalized_input,
+                os.fspath(repository),
+                (os.fspath(tmp_path),),
+            )
 
 
 def test_pre_admission_claim_is_reused_by_native_prepare_and_parent_overlap_is_rejected(

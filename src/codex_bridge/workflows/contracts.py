@@ -578,6 +578,21 @@ def _validate_worktree_admission_contract(
     value: object,
     input_schema: dict[str, Any],
 ) -> None:
+    if type(value) is not dict or type(value.get("version")) is not int:
+        _raise(ContractInvalid)
+    if value["version"] == 1:
+        _validate_worktree_admission_v1(value, input_schema)
+        return
+    if value["version"] == 2:
+        _validate_worktree_admission_v2(value, input_schema)
+        return
+    _raise(ContractInvalid)
+
+
+def _validate_worktree_admission_v1(
+    value: dict[str, Any],
+    input_schema: dict[str, Any],
+) -> None:
     required_keys = {
         "version",
         "mode",
@@ -625,6 +640,84 @@ def _validate_worktree_admission_contract(
         or properties[worktree_path_field].get("type") != "string"
         or type(properties.get(branch_ref_field)) is not dict
         or properties[branch_ref_field].get("type") != "string"
+    ):
+        _raise(ContractInvalid)
+
+
+def _validate_worktree_admission_v2(
+    value: dict[str, Any],
+    input_schema: dict[str, Any],
+) -> None:
+    required_keys = {
+        "version",
+        "mode",
+        "profile",
+        "node_pointer",
+        "fetch_node_pointer",
+        "loop_node_pointer",
+        "taskhub_id_field",
+        "working_directory_field",
+        "branch_name_field",
+        "base_branch_field",
+    }
+    if (
+        set(value) != required_keys
+        or value.get("version") != 2
+        or value.get("mode") != "dedicated_git_worktree"
+        or value.get("profile") != "codexbridge_development_v1"
+        or type(value.get("node_pointer")) is not str
+        or _WORKTREE_NODE_POINTER.fullmatch(value["node_pointer"]) is None
+        or type(value.get("fetch_node_pointer")) is not str
+        or _WORKTREE_NODE_POINTER.fullmatch(value["fetch_node_pointer"]) is None
+        or type(value.get("loop_node_pointer")) is not str
+        or _WORKTREE_NODE_POINTER.fullmatch(value["loop_node_pointer"]) is None
+    ):
+        _raise(ContractInvalid)
+    fields = tuple(
+        value[key]
+        for key in (
+            "taskhub_id_field",
+            "working_directory_field",
+            "branch_name_field",
+            "base_branch_field",
+        )
+    )
+    if any(
+        type(name) is not str or _CONTRACT_IDENTIFIER.fullmatch(name) is None for name in fields
+    ) or len(set(fields)) != len(fields):
+        _raise(ContractInvalid)
+    properties = input_schema.get("properties")
+    required = input_schema.get("required")
+    if (
+        type(properties) is not dict
+        or type(required) is not list
+        or any(type(name) is not str for name in required)
+        or not set(fields) <= set(required)
+    ):
+        _raise(ContractInvalid)
+    expected_types = ("integer", "string", "string", "string")
+    if any(
+        type(properties.get(name)) is not dict or properties[name].get("type") != expected_type
+        for name, expected_type in zip(fields, expected_types, strict=True)
+    ):
+        _raise(ContractInvalid)
+    original_fields = {
+        "taskhub_id",
+        "github_issue_id",
+        "working_directory",
+        "git_branch",
+        "base_branch",
+    }
+    issue_schema = properties.get("github_issue_id")
+    if (
+        fields != ("taskhub_id", "working_directory", "git_branch", "base_branch")
+        or set(properties) != original_fields
+        or set(required) != original_fields
+        or len(required) != len(original_fields)
+        or input_schema.get("additionalProperties") is not False
+        or type(issue_schema) is not dict
+        or issue_schema.get("type") != "integer"
+        or issue_schema.get("minimum") != 1
     ):
         _raise(ContractInvalid)
 

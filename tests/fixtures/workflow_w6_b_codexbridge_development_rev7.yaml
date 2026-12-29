@@ -1,0 +1,180 @@
+document:
+  dsl: 1.0.3
+  namespace: codexbridge
+  name: codexbridge-development
+  version: 1.0.0
+  title: CodexBridge-Development W6-B revision 7 fixture
+evaluate:
+  language: jq
+  mode: strict
+do:
+  - store_args:
+      call: codexbridge-variable
+      with: {operation: initialize, declaration_id: args, scope: workflow, value: '${ . }'}
+      output: {as: '${ $input }'}
+  - initialize_prep:
+      call: codexbridge-variable
+      with: {operation: initialize, declaration_id: prep, scope: workflow, value: {}}
+      output: {as: '${ $input }'}
+  - initialize_work:
+      call: codexbridge-variable
+      with: {operation: initialize, declaration_id: work, scope: workflow, value: {}}
+      output: {as: '${ $input }'}
+  - initialize_review:
+      call: codexbridge-variable
+      with: {operation: initialize, declaration_id: review, scope: workflow, value: {}}
+      output: {as: '${ $input }'}
+  - initialize_workspace:
+      call: codexbridge-variable
+      with: {operation: initialize, declaration_id: workspace, scope: workflow, value: {}}
+      output: {as: '${ $input }'}
+  - plan_workspace:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: workspace
+        scope: workflow
+        value: '${ {path:($cbvars.workflow.args.working_directory + "/.codexbridge-staging/worktrees/task-" + ($cbvars.workflow.args.taskhub_id|tostring))} }'
+      output: {as: '${ $input }'}
+  - route_branch:
+      switch:
+        - fetch: {when: '${ .ok == true }', then: fetch_base}
+        - blocked: {then: result}
+  - fetch_base:
+      call: codexbridge-command
+      with:
+        operation: execute
+        argv: [git, fetch, --no-prune, origin]
+        cwd: '${ $cbvars.workflow.args.working_directory }'
+        timeout_seconds: 120
+        output_limit_bytes: 4096
+  - route_fetch:
+      switch:
+        - ok: {when: '${ .ok == true }', then: prepare_workspace}
+        - blocked: {then: result}
+  - prepare_workspace:
+      call: codexbridge-git
+      with:
+        operation: prepare_worktree
+        worktree_path: '${ $cbvars.workflow.workspace.path }'
+        branch_ref: '${ "refs/heads/" + $cbvars.workflow.args.git_branch }'
+        base_ref: '${ "refs/remotes/origin/" + $cbvars.workflow.args.base_branch }'
+  - store_workspace:
+      call: codexbridge-variable
+      with:
+        operation: assign
+        declaration_id: workspace
+        scope: workflow
+        value: '${ if .ok == true then {path:.worktree_path,result:.} else ($cbvars.workflow.workspace + {result:.}) end }'
+      output: {as: '${ $input }'}
+  - route_workspace:
+      switch:
+        - ok: {when: '${ .ok == true }', then: verify_worktree}
+        - blocked: {then: result}
+  - verify_worktree:
+      call: codexbridge-command
+      with:
+        operation: execute
+        argv: [git, status, --short]
+        cwd: '${ $cbvars.workflow.workspace.path }'
+        timeout_seconds: 30
+        output_limit_bytes: 4096
+      then: collect
+  - collect:
+      call: codexbridge-agent
+      with:
+        operation: invoke
+        provider: codex
+        target: default
+        session: {mode: new}
+        prompt: Collect design from {{args}} and use workspace {{workspace}}.
+        response:
+          format: json
+          schema:
+            type: object
+            properties:
+              status: {type: string, enum: [OK, BLOCKED]}
+              design: {type: string}
+              criteria: {type: array, items: {type: string}}
+              evidence: {type: array, items: {type: string}}
+            required: [status, design, criteria, evidence]
+            additionalProperties: true
+        wait: true
+        bindings:
+          args: {from: '${ $cbvars.workflow.args }', format: json}
+          workspace: {from: '${ $cbvars.workflow.workspace }', format: json}
+        options: {model: gpt-6-luna, reasoning_effort: max, cwd: '${ $cbvars.workflow.workspace.path }'}
+  - store_prep:
+      call: codexbridge-variable
+      with: {operation: assign, declaration_id: prep, scope: workflow, value: '${ . }'}
+      output: {as: '${ $input }'}
+  - implementation_loop:
+      metadata:
+        codexbridge-loop:
+          version: 1
+          mode: repeat-until
+          condition: ${ $cbvars.workflow.review.verdict!="FAIL" }
+          max_iterations: 5
+      do:
+        - route_session:
+            switch:
+              - first: {when: '${ $cbvars.workflow.work.handle.thread_id==null }', then: implement}
+              - later: {then: repair}
+        - implement:
+            call: codexbridge-agent
+            with:
+              operation: invoke
+              provider: codex
+              target: default
+              session: {mode: new}
+              prompt: Implement according to {{args}}, {{prep}}, and {{review}} in {{workspace}}.
+              wait: true
+              bindings:
+                args: {from: '${ $cbvars.workflow.args }', format: json}
+                prep: {from: '${ $cbvars.workflow.prep.data }', format: json}
+                review: {from: '${ $cbvars.workflow.review }', format: json}
+                workspace: {from: '${ $cbvars.workflow.workspace }', format: json}
+              options: {model: gpt-6-luna, reasoning_effort: max, cwd: '${ $cbvars.workflow.workspace.path }'}
+            then: store_work
+        - repair:
+            call: codexbridge-agent
+            with:
+              operation: invoke
+              provider: codex
+              target: default
+              session: {mode: continue, thread_id: '${ $cbvars.workflow.work.handle.thread_id }'}
+              prompt: Repair according to {{args}}, {{prep}}, and {{review}} in {{workspace}}.
+              wait: true
+              bindings:
+                args: {from: '${ $cbvars.workflow.args }', format: json}
+                prep: {from: '${ $cbvars.workflow.prep.data }', format: json}
+                review: {from: '${ $cbvars.workflow.review }', format: json}
+                workspace: {from: '${ $cbvars.workflow.workspace }', format: json}
+            then: store_work
+        - store_work:
+            call: codexbridge-variable
+            with: {operation: assign, declaration_id: work, scope: workflow, value: '${ . }'}
+            output: {as: '${ $input }'}
+        - judge:
+            call: codexbridge-agent
+            with:
+              operation: invoke
+              provider: codex
+              target: default
+              session: {mode: new}
+              prompt: Judge the implementation using {{args}}, {{prep}}, and {{work}} from {{workspace}}.
+              wait: true
+              bindings:
+                args: {from: '${ $cbvars.workflow.args }', format: json}
+                prep: {from: '${ $cbvars.workflow.prep.data }', format: json}
+                work: {from: '${ $cbvars.workflow.work }', format: json}
+                workspace: {from: '${ $cbvars.workflow.workspace }', format: json}
+              options: {model: gpt-6-luna, reasoning_effort: max, cwd: '${ $cbvars.workflow.workspace.path }'}
+        - normalize_review:
+            set: '${ if .status=="SUCCEEDED" and (.data.evidence|length)>0 then (.data+{thread_id:.handle.thread_id}) else {verdict:"BLOCKED"} end }'
+        - store_review:
+            call: codexbridge-variable
+            with: {operation: assign, declaration_id: review, scope: workflow, value: '${ . }'}
+            output: {as: '${ $input }'}
+  - result:
+      set: ${ {verdict:$cbvars.workflow.review.verdict,workspace:$cbvars.workflow.workspace} }

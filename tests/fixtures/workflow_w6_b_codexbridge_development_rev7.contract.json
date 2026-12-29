@@ -1,0 +1,80 @@
+{
+  "contract_version": 1,
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "taskhub_id": {"type": "integer", "minimum": 1},
+      "github_issue_id": {"type": "integer", "minimum": 1},
+      "working_directory": {"type": "string", "minLength": 1},
+      "git_branch": {"type": "string", "minLength": 1},
+      "base_branch": {"type": "string", "minLength": 1}
+    },
+    "required": [
+      "taskhub_id",
+      "github_issue_id",
+      "working_directory",
+      "git_branch",
+      "base_branch"
+    ],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": true
+  },
+  "variables": [
+    {
+      "declaration_id": "args",
+      "name": "args",
+      "owner_scope": "workflow",
+      "value_schema": {"type": "object", "additionalProperties": true},
+      "sensitivity": "public"
+    },
+    {
+      "declaration_id": "prep",
+      "name": "prep",
+      "owner_scope": "workflow",
+      "value_schema": {"type": "object", "additionalProperties": true},
+      "sensitivity": "public",
+      "initial": {}
+    },
+    {
+      "declaration_id": "work",
+      "name": "work",
+      "owner_scope": "workflow",
+      "value_schema": {"type": "object", "additionalProperties": true},
+      "sensitivity": "public",
+      "initial": {}
+    },
+    {
+      "declaration_id": "review",
+      "name": "review",
+      "owner_scope": "workflow",
+      "value_schema": {"type": "object", "additionalProperties": true},
+      "sensitivity": "public",
+      "initial": {}
+    },
+    {
+      "declaration_id": "workspace",
+      "name": "workspace",
+      "owner_scope": "workflow",
+      "value_schema": {"type": "object", "additionalProperties": true},
+      "sensitivity": "public",
+      "initial": {}
+    }
+  ],
+  "worktree_admission": {
+    "version": 2,
+    "mode": "dedicated_git_worktree",
+    "profile": "codexbridge_development_v1",
+    "node_pointer": "/do/9/prepare_workspace",
+    "fetch_node_pointer": "/do/7/fetch_base",
+    "loop_node_pointer": "/do/15/implementation_loop",
+    "taskhub_id_field": "taskhub_id",
+    "working_directory_field": "working_directory",
+    "branch_name_field": "git_branch",
+    "base_branch_field": "base_branch"
+  }
+}
