@@ -9,6 +9,7 @@ from typing import Any
 import httpx2 as httpx
 import pytest
 import yaml
+from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication
 from starlette.applications import Starlette
 
@@ -229,7 +230,8 @@ async def test_saved_d5_pure_run_uses_standard_admission_worker_dbos_and_result_
         finally:
             widget.deleteLater()
             legacy.deleteLater()
-            qt_app.processEvents()
+            qt_app.sendPostedEvents(widget, QEvent.Type.DeferredDelete)
+            qt_app.sendPostedEvents(legacy, QEvent.Type.DeferredDelete)
 
         replayed = await service.start_saved_workflow(**arguments)
         assert replayed.run_id == started.run_id
