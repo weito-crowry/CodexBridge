@@ -161,6 +161,8 @@ def prepare_worktree_admission(
                     raise WorktreeAdmissionError
             elif call.target == "codexbridge-workflow":
                 raise WorktreeAdmissionError
+            else:
+                raise WorktreeAdmissionError
 
         return WorktreeAdmissionV1(
             node_pointer=node_pointer,

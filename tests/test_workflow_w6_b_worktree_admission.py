@@ -198,6 +198,19 @@ def test_worktree_contract_pins_task_node_and_rejects_shared_root_writes(
             (os.fspath(tmp_path),),
         )
 
+    unsupported_call = json.loads(json.dumps(definition))
+    unsupported_call["do"].append(
+        {"unverified-job": {"call": "codex-job", "with": {"task": "write"}}}
+    )
+    with pytest.raises(WorktreeAdmissionError):
+        prepare_worktree_admission(
+            contract["worktree_admission"],
+            unsupported_call,
+            normalized_input,
+            os.fspath(repository),
+            (os.fspath(tmp_path),),
+        )
+
     no_mode_contract = {
         key: value for key, value in contract.items() if key != "worktree_admission"
     }
