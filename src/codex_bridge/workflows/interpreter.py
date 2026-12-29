@@ -94,6 +94,13 @@ class _ScopeResult:
     exited: bool = False
 
 
+class _DerivedExecutionComplete(BaseException):
+    __slots__ = ("output",)
+
+    def __init__(self, output: Any) -> None:
+        self.output = output
+
+
 def _execution_checkpoint_next_position(
     tasks: list[dict[str, Any]],
     names: list[str],
@@ -281,6 +288,7 @@ def _validate_workflow_for_d6(
     definition: Any,
     schema_path: Path | Traversable | None = None,
     *,
+    codex_job_live: bool = False,
     max_live_codex_jobs: int = 1,
     strict_contract: CompiledContract,
 ) -> None:
@@ -288,7 +296,7 @@ def _validate_workflow_for_d6(
     _validate_workflow(
         definition,
         schema_path,
-        codex_job_live=False,
+        codex_job_live=codex_job_live,
         max_live_codex_jobs=max_live_codex_jobs,
         strict_contract=strict_contract,
         _allow_d6_calls=True,
@@ -2665,6 +2673,9 @@ class Interpreter:
         _execution_definition: dict[str, Any] | None = None,
         _partial_output: bool = False,
         _execution_plan_hook: Callable[[str, Mapping[str, Any]], None] | None = None,
+        _derived_execution_overlay: Mapping[tuple[str, str, tuple[int, ...], int], dict[str, Any]]
+        | None = None,
+        _derived_execution_end: tuple[str, str, tuple[int, ...], int] | None = None,
     ) -> None:
         strict_contract = (
             strict_variable_runtime.compiled_contract
@@ -2737,6 +2748,15 @@ class Interpreter:
                         max_live_codex_jobs=max_live_codex_jobs,
                         strict_contract=validation_contract,
                     )
+        elif _derived_execution_overlay is not None:
+            if strict_contract is None:
+                raise OwsError("derived Workflow replay requires a strict contract")
+            _validate_workflow_for_d6(
+                definition,
+                codex_job_live=codex_job_live,
+                max_live_codex_jobs=max_live_codex_jobs,
+                strict_contract=strict_contract,
+            )
         elif _structured_loop_plan is None:
             validate_workflow(
                 definition,
@@ -2809,6 +2829,9 @@ class Interpreter:
         )
         self._partial_output = _partial_output is True
         self._execution_plan_hook = _execution_plan_hook
+        self._derived_execution_overlay = _derived_execution_overlay
+        self._derived_execution_end = _derived_execution_end
+        self._derived_stop_requested = False
         self.max_tasks = max_tasks
         self.step_runner = step_runner
         self.max_live_codex_jobs = max_live_codex_jobs
@@ -2922,6 +2945,8 @@ class Interpreter:
             result = self._run_scope(
                 run_definition["do"], workflow_input, {}, context, "do", "/do", ()
             ).value
+        except _DerivedExecutionComplete as complete:
+            result = complete.output
         except _StructuredLoopControlSignal:
             raise OwsError("D5 loop control escaped its planned loop") from None
         if self._partial_output:
@@ -3060,9 +3085,16 @@ class Interpreter:
                 raise OwsError(f"maximum task execution count {self.max_tasks} exceeded")
             task_ordinal = self._task_count
             task_name, task_spec = next(iter(tasks[index].items()))
-            operation, _ = _task_action(task_name, task_spec)
             task_path = f"{scope_path}[{index}].{task_name}"
             node_id = f"{scope_node_pointer}/{index}/{_escape_node_pointer_segment(task_name)}"
+            derived_key = (node_id, scope_path, iteration_vector, task_ordinal)
+            if self._derived_execution_overlay is not None:
+                overlay = self._derived_execution_overlay.get(derived_key)
+                if type(overlay) is not dict:
+                    raise OwsError("derived Workflow invocation identity is unresolved")
+                task_spec = overlay
+            operation, _ = _task_action(task_name, task_spec)
+            derived_stop_after_task = False
             d5_loop = self._d5_loops.get(node_id)
             d5_control = self._d5_controls.get(node_id)
             self._observe(
@@ -3251,6 +3283,8 @@ class Interpreter:
                         operation_variables,
                         node_id=node_id,
                         iteration_vector=iteration_vector,
+                        scope_path=scope_path,
+                        task_ordinal=task_ordinal,
                     )
             except _StructuredLoopControlSignal as signal:
                 if d5_loop is not None:
@@ -3278,6 +3312,9 @@ class Interpreter:
 
             if d5_loop is not None:
                 raw_task_output = action_result
+                if self._derived_stop_requested:
+                    derived_stop_after_task = True
+                    self._derived_stop_requested = False
             elif operation == "do":
                 child_scope_identity = f"{task_path}.do"
                 child_node_pointer = f"{node_id}/do"
@@ -3305,6 +3342,9 @@ class Interpreter:
                         child_node_pointer,
                         iteration_vector,
                     )
+                except _DerivedExecutionComplete as complete:
+                    nested = _ScopeResult(complete.output)
+                    derived_stop_after_task = True
                 except _StructuredLoopControlSignal as signal:
                     if self._structured_loop_plan is not None:
                         try:
@@ -3399,6 +3439,10 @@ class Interpreter:
                             f"{node_id}/do",
                             full_iteration_vector,
                         )
+                    except _DerivedExecutionComplete as complete:
+                        loop_outputs.append(complete.output)
+                        derived_stop_after_task = True
+                        break
                     except _StructuredLoopControlSignal as signal:
                         if self._d6_observation_enabled:
                             self._observe_d6_iteration(
@@ -3800,6 +3844,8 @@ class Interpreter:
                 if self._execution_plan_hook is not None:
                     self._execution_plan_hook("POST", post_payload)
                 self._record_execution_checkpoint("POST", post_payload)
+            if self._derived_execution_end == derived_key or derived_stop_after_task:
+                raise _DerivedExecutionComplete(current)
             if directive == "exit":
                 return _ScopeResult(current, exited=True)
             if directive == "continue":
@@ -4044,6 +4090,17 @@ class Interpreter:
                             f"{loop.node_pointer}/do",
                             vector,
                         )
+                    except _DerivedExecutionComplete as complete:
+                        iteration_result = self._finish_derived_d5_iteration(
+                            loop,
+                            vector,
+                            complete.output,
+                            operation,
+                            task_ordinal,
+                        )
+                        outputs.append(iteration_result)
+                        loop_termination = "derived"
+                        break
                     except _StructuredLoopControlSignal as signal:
                         self._close_d5_frame(loop.node_pointer, "iteration", "body", vector)
                         end = self._d5_checkpoint(
@@ -4280,6 +4337,43 @@ class Interpreter:
             raise OwsError("structured loop condition must produce exactly one boolean")
         return result
 
+    def _finish_derived_d5_iteration(
+        self,
+        loop: Any,
+        iteration_vector: tuple[int, ...],
+        result: Any,
+        operation: str,
+        task_ordinal: int,
+    ) -> Any:
+        self._close_d5_frame(loop.node_pointer, "iteration", "body", iteration_vector)
+        checkpoint = self._d5_checkpoint(
+            "iteration_end",
+            loop.node_pointer,
+            iteration_vector,
+            result,
+            "normal",
+            loop.node_pointer,
+        )
+        if self._has_durable_d5_checkpoint_provider():
+            checkpoint = self._require_d5_control_checkpoint(
+                "iteration end",
+                checkpoint,
+                result,
+                "normal",
+                loop.node_pointer,
+            )
+            result = checkpoint["result"]
+        self._observe_d6_iteration(
+            "iteration_completed",
+            node_pointer=loop.node_pointer,
+            operation=operation,
+            loop_mode=loop.mode,
+            iteration_vector=iteration_vector,
+            task_ordinal=task_ordinal,
+        )
+        self._derived_stop_requested = True
+        return result
+
     def _run_d5_while(
         self,
         loop: Any,
@@ -4360,6 +4454,17 @@ class Interpreter:
                     f"{loop.node_pointer}/do",
                     vector,
                 )
+            except _DerivedExecutionComplete as complete:
+                last = self._finish_derived_d5_iteration(
+                    loop,
+                    vector,
+                    complete.output,
+                    operation,
+                    task_ordinal,
+                )
+                iterations += 1
+                termination = "derived"
+                break
             except _StructuredLoopControlSignal as signal:
                 self._close_d5_frame(loop.node_pointer, "iteration", "body", vector)
                 end = self._d5_checkpoint(
@@ -4460,6 +4565,8 @@ class Interpreter:
                 )
                 last = end["result"] if self._has_durable_d5_checkpoint_provider() else body.value
                 iterations += 1
+            if termination == "derived":
+                break
             condition_input = last
         return {"iterations": iterations, "termination": termination, "last": last}
 
@@ -4510,6 +4617,17 @@ class Interpreter:
                     f"{loop.node_pointer}/do",
                     vector,
                 )
+            except _DerivedExecutionComplete as complete:
+                last = self._finish_derived_d5_iteration(
+                    loop,
+                    vector,
+                    complete.output,
+                    operation,
+                    task_ordinal,
+                )
+                iterations += 1
+                termination = "derived"
+                break
             except _StructuredLoopControlSignal as signal:
                 self._close_d5_frame(loop.node_pointer, "iteration", "body", vector)
                 end = self._d5_checkpoint(
@@ -4611,6 +4729,8 @@ class Interpreter:
                 last = end["result"] if self._has_durable_d5_checkpoint_provider() else body.value
                 iterations += 1
 
+            if termination == "derived":
+                break
             condition_variables = dict(variables)
             condition_variables.update(
                 {
@@ -4674,6 +4794,8 @@ class Interpreter:
         *,
         node_id: str,
         iteration_vector: tuple[int, ...],
+        scope_path: str,
+        task_ordinal: int,
     ) -> Any:
         if operation == "call" and task_spec.get("call") == "codexbridge-agent":
             if (
@@ -4853,6 +4975,8 @@ class Interpreter:
                 variables,
                 node_id,
                 iteration_vector,
+                scope_path,
+                task_ordinal,
             )
         if (
             self.strict_variable_runtime is not None

@@ -6,6 +6,7 @@ I7-C2 owns that lifecycle connection.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import os
 from collections.abc import Callable, Mapping
@@ -50,8 +51,11 @@ from .contracts import (
 )
 from .derived_execution import (
     DerivedExecutionError,
+    _identity_key,
     _root_task_index,
     project_derived_definition,
+    project_derived_execution_overlay,
+    requires_dynamic_derived_projection,
     validate_derived_execution,
 )
 from .execution_checkpoints import (
@@ -67,6 +71,7 @@ from .interpreter import (
     OwsError,
     _escape_node_pointer_segment,
     _task_action,
+    _validate_workflow_for_d6,
     compute_codex_job_request,
     compute_task_action,
     evaluate_jq,
@@ -682,13 +687,54 @@ def _d5_checkpoint_body(
                 or type(task_spec) is not dict
             ):
                 raise StrictWorkflowExecutionError("strict_execution_uncertain")
-            pinned = _pinned_task_map(definition).get(node_id)
-            if (
-                pinned is None
-                or pinned[0] != task_name
-                or pinned[1] != operation
-                or canonical_json(pinned[2]) != canonical_json(task_spec)
-            ):
+            derived_digest = payload.get("derived_execution_sha256")
+            if derived_digest is None:
+                pinned = _pinned_task_map(definition).get(node_id)
+                task_matches = (
+                    pinned is not None
+                    and pinned[0] == task_name
+                    and pinned[1] == operation
+                    and canonical_json(pinned[2]) == canonical_json(task_spec)
+                )
+            else:
+                manifest = adapter._verified_manifest
+                scope = payload.get("scope")
+                ordinal = payload.get("ordinal")
+                if (
+                    adapter_override is not None
+                    or manifest is None
+                    or manifest.derived_execution_sha256 != derived_digest
+                    or type(scope) is not str
+                    or type(ordinal) is not int
+                    or ordinal < 1
+                ):
+                    raise StrictWorkflowExecutionError("strict_execution_uncertain")
+                execution = _load_verified_derived_execution(
+                    state_root=state_root,
+                    run_id=run_id,
+                    allowed_roots=allowed_roots,
+                    manifest=manifest,
+                    definition=definition,
+                )
+                projection = _project_verified_derived_execution(
+                    state_root=state_root,
+                    allowed_roots=allowed_roots,
+                    execution=execution,
+                    definition=definition,
+                )
+                source_records = projection[7]
+                derived_overlay, _derived_end = project_derived_execution_overlay(
+                    execution,
+                    _pinned_task_map(definition),
+                    source_records,
+                )
+                projected_task = derived_overlay.get((node_id, scope, tuple(vector), ordinal))
+                task_matches = (
+                    type(projected_task) is dict
+                    and canonical_json(projected_task) == canonical_json(task_spec)
+                    and _task_action(task_name, projected_task)[0] == operation
+                )
+            if not task_matches:
                 raise StrictWorkflowExecutionError("strict_execution_uncertain")
             if operation == "call":
                 raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
@@ -1085,16 +1131,29 @@ def _compute_task_checkpoint_body(
     iteration_vector: list[int],
     input_data: Any,
     variables: dict[str, Any],
+    effective_task: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     try:
         adapter = _verified_adapter(state_root, run_id, allowed_roots, expected_identity)
         definition = adapter.pinned_definition
         if definition is None or type(variables) is not dict:
             raise StrictWorkflowExecutionError("strict_execution_uncertain")
-        task = _pinned_task_map(definition).get(node_id)
-        if task is None:
+        pinned = _pinned_task_map(definition).get(node_id)
+        if pinned is None:
             raise StrictWorkflowExecutionError("strict_execution_uncertain")
-        task_name, operation, task_spec = task
+        task_name, operation, task_spec = pinned
+        if effective_task is not None:
+            if (
+                type(effective_task) is not dict
+                or set(effective_task) != {"task_name", "operation", "task_spec"}
+                or effective_task.get("task_name") != task_name
+                or type(effective_task.get("operation")) is not str
+                or effective_task.get("operation") == "call"
+                or type(effective_task.get("task_spec")) is not dict
+            ):
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            operation = effective_task["operation"]
+            task_spec = effective_task["task_spec"]
         if operation == "call":
             raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
         result = compute_task_action(
@@ -1638,19 +1697,36 @@ def _strict_task_map(
     execution_mode: str = "isolated",
     d5_plan: object | None = None,
     d5_contract: CompiledContract | None = None,
+    derived_replay: bool = False,
 ) -> dict[str, tuple[str, str, dict[str, Any]]]:
     try:
         if execution_mode not in {"isolated", "authorized_codex", "authorized_agent"}:
             raise StrictWorkflowExecutionError("strict_execution_mode_invalid")
         classification = classify_task_tree(definition, strict_contract=True)
-        if execution_mode == "authorized_agent" and (
-            classification.kind is not StrictTaskTreeKind.STRICT_AGENT
+        if (
+            not derived_replay
+            and execution_mode == "authorized_agent"
+            and (classification.kind is not StrictTaskTreeKind.STRICT_AGENT)
         ):
             raise StrictWorkflowExecutionError("strict_execution_mode_invalid")
-        if execution_mode == "isolated" and classification.kind is StrictTaskTreeKind.STRICT_AGENT:
+        if (
+            not derived_replay
+            and execution_mode == "isolated"
+            and classification.kind is StrictTaskTreeKind.STRICT_AGENT
+        ):
             raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
         task_map = _pinned_task_map(definition)
         allowed_call_targets = {"codexbridge-variable"}
+        if derived_replay:
+            allowed_call_targets.update(
+                {
+                    "codexbridge-agent",
+                    "codexbridge-workflow",
+                    "codexbridge-git",
+                    "codexbridge-command",
+                    "codex-job",
+                }
+            )
         if execution_mode == "authorized_codex":
             allowed_call_targets.add("codex-job")
         elif execution_mode == "authorized_agent":
@@ -2318,6 +2394,9 @@ def _project_verified_derived_execution(
     dict[str, dict[str, Any]],
     dict[str, str | None],
     dict[str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord]],
+    dict[tuple[str, str, tuple[int, ...], int], dict[str, Any]] | None,
+    tuple[str, str, tuple[int, ...], int] | None,
+    dict[str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord | None]],
 ]:
     try:
         source = execution["source"]
@@ -2341,11 +2420,29 @@ def _project_verified_derived_execution(
             post = store.get_checkpoint(identity, "POST") if post_hash is not None else None
             if post is not None and post.checkpoint_sha256 != post_hash:
                 raise DerivedExecutionError()
-            if identity.node_pointer in source_records:
+            identity_key = _identity_key(identity)
+            if identity_key in source_records:
                 raise DerivedExecutionError()
-            source_records[identity.node_pointer] = (pre, post)
+            source_records[identity_key] = (pre, post)
+        if requires_dynamic_derived_projection(execution, definition):
+            task_map = _pinned_task_map(definition)
+            overlay, end = project_derived_execution_overlay(
+                execution,
+                task_map,
+                source_records,
+            )
+            return copy.deepcopy(definition), {}, {}, {}, {}, overlay, end, source_records
+
+        root_records: dict[
+            str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord | None]
+        ] = {}
+        for reference in execution["source_checkpoints"]:
+            identity = _derived_identity(reference["identity"])
+            if identity.node_pointer in root_records:
+                raise DerivedExecutionError()
+            root_records[identity.node_pointer] = source_records[_identity_key(identity)]
         projected, expected_replay_records = project_derived_definition(
-            definition, execution, source_records
+            definition, execution, root_records
         )
         replay_records = {
             pointer: (pre, post) for pointer, (pre, post) in expected_replay_records.items()
@@ -2370,7 +2467,8 @@ def _project_verified_derived_execution(
             task_spec = next(iter(task_entry.values()))
             if type(task_spec) is not dict:
                 raise DerivedExecutionError()
-            source_record = source_records.get(pointer)
+            identity = _derived_identity(item["identity"])
+            source_record = root_records.get(pointer)
             if source_record is None:
                 raise DerivedExecutionError()
             source_post = source_record[1]
@@ -2405,7 +2503,16 @@ def _project_verified_derived_execution(
                 if index + 1 < len(ordered_items)
                 else None
             )
-        return projected, replay_records, plan_items, expected_control, planned_records
+        return (
+            projected,
+            replay_records,
+            plan_items,
+            expected_control,
+            planned_records,
+            None,
+            None,
+            source_records,
+        )
     except Exception:
         raise StrictWorkflowExecutionError("strict_execution_uncertain") from None
 
@@ -2509,6 +2616,203 @@ def _derived_execution_checkpoint_hook(
                 raise StrictWorkflowExecutionError("strict_execution_uncertain")
 
     return verify
+
+
+def _derived_overlay_checkpoint_hook(
+    execution: dict[str, Any],
+    source_records: dict[str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord | None]],
+    task_map: dict[str, tuple[str, str, dict[str, Any]]],
+    mutation_for_checkpoint: Callable[[Mapping[str, Any]], dict[str, Any] | None],
+) -> Callable[[str, Mapping[str, Any]], None]:
+    prefix: dict[
+        tuple[str, str, tuple[int, ...], int],
+        tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord],
+    ] = {}
+    for reference in execution["replay_prefix"]:
+        identity = _derived_identity(reference["identity"])
+        records = source_records.get(_identity_key(identity))
+        if records is None or records[1] is None:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        prefix[_derived_position(identity)] = (records[0], records[1])
+
+    plan_items: dict[tuple[str, str, tuple[int, ...], int], dict[str, Any]] = {}
+    planned_records: dict[
+        tuple[str, str, tuple[int, ...], int],
+        tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord | None],
+    ] = {}
+    for item in execution["plan"]["items"]:
+        identity = _derived_identity(item["identity"])
+        position = _derived_position(identity)
+        records = source_records.get(_identity_key(identity))
+        if records is None or position in plan_items:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        plan_items[position] = item
+        planned_records[position] = records
+    end_identity = _derived_identity(execution["plan"]["items"][-1]["identity"])
+
+    def verify(phase: str, payload: Mapping[str, Any]) -> None:
+        position = _derived_payload_position(payload)
+        if position is None:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        prefix_records = prefix.get(position)
+        if prefix_records is not None:
+            record = prefix_records[0] if phase == "PRE" else prefix_records[1]
+            pointer = position[0]
+            task = task_map.get(pointer)
+            is_control_ancestor = (
+                phase == "POST"
+                and task is not None
+                and task[1] in {"do", "for"}
+                and end_identity.node_pointer.startswith(pointer + "/do/")
+                and end_identity.iteration_vector[: len(record.invocation.iteration_vector)]
+                == record.invocation.iteration_vector
+            )
+            if is_control_ancestor:
+                _verify_derived_control_prefix_post(payload, record)
+            else:
+                _verify_derived_checkpoint_payload(
+                    payload,
+                    record,
+                    phase,
+                    actual_mutation=(mutation_for_checkpoint(payload) if phase == "POST" else None),
+                )
+            return
+
+        item = plan_items.get(position)
+        records = planned_records.get(position)
+        if item is None or records is None:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        task_kind = item.get("task_kind")
+        action = item.get("action")
+        control_kind = task_kind in {
+            "switch",
+            "for",
+            "do",
+            "codexbridge-loop-control",
+        }
+        requires_post = control_kind or action in {"reuse", "skip_candidate"}
+        source_record = records[0] if phase == "PRE" else records[1]
+        if requires_post and source_record is None:
+            raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+        output_pin_changed = False
+        output = item.get("output")
+        if (
+            action == "skip_candidate"
+            and type(output) is dict
+            and output.get("source") == "PIN"
+            and records[1] is not None
+            and records[1].effective_output is not None
+            and records[1].effective_output.present
+        ):
+            output_pin_changed = canonical_json(output.get("value")) != canonical_json(
+                records[1].effective_output.value
+            )
+        preserve_operation_phase = (
+            records[1] is not None
+            and records[1].variables.present
+            and type(records[1].variables.value) is dict
+            and "durable_mutation" in records[1].variables.value
+        )
+        if action in {"reuse", "skip_candidate"} or control_kind:
+            assert source_record is not None
+            _verify_derived_checkpoint_payload(
+                payload,
+                source_record,
+                phase,
+                allow_output_pin_change=(phase == "POST" and output_pin_changed),
+                allow_context_pin_change=(
+                    phase == "POST"
+                    and output_pin_changed
+                    and _derived_identity(item["identity"]).node_pointer in task_map
+                    and "export" in task_map[_derived_identity(item["identity"]).node_pointer][2]
+                ),
+                preserve_operation_phase=preserve_operation_phase,
+                actual_mutation=mutation_for_checkpoint(payload) if phase == "POST" else None,
+            )
+
+        if phase == "PRE":
+            planned_input = item.get("input")
+            if type(planned_input) is dict and planned_input.get("source") in {
+                "explicit",
+                "PIN",
+                "inherited",
+            }:
+                _verify_planned_value(payload.get("effective_input"), planned_input)
+        elif phase == "POST" and action in {"reuse", "skip_candidate"}:
+            if type(output) is not dict:
+                raise StrictWorkflowExecutionError("strict_execution_uncertain")
+            _verify_planned_value(payload.get("effective_output"), output)
+
+    return verify
+
+
+def _verify_derived_control_prefix_post(
+    payload: Mapping[str, Any],
+    record: ExecutionCheckpointRecord,
+) -> None:
+    identity = record.invocation
+    stored = record.control.state
+    actual = payload.get("control")
+    if (
+        record.kind != "POST"
+        or not record.control.present
+        or type(stored) is not dict
+        or type(actual) is not dict
+        or payload.get("node_pointer") != identity.node_pointer
+        or payload.get("iteration_vector") != list(identity.iteration_vector)
+        or payload.get("scope") != identity.scope
+        or payload.get("ordinal") != identity.ordinal
+        or payload.get("control_version") != record.control.version
+        or type(payload.get("variables")) is not dict
+        or any(
+            actual.get(name) != stored.get(name)
+            for name in (
+                "scope",
+                "scope_node_pointer",
+                "task_index",
+                "node_pointer",
+                "task_ordinal",
+                "branch",
+            )
+        )
+        or record.next_position is None
+        or not record.next_position.present
+        or canonical_json(payload.get("next_position"))
+        != canonical_json(record.next_position.value)
+        or canonical_json(actual.get("next_position")) != canonical_json(record.next_position.value)
+    ):
+        raise StrictWorkflowExecutionError("strict_execution_uncertain")
+
+
+def _derived_position(
+    identity: NodeInvocationIdentity,
+) -> tuple[str, str, tuple[int, ...], int]:
+    return (
+        identity.node_pointer,
+        identity.scope,
+        identity.iteration_vector,
+        identity.ordinal,
+    )
+
+
+def _derived_payload_position(
+    payload: Mapping[str, Any],
+) -> tuple[str, str, tuple[int, ...], int] | None:
+    pointer = payload.get("node_pointer")
+    scope = payload.get("scope")
+    vector = payload.get("iteration_vector")
+    ordinal = payload.get("ordinal")
+    if (
+        type(pointer) is not str
+        or type(scope) is not str
+        or type(vector) is not list
+        or any(type(index) is not int or index < 0 for index in vector)
+        or type(ordinal) is not int
+        or ordinal < 0
+    ):
+        return None
+    return pointer, scope, tuple(vector), ordinal
 
 
 def _verify_derived_checkpoint_payload(
@@ -2709,18 +3013,39 @@ def _execute_verified_run(
             raise StrictWorkflowExecutionError("strict_execution_uncertain")
         if execution_mode not in {"isolated", "authorized_codex", "authorized_agent"}:
             raise StrictWorkflowExecutionError("strict_execution_mode_invalid")
-        strict_task_map = _strict_task_map(definition, execution_mode=execution_mode)
-        validate_workflow(
-            definition,
-            codex_job_live=execution_mode == "authorized_codex",
-            max_live_codex_jobs=adapter.max_live_codex_jobs,
-            strict_contract=adapter.compiled_contract,
-        )
         identity = adapter.checkpoint_identity
         state_root = str(Path(state_root).resolve(strict=True))
         run_id = str(run_id)
         roots = list(allowed_roots)
         manifest = adapter._verified_manifest
+        derived_execution: dict[str, Any] | None = None
+        if manifest is not None and manifest.derived_execution_sha256 is not None:
+            derived_execution = _load_verified_derived_execution(
+                state_root=state_root,
+                run_id=run_id,
+                allowed_roots=roots,
+                manifest=manifest,
+                definition=definition,
+            )
+        strict_task_map = _strict_task_map(
+            definition,
+            execution_mode=execution_mode,
+            derived_replay=derived_execution is not None,
+        )
+        if derived_execution is None:
+            validate_workflow(
+                definition,
+                codex_job_live=execution_mode == "authorized_codex",
+                max_live_codex_jobs=adapter.max_live_codex_jobs,
+                strict_contract=adapter.compiled_contract,
+            )
+        else:
+            _validate_workflow_for_d6(
+                definition,
+                codex_job_live=execution_mode == "authorized_codex",
+                max_live_codex_jobs=adapter.max_live_codex_jobs,
+                strict_contract=adapter.compiled_contract,
+            )
         execution_checkpoint_store: ExecutionCheckpointStore | None = None
         if (
             adapter._scope_plan is None
@@ -2774,42 +3099,51 @@ def _execute_verified_run(
 
         run_definition = definition
         execution_task_map = strict_task_map
-        derived_execution: dict[str, Any] | None = None
         derived_plan_hook: Callable[[str, Mapping[str, Any]], None] | None = None
-        if manifest is not None and manifest.derived_execution_sha256 is not None:
-            derived_execution = _load_verified_derived_execution(
-                state_root=state_root,
-                run_id=run_id,
-                allowed_roots=roots,
-                manifest=manifest,
-                definition=definition,
-            )
+        derived_overlay: dict[tuple[str, str, tuple[int, ...], int], dict[str, Any]] | None = None
+        derived_end: tuple[str, str, tuple[int, ...], int] | None = None
+        if derived_execution is not None:
             (
                 run_definition,
                 expected_replays,
                 plan_items,
                 expected_control,
                 planned_records,
+                derived_overlay,
+                derived_end,
+                derived_source_records,
             ) = _project_verified_derived_execution(
                 state_root=state_root,
                 allowed_roots=roots,
                 execution=derived_execution,
                 definition=definition,
             )
-            execution_task_map = _strict_task_map(run_definition, execution_mode=execution_mode)
+            if derived_overlay is None:
+                execution_task_map = _strict_task_map(
+                    run_definition,
+                    execution_mode=execution_mode,
+                )
 
             def mutation_for_checkpoint(payload: Mapping[str, Any]) -> dict[str, Any] | None:
                 if checkpoint_recorder is None:
                     return None
                 return checkpoint_recorder.variable_mutation_for(payload)
 
-            derived_plan_hook = _derived_execution_checkpoint_hook(
-                expected_replays,
-                plan_items,
-                expected_control,
-                planned_records,
-                mutation_for_checkpoint,
-            )
+            if derived_overlay is not None:
+                derived_plan_hook = _derived_overlay_checkpoint_hook(
+                    derived_execution,
+                    derived_source_records,
+                    execution_task_map,
+                    mutation_for_checkpoint,
+                )
+            else:
+                derived_plan_hook = _derived_execution_checkpoint_hook(
+                    expected_replays,
+                    plan_items,
+                    expected_control,
+                    planned_records,
+                    mutation_for_checkpoint,
+                )
 
         def projection_provider(
             phase: str, node_id: str, iteration_vector: tuple[int, ...], phase_id: str
@@ -3219,16 +3553,34 @@ def _execute_verified_run(
                 if _operation == "call" and _task_spec.get("call") != "codexbridge-variable":
                     raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
                 step_identity = f"{node_id}:{canonical_json(list(iteration_vector))}"
-                checkpoint = _task_action_step(step_identity)(
-                    state_root,
-                    run_id,
-                    roots,
-                    identity,
-                    node_id,
-                    list(iteration_vector),
-                    input_data,
-                    variables,
-                )
+                step = _task_action_step(step_identity)
+                if derived_execution is None:
+                    checkpoint = step(
+                        state_root,
+                        run_id,
+                        roots,
+                        identity,
+                        node_id,
+                        list(iteration_vector),
+                        input_data,
+                        variables,
+                    )
+                else:
+                    checkpoint = step(
+                        state_root,
+                        run_id,
+                        roots,
+                        identity,
+                        node_id,
+                        list(iteration_vector),
+                        input_data,
+                        variables,
+                        {
+                            "task_name": _task_name,
+                            "operation": _operation,
+                            "task_spec": _task_spec,
+                        },
+                    )
                 checkpoint = _validate_envelope(
                     checkpoint,
                     expected_fields={
@@ -3248,15 +3600,22 @@ def _execute_verified_run(
                     expected_version=2,
                 )
                 pinned_task = execution_task_map.get(node_id)
+                expected_task = (
+                    (_task_name, _operation)
+                    if derived_execution is not None
+                    else (pinned_task[0], pinned_task[1])
+                    if pinned_task is not None
+                    else None
+                )
                 if (
                     checkpoint["checkpoint_version"] != 2
                     or checkpoint["input_sha256"] != sha256_json(input_data)
                     or checkpoint["variables_sha256"] != sha256_json(variables)
                     or checkpoint["node_id"] != node_id
                     or checkpoint["iteration_vector"] != list(iteration_vector)
-                    or pinned_task is None
-                    or checkpoint["task_name"] != pinned_task[0]
-                    or checkpoint["operation"] != pinned_task[1]
+                    or expected_task is None
+                    or checkpoint["task_name"] != expected_task[0]
+                    or checkpoint["operation"] != expected_task[1]
                 ):
                     raise StrictWorkflowExecutionError("strict_execution_uncertain")
                 add_checkpoint_evidence(
@@ -3296,6 +3655,8 @@ def _execute_verified_run(
             _execution_definition=run_definition,
             _partial_output=derived_execution is not None,
             _execution_plan_hook=derived_plan_hook,
+            _derived_execution_overlay=derived_overlay,
+            _derived_execution_end=derived_end,
         ).run(adapter.normalized_input())
         if derived_execution is not None:
             result_value: Any = {
@@ -3333,6 +3694,30 @@ def _execute_verified_d5_run(
         plan = adapter._scope_plan
         if definition is None or plan is None or not plan.is_d5_revision:
             raise StrictWorkflowExecutionError("strict_execution_uncertain")
+        manifest = adapter._verified_manifest
+        derived_execution_sha256 = None if manifest is None else manifest.derived_execution_sha256
+        derived_execution: dict[str, Any] | None = None
+        derived_overlay: dict[tuple[str, str, tuple[int, ...], int], dict[str, Any]] | None = None
+        derived_end: tuple[str, str, tuple[int, ...], int] | None = None
+        if manifest is not None and manifest.derived_execution_sha256 is not None:
+            derived_execution = _load_verified_derived_execution(
+                state_root=state_root,
+                run_id=run_id,
+                allowed_roots=allowed_roots,
+                manifest=manifest,
+                definition=definition,
+            )
+            projection = _project_verified_derived_execution(
+                state_root=state_root,
+                allowed_roots=allowed_roots,
+                execution=derived_execution,
+                definition=definition,
+            )
+            derived_overlay, derived_end = project_derived_execution_overlay(
+                derived_execution,
+                _pinned_task_map(definition),
+                projection[7],
+            )
         classification = classify_task_tree(definition, strict_contract=True)
         if d5_agent_mode:
             if (
@@ -3345,6 +3730,7 @@ def _execute_verified_d5_run(
                 execution_mode="authorized_agent",
                 d5_plan=plan,
                 d5_contract=adapter.compiled_contract,
+                derived_replay=derived_execution is not None,
             )
             from .interpreter import _validate_d5_agent_validation_view
             from .structured_loops import normalize_structured_loop_validation_view
@@ -3369,12 +3755,12 @@ def _execute_verified_d5_run(
                 execution_mode="isolated",
                 d5_plan=plan,
                 d5_contract=adapter.compiled_contract,
+                derived_replay=derived_execution is not None,
             )
         identity = adapter.checkpoint_identity
         state_root = str(Path(state_root).resolve(strict=True))
         roots = list(allowed_roots)
         plan_sha256 = _d5_plan_sha256(adapter)
-        manifest = adapter._verified_manifest
         run_directory = Path(state_root) / run_id
         checkpoint_recorder: _ExecutionCheckpointRecorder | None = None
         if manifest is not None and not definition_has_d6_runtime_call(definition):
@@ -3446,6 +3832,8 @@ def _execute_verified_d5_run(
                     variables,
                     node_id,
                     vector,
+                    scope,
+                    ordinal,
                 ) = arguments
                 payload = {
                     "task_identity": task_identity,
@@ -3456,6 +3844,9 @@ def _execute_verified_d5_run(
                     "variables": variables,
                     "node_id": node_id,
                     "iteration_vector": list(vector),
+                    "scope": scope,
+                    "ordinal": ordinal,
+                    "derived_execution_sha256": derived_execution_sha256,
                 }
             elif action == "agent_action":
                 if not d5_agent_mode:
@@ -3687,6 +4078,9 @@ def _execute_verified_d5_run(
                     checkpoint_recorder.record if checkpoint_recorder is not None else None
                 ),
                 _structured_loop_plan=plan,
+                _partial_output=derived_execution is not None,
+                _derived_execution_overlay=derived_overlay,
+                _derived_execution_end=derived_end,
                 _d6_observation_enabled=observation is not None,
                 observer=(
                     None
@@ -3697,7 +4091,16 @@ def _execute_verified_d5_run(
                 ),
             ).run(adapter.normalized_input())
             try:
-                validated = _validated_output(adapter.compiled_contract, result)
+                if derived_execution is None:
+                    result_value = _validated_output(adapter.compiled_contract, result)
+                else:
+                    result_value = {
+                        "partial": True,
+                        "mode": derived_execution["mode"],
+                        "source_run_id": derived_execution["source"]["run_id"],
+                        "plan_digest": derived_execution["plan_digest"],
+                        "output": result,
+                    }
             except Exception:
                 if diagnostic_sink is not None:
                     diagnostic_sink(
@@ -3717,7 +4120,7 @@ def _execute_verified_d5_run(
                 "run_id": run_id,
                 "workflow_id": identity["workflow_id"],
                 "binding": identity,
-                "result": validated,
+                "result": result_value,
             }
         except BaseException:
             if observation is not None:
@@ -3809,7 +4212,14 @@ def execute_strict_ows_workflow(
             if execution_mode == "authorized_codex":
                 raise StrictWorkflowExecutionError("strict_execution_target_unavailable")
         else:
-            _strict_task_map(definition, execution_mode=execution_mode)
+            manifest = adapter._verified_manifest
+            _strict_task_map(
+                definition,
+                execution_mode=execution_mode,
+                derived_replay=(
+                    manifest is not None and manifest.derived_execution_sha256 is not None
+                ),
+            )
         workflow_id = DBOS.workflow_id
         if (
             type(workflow_id) is not str

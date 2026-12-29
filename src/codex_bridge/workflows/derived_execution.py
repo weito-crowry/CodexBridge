@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, cast
 
 from .contracts import canonical_json, sha256_json
 from .execution_checkpoints import ExecutionCheckpointRecord, NodeInvocationIdentity
@@ -32,6 +32,8 @@ def prepare_derived_execution(
     selected: NodeInvocationIdentity,
     binding: Any,
     definition: Json | None = None,
+    prefix_plan: Json | None = None,
+    call_path_for: Callable[[NodeInvocationIdentity], list[Any]] | None = None,
 ) -> Json:
     """Bind a resolved preview to exact source checkpoints without writing the source run."""
     plan = _resolve_terminal_output_pin_frontier(plan, inspector, target)
@@ -56,45 +58,24 @@ def prepare_derived_execution(
             raise DerivedExecutionError()
         identity = _identity_from_json(item["identity"])
         index = _find_identity(all_invocations, identity)
-        if index is None or _root_task_index(identity) is None:
+        if index is None:
             raise DerivedExecutionError()
         selected_indices.append(index)
         selected_identities.append(identity)
     if selected_indices != sorted(selected_indices):
         raise DerivedExecutionError()
 
-    root_indices: list[int] = []
-    for identity in selected_identities:
-        root_index = _root_task_index(identity)
-        if root_index is None:
-            raise DerivedExecutionError()
-        root_indices.append(root_index)
-    if root_indices != list(range(root_indices[0], root_indices[-1] + 1)):
+    if selected_indices != list(range(selected_indices[0], selected_indices[-1] + 1)):
         raise DerivedExecutionError()
-    if selected_indices != sorted(selected_indices):
+    selected_index = _find_identity(all_invocations, selected)
+    if selected_index is None:
         raise DerivedExecutionError()
-
-    root_by_index: dict[int, NodeInvocationIdentity] = {}
-    for identity in all_invocations:
-        root_index = _root_task_index(identity)
-        if root_index is None:
-            continue
-        if root_index in root_by_index:
-            raise DerivedExecutionError()
-        root_by_index[root_index] = identity
-
-    selected_root_index = _root_task_index(selected)
-    if selected_root_index is None or selected_root_index not in root_by_index:
+    if plan["mode"] == "single" and selected_indices != [selected_index]:
         raise DerivedExecutionError()
-    root_indices_in_source = sorted(root_by_index)
-    if plan["mode"] == "single" and root_indices != [selected_root_index]:
+    if plan["mode"] == "to" and selected_indices != list(range(selected_index + 1)):
         raise DerivedExecutionError()
-    if plan["mode"] == "to" and root_indices != list(range(selected_root_index + 1)):
-        raise DerivedExecutionError()
-    if (
-        plan["mode"] == "from"
-        and root_indices
-        != root_indices_in_source[root_indices_in_source.index(selected_root_index) :]
+    if plan["mode"] == "from" and selected_indices != list(
+        range(selected_index, len(all_invocations))
     ):
         raise DerivedExecutionError()
     if plan.get("resolved_frontier") is not None and not _valid_terminal_output_pin_frontier(
@@ -106,13 +87,41 @@ def prepare_derived_execution(
         resume_position = (
             selected_post_for_resume.next_position if selected_post_for_resume is not None else None
         )
+        selected_address = plan["target"].get("selected_address")
+        next_call_path = (
+            selected_address.get("calls")
+            if type(selected_address) is dict
+            else ([] if target.execution_id == target.run_id else None)
+        )
+        next_identity_index = None
+        if (
+            resume_position is not None
+            and resume_position.present
+            and type(resume_position.value) is dict
+            and type(next_call_path) is list
+        ):
+            next_identity_index = next(
+                (
+                    index
+                    for index, identity in enumerate(
+                        all_invocations[selected_index + 1 :], start=selected_index + 1
+                    )
+                    if identity.node_pointer == resume_position.value.get("node_pointer")
+                    and identity.scope == selected.scope
+                    and identity.iteration_vector == selected.iteration_vector
+                    and identity.definition_id == selected.definition_id
+                    and identity.definition_revision == selected.definition_revision
+                    and identity.execution_id == selected.execution_id
+                ),
+                None,
+            )
         if (
             resume_position is None
             or not resume_position.present
-            or selected_root_index + 1 != root_indices[0]
             or type(resume_position.value) is not dict
             or resume_position.value.get("scope_terminal") is not False
-            or resume_position.value.get("node_pointer") != selected_identities[0].node_pointer
+            or next_identity_index is None
+            or selected_indices != list(range(next_identity_index, len(all_invocations)))
         ):
             raise DerivedExecutionError()
     plan_target = plan["target"]
@@ -123,13 +132,56 @@ def prepare_derived_execution(
     ):
         raise DerivedExecutionError()
 
-    prefix_identities: list[NodeInvocationIdentity] = []
-    start_index = root_indices[0]
-    for root_index in range(start_index):
-        prefix_identity = root_by_index.get(root_index)
-        if prefix_identity is None:
+    prefix_identities = all_invocations[: selected_indices[0]]
+    prefix_items: dict[str, Json] = {}
+    prefix_plan_valid = (
+        type(prefix_plan) is dict
+        and prefix_plan.get("mode") == "to"
+        and prefix_plan.get("dynamic") is False
+        and prefix_plan.get("truncated") is False
+        and prefix_plan.get("unresolved") == []
+        and type(prefix_plan.get("items")) is list
+        and len(prefix_plan["items"]) == len(prefix_identities)
+    )
+    if prefix_identities and prefix_plan_valid:
+        assert type(prefix_plan) is dict and type(prefix_plan["items"]) is list
+        for expected, item in zip(prefix_identities, prefix_plan["items"], strict=True):
+            if type(item) is not dict or _identity_from_json(item.get("identity")) != expected:
+                raise DerivedExecutionError()
+            prefix_items[_identity_key(expected)] = item
+    elif prefix_identities and any(_root_task_index(item) is None for item in prefix_identities):
+        raise DerivedExecutionError()
+
+    call_paths: dict[NodeInvocationIdentity, list[Any]] = {}
+    prefix_path_items: list[Json] = []
+    if prefix_plan_valid:
+        assert type(prefix_plan) is dict and type(prefix_plan["items"]) is list
+        prefix_path_items = prefix_plan["items"]
+    path_items = prefix_path_items + plan["items"]
+    for item in path_items:
+        if type(item) is not dict:
             raise DerivedExecutionError()
-        prefix_identities.append(prefix_identity)
+        identity = _identity_from_json(item.get("identity"))
+        call_path = item.get("call_path")
+        if type(call_path) is not list:
+            if _root_task_index(identity) is None:
+                raise DerivedExecutionError()
+            call_path = []
+        previous_path = call_paths.get(identity)
+        if previous_path is not None and previous_path != call_path:
+            raise DerivedExecutionError()
+        call_paths[identity] = copy.deepcopy(call_path)
+    selected_address = plan["target"].get("selected_address")
+    if type(selected_address) is dict and type(selected_address.get("calls")) is list:
+        previous_path = call_paths.get(selected)
+        if previous_path is not None and previous_path != selected_address["calls"]:
+            raise DerivedExecutionError()
+        call_paths[selected] = copy.deepcopy(selected_address["calls"])
+    for identity in prefix_identities:
+        if _root_task_index(identity) is not None:
+            call_paths.setdefault(identity, [])
+    if any(identity not in call_paths for identity in prefix_identities):
+        raise DerivedExecutionError()
 
     source_refs: dict[str, Json] = {}
     source_records: dict[
@@ -164,6 +216,7 @@ def prepare_derived_execution(
         reference: Json = {
             "identity": _identity_json(identity),
             "node_index": _root_task_index(identity),
+            "sequence": all_invocations.index(identity) + 1,
             "role": role,
             "pre_checkpoint_sha256": pre.checkpoint_sha256,
             "post_checkpoint_sha256": post.checkpoint_sha256 if post is not None else None,
@@ -179,35 +232,39 @@ def prepare_derived_execution(
         else:
             reference["roles"] = [role]
             source_refs[key] = reference
-        source_records[identity.node_pointer] = (pre, post)
+        source_records[key] = (pre, post)
         return pre, post
 
     prefix_refs: list[Json] = []
     for index, identity in enumerate(prefix_identities):
         pre, post = add_reference(identity, role="replay_prefix", require_post=True)
         assert post is not None
-        assert post.next_position is not None
-        state = post.control.state if type(post.control.state) is dict else {}
-        next_position = post.next_position.value
-        expected_next = _identity_pointer_for_index(root_indices[0], all_invocations)
-        if index + 1 < len(prefix_identities):
-            next_index = _root_task_index(prefix_identities[index + 1])
-            if next_index is None:
-                raise DerivedExecutionError()
-            expected_next = _identity_pointer_for_index(next_index, all_invocations)
-        if (
-            state.get("branch") != "continue"
-            or type(next_position) is not dict
-            or next_position.get("scope_terminal") is not False
-            or next_position.get("node_pointer") != expected_next
+        if not _verified_next_identity(
+            inspector,
+            target,
+            all_invocations,
+            index,
+            call_paths,
+            call_path_for,
         ):
             raise DerivedExecutionError()
         prefix_refs.append(
             {
                 "identity": _identity_json(identity),
                 "node_index": _root_task_index(identity),
+                "sequence": index + 1,
                 "pre_checkpoint_sha256": pre.checkpoint_sha256,
                 "post_checkpoint_sha256": post.checkpoint_sha256,
+                **(
+                    {
+                        "state_evidence": copy.deepcopy(
+                            prefix_items[_identity_key(identity)].get("state_evidence")
+                        )
+                    }
+                    if _identity_key(identity) in prefix_items
+                    and prefix_items[_identity_key(identity)].get("state_evidence") is not None
+                    else {}
+                ),
             }
         )
 
@@ -218,7 +275,18 @@ def prepare_derived_execution(
             raise DerivedExecutionError()
         if action not in {"execute", "reuse", "skip_candidate"}:
             raise DerivedExecutionError()
-        if item.get("task_kind") in {"switch", "for", "do", "codexbridge-workflow"}:
+        control_item = item.get("task_kind") in {"switch", "for", "do", "codexbridge-loop-control"}
+        if (
+            item.get("task_kind")
+            in {
+                "codex-job",
+                "codexbridge-agent",
+                "codexbridge-command",
+                "codexbridge-git",
+                "codexbridge-workflow",
+            }
+            and action == "execute"
+        ):
             raise DerivedExecutionError()
         if action in {"reuse", "skip_candidate"}:
             output = item.get("output")
@@ -236,11 +304,22 @@ def prepare_derived_execution(
             input_value.get("present") is not True or "value" not in input_value
         ):
             raise DerivedExecutionError()
-        add_reference(
+        _, post_record = add_reference(
             identity,
             role="planned",
-            require_post=action in {"reuse", "skip_candidate"},
+            require_post=action in {"reuse", "skip_candidate"} or control_item,
         )
+        if action == "reuse":
+            output = item.get("output")
+            if (
+                post_record is None
+                or post_record.effective_output is None
+                or not post_record.effective_output.present
+                or type(output) is not dict
+                or canonical_json(output.get("value"))
+                != canonical_json(post_record.effective_output.value)
+            ):
+                raise DerivedExecutionError()
 
     selected_record = add_reference(selected, role="selected", require_post=False)
     selected_pre, selected_post = selected_record
@@ -267,7 +346,7 @@ def prepare_derived_execution(
         },
     }
     body: Json = {
-        "schema_version": 1,
+        "schema_version": 2,
         "source": source,
         "mode": plan["mode"],
         "plan": plan,
@@ -276,8 +355,18 @@ def prepare_derived_execution(
     }
     result = {**body, "plan_digest": sha256_json(body)}
     validate_derived_execution(result)
-    if definition is not None:
-        project_derived_definition(definition, result, source_records)
+    if definition is not None and not requires_dynamic_derived_projection(result, definition):
+        identities = [
+            _identity_from_json(reference["identity"]) for reference in result["source_checkpoints"]
+        ]
+        if all(_root_task_index(identity) is not None for identity in identities):
+            root_records: dict[
+                str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord | None]
+            ] = {}
+            for reference in result["source_checkpoints"]:
+                identity = _identity_from_json(reference["identity"])
+                root_records[identity.node_pointer] = source_records[_identity_key(identity)]
+            project_derived_definition(definition, result, root_records)
     return result
 
 
@@ -292,7 +381,8 @@ def validate_derived_execution(value: object) -> Json:
         "plan_digest",
     }:
         raise DerivedExecutionError()
-    if value.get("schema_version") != 1 or value.get("mode") not in _SUPPORTED_MODES:
+    schema_version = value.get("schema_version")
+    if schema_version not in {1, 2} or value.get("mode") not in _SUPPORTED_MODES:
         raise DerivedExecutionError()
     source = value.get("source")
     plan = value.get("plan")
@@ -367,21 +457,25 @@ def validate_derived_execution(value: object) -> Json:
     ):
         raise DerivedExecutionError()
     references: dict[str, Json] = {}
+    sequences: dict[int, str] = {}
     for reference in value["source_checkpoints"]:
-        if type(reference) is not dict or set(reference) != {
+        expected_fields = {
             "identity",
             "node_index",
             "role",
             "roles",
             "pre_checkpoint_sha256",
             "post_checkpoint_sha256",
-        }:
+        }
+        if schema_version == 2:
+            expected_fields.add("sequence")
+        if type(reference) is not dict or set(reference) != expected_fields:
             raise DerivedExecutionError()
         identity = _identity_from_json(reference["identity"])
         index = _root_task_index(identity)
         if (
-            index is None
-            or reference.get("node_index") != index
+            reference.get("node_index") != index
+            or (schema_version == 1 and index is None)
             or identity.execution_id != source["execution_id"]
             or identity.definition_id != source["definition_id"]
             or identity.definition_revision != source["definition_revision"]
@@ -396,25 +490,38 @@ def validate_derived_execution(value: object) -> Json:
                 role not in {"replay_prefix", "planned", "selected"} for role in reference["roles"]
             )
             or reference.get("role") != reference["roles"][0]
-            or identity.node_pointer in references
         ):
             raise DerivedExecutionError()
-        references[identity.node_pointer] = reference
+        key = _identity_key(identity)
+        if key in references:
+            raise DerivedExecutionError()
+        if schema_version == 2:
+            sequence = reference.get("sequence")
+            if type(sequence) is not int or sequence < 1 or sequence in sequences:
+                raise DerivedExecutionError()
+            sequences[sequence] = key
+        references[key] = reference
+    if schema_version == 2 and sequences:
+        sequence_values = sorted(sequences)
+        if sequence_values != list(range(sequence_values[0], sequence_values[-1] + 1)):
+            raise DerivedExecutionError()
     plan_indices: list[int] = []
+    plan_sequences: list[int] = []
     for item in plan["items"]:
         if type(item) is not dict:
             raise DerivedExecutionError()
         identity = _identity_from_json(item.get("identity"))
         index = _root_task_index(identity)
+        reference = references.get(_identity_key(identity))
         input_value = item.get("input")
         action = item.get("action")
         if (
-            index is None
+            (schema_version == 1 and index is None)
             or identity.execution_id != source["execution_id"]
             or identity.definition_id != source["definition_id"]
             or identity.definition_revision != source["definition_revision"]
-            or identity.node_pointer not in references
-            or "planned" not in references[identity.node_pointer]["roles"]
+            or reference is None
+            or "planned" not in reference["roles"]
             or type(input_value) is not dict
             or input_value.get("status") != "planned"
             or input_value.get("source") not in {"explicit", "PIN", "inherited", "evaluation"}
@@ -437,29 +544,39 @@ def validate_derived_execution(value: object) -> Json:
                 type(output) is not dict
                 or output.get("present") is not True
                 or "value" not in output
-                or references[identity.node_pointer].get("post_checkpoint_sha256") is None
+                or reference.get("post_checkpoint_sha256") is None
             ):
                 raise DerivedExecutionError()
         if action == "skip_candidate" or (action == "reuse" and item.get("task_kind") != "set"):
             evidence = item.get("state_evidence")
-            if not _verified_state_evidence(
-                evidence,
-                references[identity.node_pointer].get("post_checkpoint_sha256"),
-            ):
+            if not _verified_state_evidence(evidence, reference.get("post_checkpoint_sha256")):
                 raise DerivedExecutionError()
-        plan_indices.append(index)
-    if plan_indices != list(range(plan_indices[0], plan_indices[-1] + 1)):
+        plan_indices.append(index if index is not None else -1)
+        plan_sequences.append(
+            reference["sequence"] if schema_version == 2 else cast(int, index) + 1
+        )
+        if "sequence" in item and item["sequence"] != plan_sequences[-1]:
+            raise DerivedExecutionError()
+    if schema_version == 2 and plan_sequences:
+        if plan_sequences != list(range(plan_sequences[0], plan_sequences[-1] + 1)):
+            raise DerivedExecutionError()
+    if schema_version == 1 and plan_indices != list(range(plan_indices[0], plan_indices[-1] + 1)):
         raise DerivedExecutionError()
     for reference in value["replay_prefix"]:
-        if type(reference) is not dict or set(reference) != {
+        expected_prefix_fields = {
             "identity",
             "node_index",
             "pre_checkpoint_sha256",
             "post_checkpoint_sha256",
-        }:
+        }
+        if schema_version == 2:
+            expected_prefix_fields.add("sequence")
+            if type(reference) is dict and "state_evidence" in reference:
+                expected_prefix_fields.add("state_evidence")
+        if type(reference) is not dict or set(reference) != expected_prefix_fields:
             raise DerivedExecutionError()
         identity = _identity_from_json(reference["identity"])
-        saved = references.get(identity.node_pointer)
+        saved = references.get(_identity_key(identity))
         if (
             saved is None
             or "replay_prefix" not in saved["roles"]
@@ -467,9 +584,14 @@ def validate_derived_execution(value: object) -> Json:
             or reference["pre_checkpoint_sha256"] != saved["pre_checkpoint_sha256"]
             or reference["post_checkpoint_sha256"] != saved["post_checkpoint_sha256"]
             or not _is_sha256(reference.get("post_checkpoint_sha256"))
+            or (schema_version == 2 and reference.get("sequence") != saved.get("sequence"))
         ):
             raise DerivedExecutionError()
-    selected_reference = references.get(target["identity"].get("node_pointer"))
+        if schema_version == 2 and "state_evidence" in reference:
+            evidence = reference["state_evidence"]
+            if not _verified_state_evidence(evidence, reference["post_checkpoint_sha256"]):
+                raise DerivedExecutionError()
+    selected_reference = references.get(_identity_key(_identity_from_json(target["identity"])))
     digest_name = "post_checkpoint_sha256" if target["kind"] == "POST" else "pre_checkpoint_sha256"
     if (
         selected_reference is None
@@ -481,6 +603,138 @@ def validate_derived_execution(value: object) -> Json:
     if sha256_json(body) != value["plan_digest"]:
         raise DerivedExecutionError()
     return copy.deepcopy(value)
+
+
+def requires_dynamic_derived_projection(
+    execution: Json,
+    definition: Json | None = None,
+) -> bool:
+    """Whether static root-task replacement would lose an execution position."""
+    identities = [
+        _identity_from_json(reference["identity"]) for reference in execution["source_checkpoints"]
+    ]
+    if any(_root_task_index(identity) is None for identity in identities):
+        return True
+    if len({identity.node_pointer for identity in identities}) != len(identities):
+        return True
+    if any(
+        item.get("task_kind")
+        in {"switch", "for", "do", "codexbridge-loop-control", "codexbridge-workflow"}
+        for item in execution["plan"]["items"]
+    ):
+        return True
+    if definition is not None:
+        task_specs = _definition_task_specs(definition)
+        for reference in execution["replay_prefix"]:
+            identity = _identity_from_json(reference["identity"])
+            task_spec = task_specs.get(identity.node_pointer)
+            if task_spec is not None and _task_kind(task_spec) in {
+                "switch",
+                "for",
+                "do",
+                "codexbridge-loop-control",
+            }:
+                return True
+    return False
+
+
+def project_derived_execution_overlay(
+    execution: Json,
+    task_map: Mapping[str, tuple[str, str, Json]],
+    source_records: Mapping[
+        str, tuple[ExecutionCheckpointRecord, ExecutionCheckpointRecord | None]
+    ],
+) -> tuple[
+    dict[tuple[str, str, tuple[int, ...], int], Json], tuple[str, str, tuple[int, ...], int]
+]:
+    """Pin each replayed nested or repeated invocation independently by identity."""
+    validate_derived_execution(execution)
+    overlay: dict[tuple[str, str, tuple[int, ...], int], Json] = {}
+
+    def add(identity_value: object, task_spec: Json) -> NodeInvocationIdentity:
+        identity = _identity_from_json(identity_value)
+        if identity.node_pointer not in task_map:
+            raise DerivedExecutionError()
+        key = (identity.node_pointer, identity.scope, identity.iteration_vector, identity.ordinal)
+        if key in overlay:
+            raise DerivedExecutionError()
+        overlay[key] = copy.deepcopy(task_spec)
+        return identity
+
+    for reference in execution["replay_prefix"]:
+        identity = _identity_from_json(reference["identity"])
+        records = source_records.get(_identity_key(identity))
+        task = task_map.get(identity.node_pointer)
+        if records is None or task is None or records[1] is None:
+            raise DerivedExecutionError()
+        task_name, _operation, task_spec = task
+        control_kind = _task_kind(task_spec) in {
+            "switch",
+            "for",
+            "do",
+            "codexbridge-loop-control",
+        }
+        replay_task = (
+            {task_name: copy.deepcopy(task_spec)}
+            if control_kind
+            else _replay_task(task_name, task_spec, records[0], records[1])
+        )
+        add(reference["identity"], replay_task[task_name])
+
+    for item in execution["plan"]["items"]:
+        identity = _identity_from_json(item["identity"])
+        records = source_records.get(_identity_key(identity))
+        task = task_map.get(identity.node_pointer)
+        if records is None or task is None:
+            raise DerivedExecutionError()
+        task_name, _operation, task_spec = task
+        task_kind = _task_kind(task_spec)
+        if item.get("task_kind") != task_kind:
+            raise DerivedExecutionError()
+        input_value = item["input"]
+        action = item["action"]
+        if task_kind in {"switch", "for", "do", "codexbridge-loop-control"}:
+            if action != "execute" or records[1] is None:
+                raise DerivedExecutionError()
+            replay_task = _planned_input_task(task_name, task_spec, input_value)
+        elif action in {"reuse", "skip_candidate"}:
+            post = records[1]
+            if post is None:
+                raise DerivedExecutionError()
+            output = item.get("output")
+            if (
+                type(output) is not dict
+                or output.get("present") is not True
+                or "value" not in output
+            ):
+                raise DerivedExecutionError()
+            if _has_restorable_variable_mutation(task_spec, post):
+                replay_task = _variable_mutation_task(
+                    task_name,
+                    task_spec,
+                    input_value,
+                    output_override=output["value"],
+                )
+            else:
+                replay_task = _pinned_output_task(
+                    task_name, task_spec, input_value, output["value"]
+                )
+        elif action == "execute":
+            if _operation == "call" and task_spec.get("call") != "codexbridge-variable":
+                raise DerivedExecutionError()
+            replay_task = _planned_input_task(task_name, task_spec, input_value)
+        else:
+            raise DerivedExecutionError()
+        add(item["identity"], replay_task[task_name])
+
+    last_identity = _identity_from_json(execution["plan"]["items"][-1]["identity"])
+    end = (
+        last_identity.node_pointer,
+        last_identity.scope,
+        last_identity.iteration_vector,
+        last_identity.ordinal,
+    )
+    return overlay, end
 
 
 def project_derived_definition(
@@ -607,7 +861,10 @@ def _replay_task(
     ):
         raise DerivedExecutionError()
     state = post.control.state if type(post.control.state) is dict else {}
-    if state.get("branch") != "continue":
+    branch = state.get("branch")
+    if branch not in {"continue", "exit"} and type(branch) is not str:
+        raise DerivedExecutionError()
+    if branch != task_spec.get("then", "continue"):
         raise DerivedExecutionError()
     if _has_restorable_variable_mutation(task_spec, post):
         return _variable_mutation_task(
@@ -685,10 +942,12 @@ def _pinned_output_task(
     input_value: Json,
     output: Any,
 ) -> Json:
-    spec: Json = {"set": canonical_json(output)}
+    spec: Json = {"set": "${" + canonical_json(output) + "}"}
     _apply_input_override(spec, input_value)
     if "export" in source_spec:
         spec["export"] = copy.deepcopy(source_spec["export"])
+    if "then" in source_spec:
+        spec["then"] = source_spec["then"]
     return {task_name: spec}
 
 
@@ -773,6 +1032,101 @@ def _identity_json(identity: NodeInvocationIdentity) -> Json:
 
 def _identity_key(identity: NodeInvocationIdentity) -> str:
     return sha256_json(_identity_json(identity))
+
+
+def _definition_task_specs(definition: Json) -> dict[str, Json]:
+    result: dict[str, Json] = {}
+
+    def walk(tasks: object, scope_pointer: str) -> None:
+        if type(tasks) is not list:
+            return
+        for index, entry in enumerate(tasks):
+            if type(entry) is not dict or len(entry) != 1:
+                continue
+            task_name, task_spec = next(iter(entry.items()))
+            if type(task_name) is not str or type(task_spec) is not dict:
+                continue
+            pointer = f"{scope_pointer}/{index}/{_escape_pointer(task_name)}"
+            result[pointer] = task_spec
+            if _task_kind(task_spec) in {"do", "for"}:
+                walk(task_spec.get("do"), f"{pointer}/do")
+
+    walk(definition.get("do"), "/do")
+    return result
+
+
+def _task_kind(task: Json) -> str:
+    called = task.get("call")
+    if type(called) is str:
+        return called
+    for key in ("switch", "for", "do", "set"):
+        if key in task:
+            return key
+    return "unknown"
+
+
+def _verified_next_identity(
+    inspector: DataInspector,
+    target: InspectionTarget,
+    identities: list[NodeInvocationIdentity],
+    index: int,
+    call_paths: Mapping[NodeInvocationIdentity, list[Any]],
+    call_path_for: Callable[[NodeInvocationIdentity], list[Any]] | None = None,
+) -> bool:
+    identity = identities[index]
+    call_path = call_paths.get(identity)
+    if call_path is None:
+        return False
+    try:
+        _, _, post = inspector.inspect_records(target, identity)
+    except Exception:
+        return False
+    if (
+        post is None
+        or post.next_position is None
+        or not post.next_position.present
+        or not post.control.present
+        or type(post.control.state) is not dict
+    ):
+        return False
+    next_position = post.next_position.value
+    state = post.control.state
+    if (
+        type(next_position) is not dict
+        or state.get("scope") != identity.scope
+        or state.get("node_pointer") != identity.node_pointer
+        or state.get("task_ordinal") != identity.ordinal
+        or state.get("next_position") != next_position
+    ):
+        return False
+    following = None
+    for candidate in identities[index + 1 :]:
+        if (
+            candidate.scope != identity.scope
+            or candidate.iteration_vector != identity.iteration_vector
+            or candidate.execution_id != identity.execution_id
+            or candidate.definition_id != identity.definition_id
+            or candidate.definition_revision != identity.definition_revision
+        ):
+            continue
+        candidate_path = call_paths.get(candidate)
+        if candidate_path is None and call_path_for is not None:
+            try:
+                resolved_path = call_path_for(candidate)
+            except Exception:
+                continue
+            if type(resolved_path) is not list:
+                continue
+            candidate_path = resolved_path
+        if candidate_path == call_path:
+            following = candidate
+            break
+    if following is None:
+        return next_position.get("scope_terminal") is True
+    return (
+        next_position.get("scope_terminal") is False
+        and next_position.get("node_pointer") == following.node_pointer
+    )
 
 
 def _root_task_index(identity: NodeInvocationIdentity) -> int | None:

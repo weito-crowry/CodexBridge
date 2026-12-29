@@ -17,6 +17,7 @@ from codex_bridge.workflows.execution_checkpoints import (
     NodeInvocationIdentity,
     VersionedControlPayload,
 )
+from codex_bridge.workflows.execution_plan import WorkflowExecutionPlanner
 from codex_bridge.workflows.recovery_analyzer import RecoveryAnalyzer
 from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
 from tests.test_workflow_data_inspector import _invocation
@@ -69,6 +70,7 @@ def _fixture(
     include_post_variables: bool = True,
     include_post_control: bool = True,
     include_post_evidence: bool = False,
+    include_agent_invocation: bool = False,
 ) -> tuple[Any, list[NodeInvocationIdentity]]:
     run = _strict_run(tmp_path)
     first = _invocation(run)
@@ -103,7 +105,9 @@ def _fixture(
         first_post.update(next_position=first_next, control=_control(first, first_next))
         second_post.update(next_position=terminal, control=_control(second, terminal))
     if include_post_evidence:
-        first_post["evidence_refs"] = _agent_evidence()
+        first_post["evidence_refs"] = _agent_evidence(
+            first.invocation_id if include_agent_invocation else None
+        )
     store.append_post(first, **first_post)
     store.append_pre(second, effective_input="recorded", input_origin="EXECUTED")
     store.append_post(second, **second_post)
@@ -111,11 +115,106 @@ def _fixture(
     return run, [first, second, third]
 
 
-def _agent_evidence() -> tuple[EvidenceReference, ...]:
+def test_call_paths_separate_resume_and_inherited_inputs() -> None:
+    planner = object.__new__(WorkflowExecutionPlanner)
+    call_a = [{"node_pointer": "/do/0/child", "iteration_vector": [0]}]
+    call_b = [{"node_pointer": "/do/0/child", "iteration_vector": [1]}]
+    paths = {
+        "parent-a": {"calls": call_a},
+        "parent-b": {"calls": call_b},
+        "child-a-next": {"calls": call_a},
+    }
+    planner._pins = SimpleNamespace(address=lambda source, _root: source)
+    planner._inspector = SimpleNamespace(
+        inspect_records=lambda _target, identity: (
+            SimpleNamespace(pre=SimpleNamespace(source=paths[identity.execution_id])),
+            None,
+            None,
+        )
+    )
+    summary = {
+        "scope_terminal": False,
+        "scope_node_pointer": "/do/1",
+        "task_index": 0,
+        "node_pointer": "/do/1/work",
+    }
+    planner._validate_next_position = lambda *_args: (True, summary, None)
+    identity_args = {
+        "definition_id": "definition",
+        "definition_revision": 1,
+        "iteration_vector": (0,),
+        "ordinal": 1,
+        "scope": "child[0]",
+    }
+    selected = NodeInvocationIdentity(
+        execution_id="parent-a",
+        node_pointer="/do/0/start",
+        invocation_id="start-a",
+        **identity_args,
+    )
+    wrong_child = NodeInvocationIdentity(
+        execution_id="parent-b",
+        node_pointer="/do/1/work",
+        invocation_id="work-b",
+        **identity_args,
+    )
+    right_child = NodeInvocationIdentity(
+        execution_id="child-a-next",
+        node_pointer="/do/1/work",
+        invocation_id="work-a",
+        **identity_args,
+    )
+    identities = [selected, wrong_child, right_child]
+    selected_address = {"calls": call_a}
+
+    indices, _position, issue = planner._select_indices(
+        "resume",
+        identities,
+        0,
+        SimpleNamespace(next_position=SimpleNamespace(present=True)),
+        selected_address,
+        None,
+        SimpleNamespace(),
+    )
+    assert indices == [2]
+    assert issue is None
+
+    inherited = planner._input_resolution(
+        None,
+        None,
+        SimpleNamespace(effective_input=SimpleNamespace(present=True, value="saved")),
+        {},
+        right_child,
+        2,
+        identities,
+        {
+            selected: {"action": "execute", "output": {"present": True, "value": "from-a"}},
+            wrong_child: {
+                "action": "execute",
+                "output": {"present": True, "value": "from-b"},
+            },
+        },
+        {},
+        None,
+        lambda candidate: (None, None, None),
+        lambda candidate: (
+            {"calls": paths[candidate.execution_id]["calls"]},
+            {},
+            None,
+        ),
+        lambda: None,
+    )
+    assert inherited["value"] == "from-a"
+
+
+def _agent_evidence(invocation_id: str | None = None) -> tuple[EvidenceReference, ...]:
+    result_identity: dict[str, Any] = {"dispatch_state": "ACCEPTED"}
+    if invocation_id is not None:
+        result_identity["invocation_id"] = invocation_id
     return (
         EvidenceReference("agent-request", {"id": "request-1"}, "a" * 64),
         EvidenceReference("agent-dispatch-receipt", {"dispatch_state": "ACCEPTED"}, "b" * 64),
-        EvidenceReference("agent-result", {"dispatch_state": "ACCEPTED"}, "c" * 64),
+        EvidenceReference("agent-result", result_identity, "c" * 64),
     )
 
 
@@ -134,7 +233,7 @@ def _complete_agent_post(run: Any, identity: NodeInvocationIdentity) -> None:
         output_origin="EXECUTED",
         next_position=terminal,
         control=_control(identity, terminal),
-        evidence_refs=_agent_evidence(),
+        evidence_refs=_agent_evidence(identity.invocation_id),
     )
 
 
@@ -157,6 +256,19 @@ def _stub_verified_recovery(
             digest_sha256=reference.digest_sha256,
         )
         for reference in post.evidence_refs
+    )
+    saved_result = next(
+        reference for reference in post.evidence_refs if reference.evidence_type == "agent-result"
+    )
+    findings += (
+        SimpleNamespace(
+            evidence_type="agent_saved_text",
+            status=status,
+            execution_id=identity.execution_id,
+            invocation_id=identity.invocation_id,
+            node_pointer=identity.node_pointer,
+            digest_sha256=saved_result.digest_sha256,
+        ),
     )
     analysis = SimpleNamespace(binding_status="verified", evidence=findings)
 
@@ -412,12 +524,19 @@ def test_output_pin_reports_each_missing_state_evidence(
     assert item["reason"] == expected_reason
     assert item["state_evidence"]["sufficient"] is False
     assert item["state_evidence"]["checks"][missing]["status"] == "missing"
+    if missing == "side_effect":
+        assert (
+            item["state_evidence"]["checks"]["side_effect"]["verification"][
+                "agent_saved_text_reparse"
+            ]
+            == "missing"
+        )
 
 
 def test_output_pin_rejects_mismatched_side_effect_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    run, identities = _fixture(tmp_path, include_post_evidence=True)
+    run, identities = _fixture(tmp_path, include_post_evidence=True, include_agent_invocation=True)
     first = identities[0]
     _save_profile(run, "evidence-mismatch", [_pin(first, "POST", "fixed-output")])
     _stub_verified_recovery(monkeypatch, run, first, status="mismatch")
@@ -447,6 +566,10 @@ def test_output_pin_rejects_mismatched_side_effect_evidence(
     assert item["action"] == "unresolved"
     assert item["reason"] == "side_effect_evidence_mismatch"
     assert item["state_evidence"]["checks"]["side_effect"]["status"] == "mismatch"
+    assert (
+        item["state_evidence"]["checks"]["side_effect"]["verification"]["agent_saved_text_reparse"]
+        == "mismatch"
+    )
 
 
 def test_completed_side_effect_does_not_reuse_while_upstream_is_unresolved(
@@ -575,6 +698,12 @@ def test_side_effect_without_post_is_unresolved_and_preview_does_not_write(
             "origin": "EXECUTED",
             "status": "reused",
         }
+        assert (
+            reused["items"][0]["state_evidence"]["checks"]["side_effect"]["verification"][
+                "agent_saved_text_reparse"
+            ]
+            == "verified"
+        )
         assert before_reuse == after_reuse
 
         changed_input = _preview(

@@ -111,6 +111,7 @@ class WorkflowExecutionPlanner:
             selected_post,
             selected_address,
             root,
+            target,
         )
         truncated = len(indices) > _MAX_PREVIEW_ITEMS
         indices = indices[:_MAX_PREVIEW_ITEMS]
@@ -238,23 +239,6 @@ class WorkflowExecutionPlanner:
                 if post_record is None:
                     action = "unresolved"
                     action_reason = "side_effect_state_unknown"
-                elif not evidence["sufficient"]:
-                    action = "unresolved"
-                    action_reason = "completed_side_effect_state_evidence_missing"
-                    output_resolution = {
-                        "source": "checkpoint",
-                        "present": post_record.effective_output.present
-                        if post_record.effective_output is not None
-                        else False,
-                        **(
-                            {"value": post_record.effective_output.value}
-                            if post_record.effective_output is not None
-                            and post_record.effective_output.present
-                            else {}
-                        ),
-                        "status": "unresolved",
-                    }
-                    state_evidence = evidence
                 elif input_changed:
                     action = "unresolved"
                     action_reason = "completed_side_effect_input_changed"
@@ -273,6 +257,23 @@ class WorkflowExecutionPlanner:
                         "present": True,
                         "value": post_record.effective_output.value,
                         "origin": post_record.output_origin,
+                        "status": "unresolved",
+                    }
+                    state_evidence = evidence
+                elif not evidence["sufficient"]:
+                    action = "unresolved"
+                    action_reason = "completed_side_effect_state_evidence_missing"
+                    output_resolution = {
+                        "source": "checkpoint",
+                        "present": post_record.effective_output.present
+                        if post_record.effective_output is not None
+                        else False,
+                        **(
+                            {"value": post_record.effective_output.value}
+                            if post_record.effective_output is not None
+                            and post_record.effective_output.present
+                            else {}
+                        ),
                         "status": "unresolved",
                     }
                     state_evidence = evidence
@@ -394,7 +395,12 @@ class WorkflowExecutionPlanner:
             if next_position.get("scope_terminal") is True:
                 continue
             next_identity = _next_same_scope_identity(
-                identities, list_index, identity.scope, identity.iteration_vector
+                identities,
+                list_index,
+                identity.scope,
+                identity.iteration_vector,
+                stored_item["call_path"],
+                address_for,
             )
             if next_identity is None or next_identity.node_pointer != next_position.get(
                 "node_pointer"
@@ -454,6 +460,23 @@ class WorkflowExecutionPlanner:
                 return rows
             offset += len(page)
 
+    def invocations(self, target: InspectionTarget) -> list[NodeInvocationIdentity]:
+        """Return the exact ordered invocation identities for an inspected execution."""
+        return self._all_invocations(target)
+
+    def invocation_call_path(
+        self,
+        target: InspectionTarget,
+        identity: NodeInvocationIdentity,
+        root: StrictDefinitionRevision,
+    ) -> list[Json]:
+        """Return the pinned child-call path for one saved invocation."""
+        inspected, _, _ = self._inspector.inspect_records(target, identity)
+        call_path = self._pins.address(inspected.pre.source, root)["calls"]
+        if type(call_path) is not list or any(type(item) is not dict for item in call_path):
+            raise ExecutionPlanError()
+        return call_path
+
     def _explicit_inputs(
         self,
         explicit_inputs: list[Json],
@@ -492,6 +515,7 @@ class WorkflowExecutionPlanner:
         selected_post: ExecutionCheckpointRecord | None,
         selected_address: Json,
         root: StrictDefinitionRevision,
+        target: InspectionTarget,
     ) -> tuple[list[int], Json | None, Json | None]:
         if mode == "single":
             return [selected_index], None, None
@@ -521,6 +545,10 @@ class WorkflowExecutionPlanner:
                 if candidate.node_pointer == summary["node_pointer"]
                 and candidate.scope == identities[selected_index].scope
                 and candidate.iteration_vector == identities[selected_index].iteration_vector
+                and self._pins.address(
+                    self._inspector.inspect_records(target, candidate)[0].pre.source, root
+                )["calls"]
+                == selected_address["calls"]
             ),
             None,
         )
@@ -667,12 +695,14 @@ class WorkflowExecutionPlanner:
 
         input_config = task.get("input", {})
         input_expression = type(input_config) is dict and "from" in input_config
+        call_path = address_for(identity)[0]["calls"]
         prior_index = next(
             (
                 candidate_index
                 for candidate_index in range(index - 1, -1, -1)
                 if identities[candidate_index].scope == identity.scope
                 and identities[candidate_index].iteration_vector == identity.iteration_vector
+                and address_for(identities[candidate_index])[0]["calls"] == call_path
             ),
             None,
         )
@@ -827,12 +857,16 @@ def _next_same_scope_identity(
     index: int,
     scope: str,
     iteration_vector: tuple[int, ...],
+    call_path: Json,
+    address_for: Callable[[NodeInvocationIdentity], tuple[Json, Json, Json]],
 ) -> NodeInvocationIdentity | None:
     return next(
         (
             identity
             for identity in identities[index + 1 :]
-            if identity.scope == scope and identity.iteration_vector == iteration_vector
+            if identity.scope == scope
+            and identity.iteration_vector == iteration_vector
+            and address_for(identity)[0]["calls"] == call_path
         ),
         None,
     )
@@ -985,6 +1019,58 @@ def _side_effect_evidence(
             "verified",
         )
 
+    reparse_reason: str | None = None
+    if call == "codexbridge-agent":
+        agent_results = [
+            reference
+            for reference in post.evidence_refs
+            if reference.evidence_type == "agent-result"
+        ]
+        if not agent_results:
+            verification["agent_saved_text_reparse"] = "missing"
+        elif not analysis_loaded:
+            analysis = analyze_recovery()
+            analysis_loaded = True
+        if agent_results and analysis is None:
+            verification["agent_saved_text_reparse"] = "unavailable"
+        elif agent_results and analysis is not None:
+            reparse_statuses: list[str] = []
+            for reference in agent_results:
+                identity_payload = reference.identity
+                invocation_id = (
+                    identity_payload.get("invocation_id")
+                    if type(identity_payload) is dict
+                    else None
+                )
+                if type(invocation_id) is not str or not invocation_id:
+                    reparse_statuses.append("missing")
+                    continue
+                findings = [
+                    finding
+                    for finding in analysis.evidence
+                    if finding.evidence_type == "agent_saved_text"
+                    and finding.execution_id == identity.execution_id
+                    and finding.invocation_id == invocation_id
+                    and finding.node_pointer == identity.node_pointer
+                    and finding.digest_sha256 == reference.digest_sha256
+                ]
+                if not findings:
+                    reparse_statuses.append("missing")
+                else:
+                    reparse_statuses.extend(finding.status for finding in findings)
+                    if reparse_reason is None:
+                        reason_code = getattr(findings[0], "reason_code", None)
+                        if type(reason_code) is str:
+                            reparse_reason = reason_code
+            verification["agent_saved_text_reparse"] = next(
+                (
+                    status
+                    for status in ("mismatch", "unavailable", "unsupported", "missing")
+                    if status in reparse_statuses
+                ),
+                "verified",
+            )
+
     status = next(
         (
             value
@@ -996,13 +1082,16 @@ def _side_effect_evidence(
     missing = sorted(
         evidence_type for evidence_type, value in verification.items() if value == "missing"
     )
-    return {
+    result = {
         "status": status,
         "required_types": sorted(required),
         "present_types": evidence_types,
         **({"missing_types": missing} if missing else {}),
         "verification": verification,
     }
+    if reparse_reason is not None:
+        result["agent_reparse_reason"] = reparse_reason
+    return result
 
 
 def _earlier_frontier(current: Json | None, candidate: Json) -> Json:
