@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from codex_bridge.git_tools import _GitOutput
 from codex_bridge.workflows import worktree_cleanup as cleanup_module
 from codex_bridge.workflows.git_worktree import WorktreeClaimStore, _common_dir
 from codex_bridge.workflows.service import _RunInspection
@@ -161,6 +162,224 @@ def test_apply_removes_only_native_worktree_and_keeps_branch(tmp_path: Path) -> 
     assert not fixture.worktree.exists()
     assert _git(fixture.repo, "rev-parse", fixture.branch) == fixture.implementation
     assert fixture.branch in _git(fixture.repo, "branch", "--list", "--format=%(refname)")
+
+
+def test_nonzero_remove_after_complete_deletion_reports_removed_with_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _make_fixture(tmp_path)
+    original_run = cleanup_module._git_run
+
+    def remove_then_fail(args: list[str], *, cwd: str, output_limit: int = 256 * 1024):
+        result = original_run(args, cwd=cwd, output_limit=output_limit)
+        if args[:2] == ["worktree", "remove"]:
+            assert result.returncode == 0
+            return _GitOutput(
+                1, b"", b"fatal: remove reported an error after cleanup", False, False
+            )
+        return result
+
+    monkeypatch.setattr(cleanup_module, "_git_run", remove_then_fail)
+
+    result = _cleanup(fixture).cleanup_task(501, apply=True)
+
+    assert result["status"] == "removed"
+    assert result["reason"] == "removed_after_git_failure"
+    assert result["warning"] == "git_reported_failure_after_worktree_disappeared"
+    assert result["git_returncode"] == 1
+    assert result["git_stderr"] == "fatal: remove reported an error after cleanup"
+    assert not fixture.worktree.exists()
+    assert _git(fixture.repo, "rev-parse", fixture.branch) == fixture.implementation
+
+
+def test_rmdir_failure_is_partial_and_next_apply_recovers_empty_orphan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _make_fixture(tmp_path)
+    original_run = cleanup_module._git_run
+
+    def remove_leave_empty_directory(args: list[str], *, cwd: str, output_limit: int = 256 * 1024):
+        result = original_run(args, cwd=cwd, output_limit=output_limit)
+        if args[:2] == ["worktree", "remove"]:
+            assert result.returncode == 0
+            fixture.worktree.mkdir()
+            return _GitOutput(1, b"", b"fatal: simulated post-remove failure", False, False)
+        return result
+
+    monkeypatch.setattr(cleanup_module, "_git_run", remove_leave_empty_directory)
+    original_rmdir = Path.rmdir
+
+    def fail_target_rmdir(path: Path) -> None:
+        if path == fixture.worktree:
+            raise PermissionError(5, "simulated access denied", os.fspath(path))
+        original_rmdir(path)
+
+    monkeypatch.setattr(Path, "rmdir", fail_target_rmdir)
+    cleanup = _cleanup(fixture)
+
+    first = cleanup.cleanup_task(501, apply=True)
+
+    assert first["status"] == "partial_removed"
+    assert first["reason"] == "empty_directory_cleanup_failed"
+    assert first["cleanup_error"] == "PermissionError (errno=5)"
+    assert first["git_returncode"] == 1
+    assert fixture.worktree.is_dir()
+    assert list(fixture.worktree.iterdir()) == []
+
+    monkeypatch.setattr(Path, "rmdir", original_rmdir)
+
+    def reject_git_remove(args: list[str], *, cwd: str, output_limit: int = 256 * 1024):
+        if args[:2] == ["worktree", "remove"]:
+            pytest.fail("recovery must not retry git worktree remove after registration vanished")
+        return original_run(args, cwd=cwd, output_limit=output_limit)
+
+    monkeypatch.setattr(cleanup_module, "_git_run", reject_git_remove)
+    second = cleanup.cleanup_task(501, apply=True)
+
+    assert second["status"] == "removed"
+    assert second["reason"] == "orphan_empty_directory_recovered"
+    assert second["warning"] == "git_worktree_registration_already_missing"
+    assert not fixture.worktree.exists()
+    assert _git(fixture.repo, "rev-parse", fixture.branch) == fixture.implementation
+
+
+def test_nonempty_orphan_after_nonzero_remove_is_never_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _make_fixture(tmp_path)
+    original_run = cleanup_module._git_run
+
+    def remove_leave_user_file(args: list[str], *, cwd: str, output_limit: int = 256 * 1024):
+        result = original_run(args, cwd=cwd, output_limit=output_limit)
+        if args[:2] == ["worktree", "remove"]:
+            assert result.returncode == 0
+            fixture.worktree.mkdir()
+            (fixture.worktree / "keep.txt").write_text("user data\n", encoding="utf-8")
+            return _GitOutput(1, b"", b"fatal: simulated post-remove failure", False, False)
+        return result
+
+    monkeypatch.setattr(cleanup_module, "_git_run", remove_leave_user_file)
+
+    result = _cleanup(fixture).cleanup_task(501, apply=True)
+
+    assert result["status"] == "partial_removed"
+    assert result["reason"] == "unregistered_nonempty_directory_remains"
+    assert (fixture.worktree / "keep.txt").read_text(encoding="utf-8") == "user data\n"
+
+
+def test_reparse_orphan_after_nonzero_remove_is_never_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _make_fixture(tmp_path)
+    original_run = cleanup_module._git_run
+    original_reparse_check = cleanup_module._is_symlink_or_junction
+    reparse_active = False
+
+    def remove_leave_reparse_path(args: list[str], *, cwd: str, output_limit: int = 256 * 1024):
+        nonlocal reparse_active
+        result = original_run(args, cwd=cwd, output_limit=output_limit)
+        if args[:2] == ["worktree", "remove"]:
+            assert result.returncode == 0
+            fixture.worktree.mkdir()
+            reparse_active = True
+            return _GitOutput(1, b"", b"fatal: simulated post-remove failure", False, False)
+        return result
+
+    def detect_reparse(path: Path) -> bool:
+        return (reparse_active and path == fixture.worktree) or original_reparse_check(path)
+
+    monkeypatch.setattr(cleanup_module, "_git_run", remove_leave_reparse_path)
+    monkeypatch.setattr(cleanup_module, "_is_symlink_or_junction", detect_reparse)
+
+    result = _cleanup(fixture).cleanup_task(501, apply=True)
+
+    assert result["status"] == "partial_removed"
+    assert result["reason"] == "worktree_path_reparse_point"
+    assert fixture.worktree.is_dir()
+
+
+def test_claim_blocks_recovery_of_unregistered_empty_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _make_fixture(tmp_path)
+    _git(fixture.repo, "worktree", "remove", "--", os.fspath(fixture.worktree))
+    fixture.worktree.mkdir()
+    _add_claim(fixture)
+
+    original_run = cleanup_module._git_run
+
+    def reject_git_remove(args: list[str], *, cwd: str, output_limit: int = 256 * 1024):
+        if args[:2] == ["worktree", "remove"]:
+            pytest.fail("a held claim must prevent cleanup")
+        return original_run(args, cwd=cwd, output_limit=output_limit)
+
+    monkeypatch.setattr(cleanup_module, "_git_run", reject_git_remove)
+
+    result = _cleanup(fixture).cleanup_task(501, apply=True)
+
+    assert result["status"] == "retained"
+    assert result["reason"] == "claim_present"
+    assert fixture.worktree.is_dir()
+
+
+def test_branch_change_after_nonzero_remove_keeps_orphan_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _make_fixture(tmp_path)
+    original_run = cleanup_module._git_run
+
+    def remove_then_change_branch(args: list[str], *, cwd: str, output_limit: int = 256 * 1024):
+        result = original_run(args, cwd=cwd, output_limit=output_limit)
+        if args[:2] == ["worktree", "remove"]:
+            assert result.returncode == 0
+            fixture.worktree.mkdir()
+            _git(fixture.repo, "update-ref", fixture.branch, fixture.base)
+            return _GitOutput(1, b"", b"fatal: simulated post-remove failure", False, False)
+        return result
+
+    monkeypatch.setattr(cleanup_module, "_git_run", remove_then_change_branch)
+
+    result = _cleanup(fixture).cleanup_task(501, apply=True)
+
+    assert result["status"] == "partial_removed"
+    assert result["reason"] == "branch_changed_after_removal"
+    assert fixture.worktree.is_dir()
+    assert _git(fixture.repo, "rev-parse", fixture.branch) == fixture.base
+
+
+def test_git_failure_diagnostic_is_bounded_and_redacts_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _make_fixture(tmp_path)
+    original_run = cleanup_module._git_run
+    secret = b"Authorization: Bearer supersecret123 https://user:password@host.example "
+
+    def report_timeout(args: list[str], *, cwd: str, output_limit: int = 256 * 1024):
+        if args[:2] == ["worktree", "remove"]:
+            return _GitOutput(
+                124,
+                b"",
+                secret + b"diagnostic " * 300,
+                True,
+                True,
+            )
+        return original_run(args, cwd=cwd, output_limit=output_limit)
+
+    monkeypatch.setattr(cleanup_module, "_git_run", report_timeout)
+
+    result = _cleanup(fixture).cleanup_task(501, apply=True)
+    json_result = cleanup_module.json.dumps(result)
+
+    assert result["status"] == "retained"
+    assert result["git_returncode"] == 124
+    assert result["git_timed_out"] is True
+    assert result["git_output_truncated"] is True
+    assert result["git_launch_failed"] is False
+    assert len(result["git_stderr"]) <= cleanup_module._GIT_DIAGNOSTIC_LIMIT + 3
+    assert "supersecret123" not in json_result
+    assert "user:password" not in json_result
+    assert "[REDACTED]" in result["git_stderr"]
+    assert fixture.worktree.is_dir()
 
 
 def test_default_plan_is_dry_run(tmp_path: Path) -> None:
@@ -368,7 +587,7 @@ def test_allowlisted_regenerable_cache_uses_force(tmp_path: Path) -> None:
 
     result = _cleanup(fixture).cleanup_task(501, apply=True)
 
-    assert result["status"] == "removed"
+    assert result["status"] == "removed", result
     assert result["force_used"] is True
     assert not fixture.worktree.exists()
     assert _git(fixture.repo, "rev-parse", fixture.branch) == fixture.implementation
