@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from ..git_tools import _GitOutput
 from .git_commit import _CommitPrimitiveFailure, _workspace_and_repo
 from .git_commit import _run as _git_run
 from .git_worktree import (
@@ -43,6 +44,15 @@ _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", re.ASCII)
 _OID_IN_TEXT = re.compile(r"(?<![0-9a-f])(?:[0-9a-f]{40}|[0-9a-f]{64})(?![0-9a-f])", re.ASCII)
 _TERMINAL_STATES = frozenset({"succeeded", "failed", "interrupted", "timed_out", "failed_to_start"})
 _REGENERABLE_DIRECTORIES = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
+_GIT_DIAGNOSTIC_LIMIT = 1024
+_BEARER_SECRET = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*")
+_URL_CREDENTIALS = re.compile(r"(?i)(https?://)[^/@\s]+:[^/@\s]+@")
+_NAMED_SECRET = re.compile(
+    r"(?i)\b(authorization|token|password|secret|api[_-]?key|pat)\b(\s*[:=]\s*)[^\s,;]+"
+)
+_KNOWN_TOKEN = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +84,7 @@ class _Evaluation:
     force_required: bool = False
     target_commit: str | None = None
     integration_merge: str | None = None
+    orphan_empty_directory: bool = False
 
 
 class CleanupFailure(RuntimeError):
@@ -132,6 +143,12 @@ class WorktreeCleanup:
                     initial, fresh
                 ):
                     return self._retained(task_id, "revalidation_changed")
+                if fresh.orphan_empty_directory:
+                    return self._remove_empty_unregistered_directory(
+                        task_id,
+                        fresh,
+                        warning="git_worktree_registration_already_missing",
+                    )
                 command = ["worktree", "remove"]
                 if fresh.force_required:
                     command.append("--force")
@@ -143,13 +160,10 @@ class WorktreeCleanup:
                     or result.launch_failed
                     or result.returncode != 0
                 ):
-                    return self._retained(
+                    return self._resolve_failed_remove(
                         task_id,
-                        "worktree_remove_failed",
-                        evidence=evidence,
-                        target_commit=fresh.target_commit,
-                        integration_merge=fresh.integration_merge,
-                        force_used=fresh.force_required,
+                        fresh,
+                        result,
                     )
                 entries = _list_worktrees(os.fspath(self.repo_root))
                 if _entry_at_path(entries, evidence.worktree_path) is not None:
@@ -266,8 +280,14 @@ class WorktreeCleanup:
             entry = _entry_at_path(entries, os.fspath(expected_path))
         except WorktreeFailure:
             return _Evaluation(self._retained(task_id, "worktree_state_unavailable"))
+        orphan_empty_directory = False
         if entry is None:
-            return _Evaluation(self._retained(task_id, "worktree_unregistered"))
+            try:
+                orphan_empty_directory = self._is_empty_ordinary_directory(expected_path)
+            except CleanupFailure as error:
+                return _Evaluation(self._retained(task_id, error.reason))
+            if not orphan_empty_directory:
+                return _Evaluation(self._retained(task_id, "worktree_unregistered"))
 
         selected: RunEvidence | None = None
         for item in implementation_rows:
@@ -278,13 +298,16 @@ class WorktreeCleanup:
             if expected_ref is not None and item.branch_ref != expected_ref:
                 continue
             try:
-                candidate_head = _verify_registered_worktree(
-                    entry,
-                    repository_common_dir=self.repository_common_dir,
-                    worktree_path=os.fspath(expected_path),
-                    branch_ref=item.branch_ref,
-                    allowed_roots=(os.fspath(self.repo_root),),
-                )
+                if entry is None:
+                    candidate_head = _read_local_ref(item.branch_ref, cwd=os.fspath(self.repo_root))
+                else:
+                    candidate_head = _verify_registered_worktree(
+                        entry,
+                        repository_common_dir=self.repository_common_dir,
+                        worktree_path=os.fspath(expected_path),
+                        branch_ref=item.branch_ref,
+                        allowed_roots=(os.fspath(self.repo_root),),
+                    )
             except WorktreeFailure:
                 continue
             if candidate_head == item.implementation_commit:
@@ -331,10 +354,13 @@ class WorktreeCleanup:
                 self._retained(task_id, "claim_store_unavailable", evidence=selected)
             )
 
-        try:
-            cache_present = self._check_worktree_inventory(expected_path)
-        except CleanupFailure as error:
-            return _Evaluation(self._retained(task_id, error.reason, evidence=selected))
+        if orphan_empty_directory:
+            cache_present = False
+        else:
+            try:
+                cache_present = self._check_worktree_inventory(expected_path)
+            except CleanupFailure as error:
+                return _Evaluation(self._retained(task_id, error.reason, evidence=selected))
         public = {
             "task_id": task_id,
             "status": "candidate",
@@ -355,7 +381,260 @@ class WorktreeCleanup:
             force_required=cache_present,
             target_commit=target_commit,
             integration_merge=integration_merge,
+            orphan_empty_directory=orphan_empty_directory,
         )
+
+    def _resolve_failed_remove(
+        self,
+        task_id: int,
+        evaluation: _Evaluation,
+        result: _GitOutput,
+    ) -> dict[str, object]:
+        evidence = evaluation.evidence
+        if evidence is None or evidence.worktree_path is None or evidence.branch_ref is None:
+            return {
+                **self._retained(task_id, "worktree_remove_failed"),
+                **self._git_diagnostic(result),
+            }
+        details = self._git_diagnostic(result)
+        path = Path(evidence.worktree_path)
+        try:
+            entries = _list_worktrees(os.fspath(self.repo_root))
+            registered = _entry_at_path(entries, evidence.worktree_path) is not None
+            path_exists = os.path.lexists(os.fspath(path))
+            is_reparse = _is_symlink_or_junction(path)
+            branch_head = _read_local_ref(evidence.branch_ref, cwd=os.fspath(self.repo_root))
+        except (OSError, WorktreeFailure):
+            return {
+                **evaluation.public,
+                "status": "unknown",
+                "reason": "post_remove_state_unavailable",
+                **details,
+            }
+
+        expected_commit = evaluation.public.get("implementation_commit")
+        if registered:
+            if not path_exists or is_reparse or branch_head != expected_commit:
+                return {
+                    **evaluation.public,
+                    "status": "unknown",
+                    "reason": "post_remove_state_inconsistent",
+                    **details,
+                }
+            return {
+                **evaluation.public,
+                "status": "retained",
+                "reason": "worktree_remove_failed",
+                **details,
+            }
+
+        if branch_head != expected_commit:
+            return {
+                **evaluation.public,
+                "status": "partial_removed",
+                "reason": "branch_changed_after_removal",
+                **details,
+            }
+        if not path_exists:
+            return {
+                **evaluation.public,
+                "status": "removed",
+                "reason": "removed_after_git_failure",
+                "warning": "git_reported_failure_after_worktree_disappeared",
+                **details,
+            }
+        if is_reparse:
+            return {
+                **evaluation.public,
+                "status": "partial_removed",
+                "reason": "worktree_path_reparse_point",
+                **details,
+            }
+        if not path.is_dir():
+            return {
+                **evaluation.public,
+                "status": "partial_removed",
+                "reason": "unregistered_path_remains",
+                **details,
+            }
+        try:
+            if not self._is_empty_ordinary_directory(path):
+                return {
+                    **evaluation.public,
+                    "status": "partial_removed",
+                    "reason": "unregistered_nonempty_directory_remains",
+                    **details,
+                }
+        except CleanupFailure:
+            return {
+                **evaluation.public,
+                "status": "unknown",
+                "reason": "post_remove_state_unavailable",
+                **details,
+            }
+
+        fresh = self._evaluate(task_id)
+        if (
+            fresh.public.get("status") != "candidate"
+            or not fresh.orphan_empty_directory
+            or not self._same_candidate(evaluation, fresh)
+        ):
+            return {
+                **evaluation.public,
+                "status": "partial_removed",
+                "reason": "revalidation_changed",
+                **details,
+            }
+        return self._remove_empty_unregistered_directory(
+            task_id,
+            fresh,
+            warning="git_reported_failure_after_registration_disappeared",
+            git_diagnostic=details,
+        )
+
+    def _remove_empty_unregistered_directory(
+        self,
+        task_id: int,
+        evaluation: _Evaluation,
+        *,
+        warning: str,
+        git_diagnostic: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        evidence = evaluation.evidence
+        if evidence is None or evidence.worktree_path is None or evidence.branch_ref is None:
+            result = self._retained(task_id, "run_binding_unverified")
+            return {**result, **(git_diagnostic or {})}
+        path = Path(evidence.worktree_path)
+        details = git_diagnostic or {}
+        try:
+            self._check_managed_path(path)
+            entries = _list_worktrees(os.fspath(self.repo_root))
+            if _entry_at_path(entries, evidence.worktree_path) is not None:
+                return {
+                    **evaluation.public,
+                    "status": "retained",
+                    "reason": "worktree_registration_reappeared",
+                    **details,
+                }
+            if _read_local_ref(evidence.branch_ref, cwd=os.fspath(self.repo_root)) != (
+                evaluation.public.get("implementation_commit")
+            ):
+                return {
+                    **evaluation.public,
+                    "status": "partial_removed",
+                    "reason": "branch_changed_after_removal",
+                    **details,
+                }
+            if not self._is_empty_ordinary_directory(path):
+                return {
+                    **evaluation.public,
+                    "status": "partial_removed",
+                    "reason": "unregistered_directory_changed",
+                    **details,
+                }
+            path.rmdir()
+        except OSError as error:
+            return {
+                **evaluation.public,
+                "status": "partial_removed",
+                "reason": "empty_directory_cleanup_failed",
+                "cleanup_error": self._os_error_summary(error),
+                **details,
+            }
+        except (CleanupFailure, WorktreeFailure):
+            return {
+                **evaluation.public,
+                "status": "unknown",
+                "reason": "post_remove_state_unavailable",
+                **details,
+            }
+
+        if os.path.lexists(os.fspath(path)) or _is_symlink_or_junction(path):
+            return {
+                **evaluation.public,
+                "status": "partial_removed",
+                "reason": "empty_directory_removal_unverified",
+                **details,
+            }
+        try:
+            if (
+                _entry_at_path(_list_worktrees(os.fspath(self.repo_root)), evidence.worktree_path)
+                is not None
+            ):
+                return {
+                    **evaluation.public,
+                    "status": "partial_removed",
+                    "reason": "worktree_registration_reappeared",
+                    **details,
+                }
+            if _read_local_ref(evidence.branch_ref, cwd=os.fspath(self.repo_root)) != (
+                evaluation.public.get("implementation_commit")
+            ):
+                return {
+                    **evaluation.public,
+                    "status": "partial_removed",
+                    "reason": "branch_changed_after_removal",
+                    **details,
+                }
+        except WorktreeFailure:
+            return {
+                **evaluation.public,
+                "status": "unknown",
+                "reason": "post_remove_state_unavailable",
+                **details,
+            }
+        return {
+            **evaluation.public,
+            "status": "removed",
+            "reason": "removed_after_git_failure"
+            if git_diagnostic
+            else "orphan_empty_directory_recovered",
+            "warning": warning,
+            **details,
+        }
+
+    @staticmethod
+    def _is_empty_ordinary_directory(path: Path) -> bool:
+        if _is_symlink_or_junction(path):
+            return False
+        try:
+            if not path.is_dir():
+                return False
+            with os.scandir(path) as entries:
+                return next(entries, None) is None
+        except OSError:
+            raise CleanupFailure("worktree_state_unavailable") from None
+
+    @staticmethod
+    def _git_diagnostic(result: _GitOutput) -> dict[str, object]:
+        return {
+            "git_returncode": result.returncode,
+            "git_timed_out": result.timed_out,
+            "git_output_truncated": result.truncated,
+            "git_launch_failed": result.launch_failed,
+            "git_stderr": WorktreeCleanup._sanitize_git_stderr(result.stderr),
+        }
+
+    @staticmethod
+    def _sanitize_git_stderr(stderr: bytes) -> str:
+        message = stderr.decode("utf-8", errors="replace")
+        message = "".join(character if character.isprintable() else " " for character in message)
+        message = _BEARER_SECRET.sub("Bearer [REDACTED]", message)
+        message = _URL_CREDENTIALS.sub(r"\1[REDACTED]@", message)
+        message = _NAMED_SECRET.sub(r"\1\2[REDACTED]", message)
+        message = _KNOWN_TOKEN.sub("[REDACTED]", message).strip()
+        if len(message) > _GIT_DIAGNOSTIC_LIMIT:
+            return message[:_GIT_DIAGNOSTIC_LIMIT] + "..."
+        return message
+
+    @staticmethod
+    def _os_error_summary(error: OSError) -> str:
+        error_type = type(error).__name__
+        codes = [f"errno={error.errno}"] if error.errno is not None else []
+        winerror = getattr(error, "winerror", None)
+        if winerror is not None:
+            codes.append(f"winerror={winerror}")
+        return f"{error_type} ({', '.join(codes)})" if codes else error_type
 
     def _expected_worktree_path(self, task_id: int) -> Path:
         if type(task_id) is not int or task_id < 1:
