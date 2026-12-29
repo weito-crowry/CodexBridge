@@ -322,6 +322,37 @@ def _prepare_codexbridge_development_admission(
     ):
         raise WorktreeAdmissionError
     loop_prefix = f"{loop_node_pointer}/do/"
+    loop_tasks = loop_spec["do"]
+    loop_task_names = tuple(next(iter(task)) for task in loop_tasks)
+    if loop_task_names != (
+        "route_session",
+        "implement",
+        "repair",
+        "store_work",
+        "judge",
+        "normalize_review",
+        "store_review",
+    ):
+        raise WorktreeAdmissionError
+    route_session = loop_tasks[0]["route_session"]
+    route_switch = route_session.get("switch") if type(route_session) is dict else None
+    if (
+        type(route_switch) is not list
+        or len(route_switch) != 2
+        or type(route_switch[0]) is not dict
+        or set(route_switch[0]) != {"first"}
+        or type(route_switch[0]["first"]) is not dict
+        or set(route_switch[0]["first"]) != {"when", "then"}
+        or route_switch[0]["first"].get("when")
+        != "${ $cbvars.workflow.work.handle.thread_id==null }"
+        or route_switch[0]["first"].get("then") != "implement"
+        or type(route_switch[1]) is not dict
+        or set(route_switch[1]) != {"later"}
+        or type(route_switch[1]["later"]) is not dict
+        or set(route_switch[1]["later"]) != {"then"}
+        or route_switch[1]["later"].get("then") != "repair"
+    ):
+        raise WorktreeAdmissionError
     top_level_names = {
         next(iter(task)): index for index, task in enumerate(tasks) if type(task) is dict and task
     }
@@ -481,7 +512,9 @@ def _prepare_codexbridge_development_admission(
     work_assignment = variable_assignments["work"]
     review_assignment = variable_assignments["review"]
     if (
-        not _is_top_level_pointer(variable_assignments["prep"].node_pointer)
+        work_assignment.task_name != "store_work"
+        or review_assignment.task_name != "store_review"
+        or not _is_top_level_pointer(variable_assignments["prep"].node_pointer)
         or not work_assignment.node_pointer.startswith(loop_prefix)
         or not review_assignment.node_pointer.startswith(loop_prefix)
     ):

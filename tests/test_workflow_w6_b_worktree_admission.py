@@ -404,6 +404,15 @@ def test_rev7_profile_rejects_workspace_invariant_and_cwd_mismatches(tmp_path: P
     _named_task(bypass_prepare, "route_branch")["switch"][0]["fetch"]["then"] = "collect"
     cases.append(bypass_prepare)
 
+    bypass_work_agent = json.loads(json.dumps(definition))
+    _named_task(bypass_work_agent, "route_session")["switch"][0]["first"]["then"] = "store_work"
+    cases.append(bypass_work_agent)
+
+    injected_loop_set = json.loads(json.dumps(definition))
+    loop = _named_task(injected_loop_set, "implementation_loop")
+    loop["do"].insert(3, {"injected_set": {"set": "${ {handle:{thread_id:$input.thread_id}} }"}})
+    cases.append(injected_loop_set)
+
     changed_continue_thread = json.loads(json.dumps(definition))
     _named_task(changed_continue_thread, "repair")["with"]["session"]["thread_id"] = (
         "${ $cbvars.workflow.args.thread_id }"
