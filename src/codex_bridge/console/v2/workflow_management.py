@@ -399,6 +399,8 @@ class WorkflowV2Feature(QObject):
         self.workspace.history_scope_changed.connect(self._on_history_scope_changed)
         self.workspace.subpage_changed.connect(self._on_workspace_subpage_changed)
         self.workspace.workflow_selected.connect(self._on_workflow_selected)
+        self.workspace.source_run_open_requested.connect(self._on_workflow_selected)
+        self.workspace.debug_panel.derived_run_started.connect(self._on_derived_run_started)
         self.workspace.selection_cleared.connect(self._on_selection_cleared)
         self.definition_adapter.controller.definition_selected.connect(self._on_definition_selected)
         self.definition_adapter.controller.definition_cleared.connect(self._on_definition_cleared)
@@ -634,6 +636,23 @@ class WorkflowV2Feature(QObject):
     def _on_saved_run_accepted(self, workflow_id: str) -> None:
         self.workspace.set_selected_workflow_id(workflow_id)
         self.navigation.select_subpage(RUN_HISTORY_SUBPAGE)
+
+    def _on_derived_run_started(self, payload: object) -> None:
+        if not isinstance(payload, Mapping):
+            return
+        workflow_id = payload.get("workflow_id")
+        source_workflow_id = payload.get("source_workflow_id")
+        if (
+            not isinstance(workflow_id, str)
+            or not workflow_id
+            or not isinstance(source_workflow_id, str)
+            or not source_workflow_id
+        ):
+            return
+        if self.workspace.selected_workflow_id == source_workflow_id:
+            self.controller.saved_run_accepted(workflow_id)
+        else:
+            self.controller._request_list()
 
     def _on_workflow_selected(self, workflow_id: str) -> None:
         self.controller._on_workflow_selected(workflow_id)

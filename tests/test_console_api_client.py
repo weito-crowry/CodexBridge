@@ -140,6 +140,24 @@ def test_debug_workflow_preserves_capacity_error_and_requests_recovery_metadata(
     assert results == [("recovery", 200, {"revision": 4, "pin_keys": []})]
 
 
+def test_debug_workflow_client_posts_preview_reparse_and_start_operations() -> None:
+    _application()
+    replies = [FakeReply(b'{"ok":true}') for _ in range(3)]
+    manager = FakeManager(replies)
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+
+    for operation in ("preview", "reparse", "start"):
+        reply = manager.replies[0]
+        assert client.post_workflow_debug(
+            operation,
+            "test",
+            {"workflow_id": "workflow", "run_id": "run"},
+            key=f"debug-{operation}",
+        )
+        assert manager.requests[-1].url().path() == f"/ui-api/control/workflow-debug/{operation}"
+        reply.finished.emit()
+
+
 def test_api_client_uses_fixed_base_url_and_finished_json_callback() -> None:
     _application()
     reply = FakeReply(b'{"threads":[]}', status=200)

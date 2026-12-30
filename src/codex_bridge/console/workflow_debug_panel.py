@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -70,6 +70,8 @@ class JsonTree(QTreeWidget):
 
 
 class WorkflowDebugPanel(QWidget):
+    derived_run_started = Signal(object)
+
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self._client: Any = None
@@ -87,6 +89,11 @@ class WorkflowDebugPanel(QWidget):
         self._auto_variables = True
         self._recovering = False
         self._active = False
+        self._preview_request: Json | None = None
+        self._preview_digest: str | None = None
+        self._preview_ready = False
+        self._client_request_id: str | None = None
+        self._start_requests: dict[str, Json] = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(5, 4, 5, 4)
         self.status = QLabel(tr("Select a saved run."))
@@ -155,6 +162,29 @@ class WorkflowDebugPanel(QWidget):
         for button in (self.use, self.save, self.remove):
             actions.addWidget(button)
         layout.addLayout(actions)
+        execution = QHBoxLayout()
+        self.mode = QComboBox(self)
+        for mode in ("single", "to", "from", "resume"):
+            self.mode.addItem(tr(mode.title()), mode)
+        self.mode.setAccessibleName(tr("Partial execution mode"))
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.preview_button = QPushButton(tr("Preview execution"), self)
+        self.preview_button.clicked.connect(self._preview_execution)
+        self.reparse_button = QPushButton(tr("Reparse saved Agent"), self)
+        self.reparse_button.clicked.connect(self._reparse_agent)
+        self.start_button = QPushButton(tr("Start derived run"), self)
+        self.start_button.clicked.connect(self._start_derived)
+        execution.addWidget(self.mode)
+        execution.addWidget(self.preview_button)
+        execution.addWidget(self.reparse_button)
+        execution.addWidget(self.start_button)
+        layout.addLayout(execution)
+        self.plan_summary = QPlainTextEdit(self)
+        self.plan_summary.setObjectName("workflowExecutionPreview")
+        self.plan_summary.setReadOnly(True)
+        self.plan_summary.setMaximumHeight(130)
+        self.plan_summary.setPlaceholderText(tr("Preview the selected execution range."))
+        layout.addWidget(self.plan_summary)
         layout.addWidget(self.status)
         self._reset()
 
@@ -208,6 +238,7 @@ class WorkflowDebugPanel(QWidget):
 
     def _reset(self) -> None:
         self._forget()
+        self._invalidate_preview()
         self._identity = {}
         self._profile = None
         self._recovering = False
@@ -223,12 +254,18 @@ class WorkflowDebugPanel(QWidget):
     def _forget(self) -> None:
         pending, self._pending = self._pending, None
         self.rows.setEnabled(True)
-        if pending and pending[1] != "save":
+        if pending and pending[1] not in {"save", "start"}:
             self._client.abort_workflow_request(pending[0])
 
     def _profile_changed(self) -> None:
+        self._invalidate_preview()
         self._reset()
         self.status.setText(tr("Reload to open this profile."))
+
+    def _mode_changed(self) -> None:
+        if self._pending and self._pending[1] == "preview":
+            self._forget()
+        self._invalidate_preview()
 
     def refresh(self) -> None:
         self._page(0)
@@ -250,7 +287,7 @@ class WorkflowDebugPanel(QWidget):
             },
         )
 
-    def _request(self, operation: str, payload: Json) -> None:
+    def _request(self, operation: str, payload: Json, *, start_context: Json | None = None) -> None:
         self._forget()
         ready, token = self._ready()
         send = getattr(self._client, "post_workflow_debug", None)
@@ -259,12 +296,77 @@ class WorkflowDebugPanel(QWidget):
             return
         key = "workflow-debug-" + uuid4().hex
         self._pending = (key, operation)
+        if operation == "start":
+            self.start_button.setEnabled(False)
+        if start_context is not None:
+            self._start_requests[key] = {
+                **start_context,
+                "client_request_id": payload["client_request_id"],
+            }
         self.rows.setEnabled(operation != "save")
         self.status.setText(tr("Loading…"))
         self.save.setEnabled(False)
         self.remove.setEnabled(False)
         if not send(operation, token, payload, key=key) and self._pending == (key, operation):
             self._failed(key, 0, "request_failed")
+
+    def _selected_invocation(self) -> Json | None:
+        index = self.rows.currentIndex()
+        return self._rows[index] if 0 <= index < len(self._rows) else None
+
+    def _preview_execution(self) -> None:
+        invocation = self._selected_invocation()
+        profile = self._profile
+        if (
+            invocation is None
+            or profile is None
+            or type(profile.get("revision")) is not int
+            or profile["revision"] < 1
+        ):
+            return
+        payload: Json = {
+            **self._target,
+            "profile_id": self.profile.text().strip(),
+            "profile_revision": profile["revision"],
+            "mode": self.mode.currentData(),
+            "invocation": invocation,
+        }
+        self._invalidate_preview()
+        self._preview_request = payload
+        self._request("preview", payload)
+
+    def _reparse_agent(self) -> None:
+        invocation = self._selected_invocation()
+        if invocation is None:
+            return
+        self._request("reparse", {**self._target, "invocation": invocation})
+
+    def _start_derived(self) -> None:
+        if not self._preview_ready or self._preview_request is None or self._preview_digest is None:
+            return
+        if self._client_request_id is None:
+            self._client_request_id = uuid4().hex
+        payload = {
+            **self._preview_request,
+            "client_request_id": self._client_request_id,
+            "expected_preview_digest": self._preview_digest,
+        }
+        self._request(
+            "start",
+            payload,
+            start_context={
+                "source_workflow_id": self._target["workflow_id"],
+                "source_run_id": self._target["run_id"],
+            },
+        )
+
+    def _invalidate_preview(self) -> None:
+        self._preview_request = None
+        self._preview_digest = None
+        self._preview_ready = False
+        self._client_request_id = None
+        self.plan_summary.clear()
+        self.start_button.setEnabled(False)
 
     def _profile_request(self) -> Json:
         return {
@@ -273,6 +375,28 @@ class WorkflowDebugPanel(QWidget):
         }
 
     def _success(self, key: str, status: int, payload: object) -> None:
+        start_context = self._start_requests.pop(key, None)
+        if start_context is not None:
+            if self._pending and self._pending[0] == key:
+                self._pending = None
+                self.rows.setEnabled(True)
+            matches_current = (
+                self._active
+                and self._target.get("workflow_id") == start_context["source_workflow_id"]
+                and self._target.get("run_id") == start_context["source_run_id"]
+            )
+            if not isinstance(payload, dict):
+                if matches_current:
+                    self.start_button.setEnabled(self._preview_ready)
+                    self.status.setText(tr("Debug data is unavailable."))
+                return
+            self.derived_run_started.emit({**payload, **start_context})
+            if matches_current:
+                self._invalidate_preview()
+                self.status.setText(
+                    tr("Started derived run {p0}", p0=str(payload.get("run_id", "")))
+                )
+            return
         if not self._pending or self._pending[0] != key:
             return
         op = self._pending[1]
@@ -330,8 +454,46 @@ class WorkflowDebugPanel(QWidget):
                 tr("Profile is too large to display. Replace or unpin the selected fixed value.")
             )
             self._render()
+        elif op == "preview":
+            digest = payload.get("preview_digest")
+            if type(digest) is not str or len(digest) != 64:
+                self._invalidate_preview()
+                self.status.setText(tr("Preview is unavailable."))
+                return
+            self._preview_digest = digest
+            self._preview_ready = _preview_is_executable(payload)
+            self.plan_summary.setPlainText(_preview_summary(payload, digest))
+            self.start_button.setEnabled(self._preview_ready)
+            self.status.setText(
+                tr("Preview is ready to start.")
+                if self._preview_ready
+                else tr("Preview has unresolved items and cannot start.")
+            )
+        elif op == "reparse":
+            self.status.setText(
+                tr("Saved Agent reparse: {p0}", p0=str(payload.get("status", "unavailable")))
+            )
+        elif op == "start":
+            self.status.setText(tr("Derived run request finished."))
 
     def _failed(self, key: str, status: int, code: str) -> None:
+        start_context = self._start_requests.pop(key, None)
+        if start_context is not None:
+            if self._pending and self._pending[0] == key:
+                self._pending = None
+                self.rows.setEnabled(True)
+            if (
+                self._active
+                and self._target.get("workflow_id") == start_context["source_workflow_id"]
+                and self._target.get("run_id") == start_context["source_run_id"]
+            ):
+                if code in {"debug_preview_stale", "debug_plan_unresolved"}:
+                    self._invalidate_preview()
+                    self.status.setText(tr("Preview is no longer executable. Preview again."))
+                else:
+                    self.start_button.setEnabled(self._preview_ready)
+                    self.status.setText(tr("Derived run start failed.") + f" ({status}: {code})")
+            return
         if not self._pending or self._pending[0] != key:
             return
         op = self._pending[1]
@@ -344,6 +506,17 @@ class WorkflowDebugPanel(QWidget):
             self._profile = None
             self._recovering = True
             self._inspect(include_variables=False)
+            return
+        if op == "preview":
+            self._invalidate_preview()
+            self.status.setText(
+                tr("Preview is no longer executable. Preview again.")
+                if code == "debug_preview_stale"
+                else tr("Preview is unavailable.") + f" ({status}: {code})"
+            )
+            return
+        if op == "reparse":
+            self.status.setText(tr("Saved Agent reparse is unavailable.") + f" ({status}: {code})")
             return
         if op == "save" and code == "debug_profile_too_large":
             self.status.setText(tr("Profile is too large to save. Reduce or unpin a fixed value."))
@@ -365,6 +538,7 @@ class WorkflowDebugPanel(QWidget):
         self._inspect()
 
     def _inspect(self, *, include_variables: bool = True) -> None:
+        self._invalidate_preview()
         if self._pending and self._pending[1] in ("save", "profile"):
             return
         self._auto_variables = include_variables
@@ -466,6 +640,7 @@ class WorkflowDebugPanel(QWidget):
     def _mutate(self, change: Json) -> None:
         if self._pending or self._profile is None:
             return
+        self._invalidate_preview()
         self._request(
             "save",
             {
@@ -494,3 +669,100 @@ class WorkflowDebugPanel(QWidget):
                 Path(path).write_text(canonical_json(value) + "\n", encoding="utf-8")
             except (OSError, ValueError):
                 self.status.setText(tr("Could not export JSON."))
+
+
+def _preview_is_executable(payload: Json) -> bool:
+    items = payload.get("items")
+    unresolved = payload.get("unresolved")
+    return (
+        payload.get("dynamic") is False
+        and payload.get("truncated") is False
+        and isinstance(items, list)
+        and bool(items)
+        and isinstance(unresolved, list)
+        and not unresolved
+        and all(
+            isinstance(item, dict) and item.get("action") in {"execute", "reuse", "skip_candidate"}
+            for item in items
+        )
+    )
+
+
+def _preview_summary(payload: Json, digest: str) -> str:
+    lines = [
+        tr("Mode: {p0}", p0=tr(str(payload.get("mode", "unknown")).title())),
+        tr("Preview digest: {p0}", p0=digest),
+    ]
+    target = payload.get("target")
+    target = target if isinstance(target, dict) else {}
+    lines.append(
+        tr(
+            "Target run: {p0} / execution: {p1}",
+            p0=str(target.get("run_id", "unknown")),
+            p1=str(target.get("execution_id", "unknown")),
+        )
+    )
+    selected = target.get("selected")
+    selected = selected if isinstance(selected, dict) else {}
+    lines.append(
+        tr(
+            "Selected: {p0} · {p1} · iter {p2} · #{p3}",
+            p0=str(selected.get("node_pointer", "unknown")),
+            p1=str(selected.get("scope", "unknown")),
+            p2=str(selected.get("iteration_vector", [])),
+            p3=str(selected.get("ordinal", "unknown")),
+        )
+    )
+    items = payload.get("items")
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            identity = item.get("identity")
+            identity = identity if isinstance(identity, dict) else {}
+            action = item.get("action", "unknown")
+            lines.append(
+                tr(
+                    "Position {p0}: {p1} · {p2} · {p3} · iter {p4} · #{p5}",
+                    p0=str(item.get("position", "?")),
+                    p1=tr(str(action)),
+                    p2=str(identity.get("node_pointer", "")),
+                    p3=str(item.get("scope", "")),
+                    p4=str(item.get("iteration_vector", [])),
+                    p5=str(identity.get("ordinal", "")),
+                )
+            )
+            input_data = item.get("input")
+            if isinstance(input_data, dict):
+                lines.append(
+                    tr(
+                        "Input: {p0} ({p1}; origin {p2})",
+                        p0=str(input_data.get("source", "unknown")),
+                        p1=str(input_data.get("status", "unknown")),
+                        p2=str(input_data.get("origin", input_data.get("source", "unknown"))),
+                    )
+                )
+            output_data = item.get("output")
+            if isinstance(output_data, dict):
+                lines.append(
+                    tr(
+                        "Output: {p0} ({p1}; origin {p2})",
+                        p0=str(output_data.get("source", "checkpoint")),
+                        p1=str(output_data.get("status", "unknown")),
+                        p2=str(output_data.get("origin", output_data.get("source", "unknown"))),
+                    )
+                )
+            evidence = item.get("state_evidence")
+            verification = evidence.get("verification") if isinstance(evidence, dict) else None
+            if isinstance(verification, dict) and "agent_saved_text_reparse" in verification:
+                lines.append(
+                    tr(
+                        "Saved Agent text: {p0}",
+                        p0=str(verification.get("agent_saved_text_reparse")),
+                    )
+                )
+    unresolved = payload.get("unresolved")
+    lines.append(
+        tr("Unresolved items: {p0}", p0=len(unresolved) if isinstance(unresolved, list) else 0)
+    )
+    return "\n".join(lines)

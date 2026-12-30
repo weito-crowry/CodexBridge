@@ -165,6 +165,10 @@ class StrictWorkflowSnapshotVerification:
     mutation_count: int = field(repr=False)
     frame_count: int | None = field(default=None, repr=False)
     state_count: int | None = field(default=None, repr=False)
+    derived_source_run_id: str | None = field(default=None, repr=False)
+    derived_source_workflow_id: str | None = field(default=None, repr=False)
+    derived_mode: str | None = field(default=None, repr=False)
+    derived_plan_digest: str | None = field(default=None, repr=False)
     _definition: StrictDefinitionRevision | None = field(default=None, repr=False, compare=False)
     _normalized_input: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
@@ -466,6 +470,10 @@ class StrictWorkflowSnapshotVerifier:
                 mutation_count=0,
                 frame_count=info.frame_count,
                 state_count=info.variable_state_count,
+                derived_source_run_id=checked.derived_source_run_id,
+                derived_source_workflow_id=checked.derived_source_workflow_id,
+                derived_mode=checked.derived_mode,
+                derived_plan_digest=checked.derived_plan_digest,
                 _definition=checked.definition,
                 _normalized_input=normalized.normalized_input,
             )
@@ -541,6 +549,10 @@ class StrictWorkflowSnapshotVerifier:
                 mutation_count=ledger.mutation_count,
                 frame_count=ledger.frame_count,
                 state_count=ledger.state_count,
+                derived_source_run_id=checked.derived_source_run_id,
+                derived_source_workflow_id=checked.derived_source_workflow_id,
+                derived_mode=checked.derived_mode,
+                derived_plan_digest=checked.derived_plan_digest,
                 _definition=checked.definition,
                 _normalized_input=checked.input_value,
             )
@@ -560,6 +572,10 @@ class _CheckedSnapshot:
     manifest: StrictWorkflowManifestV2 = field(repr=False)
     input_value: dict[str, Any] = field(repr=False)
     checked_revision: _CheckedStrictDefinitionRevision = field(repr=False)
+    derived_source_run_id: str | None = field(default=None, repr=False)
+    derived_source_workflow_id: str | None = field(default=None, repr=False)
+    derived_mode: str | None = field(default=None, repr=False)
+    derived_plan_digest: str | None = field(default=None, repr=False)
 
     @property
     def definition(self) -> StrictDefinitionRevision:
@@ -671,7 +687,17 @@ def _verify_snapshot_files(
     )
     if request_digest != manifest.request_digest:
         _raise_snapshot_error()
-    return _CheckedSnapshot(run_directory, manifest, input_value, checked_revision)
+    source = derived_execution.get("source") if derived_execution is not None else None
+    return _CheckedSnapshot(
+        run_directory,
+        manifest,
+        input_value,
+        checked_revision,
+        source.get("run_id") if type(source) is dict else None,
+        source.get("workflow_id") if type(source) is dict else None,
+        derived_execution.get("mode") if derived_execution is not None else None,
+        derived_execution.get("plan_digest") if derived_execution is not None else None,
+    )
 
 
 def _copy_normalized_input(

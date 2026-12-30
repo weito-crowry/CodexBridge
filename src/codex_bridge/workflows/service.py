@@ -323,6 +323,10 @@ class _StrictRunMetadata:
     contract_sha256: str | None = None
     binding_digest: str | None = None
     reason_code: str | None = None
+    derived_source_run_id: str | None = None
+    derived_source_workflow_id: str | None = None
+    derived_mode: str | None = None
+    derived_plan_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -474,7 +478,12 @@ class WorkflowService:
         return tuple(self._worker_manager.allowed_roots)
 
     async def workflow_debug(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
-        from .debug_api import PreparedDerivedExecution, WorkflowDebugService
+        from .data_inspector import UnsupportedInspectionRun
+        from .debug_api import (
+            PreparedDerivedExecution,
+            StaleExecutionPreview,
+            WorkflowDebugService,
+        )
         from .derived_execution import DerivedExecutionError
 
         debug = WorkflowDebugService(self._state_root, self._allowed_roots)
@@ -492,6 +501,10 @@ class WorkflowService:
                     "mode": prepared.execution["mode"],
                     "plan_digest": prepared.execution["plan_digest"],
                 }
+            except StaleExecutionPreview:
+                return {"error": "debug_preview_stale"}
+            except UnsupportedInspectionRun:
+                return {"error": "debug_unsupported"}
             except DerivedExecutionError:
                 return {"error": "debug_plan_unresolved"}
             except WorkflowRequestConflict:
@@ -7912,6 +7925,10 @@ def _strict_metadata_json(
         "contract_sha256",
         "binding_digest",
         "reason_code",
+        "derived_source_run_id",
+        "derived_source_workflow_id",
+        "derived_mode",
+        "derived_plan_digest",
     ):
         value = getattr(metadata, key)
         if value is not None:
@@ -7931,6 +7948,10 @@ def _strict_metadata_from_verification(
         contract_sha256=manifest.contract_sha256,
         binding_digest=manifest.binding_digest,
         reason_code=reason_code,
+        derived_source_run_id=getattr(verification, "derived_source_run_id", None),
+        derived_source_workflow_id=getattr(verification, "derived_source_workflow_id", None),
+        derived_mode=getattr(verification, "derived_mode", None),
+        derived_plan_digest=getattr(verification, "derived_plan_digest", None),
     )
 
 

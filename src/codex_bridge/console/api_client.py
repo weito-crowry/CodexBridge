@@ -691,6 +691,9 @@ class ApiClient(QObject):
             "profile",
             "profile_metadata",
             "save",
+            "preview",
+            "reparse",
+            "start",
         }:
             self.workflow_failed.emit(key, 0, "invalid_request")
             return False

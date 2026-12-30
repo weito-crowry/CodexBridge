@@ -102,6 +102,22 @@ def register_debug_tools(
             )
 
         @mcp.tool()
+        async def workflow_agent_saved_text_reparse(
+            workflow_id: str,
+            run_id: str,
+            invocation: dict[str, Any],
+            execution_id: str | None = None,
+        ) -> dict[str, Any]:
+            """Reparse the exact saved Agent result against its stored contract."""
+            return await request(
+                "reparse",
+                workflow_id=workflow_id,
+                run_id=run_id,
+                execution_id=execution_id,
+                invocation=invocation,
+            )
+
+        @mcp.tool()
         async def workflow_debug_profiles_list(
             definition_id: str,
             profile_id: str | None = None,
@@ -181,15 +197,17 @@ def register_debug_tools(
             invocation: dict[str, Any],
             execution_id: str | None = None,
             explicit_inputs: list[dict[str, Any]] | None = None,
+            expected_preview_digest: str | None = None,
         ) -> dict[str, Any]:
-            """Start one resolved Single/To/From/Resume plan as a new fixed run."""
+            """Start the derived run represented by one exact current preview."""
             return await request(
                 "start",
+                client_request_id=client_request_id,
                 workflow_id=workflow_id,
                 run_id=run_id,
-                client_request_id=client_request_id,
                 profile_id=profile_id,
                 profile_revision=profile_revision,
+                expected_preview_digest=expected_preview_digest,
                 mode=mode,
                 invocation=invocation,
                 execution_id=execution_id,

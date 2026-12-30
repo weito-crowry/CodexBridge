@@ -396,6 +396,7 @@ class WorkflowWorkspacePage(QWidget):
     selection_cleared = Signal()
     history_scope_changed = Signal(bool)
     subpage_changed = Signal(str)
+    source_run_open_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -405,6 +406,7 @@ class WorkflowWorkspacePage(QWidget):
         self._result_snapshot_loaded = False
         self._read_errors: dict[str, str | None] = {"detail": None, "result": None}
         self._selected_workflow_id: str | None = None
+        self._source_workflow_id: str | None = None
         self._history_rows: dict[str, dict[str, object]] = {}
         self._history_has_snapshot = False
         self._graph_tab_active = True
@@ -568,6 +570,11 @@ class WorkflowWorkspacePage(QWidget):
         self.detail_text.setPlaceholderText(tr("Select a run to see its details."))
         self.detail_text.setAccessibleName(tr("Workflow run details"))
         details_layout.addWidget(self.detail_text, 1)
+        self.open_source_run_button = QPushButton(tr("Open source run"), self.details_page)
+        self.open_source_run_button.setObjectName("v2WorkflowOpenSourceRun")
+        self.open_source_run_button.clicked.connect(self._open_source_run)
+        self.open_source_run_button.hide()
+        details_layout.addWidget(self.open_source_run_button)
 
         self.result_page = QWidget()
         result_layout = QVBoxLayout(self.result_page)
@@ -631,6 +638,10 @@ class WorkflowWorkspacePage(QWidget):
         super().resizeEvent(event)
         self._layout_run_header(compact=self.width() < 520)
         self._sync_common_toolbar_visibility()
+
+    @property
+    def selected_workflow_id(self) -> str | None:
+        return self._selected_workflow_id
 
     def _sync_common_toolbar_visibility(self) -> None:
         self.command_surface.toolbar.setVisible(
@@ -1055,6 +1066,8 @@ class WorkflowWorkspacePage(QWidget):
         self.status_value_label.setToolTip(status.tooltip)
         apply_workflow_status_label(self.status_value_label, status)
         self.run_id_label.clear()
+        self._source_workflow_id = None
+        self.open_source_run_button.hide()
         self.detail_text.clear()
         self.detail_text.setPlaceholderText(tr("Select a run to see its details."))
 
@@ -1073,6 +1086,17 @@ class WorkflowWorkspacePage(QWidget):
         self.run_id_label.setText(_display_job_identifier(detail.run_id))
         self.run_id_label.setToolTip(self.run_id_label.text())
         self.detail_text.setPlainText("\n".join(_detail_lines(detail)))
+        source_workflow_id = detail.derived_source_workflow_id
+        self._source_workflow_id = (
+            source_workflow_id if isinstance(source_workflow_id, str) else None
+        )
+        self.open_source_run_button.setVisible(self._source_workflow_id is not None)
+
+    def _open_source_run(self) -> None:
+        if self._source_workflow_id is None:
+            return
+        self.set_subpage(RUN_HISTORY_SUBPAGE)
+        self.source_run_open_requested.emit(self._source_workflow_id)
 
     def clear_result(self) -> None:
         self._result_snapshot_loaded = False
@@ -1187,6 +1211,17 @@ def _detail_lines(detail: WorkflowDetailSnapshot) -> list[str]:
         tr("Job ID: {p0}", p0=_display_job_identifier(detail.job_id)),
         tr("Thread ID: {p0}", p0=_display_job_identifier(detail.thread_id)),
     ]
+    if isinstance(detail.derived_source_run_id, str):
+        lines.extend(
+            (
+                tr("Derived mode: {p0}", p0=_display_identifier(detail.derived_mode)),
+                tr(
+                    "Source run: {p0}",
+                    p0=_display_job_identifier(detail.derived_source_run_id),
+                ),
+                tr("Plan digest: {p0}", p0=_display_identifier(detail.derived_plan_digest)),
+            )
+        )
     if detail.max_live_codex_jobs is not None:
         lines.append(tr("Maximum live Codex jobs: {p0}", p0=detail.max_live_codex_jobs))
     lines.extend(
