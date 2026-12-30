@@ -1546,18 +1546,31 @@ def _d6_terminal_envelope(
     return envelope
 
 
-def _write_d6_terminal(run_dir: Path, envelope: dict[str, Any]) -> None:
+def _write_d6_terminal(
+    run_dir: Path,
+    envelope: dict[str, Any],
+    *,
+    expected_existing_sha256: str | None = None,
+) -> None:
     path = run_dir / "d6-terminal.json"
     if _is_symlink_or_junction(path):
         raise OwsError("D6 terminal evidence is unavailable")
     if path.exists():
         try:
-            existing = json.loads(path.read_text(encoding="utf-8"))
+            existing_bytes = path.read_bytes()
+            existing = json.loads(existing_bytes.decode("utf-8", errors="strict"))
         except Exception:
             raise OwsError("D6 terminal evidence is unavailable") from None
-        if canonical_json(existing) != canonical_json(envelope):
+        if canonical_json(existing) == canonical_json(envelope):
+            return
+        if (
+            expected_existing_sha256 is None
+            or hashlib.sha256(existing_bytes).hexdigest() != expected_existing_sha256
+            or type(existing) is not dict
+            or existing.get("status") != "needs_reconciliation"
+            or envelope.get("status") != "failed"
+        ):
             raise OwsError("D6 terminal evidence conflicts with the DBOS result")
-        return
     _write_json(path, envelope)
 
 

@@ -41,6 +41,7 @@ workflows = [
 codex-bridge = "codex_bridge.__main__:main"
 codex-bridge-console = "codex_bridge.console_entry:main"
 codex-bridge-worktree-cleanup = "codex_bridge.workflows.worktree_cleanup:main"
+codex-bridge-workflow-reconcile = "codex_bridge.workflows.operator_reconciliation:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/codex_bridge"]
