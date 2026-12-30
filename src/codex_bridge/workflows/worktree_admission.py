@@ -658,6 +658,7 @@ def verify_admission_claim(
     *,
     run_id: str,
     workflow_id: str,
+    read_only: bool = False,
 ) -> WorktreeClaim:
     operation_identity_digest = _operation_identity_digest(
         admission.node_pointer,
@@ -671,11 +672,19 @@ def verify_admission_claim(
         branch_ref=admission.branch_ref,
         base_ref=admission.base_ref,
     )
-    claim = WorktreeClaimStore(state_root).verify_claim(
-        run_id=run_id,
-        workflow_id=workflow_id,
-        request_digest=request_digest,
-    )
+    store = WorktreeClaimStore(state_root)
+    if read_only:
+        claim = store.verify_claim_readonly(
+            run_id=run_id,
+            workflow_id=workflow_id,
+            request_digest=request_digest,
+        )
+    else:
+        claim = store.verify_claim(
+            run_id=run_id,
+            workflow_id=workflow_id,
+            request_digest=request_digest,
+        )
     if (
         _path_key(claim.repository_common_dir) != _path_key(admission.repository_common_dir)
         or _path_key(claim.worktree_path) != _path_key(admission.worktree_path)

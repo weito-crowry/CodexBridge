@@ -302,6 +302,17 @@ codex-bridge-worktree-cleanup --repo-root D:\CodexBridge --task-id 925 --task-id
 codex-bridge-worktree-cleanup --repo-root D:\CodexBridge --task-id 937 --apply
 ```
 
+The operator reconciliation CLI accepts one explicit native D6 workflow/run pair. It defaults to
+read-only dry-run and refuses missing, inconsistent, live, or externally uncertain execution proof.
+With `--apply`, it records the original terminal evidence and operator identity, writes the verified
+failed terminal state, promotes the matching request through the existing CAS writer, then releases
+only that run's claim after terminal verification. It does not start or redispatch a workflow:
+
+```powershell
+codex-bridge-workflow-reconcile --workflow-id <workflow-id> --run-id <run-id>
+codex-bridge-workflow-reconcile --workflow-id <workflow-id> --run-id <run-id> --apply
+```
+
 An explicit target configuration must contain exactly one local target. Without target tables,
 CodexBridge creates the legacy implicit target `local` named `Local PC`.
 

@@ -83,6 +83,19 @@ class WorktreeClaimStore:
             ).fetchone()
         return None if row is None else _claim_from_row(row)
 
+    def find_run_readonly(self, run_id: str) -> WorktreeClaim | None:
+        """Read one claim without schema migration or database creation."""
+        if not self._database.exists():
+            return None
+        with self._connection(create=False, migrate=False, read_only=True) as connection:
+            row = connection.execute(
+                """SELECT run_id, workflow_id, repository_common_dir, worktree_path,
+                          branch_ref, base_ref, base_oid, request_digest, state, head_oid
+                   FROM worktree_claims WHERE run_id = ?""",
+                (run_id,),
+            ).fetchone()
+        return None if row is None else _claim_from_row(row)
+
     def matching_cleanup_claims(
         self,
         *,
@@ -318,6 +331,25 @@ class WorktreeClaimStore:
         request_digest: str,
     ) -> WorktreeClaim:
         claim = self.find_run(run_id)
+        if (
+            claim is None
+            or claim.workflow_id != workflow_id
+            or claim.request_digest != request_digest
+        ):
+            raise WorktreeFailure("worktree_claim_unknown", "blocked")
+        if claim.state == "unknown":
+            raise WorktreeFailure("worktree_claim_unknown", "unknown")
+        return claim
+
+    def verify_claim_readonly(
+        self,
+        *,
+        run_id: str,
+        workflow_id: str,
+        request_digest: str,
+    ) -> WorktreeClaim:
+        """Verify one existing claim with a query-only connection."""
+        claim = self.find_run_readonly(run_id)
         if (
             claim is None
             or claim.workflow_id != workflow_id
