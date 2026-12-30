@@ -331,9 +331,61 @@ def test_execution_preview_and_start_use_the_shared_debug_client(tmp_path: Path)
         old_success_key, old_success_operation, old_success_payload = client.requests.pop(0)
         assert old_success_operation == "start"
         old_success_digest = old_success_payload["expected_preview_digest"]
+
+        second_node = replace(
+            node,
+            node_pointer="/do/0/second",
+            invocation_id="second-invocation",
+            ordinal=2,
+        )
+        checkpoints.append_pre(
+            second_node,
+            effective_input={"second": True},
+            variables={"count": 2},
+            input_origin="EXECUTED",
+        )
+        checkpoints.append_post(
+            second_node,
+            effective_output={"second": True},
+            variables={"count": 2},
+            control=VersionedControlPayload(
+                1,
+                {
+                    "state": "after_branch",
+                    "scope": second_node.scope,
+                    "scope_node_pointer": "/do",
+                    "task_index": 1,
+                    "node_pointer": second_node.node_pointer,
+                    "task_ordinal": second_node.ordinal,
+                    "next_position": terminal,
+                },
+            ),
+            next_position=terminal,
+            output_origin="EXECUTED",
+        )
+        panel.refresh()
+        client.drain(service)
+        assert panel.rows.count() == 2
+        panel.rows.setCurrentIndex(1)
+        _selection_key, selection_operation, selection_payload = client.requests.pop(0)
+        assert selection_operation == "inspect"
+        assert selection_payload["invocation"]["invocation_id"] == "second-invocation"
         panel.mode.setCurrentIndex(panel.mode.findData("single"))
         panel.preview_button.click()
-        client.drain(service)
+        replacement_key, replacement_operation, replacement_request = client.requests.pop(0)
+        assert replacement_operation == "preview"
+        assert replacement_request["invocation"]["invocation_id"] == "second-invocation"
+        client.workflow_succeeded.emit(
+            replacement_key,
+            200,
+            {
+                "preview_digest": "d" * 64,
+                "dynamic": False,
+                "truncated": False,
+                "items": [{"action": "execute"}],
+                "unresolved": [],
+            },
+        )
         replacement_digest = panel._preview_digest
         assert replacement_digest is not None and replacement_digest != old_success_digest
         assert not panel.start_button.isEnabled()
@@ -352,7 +404,19 @@ def test_execution_preview_and_start_use_the_shared_debug_client(tmp_path: Path)
         old_failure_digest = old_failure_payload["expected_preview_digest"]
         panel.mode.setCurrentIndex(panel.mode.findData("from"))
         panel.preview_button.click()
-        client.drain(service)
+        retry_preview_key, retry_preview_operation, _retry_preview_request = client.requests.pop(0)
+        assert retry_preview_operation == "preview"
+        client.workflow_succeeded.emit(
+            retry_preview_key,
+            200,
+            {
+                "preview_digest": "e" * 64,
+                "dynamic": False,
+                "truncated": False,
+                "items": [{"action": "execute"}],
+                "unresolved": [],
+            },
+        )
         retry_preview_digest = panel._preview_digest
         assert retry_preview_digest is not None and retry_preview_digest != old_failure_digest
         assert not panel.start_button.isEnabled()
