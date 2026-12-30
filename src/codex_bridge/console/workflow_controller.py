@@ -96,6 +96,10 @@ class WorkflowDetailSnapshot:
     thread_id: WorkflowScalar = None
     worker_state: WorkflowScalar = None
     terminal: WorkflowScalar = None
+    derived_source_run_id: WorkflowScalar = None
+    derived_source_workflow_id: WorkflowScalar = None
+    derived_mode: WorkflowScalar = None
+    derived_plan_digest: WorkflowScalar = None
     max_live_codex_jobs: int | None = None
     jobs: tuple[WorkflowJobSnapshot, ...] = ()
 
@@ -127,6 +131,10 @@ class WorkflowDetailSnapshot:
             thread_id=_snapshot_scalar(payload.get("thread_id")),
             worker_state=_snapshot_scalar(payload.get("worker_state")),
             terminal=_snapshot_scalar(payload.get("terminal")),
+            derived_source_run_id=_snapshot_scalar(payload.get("derived_source_run_id")),
+            derived_source_workflow_id=_snapshot_scalar(payload.get("derived_source_workflow_id")),
+            derived_mode=_snapshot_scalar(payload.get("derived_mode")),
+            derived_plan_digest=_snapshot_scalar(payload.get("derived_plan_digest")),
             max_live_codex_jobs=max_jobs if type(max_jobs) is int else None,
             jobs=jobs,
         )
@@ -144,6 +152,10 @@ class WorkflowDetailSnapshot:
             "thread_id": self.thread_id,
             "worker_state": self.worker_state,
             "terminal": self.terminal,
+            "derived_source_run_id": self.derived_source_run_id,
+            "derived_source_workflow_id": self.derived_source_workflow_id,
+            "derived_mode": self.derived_mode,
+            "derived_plan_digest": self.derived_plan_digest,
             "max_live_codex_jobs": self.max_live_codex_jobs,
             "jobs": [job.view_mapping() for job in self.jobs],
         }

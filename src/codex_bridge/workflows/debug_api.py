@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .contracts import canonical_json
+from .contracts import canonical_json, sha256_json
 from .data_inspector import (
     DataInspector,
     InspectedPhase,
@@ -33,11 +33,20 @@ from .execution_checkpoints import (
 )
 from .execution_plan import WorkflowExecutionPlanner
 from .mcp_response import MAX_MCP_RESPONSE_BYTES
+from .recovery_analyzer import RecoveryAnalyzer
 from .strict_manifest import StrictWorkflowSnapshotVerifier
 from .strict_requests import StrictWorkflowRequestStore
 
 READ_OPERATIONS = frozenset(
-    {"invocations", "inspect", "profiles", "profile", "profile_metadata", "preview"}
+    {
+        "invocations",
+        "inspect",
+        "profiles",
+        "profile",
+        "profile_metadata",
+        "preview",
+        "reparse",
+    }
 )
 WRITE_OPERATIONS = frozenset({"save"})
 ERROR_STATUS = {
@@ -48,6 +57,7 @@ ERROR_STATUS = {
     "debug_invalid": 400,
     "debug_integrity": 409,
     "debug_plan_unresolved": 409,
+    "debug_preview_stale": 409,
     "debug_request_conflict": 409,
     "debug_needs_reconciliation": 409,
     "debug_unavailable": 503,
@@ -69,6 +79,20 @@ def _phase(data: InspectedPhase, variables: bool) -> Json:
     return result
 
 
+def _valid_sha256(value: object) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _invocation_json(invocation: Any) -> Json:
+    value = asdict(invocation)
+    value["iteration_vector"] = list(invocation.iteration_vector)
+    return value
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class PreparedDerivedExecution:
     client_request_id: str
@@ -79,6 +103,10 @@ class PreparedDerivedExecution:
 
     def __repr__(self) -> str:
         return "PreparedDerivedExecution(<verified>)"
+
+
+class StaleExecutionPreview(DerivedExecutionError):
+    """The saved-run preview no longer matches the current exact request."""
 
 
 class WorkflowDebugService:
@@ -105,6 +133,7 @@ class WorkflowDebugService:
             "invocation",
             "execution_id",
             "explicit_inputs",
+            "expected_preview_digest",
         }:
             raise DerivedExecutionError()
         required = {
@@ -137,7 +166,7 @@ class WorkflowDebugService:
             run_id if payload.get("execution_id") is None else payload["execution_id"],
         )
         selected = parse_invocation(payload["invocation"])
-        plan = self._planner.preview(
+        preview = self._execution_preview(
             target,
             profile_id=payload["profile_id"],
             profile_revision=payload["profile_revision"],
@@ -145,6 +174,13 @@ class WorkflowDebugService:
             invocation=selected,
             explicit_inputs=payload.get("explicit_inputs"),
         )
+        expected_preview_digest = payload.get("expected_preview_digest")
+        if expected_preview_digest is not None:
+            if not _valid_sha256(expected_preview_digest):
+                raise ValueError
+            if preview["preview_digest"] != expected_preview_digest:
+                raise StaleExecutionPreview()
+        plan = {key: value for key, value in preview.items() if key != "preview_digest"}
         if plan.get("truncated"):
             raise DerivedExecutionError()
         source = StrictWorkflowSnapshotVerifier(self._root, self._allowed_roots).verify_reserved(
@@ -217,6 +253,8 @@ class WorkflowDebugService:
                 result = self._profile_metadata(**payload)
             elif operation == "preview":
                 result = self._preview(**payload)
+            elif operation == "reparse":
+                result = self._reparse(**payload)
             else:
                 result = self._inspect(operation, **payload)
             response_limit = MAX_MCP_RESPONSE_BYTES if operation == "preview" else 256 * 1024
@@ -319,7 +357,7 @@ class WorkflowDebugService:
             run_id if execution_id is None else execution_id,
         )
         selected = parse_invocation(invocation)
-        return self._planner.preview(
+        return self._execution_preview(
             target,
             profile_id=profile_id,
             profile_revision=profile_revision,
@@ -327,6 +365,147 @@ class WorkflowDebugService:
             invocation=selected,
             explicit_inputs=explicit_inputs,
         )
+
+    def _execution_preview(
+        self,
+        target: InspectionTarget,
+        *,
+        profile_id: str,
+        profile_revision: int,
+        mode: str,
+        invocation: Any,
+        explicit_inputs: list[Json] | None,
+    ) -> Json:
+        invocation_json = _invocation_json(invocation)
+        plan = self._planner.preview(
+            target,
+            profile_id=profile_id,
+            profile_revision=profile_revision,
+            mode=mode,
+            invocation=invocation,
+            explicit_inputs=explicit_inputs,
+        )
+        digest_input = {
+            "workflow_id": target.workflow_id,
+            "run_id": target.run_id,
+            "execution_id": target.execution_id,
+            "profile_id": profile_id,
+            "profile_revision": profile_revision,
+            "mode": mode,
+            "invocation": invocation_json,
+            "explicit_inputs": explicit_inputs,
+            "plan": plan,
+        }
+        return {**plan, "preview_digest": sha256_json(digest_input)}
+
+    def _reparse(
+        self,
+        *,
+        workflow_id: str,
+        run_id: str,
+        invocation: Json,
+        execution_id: str | None = None,
+    ) -> Json:
+        reservation = self._requests.read_binding(run_id)
+        if reservation is None:
+            raise UnsupportedInspectionRun()
+        if workflow_id != reservation.workflow_id:
+            raise ExecutionCheckpointBindingMismatch()
+        target = InspectionTarget(
+            run_id,
+            workflow_id,
+            reservation.request_digest,
+            run_id if execution_id is None else execution_id,
+        )
+        selected = parse_invocation(invocation)
+        _data, _pre, post = self._inspector.inspect_records(target, selected)
+        agent_refs = (
+            [
+                reference
+                for reference in post.evidence_refs
+                if reference.evidence_type == "agent-result"
+            ]
+            if post is not None
+            else []
+        )
+        if not agent_refs:
+            return {
+                "invocation": _invocation_json(selected),
+                "status": "not_applicable",
+                "reason_code": "agent_result_evidence_missing",
+                "items": [],
+            }
+
+        analysis = RecoveryAnalyzer(self._root, self._allowed_roots).analyze(
+            run_id,
+            expected_workflow_id=workflow_id,
+            expected_request_digest=reservation.request_digest,
+        )
+        reparses = {item.invocation_id: item for item in analysis.agent_reparses}
+        items: list[Json] = []
+        for reference in agent_refs:
+            identity = reference.identity
+            invocation_id = identity.get("invocation_id") if type(identity) is dict else None
+            findings = [
+                finding
+                for finding in analysis.evidence
+                if finding.evidence_type == "agent_saved_text"
+                and finding.execution_id == target.execution_id
+                and finding.node_pointer == selected.node_pointer
+                and finding.invocation_id == invocation_id
+                and finding.digest_sha256 == reference.digest_sha256
+            ]
+            result = reparses.get(invocation_id) if type(invocation_id) is str else None
+            if analysis.binding_status != "verified":
+                items.append(
+                    {
+                        "status": analysis.binding_status,
+                        "reason_code": "agent_reparse_binding_unavailable",
+                    }
+                )
+            elif not findings or result is None:
+                items.append(
+                    {"status": "missing", "reason_code": "agent_saved_text_evidence_missing"}
+                )
+            else:
+                items.append(
+                    {
+                        "status": result.status,
+                        "reason_code": result.reason_code,
+                        "response_format": result.response_format,
+                        "parse_kind": result.parse_kind,
+                        "stored_result_matches": result.stored_result_matches,
+                    }
+                )
+        failures = [item for item in items if item["status"] != "verified"]
+        reason_code: str | None = None
+        if not failures:
+            status = "verified"
+        else:
+            failure = next(
+                (
+                    item
+                    for candidate in ("mismatch", "unavailable", "unsupported", "missing")
+                    for item in failures
+                    if item["status"] == candidate
+                ),
+                None,
+            )
+            if failure is None:
+                status = "unavailable"
+                reason_code = "agent_reparse_status_unrecognized"
+            else:
+                status = failure["status"]
+                item_reason = failure.get("reason_code")
+                reason_code = item_reason if type(item_reason) is str else None
+        response_payload: Json = {
+            "invocation": _invocation_json(selected),
+            "status": status,
+            "items": items,
+        }
+        if reason_code is not None:
+            response_payload["reason_code"] = reason_code
+        return response_payload
 
     def _inspect(
         self,

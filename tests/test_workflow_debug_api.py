@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2 as httpx
 import pytest
@@ -8,9 +9,11 @@ import pytest
 from codex_bridge.activity import ActivityStore
 from codex_bridge.server import create_app
 from codex_bridge.ui_api import create_ui_app
+from codex_bridge.workflows import debug_api
 from codex_bridge.workflows.contracts import sha256_json
 from codex_bridge.workflows.debug_profiles import DebugProfileStore
 from codex_bridge.workflows.execution_checkpoints import (
+    EvidenceReference,
     ExecutionCheckpointStore,
     VersionedControlPayload,
 )
@@ -30,11 +33,13 @@ _BASE = "/ui-api/control/workflow-debug/"
 _AUTH = {"authorization": f"Bearer {_TOKEN}"}
 
 
-async def test_debug_http_and_mcp_share_values_and_profile_history(tmp_path: Path) -> None:
+async def test_debug_http_and_mcp_share_values_and_profile_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     run = _strict_run(tmp_path)
     manager = FakeWorkerManager(run.state_root, run.workspace)
     service = WorkflowService(manager, codex_bridge_port=18001)
-    config = _config(tmp_path, ("read", "write"))
+    config = _config(tmp_path, ("read", "write", "execute"))
     ui = create_ui_app(FakeBridge(), ActivityStore(), config, workflow_service=service)
     runtime = FakeRuntime(service)
     app = create_app(config, runtime_factory=lambda _: runtime)
@@ -84,6 +89,12 @@ async def test_debug_http_and_mcp_share_values_and_profile_history(tmp_path: Pat
             ),
             next_position=terminal,
             output_origin="EXECUTED",
+            evidence_refs=(
+                EvidenceReference("agent-result", {"invocation_id": "agent-invocation"}, "a" * 64),
+                EvidenceReference(
+                    "agent-result", {"invocation_id": "agent-invocation-2"}, "b" * 64
+                ),
+            ),
         )
         listing = await http.post(_BASE + "invocations", json=request)
         assert listing.status_code == 200
@@ -135,10 +146,134 @@ async def test_debug_http_and_mcp_share_values_and_profile_history(tmp_path: Pat
         preview = await http.post(_BASE + "preview", json=preview_request)
         assert preview.status_code == 200
         assert preview.json()["items"][0]["action"] == "skip_candidate"
+        assert len(preview.json()["preview_digest"]) == 64
         assert (
             await mcp.call_tool("workflow_execution_preview", preview_request)
         ).structured_content == preview.json()
         assert before_preview == {path: _logical_snapshot(path) for path in databases}
+        analysis = SimpleNamespace(
+            binding_status="verified",
+            evidence=[
+                SimpleNamespace(
+                    evidence_type="agent_saved_text",
+                    execution_id=binding.execution_id,
+                    node_pointer=node.node_pointer,
+                    invocation_id="agent-invocation",
+                    digest_sha256="a" * 64,
+                ),
+                SimpleNamespace(
+                    evidence_type="agent_saved_text",
+                    execution_id=binding.execution_id,
+                    node_pointer=node.node_pointer,
+                    invocation_id="agent-invocation-2",
+                    digest_sha256="b" * 64,
+                ),
+            ],
+            agent_reparses=[
+                SimpleNamespace(
+                    invocation_id="agent-invocation",
+                    status="verified",
+                    reason_code=None,
+                    response_format="json",
+                    parse_kind="json",
+                    stored_result_matches=True,
+                ),
+                SimpleNamespace(
+                    invocation_id="agent-invocation-2",
+                    status="verified",
+                    reason_code=None,
+                    response_format="json",
+                    parse_kind="json",
+                    stored_result_matches=True,
+                ),
+            ],
+        )
+
+        class _Analyzer:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                pass
+
+            def analyze(self, *_args: object, **_kwargs: object) -> object:
+                return analysis
+
+        monkeypatch.setattr(debug_api, "RecoveryAnalyzer", _Analyzer)
+        before_reparse = {path: _logical_snapshot(path) for path in databases}
+        reparse = await http.post(_BASE + "reparse", json=detail)
+        assert reparse.status_code == 200
+        assert reparse.json()["status"] == "verified"
+        assert reparse.json()["items"] == [
+            {
+                "status": "verified",
+                "reason_code": None,
+                "response_format": "json",
+                "parse_kind": "json",
+                "stored_result_matches": True,
+            },
+            {
+                "status": "verified",
+                "reason_code": None,
+                "response_format": "json",
+                "parse_kind": "json",
+                "stored_result_matches": True,
+            },
+        ]
+        assert (
+            await mcp.call_tool("workflow_agent_saved_text_reparse", detail)
+        ).structured_content == reparse.json()
+        assert "saved raw" not in reparse.text.lower()
+        assert before_reparse == {path: _logical_snapshot(path) for path in databases}
+        analysis.agent_reparses[1].status = "unverified"
+        analysis.agent_reparses[1].reason_code = "agent_reparse_status_future_value"
+        unknown_agent_status = await http.post(_BASE + "reparse", json=detail)
+        assert unknown_agent_status.status_code == 200
+        assert unknown_agent_status.json()["status"] == "unavailable"
+        assert unknown_agent_status.json()["reason_code"] == "agent_reparse_status_unrecognized"
+        assert [item["status"] for item in unknown_agent_status.json()["items"]] == [
+            "verified",
+            "unverified",
+        ]
+        for binding_status in ("unverified", "inconsistent"):
+            analysis.binding_status = binding_status
+            unknown_binding_status = await http.post(_BASE + "reparse", json=detail)
+            assert unknown_binding_status.status_code == 200
+            assert unknown_binding_status.json()["status"] == "unavailable"
+            assert (
+                unknown_binding_status.json()["reason_code"] == "agent_reparse_status_unrecognized"
+            )
+            assert [item["status"] for item in unknown_binding_status.json()["items"]] == [
+                binding_status,
+                binding_status,
+            ]
+        analysis.binding_status = "verified"
+        for known_status in ("mismatch", "unavailable", "unsupported", "missing"):
+            analysis.agent_reparses[1].status = known_status
+            analysis.agent_reparses[1].reason_code = f"agent_saved_{known_status}"
+            known_failure = await http.post(_BASE + "reparse", json=detail)
+            assert known_failure.json()["status"] == known_status
+            assert known_failure.json()["reason_code"] == f"agent_saved_{known_status}"
+        analysis.agent_reparses[1].status = "verified"
+        analysis.agent_reparses[1].reason_code = None
+        stale_start = {
+            **preview_request,
+            "client_request_id": "stale-preview-request",
+            "expected_preview_digest": "0" * 64,
+        }
+        stale_http = await http.post(_BASE + "start", json=stale_start)
+        assert stale_http.status_code == 409
+        assert stale_http.json() == {"error": "debug_preview_stale"}
+        assert (
+            await mcp.call_tool("workflow_execution_start", stale_start)
+        ).structured_content == stale_http.json()
+        assert manager.start_calls == []
+        legacy_start = {
+            **preview_request,
+            "workflow_id": "other",
+            "client_request_id": "legacy-start",
+        }
+        assert (
+            await mcp.call_tool("workflow_execution_start", legacy_start)
+        ).structured_content == {"error": "debug_unsupported"}
+        assert manager.start_calls == []
         mismatch = await http.post(_BASE + "invocations", json=dict(request, workflow_id="other"))
         assert mismatch.status_code == 409
         invalid = await http.post(
@@ -157,6 +292,8 @@ async def test_debug_http_and_mcp_share_values_and_profile_history(tmp_path: Pat
         for tool, args in (
             ("workflow_invocation_get", detail),
             ("workflow_execution_preview", preview_request),
+            ("workflow_agent_saved_text_reparse", detail),
+            ("workflow_execution_start", stale_start),
             ("workflow_debug_profile_metadata", profile),
             ("workflow_debug_profile_save", save),
         ):
@@ -175,6 +312,7 @@ def test_catalog_respects_separate_permissions(
         "workflow_invocations_list",
         "workflow_invocation_get",
         "workflow_execution_preview",
+        "workflow_agent_saved_text_reparse",
         "workflow_debug_profiles_list",
         "workflow_debug_profile_get",
         "workflow_debug_profile_metadata",

@@ -28,7 +28,7 @@ from codex_bridge.workflows.execution_checkpoints import (
 )
 from codex_bridge.workflows.interpreter import Interpreter
 from codex_bridge.workflows.manager import WorkflowWorkerStatus
-from codex_bridge.workflows.service import WorkflowService
+from codex_bridge.workflows.service import WorkflowService, strict_run_metadata_json
 from codex_bridge.workflows.strict_executor import (
     _execute_verified_run,
     _execution_checkpoint_binding,
@@ -1105,15 +1105,19 @@ async def test_derived_start_persists_plan_preserves_source_and_replays_idempote
         "preview", {key: value for key, value in payload.items() if key != "client_request_id"}
     )
     assert preview.get("unresolved") == [], preview.get("unresolved")[0].get("reason")
+    assert type(preview.get("preview_digest")) is str
+    payload["expected_preview_digest"] = preview["preview_digest"]
 
     first = await service.workflow_debug("start", payload)
     assert first.get("run_id") != run.manifest["run_id"], (first, preview)
     assert len(manager.start_calls) == 1, (first, preview)
-    manifest = (
-        StrictWorkflowSnapshotVerifier(run.state_root, (str(run.workspace),))
-        .verify_reserved(first["run_id"])
-        .manifest
-    )
+    verified = StrictWorkflowSnapshotVerifier(
+        run.state_root, (str(run.workspace),)
+    ).verify_reserved(first["run_id"])
+    manifest = verified.manifest
+    assert verified.derived_source_run_id == run.manifest["run_id"]
+    assert verified.derived_source_workflow_id == run.manifest["workflow_id"]
+    assert verified.derived_mode == "single"
     assert manifest.derived_execution_sha256 is not None
     derived_path = run.state_root / first["run_id"] / "derived_execution.json"
     from codex_bridge.workflows.contracts import parse_strict_json, sha256_json
@@ -1122,6 +1126,7 @@ async def test_derived_start_persists_plan_preserves_source_and_replays_idempote
     assert sha256_json(fixed_plan) == manifest.derived_execution_sha256
     assert fixed_plan["source"]["run_id"] == run.manifest["run_id"]
     assert first["plan_digest"] == fixed_plan["plan_digest"]
+    assert verified.derived_plan_digest == fixed_plan["plan_digest"]
     assert fixed_plan["plan"]["items"][0]["input"] == {
         "source": "PIN",
         "present": True,
@@ -1138,6 +1143,13 @@ async def test_derived_start_persists_plan_preserves_source_and_replays_idempote
         path.name: _logical_snapshot(path) for path in run.run_directory.glob("*.sqlite")
     } == source_before
 
+    detail = await service.get_workflow_detail_snapshot(first["workflow_id"])
+    metadata = strict_run_metadata_json(detail)
+    assert metadata["derived_source_run_id"] == run.manifest["run_id"]
+    assert metadata["derived_source_workflow_id"] == run.manifest["workflow_id"]
+    assert metadata["derived_mode"] == "single"
+    assert metadata["derived_plan_digest"] == fixed_plan["plan_digest"]
+
     replay = await service.workflow_debug("start", payload)
     assert replay["run_id"] == first["run_id"]
     assert len(manager.start_calls) == 1
@@ -1152,6 +1164,49 @@ async def test_derived_start_persists_plan_preserves_source_and_replays_idempote
     assert result["status"] == "succeeded"
     assert result["result"]["partial"] is True
     assert result["result"]["output"] == output_value
+
+
+@pytest.mark.asyncio
+async def test_stale_preview_is_rejected_before_worker_dispatch(tmp_path: Path) -> None:
+    run = _strict_run(tmp_path)
+    identity = replace(_invocation(run), scope="do")
+    source_store = ExecutionCheckpointStore.initialize_new_database(
+        run.run_directory, _ped_binding(run)
+    )
+    terminal = {
+        "scope_node_pointer": "/do",
+        "task_index": None,
+        "node_pointer": None,
+        "scope_terminal": True,
+    }
+    source_store.append_pre(identity, effective_input=None, input_origin="EXECUTED")
+    source_store.append_post(
+        identity,
+        effective_output={"ok": True},
+        control=VersionedControlPayload(1, _control(identity, terminal)),
+        next_position=terminal,
+        output_origin="EXECUTED",
+    )
+    _write_dbos(run, status="SUCCESS")
+    StrictWorkflowRequestStore(run.state_root).update_state(run.manifest["run_id"], "succeeded")
+    _profile(run, identity)
+    manager = FakeWorkerManager(run.state_root, run.workspace)
+    service = WorkflowService(manager, codex_bridge_port=18001)
+    result = await service.workflow_debug(
+        "start",
+        {
+            "workflow_id": run.manifest["workflow_id"],
+            "run_id": run.manifest["run_id"],
+            "client_request_id": "derived-stale-preview",
+            "profile_id": "derived-test",
+            "profile_revision": 1,
+            "mode": "single",
+            "invocation": {**asdict(identity), "iteration_vector": []},
+            "expected_preview_digest": "0" * 64,
+        },
+    )
+    assert result == {"error": "debug_preview_stale"}
+    assert manager.start_calls == []
 
 
 @pytest.mark.asyncio
