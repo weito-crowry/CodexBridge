@@ -2118,6 +2118,123 @@ async def test_root_only_command_runs_from_pinned_snapshot_to_terminal(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_d6_native_full_switch_records_post_checkpoint_after_pre(tmp_path: Path) -> None:
+    state_root = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    state_root.mkdir()
+    workspace.mkdir()
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
+    source = _yaml(
+        "d6-full-switch-checkpoint",
+        [
+            {
+                "route_branch": {
+                    "switch": [
+                        {
+                            "select_nonempty": {
+                                "when": "${ true }",
+                                "then": "accepted",
+                            }
+                        },
+                        {"select_empty": {"then": "loop_trigger"}},
+                    ]
+                }
+            },
+            {"accepted": {"set": {"branch_seen": True}}},
+            {
+                "run_command": {
+                    "call": "codexbridge-command",
+                    "with": {
+                        "operation": "execute",
+                        "argv": [sys.executable, "-c", "pass"],
+                    },
+                }
+            },
+            {
+                "loop_trigger": {
+                    "metadata": {"codexbridge-loop": {"version": 1, "mode": "for"}},
+                    "for": {"in": "${ [1] }", "each": "item", "at": "index"},
+                    "do": [{"capture_item": {"set": {"captured": "${ .item }"}}}],
+                }
+            },
+            {"result": {"set": {"accepted": True, "seen": 1}}},
+        ],
+    )
+    root = repository.create_d6(
+        mutation_request_id="d6-full-switch-create-01",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+        contract=_contract(),
+    )
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(str(tmp_path),),
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_child_workflows=True,
+    )
+    try:
+        started = await service.start_saved_workflow(
+            repository=repository,
+            definition_id=root.definition_id,
+            revision=1,
+            client_request_id="d6-full-switch-start-01",
+            input_data={"items": ["one"]},
+            workspace_root=str(workspace),
+        )
+        run_directory = state_root / started.run_id
+        manifest = json.loads((run_directory / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["run_format_version"] == 3
+        result = None
+        deadline = time.monotonic() + 35
+        while time.monotonic() < deadline:
+            result = await service.get_result(started.workflow_id)
+            if result.workflow.terminal:
+                break
+            await asyncio.sleep(0.1)
+        assert result is not None
+        assert result.workflow.status == "succeeded"
+        assert result.result is not None
+        assert result.result["result"] == {"accepted": True, "seen": 1}
+
+        checkpoint_path = run_directory / "execution_checkpoints.sqlite"
+        with sqlite3.connect(f"{checkpoint_path.as_uri()}?mode=ro", uri=True) as connection:
+            connection.execute("PRAGMA query_only = ON")
+            checkpoint_kinds = [
+                row[0]
+                for row in connection.execute(
+                    "SELECT c.checkpoint_kind "
+                    "FROM checkpoints AS c "
+                    "JOIN node_invocations AS n "
+                    "ON n.run_id = c.run_id AND n.invocation_key = c.invocation_key "
+                    "WHERE n.run_id = ? AND n.node_pointer = ? "
+                    "ORDER BY CASE c.checkpoint_kind WHEN 'PRE' THEN 0 ELSE 1 END",
+                    (started.run_id, "/do/0/route_branch"),
+                ).fetchall()
+            ]
+        assert checkpoint_kinds == ["PRE", "POST"]
+        with sqlite3.connect(
+            f"{(run_directory / 'dbos.sqlite').as_uri()}?mode=ro", uri=True
+        ) as connection:
+            connection.execute("PRAGMA query_only = ON")
+            workflow_name = connection.execute(
+                "SELECT name FROM workflow_status WHERE workflow_uuid = ?",
+                (started.workflow_id,),
+            ).fetchone()[0]
+        assert workflow_name == "d6.native.root.v1"
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_d6_manager_flag_and_root_admission_keep_workspace_and_capacity_gates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
