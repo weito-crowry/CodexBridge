@@ -410,7 +410,30 @@ def _configure_d6_d5_checkpoint_provider(
                     variables,
                     node_id,
                     vector,
+                    scope_path,
+                    task_ordinal,
                 ) = arguments
+                if (
+                    type(task_identity) is not str
+                    or not task_identity
+                    or type(task_name) is not str
+                    or not task_name
+                    or type(scope_path) is not str
+                    or not scope_path
+                    or type(task_ordinal) is not int
+                    or task_ordinal < 1
+                ):
+                    raise D6VariableRuntimeError()
+                task_prefix = f"{scope_path}["
+                task_suffix = f"].{task_name}"
+                if not task_identity.startswith(task_prefix) or not task_identity.endswith(
+                    task_suffix
+                ):
+                    raise D6VariableRuntimeError()
+                task_index = task_identity[len(task_prefix) : -len(task_suffix)]
+                if not task_index.isascii() or not task_index.isdigit():
+                    raise D6VariableRuntimeError()
+                # Preserve the legacy D6 payload shape and its durable checkpoint digest.
                 payload = {
                     "task_identity": task_identity,
                     "task_name": task_name,
