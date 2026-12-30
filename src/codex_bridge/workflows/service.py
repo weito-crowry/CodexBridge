@@ -419,6 +419,7 @@ class _RunInspection:
     )
     _d6_execution_evidence: Any | None = field(default=None, repr=False, compare=False)
     _terminal_evidence_verified: bool = field(default=False, repr=False, compare=False)
+    _operator_reconciliation_verified: bool = field(default=False, repr=False, compare=False)
     _execution_occupied: bool = field(default=True, repr=False, compare=False)
 
 
@@ -4808,7 +4809,11 @@ def _inspect_run(
             )
             inspection = _mark_terminal_evidence_verified(inspection)
             terminal_identity = _verified_terminal_evidence_identity(row, inspection)
-            if terminal_identity is not None and release_terminal_claims:
+            if (
+                terminal_identity is not None
+                and release_terminal_claims
+                and not (inspection._operator_reconciliation_verified and row.state != "failed")
+            ):
                 from .git_worktree import release_worktree_claims_after_terminal
 
                 release_worktree_claims_after_terminal(state_root, terminal_identity)
@@ -5612,10 +5617,22 @@ def _inspect_d6_reserved_run_impl(
             )
 
         reason_code = terminal.get("reason_code")
-        if type(reason_code) is not str or reason_code not in _STRICT_TERMINAL_REASON_CODES:
+        operator_failed_terminal = (
+            terminal_status == "failed" and reason_code == "strict_execution_failed"
+        )
+        if type(reason_code) is not str or (
+            reason_code not in _STRICT_TERMINAL_REASON_CODES and not operator_failed_terminal
+        ):
             return reconciliation(worker_state)
         if terminal_status == "needs_reconciliation" or reason_code == "strict_execution_uncertain":
             return reconciliation(worker_state, reason_code="strict_execution_uncertain")
+        operator_reconciliation_verified = False
+        if operator_failed_terminal:
+            from .operator_reconciliation import _verified_operator_failed_terminal
+
+            if not _verified_operator_failed_terminal(state_root, row, reserved):
+                return reconciliation(worker_state)
+            operator_reconciliation_verified = True
         if (
             terminal_status == "failed"
             and projection.status == "failed"
@@ -5638,6 +5655,7 @@ def _inspect_d6_reserved_run_impl(
                 _d6_agent_invocations=projection.agent_invocations,
                 _d6_execution_evidence=projection._execution_evidence,
                 _execution_occupied=projection._execution_occupied,
+                _operator_reconciliation_verified=operator_reconciliation_verified,
                 _verified_workspace=verified_workspace,
             )
         return reconciliation(worker_state)
@@ -7709,6 +7727,11 @@ def _verified_terminal_evidence_identity(
         not in {"succeeded", "failed", "interrupted", "timed_out", "failed_to_start"}
         or inspection.worker_state not in worker_terminal_states
         or (inspection._strict_candidate and not inspection._strict_verified)
+        or (
+            inspection._strict_metadata is not None
+            and inspection._strict_metadata.reason_code == "strict_execution_failed"
+            and not inspection._operator_reconciliation_verified
+        )
     ):
         return None
     try:

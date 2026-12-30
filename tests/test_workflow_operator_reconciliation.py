@@ -1,15 +1,31 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import os
+import sqlite3
+import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 
 from codex_bridge.workflows import operator_reconciliation as reconciliation
+from codex_bridge.workflows.d6_reservation import D6RootReservationCoordinator
 from codex_bridge.workflows.git_worktree import WorktreeClaim, WorktreeClaimStore
+from codex_bridge.workflows.manager import WorkflowWorkerManager
+from codex_bridge.workflows.service import WorkflowService
+from codex_bridge.workflows.strict_definition_repository import StrictWorkflowDefinitionRepository
+from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
+from codex_bridge.workflows.strict_requests import StrictWorkflowRequestStore
+from codex_bridge.workflows.worktree_admission import (
+    prepare_worktree_admission,
+    reserve_admission_claim,
+)
 
 _WORKFLOW_ID = "11111111-1111-4111-8111-111111111111"
 _RUN_ID = "run-" + "a" * 32
@@ -530,3 +546,405 @@ def test_operator_reconciliation_apply_resumes_after_claim_release_failure_and_i
     rerun = reconciliation._apply_reconciliation(state_root, evaluation(), completed)
     assert rerun["status"] == "already_completed"
     assert claims[other_claim.run_id] == other_claim
+
+
+def _operator_failure_repository(path: Path) -> Path:
+    path.mkdir()
+    subprocess.run(["git", "init", "-b", "main", os.fspath(path)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", os.fspath(path), "config", "user.name", "Operator Test"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", os.fspath(path), "config", "user.email", "operator-test@example.invalid"],
+        check=True,
+        capture_output=True,
+    )
+    (path / "README.md").write_text("operator fixture\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", os.fspath(path), "add", "README.md"], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "-C", os.fspath(path), "commit", "-m", "fixture"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", os.fspath(path), "update-ref", "refs/remotes/origin/main", "HEAD"],
+        check=True,
+        capture_output=True,
+    )
+    return path.resolve()
+
+
+def _run_directory_digest(path: Path) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (item.relative_to(path).as_posix(), hashlib.sha256(item.read_bytes()).hexdigest())
+        for item in sorted(path.rglob("*"))
+        if item.is_file()
+    )
+
+
+def _reproduce_pre_d5_checkpoint_failure_boundary(run_directory: Path) -> None:
+    """Model the prior D5 provider failure before its DBOS checkpoint was recorded.
+
+    The fixed worker naturally persists a d6-action error row. Reframe that isolated
+    row set to match the old failure boundary while retaining the real worker journal,
+    checkpoints, DBOS terminal, and all service inspection/CAS decisions.
+    """
+    with sqlite3.connect(run_directory / "dbos.sqlite") as connection:
+        rows = connection.execute(
+            "SELECT function_id, function_name, error FROM operation_outputs ORDER BY function_id"
+        ).fetchall()
+        failed_rows = [row for row in rows if row[2] is not None]
+        successful_rows = [row for row in rows if row[2] is None]
+        assert len(failed_rows) == 1 and successful_rows
+        for function_id, _function_name, _error in failed_rows:
+            connection.execute(
+                "DELETE FROM operation_outputs WHERE function_id = ?",
+                (function_id,),
+            )
+        for function_id, function_name, _error in successful_rows:
+            assert function_name.startswith("d6-action-")
+            connection.execute(
+                "UPDATE operation_outputs SET function_name = ? WHERE function_id = ?",
+                (f"d6-variable-d5-checkpoint-{function_id:064x}", function_id),
+            )
+
+
+@pytest.mark.asyncio
+async def test_operator_reconciliation_resumes_prepared_audit_with_real_inspection_cas_and_claims(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state"
+    workspace = _operator_failure_repository(tmp_path / "repository")
+    StrictWorkflowRequestStore(state_root).initialize_new_database(schema_version=2)
+    definition_store = StrictWorkflowDefinitionStore(state_root)
+    definition_store.initialize_new_database()
+    repository = StrictWorkflowDefinitionRepository(state_root, store=definition_store)
+    source = yaml.safe_dump(
+        {
+            "document": {
+                "dsl": "1.0.3",
+                "namespace": "codexbridge",
+                "name": "operator-resume-failure",
+                "version": "1.0.0",
+            },
+            "evaluate": {"language": "jq", "mode": "strict"},
+            "do": [
+                {"preflight": {"set": {"ready": True}}},
+                {
+                    "fail-switch": {
+                        "switch": [
+                            {"invalid-condition": {"when": "${ 1 }", "then": "prepare-worktree"}}
+                        ]
+                    }
+                },
+                {
+                    "prepare-worktree": {
+                        "call": "codexbridge-git",
+                        "with": {
+                            "operation": "prepare_worktree",
+                            "worktree_path": "${ .worktree_path }",
+                            "branch_ref": "${ .branch_ref }",
+                            "base_ref": "refs/remotes/origin/main",
+                        },
+                    }
+                },
+                {
+                    "inspect-worktree": {
+                        "call": "codexbridge-command",
+                        "with": {
+                            "operation": "execute",
+                            "argv": ["git", "status", "--short"],
+                            "cwd": "${ .worktree_path }",
+                            "timeout_seconds": 5,
+                            "output_limit_bytes": 1024,
+                        },
+                    }
+                },
+                {"result": {"set": {"ready": True}}},
+                {
+                    "unreachable-agent": {
+                        "call": "codexbridge-agent",
+                        "with": {
+                            "operation": "invoke",
+                            "provider": "codex",
+                            "target": "default",
+                            "session": {"mode": "new"},
+                            "prompt": "This node must remain unreachable.",
+                            "bindings": {},
+                            "options": {"cwd": "${ .worktree_path }"},
+                            "response": {"format": "text"},
+                            "wait": True,
+                        },
+                    }
+                },
+            ],
+        },
+        sort_keys=False,
+    )
+    contract = {
+        "contract_version": 1,
+        "input_schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "taskhub_id": {"type": "integer", "minimum": 1},
+                "worktree_path": {"type": "string"},
+                "branch_ref": {"type": "string"},
+            },
+            "required": ["taskhub_id", "worktree_path", "branch_ref"],
+            "additionalProperties": False,
+        },
+        "output_schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {"ready": {"type": "boolean"}},
+            "required": ["ready"],
+            "additionalProperties": False,
+        },
+        "variables": [],
+        "worktree_admission": {
+            "version": 1,
+            "mode": "dedicated_git_worktree",
+            "node_pointer": "/do/2/prepare-worktree",
+            "taskhub_id_field": "taskhub_id",
+            "worktree_path_field": "worktree_path",
+            "branch_ref_field": "branch_ref",
+            "base_ref": "refs/remotes/origin/main",
+        },
+    }
+    root = repository.create_d6(
+        mutation_request_id="operator-resume-definition-01",
+        source_yaml=source,
+        max_live_codex_jobs=1,
+        contract=contract,
+    )
+    manager = WorkflowWorkerManager(
+        state_root=state_root,
+        allowed_roots=(os.fspath(tmp_path),),
+        control_token="operator-reconciliation-test-token",
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+        enable_strict_child_workflows=True,
+    )
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+        enable_strict_child_workflows=True,
+    )
+
+    def request_input(taskhub_id: int, repository_root: Path = workspace) -> dict[str, Any]:
+        worktree_parent = repository_root / ".codexbridge-staging" / "worktrees"
+        worktree_parent.mkdir(parents=True, exist_ok=True)
+        return {
+            "taskhub_id": taskhub_id,
+            "worktree_path": os.fspath(worktree_parent / f"task-{taskhub_id}"),
+            "branch_ref": f"refs/heads/codex/task-{taskhub_id}",
+        }
+
+    try:
+        try:
+            started = await service.start_saved_workflow(
+                repository=repository,
+                definition_id=root.definition_id,
+                revision=1,
+                client_request_id="operator-resume-target-01",
+                input_data=request_input(8401),
+                workspace_root=os.fspath(workspace),
+            )
+        except reconciliation.service.WorkflowReconciliationRequired as failure:
+            started = failure.snapshot
+        deadline = time.monotonic() + 30
+        worker_status = manager.get_status(started.run_id)
+        while (
+            worker_status is None or worker_status.state in {"starting", "running"}
+        ) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+            worker_status = manager.get_status(started.run_id)
+        assert worker_status is not None and worker_status.state == "failed"
+        other_workspace = _operator_failure_repository(tmp_path / "other-repository")
+        other_reserved = service._reserve_d6_root(
+            definition_id=root.definition_id,
+            revision=1,
+            client_request_id="operator-resume-other-01",
+            input_data=request_input(8402, other_workspace),
+            workspace_root=os.fspath(other_workspace),
+        )
+        await manager.shutdown()
+        # Recreate the observed partial-apply request state before its CAS.
+        StrictWorkflowRequestStore(state_root).update_state(started.run_id, "running")
+
+        row = reconciliation.service._find_workflow(state_root, started.workflow_id)
+        assert row is not None and row.run_id == started.run_id and row.state == "running"
+        claims = WorktreeClaimStore(state_root)
+        _reproduce_pre_d5_checkpoint_failure_boundary(state_root / started.run_id)
+
+        reserved = D6RootReservationCoordinator(state_root, ()).verify_reserved_d6(
+            started.run_id,
+            historical_readonly=True,
+        )
+        revision = reserved.snapshot.revision(
+            reserved.context.manifest.definition_id,
+            reserved.context.manifest.definition_revision,
+        )
+        assert revision.contract is not None and revision.contract.worktree_admission is not None
+        admission = prepare_worktree_admission(
+            revision.contract.worktree_admission,
+            revision.definition,
+            reserved.snapshot.root_input,
+            reserved.context.manifest.workspace_root,
+            (os.fspath(tmp_path),),
+        )
+        target_claim = reserve_admission_claim(
+            state_root,
+            admission,
+            run_id=started.run_id,
+            workflow_id=started.workflow_id,
+        )
+        assert target_claim.state == "claimed"
+
+        other_workflow_id = other_reserved.reservation.workflow_id
+        other_run_id = other_reserved.reservation.run_id
+        other_row_before = reconciliation.service._find_workflow(state_root, other_workflow_id)
+        other_claim_before = claims.find_run(other_run_id)
+        other_directory_before = _run_directory_digest(state_root / other_run_id)
+        assert other_row_before is not None and other_claim_before is not None
+
+        run_directory = state_root / started.run_id
+        terminal_path = run_directory / "d6-terminal.json"
+        uncertain_terminal = reconciliation._d6_terminal_envelope(
+            reserved,
+            status="needs_reconciliation",
+            reason_code="strict_execution_uncertain",
+        )
+        terminal_path.write_text(
+            reconciliation._canonical_json(uncertain_terminal) + "\n",
+            encoding="utf-8",
+        )
+        evaluation = reconciliation._evaluate_run(
+            state_root,
+            started.workflow_id,
+            started.run_id,
+        )
+        assert evaluation.inspection.status == "needs_reconciliation"
+        assert evaluation.proof_sha256
+        audit = reconciliation._new_audit(evaluation)
+        audit_path = run_directory / reconciliation._AUDIT_FILENAME
+        reconciliation._write_audit(audit_path, audit, replace_existing=False)
+        reconciliation._write_failed_terminal(
+            evaluation,
+            hashlib.sha256(evaluation.terminal_bytes).hexdigest(),
+        )
+
+        def assert_refused() -> None:
+            with pytest.raises(reconciliation.OperatorReconciliationError) as failure:
+                reconciliation.reconcile_run(
+                    state_root,
+                    workflow_id=started.workflow_id,
+                    run_id=started.run_id,
+                )
+            assert failure.value.reason_code == "terminal_evidence_unverified"
+            assert (
+                reconciliation.service._find_workflow(state_root, started.workflow_id).state
+                == "running"
+            )
+            assert claims.find_run(started.run_id) == target_claim
+
+        audit_backup = audit_path.with_suffix(".saved")
+        audit_path.replace(audit_backup)
+        assert_refused()
+        audit_backup.replace(audit_path)
+
+        saved_audit = reconciliation._read_audit(audit_path)
+        assert saved_audit is not None
+        mismatched_audit = dict(saved_audit)
+        mismatched_audit["proof_sha256"] = "0" * 64
+        audit_path.write_text(
+            reconciliation._canonical_json(mismatched_audit) + "\n",
+            encoding="utf-8",
+        )
+        assert_refused()
+        audit_path.write_text(
+            reconciliation._canonical_json(saved_audit) + "\n",
+            encoding="utf-8",
+        )
+
+        (run_directory / reconciliation._COMMAND_DATABASE_FILENAME).write_bytes(b"unknown")
+        assert_refused()
+        (run_directory / reconciliation._COMMAND_DATABASE_FILENAME).unlink()
+
+        inspection = reconciliation.service._inspect_run(
+            state_root,
+            reconciliation.service._find_workflow(state_root, started.workflow_id),
+        )
+        assert inspection.status == "failed"
+        assert inspection._operator_reconciliation_verified is True
+        assert claims.find_run(started.run_id) == target_claim
+        assert reconciliation.service._verified_terminal_evidence_identity(row, inspection) == (
+            started.workflow_id,
+            started.run_id,
+        )
+        assert (
+            reconciliation.reconcile_run(
+                state_root,
+                workflow_id=started.workflow_id,
+                run_id=started.run_id,
+            )["status"]
+            == "resumable"
+        )
+
+        completed = reconciliation.reconcile_run(
+            state_root,
+            workflow_id=started.workflow_id,
+            run_id=started.run_id,
+            apply=True,
+        )
+        assert completed["status"] == "completed"
+        failed_row = reconciliation.service._find_workflow(state_root, started.workflow_id)
+        assert failed_row is not None and failed_row.state == "failed"
+        assert claims.find_run(started.run_id) is None
+        assert (
+            reconciliation.service._find_workflow(state_root, other_workflow_id) == other_row_before
+        )
+        assert claims.find_run(other_run_id) == other_claim_before
+        assert _run_directory_digest(state_root / other_run_id) == other_directory_before
+
+        final_inspection = reconciliation.service._inspect_run(
+            state_root,
+            failed_row,
+            release_terminal_claims=False,
+        )
+        assert final_inspection.status == "failed"
+        assert reconciliation.service._verified_terminal_evidence_identity(
+            failed_row, final_inspection
+        ) == (started.workflow_id, started.run_id)
+        completed_audit = reconciliation._read_audit(audit_path)
+        assert completed_audit is not None and completed_audit["phase"] == "completed"
+        old_terminal = reconciliation._audit_original_terminal_bytes(completed_audit)
+        assert hashlib.sha256(old_terminal).hexdigest() == audit["original_terminal_sha256"]
+        assert reconciliation.service._strict_json(old_terminal)["status"] == "needs_reconciliation"
+        assert (
+            reconciliation.reconcile_run(
+                state_root,
+                workflow_id=started.workflow_id,
+                run_id=started.run_id,
+            )["status"]
+            == "already_completed"
+        )
+        assert (
+            reconciliation.reconcile_run(
+                state_root,
+                workflow_id=started.workflow_id,
+                run_id=started.run_id,
+                apply=True,
+            )["status"]
+            == "already_completed"
+        )
+        assert claims.find_run(other_run_id) == other_claim_before
+    finally:
+        await manager.shutdown()
