@@ -94,6 +94,7 @@ class WorkflowDebugPanel(QWidget):
         self._preview_ready = False
         self._client_request_id: str | None = None
         self._start_requests: dict[str, Json] = {}
+        self._unresolved_starts: dict[tuple[str, str], tuple[Json, Json]] = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(5, 4, 5, 4)
         self.status = QLabel(tr("Select a saved run."))
@@ -342,22 +343,36 @@ class WorkflowDebugPanel(QWidget):
         self._request("reparse", {**self._target, "invocation": invocation})
 
     def _start_derived(self) -> None:
-        if not self._preview_ready or self._preview_request is None or self._preview_digest is None:
+        source = self._current_source_key()
+        if source is None or self._start_in_flight(source):
             return
-        if self._client_request_id is None:
-            self._client_request_id = uuid4().hex
-        payload = {
-            **self._preview_request,
-            "client_request_id": self._client_request_id,
-            "expected_preview_digest": self._preview_digest,
-        }
+        unresolved = self._unresolved_starts.get(source)
+        if unresolved is not None:
+            payload, start_context = unresolved
+        else:
+            if (
+                not self._preview_ready
+                or self._preview_request is None
+                or self._preview_digest is None
+            ):
+                return
+            if self._client_request_id is None:
+                self._client_request_id = uuid4().hex
+            payload = {
+                **self._preview_request,
+                "client_request_id": self._client_request_id,
+                "expected_preview_digest": self._preview_digest,
+            }
+            start_context = {
+                "source_workflow_id": source[0],
+                "source_run_id": source[1],
+                "preview_digest": self._preview_digest,
+            }
+            self._unresolved_starts[source] = (payload, start_context)
         self._request(
             "start",
             payload,
-            start_context={
-                "source_workflow_id": self._target["workflow_id"],
-                "source_run_id": self._target["run_id"],
-            },
+            start_context=start_context,
         )
 
     def _invalidate_preview(self) -> None:
@@ -367,6 +382,28 @@ class WorkflowDebugPanel(QWidget):
         self._client_request_id = None
         self.plan_summary.clear()
         self.start_button.setEnabled(False)
+
+    def _current_source_key(self) -> tuple[str, str] | None:
+        workflow_id = self._target.get("workflow_id")
+        run_id = self._target.get("run_id")
+        if type(workflow_id) is not str or type(run_id) is not str:
+            return None
+        return workflow_id, run_id
+
+    def _start_in_flight(self, source: tuple[str, str] | None) -> bool:
+        return source is not None and any(
+            (context.get("source_workflow_id"), context.get("source_run_id")) == source
+            for context in self._start_requests.values()
+        )
+
+    def _can_start_current(self) -> bool:
+        source = self._current_source_key()
+        return (
+            self._active
+            and source is not None
+            and not self._start_in_flight(source)
+            and (self._preview_ready or source in self._unresolved_starts)
+        )
 
     def _profile_request(self) -> Json:
         return {
@@ -380,22 +417,46 @@ class WorkflowDebugPanel(QWidget):
             if self._pending and self._pending[0] == key:
                 self._pending = None
                 self.rows.setEnabled(True)
-            matches_current = (
-                self._active
-                and self._target.get("workflow_id") == start_context["source_workflow_id"]
-                and self._target.get("run_id") == start_context["source_run_id"]
+            source = (
+                str(start_context["source_workflow_id"]),
+                str(start_context["source_run_id"]),
             )
-            if not isinstance(payload, dict):
-                if matches_current:
-                    self.start_button.setEnabled(self._preview_ready)
+            matches_current_source = self._active and self._current_source_key() == source
+            matches_current_preview = (
+                matches_current_source
+                and self._preview_digest == start_context.get("preview_digest")
+            )
+            if (
+                isinstance(payload, dict)
+                and type(payload.get("workflow_id")) is str
+                and type(payload.get("run_id")) is str
+            ):
+                self._unresolved_starts.pop(source, None)
+            if not isinstance(payload, dict) or type(payload.get("run_id")) is not str:
+                self.start_button.setEnabled(self._can_start_current())
+                if matches_current_preview:
                     self.status.setText(tr("Debug data is unavailable."))
                 return
-            self.derived_run_started.emit({**payload, **start_context})
-            if matches_current:
+            if type(payload.get("workflow_id")) is not str:
+                self.start_button.setEnabled(self._can_start_current())
+                if matches_current_preview:
+                    self.status.setText(tr("Debug data is unavailable."))
+                return
+            self.derived_run_started.emit(
+                {
+                    **payload,
+                    "source_workflow_id": start_context["source_workflow_id"],
+                    "source_run_id": start_context["source_run_id"],
+                    "client_request_id": start_context["client_request_id"],
+                }
+            )
+            if matches_current_preview:
                 self._invalidate_preview()
                 self.status.setText(
                     tr("Started derived run {p0}", p0=str(payload.get("run_id", "")))
                 )
+            else:
+                self.start_button.setEnabled(self._can_start_current())
             return
         if not self._pending or self._pending[0] != key:
             return
@@ -463,12 +524,21 @@ class WorkflowDebugPanel(QWidget):
             self._preview_digest = digest
             self._preview_ready = _preview_is_executable(payload)
             self.plan_summary.setPlainText(_preview_summary(payload, digest))
-            self.start_button.setEnabled(self._preview_ready)
-            self.status.setText(
-                tr("Preview is ready to start.")
-                if self._preview_ready
-                else tr("Preview has unresolved items and cannot start.")
+            self.start_button.setEnabled(self._can_start_current())
+            current_source = self._current_source_key()
+            unresolved = (
+                self._unresolved_starts.get(current_source) if current_source is not None else None
             )
+            if unresolved is not None:
+                self.status.setText(
+                    tr("An earlier start is unresolved; Start retries its original request.")
+                )
+            else:
+                self.status.setText(
+                    tr("Preview is ready to start.")
+                    if self._preview_ready
+                    else tr("Preview has unresolved items and cannot start.")
+                )
         elif op == "reparse":
             self.status.setText(
                 tr("Saved Agent reparse: {p0}", p0=str(payload.get("status", "unavailable")))
@@ -482,16 +552,25 @@ class WorkflowDebugPanel(QWidget):
             if self._pending and self._pending[0] == key:
                 self._pending = None
                 self.rows.setEnabled(True)
-            if (
-                self._active
-                and self._target.get("workflow_id") == start_context["source_workflow_id"]
-                and self._target.get("run_id") == start_context["source_run_id"]
-            ):
-                if code in {"debug_preview_stale", "debug_plan_unresolved"}:
+            source = (
+                str(start_context["source_workflow_id"]),
+                str(start_context["source_run_id"]),
+            )
+            matches_current_source = self._active and self._current_source_key() == source
+            matches_current_preview = (
+                matches_current_source
+                and self._preview_digest == start_context.get("preview_digest")
+            )
+            if code in {"debug_preview_stale", "debug_plan_unresolved"}:
+                self._unresolved_starts.pop(source, None)
+                if matches_current_preview:
                     self._invalidate_preview()
                     self.status.setText(tr("Preview is no longer executable. Preview again."))
                 else:
-                    self.start_button.setEnabled(self._preview_ready)
+                    self.start_button.setEnabled(self._can_start_current())
+            else:
+                self.start_button.setEnabled(self._can_start_current())
+                if matches_current_preview:
                     self.status.setText(tr("Derived run start failed.") + f" ({status}: {code})")
             return
         if not self._pending or self._pending[0] != key:

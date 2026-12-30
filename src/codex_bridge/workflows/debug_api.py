@@ -477,16 +477,35 @@ class WorkflowDebugService:
                         "stored_result_matches": result.stored_result_matches,
                     }
                 )
-        statuses = [item["status"] for item in items]
-        status = next(
-            (
-                candidate
-                for candidate in ("mismatch", "unavailable", "unsupported", "missing")
-                if candidate in statuses
-            ),
-            "verified",
-        )
-        return {"invocation": _invocation_json(selected), "status": status, "items": items}
+        failures = [item for item in items if item["status"] != "verified"]
+        reason_code: str | None = None
+        if not failures:
+            status = "verified"
+        else:
+            failure = next(
+                (
+                    item
+                    for candidate in ("mismatch", "unavailable", "unsupported", "missing")
+                    for item in failures
+                    if item["status"] == candidate
+                ),
+                None,
+            )
+            if failure is None:
+                status = "unavailable"
+                reason_code = "agent_reparse_status_unrecognized"
+            else:
+                status = failure["status"]
+                item_reason = failure.get("reason_code")
+                reason_code = item_reason if type(item_reason) is str else None
+        response_payload: Json = {
+            "invocation": _invocation_json(selected),
+            "status": status,
+            "items": items,
+        }
+        if reason_code is not None:
+            response_payload["reason_code"] = reason_code
+        return response_payload
 
     def _inspect(
         self,

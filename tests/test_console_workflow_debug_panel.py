@@ -324,6 +324,54 @@ def test_execution_preview_and_start_use_the_shared_debug_client(tmp_path: Path)
                 "client_request_id": retry_payload["client_request_id"],
             }
         ]
+
+        panel.preview_button.click()
+        client.drain(service)
+        panel.start_button.click()
+        old_success_key, old_success_operation, old_success_payload = client.requests.pop(0)
+        assert old_success_operation == "start"
+        old_success_digest = old_success_payload["expected_preview_digest"]
+        panel.mode.setCurrentIndex(panel.mode.findData("single"))
+        panel.preview_button.click()
+        client.drain(service)
+        replacement_digest = panel._preview_digest
+        assert replacement_digest is not None and replacement_digest != old_success_digest
+        assert not panel.start_button.isEnabled()
+        client.workflow_succeeded.emit(
+            old_success_key,
+            200,
+            {"workflow_id": "derived-workflow-old", "run_id": "derived-run-old"},
+        )
+        assert panel._preview_digest == replacement_digest
+        assert panel.start_button.isEnabled()
+
+        panel.start_button.click()
+        old_failure_key, old_failure_operation, old_failure_payload = client.requests.pop(0)
+        assert old_failure_operation == "start"
+        old_failure_id = old_failure_payload["client_request_id"]
+        old_failure_digest = old_failure_payload["expected_preview_digest"]
+        panel.mode.setCurrentIndex(panel.mode.findData("from"))
+        panel.preview_button.click()
+        client.drain(service)
+        retry_preview_digest = panel._preview_digest
+        assert retry_preview_digest is not None and retry_preview_digest != old_failure_digest
+        assert not panel.start_button.isEnabled()
+        client.workflow_failed.emit(old_failure_key, 503, "debug_unavailable")
+        assert panel._preview_digest == retry_preview_digest
+        assert panel.start_button.isEnabled()
+        panel.start_button.click()
+        retry_key, retry_operation, retry_payload = client.requests.pop(0)
+        assert retry_operation == "start"
+        assert retry_payload == old_failure_payload
+        assert retry_payload["client_request_id"] == old_failure_id
+        assert retry_payload["expected_preview_digest"] == old_failure_digest
+        client.workflow_succeeded.emit(
+            retry_key,
+            200,
+            {"workflow_id": "derived-workflow-retried", "run_id": "derived-run-retried"},
+        )
+        assert panel._preview_digest == retry_preview_digest
+        assert panel.start_button.isEnabled()
     finally:
         panel.shutdown()
         parent.close()

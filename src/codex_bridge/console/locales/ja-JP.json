@@ -1705,6 +1705,7 @@
   "Preview is unavailable.": "プレビューを利用できません。",
   "Preview is ready to start.": "プレビューを開始できます。",
   "Preview has unresolved items and cannot start.": "未解決項目があるため開始できません。",
+  "An earlier start is unresolved; Start retries its original request.": "前の開始要求が未確定です。開始ボタンで元の要求を再試行します。",
   "Saved Agent reparse: {p0}": "保存済みAgentの再解析: {p0}",
   "Derived run request finished.": "派生Runの開始要求が完了しました。",
   "Derived run start failed.": "派生Runを開始できませんでした。",

@@ -91,6 +91,9 @@ async def test_debug_http_and_mcp_share_values_and_profile_history(
             output_origin="EXECUTED",
             evidence_refs=(
                 EvidenceReference("agent-result", {"invocation_id": "agent-invocation"}, "a" * 64),
+                EvidenceReference(
+                    "agent-result", {"invocation_id": "agent-invocation-2"}, "b" * 64
+                ),
             ),
         )
         listing = await http.post(_BASE + "invocations", json=request)
@@ -157,7 +160,14 @@ async def test_debug_http_and_mcp_share_values_and_profile_history(
                     node_pointer=node.node_pointer,
                     invocation_id="agent-invocation",
                     digest_sha256="a" * 64,
-                )
+                ),
+                SimpleNamespace(
+                    evidence_type="agent_saved_text",
+                    execution_id=binding.execution_id,
+                    node_pointer=node.node_pointer,
+                    invocation_id="agent-invocation-2",
+                    digest_sha256="b" * 64,
+                ),
             ],
             agent_reparses=[
                 SimpleNamespace(
@@ -167,7 +177,15 @@ async def test_debug_http_and_mcp_share_values_and_profile_history(
                     response_format="json",
                     parse_kind="json",
                     stored_result_matches=True,
-                )
+                ),
+                SimpleNamespace(
+                    invocation_id="agent-invocation-2",
+                    status="verified",
+                    reason_code=None,
+                    response_format="json",
+                    parse_kind="json",
+                    stored_result_matches=True,
+                ),
             ],
         )
 
@@ -190,13 +208,51 @@ async def test_debug_http_and_mcp_share_values_and_profile_history(
                 "response_format": "json",
                 "parse_kind": "json",
                 "stored_result_matches": True,
-            }
+            },
+            {
+                "status": "verified",
+                "reason_code": None,
+                "response_format": "json",
+                "parse_kind": "json",
+                "stored_result_matches": True,
+            },
         ]
         assert (
             await mcp.call_tool("workflow_agent_saved_text_reparse", detail)
         ).structured_content == reparse.json()
         assert "saved raw" not in reparse.text.lower()
         assert before_reparse == {path: _logical_snapshot(path) for path in databases}
+        analysis.agent_reparses[1].status = "unverified"
+        analysis.agent_reparses[1].reason_code = "agent_reparse_status_future_value"
+        unknown_agent_status = await http.post(_BASE + "reparse", json=detail)
+        assert unknown_agent_status.status_code == 200
+        assert unknown_agent_status.json()["status"] == "unavailable"
+        assert unknown_agent_status.json()["reason_code"] == "agent_reparse_status_unrecognized"
+        assert [item["status"] for item in unknown_agent_status.json()["items"]] == [
+            "verified",
+            "unverified",
+        ]
+        for binding_status in ("unverified", "inconsistent"):
+            analysis.binding_status = binding_status
+            unknown_binding_status = await http.post(_BASE + "reparse", json=detail)
+            assert unknown_binding_status.status_code == 200
+            assert unknown_binding_status.json()["status"] == "unavailable"
+            assert (
+                unknown_binding_status.json()["reason_code"] == "agent_reparse_status_unrecognized"
+            )
+            assert [item["status"] for item in unknown_binding_status.json()["items"]] == [
+                binding_status,
+                binding_status,
+            ]
+        analysis.binding_status = "verified"
+        for known_status in ("mismatch", "unavailable", "unsupported", "missing"):
+            analysis.agent_reparses[1].status = known_status
+            analysis.agent_reparses[1].reason_code = f"agent_saved_{known_status}"
+            known_failure = await http.post(_BASE + "reparse", json=detail)
+            assert known_failure.json()["status"] == known_status
+            assert known_failure.json()["reason_code"] == f"agent_saved_{known_status}"
+        analysis.agent_reparses[1].status = "verified"
+        analysis.agent_reparses[1].reason_code = None
         stale_start = {
             **preview_request,
             "client_request_id": "stale-preview-request",
