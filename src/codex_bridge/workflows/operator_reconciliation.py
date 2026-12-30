@@ -444,6 +444,155 @@ def _evaluate_run(
         raise OperatorReconciliationError("evidence_unavailable_or_inconsistent") from None
 
 
+def _verified_operator_failed_terminal(
+    state_root: Path,
+    row: Any,
+    reserved: Any,
+) -> bool:
+    """Verify a CLI-written failed terminal against its prepared proof and audit."""
+    try:
+        manifest = reserved.context.manifest
+        run_directory = reserved.run_directory
+        reservation = StrictWorkflowRequestStore(state_root).read_binding(row.run_id)
+        if (
+            reservation is None
+            or reservation.run_format_version != 3
+            or reservation.workflow_id != row.workflow_id
+            or reservation.run_id != row.run_id
+            or reservation.request_digest != row.request_digest
+            or reserved.reservation != reservation
+            or manifest.workflow_id != row.workflow_id
+            or manifest.run_id != row.run_id
+            or manifest.request_digest != row.request_digest
+            or manifest.contract_sha256 != reservation.contract_sha256
+            or manifest.binding_digest != reservation.binding_digest
+            or manifest.graph_sha256 != reservation.graph_sha256
+        ):
+            return False
+
+        audit = _read_audit(run_directory / _AUDIT_FILENAME)
+        if audit is None:
+            return False
+        if (
+            audit.get("workflow_id") != row.workflow_id
+            or audit.get("run_id") != row.run_id
+            or audit.get("request_digest") != reservation.request_digest
+            or audit.get("binding_digest") != reservation.binding_digest
+            or audit.get("contract_sha256") != reservation.contract_sha256
+            or audit.get("graph_sha256") != reservation.graph_sha256
+            or audit.get("original_request_state")
+            not in {"starting", "running", "needs_reconciliation"}
+            or row.state not in {audit.get("original_request_state"), "failed"}
+        ):
+            return False
+
+        target_terminal = _d6_terminal_envelope(
+            reserved,
+            status="failed",
+            reason_code="strict_execution_failed",
+        )
+        target_path = run_directory / "d6-terminal.json"
+        target_bytes = service._read_regular_file(target_path, limit=256 * 1024)
+        target_value = service._strict_json(target_bytes)
+        if (
+            type(target_value) is not dict
+            or canonical_json(target_value) != canonical_json(target_terminal)
+            or audit.get("target_terminal_sha256") != _json_sha256(target_terminal)
+        ):
+            return False
+
+        original_bytes = _audit_original_terminal_bytes(audit)
+        original_value = service._strict_json(original_bytes)
+        expected_original = _d6_terminal_envelope(
+            reserved,
+            status="needs_reconciliation",
+            reason_code="strict_execution_uncertain",
+        )
+        if type(original_value) is not dict or canonical_json(original_value) != canonical_json(
+            expected_original
+        ):
+            return False
+
+        worker_status = _verify_worker_failure(state_root, row, run_directory)
+        authority_path = run_directory / "agent-authority.json"
+        if _is_symlink_or_junction(authority_path):
+            return False
+        authority_json = (
+            service._read_regular_file(authority_path, limit=16 * 1024).decode(
+                "utf-8", errors="strict"
+            )
+            if authority_path.exists()
+            else None
+        )
+        ledger = ChildInvocationLedgerV2(run_directory, reserved.context)
+        projection = project_d6_tree_status(
+            reserved.snapshot,
+            ledger,
+            run_directory / "dbos.sqlite",
+            service._d6_root_worker_observation(run_directory, row, worker_status),
+            agent_authority_json=authority_json,
+            historical_readonly=True,
+            include_execution_evidence=True,
+        )
+        if (
+            projection.status != "failed"
+            or projection.reason_code != "strict_execution_failed"
+            or projection._execution_occupied is not False
+            or projection.agent_invocations is None
+        ):
+            return False
+        dbos_status = service._read_dbos_status(
+            run_directory / "dbos.sqlite",
+            row.workflow_id,
+            reject_incomplete_schema=True,
+        )
+        tree, workflow_rows, operation_rows = _read_tree(
+            reserved.snapshot,
+            ledger,
+            run_directory / "dbos.sqlite",
+        )
+        execution_evidence = projection._execution_evidence
+        if execution_evidence is None:
+            return False
+        if dbos_status != "ERROR":
+            return False
+        proof_summary = _verify_execution_evidence(
+            reserved=reserved,
+            execution_evidence=execution_evidence,
+            workflow_rows=workflow_rows,
+            operation_rows=operation_rows,
+            tree=tree,
+            dbos_status=dbos_status,
+            agent_invocations=projection.agent_invocations,
+            run_directory=run_directory,
+        )
+        proof_sha256 = _proof_digest(
+            reserved,
+            worker_status,
+            run_directory,
+            dbos_status,
+            workflow_rows,
+            operation_rows,
+            execution_evidence,
+        )
+        saved_summary = audit.get("proof_summary")
+        if (
+            audit.get("proof_sha256") != proof_sha256
+            or type(saved_summary) is not dict
+            or canonical_json(saved_summary) != canonical_json(proof_summary)
+            or type(audit.get("claim_identity_sha256")) is not str
+        ):
+            return False
+        claim, claim_identity_sha256 = _verify_workspace_claim(
+            state_root,
+            reserved,
+            allow_missing=True,
+        )
+        return claim is None or claim_identity_sha256 == audit["claim_identity_sha256"]
+    except Exception:
+        return False
+
+
 def _verify_worker_failure(state_root: Path, row: Any, run_directory: Path) -> Any:
     status_path = run_directory / "worker-entry-status.json"
     try:
