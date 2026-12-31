@@ -89,6 +89,7 @@ class WorkflowDebugPanel(QWidget):
         self._auto_variables = True
         self._recovering = False
         self._active = False
+        self._checkpoint_unavailable = False
         self._preview_request: Json | None = None
         self._preview_digest: str | None = None
         self._preview_ready = False
@@ -239,6 +240,7 @@ class WorkflowDebugPanel(QWidget):
 
     def _reset(self) -> None:
         self._forget()
+        self._checkpoint_unavailable = False
         self._invalidate_preview()
         self._identity = {}
         self._profile = None
@@ -250,6 +252,7 @@ class WorkflowDebugPanel(QWidget):
             self.rows.clear()
         self.previous.setEnabled(False)
         self.following.setEnabled(False)
+        self._update_action_states()
         self._render()
 
     def _forget(self) -> None:
@@ -297,13 +300,13 @@ class WorkflowDebugPanel(QWidget):
             return
         key = "workflow-debug-" + uuid4().hex
         self._pending = (key, operation)
-        if operation == "start":
-            self.start_button.setEnabled(False)
         if start_context is not None:
             self._start_requests[key] = {
                 **start_context,
                 "client_request_id": payload["client_request_id"],
             }
+        if operation == "start":
+            self._update_action_states()
         self.rows.setEnabled(operation != "save")
         self.status.setText(tr("Loading…"))
         self.save.setEnabled(False)
@@ -315,16 +318,67 @@ class WorkflowDebugPanel(QWidget):
         index = self.rows.currentIndex()
         return self._rows[index] if 0 <= index < len(self._rows) else None
 
-    def _preview_execution(self) -> None:
-        invocation = self._selected_invocation()
+    def _preview_unavailable_reason(self) -> str | None:
         profile = self._profile
+        if not self._active or self._current_source_key() is None:
+            return tr("Select a saved run.")
+        if self._checkpoint_unavailable:
+            return tr("This run has no execution checkpoint evidence.")
+        if self._selected_invocation() is None:
+            return tr("No recorded invocation is available for the selected node.")
         if (
-            invocation is None
-            or profile is None
+            type(profile) is not dict
             or type(profile.get("revision")) is not int
             or profile["revision"] < 1
         ):
+            return tr("Save a debug profile revision before previewing execution.")
+        return None
+
+    def _reparse_unavailable_reason(self) -> str | None:
+        if not self._active or self._current_source_key() is None:
+            return tr("Select a saved run.")
+        if self._checkpoint_unavailable:
+            return tr("This run has no execution checkpoint evidence.")
+        if self._selected_invocation() is None:
+            return tr("No recorded invocation is available for the selected node.")
+        return None
+
+    def _start_unavailable_reason(self) -> str | None:
+        source = self._current_source_key()
+        if not self._active or source is None:
+            return tr("Select a saved run.")
+        if self._start_in_flight(source):
+            return tr("A derived run start is already in flight for this source run.")
+        if source in self._unresolved_starts:
+            return None
+        if self._checkpoint_unavailable:
+            return tr("This run has no execution checkpoint evidence.")
+        if self._preview_request is not None and self._preview_digest and not self._preview_ready:
+            return tr("Preview has unresolved items and cannot start.")
+        if not self._preview_ready or self._preview_request is None or self._preview_digest is None:
+            return tr("Preview a selected invocation before starting a derived run.")
+        return None
+
+    def _update_action_states(self) -> None:
+        preview_reason = self._preview_unavailable_reason()
+        reparse_reason = self._reparse_unavailable_reason()
+        start_reason = self._start_unavailable_reason()
+        for button, reason in (
+            (self.preview_button, preview_reason),
+            (self.reparse_button, reparse_reason),
+            (self.start_button, start_reason),
+        ):
+            button.setEnabled(reason is None)
+            button.setToolTip(reason or "")
+
+    def _preview_execution(self) -> None:
+        invocation = self._selected_invocation()
+        profile = self._profile
+        reason = self._preview_unavailable_reason()
+        if reason is not None:
+            self.status.setText(reason)
             return
+        assert invocation is not None and profile is not None
         payload: Json = {
             **self._target,
             "profile_id": self.profile.text().strip(),
@@ -338,24 +392,25 @@ class WorkflowDebugPanel(QWidget):
 
     def _reparse_agent(self) -> None:
         invocation = self._selected_invocation()
-        if invocation is None:
+        reason = self._reparse_unavailable_reason()
+        if reason is not None:
+            self.status.setText(reason)
             return
+        assert invocation is not None
         self._request("reparse", {**self._target, "invocation": invocation})
 
     def _start_derived(self) -> None:
         source = self._current_source_key()
-        if source is None or self._start_in_flight(source):
+        reason = self._start_unavailable_reason()
+        if reason is not None:
+            self.status.setText(reason)
             return
+        assert source is not None
         unresolved = self._unresolved_starts.get(source)
         if unresolved is not None:
             payload, start_context = unresolved
         else:
-            if (
-                not self._preview_ready
-                or self._preview_request is None
-                or self._preview_digest is None
-            ):
-                return
+            assert self._preview_request is not None and self._preview_digest is not None
             if self._client_request_id is None:
                 self._client_request_id = uuid4().hex
             payload = {
@@ -381,7 +436,7 @@ class WorkflowDebugPanel(QWidget):
         self._preview_ready = False
         self._client_request_id = None
         self.plan_summary.clear()
-        self.start_button.setEnabled(False)
+        self._update_action_states()
 
     def _current_source_key(self) -> tuple[str, str] | None:
         workflow_id = self._target.get("workflow_id")
@@ -394,15 +449,6 @@ class WorkflowDebugPanel(QWidget):
         return source is not None and any(
             (context.get("source_workflow_id"), context.get("source_run_id")) == source
             for context in self._start_requests.values()
-        )
-
-    def _can_start_current(self) -> bool:
-        source = self._current_source_key()
-        return (
-            self._active
-            and source is not None
-            and not self._start_in_flight(source)
-            and (self._preview_ready or source in self._unresolved_starts)
         )
 
     def _profile_request(self) -> Json:
@@ -433,12 +479,12 @@ class WorkflowDebugPanel(QWidget):
             ):
                 self._unresolved_starts.pop(source, None)
             if not isinstance(payload, dict) or type(payload.get("run_id")) is not str:
-                self.start_button.setEnabled(self._can_start_current())
+                self._update_action_states()
                 if matches_current_preview:
                     self.status.setText(tr("Debug data is unavailable."))
                 return
             if type(payload.get("workflow_id")) is not str:
-                self.start_button.setEnabled(self._can_start_current())
+                self._update_action_states()
                 if matches_current_preview:
                     self.status.setText(tr("Debug data is unavailable."))
                 return
@@ -456,7 +502,7 @@ class WorkflowDebugPanel(QWidget):
                     tr("Started derived run {p0}", p0=str(payload.get("run_id", "")))
                 )
             else:
-                self.start_button.setEnabled(self._can_start_current())
+                self._update_action_states()
             return
         if not self._pending or self._pending[0] != key:
             return
@@ -465,8 +511,10 @@ class WorkflowDebugPanel(QWidget):
         self.rows.setEnabled(True)
         if not isinstance(payload, dict):
             self.status.setText(tr("Debug data is unavailable."))
+            self._update_action_states()
             return
         if op == "invocations":
+            self._checkpoint_unavailable = False
             self._rows = payload["items"]
             self._identity = {
                 "definition_id": payload["definition_id"],
@@ -480,6 +528,7 @@ class WorkflowDebugPanel(QWidget):
                         f"{row['node_pointer']}  {row['iteration_vector']}  #{row['ordinal']}"
                     )
                 self.rows.setCurrentIndex(0)
+            self._update_action_states()
             if not self._rows:
                 self.status.setText(tr("No recorded invocation."))
                 return
@@ -524,7 +573,7 @@ class WorkflowDebugPanel(QWidget):
             self._preview_digest = digest
             self._preview_ready = _preview_is_executable(payload)
             self.plan_summary.setPlainText(_preview_summary(payload, digest))
-            self.start_button.setEnabled(self._can_start_current())
+            self._update_action_states()
             current_source = self._current_source_key()
             unresolved = (
                 self._unresolved_starts.get(current_source) if current_source is not None else None
@@ -540,9 +589,8 @@ class WorkflowDebugPanel(QWidget):
                     else tr("Preview has unresolved items and cannot start.")
                 )
         elif op == "reparse":
-            self.status.setText(
-                tr("Saved Agent reparse: {p0}", p0=str(payload.get("status", "unavailable")))
-            )
+            self.status.setText(_reparse_summary(payload))
+            self._update_action_states()
         elif op == "start":
             self.status.setText(tr("Derived run request finished."))
 
@@ -561,15 +609,24 @@ class WorkflowDebugPanel(QWidget):
                 matches_current_source
                 and self._preview_digest == start_context.get("preview_digest")
             )
+            if code == "debug_checkpoint_missing":
+                if matches_current_source:
+                    self._checkpoint_unavailable = True
+                if matches_current_preview:
+                    self._invalidate_preview()
+                    self.status.setText(tr("This run has no execution checkpoint evidence."))
+                else:
+                    self._update_action_states()
+                return
             if code in {"debug_preview_stale", "debug_plan_unresolved"}:
                 self._unresolved_starts.pop(source, None)
                 if matches_current_preview:
                     self._invalidate_preview()
                     self.status.setText(tr("Preview is no longer executable. Preview again."))
                 else:
-                    self.start_button.setEnabled(self._can_start_current())
+                    self._update_action_states()
             else:
-                self.start_button.setEnabled(self._can_start_current())
+                self._update_action_states()
                 if matches_current_preview:
                     self.status.setText(tr("Derived run start failed.") + f" ({status}: {code})")
             return
@@ -586,6 +643,11 @@ class WorkflowDebugPanel(QWidget):
             self._recovering = True
             self._inspect(include_variables=False)
             return
+        if code == "debug_checkpoint_missing":
+            self._checkpoint_unavailable = True
+            self._invalidate_preview()
+            self.status.setText(tr("This run has no execution checkpoint evidence."))
+            return
         if op == "preview":
             self._invalidate_preview()
             self.status.setText(
@@ -596,6 +658,7 @@ class WorkflowDebugPanel(QWidget):
             return
         if op == "reparse":
             self.status.setText(tr("Saved Agent reparse is unavailable.") + f" ({status}: {code})")
+            self._update_action_states()
             return
         if op == "save" and code == "debug_profile_too_large":
             self.status.setText(tr("Profile is too large to save. Reduce or unpin a fixed value."))
@@ -610,6 +673,7 @@ class WorkflowDebugPanel(QWidget):
             if status == 409
             else tr("Debug data is unavailable.") + f" ({status})"
         )
+        self._update_action_states()
 
     def _success_empty_profile(self) -> None:
         self._profile = {"revision": 0, "pins": {}}
@@ -765,6 +829,33 @@ def _preview_is_executable(payload: Json) -> bool:
             for item in items
         )
     )
+
+
+def _reparse_summary(payload: Json) -> str:
+    status = payload.get("status", "unavailable")
+    lines = [tr("Saved Agent reparse: {p0}", p0=str(status))]
+    reason = payload.get("reason_code")
+    if type(reason) is str and reason:
+        lines.append(tr("Reparse reason: {p0}", p0=reason))
+    items = payload.get("items")
+    if not isinstance(items, list):
+        return "\n".join(lines)
+    for index, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            continue
+        lines.append(
+            tr(
+                "Reparse item {p0}: {p1}; reason {p2}; format {p3}; "
+                "parser {p4}; stored result matches {p5}",
+                p0=str(index),
+                p1=str(item.get("status", "unknown")),
+                p2=str(item.get("reason_code") or "none"),
+                p3=str(item.get("response_format") or "unknown"),
+                p4=str(item.get("parse_kind") or "unknown"),
+                p5=str(item.get("stored_result_matches", "unknown")),
+            )
+        )
+    return "\n".join(lines)
 
 
 def _preview_summary(payload: Json, digest: str) -> str:

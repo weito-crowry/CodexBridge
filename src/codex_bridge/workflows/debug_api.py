@@ -51,6 +51,7 @@ READ_OPERATIONS = frozenset(
 WRITE_OPERATIONS = frozenset({"save"})
 ERROR_STATUS = {
     "debug_not_found": 404,
+    "debug_checkpoint_missing": 404,
     "debug_unsupported": 422,
     "debug_binding_mismatch": 409,
     "debug_revision_conflict": 409,
@@ -264,10 +265,11 @@ class WorkflowDebugService:
         except (
             ProfileMissing,
             ExecutionCheckpointNotFound,
-            ExecutionCheckpointDatabaseMissing,
             DefinitionNotFound,
         ):
             return {"error": "debug_not_found"}
+        except ExecutionCheckpointDatabaseMissing:
+            return {"error": "debug_checkpoint_missing"}
         except UnsupportedInspectionRun:
             return {"error": "debug_unsupported"}
         except ExecutionCheckpointBindingMismatch:

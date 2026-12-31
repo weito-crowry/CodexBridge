@@ -231,6 +231,7 @@ def project_workflow_tasks(
             base["coverage"] = "unavailable"
             base["coverage_reason"] = "run_integrity_invalid"
             return _attach_snapshot_version(base, snapshot, None, ())
+        base.update(_verified_v2_root_definition_identity(strict_verification))
         strict_contract = pinned_definition.contract
     else:
         strict_contract = None
@@ -743,6 +744,7 @@ def project_workflow_task_events(
             pinned_definition = strict_verification._definition
             if pinned_definition is None or pinned_definition.contract is None:
                 raise _ProjectionIssue("run_integrity_invalid")
+            base.update(_verified_v2_root_definition_identity(strict_verification))
             strict_contract = pinned_definition.contract
         else:
             strict_contract = None
@@ -906,6 +908,44 @@ def project_workflow_task_events(
         result["coverage"] = "partial"
         result["coverage_reason"] = "truncated"
     return result
+
+
+def _verified_v2_root_definition_identity(verification: Any) -> dict[str, object]:
+    """Expose the pinned root identity only when manifest and revision agree."""
+    manifest = getattr(verification, "manifest", None)
+    pinned = getattr(verification, "_definition", None)
+    if manifest is None or pinned is None:
+        return {}
+    manifest_id = getattr(manifest, "definition_id", None)
+    manifest_revision = getattr(manifest, "definition_revision", None)
+    manifest_definition_sha256 = getattr(manifest, "definition_sha256", None)
+    manifest_source_sha256 = getattr(manifest, "source_sha256", None)
+    pinned_id = getattr(pinned, "definition_id", None)
+    pinned_revision = getattr(pinned, "revision", None)
+    pinned_source_sha256 = getattr(pinned, "source_sha256", None)
+    if (
+        type(getattr(manifest, "run_format_version", None)) is not int
+        or manifest.run_format_version != 2
+        or type(manifest_id) is not str
+        or not manifest_id
+        or type(manifest_revision) is not int
+        or manifest_revision < 1
+        or type(manifest_definition_sha256) is not str
+        or _HEX_DIGEST_RE.fullmatch(manifest_definition_sha256) is None
+        or manifest_source_sha256 != manifest_definition_sha256
+        or type(pinned_id) is not str
+        or pinned_id != manifest_id
+        or type(pinned_revision) is not int
+        or pinned_revision < 1
+        or pinned_revision != manifest_revision
+        or type(pinned_source_sha256) is not str
+        or pinned_source_sha256 != manifest_definition_sha256
+    ):
+        return {}
+    return {
+        "root_definition_id": manifest_id,
+        "root_definition_revision": manifest_revision,
+    }
 
 
 def _verified_run_source(

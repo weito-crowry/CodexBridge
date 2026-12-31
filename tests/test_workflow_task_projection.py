@@ -63,11 +63,20 @@ def test_strict_v2_projection_keeps_legacy_coverage_reason(
     verification = SimpleNamespace(
         manifest=SimpleNamespace(
             run_format_version=2,
+            definition_id="fixed-definition",
+            definition_revision=3,
+            definition_sha256="d" * 64,
+            source_sha256="d" * 64,
             contract_version=1,
             contract_sha256="a" * 64,
             binding_digest="b" * 64,
         ),
-        _definition=SimpleNamespace(contract=object()),
+        _definition=SimpleNamespace(
+            definition_id="fixed-definition",
+            revision=3,
+            source_sha256="d" * 64,
+            contract=object(),
+        ),
     )
     row = _RequestRow(
         client_request_id="v2-projection-request",
@@ -126,12 +135,43 @@ def test_strict_v2_projection_keeps_legacy_coverage_reason(
     assert result["coverage"] == "partial"
     assert result["coverage_reason"] == "workflow_not_confirmed"
     assert result["reason_code"] == "strict_execution_uncertain"
+    assert result["root_definition_id"] == "fixed-definition"
+    assert result["root_definition_revision"] == 3
     if projection_kind == "tasks":
         assert result["nodes"]
     else:
         assert result["events"] == []
         assert result["next_after_id"] == 7
         assert result["latest_event_id"] == 0
+
+
+@pytest.mark.parametrize("mismatch", ["missing", "manifest_source", "pinned_identity"])
+def test_strict_v2_projection_omits_unverified_root_definition_identity(mismatch: str) -> None:
+    manifest = SimpleNamespace(
+        run_format_version=2,
+        definition_id="fixed-definition",
+        definition_revision=3,
+        definition_sha256="d" * 64,
+        source_sha256="d" * 64,
+    )
+    pinned = SimpleNamespace(
+        definition_id="fixed-definition",
+        revision=3,
+        source_sha256="d" * 64,
+    )
+    if mismatch == "missing":
+        del manifest.definition_sha256
+    elif mismatch == "manifest_source":
+        manifest.source_sha256 = "e" * 64
+    else:
+        pinned.revision = 4
+
+    assert (
+        task_projection._verified_v2_root_definition_identity(
+            SimpleNamespace(manifest=manifest, _definition=pinned)
+        )
+        == {}
+    )
 
 
 @pytest.mark.parametrize("run_format_version", [2, 3])

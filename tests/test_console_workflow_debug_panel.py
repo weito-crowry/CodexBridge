@@ -204,6 +204,185 @@ def test_stale_reply_cannot_replace_new_selection_or_survive_shutdown() -> None:
     app.processEvents()
 
 
+def test_missing_checkpoint_disables_execution_actions_and_reports_evidence_gap(
+    tmp_path: Path,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    run = _strict_run(tmp_path)
+    binding = _ped_binding(run)
+    service = WorkflowDebugService(run.state_root, (str(run.workspace),))
+    client = _Client()
+    parent = QWidget()
+    panel = WorkflowDebugPanel(parent)
+    panel.bind(client, lambda: (True, "test"))
+    try:
+        panel.select(binding.workflow_id, binding.run_id)
+        panel.activate(True)
+        client.drain(service)
+        reason = tr("This run has no execution checkpoint evidence.")
+        assert panel.status.text() == reason
+        assert not panel.preview_button.isEnabled()
+        assert not panel.reparse_button.isEnabled()
+        assert not panel.start_button.isEnabled()
+        assert panel.preview_button.toolTip() == reason
+        assert panel.reparse_button.toolTip() == reason
+        assert panel.start_button.toolTip() == reason
+        assert not (run.run_directory / "execution_checkpoints.sqlite").exists()
+
+        panel._preview_execution()
+        assert panel.status.text() == reason
+        panel._reparse_agent()
+        assert panel.status.text() == reason
+        panel._start_derived()
+        assert panel.status.text() == reason
+        assert not client.requests
+    finally:
+        panel.shutdown()
+        parent.close()
+        parent.deleteLater()
+        app.processEvents()
+
+
+def test_missing_invocation_disables_actions_and_handlers_explain_prerequisites(
+    tmp_path: Path,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    run = _strict_run(tmp_path)
+    binding = _ped_binding(run)
+    ExecutionCheckpointStore.initialize_new_database(run.run_directory, binding)
+    service = WorkflowDebugService(run.state_root, (str(run.workspace),))
+    client = _Client()
+    parent = QWidget()
+    panel = WorkflowDebugPanel(parent)
+    panel.bind(client, lambda: (True, "test"))
+    try:
+        panel.select(binding.workflow_id, binding.run_id)
+        panel.activate(True)
+        client.drain(service)
+        assert panel.status.text() == tr("No recorded invocation.")
+        assert not panel.preview_button.isEnabled()
+        assert not panel.reparse_button.isEnabled()
+        assert not panel.start_button.isEnabled()
+        assert panel.preview_button.toolTip() == tr(
+            "No recorded invocation is available for the selected node."
+        )
+        assert panel.reparse_button.toolTip() == tr(
+            "No recorded invocation is available for the selected node."
+        )
+        assert panel.start_button.toolTip() == tr(
+            "Preview a selected invocation before starting a derived run."
+        )
+
+        panel._preview_execution()
+        assert panel.status.text() == tr(
+            "No recorded invocation is available for the selected node."
+        )
+        panel._reparse_agent()
+        assert panel.status.text() == tr(
+            "No recorded invocation is available for the selected node."
+        )
+        panel._start_derived()
+        assert panel.status.text() == tr(
+            "Preview a selected invocation before starting a derived run."
+        )
+        assert not client.requests
+    finally:
+        panel.shutdown()
+        parent.close()
+        parent.deleteLater()
+        app.processEvents()
+
+
+def test_reparse_result_and_async_operation_failures_are_visible() -> None:
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    client = _Client()
+    panel = WorkflowDebugPanel(parent)
+    panel.bind(client, lambda: (True, "test"))
+    try:
+        panel._target = {"workflow_id": "workflow", "run_id": "run"}
+        panel._active = True
+        panel._rows = [
+            {
+                "node_pointer": "/do/2/implement_ui_b",
+                "iteration_vector": [],
+                "ordinal": 1,
+                "invocation_id": "saved-invocation",
+            }
+        ]
+        panel.rows.addItem("saved invocation")
+        panel.rows.setCurrentIndex(0)
+        panel._profile = {"revision": 1, "pins": {}}
+        panel._identity = {"definition_id": "definition", "definition_revision": 1}
+        panel._update_action_states()
+        assert panel.preview_button.isEnabled()
+        assert panel.reparse_button.isEnabled()
+
+        panel._reparse_agent()
+        reparse_key, operation, _payload = client.requests.pop(0)
+        assert operation == "reparse"
+        client.workflow_succeeded.emit(
+            reparse_key,
+            200,
+            {
+                "status": "mismatch",
+                "reason_code": "agent_saved_result_reparse_differs",
+                "items": [
+                    {
+                        "status": "mismatch",
+                        "reason_code": "agent_saved_result_reparse_differs",
+                        "response_format": "json",
+                        "parse_kind": "json",
+                        "stored_result_matches": False,
+                    }
+                ],
+            },
+        )
+        summary = panel.status.text()
+        assert "mismatch" in summary
+        assert "agent_saved_result_reparse_differs" in summary
+        assert "stored result matches False" in summary
+
+        panel._reparse_agent()
+        reparse_failure_key, _operation, _payload = client.requests.pop(0)
+        client.workflow_failed.emit(reparse_failure_key, 503, "debug_unavailable")
+        assert tr("Saved Agent reparse is unavailable.") in panel.status.text()
+        assert "503: debug_unavailable" in panel.status.text()
+
+        panel._preview_execution()
+        preview_failure_key, operation, _payload = client.requests.pop(0)
+        assert operation == "preview"
+        client.workflow_failed.emit(preview_failure_key, 503, "debug_unavailable")
+        assert tr("Preview is unavailable.") in panel.status.text()
+        assert "503: debug_unavailable" in panel.status.text()
+
+        panel._preview_execution()
+        preview_key, operation, _payload = client.requests.pop(0)
+        assert operation == "preview"
+        client.workflow_succeeded.emit(
+            preview_key,
+            200,
+            {
+                "preview_digest": "a" * 64,
+                "dynamic": False,
+                "truncated": False,
+                "items": [{"action": "execute"}],
+                "unresolved": [],
+            },
+        )
+        panel._start_derived()
+        start_failure_key, operation, _payload = client.requests.pop(0)
+        assert operation == "start"
+        client.workflow_failed.emit(start_failure_key, 503, "debug_unavailable")
+        assert tr("Derived run start failed.") in panel.status.text()
+        assert "503: debug_unavailable" in panel.status.text()
+    finally:
+        panel.shutdown()
+        parent.close()
+        parent.deleteLater()
+        app.processEvents()
+
+
 def test_execution_preview_and_start_use_the_shared_debug_client(tmp_path: Path) -> None:
     app = QApplication.instance() or QApplication([])
     run = _strict_run(tmp_path)
@@ -269,6 +448,11 @@ def test_execution_preview_and_start_use_the_shared_debug_client(tmp_path: Path)
         panel.activate(True)
         client.drain(service)
         assert panel.rows.count() == 1
+        assert panel.preview_button.isEnabled()
+        assert panel.reparse_button.isEnabled()
+        panel.reparse_button.click()
+        client.drain(service)
+        assert "not_applicable" in panel.status.text()
         assert [panel.mode.itemData(i) for i in range(panel.mode.count())] == [
             "single",
             "to",
@@ -305,6 +489,8 @@ def test_execution_preview_and_start_use_the_shared_debug_client(tmp_path: Path)
         first_request_id = payload["client_request_id"]
         client.workflow_failed.emit(key, 503, "debug_unavailable")
         assert panel.start_button.isEnabled()
+        assert tr("Derived run start failed.") in panel.status.text()
+        assert "503: debug_unavailable" in panel.status.text()
         panel.start_button.click()
         retry_key, retry_operation, retry_payload = client.requests.pop(0)
         assert retry_operation == "start"

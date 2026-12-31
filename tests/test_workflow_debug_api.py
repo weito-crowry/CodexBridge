@@ -61,7 +61,9 @@ async def test_debug_http_and_mcp_share_values_and_profile_history(
             )
         ).status_code == 403
         http.headers.update(_AUTH)
-        assert (await http.post(_BASE + "invocations", json=request)).status_code == 404
+        missing_checkpoint = await http.post(_BASE + "invocations", json=request)
+        assert missing_checkpoint.status_code == 404
+        assert missing_checkpoint.json() == {"error": "debug_checkpoint_missing"}
         ped = ExecutionCheckpointStore.initialize_new_database(run.run_directory, binding)
         node = _invocation(run)
         ped.append_pre(node, effective_input=None, variables={"count": 1}, input_origin="EXECUTED")
