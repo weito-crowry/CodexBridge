@@ -357,7 +357,7 @@ def test_receive_rejects_persisted_command_from_an_older_visit(tmp_path: Path) -
 
 def test_child_store_uses_child_binding_and_rejects_root_target(tmp_path: Path) -> None:
     binding = _binding(_CHILD_ID)
-    _store(tmp_path, binding=binding, target_workflow_id=_CHILD_ID)
+    store = _store(tmp_path, binding=binding, target_workflow_id=_CHILD_ID)
     boundary = open_debug_boundary_if_enabled(
         tmp_path,
         binding,
@@ -365,6 +365,43 @@ def test_child_store_uses_child_binding_and_rejects_root_target(tmp_path: Path) 
         current_workflow_id=_CHILD_ID,
     )
     assert boundary is not None
+    store.add_breakpoint("/do/0/agent", expected_revision=0)
+    visit = store.record_boundary_visit(
+        debug_runtime_module._node_invocation_identity(binding, _payload()),
+        expected_revision=1,
+    )
+    sent: list[dict[str, Any]] = []
+
+    def send(
+        target_workflow_id: str,
+        payload: dict[str, Any],
+        *,
+        topic: str,
+        idempotency_key: str,
+    ) -> None:
+        sent.append(
+            {
+                "target_workflow_id": target_workflow_id,
+                "payload": payload,
+                "topic": topic,
+                "idempotency_key": idempotency_key,
+            }
+        )
+
+    command = _send_debug_permission_command(
+        tmp_path,
+        binding,
+        target_workflow_id=_CHILD_ID,
+        visit_key=visit.visit_key,
+        command="CONTINUE",
+        expected_revision=visit.session_revision,
+        idempotency_key="request-child-continue",
+        send=send,
+    )
+    assert sent[0]["target_workflow_id"] == _CHILD_ID
+    assert sent[0]["payload"]["target_workflow_id"] == _CHILD_ID
+    assert sent[0]["topic"].endswith(visit.visit_key)
+    assert sent[0]["idempotency_key"] == command.send_idempotency_key
     with pytest.raises(DebugRuntimeError):
         open_debug_boundary_if_enabled(
             tmp_path,

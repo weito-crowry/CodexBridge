@@ -26,7 +26,7 @@ Already-passed visits retain their recorded receive behavior on replay. A later 
 
 Tests used temporary directories and isolated SQLite/DBOS databases.
 
-- `tests/test_workflow_debug_runtime.py`: 10 passed, including process kill/restart with a stable workflow ID, STEP/CONTINUE, persisted permission waiting for DBOS receive, retry with the fixed send key, stale visit rejection, and exactly-once test effects.
+- `tests/test_workflow_debug_runtime.py`: 10 passed, including process kill/restart with a stable workflow ID, STEP/CONTINUE, persisted permission waiting for DBOS receive, retry with the fixed send key, stale visit rejection, child target send, and exactly-once test effects.
 - `tests/test_workflow_debug_runtime.py tests/test_workflow_debug_session_store.py tests/test_workflow_node_events.py tests/test_r4_i0_durable_boundary.py`: 66 passed, 3 skipped because Windows could not create the requested symlink/junction fixtures.
 - `tests/test_workflow_d6_i3a_native_child_execution.py tests/test_workflow_d6_i0_native_child_recovery.py tests/test_workflow_strict_startup_lifecycle.py`: 52 passed. This also covers normal D6/strict execution without a debug store.
 - Ruff check and format check passed for all changed Python files; `mypy src`, `compileall -q src scripts tests`, and `git diff --check` passed.
