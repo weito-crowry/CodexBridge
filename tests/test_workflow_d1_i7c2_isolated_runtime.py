@@ -4,15 +4,21 @@ import asyncio
 import json
 import sqlite3
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import codex_bridge.workflows.service as service_module
+import codex_bridge.workflows.worker as worker_module
 from codex_bridge.workflows import manager as manager_module
 from codex_bridge.workflows import startup_diagnostics as diagnostics_module
 from codex_bridge.workflows.codex_job_adapter import CodexJobAdapter
+from codex_bridge.workflows.contracts import ContractOutputInvalid, sha256_json
+from codex_bridge.workflows.debug_api import WorkflowDebugService
+from codex_bridge.workflows.debug_profiles import DebugProfileStore
+from codex_bridge.workflows.execution_checkpoints import ExecutionCheckpointStore
 from codex_bridge.workflows.interpreter import SAFE_CODEX_JOB_PROMPT
 from codex_bridge.workflows.manager import (
     WorkflowManagerError,
@@ -29,8 +35,15 @@ from codex_bridge.workflows.service import (
 )
 from codex_bridge.workflows.strict_definition_repository import StrictWorkflowDefinitionRepository
 from codex_bridge.workflows.strict_definitions import StrictWorkflowDefinitionStore
+from codex_bridge.workflows.strict_executor import _execution_checkpoint_binding
+from codex_bridge.workflows.strict_manifest import StrictWorkflowSnapshotVerifier
+from codex_bridge.workflows.strict_output import (
+    DerivedOutputBindingMismatch,
+    validate_strict_workflow_output,
+)
 from codex_bridge.workflows.strict_requests import StrictWorkflowRequestStore
 from tests.test_workflow_d1_i7b_variable_runtime import _contract, _reserved_adapter, _source
+from tests.test_workflow_recovery_analyzer import _logical_snapshot
 
 
 def _prepared_definition(
@@ -797,6 +810,277 @@ async def test_opted_in_service_runs_reserved_v2_replays_and_worker_recovers(
     assert json.loads((run_dir / "terminal-message.json").read_text()) == terminal_message_payload
 
 
+@pytest.mark.asyncio
+async def test_derived_to_final_output_passes_worker_inspector_and_preserves_source(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    contract = _contract()
+    input_schema = contract["input_schema"]
+    output_schema = contract["output_schema"]
+    assert isinstance(input_schema, dict)
+    assert isinstance(output_schema, dict)
+    contract["input_schema"] = {
+        **input_schema,
+        "properties": {"value": {"type": "integer"}},
+        "required": ["value"],
+    }
+    contract["output_schema"] = {
+        **output_schema,
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"],
+    }
+    contract["variables"] = []
+    StrictWorkflowRequestStore(state_root).initialize_new_database()
+    definitions = StrictWorkflowDefinitionStore(state_root)
+    definitions.initialize_new_database()
+    revision = definitions.create(
+        mutation_request_id="i7c2-derived-output-definition-001",
+        source_yaml=_source(
+            [
+                {"prepare": {"set": "${ . }"}},
+                {"summarize": {"set": "${ {answer: .value} }"}},
+            ]
+        ),
+        max_live_codex_jobs=1,
+        contract=contract,
+    )
+    manager = _manager(state_root, workspace, enabled=True)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+    )
+
+    async def wait_terminal(workflow_id: str):
+        current = None
+        for _ in range(300):
+            current = await service.get_workflow(workflow_id)
+            if current.terminal:
+                return current
+            await asyncio.sleep(0.05)
+        assert current is not None and current.terminal
+        return current
+
+    try:
+        source = await service.start_saved_workflow(
+            repository=StrictWorkflowDefinitionRepository(state_root),
+            definition_id=revision.definition_id,
+            revision=revision.revision,
+            client_request_id="i7c2-derived-output-source-001",
+            input_data={"value": 1},
+            workspace_root=str(workspace.resolve()),
+        )
+        source_snapshot = await wait_terminal(source.workflow_id)
+        assert source_snapshot.status == "succeeded"
+        assert source_snapshot.terminal is True
+        source_run_dir = state_root / source.run_id
+        source_result = await service.get_result(source.workflow_id)
+        assert source_result.result is not None
+        assert source_result.result["result"] == {"answer": 1}
+
+        verified_source = StrictWorkflowSnapshotVerifier(
+            state_root, (str(workspace.resolve()),)
+        ).verify_reserved(source.run_id)
+        assert verified_source._definition is not None
+        source_store = ExecutionCheckpointStore.open_read_only(
+            source_run_dir,
+            _execution_checkpoint_binding(verified_source.manifest),
+        )
+        records = source_store.list_checkpoints(limit=100)
+        prepare_pre = next(
+            item
+            for item in records
+            if item.kind == "PRE" and item.invocation.node_pointer == "/do/0/prepare"
+        )
+        summarize_pre = next(
+            item
+            for item in records
+            if item.kind == "PRE" and item.invocation.node_pointer == "/do/1/summarize"
+        )
+        assert prepare_pre.effective_input is not None
+        profile_store = DebugProfileStore(state_root, (str(workspace.resolve()),))
+        profile = profile_store.save(
+            revision.definition_id,
+            revision.revision,
+            "derived-output-final-profile",
+            0,
+            "derived-output-final-input-pin-001",
+            {
+                "action": "pin",
+                "address": {
+                    "calls": [],
+                    "node_pointer": prepare_pre.invocation.node_pointer,
+                    "iteration_vector": list(prepare_pre.invocation.iteration_vector),
+                    "scope": prepare_pre.invocation.scope,
+                    "ordinal": prepare_pre.invocation.ordinal,
+                    "kind": "PRE",
+                },
+                "value": prepare_pre.effective_input.value,
+            },
+        )
+
+        def invocation_value(invocation: Any) -> dict[str, Any]:
+            return {
+                **asdict(invocation),
+                "iteration_vector": list(invocation.iteration_vector),
+            }
+
+        debug = WorkflowDebugService(state_root, (str(workspace.resolve()),))
+        final_payload = {
+            "workflow_id": source.workflow_id,
+            "run_id": source.run_id,
+            "profile_id": profile.profile_id,
+            "profile_revision": profile.revision,
+            "mode": "to",
+            "invocation": invocation_value(summarize_pre.invocation),
+        }
+        preview = debug.request("preview", final_payload)
+        assert preview["unresolved"] == []
+        final_execution = debug.prepare_derived(
+            {
+                **final_payload,
+                "client_request_id": "i7c2-derived-output-final-plan-001",
+            }
+        ).execution
+        definition = verified_source._definition.definition
+        compiled_contract = verified_source._definition.contract
+        assert compiled_contract is not None
+        final_result = {
+            "partial": True,
+            "mode": "to",
+            "source_run_id": source.run_id,
+            "plan_digest": final_execution["plan_digest"],
+            "output": {"answer": 1},
+        }
+        expected_plan_binding = sha256_json(final_execution)
+        assert (
+            validate_strict_workflow_output(
+                final_result,
+                contract=compiled_contract,
+                definition=definition,
+                derived_execution=final_execution,
+                derived_execution_sha256=expected_plan_binding,
+            )
+            == final_result
+        )
+
+        mid_payload = {
+            **final_payload,
+            "client_request_id": "i7c2-derived-output-mid-plan-001",
+            "mode": "single",
+            "invocation": invocation_value(prepare_pre.invocation),
+        }
+        mid_execution = debug.prepare_derived(mid_payload).execution
+        mid_result = {
+            "partial": True,
+            "mode": "single",
+            "source_run_id": source.run_id,
+            "plan_digest": mid_execution["plan_digest"],
+            "output": {"value": 1},
+        }
+        assert (
+            validate_strict_workflow_output(
+                mid_result,
+                contract=compiled_contract,
+                definition=definition,
+                derived_execution=mid_execution,
+                derived_execution_sha256=sha256_json(mid_execution),
+            )
+            == mid_result
+        )
+
+        for invalid_wrapper in (
+            {**final_result, "partial": False},
+            {**final_result, "mode": "single"},
+            {**final_result, "source_run_id": "run-00000000000000000000000000000000"},
+            {**final_result, "plan_digest": "0" * 64},
+            {key: value for key, value in final_result.items() if key != "output"},
+            {**final_result, "unbound": True},
+        ):
+            with pytest.raises(DerivedOutputBindingMismatch):
+                validate_strict_workflow_output(
+                    invalid_wrapper,
+                    contract=compiled_contract,
+                    definition=definition,
+                    derived_execution=final_execution,
+                    derived_execution_sha256=expected_plan_binding,
+                )
+        with pytest.raises(DerivedOutputBindingMismatch):
+            validate_strict_workflow_output(
+                final_result,
+                contract=compiled_contract,
+                definition=definition,
+                derived_execution=final_execution,
+                derived_execution_sha256="0" * 64,
+            )
+        with pytest.raises(ContractOutputInvalid):
+            validate_strict_workflow_output(
+                {**final_result, "output": {"answer": "invalid"}},
+                contract=compiled_contract,
+                definition=definition,
+                derived_execution=final_execution,
+                derived_execution_sha256=expected_plan_binding,
+            )
+        with pytest.raises(ContractOutputInvalid):
+            validate_strict_workflow_output(
+                {"answer": "invalid"},
+                contract=compiled_contract,
+                definition=definition,
+                derived_execution=None,
+                derived_execution_sha256=None,
+            )
+
+        source_before = {
+            path.name: _logical_snapshot(path) for path in source_run_dir.glob("*.sqlite")
+        }
+        started = await service.workflow_debug(
+            "start",
+            {
+                **final_payload,
+                "client_request_id": "i7c2-derived-output-start-001",
+                "expected_preview_digest": preview["preview_digest"],
+            },
+        )
+        assert "run_id" in started, (preview, started)
+        derived_snapshot = await wait_terminal(started["workflow_id"])
+        assert derived_snapshot.status == "succeeded"
+        assert derived_snapshot.terminal is True
+        assert derived_snapshot.worker_state == "completed"
+        derived_run_dir = state_root / started["run_id"]
+        terminal = json.loads((derived_run_dir / "strict-terminal.json").read_text())
+        assert terminal["status"] == "succeeded"
+        assert terminal["result"] == {
+            **final_result,
+            "plan_digest": started["plan_digest"],
+        }
+        derived_manifest = (
+            StrictWorkflowSnapshotVerifier(state_root, (str(workspace.resolve()),))
+            .verify_reserved(started["run_id"])
+            .manifest
+        )
+        assert derived_manifest.derived_execution_sha256 == expected_plan_binding
+        public_result = await service.get_result(started["workflow_id"])
+        assert public_result.workflow.status == "succeeded"
+        assert public_result.workflow.terminal is True
+        assert public_result.result is not None
+        assert public_result.result["result"] == terminal["result"]
+        assert public_result.result["result"]["source_run_id"] == source.run_id
+        assert public_result.result["result"]["mode"] == "to"
+        assert public_result.result["result"]["output"] == {"answer": 1}
+        assert {
+            path.name: _logical_snapshot(path) for path in source_run_dir.glob("*.sqlite")
+        } == source_before
+        source_after = await service.get_result(source.workflow_id)
+        assert source_after.result is not None
+        assert source_after.result["result"] == {"answer": 1}
+    finally:
+        await manager.shutdown()
+
+
 def test_strict_publication_windows_remain_pending_until_entry_completes(
     tmp_path: Path,
 ) -> None:
@@ -825,6 +1109,55 @@ def test_strict_publication_windows_remain_pending_until_entry_completes(
     assert completed.status == "succeeded"
     assert completed.result is not None
     assert completed.result["result"] == {}
+
+
+def test_output_contract_failure_is_terminal_when_dbos_root_succeeded(tmp_path: Path) -> None:
+    adapter, run_dir, workflow_id, row, _worker_status = _strict_projection_fixture(
+        tmp_path,
+        include_startup=True,
+    )
+    _write_projection_dbos_rows(run_dir, [(workflow_id, "SUCCESS")])
+    with pytest.raises(ContractOutputInvalid):
+        worker_module._strict_terminal_envelope(
+            adapter,
+            run_id=run_dir.name,
+            status="succeeded",
+            reason_code=None,
+            result={"unexpected": True},
+        )
+    (run_dir / "worker-entry-status.json").write_text(
+        json.dumps({"state": "failed", "exit_code": 1, "error_code": "worker_exit_nonzero"}),
+        encoding="utf-8",
+    )
+    (run_dir / "strict-terminal.json").write_text(
+        json.dumps(
+            {
+                "format_version": 1,
+                "status": "failed",
+                "reason_code": "output_contract_violation",
+                "run_id": run_dir.name,
+                "workflow_id": workflow_id,
+                "binding_identity": adapter.checkpoint_identity,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    inspection = _inspect_strict_projection(
+        run_dir,
+        row,
+        WorkflowWorkerStatus(
+            run_id=run_dir.name,
+            state="failed",
+            pid=43210,
+            returncode=1,
+        ),
+    )
+
+    assert inspection.status == "failed"
+    assert inspection.worker_state == "failed"
+    assert inspection._strict_metadata is not None
+    assert inspection._strict_metadata.reason_code == "output_contract_violation"
 
 
 def test_live_worker_projects_pre_dbos_startup_as_starting(tmp_path: Path) -> None:

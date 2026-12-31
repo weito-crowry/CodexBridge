@@ -67,6 +67,7 @@ from .strict_manifest import (
     _is_symlink_or_junction,
     strict_request_digest_v2,
 )
+from .strict_output import DerivedOutputBindingMismatch, validate_strict_workflow_output
 from .strict_reader_gate import (
     RunFormatVersion,
     StrictReaderGateError,
@@ -6026,6 +6027,20 @@ def _inspect_strict_reserved_run(
         return reconciliation(reason_code="run_integrity_invalid")
     has_codex_jobs = task_classification.kind is StrictTaskTreeKind.STRICT_CODEX_JOB
     has_agents = task_classification.kind is StrictTaskTreeKind.STRICT_AGENT
+    derived_execution: dict[str, Any] | None = None
+    if manifest.derived_execution_sha256 is not None:
+        try:
+            from .strict_executor import _load_verified_derived_execution
+
+            derived_execution = _load_verified_derived_execution(
+                state_root=str(run_dir.parent),
+                run_id=row.run_id,
+                allowed_roots=list(allowed_roots),
+                manifest=manifest,
+                definition=definition,
+            )
+        except Exception:
+            return reconciliation(worker_state, reason_code="strict_execution_uncertain")
     agent_records: tuple[Any, ...] = ()
     if has_agents:
         try:
@@ -6175,9 +6190,20 @@ def _inspect_strict_reserved_run(
                 timestamp = _latest_file_time(timestamp, status_path)
                 if worker_state == "running":
                     try:
-                        validate_output(
-                            definition_revision.contract,
+                        validate_strict_workflow_output(
                             terminal["result"],
+                            contract=definition_revision.contract,
+                            definition=definition,
+                            derived_execution=derived_execution,
+                            derived_execution_sha256=manifest.derived_execution_sha256,
+                        )
+                    except DerivedOutputBindingMismatch:
+                        return reconciliation(
+                            worker_state,
+                            reason_code="strict_execution_uncertain",
+                            jobs=jobs,
+                            job_id=job_id,
+                            thread_id=thread_id,
                         )
                     except (
                         ContractOutputInvalid,
@@ -6207,9 +6233,20 @@ def _inspect_strict_reserved_run(
             ):
                 return reconciliation(worker_state, jobs=jobs, job_id=job_id, thread_id=thread_id)
             try:
-                result_value = validate_output(
-                    definition_revision.contract,
+                result_value = validate_strict_workflow_output(
                     terminal["result"],
+                    contract=definition_revision.contract,
+                    definition=definition,
+                    derived_execution=derived_execution,
+                    derived_execution_sha256=manifest.derived_execution_sha256,
+                )
+            except DerivedOutputBindingMismatch:
+                return reconciliation(
+                    worker_state,
+                    reason_code="strict_execution_uncertain",
+                    jobs=jobs,
+                    job_id=job_id,
+                    thread_id=thread_id,
                 )
             except (ContractOutputInvalid, ContractResourceLimit, ValueError, TypeError):
                 return _RunInspection(
@@ -6260,9 +6297,14 @@ def _inspect_strict_reserved_run(
                 thread_id=thread_id,
                 timestamp=timestamp,
             )
+        dbos_failure_confirmed = dbos_status in {"ERROR", "CANCELLED", "FAILED"}
+        output_contract_rejected = reason_code == "output_contract_violation" and dbos_status in {
+            "SUCCESS",
+            "SUCCEEDED",
+        }
         if (
             worker_state == "failed"
-            and dbos_status in {"ERROR", "CANCELLED", "FAILED"}
+            and (dbos_failure_confirmed or output_contract_rejected)
             and all(job["state"] in {"SUCCEEDED", "FAILED"} for job in records)
         ):
             return _RunInspection(
