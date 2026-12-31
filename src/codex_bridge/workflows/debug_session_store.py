@@ -754,6 +754,52 @@ class DebugSessionStore:
 
         return self._read(read)
 
+    def read_permission_command_for_visit(
+        self,
+        visit_key: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> PermissionCommandRecord | None:
+        """Read a visit's persisted permit, including one already marked PASSED."""
+        _validate_sha256_value(visit_key)
+        request_key_sha256 = (
+            None if idempotency_key is None else _idempotency_digest(idempotency_key)
+        )
+
+        def read(connection: sqlite3.Connection) -> PermissionCommandRecord | None:
+            session = self._read_session_snapshot(connection)
+            visit = connection.execute(
+                """
+                SELECT 1 FROM boundary_visits
+                WHERE session_id = ? AND visit_key = ?
+                """,
+                (session.session_id, visit_key),
+            ).fetchone()
+            if visit is None:
+                raise DebugSessionNotFound()
+            row = connection.execute(
+                """
+                SELECT * FROM permission_commands
+                WHERE session_id = ? AND visit_key = ?
+                """,
+                (session.session_id, visit_key),
+            ).fetchone()
+            if row is None:
+                return None
+            if (
+                request_key_sha256 is not None
+                and row["request_idempotency_sha256"] != request_key_sha256
+            ):
+                raise DebugSessionStaleRevision()
+            return _command_from_row(
+                row,
+                expected_binding_sha256=self._binding_sha256,
+                expected_target_workflow_id=self._target_workflow_id,
+                expected_run_id=self._binding.run_id,
+            )
+
+        return self._read(read)
+
     def record_permission_command(
         self,
         visit_key: str,

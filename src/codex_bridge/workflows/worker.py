@@ -33,6 +33,7 @@ from .codex_job_adapter import (
     CodexJobTimeoutError,
 )
 from .contracts import ContractOutputInvalid, validate_output
+from .debug_runtime import debug_session_store_exists
 from .diagnostic_log import append_lifecycle_event
 from .http_client import CONTROL_TOKEN_ENV, CodexHTTPClient
 from .interpreter import (
@@ -1590,9 +1591,42 @@ def _wait_for_strict_result(
     workflow_id: str,
     timeout: float | None,
     shutdown_file: Path | None,
+    *,
+    debug_run_directory: Path | None = None,
+    watch_child_debug_sessions: bool = False,
 ) -> tuple[Any | None, str | None]:
     deadline = None if timeout is None else time.monotonic() + timeout
-    while deadline is None or time.monotonic() < deadline:
+
+    def has_debug_session() -> bool:
+        if debug_run_directory is None:
+            return False
+        if debug_session_store_exists(debug_run_directory):
+            return True
+        children_directory = debug_run_directory / "children"
+        if (
+            not watch_child_debug_sessions
+            or _is_symlink_or_junction(children_directory)
+            or not children_directory.is_dir()
+        ):
+            return False
+        try:
+            for child_directory in children_directory.iterdir():
+                if (
+                    child_directory.is_dir()
+                    and not _is_symlink_or_junction(child_directory)
+                    and debug_session_store_exists(child_directory)
+                ):
+                    return True
+        except OSError:
+            return False
+        return False
+
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            if has_debug_session():
+                deadline = None
+            else:
+                break
         if shutdown_file is not None and shutdown_file.is_file():
             raise WorkerShutdownRequested("workflow worker shutdown was requested")
         status = _read_workflow_status(database_path, workflow_id)
@@ -1929,6 +1963,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     workflow_id,
                     None if codex_job_live else args.timeout_seconds,
                     shutdown_file,
+                    debug_run_directory=run_dir,
+                    watch_child_debug_sessions=True,
                 )
                 if failure_reason is None:
                     try:
@@ -2009,6 +2045,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     workflow_id,
                     None if strict_execution_mode == "authorized_agent" else args.timeout_seconds,
                     shutdown_file,
+                    debug_run_directory=(
+                        run_dir
+                        if strict_adapter._verified_manifest is not None
+                        and strict_adapter._verified_manifest.derived_execution_sha256 is None
+                        else None
+                    ),
                 )
                 if failure_reason is None:
                     expected_binding = strict_adapter.checkpoint_identity

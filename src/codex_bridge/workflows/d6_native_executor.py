@@ -45,6 +45,7 @@ from .d6_variable_runtime import (
     configure_d6_variable_durable_hooks,
     open_d6_root_variable_runtime,
 )
+from .debug_runtime import open_debug_boundary_if_enabled
 from .execution_checkpoints import EvidenceReference
 from .execution_layout_pins import WorkflowExecutionLayoutPinStore
 from .interpreter import (
@@ -1130,9 +1131,18 @@ def _execute_d6_native_root_body(
             execution_identity,
             scope_plan=scope_plan,
         )
-        from .strict_executor import _open_d6_execution_checkpoint_recorder
+        from .strict_executor import (
+            _d6_execution_checkpoint_binding,
+            _open_d6_execution_checkpoint_recorder,
+        )
 
         checkpoint_recorder = _open_d6_execution_checkpoint_recorder(root, manifest)
+        debug_boundary = open_debug_boundary_if_enabled(
+            root,
+            _d6_execution_checkpoint_binding(manifest),
+            target_workflow_id=manifest.workflow_id,
+            current_workflow_id=DBOS.workflow_id,
+        )
         handlers = _make_runtime_handlers(
             root_directory=str(root),
             manifest_json=manifest_json,
@@ -1199,6 +1209,9 @@ def _execute_d6_native_root_body(
                 _d6_git_action_handler=handlers[3],
                 execution_checkpoint_hook=(
                     checkpoint_recorder.record if checkpoint_recorder is not None else None
+                ),
+                debug_boundary_hook=(
+                    None if debug_boundary is None else debug_boundary.before_node
                 ),
                 _allow_d6_calls=True,
                 _d6_observation_enabled=True,
@@ -1310,13 +1323,23 @@ def execute_d6_native_child_workflow(
             raise D6NativeExecutionError()
         manifest = snapshot.context.manifest
         child_directory = root / "children" / binding.child_execution_id
-        from .strict_executor import _open_d6_execution_checkpoint_recorder
+        from .strict_executor import (
+            _d6_execution_checkpoint_binding,
+            _open_d6_execution_checkpoint_recorder,
+        )
 
         checkpoint_recorder = _open_d6_execution_checkpoint_recorder(
             child_directory,
             manifest,
             binding,
             diagnostic_directory=root,
+        )
+        child_run_binding = _d6_execution_checkpoint_binding(manifest, binding)
+        debug_boundary = open_debug_boundary_if_enabled(
+            child_directory,
+            child_run_binding,
+            target_workflow_id=binding.child_workflow_id,
+            current_workflow_id=workflow_id,
         )
         scope_plan = prepared.variable_runtime.runtime_adapter._scope_plan
         agent_scope = open_d6_agent_scope_v1(
@@ -1390,6 +1413,9 @@ def execute_d6_native_child_workflow(
                 _d6_git_action_handler=handlers[3],
                 execution_checkpoint_hook=(
                     checkpoint_recorder.record if checkpoint_recorder is not None else None
+                ),
+                debug_boundary_hook=(
+                    None if debug_boundary is None else debug_boundary.before_node
                 ),
                 _allow_d6_calls=True,
                 _d6_observation_enabled=True,

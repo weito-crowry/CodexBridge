@@ -174,6 +174,40 @@ def test_interpreter_observer_uses_static_graph_ids_and_dynamic_loop_identity() 
     assert first_copy_completed < first_branch_selected
 
 
+def test_debug_pre_hook_covers_executed_loop_and_selected_branch_nodes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import interpreter as interpreter_module
+
+    definition = _workflow([2, -1])
+    boundaries: list[dict[str, Any]] = []
+    dispatched: list[str] = []
+    original_action = interpreter_module.compute_task_action
+
+    def tracked_action(
+        operation: str,
+        task_spec: dict[str, Any],
+        task_input: Any,
+        variables: dict[str, Any],
+        **kwargs: Any,
+    ) -> Any:
+        assert boundaries
+        assert boundaries[-1]["operation"] == operation
+        dispatched.append(boundaries[-1]["task_identity"])
+        return original_action(operation, task_spec, task_input, variables, **kwargs)
+
+    monkeypatch.setattr(interpreter_module, "compute_task_action", tracked_action)
+    result = Interpreter(definition, debug_boundary_hook=boundaries.append).run({"items": [2, -1]})
+
+    assert result == [{"finished": 2}, {"wrapped": -1}]
+    assert [boundary["task_identity"] for boundary in boundaries] == dispatched
+    copy_nodes = [
+        boundary for boundary in boundaries if boundary["node_pointer"].endswith("/copy~0~1value")
+    ]
+    assert [boundary["iteration_vector"] for boundary in copy_nodes] == [[0], [1]]
+    assert sum(boundary["task_identity"].endswith(".finish") for boundary in boundaries) == 1
+
+
 def test_zero_item_for_has_no_iteration_events_but_completes_parent_task() -> None:
     events: list[Any] = []
 

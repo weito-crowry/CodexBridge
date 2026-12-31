@@ -49,6 +49,7 @@ from .contracts import (
     sha256_json,
     validate_output,
 )
+from .debug_runtime import open_debug_boundary_if_enabled
 from .derived_execution import (
     DerivedExecutionError,
     _identity_key,
@@ -3046,6 +3047,14 @@ def _execute_verified_run(
                 max_live_codex_jobs=adapter.max_live_codex_jobs,
                 strict_contract=adapter.compiled_contract,
             )
+        debug_boundary = None
+        if manifest is not None and derived_execution is None:
+            debug_boundary = open_debug_boundary_if_enabled(
+                Path(state_root) / run_id,
+                _execution_checkpoint_binding(manifest),
+                target_workflow_id=manifest.workflow_id,
+                current_workflow_id=DBOS.workflow_id,
+            )
         execution_checkpoint_store: ExecutionCheckpointStore | None = None
         if (
             adapter._scope_plan is None
@@ -3652,6 +3661,7 @@ def _execute_verified_run(
             execution_checkpoint_hook=(
                 execution_checkpoint_hook if execution_checkpoint_store is not None else None
             ),
+            debug_boundary_hook=(None if debug_boundary is None else debug_boundary.before_node),
             _execution_definition=run_definition,
             _partial_output=derived_execution is not None,
             _execution_plan_hook=derived_plan_hook,
@@ -3762,6 +3772,14 @@ def _execute_verified_d5_run(
         roots = list(allowed_roots)
         plan_sha256 = _d5_plan_sha256(adapter)
         run_directory = Path(state_root) / run_id
+        debug_boundary = None
+        if manifest is not None and derived_execution is None:
+            debug_boundary = open_debug_boundary_if_enabled(
+                run_directory,
+                _execution_checkpoint_binding(manifest),
+                target_workflow_id=manifest.workflow_id,
+                current_workflow_id=DBOS.workflow_id,
+            )
         checkpoint_recorder: _ExecutionCheckpointRecorder | None = None
         if manifest is not None and not definition_has_d6_runtime_call(definition):
             try:
@@ -4076,6 +4094,9 @@ def _execute_verified_d5_run(
                 strict_variable_runtime=adapter,
                 execution_checkpoint_hook=(
                     checkpoint_recorder.record if checkpoint_recorder is not None else None
+                ),
+                debug_boundary_hook=(
+                    None if debug_boundary is None else debug_boundary.before_node
                 ),
                 _structured_loop_plan=plan,
                 _partial_output=derived_execution is not None,
