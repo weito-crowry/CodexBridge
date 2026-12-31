@@ -485,6 +485,7 @@ class WorkflowService:
             WorkflowDebugService,
         )
         from .derived_execution import DerivedExecutionError
+        from .execution_checkpoints import ExecutionCheckpointDatabaseMissing
 
         debug = WorkflowDebugService(self._state_root, self._allowed_roots)
         if operation == "start":
@@ -503,6 +504,8 @@ class WorkflowService:
                 }
             except StaleExecutionPreview:
                 return {"error": "debug_preview_stale"}
+            except ExecutionCheckpointDatabaseMissing:
+                return {"error": "debug_checkpoint_missing"}
             except UnsupportedInspectionRun:
                 return {"error": "debug_unsupported"}
             except DerivedExecutionError:
