@@ -54,8 +54,9 @@ from .job_adapter import (
 )
 from .node_events import NodeEventWriter
 from .process_identity import get_process_identity
-from .strict_executor import execute_strict_ows_workflow
+from .strict_executor import _load_verified_derived_execution, execute_strict_ows_workflow
 from .strict_manifest import _is_symlink_or_junction
+from .strict_output import DerivedOutputBindingMismatch, validate_strict_workflow_output
 from .strict_reader_gate import (
     RunFormatVersion,
     StrictReaderGateError,
@@ -1461,6 +1462,7 @@ def _strict_terminal_envelope(
     status: str,
     reason_code: str | None,
     result: Any = None,
+    derived_execution: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if status not in {"succeeded", "failed", "needs_reconciliation"}:
         raise OwsError("strict terminal status is invalid")
@@ -1476,10 +1478,19 @@ def _strict_terminal_envelope(
     if status == "succeeded":
         if reason_code is not None:
             raise OwsError("strict terminal result is invalid")
-        contract = adapter.compiled_contract
+        manifest = adapter._verified_manifest
+        definition = adapter.pinned_definition
+        if manifest is None or type(definition) is not dict:
+            raise OwsError("strict terminal result is invalid")
         try:
-            envelope["result"] = validate_output(contract, result)
-        except ContractOutputInvalid:
+            envelope["result"] = validate_strict_workflow_output(
+                result,
+                contract=adapter.compiled_contract,
+                definition=definition,
+                derived_execution=derived_execution,
+                derived_execution_sha256=manifest.derived_execution_sha256,
+            )
+        except (ContractOutputInvalid, DerivedOutputBindingMismatch):
             raise
         except Exception:
             raise ContractOutputInvalid() from None
@@ -1608,6 +1619,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     worker_startup_stage(WorkerStartupStage.MAIN_RUN_DIRECTORY_VERIFICATION)
     run_dir = args.run_dir.resolve()
     strict_adapter: StrictWorkflowVariableRuntimeAdapter | None = None
+    strict_derived_execution: dict[str, Any] | None = None
     d6_reserved: Any | None = None
     d6_manifest_json: str | None = None
     d6_anchor_json: str | None = None
@@ -1652,6 +1664,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         root_definition = verified_definition
         definition_text = ""
         input_data = strict_adapter.normalized_input()
+        if verified_manifest.derived_execution_sha256 is not None:
+            strict_derived_execution = _load_verified_derived_execution(
+                state_root=str(run_dir.parent),
+                run_id=run_dir.name,
+                allowed_roots=list(args.allowed_root),
+                manifest=verified_manifest,
+                definition=verified_definition,
+            )
     else:
         manifest, definition_text, input_data = load_run_request(
             run_dir,
@@ -2023,7 +2043,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                             status="succeeded",
                             reason_code=None,
                             result=strict_result["result"],
+                            derived_execution=strict_derived_execution,
                         )
+                    except DerivedOutputBindingMismatch:
+                        failure_reason = "strict_execution_uncertain"
                     except ContractOutputInvalid:
                         failure_reason = "output_contract_violation"
                 if failure_reason is not None:
