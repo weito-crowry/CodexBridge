@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from .i18n import tr
 from .workflow_controller import WorkflowGraphEvents, WorkflowGraphSnapshot
-from .workflow_execution_projection import ExecutionIdentity, ExecutionLayoutRequestIdentity
+from .workflow_execution_projection import (
+    ExecutionIdentity,
+    ExecutionLayoutRequestIdentity,
+    _valid_definition_id,
+)
 from .workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from .workflow_graph_widget import WorkflowExecutionGraphWidget
 
@@ -110,7 +114,23 @@ class WorkflowGraphWidgetBinding:
             identity = self._legacy.snapshot_identity
             if identity is None:
                 return None
-            result = WorkflowGraphSnapshot(identity[1])
+            definition_id: str | None = None
+            definition_revision: int | None = None
+            if isinstance(payload, Mapping):
+                candidate_id = payload.get("root_definition_id")
+                candidate_revision = payload.get("root_definition_revision")
+                if (
+                    _valid_definition_id(candidate_id)
+                    and type(candidate_revision) is int
+                    and candidate_revision >= 1
+                ):
+                    definition_id = candidate_id
+                    definition_revision = candidate_revision
+            result = WorkflowGraphSnapshot(
+                identity[1],
+                definition_id=definition_id,
+                definition_revision=definition_revision,
+            )
         self._notify_snapshot(result)
         self._notify_status("success", None)
         return result

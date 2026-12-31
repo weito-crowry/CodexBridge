@@ -8222,7 +8222,10 @@ def test_v2_workflow_graph_falls_back_to_schema1_through_the_shared_controller(
     schema1_call = calls[-1]
     assert schema1_call["kind"] == "tasks"
     assert schema1_call["projection_version"] == 1
-    _succeed_v2_workflow_call(client, schema1_call, _graph_snapshot("workflow-one", "run-one"))
+    schema1_payload = _graph_snapshot("workflow-one", "run-one")
+    schema1_payload["root_definition_id"] = "a0f702bf-90f3-4bfe-8246-808130352858"
+    schema1_payload["root_definition_revision"] = 1
+    _succeed_v2_workflow_call(client, schema1_call, schema1_payload)
     schema1_events = calls[-1]
     assert schema1_events["kind"] == "events"
     assert schema1_events["projection_version"] == 1
@@ -8241,7 +8244,10 @@ def test_v2_workflow_graph_falls_back_to_schema1_through_the_shared_controller(
         "run-one",
         "sha256:" + "1" * 64,
     )
-    assert workspace.definition_identity_label.text() == "Pinned definition: not available"
+    assert (
+        workspace.definition_identity_label.text()
+        == "Pinned definition: a0f702bf-90f3-4bfe-8246-808130352858 revision 1"
+    )
     assert workspace.graph_widget.node_items == {}
 
     legacy_identity = workspace.graph_widget.snapshot_identity
