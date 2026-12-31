@@ -208,6 +208,26 @@ def debug_session_store_exists(run_directory: Path) -> bool:
     return database.exists() or _is_symlink_or_junction(database)
 
 
+def close_debug_session_after_success(
+    run_directory: Path,
+    binding: ExecutionCheckpointRunBinding,
+    *,
+    target_workflow_id: str,
+) -> bool:
+    """Reconcile one verified debug session after its DBOS workflow succeeds."""
+    boundary = open_debug_boundary_if_enabled(
+        run_directory,
+        binding,
+        target_workflow_id=target_workflow_id,
+        current_workflow_id=target_workflow_id,
+    )
+    if boundary is None:
+        return False
+    session = boundary.store.read_session()
+    boundary.store.close_after_success(expected_revision=session.revision)
+    return True
+
+
 def _visit_topic(visit_key: str) -> str:
     return f"codexbridge.debug.boundary.v1:{visit_key}"
 

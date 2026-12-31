@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
+import pickle
 import sqlite3
 import subprocess
 import sys
@@ -17,11 +19,13 @@ from codex_bridge.workflows.debug_runtime import (
     DebugRuntimeError,
     WorkflowDebugBoundary,
     _send_debug_permission_command,
+    close_debug_session_after_success,
     debug_session_store_exists,
     open_debug_boundary_if_enabled,
 )
 from codex_bridge.workflows.debug_session_store import (
     DebugSessionConflict,
+    DebugSessionStorageUnavailable,
     DebugSessionStore,
     PermissionKind,
 )
@@ -179,6 +183,36 @@ def test_boundary_step_continue_and_visit_identity_are_durable(tmp_path: Path) -
     assert [call["payload"]["command"] for call in sent] == ["STEP", "CONTINUE"]
     assert sent[0]["idempotency_key"] != sent[1]["idempotency_key"]
     assert sent[0]["topic"] != sent[1]["topic"]
+
+
+def test_terminal_success_reconciliation_passes_active_visit_and_keeps_paused_open(
+    tmp_path: Path,
+) -> None:
+    binding = _binding()
+    (tmp_path / "active").mkdir()
+    active_store = _store(
+        tmp_path / "active", binding=binding, target_workflow_id=binding.workflow_id
+    )
+    active_visit = active_store.record_boundary_visit(
+        debug_runtime_module._node_invocation_identity(binding, _payload()),
+        expected_revision=0,
+    )
+    closed = active_store.close_after_success(expected_revision=active_visit.session_revision)
+    assert closed.state == "CLOSED"
+    assert active_store.read_boundary_visit(active_visit.visit_key).status == "PASSED"
+
+    paused_directory = tmp_path / "paused"
+    paused_directory.mkdir()
+    paused_store = _store(paused_directory, binding=binding, target_workflow_id=binding.workflow_id)
+    paused_store.add_breakpoint("/do/0/agent", expected_revision=0)
+    paused_visit = paused_store.record_boundary_visit(
+        debug_runtime_module._node_invocation_identity(binding, _payload()),
+        expected_revision=1,
+    )
+    with pytest.raises(DebugSessionConflict):
+        paused_store.close_after_success(expected_revision=paused_visit.session_revision)
+    assert paused_store.read_session().state == "PAUSED"
+    assert paused_store.read_boundary_visit(paused_visit.visit_key).status == "PAUSED"
 
 
 def test_failed_send_retries_persisted_envelope_with_fixed_key(tmp_path: Path) -> None:
@@ -585,6 +619,19 @@ def test_dbos_restart_step_continue_and_duplicate_send_keep_one_effect(tmp_path:
         str(effect_database),
     )
     first_visit = _wait_for_paused_node(first, store, "/do/0/agent")
+    recv_deadline = time.monotonic() + 10
+    while True:
+        with sqlite3.connect(database) as connection:
+            preflight_outputs = connection.execute(
+                "SELECT COUNT(*) FROM operation_outputs WHERE workflow_uuid = ? "
+                "AND function_name = 'DBOS.recv'",
+                (workflow_id,),
+            ).fetchone()[0]
+        if preflight_outputs >= 1:
+            break
+        if time.monotonic() >= recv_deadline:
+            raise AssertionError("initial debug PRE receive was not recorded")
+        time.sleep(0.01)
     first.terminate()
     first.communicate(timeout=10)
     with sqlite3.connect(database) as connection:
@@ -633,51 +680,304 @@ def test_dbos_restart_step_continue_and_duplicate_send_keep_one_effect(tmp_path:
         assert connection.execute(
             "SELECT workflow_id, node_index FROM effect_invocations ORDER BY seq"
         ).fetchall() == [(workflow_id, 0), (workflow_id, 1)]
+    current_session = store.read_session()
+    assert current_session.state == "PERMIT_RECORDED"
+
+    def fail_terminal_write(stage: str) -> None:
+        if stage == "after_session_update":
+            raise RuntimeError("simulated worker exit before terminal write")
+
+    with pytest.raises(DebugSessionStorageUnavailable):
+        store.close_after_success(
+            expected_revision=current_session.revision,
+            _fault_injector=fail_terminal_write,
+        )
+    assert store.read_session().state == "PERMIT_RECORDED"
+    assert store.read_boundary_visit(second_visit).status == "PERMIT_RECORDED"
+
+    assert close_debug_session_after_success(
+        run_directory,
+        binding,
+        target_workflow_id=workflow_id,
+    )
+    assert store.read_session().state == "CLOSED"
+    assert store.read_boundary_visit(second_visit).status == "PASSED"
+    # A worker recovery after the close but before terminal-file persistence is idempotent.
+    assert close_debug_session_after_success(
+        run_directory,
+        binding,
+        target_workflow_id=workflow_id,
+    )
     with sqlite3.connect(database) as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM notifications WHERE destination_uuid = ? "
             "AND topic LIKE 'codexbridge.debug.boundary.v1:%'",
             (workflow_id,),
         ).fetchone() == (2,)
-        assert connection.execute(
-            "SELECT COUNT(*) FROM operation_outputs WHERE workflow_uuid = ? "
-            "AND function_name = 'DBOS.recv'",
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM operation_outputs WHERE workflow_uuid = ? "
+                "AND function_name = 'DBOS.recv'",
+                (workflow_id,),
+            ).fetchone()[0]
+            == 4
+        )
+        receive_outputs = connection.execute(
+            "SELECT output FROM operation_outputs WHERE workflow_uuid = ? "
+            "AND function_name = 'DBOS.recv' ORDER BY function_id",
             (workflow_id,),
-        ).fetchone()[0] in {3, 4}
+        ).fetchall()
+    received_messages = [
+        pickle.loads(base64.b64decode(row[0], validate=True)) for row in receive_outputs
+    ]
+    assert [None if message is None else message["command"] for message in received_messages] == [
+        None,
+        "STEP",
+        None,
+        "CONTINUE",
+    ]
 
 
-def test_debug_child_store_removes_worker_timeout_only_when_present(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("waiting_state", ["PAUSED", "PERMIT_RECORDED"])
+def test_worker_timeout_is_removed_for_matching_root_debug_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waiting_state: str
 ) -> None:
     from codex_bridge.workflows import worker as worker_module
 
-    root_directory = tmp_path / "root"
-    child_directory = root_directory / "children" / "child-execution"
-    child_directory.mkdir(parents=True)
-    child_binding = _binding(_CHILD_ID)
-    _store(child_directory, binding=child_binding, target_workflow_id=_CHILD_ID)
-    assert debug_session_store_exists(child_directory)
+    run_directory = tmp_path / "root"
+    run_directory.mkdir()
+    binding = _binding()
+    store = _store(run_directory, binding=binding, target_workflow_id=binding.workflow_id)
+    store.add_breakpoint("/do/0/agent", expected_revision=0)
+    visit = store.record_boundary_visit(
+        debug_runtime_module._node_invocation_identity(binding, _payload()),
+        expected_revision=1,
+    )
+    if waiting_state == "PERMIT_RECORDED":
+        store.record_permission_command(
+            visit.visit_key,
+            "CONTINUE",
+            expected_revision=visit.session_revision,
+            idempotency_key="request-root-timeout",
+        )
+
+    status_reads = 0
+
+    def read_status(_database: Path, workflow_id: str) -> str | None:
+        nonlocal status_reads
+        assert workflow_id == _ROOT_ID
+        status_reads += 1
+        return "PENDING" if status_reads == 1 else "SUCCESS"
 
     class _Handle:
         @staticmethod
         def get_result() -> dict[str, str]:
             return {"status": "done"}
 
-    monkeypatch.setattr(worker_module, "_read_workflow_status", lambda *_args: "SUCCESS")
+    monkeypatch.setattr(worker_module, "_read_workflow_status", read_status)
     monkeypatch.setattr(worker_module.DBOS, "retrieve_workflow", lambda _workflow_id: _Handle())
+    monkeypatch.setattr(worker_module.time, "sleep", lambda _duration: None)
     assert worker_module._wait_for_strict_result(
         tmp_path / "dbos.sqlite",
         _ROOT_ID,
         0,
         None,
-        debug_run_directory=root_directory,
-        watch_child_debug_sessions=True,
+        debug_run_directory=run_directory,
+        debug_run_binding=binding,
     ) == ({"status": "done"}, None)
+    assert status_reads == 2
 
+
+@pytest.mark.parametrize(
+    "invalid_state", ["missing", "active", "closed", "wrong_binding", "corrupt"]
+)
+def test_worker_timeout_keeps_deadline_without_matching_root_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_state: str
+) -> None:
+    from codex_bridge.workflows import worker as worker_module
+
+    run_directory = tmp_path / "root"
+    run_directory.mkdir()
+    binding = _binding()
+    if invalid_state != "missing":
+        if invalid_state == "wrong_binding":
+            store_binding = _binding("unrelated-workflow")
+            store_target = store_binding.workflow_id
+        else:
+            store_binding = binding
+            store_target = binding.workflow_id
+        store = _store(run_directory, binding=store_binding, target_workflow_id=store_target)
+        if invalid_state == "closed":
+            store.close(expected_revision=0)
+        elif invalid_state == "active":
+            store.record_boundary_visit(
+                debug_runtime_module._node_invocation_identity(store_binding, _payload()),
+                expected_revision=0,
+            )
+        elif invalid_state == "corrupt":
+            (run_directory / "debug_session.sqlite").write_bytes(b"not a sqlite database")
+
+    monkeypatch.setattr(worker_module, "_read_workflow_status", lambda *_args: "PENDING")
     with pytest.raises(TimeoutError):
         worker_module._wait_for_strict_result(
             tmp_path / "dbos.sqlite",
             _ROOT_ID,
             0,
             None,
+            debug_run_directory=run_directory,
+            debug_run_binding=binding,
         )
+
+
+def test_worker_timeout_requires_d6_ledger_binding_for_child_debug_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from codex_bridge.workflows import worker as worker_module
+    from codex_bridge.workflows.d6_child_ledger_v2 import ChildInvocationLedgerV2
+    from codex_bridge.workflows.strict_executor import _d6_execution_checkpoint_binding
+    from tests.test_workflow_d6_i3a_native_child_execution import (
+        _make_fixture,
+        _prepare_root_child,
+    )
+
+    _run_id, _workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "d6-run"
+    )
+    root_directory = Path(root_text)
+    snapshot, prepared = _prepare_root_child(root_text, bootstrap_text)
+    child_ledger = ChildInvocationLedgerV2(root_directory, snapshot.context)
+    root_binding = _d6_execution_checkpoint_binding(snapshot.context.manifest)
+    child_binding = _d6_execution_checkpoint_binding(
+        snapshot.context.manifest,
+        prepared.binding,
+    )
+    child_store = _store(
+        prepared.directory,
+        binding=child_binding,
+        target_workflow_id=child_binding.workflow_id,
+    )
+    child_store.add_breakpoint("/do/0/agent", expected_revision=0)
+    child_store.record_boundary_visit(
+        debug_runtime_module._node_invocation_identity(child_binding, _payload()),
+        expected_revision=1,
+    )
+
+    status_reads = 0
+
+    def read_status(_database: Path, workflow_id: str) -> str | None:
+        nonlocal status_reads
+        if workflow_id == child_binding.workflow_id:
+            return "PENDING"
+        assert workflow_id == root_binding.workflow_id
+        status_reads += 1
+        return "PENDING" if status_reads == 1 else "SUCCESS"
+
+    class _Handle:
+        @staticmethod
+        def get_result() -> dict[str, str]:
+            return {"status": "done"}
+
+    monkeypatch.setattr(worker_module, "_read_workflow_status", read_status)
+    monkeypatch.setattr(worker_module.DBOS, "retrieve_workflow", lambda _workflow_id: _Handle())
+    monkeypatch.setattr(worker_module.time, "sleep", lambda _duration: None)
+    assert worker_module._wait_for_strict_result(
+        root_directory / "dbos.sqlite",
+        root_binding.workflow_id,
+        0,
+        None,
+        debug_run_directory=root_directory,
+        debug_run_binding=root_binding,
+        watch_child_debug_sessions=True,
+        d6_child_ledger=child_ledger,
+    ) == ({"status": "done"}, None)
+    child_store.close(expected_revision=child_store.read_session().revision)
+    with pytest.raises(TimeoutError):
+        worker_module._wait_for_strict_result(
+            root_directory / "dbos.sqlite",
+            root_binding.workflow_id,
+            0,
+            None,
+            debug_run_directory=root_directory,
+            debug_run_binding=root_binding,
+            watch_child_debug_sessions=True,
+            d6_child_ledger=child_ledger,
+        )
+
+    unverified_directory = root_directory / "children" / "unverified-child-directory"
+    unverified_directory.mkdir()
+    unverified_store = _store(
+        unverified_directory,
+        binding=child_binding,
+        target_workflow_id=child_binding.workflow_id,
+    )
+    unverified_store.add_breakpoint("/do/0/agent", expected_revision=0)
+    unverified_store.record_boundary_visit(
+        debug_runtime_module._node_invocation_identity(child_binding, _payload()),
+        expected_revision=1,
+    )
+    with pytest.raises(TimeoutError):
+        worker_module._wait_for_strict_result(
+            root_directory / "dbos.sqlite",
+            root_binding.workflow_id,
+            0,
+            None,
+            debug_run_directory=root_directory,
+            debug_run_binding=root_binding,
+            watch_child_debug_sessions=True,
+            d6_child_ledger=child_ledger,
+        )
+
+
+def test_successful_d6_root_closes_only_successful_ledger_bound_debug_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from codex_bridge.workflows import worker as worker_module
+    from codex_bridge.workflows.d6_child_ledger_v2 import ChildInvocationLedgerV2
+    from codex_bridge.workflows.strict_executor import _d6_execution_checkpoint_binding
+    from tests.test_workflow_d6_i3a_native_child_execution import (
+        _make_fixture,
+        _prepare_root_child,
+    )
+
+    _run_id, _workflow_id, root_text, bootstrap_text, _revisions = _make_fixture(
+        tmp_path / "d6-run"
+    )
+    root_directory = Path(root_text)
+    snapshot, prepared = _prepare_root_child(root_text, bootstrap_text)
+    child_ledger = ChildInvocationLedgerV2(root_directory, snapshot.context)
+    root_binding = _d6_execution_checkpoint_binding(snapshot.context.manifest)
+    child_binding = _d6_execution_checkpoint_binding(
+        snapshot.context.manifest,
+        prepared.binding,
+    )
+
+    def paused_store(directory: Path, binding: ExecutionCheckpointRunBinding) -> DebugSessionStore:
+        store = _store(directory, binding=binding, target_workflow_id=binding.workflow_id)
+        store.add_breakpoint("/do/0/agent", expected_revision=0)
+        visit = store.record_boundary_visit(
+            debug_runtime_module._node_invocation_identity(binding, _payload()),
+            expected_revision=1,
+        )
+        store.record_permission_command(
+            visit.visit_key,
+            "CONTINUE",
+            expected_revision=visit.session_revision,
+            idempotency_key=f"request-{binding.workflow_id}",
+        )
+        return store
+
+    root_store = paused_store(root_directory, root_binding)
+    child_store = paused_store(prepared.directory, child_binding)
+    monkeypatch.setattr(worker_module, "_read_workflow_status", lambda *_args: "SUCCESS")
+    worker_module._close_successful_d6_debug_sessions(
+        root_directory / "dbos.sqlite",
+        root_directory,
+        root_binding,
+        child_ledger,
+    )
+    root_session = root_store.read_session()
+    child_session = child_store.read_session()
+    assert root_session.state == "CLOSED" and root_session.current_visit_key is not None
+    assert child_session.state == "CLOSED" and child_session.current_visit_key is not None
+    assert root_store.read_boundary_visit(root_session.current_visit_key).status == "PASSED"
+    assert child_store.read_boundary_visit(child_session.current_visit_key).status == "PASSED"
