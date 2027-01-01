@@ -2,11 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QTreeWidgetItem
+
 from codex_bridge.console.common.thread_list_activity import (
     ThreadListActivityCoordinator,
     ThreadListProjection,
 )
 from codex_bridge.console.common.thread_session import ThreadSession
+from codex_bridge.console.thread_list_pane import ThreadListPane
 from codex_bridge.console.thread_state_observations import (
     observe_runtime_thread_status,
 )
@@ -30,8 +34,9 @@ class FakeClient:
 
 
 class CoordinatorHarness:
-    def __init__(self) -> None:
+    def __init__(self, thread_pane: ThreadListPane | None = None) -> None:
         self.client = FakeClient()
+        self.thread_pane = thread_pane
         self.session = ThreadSession()
         self.closing = False
         self.generation = 7
@@ -53,8 +58,8 @@ class CoordinatorHarness:
             has_external_thread_monitor=lambda: self.has_local_monitor,
             start_retry_timer=self.retry_delays.append,
             stop_retry_timer=self._stop_retry,
-            render_thread_list=self.rendered.append,
-            render_external_running_threads=self.rendered_external.append,
+            render_thread_list=self._render_thread_list,
+            render_external_running_threads=self._render_external_running_threads,
             update_thread_activity=self._record_thread_activity,
             notify_activity=self.notifications.append,
             observe_thread_status=observe_runtime_thread_status,
@@ -62,6 +67,20 @@ class CoordinatorHarness:
             can_render_thread_list=lambda: self.visible,
             retry_count_changed=self.retry_counts.append,
         )
+
+    def _render_thread_list(self, projection: ThreadListProjection) -> None:
+        self.rendered.append(projection)
+        if self.thread_pane is not None:
+            self.thread_pane.set_threads(
+                list(projection.threads),
+                thread_statuses=projection.session.thread_turn_statuses,
+                project_names=projection.project_names,
+            )
+
+    def _render_external_running_threads(self, threads: Mapping[str, Mapping[str, object]]) -> None:
+        self.rendered_external.append(threads)
+        if self.thread_pane is not None:
+            self.thread_pane.set_external_running_threads(threads)
 
     def _stop_retry(self) -> None:
         self.retry_stops += 1
@@ -87,10 +106,18 @@ def test_thread_list_request_uses_existing_endpoint_and_limit() -> None:
 
 
 def test_managed_active_rows_merge_with_pages_and_normal_cursor_loads_more() -> None:
-    harness = CoordinatorHarness()
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    pane = ThreadListPane()
+    harness = CoordinatorHarness(pane)
     normal_rows = [{"id": f"thread-{index}", "name": f"Thread {index}"} for index in range(100)]
     harness.session.select_thread("active-outside-page")
 
+    assert harness.coordinator.request_threads()
+    assert harness.client.requests == [
+        ("threads", "/ui-api/threads", {"limit": 100}),
+        ("active-threads", "/ui-api/threads", {"limit": 100, "running_only": True}),
+    ]
     assert harness.coordinator.apply_thread_list(
         {"threads": normal_rows, "next_cursor": "older-page-1"}
     )
@@ -100,12 +127,12 @@ def test_managed_active_rows_merge_with_pages_and_normal_cursor_loads_more() -> 
                 {
                     "id": "thread-0",
                     "name": "Fresh active title",
-                    "runtime_status": {"type": "active", "active_flags": []},
+                    "current_execution": {"state": "in_progress", "evidence": "live"},
                 },
                 {
                     "id": "active-outside-page",
                     "name": "Selected active thread",
-                    "runtime_status": {"type": "active", "active_flags": []},
+                    "current_execution": {"state": "in_progress", "evidence": "live"},
                 },
             ],
             "external_threads": [],
@@ -118,8 +145,31 @@ def test_managed_active_rows_merge_with_pages_and_normal_cursor_loads_more() -> 
     assert projection.threads[0]["name"] == "Fresh active title"
     assert projection.threads[-1]["id"] == "active-outside-page"
     assert projection.has_more_threads is True
+    assert projection.session.active_thread_ids == {"thread-0", "active-outside-page"}
     assert harness.coordinator.has_display_thread("active-outside-page")
     assert harness.session.selected_thread_id == "active-outside-page"
+    running_section = pane.list_widget.topLevelItem(0)
+    assert running_section is not None and running_section.text(0) == "Currently running"
+    running_ids: list[str] = []
+
+    def collect_thread_ids(item: QTreeWidgetItem, target: list[str]) -> None:
+        thread_id = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(thread_id, str):
+            target.append(thread_id)
+        for child_index in range(item.childCount()):
+            child = item.child(child_index)
+            if child is not None:
+                collect_thread_ids(child, target)
+
+    collect_thread_ids(running_section, running_ids)
+    assert {"thread-0", "active-outside-page"} <= set(running_ids)
+    all_thread_ids: list[str] = []
+    for index in range(pane.list_widget.topLevelItemCount()):
+        item = pane.list_widget.topLevelItem(index)
+        if item is not None:
+            collect_thread_ids(item, all_thread_ids)
+    assert all_thread_ids.count("thread-0") == 2
+    assert all_thread_ids.count("active-outside-page") == 2
 
     assert harness.coordinator.load_more_threads()
     assert harness.client.requests[-1] == (

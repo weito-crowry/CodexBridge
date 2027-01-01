@@ -5,7 +5,7 @@ import hmac
 import inspect
 import ipaddress
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -296,6 +296,10 @@ def _safe_thread_list(result: dict[str, Any]) -> dict[str, object]:
         for thread in raw_threads:
             projected = project_thread_metadata(thread)
             if projected is not None:
+                if isinstance(thread, Mapping):
+                    current_execution = _project_current_execution(thread.get("current_execution"))
+                    if current_execution is not None:
+                        projected["current_execution"] = current_execution
                 threads.append(projected)
     public: dict[str, object] = {
         "threads": threads,
@@ -313,6 +317,25 @@ def _safe_thread_list(result: dict[str, Any]) -> dict[str, object]:
             if (row := project_thread_metadata(value)) is not None
         ]
     return public
+
+
+def _project_current_execution(value: object) -> dict[str, str] | None:
+    if not isinstance(value, Mapping):
+        return None
+    state = value.get("state")
+    evidence = value.get("evidence")
+    if not isinstance(state, str) or state not in {
+        "in_progress",
+        "needs_approval",
+        "needs_input",
+        "needs_user_input",
+        "estimated_running",
+        "unknown",
+    }:
+        return None
+    if not isinstance(evidence, str) or evidence not in {"live", "inferred"}:
+        return None
+    return {"state": state, "evidence": evidence}
 
 
 def _safe_thread_detail(result: dict[str, Any]) -> dict[str, object] | None:

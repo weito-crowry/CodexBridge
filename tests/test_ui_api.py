@@ -306,14 +306,42 @@ async def test_ui_api_get_endpoints_delegate_to_read_only_bridge(tmp_path) -> No
 
 @pytest.mark.asyncio
 async def test_ui_api_threads_accepts_running_only_for_console_active_rows(tmp_path) -> None:
-    bridge = FakeBridge()
+    class LiveExecutionBridge(FakeBridge):
+        async def threads(
+            self,
+            thread_id: str | None = None,
+            *,
+            include_history: bool = False,
+            limit: int = 20,
+            cursor: str | None = None,
+            running_only: bool = False,
+        ) -> dict[str, Any]:
+            result = await super().threads(
+                thread_id,
+                include_history=include_history,
+                limit=limit,
+                cursor=cursor,
+                running_only=running_only,
+            )
+            if running_only and isinstance(result.get("threads"), list):
+                result["threads"][0]["current_execution"] = {
+                    "state": "in_progress",
+                    "evidence": "live",
+                    "source": "bridge",
+                    "reason": "managed_turn",
+                }
+            return result
+
+    bridge = LiveExecutionBridge()
     app = create_ui_app(bridge, ActivityStore(), config(tmp_path))
 
     response = await _route(app, "/ui-api/threads").endpoint(
         _request("/ui-api/threads", "limit=100&running_only=true")
     )
 
-    assert (await _json_response(response))["threads"][0]["id"] == "thread-1"
+    thread = (await _json_response(response))["threads"][0]
+    assert thread["id"] == "thread-1"
+    assert thread["current_execution"] == {"state": "in_progress", "evidence": "live"}
     assert bridge.calls == [
         (
             "threads",
