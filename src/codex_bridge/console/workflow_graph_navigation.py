@@ -439,6 +439,7 @@ class WorkflowGraphNavigationToolbar(QWidget):
             )
 
         self.grid_button = self._tool_button("workflowGraphGridButton", "Grid", "▦")
+        self.grid_button.setFixedWidth(40)
         self.grid_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.grid_menu = QMenu(self.grid_button)
         self.grid_visible_action = self.grid_menu.addAction(tr("Show grid"))

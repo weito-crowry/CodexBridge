@@ -118,13 +118,13 @@ class VariableDeclaration:
 _COMPILED_CONTRACT_FIELD_NAMES = tuple(item.name for item in dataclass_fields(CompiledContract))
 
 
-def _compiled_contract_cache_values(contract: object) -> tuple[str, ...] | None:
+def _compiled_contract_cache_values(contract: object) -> tuple[str | None, ...] | None:
     if type(contract) is not CompiledContract:
         return None
     values = tuple(getattr(contract, name) for name in _COMPILED_CONTRACT_FIELD_NAMES)
-    if any(type(value) is not str for value in values):
+    if any(type(value) is not str and value is not None for value in values):
         return None
-    return cast(tuple[str, ...], values)
+    return cast(tuple[str | None, ...], values)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -227,7 +227,7 @@ def _resolve_variable_declarations_uncached(
 
 @lru_cache(maxsize=32)
 def _resolve_variable_declarations_cached(
-    contract_values: tuple[str, ...],
+    contract_values: tuple[str | None, ...],
 ) -> tuple[VariableDeclaration, ...]:
     contract_kwargs = dict(zip(_COMPILED_CONTRACT_FIELD_NAMES, contract_values, strict=True))
     contract = CompiledContract(**cast(dict[str, Any], contract_kwargs))

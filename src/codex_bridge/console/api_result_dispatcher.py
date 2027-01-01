@@ -36,15 +36,22 @@ class ApiResultDispatcher:
 
     def apply_result(self, key: str, payload: object) -> None:
         window = self._window
+        thread_list_callback = key in {"threads", "threads-more", "active-threads"}
+        if thread_list_callback and self._thread_list_activity is not None:
+            self._thread_list_activity.note_callback_received(key)
         runtime_binding = getattr(window, "_runtime_binding", None)
         runtime = getattr(window, "_runtime_controller", None)
         if runtime_binding is not None and runtime_binding.apply_result(key, payload):
+            if thread_list_callback and self._thread_list_activity is not None:
+                self._thread_list_activity.note_callback_discarded(key, "runtime_binding_consumed")
             return
         if (
             runtime_binding is None
             and runtime is not None
             and runtime.apply_api_result(key, payload)
         ):
+            if thread_list_callback and self._thread_list_activity is not None:
+                self._thread_list_activity.note_callback_discarded(key, "runtime_binding_consumed")
             return
         current_key = _current_generation_key(window, key)
         if current_key is None:
@@ -207,15 +214,22 @@ class ApiResultDispatcher:
 
     def apply_error(self, key: str, message: str) -> None:
         window = self._window
+        thread_list_callback = key in {"threads", "threads-more", "active-threads"}
+        if thread_list_callback and self._thread_list_activity is not None:
+            self._thread_list_activity.note_callback_received(key)
         runtime_binding = getattr(window, "_runtime_binding", None)
         runtime = getattr(window, "_runtime_controller", None)
         if runtime_binding is not None and runtime_binding.apply_error(key, message):
+            if thread_list_callback and self._thread_list_activity is not None:
+                self._thread_list_activity.note_callback_discarded(key, "runtime_binding_consumed")
             return
         if (
             runtime_binding is None
             and runtime is not None
             and runtime.apply_api_error(key, message)
         ):
+            if thread_list_callback and self._thread_list_activity is not None:
+                self._thread_list_activity.note_callback_discarded(key, "runtime_binding_consumed")
             return
         current_key = _current_generation_key(window, key)
         if current_key is None:
@@ -287,11 +301,11 @@ class ApiResultDispatcher:
             return
         if key == "threads":
             if self._thread_list_activity is not None:
-                self._thread_list_activity.mark_thread_list_failed()
+                self._thread_list_activity.mark_thread_list_failed(key=key)
             return
         if key == "threads-more":
             if self._thread_list_activity is not None:
-                self._thread_list_activity.mark_thread_list_failed()
+                self._thread_list_activity.mark_thread_list_failed(key=key)
             return
         if key == "active-threads":
             if self._thread_list_activity is not None:

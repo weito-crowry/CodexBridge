@@ -98,10 +98,15 @@ def test_settings_menu_contains_config_actions_and_existing_appearance_modes() -
     labels = [action.text() for action in actions]
     appearance_action = next(action for action in actions if action.text() == "Appearance")
 
-    assert labels[:3] == ["Open settings file", "Reload settings", "Open settings folder"]
-    assert labels[3] == "Language (restart required)"
-    assert labels[5] == "Appearance"
-    assert labels[7] == "Restart Console to apply pending settings…"
+    assert labels[:4] == [
+        "Open settings file",
+        "Reload settings",
+        "Allowed folders…",
+        "Open settings folder",
+    ]
+    assert labels[4] == "Language (restart required)"
+    assert labels[6] == "Appearance"
+    assert labels[8] == "Restart Console to apply pending settings…"
     assert labels[-3:] == ["Notification settings", "Codex account", "Developer"]
     account_menu = next(action for action in actions if action.text() == "Codex account")
     assert [action.text() for action in account_menu.menu().actions()] == [
@@ -163,6 +168,7 @@ def test_settings_menu_keeps_existing_action_assembly() -> None:
     assert set(window._settings_actions) == {
         "Open settings file",
         "Reload settings",
+        "Allowed folders…",
         "Open settings folder",
         "Sign in / Re-sign in",
         "Sign in with device code",

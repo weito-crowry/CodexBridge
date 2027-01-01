@@ -61,6 +61,7 @@ def test_capacity_counts_live_execution_actors_and_keeps_reconciliation_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(service_module, "_MAX_ACTIVE_WORKFLOWS", 2)
     state_root = tmp_path / "state"
     store = StrictWorkflowRequestStore(state_root)
     store.initialize_new_database(schema_version=2)

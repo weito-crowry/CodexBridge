@@ -387,6 +387,7 @@ def test_terminal_promotion_is_committed_even_when_capacity_still_rejects_post(
 ) -> None:
     from codex_bridge.workflows import service as service_module
 
+    monkeypatch.setattr(service_module, "_MAX_ACTIVE_WORKFLOWS", 2)
     store = StrictWorkflowRequestStore(tmp_path / "state")
     store.initialize_new_database(schema_version=2)
     terminal, _ = _strict_reservation(

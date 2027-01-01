@@ -188,11 +188,16 @@ class FakeGraph:
         self.cursors = {1: 0, 2: 0}
         self.child_graphs: set[tuple[str, int]] = set()
         self.unavailable_child_graphs: set[tuple[str, int]] = set()
+        self.unavailable_root_graphs: set[tuple[str, int]] = set()
         self.snapshots: list[tuple[str, int]] = []
         self.event_requests: list[tuple[int, int]] = []
         self.applied_child_graphs: list[tuple[str, int]] = []
         self.errors: list[tuple[int, str]] = []
         self.stale: list[tuple[int, str]] = []
+
+    @property
+    def root_graph_request_identity(self) -> tuple[str, int, str] | None:
+        return None
 
     def event_cursor(self, projection_version: int) -> int:
         return self.cursors[projection_version]
@@ -209,6 +214,21 @@ class FakeGraph:
     def clear_child_graph_cache(self) -> None:
         self.child_graphs.clear()
         self.unavailable_child_graphs.clear()
+
+    def is_root_graph_unavailable(self, definition_id: str, revision: int) -> bool:
+        return (definition_id, revision) in self.unavailable_root_graphs
+
+    def has_root_graph(self, _definition_id: str, _revision: int) -> bool:
+        return False
+
+    def set_root_graph_unavailable(self, definition_id: str, revision: int) -> None:
+        self.unavailable_root_graphs.add((definition_id, revision))
+
+    def clear_root_graph_unavailable_cache(self) -> None:
+        self.unavailable_root_graphs.clear()
+
+    def clear_root_graph_cache(self) -> None:
+        self.unavailable_root_graphs.clear()
 
     def set_snapshot(
         self, workflow_id: str, payload: object, projection_version: int
@@ -270,6 +290,7 @@ class FakeGraph:
         self.cursors = {1: 0, 2: 0}
         self.child_graphs.clear()
         self.unavailable_child_graphs.clear()
+        self.unavailable_root_graphs.clear()
 
     def show_schema(self, _version: int) -> None:
         pass

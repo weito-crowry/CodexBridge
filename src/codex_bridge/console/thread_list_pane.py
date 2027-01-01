@@ -33,6 +33,10 @@ from .bulk_thread_naming import build_thread_list_header, loaded_untitled_thread
 from .external_running_threads import is_codexbridge_originator
 from .i18n import tr
 from .project_names import normalize_cwd
+from .thread_list_diagnostics import (
+    console_thread_list_diagnostics_enabled,
+    log_thread_list_diagnostic,
+)
 from .widget_helpers import _safe_text, copy_to_clipboard
 
 _MANAGED_RUNTIME_STATUSES = frozenset(
@@ -104,6 +108,8 @@ class ThreadListPane(QWidget):
         self._external_running_threads: dict[str, dict[str, object]] = {}
         self._active_thread_ids: set[str] = set()
         self._thread_statuses: dict[str, str] = {}
+        self._diagnostic_normal_request_id: str | None = None
+        self._diagnostic_active_request_id: str | None = None
         self._last_turns: dict[str, Mapping[str, object]] = {}
         self._has_thread_statuses = False
         self._project_names: dict[str, str] = {}
@@ -179,6 +185,8 @@ class ThreadListPane(QWidget):
         project_names: Mapping[str, str] | None = None,
         has_more: bool = False,
         loading_more: bool = False,
+        normal_request_id: str | None = None,
+        active_request_id: str | None = None,
     ) -> None:
         self._server_threads = [dict(thread) for thread in threads]
         self.load_more_button.setVisible(has_more)
@@ -194,6 +202,8 @@ class ThreadListPane(QWidget):
         if thread_statuses is not None:
             self._thread_statuses = dict(thread_statuses)
             self._has_thread_statuses = True
+        self._diagnostic_normal_request_id = normal_request_id
+        self._diagnostic_active_request_id = active_request_id
         self._render()
 
     def set_external_running_threads(self, threads: Mapping[str, Mapping[str, object]]) -> None:
@@ -403,6 +413,7 @@ class ThreadListPane(QWidget):
         return loaded_untitled_thread_rows(self._threads, self._project_names)
 
     def _render(self) -> None:
+        diagnostics_enabled = console_thread_list_diagnostics_enabled()
         query = self.filter_edit.text().casefold()
         scroll_value = self.list_widget.verticalScrollBar().value()
         current_item = self.list_widget.currentItem()
@@ -423,6 +434,19 @@ class ThreadListPane(QWidget):
                 groups[group_key] = []
                 group_cwds[group_key] = cwd if group_key is not None else None
             groups[group_key].append(thread)
+        grouped_thread_ids = (
+            tuple(
+                tuple(
+                    thread_id
+                    for thread in group_threads
+                    if isinstance((thread_id := thread.get("id")), str)
+                )
+                for group_threads in groups.values()
+            )
+            if diagnostics_enabled
+            else ()
+        )
+        matched_thread_ids: set[str] = set()
 
         self._running_marker_count = 0
         self._rendering = True
@@ -585,6 +609,13 @@ class ThreadListPane(QWidget):
                 for group_key, matching_threads in matching_running_groups
                 if matching_threads
             ]
+            if diagnostics_enabled:
+                matched_thread_ids.update(
+                    thread_id
+                    for _, matching_threads in matching_running_groups
+                    for thread in matching_threads
+                    if isinstance((thread_id := thread.get("id")), str)
+                )
             if matching_running_groups:
                 running_section = QTreeWidgetItem([tr("Currently running")])
                 if self._presentation_mode == "v2":
@@ -600,6 +631,12 @@ class ThreadListPane(QWidget):
                 matching_threads = matching_group_threads(group_key, group_threads)
                 if not matching_threads:
                     continue
+                if diagnostics_enabled:
+                    matched_thread_ids.update(
+                        thread_id
+                        for thread in matching_threads
+                        if isinstance((thread_id := thread.get("id")), str)
+                    )
                 append_group(None, group_key, matching_threads, running=False)
             if selected_item is None:
                 selected_item = fallback_selected_item
@@ -609,6 +646,41 @@ class ThreadListPane(QWidget):
         finally:
             self._rendering = False
             self._sync_running_spinner_timer()
+        if diagnostics_enabled:
+            rendered_thread_ids: list[str] = []
+
+            def collect_rendered_ids(item: QTreeWidgetItem) -> None:
+                thread_id = item.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(thread_id, str):
+                    rendered_thread_ids.append(thread_id)
+                for child_index in range(item.childCount()):
+                    child = item.child(child_index)
+                    if child is not None:
+                        collect_rendered_ids(child)
+
+            for top_index in range(self.list_widget.topLevelItemCount()):
+                top_level_item = self.list_widget.topLevelItem(top_index)
+                if top_level_item is not None:
+                    collect_rendered_ids(top_level_item)
+            input_thread_ids = tuple(
+                thread_id
+                for thread in self._threads
+                if isinstance((thread_id := thread.get("id")), str)
+            )
+            log_thread_list_diagnostic(
+                "pane.render",
+                normal_request_id=self._diagnostic_normal_request_id,
+                active_request_id=self._diagnostic_active_request_id,
+                input_thread_ids=input_thread_ids,
+                grouped_thread_ids=grouped_thread_ids,
+                matched_thread_ids=tuple(sorted(matched_thread_ids)),
+                rendered_thread_ids=tuple(rendered_thread_ids),
+                row_count=len(input_thread_ids),
+                group_count=len(groups),
+                matched_count=len(matched_thread_ids),
+                rendered_count=len(rendered_thread_ids),
+                filter_active=bool(query),
+            )
 
     def _remember_selected_thread(
         self, current: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None

@@ -122,6 +122,7 @@ async def test_service_verified_strict_status_does_not_trust_legacy_result_artif
         == {
             "node_id",
             "operation",
+            "task_name",
             "parent_scope",
             "order",
             "state",

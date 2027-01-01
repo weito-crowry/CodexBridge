@@ -16,6 +16,7 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequ
 from ..models import ApprovalDecision, RequestId
 from ..observability import ObservabilityLogger, workflow_ui_route_template
 from .sse import SseParser, SseProtocolError, parse_activity_event
+from .thread_list_diagnostics import log_thread_list_diagnostic
 
 _MAX_CONTROL_RESPONSE_BYTES = 4 * 1024
 _MAX_WORKFLOW_LIST_RESPONSE_BYTES = 64 * 1024
@@ -75,6 +76,16 @@ class _WorkflowRequestObservation:
     if_match_version: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _ThreadListRequestObservation:
+    request_id: str
+    list_kind: str
+    running_only: bool
+    query_limit: int | None
+    cursor_present: bool
+    started_at: float
+
+
 def parse_json_reply(status_code: int, body: bytes) -> object:
     if status_code == 404:
         raise ApiClientError("Thread not found")
@@ -130,6 +141,7 @@ class ApiClient(QObject):
         self._workflow_success_statuses: dict[str, frozenset[int]] = {}
         self._workflow_http_status_errors: set[str] = set()
         self._workflow_request_observations: dict[str, _WorkflowRequestObservation] = {}
+        self._thread_list_observations: dict[int, _ThreadListRequestObservation] = {}
         self._stream_reply: Any | None = None
         self._stream_generation: int | None = None
         self._stream_parser: SseParser | None = None
@@ -177,11 +189,34 @@ class ApiClient(QObject):
         *,
         key: str,
         query: Mapping[str, object] | None = None,
+        diagnostic_request_id: str | None = None,
     ) -> bool:
+        observation = self._thread_list_observation(
+            path,
+            key=key,
+            query=query,
+            request_id=diagnostic_request_id,
+        )
         if key in self._json_replies:
+            if observation is not None:
+                self._log_thread_list_request(
+                    "http.discarded", observation, reason_code="duplicate_key"
+                )
             return False
-        reply = self._manager.get(self._request(self._url(path, query)))
+        if observation is None:
+            reply = self._manager.get(self._request(self._url(path, query)))
+        else:
+            try:
+                reply = self._manager.get(self._request(self._url(path, query)))
+            except Exception:
+                self._log_thread_list_request(
+                    "http.failed", observation, reason_code="request_error"
+                )
+                raise
         self._json_replies[key] = reply
+        if observation is not None:
+            self._thread_list_observations[id(reply)] = observation
+            self._log_thread_list_request("http.request", observation)
         reply.finished.connect(lambda key=key, reply=reply: self._finish_json(key, reply))
         return True
 
@@ -207,20 +242,143 @@ class ApiClient(QObject):
         return True
 
     def _finish_json(self, key: str, reply: Any) -> None:
+        observation = self._thread_list_observations.pop(id(reply), None)
         active_reply = self._json_replies.get(key)
         if active_reply is None or active_reply is not reply:
+            if observation is not None:
+                self._log_thread_list_request(
+                    "http.discarded", observation, reason_code="stale_reply"
+                )
             return
         self._json_replies.pop(key, None)
         try:
+            status = self._status(reply)
             if self._has_network_error(reply):
+                if observation is not None:
+                    self._log_thread_list_request(
+                        "http.failed",
+                        observation,
+                        status=status,
+                        reason_code="network_error",
+                    )
                 raise ApiClientError("Bridge unavailable")
-            payload = parse_json_reply(self._status(reply), bytes(reply.readAll()))
+            payload = parse_json_reply(status, bytes(reply.readAll()))
         except ApiClientError as exc:
+            if observation is not None and not self._has_network_error(reply):
+                reason_code = "invalid_response" if str(exc) == "Invalid response" else "http_error"
+                self._log_thread_list_request(
+                    "http.failed",
+                    observation,
+                    status=status,
+                    reason_code=reason_code,
+                )
             self.json_failed.emit(key, str(exc))
         else:
+            if observation is not None:
+                self._log_thread_list_response(observation, status, payload)
             self.json_succeeded.emit(key, payload)
         finally:
             reply.deleteLater()
+
+    @staticmethod
+    def _thread_list_observation(
+        path: str,
+        *,
+        key: str,
+        query: Mapping[str, object] | None,
+        request_id: str | None,
+    ) -> _ThreadListRequestObservation | None:
+        if path != "/ui-api/threads" or request_id is None:
+            return None
+        list_kinds = {"threads": "normal", "active-threads": "active", "threads-more": "more"}
+        list_kind = list_kinds.get(key)
+        if list_kind is None:
+            return None
+        limit = query.get("limit") if query is not None else None
+        return _ThreadListRequestObservation(
+            request_id=request_id,
+            list_kind=list_kind,
+            running_only=query is not None and query.get("running_only") is True,
+            query_limit=limit if isinstance(limit, int) and not isinstance(limit, bool) else None,
+            cursor_present=query is not None and isinstance(query.get("cursor"), str),
+            started_at=monotonic(),
+        )
+
+    def _log_thread_list_request(
+        self,
+        phase: str,
+        observation: _ThreadListRequestObservation,
+        *,
+        status: int | None = None,
+        reason_code: str | None = None,
+    ) -> None:
+        log_thread_list_diagnostic(
+            phase,
+            observer=self._observer,
+            request_id=observation.request_id,
+            path="/ui-api/threads",
+            list_kind=observation.list_kind,
+            running_only=observation.running_only,
+            query_limit=observation.query_limit,
+            cursor_present=observation.cursor_present,
+            status=status,
+            duration_ms=max(0.0, (monotonic() - observation.started_at) * 1000.0),
+            reason_code=reason_code,
+        )
+
+    def _log_thread_list_response(
+        self,
+        observation: _ThreadListRequestObservation,
+        status: int,
+        payload: object,
+    ) -> None:
+        rows = payload.get("threads") if isinstance(payload, Mapping) else None
+        row_list = rows if isinstance(rows, list) else []
+        fields: dict[str, object] = {
+            "row_count": len(row_list),
+        }
+        if observation.list_kind == "active":
+            active_rows: list[dict[str, str]] = []
+            for row in row_list:
+                if not isinstance(row, Mapping) or not isinstance(row.get("id"), str):
+                    continue
+                current_execution = row.get("current_execution")
+                turn_id = (
+                    current_execution.get("turn_id")
+                    if isinstance(current_execution, Mapping)
+                    else None
+                )
+                state = (
+                    current_execution.get("state")
+                    if isinstance(current_execution, Mapping)
+                    else None
+                )
+                active_row = {"thread_id": row["id"]}
+                if isinstance(turn_id, str):
+                    active_row["turn_id"] = turn_id
+                if isinstance(state, str):
+                    active_row["state"] = state
+                active_rows.append(active_row)
+            fields["active_rows"] = tuple(active_rows)
+        else:
+            fields["thread_ids"] = tuple(
+                row["id"]
+                for row in row_list
+                if isinstance(row, Mapping) and isinstance(row.get("id"), str)
+            )
+        log_thread_list_diagnostic(
+            "http.response",
+            observer=self._observer,
+            request_id=observation.request_id,
+            path="/ui-api/threads",
+            list_kind=observation.list_kind,
+            running_only=observation.running_only,
+            query_limit=observation.query_limit,
+            cursor_present=observation.cursor_present,
+            status=status,
+            duration_ms=max(0.0, (monotonic() - observation.started_at) * 1000.0),
+            **fields,
+        )
 
     def get_control_json(self, path: str, token: str, *, key: str) -> bool:
         if key in self._composer_replies:

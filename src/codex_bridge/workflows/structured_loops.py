@@ -689,13 +689,13 @@ def _read_for_spec(
 _COMPILED_CONTRACT_FIELD_NAMES = tuple(item.name for item in fields(CompiledContract))
 
 
-def _compiled_contract_cache_values(contract: object) -> tuple[str, ...] | None:
+def _compiled_contract_cache_values(contract: object) -> tuple[str | None, ...] | None:
     if type(contract) is not CompiledContract:
         return None
     values = tuple(getattr(contract, name) for name in _COMPILED_CONTRACT_FIELD_NAMES)
-    if any(type(value) is not str for value in values):
+    if any(type(value) is not str and value is not None for value in values):
         return None
-    return cast(tuple[str, ...], values)
+    return cast(tuple[str | None, ...], values)
 
 
 def _definition_has_jq_module_expression(value: object) -> bool:
@@ -713,7 +713,7 @@ def _definition_has_jq_module_expression(value: object) -> bool:
 def _structured_loop_plan_cache_key(
     definition: object,
     strict_contract: CompiledContract | None,
-) -> tuple[str, tuple[str, ...]] | None:
+) -> tuple[str, tuple[str | None, ...]] | None:
     if type(definition) is not dict or type(strict_contract) is not CompiledContract:
         return None
     contract_values = _compiled_contract_cache_values(strict_contract)
@@ -737,7 +737,7 @@ def _structured_loop_plan_cache_key(
 @lru_cache(maxsize=16)
 def _compile_structured_loop_plan_cached(
     definition_json: str,
-    contract_values: tuple[str, ...],
+    contract_values: tuple[str | None, ...],
 ) -> StructuredLoopPlan:
     definition = json.loads(definition_json)
     contract_kwargs = dict(zip(_COMPILED_CONTRACT_FIELD_NAMES, contract_values, strict=True))
