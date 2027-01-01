@@ -670,6 +670,7 @@ def test_v2_shell_switches_placeholders_refreshes_only_runtime_and_shows_observe
         ("health:0", "/healthz"),
         ("bridge-status:0", "/ui-api/status"),
         ("threads", "/ui-api/threads"),
+        ("active-threads", "/ui-api/threads"),
     ]
     assert runtime.timers.thread_timer.isActive()
     assert runtime.timers.health_timer.isActive()
@@ -692,6 +693,33 @@ def test_v2_shell_switches_placeholders_refreshes_only_runtime_and_shows_observe
     assert client.global_streams == [1]
     assert client.streams == []
     assert "console/v1/geometry" not in settings.values
+
+
+def test_v2_thread_list_load_more_uses_the_normal_next_cursor(v2_shell_factory) -> None:
+    window, client, _runtime, _probe, _settings = v2_shell_factory()
+
+    client.result(
+        "threads",
+        {"threads": [{"id": "thread-1", "name": "First"}], "next_cursor": "thread-page-2"},
+    )
+    client.result("active-threads", {"threads": [], "external_threads": []})
+
+    assert not window.thread_pane.load_more_button.isHidden()
+    window.thread_pane.load_more_button.click()
+
+    assert client.requests[-1] == (
+        "threads-more",
+        "/ui-api/threads",
+        {"limit": 100, "cursor": "thread-page-2"},
+    )
+    client.result(
+        "threads-more",
+        {"threads": [{"id": "thread-2", "name": "Second"}], "next_cursor": None},
+    )
+
+    assert window.thread_pane.thread_count == 2
+    assert window.thread_pane.load_more_button.isHidden()
+    window.close()
 
 
 def test_v2_restart_handoff_reconnects_with_managed_bridge_ownership() -> None:
@@ -750,6 +778,7 @@ def test_v2_restart_handoff_reconnects_with_managed_bridge_ownership() -> None:
         ("health:0", "/healthz"),
         ("bridge-status:0", "/ui-api/status"),
         ("threads", "/ui-api/threads"),
+        ("active-threads", "/ui-api/threads"),
     ]
     client.result("health:0", {"status": "ok"})
     client.result("bridge-status:0", {"bridge": "ready", "app_server": "ready"})
@@ -2225,6 +2254,7 @@ def test_v2_thread_list_selection_filter_status_and_mode_switch_are_session_scop
         "health:0",
         "bridge-status:0",
         "threads",
+        "active-threads",
         "selection:1:detail",
         "selection:1:turns",
         "selection:1:items",
@@ -2276,6 +2306,7 @@ def test_v2_thread_list_selection_filter_status_and_mode_switch_are_session_scop
         "health:0",
         "bridge-status:0",
         "threads",
+        "active-threads",
         "selection:1:detail",
         "selection:1:turns",
         "selection:1:items",
@@ -2297,7 +2328,9 @@ def test_v2_selected_history_uses_shared_endpoints_modes_and_live_merge(v2_shell
     )
     window.thread_pane.list_widget.setCurrentItem(_thread_item(window, "thread-a"))
 
-    selected_requests = client.requests[3:]
+    selected_requests = [
+        request for request in client.requests if request[0].startswith("selection:")
+    ]
     assert selected_requests == [
         ("selection:1:detail", "/ui-api/threads/thread-a", None),
         (

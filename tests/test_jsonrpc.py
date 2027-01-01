@@ -9,7 +9,12 @@ import pytest
 
 from codex_bridge.bridge import Bridge
 from codex_bridge.final_answers import FinalAnswerStore
-from codex_bridge.jsonrpc import JsonRpcClosedError, JsonRpcProtocolError, JsonRpcTransport
+from codex_bridge.jsonrpc import (
+    JsonRpcClosedError,
+    JsonRpcMessageTooLarge,
+    JsonRpcProtocolError,
+    JsonRpcTransport,
+)
 from codex_bridge.paths import AllowedPathPolicy
 from codex_bridge.state import StateStore
 from tests.bridge_test_fakes import FakeAppServer
@@ -286,6 +291,45 @@ async def test_reader_protocol_failure_closes_transport_and_rejects_followups() 
         await transport.send_request("after-reader-failure", {})
     with pytest.raises(JsonRpcClosedError):
         await transport.send_notification("after-reader-failure", {})
+
+
+@pytest.mark.asyncio
+async def test_oversized_jsonrpc_line_fails_pending_request_and_keeps_transport_usable() -> None:
+    reader = asyncio.StreamReader(limit=64)
+    writer = FakeWriter()
+    transport = JsonRpcTransport(reader, writer)
+    reader_task = asyncio.create_task(transport.run())
+    oversized_request = asyncio.create_task(transport.send_request("oversized", {}))
+    await asyncio.sleep(0)
+    request_id = writer.writes[-1]["id"]
+
+    reader.feed_data(
+        b'{"jsonrpc":"2.0","id":'
+        + str(request_id).encode("ascii")
+        + b',"result":{"payload":"'
+        + b"x" * 100
+    )
+    await asyncio.sleep(0)
+    reader.feed_data(b"y" * 200)
+    await asyncio.sleep(0)
+    reader.feed_data(b'"}}\n')
+
+    with pytest.raises(JsonRpcMessageTooLarge, match="reader limit"):
+        await oversized_request
+    assert transport.closed is False
+    assert transport.reader_failed is False
+
+    next_request = asyncio.create_task(transport.send_request("after-oversized", {}))
+    await asyncio.sleep(0)
+    next_id = writer.writes[-1]["id"]
+    reader.feed_data(
+        json.dumps({"jsonrpc": "2.0", "id": next_id, "result": {"ok": True}}).encode() + b"\n"
+    )
+    assert await asyncio.wait_for(next_request, timeout=0.5) == {"ok": True}
+
+    await transport.close()
+    with pytest.raises(JsonRpcClosedError):
+        await reader_task
 
 
 @pytest.mark.asyncio

@@ -55,9 +55,7 @@ class CoordinatorHarness:
             stop_retry_timer=self._stop_retry,
             render_thread_list=self.rendered.append,
             render_external_running_threads=self.rendered_external.append,
-            update_thread_activity=lambda thread_id, status: self.status_updates.append(
-                (thread_id, status)
-            ),
+            update_thread_activity=self._record_thread_activity,
             notify_activity=self.notifications.append,
             observe_thread_status=observe_runtime_thread_status,
             read_project_names=lambda: self.project_names,
@@ -68,13 +66,145 @@ class CoordinatorHarness:
     def _stop_retry(self) -> None:
         self.retry_stops += 1
 
+    def _record_thread_activity(self, thread_id: str, status: str) -> None:
+        self.status_updates.append((thread_id, status))
+        self.session.update_thread_activity(thread_id, status)
+
 
 def test_thread_list_request_uses_existing_endpoint_and_limit() -> None:
     harness = CoordinatorHarness()
 
     harness.coordinator.request_threads()
 
-    assert harness.client.requests == [("threads", "/ui-api/threads", {"limit": 100})]
+    assert harness.client.requests == [
+        ("threads", "/ui-api/threads", {"limit": 100}),
+        (
+            "active-threads",
+            "/ui-api/threads",
+            {"limit": 100, "running_only": True},
+        ),
+    ]
+
+
+def test_managed_active_rows_merge_with_pages_and_normal_cursor_loads_more() -> None:
+    harness = CoordinatorHarness()
+    normal_rows = [{"id": f"thread-{index}", "name": f"Thread {index}"} for index in range(100)]
+    harness.session.select_thread("active-outside-page")
+
+    assert harness.coordinator.apply_thread_list(
+        {"threads": normal_rows, "next_cursor": "older-page-1"}
+    )
+    assert harness.coordinator.apply_active_thread_list(
+        {
+            "threads": [
+                {
+                    "id": "thread-0",
+                    "name": "Fresh active title",
+                    "runtime_status": {"type": "active", "active_flags": []},
+                },
+                {
+                    "id": "active-outside-page",
+                    "name": "Selected active thread",
+                    "runtime_status": {"type": "active", "active_flags": []},
+                },
+            ],
+            "external_threads": [],
+        }
+    )
+
+    projection = harness.rendered[-1]
+    ids = [row["id"] for row in projection.threads if isinstance(row.get("id"), str)]
+    assert len(ids) == len(set(ids)) == 101
+    assert projection.threads[0]["name"] == "Fresh active title"
+    assert projection.threads[-1]["id"] == "active-outside-page"
+    assert projection.has_more_threads is True
+    assert harness.coordinator.has_display_thread("active-outside-page")
+    assert harness.session.selected_thread_id == "active-outside-page"
+
+    assert harness.coordinator.load_more_threads()
+    assert harness.client.requests[-1] == (
+        "threads-more",
+        "/ui-api/threads",
+        {"limit": 100, "cursor": "older-page-1"},
+    )
+    assert harness.coordinator.apply_more_thread_list(
+        {
+            "threads": [
+                {"id": "thread-99", "name": "New page duplicate"},
+                {"id": "thread-100", "name": "Thread 100"},
+            ],
+            "next_cursor": None,
+        }
+    )
+
+    projection = harness.rendered[-1]
+    ids = [row["id"] for row in projection.threads if isinstance(row.get("id"), str)]
+    assert len(ids) == len(set(ids)) == 102
+    assert projection.threads[0]["name"] == "Fresh active title"
+    assert projection.threads[99]["name"] == "New page duplicate"
+    assert projection.threads[-2]["id"] == "thread-100"
+    assert projection.threads[-1]["id"] == "active-outside-page"
+    assert projection.has_more_threads is False
+    assert harness.session.selected_thread_id == "active-outside-page"
+
+    assert harness.coordinator.update_thread_status_from_activity(
+        {
+            "type": "turn_completed",
+            "thread_id": "active-outside-page",
+            "status": "completed",
+        }
+    )
+    projection = harness.rendered[-1]
+    assert harness.session.selected_thread_id == "active-outside-page"
+    assert harness.coordinator.has_display_thread("active-outside-page")
+    selected = next(row for row in projection.threads if row.get("id") == "active-outside-page")
+    assert "runtime_status" not in selected
+
+
+def test_terminal_activity_wins_over_an_older_active_list_response() -> None:
+    harness = CoordinatorHarness()
+    harness.session.select_thread("active-thread")
+    assert harness.coordinator.apply_thread_list({"threads": []})
+    assert harness.coordinator.apply_active_thread_list(
+        {
+            "threads": [
+                {
+                    "id": "active-thread",
+                    "name": "Active thread",
+                    "runtime_status": {"type": "active", "active_flags": []},
+                }
+            ],
+            "external_threads": [],
+        }
+    )
+
+    assert harness.coordinator.request_threads()
+    assert harness.coordinator.update_thread_status_from_activity(
+        {
+            "type": "turn_completed",
+            "thread_id": "active-thread",
+            "status": "completed",
+        }
+    )
+    assert harness.coordinator.apply_active_thread_list(
+        {
+            "threads": [
+                {
+                    "id": "active-thread",
+                    "name": "Stale active response",
+                    "runtime_status": {"type": "active", "active_flags": []},
+                }
+            ],
+            "external_threads": [],
+        }
+    )
+
+    projection = harness.rendered[-1]
+    selected = next(row for row in projection.threads if row.get("id") == "active-thread")
+    assert selected["name"] == "Active thread"
+    assert "runtime_status" not in selected
+    assert "active-thread" not in projection.session.active_thread_ids
+    assert harness.session.selected_thread_id == "active-thread"
 
 
 def test_thread_list_result_merges_observed_status_and_valid_external_candidates() -> None:

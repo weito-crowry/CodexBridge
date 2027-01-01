@@ -351,6 +351,7 @@ class MainWindow(QMainWindow):
             can_render_thread_list=lambda: self._page_stack.currentIndex() == 0,
             retry_count_changed=lambda count: setattr(self, "_global_stream_retries", count),
         )
+        self._thread_pane.load_more_requested.connect(self._thread_list_activity.load_more_threads)
         self._connect_runtime()
         self._build_tray(tray_factory)
         self._notification_controller = NotificationController(
@@ -645,6 +646,13 @@ class MainWindow(QMainWindow):
             if not self._thread_list_activity.apply_thread_list(payload):
                 self._render_thread_list_load_status()
             return
+        if key == "threads-more":
+            if not self._thread_list_activity.apply_more_thread_list(payload):
+                self._render_thread_list_load_status()
+            return
+        if key == "active-threads":
+            self._thread_list_activity.apply_active_thread_list(payload)
+            return
         if key.startswith("selection:"):
             if not self._selection_read_binding.is_current_response(key):
                 return
@@ -684,6 +692,12 @@ class MainWindow(QMainWindow):
             return
         if key == "threads":
             self._set_thread_list_error()
+            return
+        if key == "threads-more":
+            self._set_thread_list_error()
+            return
+        if key == "active-threads":
+            self._thread_list_activity.mark_active_thread_list_failed()
             return
         if key.startswith("selection:"):
             if not self._selection_read_binding.is_current_response(key):
@@ -1117,6 +1131,8 @@ class MainWindow(QMainWindow):
             threads,
             thread_statuses=projection.session.thread_turn_statuses,
             project_names=projection.project_names,
+            has_more=projection.has_more_threads,
+            loading_more=projection.loading_more_threads,
         )
         self._thread_pane.restore_selected_thread(projection.session.selected_thread_id)
         if (
