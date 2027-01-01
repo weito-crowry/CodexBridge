@@ -10,6 +10,11 @@ from typing import Any
 from dbos import DBOS
 
 from .contracts import canonical_json, parse_strict_json
+from .debug_inspection import (
+    DebugInspectionError,
+    DebugInspectionSnapshotConflict,
+    record_pre_inspection_snapshot,
+)
 from .debug_session_store import (
     BoundaryVisitResult,
     DebugSessionError,
@@ -46,21 +51,50 @@ class WorkflowDebugBoundary:
         recv: Callable[..., Any] | None = None,
         recv_poll_seconds: float = _RECV_POLL_SECONDS,
         recv_preflight_seconds: float = _RECV_PREFLIGHT_SECONDS,
+        checkpoint_invocation_domain: str | None = None,
     ) -> None:
         self.store = store
         self.binding = binding
+        self.run_directory = store._run_directory
         self.target_workflow_id = target_workflow_id
         self.recv = DBOS.recv if recv is None else recv
         self.recv_poll_seconds = recv_poll_seconds
         self.recv_preflight_seconds = recv_preflight_seconds
+        self.checkpoint_invocation_domain = checkpoint_invocation_domain
 
     def before_node(self, payload: Mapping[str, Any]) -> None:
         invocation = _node_invocation_identity(self.binding, payload)
-        session = self.store.read_session()
+        plan = self.store.prepare_boundary_visit(invocation)
+        if plan.capture_snapshot:
+            try:
+                record_pre_inspection_snapshot(
+                    self.run_directory,
+                    self.binding,
+                    target_workflow_id=self.target_workflow_id,
+                    visit_key=plan.visit_key,
+                    identity_sha256=plan.identity_sha256,
+                    session_revision=plan.recorded_revision,
+                    invocation=invocation,
+                    payload=dict(payload),
+                    checkpoint_invocation_domain=self.checkpoint_invocation_domain,
+                )
+            except DebugInspectionSnapshotConflict:
+                raise DebugRuntimeError() from None
+            except DebugInspectionError:
+                # Inspection availability must not change the Workflow boundary.
+                pass
         visit = self.store.record_boundary_visit(
             invocation,
-            expected_revision=session.revision,
+            expected_revision=plan.expected_revision,
         )
+        if visit.visit_key != plan.visit_key or (
+            not plan.replay
+            and (
+                visit.should_pause != plan.should_pause
+                or visit.session_revision != plan.recorded_revision
+            )
+        ):
+            raise DebugRuntimeError()
         topic = _visit_topic(visit.visit_key)
 
         # Every debug PRE has one deterministic preflight recv step. Paused
@@ -116,6 +150,7 @@ def open_debug_boundary_if_enabled(
     *,
     target_workflow_id: str,
     current_workflow_id: str | None,
+    checkpoint_invocation_domain: str | None = None,
 ) -> WorkflowDebugBoundary | None:
     """Open only a pre-created opt-in store; leave ordinary runs untouched."""
     database = run_directory / _DATABASE_NAME
@@ -141,7 +176,12 @@ def open_debug_boundary_if_enabled(
             raise DebugRuntimeError()
     except DebugSessionError:
         raise DebugRuntimeError() from None
-    return WorkflowDebugBoundary(store, binding, target_workflow_id=target_workflow_id)
+    return WorkflowDebugBoundary(
+        store,
+        binding,
+        target_workflow_id=target_workflow_id,
+        checkpoint_invocation_domain=checkpoint_invocation_domain,
+    )
 
 
 def _send_debug_permission_command(

@@ -1142,6 +1142,7 @@ def _execute_d6_native_root_body(
             _d6_execution_checkpoint_binding(manifest),
             target_workflow_id=manifest.workflow_id,
             current_workflow_id=DBOS.workflow_id,
+            checkpoint_invocation_domain="codexbridge.d6-ped-invocation.v1",
         )
         handlers = _make_runtime_handlers(
             root_directory=str(root),
@@ -1340,6 +1341,7 @@ def execute_d6_native_child_workflow(
             child_run_binding,
             target_workflow_id=binding.child_workflow_id,
             current_workflow_id=workflow_id,
+            checkpoint_invocation_domain="codexbridge.d6-ped-invocation.v1",
         )
         scope_plan = prepared.variable_runtime.runtime_adapter._scope_plan
         agent_scope = open_d6_agent_scope_v1(
