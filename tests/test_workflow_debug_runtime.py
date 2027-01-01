@@ -739,7 +739,7 @@ def test_dbos_restart_step_continue_and_duplicate_send_keep_one_effect(tmp_path:
 
 
 @pytest.mark.parametrize("waiting_state", ["PAUSED", "PERMIT_RECORDED"])
-def test_worker_timeout_is_removed_for_matching_root_debug_wait(
+def test_worker_timeout_allows_matching_root_debug_wait_to_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waiting_state: str
 ) -> None:
     from codex_bridge.workflows import worker as worker_module
@@ -788,6 +788,121 @@ def test_worker_timeout_is_removed_for_matching_root_debug_wait(
     assert status_reads == 2
 
 
+def test_worker_timeout_resumes_after_debug_pause_before_hanging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from codex_bridge.workflows import worker as worker_module
+
+    clock = [0.0]
+    sleep_steps = iter((1.0, 20.0, 1.0))
+    status_reads = 0
+
+    def active_debug_wait(*_args: object, **_kwargs: object) -> bool:
+        return 1.0 <= clock[0] < 21.0
+
+    def sleep(_duration: float) -> None:
+        clock[0] += next(sleep_steps)
+
+    def read_status(_database: Path, _workflow_id: str) -> str:
+        nonlocal status_reads
+        status_reads += 1
+        return "PENDING"
+
+    monkeypatch.setattr(worker_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(worker_module.time, "sleep", sleep)
+    monkeypatch.setattr(worker_module, "_has_active_debug_wait", active_debug_wait)
+    monkeypatch.setattr(worker_module, "_read_workflow_status", read_status)
+
+    with pytest.raises(TimeoutError):
+        worker_module._wait_for_strict_result(
+            tmp_path / "dbos.sqlite",
+            _ROOT_ID,
+            1.0,
+            None,
+            debug_run_directory=tmp_path,
+            debug_run_binding=_binding(),
+        )
+
+    assert clock[0] == 22.0
+    assert status_reads == 3
+
+
+def test_worker_timeout_allows_success_after_debug_pause_overrun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from codex_bridge.workflows import worker as worker_module
+
+    clock = [0.0]
+    sleep_steps = iter((1.0, 20.0))
+    status_reads = 0
+
+    def active_debug_wait(*_args: object, **_kwargs: object) -> bool:
+        return 1.0 <= clock[0] < 21.0
+
+    def sleep(_duration: float) -> None:
+        clock[0] += next(sleep_steps)
+
+    def read_status(_database: Path, _workflow_id: str) -> str:
+        nonlocal status_reads
+        status_reads += 1
+        return "SUCCESS" if status_reads == 3 else "PENDING"
+
+    class _Handle:
+        @staticmethod
+        def get_result() -> dict[str, str]:
+            return {"status": "done"}
+
+    monkeypatch.setattr(worker_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(worker_module.time, "sleep", sleep)
+    monkeypatch.setattr(worker_module, "_has_active_debug_wait", active_debug_wait)
+    monkeypatch.setattr(worker_module, "_read_workflow_status", read_status)
+    monkeypatch.setattr(worker_module.DBOS, "retrieve_workflow", lambda _id: _Handle())
+
+    assert worker_module._wait_for_strict_result(
+        tmp_path / "dbos.sqlite",
+        _ROOT_ID,
+        1.0,
+        None,
+        debug_run_directory=tmp_path,
+        debug_run_binding=_binding(),
+    ) == ({"status": "done"}, None)
+    assert clock[0] == 21.0
+    assert status_reads == 3
+
+
+def test_worker_shutdown_still_interrupts_a_suspended_debug_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from codex_bridge.workflows import worker as worker_module
+
+    clock = [0.0]
+    sleep_steps = iter((1.0, 20.0))
+    shutdown_file = tmp_path / "shutdown"
+
+    def active_debug_wait(*_args: object, **_kwargs: object) -> bool:
+        return 1.0 <= clock[0] <= 21.0
+
+    def sleep(_duration: float) -> None:
+        clock[0] += next(sleep_steps)
+        if clock[0] == 21.0:
+            shutdown_file.write_text("shutdown", encoding="utf-8")
+
+    monkeypatch.setattr(worker_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(worker_module.time, "sleep", sleep)
+    monkeypatch.setattr(worker_module, "_has_active_debug_wait", active_debug_wait)
+    monkeypatch.setattr(worker_module, "_read_workflow_status", lambda *_args: "PENDING")
+
+    with pytest.raises(worker_module.WorkerShutdownRequested):
+        worker_module._wait_for_strict_result(
+            tmp_path / "dbos.sqlite",
+            _ROOT_ID,
+            1.0,
+            shutdown_file,
+            debug_run_directory=tmp_path,
+            debug_run_binding=_binding(),
+        )
+
+
 @pytest.mark.parametrize(
     "invalid_state", ["missing", "active", "closed", "wrong_binding", "corrupt"]
 )
@@ -817,16 +932,20 @@ def test_worker_timeout_keeps_deadline_without_matching_root_wait(
         elif invalid_state == "corrupt":
             (run_directory / "debug_session.sqlite").write_bytes(b"not a sqlite database")
 
+    clock = [0.0]
+    monkeypatch.setattr(worker_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(worker_module.time, "sleep", lambda _seconds: clock.__setitem__(0, 1.0))
     monkeypatch.setattr(worker_module, "_read_workflow_status", lambda *_args: "PENDING")
     with pytest.raises(TimeoutError):
         worker_module._wait_for_strict_result(
             tmp_path / "dbos.sqlite",
             _ROOT_ID,
-            0,
+            1.0,
             None,
             debug_run_directory=run_directory,
             debug_run_binding=binding,
         )
+    assert clock[0] == 1.0
 
 
 def test_worker_timeout_requires_d6_ledger_binding_for_child_debug_store(

@@ -1755,9 +1755,21 @@ def _wait_for_strict_result(
     d6_child_ledger: Any | None = None,
 ) -> tuple[Any | None, str | None]:
     deadline = None if timeout is None else time.monotonic() + timeout
+    debug_pause_waiting = False
 
     while True:
-        if deadline is not None and time.monotonic() >= deadline:
+        if debug_pause_waiting:
+            if not _has_active_debug_wait(
+                database_path,
+                workflow_id,
+                debug_run_directory,
+                debug_run_binding,
+                watch_child_debug_sessions=watch_child_debug_sessions,
+                d6_child_ledger=d6_child_ledger,
+            ):
+                deadline = None if timeout is None else time.monotonic() + timeout
+                debug_pause_waiting = False
+        elif deadline is not None and time.monotonic() >= deadline:
             if _has_active_debug_wait(
                 database_path,
                 workflow_id,
@@ -1766,7 +1778,7 @@ def _wait_for_strict_result(
                 watch_child_debug_sessions=watch_child_debug_sessions,
                 d6_child_ledger=d6_child_ledger,
             ):
-                deadline = None
+                debug_pause_waiting = True
             else:
                 break
         if shutdown_file is not None and shutdown_file.is_file():

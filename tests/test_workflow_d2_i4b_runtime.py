@@ -687,15 +687,22 @@ def test_authorized_agent_outer_wait_can_exceed_120_seconds_without_sleep(
     from codex_bridge.workflows import worker
 
     clock = [0.0]
+    status_reads = 0
 
     class CompletedHandle:
         def get_result(self) -> dict[str, str]:
             return {"status": "succeeded"}
 
     def read_completed_status(*_args: Any) -> str:
-        clock[0] = 121.0
+        nonlocal status_reads
+        status_reads += 1
+        if status_reads == 1:
+            clock[0] = 121.0
+            return "PENDING"
         return "SUCCESS"
 
+    monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(worker.time, "sleep", lambda _duration: None)
     monkeypatch.setattr(worker, "_read_workflow_status", read_completed_status)
     monkeypatch.setattr(worker.DBOS, "retrieve_workflow", lambda _workflow_id: CompletedHandle())
     result, reason = worker._wait_for_strict_result(
@@ -708,6 +715,7 @@ def test_authorized_agent_outer_wait_can_exceed_120_seconds_without_sleep(
     assert clock[0] > 120
     assert result == {"status": "succeeded"}
     assert reason is None
+    assert status_reads == 2
 
 
 def test_legacy_outer_wait_timeout_keeps_its_existing_deadline(
