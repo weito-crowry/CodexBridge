@@ -7,6 +7,17 @@ from .history_timeline import ACTIVE_TURN_STATES
 
 
 def observe_runtime_thread_status(thread: Mapping[str, object]) -> tuple[bool, str | None]:
+    current_execution = thread.get("current_execution")
+    current_state = (
+        current_execution.get("state") if isinstance(current_execution, Mapping) else None
+    )
+    if (
+        isinstance(current_execution, Mapping)
+        and current_execution.get("evidence") == "live"
+        and isinstance(current_state, str)
+        and current_state in ACTIVE_TURN_STATES
+    ):
+        return True, current_state
     status = thread.get("runtime_status")
     if not isinstance(status, Mapping):
         return False, None

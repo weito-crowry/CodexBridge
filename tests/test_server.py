@@ -1150,6 +1150,98 @@ async def test_codex_threads_forwards_running_only_to_local_bridge(tmp_path) -> 
     }
 
 
+@pytest.mark.asyncio
+async def test_codex_threads_mcp_history_cursor_round_trips_without_changing_list_cursors(
+    tmp_path, monkeypatch
+) -> None:
+    runtime = FakeRuntime()
+    turn_cursor = json.dumps({"opaque": "turn-page-two"}, separators=(",", ":"))
+    backwards_cursor = json.dumps({"opaque": "turn-page-one"}, separators=(",", ":"))
+    item_cursor = json.dumps({"opaque": "item-page-two"}, separators=(",", ":"))
+    history_calls: list[str | None] = []
+    list_calls: list[str | None] = []
+
+    async def paginated_threads(
+        thread_id: str | None = None,
+        *,
+        include_history: bool = False,
+        limit: int = 20,
+        cursor: str | None = None,
+        running_only: bool = False,
+    ) -> dict[str, Any]:
+        del limit, running_only
+        if not include_history:
+            list_calls.append(cursor)
+            return {"threads": [], "next_cursor": "normal-list-next", "backwards_cursor": None}
+        history_calls.append(cursor)
+        return {
+            "thread": {
+                "id": thread_id,
+                "history_mode": "paginated",
+                "turns": [
+                    {
+                        "id": "turn-page-two" if cursor else "turn-page-one",
+                        "items_next_cursor": item_cursor,
+                    }
+                ],
+            },
+            "next_cursor": None if cursor else turn_cursor,
+            "backwards_cursor": None if cursor else backwards_cursor,
+            "truncated": cursor is None,
+        }
+
+    monkeypatch.setattr(runtime.bridge, "threads", paginated_threads)
+    app = create_app(config(tmp_path), runtime_factory=lambda _: runtime)
+    lowlevel = app.state.mcp_lowlevel_server
+    initialization = lowlevel.create_initialization_options()
+
+    async with app.router.lifespan_context(app):
+        client_to_server_send, client_to_server_receive = anyio.create_memory_object_stream(0)
+        server_to_client_send, server_to_client_receive = anyio.create_memory_object_stream(0)
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(
+                lowlevel.run,
+                client_to_server_receive,
+                server_to_client_send,
+                initialization,
+            )
+            async with ClientSession(server_to_client_receive, client_to_server_send) as client:
+                await client.initialize()
+                first = await client.call_tool(
+                    "codex_threads",
+                    {"thread_id": "paginated-thread", "include_history": True, "limit": 1},
+                )
+                assert first.is_error is False
+                first_data = first.structured_content
+                next_cursor = first_data["next_cursor"]
+                assert isinstance(next_cursor, str)
+                assert next_cursor.startswith(server_module._MCP_HISTORY_CURSOR_PREFIX)
+                assert first_data["backwards_cursor"] == backwards_cursor
+                assert first_data["thread"]["turns"][0]["items_next_cursor"] == item_cursor
+
+                second = await client.call_tool(
+                    "codex_threads",
+                    {
+                        "thread_id": "paginated-thread",
+                        "include_history": True,
+                        "limit": 1,
+                        "cursor": next_cursor,
+                    },
+                )
+                assert second.is_error is False
+                assert second.structured_content["thread"]["turns"][0]["id"] == "turn-page-two"
+
+                normal = await client.call_tool(
+                    "codex_threads", {"limit": 1, "cursor": "normal-list-cursor"}
+                )
+                assert normal.is_error is False
+                assert normal.structured_content["next_cursor"] == "normal-list-next"
+            task_group.cancel_scope.cancel()
+
+    assert history_calls == [None, turn_cursor]
+    assert list_calls == ["normal-list-cursor"]
+
+
 def test_setup_tools_bind_the_app_resource_and_app_only_visibility(tmp_path) -> None:
     app = create_app(config(tmp_path), runtime_factory=lambda _: FakeRuntime())
     tools = {tool.name: tool for tool in app.state.mcp_server._tool_manager.list_tools()}
