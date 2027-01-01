@@ -305,7 +305,16 @@ async def test_ui_api_get_endpoints_delegate_to_read_only_bridge(tmp_path) -> No
 
 
 @pytest.mark.asyncio
-async def test_ui_api_threads_accepts_running_only_for_console_active_rows(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("turn_id", "expected_current_execution"),
+    [
+        (None, {"state": "in_progress", "evidence": "live"}),
+        ("turn-ui-1", {"state": "in_progress", "evidence": "live", "turn_id": "turn-ui-1"}),
+    ],
+)
+async def test_ui_api_threads_accepts_running_only_for_console_active_rows(
+    tmp_path, turn_id, expected_current_execution
+) -> None:
     class LiveExecutionBridge(FakeBridge):
         async def threads(
             self,
@@ -327,6 +336,7 @@ async def test_ui_api_threads_accepts_running_only_for_console_active_rows(tmp_p
                 result["threads"][0]["current_execution"] = {
                     "state": "in_progress",
                     "evidence": "live",
+                    "turn_id": turn_id,
                     "source": "bridge",
                     "reason": "managed_turn",
                 }
@@ -341,7 +351,7 @@ async def test_ui_api_threads_accepts_running_only_for_console_active_rows(tmp_p
 
     thread = (await _json_response(response))["threads"][0]
     assert thread["id"] == "thread-1"
-    assert thread["current_execution"] == {"state": "in_progress", "evidence": "live"}
+    assert thread["current_execution"] == expected_current_execution
     assert bridge.calls == [
         (
             "threads",

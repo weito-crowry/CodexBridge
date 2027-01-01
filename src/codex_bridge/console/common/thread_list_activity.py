@@ -90,7 +90,7 @@ class ThreadListActivityCoordinator:
         self._thread_request_pending = False
         self._thread_more_pending = False
         self._active_request_pending = False
-        self._terminal_since_active_request: set[str] = set()
+        self._terminal_since_active_request: dict[str, set[str]] = {}
         self._thread_list_failed = False
 
     @property
@@ -250,8 +250,7 @@ class ThreadListActivityCoordinator:
         next_active = {
             row["id"]: dict(row)
             for row in rows
-            if isinstance(row.get("id"), str)
-            and row["id"] not in self._terminal_since_active_request
+            if isinstance(row.get("id"), str) and not self._active_row_suppressed(row)
         }
         if (
             isinstance(selected_thread_id, str)
@@ -399,13 +398,27 @@ class ThreadListActivityCoordinator:
         if observation is None:
             return False
         thread_id, status = observation
-        self._update_thread_activity(thread_id, status)
+        turn_id = self._activity_turn_id(payload)
+        is_terminal = status in {"completed", "failed", "interrupted", "error"}
         if self._active_request_pending:
-            if status in {"completed", "failed", "interrupted"}:
-                self._terminal_since_active_request.add(thread_id)
-            else:
-                self._terminal_since_active_request.discard(thread_id)
-        if status in {"completed", "failed", "interrupted"}:
+            if is_terminal:
+                terminal_turn_ids = self._terminal_since_active_request.setdefault(thread_id, set())
+                if turn_id is not None:
+                    terminal_turn_ids.add(turn_id)
+            elif turn_id is None:
+                # Keep the pre-identity behavior for activity that cannot identify a turn.
+                self._terminal_since_active_request.pop(thread_id, None)
+
+        active = self._active_threads.get(thread_id)
+        if active is None:
+            active = next(
+                (row for row in reversed(self._threads) if row.get("id") == thread_id), None
+            )
+        if is_terminal and active is not None and self._terminal_turn_differs(active, turn_id):
+            return True
+
+        self._update_thread_activity(thread_id, status)
+        if is_terminal:
             active = self._active_threads.pop(thread_id, None)
             if (
                 active is not None
@@ -420,6 +433,50 @@ class ThreadListActivityCoordinator:
             if active is not None:
                 self.render_current_thread_list()
         return True
+
+    @staticmethod
+    def _activity_turn_id(payload: object) -> str | None:
+        turn_id = payload.get("turn_id") if isinstance(payload, Mapping) else None
+        return turn_id if isinstance(turn_id, str) and turn_id else None
+
+    @staticmethod
+    def _row_turn_id(row: Mapping[str, object]) -> str | None:
+        current_execution = row.get("current_execution")
+        turn_id = (
+            current_execution.get("turn_id") if isinstance(current_execution, Mapping) else None
+        )
+        return turn_id if isinstance(turn_id, str) and turn_id else None
+
+    @classmethod
+    def _terminal_turn_differs(
+        cls, row: Mapping[str, object], terminal_turn_id: str | None
+    ) -> bool:
+        row_turn_id = cls._row_turn_id(row)
+        return (
+            terminal_turn_id is not None
+            and row_turn_id is not None
+            and terminal_turn_id != row_turn_id
+        )
+
+    def _active_row_suppressed(self, row: Mapping[str, object]) -> bool:
+        thread_id = row.get("id")
+        terminal_turn_ids = (
+            self._terminal_since_active_request.get(thread_id)
+            if isinstance(thread_id, str)
+            else None
+        )
+        if terminal_turn_ids is None:
+            return False
+        turn_id = self._row_turn_id(row)
+        if turn_id is None:
+            return True
+        current_execution = row.get("current_execution")
+        if (
+            not isinstance(current_execution, Mapping)
+            or current_execution.get("evidence") != "live"
+        ):
+            return True
+        return turn_id in terminal_turn_ids
 
     def start_global_stream(self) -> bool:
         if self._is_closing():

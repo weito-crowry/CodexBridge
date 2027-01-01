@@ -36,6 +36,7 @@ async def test_list_projects_live_and_cached_outcomes_without_history_reads(tmp_
     rows = {row["id"]: row for row in result["threads"]}
     assert rows["managed"]["current_execution"]["state"] == "in_progress"
     assert rows["managed"]["current_execution"]["evidence"] == "live"
+    assert rows["managed"]["current_execution"]["turn_id"] == "live"
     assert rows["saved"]["last_turn"]["status"] == "completed"
     assert rows["external"]["current_execution"]["state"] == "unknown"
     assert rows["external"]["last_turn"]["status"] == "unknown"
