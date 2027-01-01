@@ -33,6 +33,8 @@ def render_thread_list_projection(window: MainWindow, projection: ThreadListProj
         threads,
         thread_statuses=projection.session.thread_turn_statuses,
         project_names=projection.project_names,
+        has_more=projection.has_more_threads,
+        loading_more=projection.loading_more_threads,
     )
     window.thread_pane.restore_selected_thread(projection.session.selected_thread_id)
     if not threads and window.thread_pane.thread_count == 0:

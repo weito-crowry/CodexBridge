@@ -51,6 +51,7 @@ def test_thread_list_import_paths_preserve_class_widget_and_signals() -> None:
     direct_pane = DirectThreadListPane()
     signal_names = (
         "refresh_requested",
+        "load_more_requested",
         "bulk_thread_naming_requested",
         "thread_selected",
         "thread_rename_requested",
@@ -65,6 +66,24 @@ def test_thread_list_import_paths_preserve_class_widget_and_signals() -> None:
     assert direct_pane.list_widget.objectName() == "threadList"
     assert all(hasattr(compatibility_pane, name) for name in signal_names)
     assert all(hasattr(direct_pane, name) for name in signal_names)
+
+
+def test_thread_list_load_more_button_tracks_cursor_state_and_emits_request() -> None:
+    application = QApplication.instance() or QApplication([])
+    assert application is not None
+    pane = ThreadListPane()
+    requested: list[bool] = []
+    pane.load_more_requested.connect(lambda: requested.append(True))
+
+    pane.set_threads([], has_more=True)
+    assert not pane.load_more_button.isHidden()
+    assert pane.load_more_button.isEnabled()
+    pane.load_more_button.click()
+    assert requested == [True]
+
+    pane.set_threads([], has_more=True, loading_more=True)
+    assert not pane.load_more_button.isHidden()
+    assert not pane.load_more_button.isEnabled()
 
 
 def test_thread_list_uses_names_only_and_preserves_thread_identity() -> None:

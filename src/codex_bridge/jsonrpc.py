@@ -32,6 +32,10 @@ class JsonRpcProtocolError(JsonRpcError):
     """Raised when the App Server emits malformed JSON-RPC."""
 
 
+class JsonRpcMessageTooLarge(JsonRpcProtocolError):
+    """Raised when one App Server JSON-RPC line exceeds the stream reader limit."""
+
+
 class JsonRpcRemoteError(JsonRpcError):
     """Raised for an error response from the App Server."""
 
@@ -131,10 +135,37 @@ class JsonRpcTransport:
         if inspect.isawaitable(result):
             await result
 
+    async def _read_line(self) -> bytes:
+        try:
+            return await self._reader.readline()
+        except ValueError as exc:
+            message = str(exc)
+            if "Separator is found, but chunk is longer than limit" in message:
+                raise JsonRpcMessageTooLarge("JSON-RPC message exceeded the reader limit") from exc
+            if "Separator is not found, and chunk exceed the limit" not in message:
+                raise
+            while True:
+                try:
+                    await self._reader.readuntil(b"\n")
+                    break
+                except asyncio.LimitOverrunError as overrun:
+                    await self._reader.readexactly(overrun.consumed)
+                except asyncio.IncompleteReadError as incomplete:
+                    if not incomplete.partial:
+                        raise JsonRpcClosedError("JSON-RPC transport closed") from exc
+                    raise JsonRpcMessageTooLarge(
+                        "JSON-RPC message exceeded the reader limit"
+                    ) from exc
+            raise JsonRpcMessageTooLarge("JSON-RPC message exceeded the reader limit") from exc
+
     async def run(self) -> None:
         try:
             while True:
-                line = await self._reader.readline()
+                try:
+                    line = await self._read_line()
+                except JsonRpcMessageTooLarge as exc:
+                    self._set_pending_exception(exc)
+                    continue
                 if not line:
                     raise JsonRpcClosedError("JSON-RPC transport closed")
                 try:

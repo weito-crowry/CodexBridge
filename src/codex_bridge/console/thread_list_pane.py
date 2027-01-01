@@ -67,6 +67,7 @@ def _thread_status_label(status: str) -> str:
 
 class ThreadListPane(QWidget):
     refresh_requested = Signal()
+    load_more_requested = Signal()
     bulk_thread_naming_requested = Signal()
     thread_selected = Signal(str)
     thread_rename_requested = Signal(str)
@@ -121,8 +122,12 @@ class ThreadListPane(QWidget):
         if presentation_mode == "v2":
             title.setObjectName("v2ThreadListTitle")
         self.refresh_button = QPushButton(tr("Refresh"))
+        self.load_more_button = QPushButton(tr("Load more"), self)
+        self.load_more_button.hide()
+        self.load_more_button.clicked.connect(self.load_more_requested.emit)
         if presentation_mode == "v2":
             self.refresh_button.setObjectName("v2ThreadListRefresh")
+            self.load_more_button.setObjectName("v2ThreadListLoadMore")
         self.filter_edit = QLineEdit()
         if presentation_mode == "v2":
             self.filter_edit.setObjectName("v2ThreadListFilter")
@@ -163,6 +168,7 @@ class ThreadListPane(QWidget):
         layout.addLayout(header)
         layout.addWidget(self.filter_edit)
         layout.addWidget(self.list_widget, 1)
+        layout.addWidget(self.load_more_button)
 
     def set_threads(
         self,
@@ -171,8 +177,12 @@ class ThreadListPane(QWidget):
         active_thread_ids: Collection[str] | None = None,
         thread_statuses: Mapping[str, str] | None = None,
         project_names: Mapping[str, str] | None = None,
+        has_more: bool = False,
+        loading_more: bool = False,
     ) -> None:
         self._server_threads = [dict(thread) for thread in threads]
+        self.load_more_button.setVisible(has_more)
+        self.load_more_button.setEnabled(has_more and not loading_more)
         self._rebuild_threads()
         self._project_names = dict(project_names or {})
         if self._selected_thread_id is not None and not any(

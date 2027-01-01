@@ -60,6 +60,7 @@ class UiBridge(Protocol):
         include_history: bool = False,
         limit: int = 20,
         cursor: str | None = None,
+        running_only: bool = False,
     ) -> dict[str, Any]: ...
 
     async def read_thread_turns(
@@ -145,6 +146,15 @@ def _cursor(request: Request) -> str | None:
         except HistoryValidationError as exc:
             raise ValueError("invalid cursor") from exc
     return value
+
+
+def _parse_running_only(request: Request) -> bool:
+    value = request.query_params.get("running_only")
+    if value is None or value == "false":
+        return False
+    if value == "true":
+        return True
+    raise ValueError("invalid running_only")
 
 
 def _app_server_ready(bridge: UiBridge) -> bool:
@@ -354,7 +364,15 @@ def create_ui_app(
     async def threads(request: Request) -> Response:
         try:
             limit = _parse_limit(request, 20)
-            result = await bridge.threads(limit=limit, cursor=_cursor(request))
+            running_only = _parse_running_only(request)
+            if running_only:
+                result = await bridge.threads(
+                    limit=limit,
+                    cursor=_cursor(request),
+                    running_only=True,
+                )
+            else:
+                result = await bridge.threads(limit=limit, cursor=_cursor(request))
             return JSONResponse(_safe_thread_list(result))
         except Exception as exc:
             return _error_response(exc)

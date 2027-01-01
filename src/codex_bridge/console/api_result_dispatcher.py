@@ -194,6 +194,14 @@ class ApiResultDispatcher:
                     window.thread_pane.set_empty_state(tr("No threads found."))
                 window._sync_empty_state()
             return
+        if key == "threads-more":
+            if self._thread_list_activity is not None:
+                self._thread_list_activity.apply_more_thread_list(payload)
+            return
+        if key == "active-threads":
+            if self._thread_list_activity is not None:
+                self._thread_list_activity.apply_active_thread_list(payload)
+            return
 
         window._selection_result_controller.apply_success(key, payload)
 
@@ -276,6 +284,18 @@ class ApiResultDispatcher:
             return
         if key == "usage":
             window._usage_requests.apply_error(message)
+            return
+        if key == "threads":
+            if self._thread_list_activity is not None:
+                self._thread_list_activity.mark_thread_list_failed()
+            return
+        if key == "threads-more":
+            if self._thread_list_activity is not None:
+                self._thread_list_activity.mark_thread_list_failed()
+            return
+        if key == "active-threads":
+            if self._thread_list_activity is not None:
+                self._thread_list_activity.mark_active_thread_list_failed()
             return
         window._selection_result_controller.apply_error(key, message)
 

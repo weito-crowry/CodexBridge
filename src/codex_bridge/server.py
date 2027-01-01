@@ -1134,7 +1134,9 @@ def create_app(
 
         For the local target, running_only ignores limit as a page size, returns up to 100 rows
         per category (300 total), and reports possible overflow without a next cursor. Remote
-        targets retain their upstream pagination behavior.
+        targets retain their upstream pagination behavior. Paginated thread history uses bounded
+        turn and item pages; next_cursor is for turns, while each turn may include
+        items_next_cursor and items_truncated.
         """
         return await _run_tool(
             lambda: execution_router.codex_threads(

@@ -206,6 +206,43 @@ async def test_running_only_drops_thread_that_stops_during_metadata_read(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_running_only_isolates_metadata_failures_and_uses_live_managed_fallback(
+    tmp_path,
+) -> None:
+    bridge, app, store = make_bridge(tmp_path)
+    store.mark_loaded("fallback", str(tmp_path))
+    store.ensure_turn("fallback", "live")
+    store.ensure_turn("unavailable", "live")
+    store.mark_loaded("listed", str(tmp_path))
+    store.ensure_turn("listed", "live")
+    app.thread_cwds["listed"] = str(tmp_path)
+
+    original_request = app.request
+    attempted_thread_ids: list[str] = []
+
+    async def fail_selected(method: str, params: dict[str, object]) -> dict[str, object]:
+        if method == "thread/read" and isinstance(params.get("threadId"), str):
+            attempted_thread_ids.append(params["threadId"])
+        if method == "thread/read" and params.get("threadId") in {"fallback", "unavailable"}:
+            raise RuntimeError("metadata response exceeded the reader limit")
+        return await original_request(method, params)
+
+    app.request = fail_selected  # type: ignore[method-assign]
+
+    result = await bridge.threads(running_only=True)
+
+    rows = {row["id"]: row for row in result["threads"]}
+    assert set(rows) == {"fallback", "listed"}
+    assert rows["fallback"]["cwd"] == str(tmp_path.resolve())
+    assert rows["fallback"]["status"] == {"type": "active", "activeFlags": []}
+    assert rows["fallback"]["current_execution"]["evidence"] == "live"
+    assert rows["listed"]["current_execution"]["state"] == "in_progress"
+    assert attempted_thread_ids == ["fallback", "unavailable", "listed"]
+    assert app.methods == ["thread/read"]
+    assert result["next_cursor"] is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("thread_id", "include_history", "cursor"),
     [

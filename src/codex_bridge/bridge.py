@@ -90,6 +90,7 @@ _FINAL_ANSWER_HISTORY_REQUEST_TIMEOUT_SECONDS = 5.0
 _LOCAL_THREAD_CATALOG_PATH = Path.home() / ".codex" / "sqlite" / "codex-dev.db"
 _LOCAL_THREAD_TITLE_MAX_CHARS = 200
 _MAX_EPOCH_MILLISECONDS = 253_402_300_799_999
+_THREAD_DETAIL_ITEM_LIMIT = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -1005,6 +1006,10 @@ class Bridge:
             self._remember_thread_metadata(thread)
             response = metadata
             if include_history:
+                if thread.get("historyMode") == "paginated":
+                    return await self._paginated_thread_detail(
+                        thread_id, thread, limit=limit, cursor=cursor
+                    )
                 response = await self._app_server.request(
                     "thread/read", {"threadId": thread_id, "includeTurns": True}
                 )
@@ -1081,10 +1086,25 @@ class Bridge:
                 metadata = await self._app_server.request(
                     "thread/read", {"threadId": thread_id, "includeTurns": False}
                 )
-                thread = self._thread_from_response(metadata)
-                self._validate_thread_metadata(thread, thread_id)
-            except (BridgeError, ValueError):
-                continue
+            except Exception as exc:
+                log_event(
+                    "thread.running_metadata_unavailable",
+                    thread_id=thread_id,
+                    error_type=exc.__class__.__name__,
+                )
+                thread = self._running_thread_fallback(thread_id, observed)
+                if thread is None:
+                    continue
+                try:
+                    self._validate_thread_metadata(thread, thread_id)
+                except (BridgeError, ValueError):
+                    continue
+            else:
+                try:
+                    thread = self._thread_from_response(metadata)
+                    self._validate_thread_metadata(thread, thread_id)
+                except (BridgeError, ValueError):
+                    continue
             self._remember_thread_metadata(thread)
             public_row = _sanitize(thread)
             if not isinstance(public_row, dict):
@@ -1123,6 +1143,37 @@ class Bridge:
             if isinstance(row, dict) and row.get("id") in returned_ids
         ]
         return result
+
+    def _running_thread_fallback(
+        self, thread_id: str, observed: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        if not _is_running_observation(self.observations.current(thread_id, dict(observed))):
+            return None
+        turn_id = self._state.active_turn_for_thread(thread_id)
+        if turn_id is not None:
+            cwd = self._state.loaded_thread_cwd(thread_id)
+            turn = self._state.snapshot_if_known(thread_id, turn_id)
+            turn_state = turn.get("state") if isinstance(turn, Mapping) else None
+            if cwd is None or turn_state not in {"in_progress", "needs_approval", "needs_input"}:
+                return None
+            active_flags = {
+                "needs_approval": ["waitingOnApproval"],
+                "needs_input": ["waitingOnUserInput"],
+            }.get(turn_state, [])
+            return {
+                "id": thread_id,
+                "cwd": cwd,
+                "status": {"type": "active", "activeFlags": active_flags},
+            }
+        external_threads = observed.get("threads")
+        external = (
+            external_threads.get(thread_id) if isinstance(external_threads, Mapping) else None
+        )
+        if isinstance(external, Mapping):
+            fallback = dict(external)
+            fallback["id"] = thread_id
+            return fallback
+        return None
 
     async def _event_thread_turn_exists(self, thread_id: str, turn_id: str) -> bool:
         metadata = await self._app_server.request(
@@ -1217,6 +1268,95 @@ class Bridge:
         if self._validate_thread_metadata(thread, thread_id) != validated_cwd:
             raise BridgeError("thread history returned a mismatched cwd")
         return response
+
+    async def _paginated_thread_detail(
+        self,
+        thread_id: str,
+        thread: dict[str, Any],
+        *,
+        limit: int,
+        cursor: str | None,
+    ) -> dict[str, Any]:
+        validate_history_query(limit, "desc")
+        validate_cursor(cursor)
+        params: dict[str, Any] = {
+            "threadId": thread_id,
+            "limit": limit,
+            "sortDirection": "desc",
+            "itemsView": "notLoaded",
+        }
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = await self._app_server.request("thread/turns/list", params)
+        try:
+            page = project_turns_response(thread_id, response, limit)
+        except HistoryValidationError as exc:
+            raise BridgeError("malformed thread turns response") from exc
+
+        turns = page["turns"]
+        assert isinstance(turns, list)
+        truncated = bool(page["truncated"] or page["next_cursor"] is not None)
+        for turn in turns:
+            turn_id = turn.get("id") if isinstance(turn, dict) else None
+            if not isinstance(turn_id, str):
+                continue
+            try:
+                items_response = await self._app_server.request(
+                    "thread/items/list",
+                    {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "limit": _THREAD_DETAIL_ITEM_LIMIT,
+                        "sortDirection": "desc",
+                    },
+                )
+                items_page = project_items_response(
+                    thread_id,
+                    turn_id,
+                    items_response,
+                    policy=self._path_policy,
+                    limit=_THREAD_DETAIL_ITEM_LIMIT,
+                )
+                items = items_page.get("items")
+                if not isinstance(items, list):
+                    raise BridgeError("malformed thread items response")
+            except Exception as exc:
+                log_event(
+                    "thread.history_items_unavailable",
+                    thread_id=thread_id,
+                    turn_id=turn_id,
+                    error_type=exc.__class__.__name__,
+                )
+                turn["items"] = []
+                turn["items_truncated"] = True
+                turn["items_error"] = "unavailable"
+                truncated = True
+                continue
+
+            turn["items"] = [
+                entry["item"]
+                for entry in items
+                if isinstance(entry, Mapping)
+                and entry.get("turn_id") == turn_id
+                and isinstance(entry.get("item"), Mapping)
+            ]
+            turn["items_view"] = "full" if items_page["next_cursor"] is None else "summary"
+            turn["items_truncated"] = bool(
+                items_page["truncated"] or items_page["next_cursor"] is not None
+            )
+            if items_page["next_cursor"] is not None:
+                turn["items_next_cursor"] = items_page["next_cursor"]
+                truncated = True
+            if items_page["backwards_cursor"] is not None:
+                turn["items_backwards_cursor"] = items_page["backwards_cursor"]
+
+        thread["turns"] = turns
+        return {
+            "thread": _sanitize_thread_history(thread),
+            "next_cursor": page["next_cursor"],
+            "backwards_cursor": page["backwards_cursor"],
+            "truncated": truncated,
+        }
 
     async def read_thread_turns(
         self,
