@@ -503,6 +503,138 @@ def test_interpreter_calls_debug_pre_hook_before_agent_dispatch(
     assert [boundary["node_pointer"] for boundary in boundaries] == ["/do/0/agent"]
 
 
+def test_debug_node_identity_is_stable_across_loop_replay_and_selected_switch_branch() -> None:
+    from codex_bridge.workflows.contracts import DRAFT_2020_12, compile_contract
+    from codex_bridge.workflows.structured_loops import compile_structured_loop_plan
+
+    contract = compile_contract(
+        {
+            "contract_version": 1,
+            "input_schema": {
+                "$schema": DRAFT_2020_12,
+                "type": "object",
+                "additionalProperties": True,
+            },
+            "output_schema": {
+                "$schema": DRAFT_2020_12,
+                "type": "object",
+                "additionalProperties": True,
+            },
+            "variables": [],
+        }
+    )
+    definitions = [
+        (
+            {
+                "document": {
+                    "dsl": "1.0.3",
+                    "namespace": "test",
+                    "name": "for",
+                    "version": "1.0.0",
+                },
+                "evaluate": {"language": "jq", "mode": "strict"},
+                "do": [
+                    {
+                        "loop": {
+                            "metadata": {"codexbridge-loop": {"version": 1, "mode": "for"}},
+                            "for": {"in": "${ .items }", "each": "item", "at": "item_index"},
+                            "do": [{"body": {"set": "${ {item: $item, index: $item_index} }"}}],
+                        }
+                    }
+                ],
+            },
+            {"items": ["a", "b"]},
+            "/do/0/loop/do/0/body",
+            [[0], [1]],
+        ),
+        (
+            {
+                "document": {
+                    "dsl": "1.0.3",
+                    "namespace": "test",
+                    "name": "while",
+                    "version": "1.0.0",
+                },
+                "evaluate": {"language": "jq", "mode": "strict"},
+                "do": [
+                    {
+                        "loop": {
+                            "metadata": {
+                                "codexbridge-loop": {
+                                    "version": 1,
+                                    "mode": "while",
+                                    "condition": "${ .again }",
+                                    "max_iterations": 3,
+                                }
+                            },
+                            "do": [{"body": {"set": "${ {again: ($index < 1), n: $index} }"}}],
+                        }
+                    }
+                ],
+            },
+            {"again": True},
+            "/do/0/loop/do/0/body",
+            [[0], [1]],
+        ),
+    ]
+
+    for definition, input_data, body_pointer, expected_vectors in definitions:
+        plan = compile_structured_loop_plan(definition, strict_contract=contract)
+
+        def run_trace(
+            current_definition: dict[str, Any] = definition,
+            current_plan: Any = plan,
+            current_input: Any = input_data,
+        ) -> tuple[dict[str, Any], ...]:
+            trace: list[dict[str, Any]] = []
+            Interpreter(
+                current_definition,
+                _structured_loop_plan=current_plan,
+                _strict_contract_override=contract,
+                debug_boundary_hook=trace.append,
+            ).run(current_input)
+            return tuple(trace)
+
+        first_trace = run_trace()
+        second_trace = run_trace()
+        assert first_trace == second_trace
+        body_visits = [item for item in first_trace if item["node_pointer"] == body_pointer]
+        assert [item["iteration_vector"] for item in body_visits] == expected_vectors
+        identities = [
+            debug_runtime_module._node_invocation_identity(_binding(), item) for item in body_visits
+        ]
+        assert len({identity.invocation_id for identity in identities}) == len(expected_vectors)
+
+    switch_definition = {
+        "document": {"dsl": "1.0.3", "namespace": "test", "name": "switch", "version": "1.0.0"},
+        "evaluate": {"language": "jq", "mode": "strict"},
+        "do": [
+            {
+                "choose": {
+                    "switch": [
+                        {"selected": {"when": "${ .selected }", "then": "selected-action"}},
+                        {"default": {"then": "fallback-action"}},
+                    ]
+                }
+            },
+            {"selected-action": {"set": {"chosen": True}, "then": "finish"}},
+            {"fallback-action": {"set": {"fallback": True}, "then": "finish"}},
+            {"finish": {"set": {"done": True}}},
+        ],
+    }
+    switch_trace: list[dict[str, Any]] = []
+    Interpreter(switch_definition, debug_boundary_hook=switch_trace.append).run({"selected": True})
+    pointers = [item["node_pointer"] for item in switch_trace]
+    assert "/do/1/selected-action" in pointers
+    assert "/do/2/fallback-action" not in pointers
+
+    root_identity = debug_runtime_module._node_invocation_identity(_binding(_ROOT_ID), _payload(0))
+    child_identity = debug_runtime_module._node_invocation_identity(
+        _binding(_CHILD_ID), _payload(0)
+    )
+    assert root_identity != child_identity
+
+
 def _environment() -> tuple[Path, dict[str, str]]:
     repository_root = Path(__file__).resolve().parents[1]
     environment = os.environ.copy()
@@ -519,8 +651,15 @@ def _start_worker(
     mode: str,
     database: Path,
     *arguments: str,
+    crash_stage: str | None = None,
+    crash_marker: Path | None = None,
 ) -> subprocess.Popen[str]:
     repository_root, environment = _environment()
+    if (crash_stage is None) != (crash_marker is None):
+        raise ValueError("a crash stage and marker must be supplied together")
+    if crash_stage is not None and crash_marker is not None:
+        environment["R4_C_DEBUG_CRASH_STAGE"] = crash_stage
+        environment["R4_C_DEBUG_CRASH_MARKER"] = str(crash_marker)
     return subprocess.Popen(
         [sys.executable, str(worker), mode, str(database), *arguments],
         cwd=repository_root,
@@ -529,6 +668,51 @@ def _start_worker(
         stderr=subprocess.PIPE,
         text=True,
     )
+
+
+def _wait_for_debug_recv_count(
+    process: subprocess.Popen[str], database: Path, workflow_id: str, expected: int
+) -> None:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            stdout, stderr = process.communicate()
+            raise AssertionError(
+                f"debug worker exited before {expected} receive records: {process.returncode}\n"
+                f"{stdout}\n{stderr}"
+            )
+        with sqlite3.connect(database, timeout=2.0) as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM operation_outputs WHERE workflow_uuid = ? "
+                "AND function_name = 'DBOS.recv'",
+                (workflow_id,),
+            ).fetchone()[0]
+        if count >= expected:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"debug workflow {workflow_id} did not record {expected} receives")
+
+
+def _wait_for_crash_gate(process: subprocess.Popen[str], marker: Path, stage: str) -> None:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if marker.exists():
+            try:
+                marker_value = marker.read_text(encoding="ascii")
+            except OSError:
+                marker_value = ""
+            if marker_value == stage:
+                return
+            if marker_value:
+                raise AssertionError(f"unexpected {stage} crash gate marker: {marker_value}")
+        if process.poll() is not None:
+            stdout, stderr = process.communicate()
+            raise AssertionError(
+                f"debug worker exited before the {stage} crash boundary: "
+                f"{process.returncode}\n{stdout}\n{stderr}"
+            )
+        time.sleep(0.02)
+    raise AssertionError(f"debug workflow did not reach the {stage} crash boundary")
 
 
 def _wait_for_paused_node(
@@ -610,6 +794,7 @@ def test_dbos_restart_step_continue_and_duplicate_send_keep_one_effect(tmp_path:
         )
     worker = Path(__file__).with_name("r4_b_debug_runtime_worker.py")
 
+    pause_marker = tmp_path / "after-pause.marker"
     first = _start_worker(
         worker,
         "start",
@@ -617,21 +802,13 @@ def test_dbos_restart_step_continue_and_duplicate_send_keep_one_effect(tmp_path:
         workflow_id,
         str(run_directory),
         str(effect_database),
+        crash_stage="after_pause",
+        crash_marker=pause_marker,
     )
-    first_visit = _wait_for_paused_node(first, store, "/do/0/agent")
-    recv_deadline = time.monotonic() + 10
-    while True:
-        with sqlite3.connect(database) as connection:
-            preflight_outputs = connection.execute(
-                "SELECT COUNT(*) FROM operation_outputs WHERE workflow_uuid = ? "
-                "AND function_name = 'DBOS.recv'",
-                (workflow_id,),
-            ).fetchone()[0]
-        if preflight_outputs >= 1:
-            break
-        if time.monotonic() >= recv_deadline:
-            raise AssertionError("initial debug PRE receive was not recorded")
-        time.sleep(0.01)
+    _wait_for_crash_gate(first, pause_marker, "after_pause")
+    first_visit = store.read_session().current_visit_key
+    assert first_visit is not None
+    assert store.read_boundary_visit(first_visit).status == "PAUSED"
     first.terminate()
     first.communicate(timeout=10)
     with sqlite3.connect(database) as connection:
@@ -642,17 +819,114 @@ def test_dbos_restart_step_continue_and_duplicate_send_keep_one_effect(tmp_path:
     with sqlite3.connect(effect_database) as connection:
         assert connection.execute("SELECT * FROM effect_invocations").fetchall() == []
 
-    recovered = _start_worker(worker, "recover", database, workflow_id)
-    assert _wait_for_paused_node(recovered, store, "/do/0/agent") == first_visit
+    for mismatch_mode in (
+        "probe_executor_mismatch",
+        "probe_application_version_mismatch",
+    ):
+        ready_marker = tmp_path / f"{mismatch_mode}.ready"
+        stop_marker = tmp_path / f"{mismatch_mode}.stop"
+        mismatch_probe = _start_worker(
+            worker,
+            mismatch_mode,
+            database,
+            workflow_id,
+            str(ready_marker),
+            str(stop_marker),
+        )
+        _wait_for_crash_gate(mismatch_probe, ready_marker, mismatch_mode)
+        with sqlite3.connect(database) as connection:
+            assert connection.execute(
+                "SELECT status FROM workflow_status WHERE workflow_uuid = ?",
+                (workflow_id,),
+            ).fetchone() == ("PENDING",)
+            assert connection.execute(
+                "SELECT COUNT(*) FROM operation_outputs WHERE workflow_uuid = ? "
+                "AND function_name = 'DBOS.recv'",
+                (workflow_id,),
+            ).fetchone() == (0,)
+        stop_marker.write_text("stop", encoding="ascii")
+        probe_stdout, probe_stderr = mismatch_probe.communicate(timeout=15)
+        assert mismatch_probe.returncode == 0, probe_stdout + probe_stderr
+
+    pending_session = store.read_session()
+    permission = store.record_permission_command(
+        first_visit,
+        "STEP",
+        expected_revision=pending_session.revision,
+        idempotency_key="request-step-first-node",
+    )
+    assert store.read_session().state == "PERMIT_RECORDED"
+
+    recovered_unsent = _start_worker(worker, "recover", database, workflow_id)
+    _wait_for_debug_recv_count(recovered_unsent, database, workflow_id, 1)
+    assert recovered_unsent.poll() is None
+    assert store.read_session().state == "PERMIT_RECORDED"
+    with sqlite3.connect(effect_database) as connection:
+        assert connection.execute("SELECT * FROM effect_invocations").fetchall() == []
+    recovered_unsent.terminate()
+    recovered_unsent.communicate(timeout=10)
+
+    receive_marker = tmp_path / "after-receive.marker"
+    recovered_receive = _start_worker(
+        worker,
+        "recover",
+        database,
+        workflow_id,
+        crash_stage="after_receive",
+        crash_marker=receive_marker,
+    )
     first_send_key = _run_sender(
         worker, database, run_directory, workflow_id, "STEP", "request-step-first-node"
     )
-    second_visit = _wait_for_paused_node(recovered, store, "/do/1/agent")
-    assert store.read_boundary_visit(first_visit).status == "PASSED"
+    assert first_send_key == permission.send_idempotency_key
+    _wait_for_crash_gate(recovered_receive, receive_marker, "after_receive")
+    with sqlite3.connect(effect_database) as connection:
+        assert connection.execute("SELECT * FROM effect_invocations").fetchall() == []
+    recovered_receive.terminate()
+    recovered_receive.communicate(timeout=10)
+
+    effect_marker = tmp_path / "after-effect.marker"
+    recovered_effect = _start_worker(
+        worker,
+        "recover",
+        database,
+        workflow_id,
+        crash_stage="after_effect",
+        crash_marker=effect_marker,
+    )
+    _wait_for_crash_gate(recovered_effect, effect_marker, "after_effect")
     with sqlite3.connect(effect_database) as connection:
         assert connection.execute(
             "SELECT workflow_id, node_index FROM effect_invocations ORDER BY seq"
         ).fetchall() == [(workflow_id, 0)]
+    recovered_effect.terminate()
+    recovered_effect.communicate(timeout=10)
+
+    next_visit_marker = tmp_path / "after-next-visit.marker"
+    recovered_next_visit = _start_worker(
+        worker,
+        "recover",
+        database,
+        workflow_id,
+        crash_stage="after_next_visit",
+        crash_marker=next_visit_marker,
+    )
+    _wait_for_crash_gate(recovered_next_visit, next_visit_marker, "after_next_visit")
+    second_visit = _wait_for_paused_node(recovered_next_visit, store, "/do/1/agent")
+    assert second_visit == store.read_session().current_visit_key
+    assert store.read_boundary_visit(first_visit).status == "PASSED"
+    assert store.read_boundary_visit(second_visit).status == "PAUSED"
+    with sqlite3.connect(effect_database) as connection:
+        assert connection.execute(
+            "SELECT workflow_id, node_index FROM effect_invocations ORDER BY seq"
+        ).fetchall() == [(workflow_id, 0)]
+
+    recovered_next_visit.terminate()
+    recovered_next_visit.communicate(timeout=10)
+
+    recovered = _start_worker(worker, "recover", database, workflow_id)
+    assert _wait_for_paused_node(recovered, store, "/do/1/agent") == second_visit
+    _wait_for_debug_recv_count(recovered, database, workflow_id, 3)
 
     second_send_key = _run_sender(
         worker, database, run_directory, workflow_id, "CONTINUE", "request-continue-second-node"
@@ -736,6 +1010,139 @@ def test_dbos_restart_step_continue_and_duplicate_send_keep_one_effect(tmp_path:
         None,
         "CONTINUE",
     ]
+
+
+def test_dbos_nested_root_and_child_step_use_independent_debug_targets(tmp_path: Path) -> None:
+    database = tmp_path / "dbos.sqlite"
+    effect_database = tmp_path / "effects.sqlite"
+    root_directory = tmp_path / "root"
+    child_directory = tmp_path / "child"
+    root_directory.mkdir()
+    child_directory.mkdir()
+    root_workflow_id = "r4-c-debug-nested-root"
+    child_workflow_id = "r4-c-debug-nested-child"
+    root_binding = _binding(root_workflow_id)
+    child_binding = _binding(child_workflow_id)
+    root_store = _store(
+        root_directory,
+        binding=root_binding,
+        target_workflow_id=root_workflow_id,
+    )
+    child_store = _store(
+        child_directory,
+        binding=child_binding,
+        target_workflow_id=child_workflow_id,
+    )
+    root_store.add_breakpoint("/do/0/agent", expected_revision=0)
+    child_store.add_breakpoint("/do/0/agent", expected_revision=0)
+    with sqlite3.connect(effect_database) as connection:
+        connection.execute(
+            "CREATE TABLE effect_invocations ("
+            "seq INTEGER PRIMARY KEY AUTOINCREMENT, workflow_id TEXT, node_index INTEGER)"
+        )
+    worker = Path(__file__).with_name("r4_b_debug_runtime_worker.py")
+
+    process = _start_worker(
+        worker,
+        "nested",
+        database,
+        root_workflow_id,
+        child_workflow_id,
+        str(root_directory),
+        str(child_directory),
+        str(effect_database),
+    )
+    root_first_visit = _wait_for_paused_node(process, root_store, "/do/0/agent")
+    _wait_for_debug_recv_count(process, database, root_workflow_id, 1)
+    root_step_key = _run_sender(
+        worker,
+        database,
+        root_directory,
+        root_workflow_id,
+        "STEP",
+        "request-nested-root-step",
+    )
+
+    child_first_visit = _wait_for_paused_node(process, child_store, "/do/0/agent")
+    _wait_for_debug_recv_count(process, database, child_workflow_id, 1)
+    assert root_store.read_session().state == "PERMIT_RECORDED"
+    assert child_store.read_session().current_visit_key == child_first_visit
+    assert root_store.read_binding().target_workflow_id == root_workflow_id
+    assert child_store.read_binding().target_workflow_id == child_workflow_id
+
+    child_step_key = _run_sender(
+        worker,
+        database,
+        child_directory,
+        child_workflow_id,
+        "STEP",
+        "request-nested-child-step",
+    )
+    child_second_visit = _wait_for_paused_node(process, child_store, "/do/1/agent")
+    assert child_store.read_boundary_visit(child_first_visit).status == "PASSED"
+    child_continue_key = _run_sender(
+        worker,
+        database,
+        child_directory,
+        child_workflow_id,
+        "CONTINUE",
+        "request-nested-child-continue",
+    )
+
+    root_second_visit = _wait_for_paused_node(process, root_store, "/do/1/agent")
+    assert root_store.read_boundary_visit(root_first_visit).status == "PASSED"
+    root_continue_key = _run_sender(
+        worker,
+        database,
+        root_directory,
+        root_workflow_id,
+        "CONTINUE",
+        "request-nested-root-continue",
+    )
+    stdout, stderr = process.communicate(timeout=30)
+    assert process.returncode == 0, stdout + stderr
+    result = next(
+        line.partition("=")[2] for line in stdout.splitlines() if line.startswith("R4_B_RESULT=")
+    )
+    assert json.loads(result)["child"]["workflow_id"] == child_workflow_id
+    assert len({root_step_key, child_step_key, child_continue_key, root_continue_key}) == 4
+    assert root_store.read_boundary_visit(root_second_visit).status == "PERMIT_RECORDED"
+    assert child_store.read_boundary_visit(child_second_visit).status == "PERMIT_RECORDED"
+    with sqlite3.connect(effect_database) as connection:
+        assert connection.execute(
+            "SELECT workflow_id, node_index FROM effect_invocations ORDER BY seq"
+        ).fetchall() == [
+            (child_workflow_id, 0),
+            (child_workflow_id, 1),
+            (root_workflow_id, 1),
+        ]
+
+
+def test_non_debug_dbos_workflow_adds_no_receive_history(tmp_path: Path) -> None:
+    database = tmp_path / "dbos.sqlite"
+    effect_database = tmp_path / "effects.sqlite"
+    workflow_id = "r4-c-normal-without-debug"
+    with sqlite3.connect(effect_database) as connection:
+        connection.execute(
+            "CREATE TABLE effect_invocations ("
+            "seq INTEGER PRIMARY KEY AUTOINCREMENT, workflow_id TEXT, node_index INTEGER)"
+        )
+    worker = Path(__file__).with_name("r4_b_debug_runtime_worker.py")
+    process = _start_worker(worker, "normal", database, workflow_id, str(effect_database))
+    stdout, stderr = process.communicate(timeout=30)
+    assert process.returncode == 0, stdout + stderr
+
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM operation_outputs WHERE workflow_uuid = ? "
+            "AND function_name = 'DBOS.recv'",
+            (workflow_id,),
+        ).fetchone() == (0,)
+        assert connection.execute(
+            "SELECT COUNT(*) FROM operation_outputs WHERE workflow_uuid = ? "
+            "AND function_name = '_record_effect'",
+            (workflow_id,),
+        ).fetchone() == (2,)
 
 
 @pytest.mark.parametrize("waiting_state", ["PAUSED", "PERMIT_RECORDED"])
