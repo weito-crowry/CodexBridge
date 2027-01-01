@@ -4592,6 +4592,7 @@ class Interpreter:
     ) -> dict[str, Any]:
         last: Any = None
         iterations = 0
+        termination = "condition"
         while True:
             completed_index = iterations
             vector = iteration_vector + (completed_index,)
