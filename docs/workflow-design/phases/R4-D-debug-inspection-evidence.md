@@ -77,7 +77,8 @@ store. The paused visit is rechecked after the evaluation, including errors.
 - `uv run mypy src` — passed (300 source files).
 - `uv run python -m compileall -q src tests scripts` — passed.
 - `git diff --check` — passed.
-- Windows CI and independent PR review — pending.
+- Windows CI run `53111857287` on PR #432 — passed. All configured steps completed, including lockfile, Ruff, mypy, compileall, module-size, Workflow package/service/API, Workflow manager/multi-job, Qt timer/tray, and Workflow client/controller checks.
+- Independent ChatGPT PR review — pending.
 
 ## Files
 
