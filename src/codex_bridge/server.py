@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -83,6 +84,39 @@ class RuntimeLike(Protocol):
 
 CleanupOperation = Callable[[], Awaitable[Any]]
 LifespanFailureCallback = Callable[[str, str], None]
+
+_MCP_HISTORY_CURSOR_PREFIX = "cbh1."
+
+
+def _encode_mcp_history_cursor(cursor: str) -> str:
+    payload = base64.urlsafe_b64encode(cursor.encode("utf-8")).decode("ascii").rstrip("=")
+    return f"{_MCP_HISTORY_CURSOR_PREFIX}{payload}"
+
+
+def _decode_mcp_history_cursor(cursor: str | None) -> str | None:
+    if cursor is None or not cursor.startswith(_MCP_HISTORY_CURSOR_PREFIX):
+        return cursor
+    payload = cursor[len(_MCP_HISTORY_CURSOR_PREFIX) :]
+    if not payload:
+        return cursor
+    padded_payload = payload + "=" * (-len(payload) % 4)
+    try:
+        decoded = base64.b64decode(padded_payload, altchars=b"-_", validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return cursor
+    if not decoded or _encode_mcp_history_cursor(decoded) != cursor:
+        return cursor
+    return decoded
+
+
+def _encode_paginated_thread_history_cursors(result: dict[str, Any]) -> dict[str, Any]:
+    thread = result.get("thread")
+    if not isinstance(thread, Mapping) or thread.get("history_mode") != "paginated":
+        return result
+    cursor = result.get("next_cursor")
+    if isinstance(cursor, str) and cursor:
+        result["next_cursor"] = _encode_mcp_history_cursor(cursor)
+    return result
 
 
 async def _run_cleanup_stage(
@@ -1136,18 +1170,27 @@ def create_app(
         per category (300 total), and reports possible overflow without a next cursor. Remote
         targets retain their upstream pagination behavior. Paginated thread history uses bounded
         turn and item pages; next_cursor is for turns, while each turn may include
-        items_next_cursor and items_truncated.
+        items_next_cursor and items_truncated. Pass a paginated-history next_cursor back unchanged
+        to load the next turn page.
         """
-        return await _run_tool(
+        upstream_cursor = (
+            _decode_mcp_history_cursor(cursor)
+            if thread_id is not None and include_history
+            else cursor
+        )
+        result = await _run_tool(
             lambda: execution_router.codex_threads(
                 thread_id,
                 target_id=target_id,
                 include_history=include_history,
                 limit=limit,
-                cursor=cursor,
+                cursor=upstream_cursor,
                 running_only=running_only,
             )
         )
+        if thread_id is not None and include_history and not running_only:
+            return _encode_paginated_thread_history_cursors(result)
+        return result
 
     @mcp.tool()
     async def codex_status(
