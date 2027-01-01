@@ -52,9 +52,9 @@ user state was used.
   test file matched `origin/dev` exactly, then the six repeat-until cases failed
   with `UnboundLocalError` for `termination`.
 - `_run_d5_repeat_until` now initializes `termination = "condition"`, matching
-  the existing while-loop default. This initialization-only fix passes the six
-  repeat-until regressions and is committed separately from R4-C as
-  `3eaf814`.
+  the existing while-loop default. This initialization-only fix passed the six
+  repeat-until regressions (`6 passed, 45 deselected`) and is committed
+  separately from R4-C as `3eaf814`.
 - Regression command:
 
   ```powershell
@@ -69,7 +69,10 @@ user state was used.
 - `uv run python -m compileall -q src tests scripts` — passed.
 - `git diff --check` — passed (Git printed the configured LF-to-CRLF notices
   for the two edited Python tests).
-- Windows CI — pending the dev-targeted PR.
+- Windows CI run `53105328309` passed on R4-C code commit
+  `7e75d393508ae322f8d2f25a9d209ed838f821b0`; the `windows-checks` job and all
+  steps completed successfully. The evidence update will receive its own PR
+  run before closeout.
 
 ## Files
 
