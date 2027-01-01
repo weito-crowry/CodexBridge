@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,20 @@ def _node_payload(index: int) -> dict[str, Any]:
     }
 
 
+def _crash_gate(stage: str) -> None:
+    if os.environ.get("R4_C_DEBUG_CRASH_STAGE") != stage:
+        return
+    marker_text = os.environ.get("R4_C_DEBUG_CRASH_MARKER")
+    if type(marker_text) is not str or not marker_text:
+        raise RuntimeError("debug crash gate marker is unavailable")
+    marker = Path(marker_text)
+    if marker.exists():
+        return
+    marker.write_text(stage, encoding="ascii")
+    while True:
+        time.sleep(0.05)
+
+
 @DBOS.step()
 def _record_effect(database_text: str, workflow_id: str, index: int) -> int:
     with sqlite3.connect(database_text) as connection:
@@ -74,6 +89,51 @@ def _debug_workflow(
         binding,
         target_workflow_id=workflow_id,
     )
+    current_index = 0
+
+    def receive(*, topic: str, timeout_seconds: float) -> Any:
+        if current_index == 0:
+            _crash_gate("after_pause")
+        elif current_index == 1:
+            _crash_gate("after_next_visit")
+        message = DBOS.recv(topic=topic, timeout_seconds=timeout_seconds)
+        if current_index == 0 and message is not None:
+            _crash_gate("after_receive")
+        return message
+
+    boundary = WorkflowDebugBoundary(
+        store,
+        binding,
+        target_workflow_id=workflow_id,
+        recv=receive,
+        recv_poll_seconds=60.0,
+        recv_preflight_seconds=0.001,
+    )
+    effects: list[int] = []
+    for index in range(2):
+        current_index = index
+        boundary.before_node(_node_payload(index))
+        effects.append(_record_effect(effect_database_text, workflow_id, index))
+        if index == 0:
+            _crash_gate("after_effect")
+    return {"workflow_id": workflow_id, "effects": effects}
+
+
+@DBOS.workflow()
+def _debug_child_workflow(
+    expected_workflow_id: str,
+    run_directory_text: str,
+    effect_database_text: str,
+) -> dict[str, Any]:
+    workflow_id = DBOS.workflow_id
+    if workflow_id != expected_workflow_id:
+        raise RuntimeError("unexpected child workflow identity")
+    binding = _binding(workflow_id)
+    store = DebugSessionStore.open_existing(
+        Path(run_directory_text),
+        binding,
+        target_workflow_id=workflow_id,
+    )
     boundary = WorkflowDebugBoundary(
         store,
         binding,
@@ -88,14 +148,63 @@ def _debug_workflow(
     return {"workflow_id": workflow_id, "effects": effects}
 
 
+@DBOS.workflow()
+def _debug_nested_workflow(
+    expected_workflow_id: str,
+    child_workflow_id: str,
+    root_directory_text: str,
+    child_directory_text: str,
+    effect_database_text: str,
+) -> dict[str, Any]:
+    workflow_id = DBOS.workflow_id
+    if workflow_id != expected_workflow_id:
+        raise RuntimeError("unexpected root workflow identity")
+    binding = _binding(workflow_id)
+    store = DebugSessionStore.open_existing(
+        Path(root_directory_text),
+        binding,
+        target_workflow_id=workflow_id,
+    )
+    boundary = WorkflowDebugBoundary(store, binding, target_workflow_id=workflow_id)
+    boundary.before_node(_node_payload(0))
+    with SetWorkflowID(child_workflow_id):
+        child_handle = DBOS.start_workflow(
+            _debug_child_workflow,
+            child_workflow_id,
+            child_directory_text,
+            effect_database_text,
+        )
+    child_result = child_handle.get_result()
+    boundary.before_node(_node_payload(1))
+    root_effect = _record_effect(effect_database_text, workflow_id, 1)
+    return {
+        "workflow_id": workflow_id,
+        "child": child_result,
+        "root_effect": root_effect,
+    }
+
+
+@DBOS.workflow()
+def _normal_workflow(effect_database_text: str) -> list[int]:
+    workflow_id = DBOS.workflow_id
+    return [
+        _record_effect(effect_database_text, workflow_id, 0),
+        _record_effect(effect_database_text, workflow_id, 1),
+    ]
+
+
 def _main() -> None:
     mode, database_text, *arguments = sys.argv[1:]
     config: DBOSConfig = {
         "name": "codexbridge-r4-b-debug-runtime-test",
-        "application_version": "r4-b-test-v1",
+        "application_version": (
+            "r4-c-other-version" if mode == "probe_application_version_mismatch" else "r4-b-test-v1"
+        ),
         "executor_id": (
             f"r4-b-sender-{os.getpid()}"
             if mode == "send"
+            else f"r4-c-other-executor-{os.getpid()}"
+            if mode == "probe_executor_mismatch"
             else "codexbridge-r4-b-debug-runtime-test"
         ),
         "system_database_url": URL.create(
@@ -117,6 +226,40 @@ def _main() -> None:
                     run_directory_text,
                     effect_database_text,
                 )
+        elif mode == "nested":
+            (
+                workflow_id,
+                child_workflow_id,
+                root_directory_text,
+                child_directory_text,
+                effect_database_text,
+            ) = arguments
+            with SetWorkflowID(workflow_id):
+                handle = DBOS.start_workflow(
+                    _debug_nested_workflow,
+                    workflow_id,
+                    child_workflow_id,
+                    root_directory_text,
+                    child_directory_text,
+                    effect_database_text,
+                )
+        elif mode == "normal":
+            workflow_id, effect_database_text = arguments
+            with SetWorkflowID(workflow_id):
+                handle = DBOS.start_workflow(_normal_workflow, effect_database_text)
+        elif mode in {
+            "probe_executor_mismatch",
+            "probe_application_version_mismatch",
+        }:
+            workflow_id, ready_marker_text, stop_marker_text = arguments
+            if type(workflow_id) is not str or not workflow_id:
+                raise ValueError("probe workflow ID is invalid")
+            ready_marker = Path(ready_marker_text)
+            stop_marker = Path(stop_marker_text)
+            ready_marker.write_text(mode, encoding="ascii")
+            while not stop_marker.exists():
+                time.sleep(0.05)
+            return
         elif mode == "recover":
             (workflow_id,) = arguments
             handle = DBOS.retrieve_workflow(workflow_id)
