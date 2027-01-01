@@ -111,7 +111,9 @@ def _decode_mcp_history_cursor(cursor: str | None) -> str | None:
 
 def _encode_paginated_thread_history_cursors(result: dict[str, Any]) -> dict[str, Any]:
     thread = result.get("thread")
-    if not isinstance(thread, Mapping) or thread.get("history_mode") != "paginated":
+    if not isinstance(thread, Mapping) or not (
+        thread.get("historyMode") == "paginated" or thread.get("history_mode") == "paginated"
+    ):
         return result
     cursor = result.get("next_cursor")
     if isinstance(cursor, str) and cursor:

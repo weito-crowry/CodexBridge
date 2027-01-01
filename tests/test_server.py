@@ -1151,8 +1151,9 @@ async def test_codex_threads_forwards_running_only_to_local_bridge(tmp_path) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("history_mode_field", ["historyMode", "history_mode"])
 async def test_codex_threads_mcp_history_cursor_round_trips_without_changing_list_cursors(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, history_mode_field
 ) -> None:
     runtime = FakeRuntime()
     turn_cursor = json.dumps({"opaque": "turn-page-two"}, separators=(",", ":"))
@@ -1177,7 +1178,7 @@ async def test_codex_threads_mcp_history_cursor_round_trips_without_changing_lis
         return {
             "thread": {
                 "id": thread_id,
-                "history_mode": "paginated",
+                history_mode_field: "paginated",
                 "turns": [
                     {
                         "id": "turn-page-two" if cursor else "turn-page-one",

@@ -257,6 +257,170 @@ def test_terminal_activity_wins_over_an_older_active_list_response() -> None:
     assert harness.session.selected_thread_id == "active-thread"
 
 
+def test_old_terminal_turn_does_not_drop_a_new_live_turn_from_active_response() -> None:
+    harness = CoordinatorHarness()
+    harness.coordinator.apply_thread_list(
+        {"threads": [{"id": "active-thread", "name": "Stored thread"}]}
+    )
+    assert harness.coordinator.apply_active_thread_list(
+        {
+            "threads": [
+                {
+                    "id": "active-thread",
+                    "name": "Previous live turn",
+                    "current_execution": {
+                        "state": "in_progress",
+                        "evidence": "live",
+                        "turn_id": "turn-new",
+                    },
+                }
+            ],
+            "external_threads": [],
+        }
+    )
+
+    assert harness.coordinator.request_threads()
+    assert harness.coordinator.apply_global_activity(
+        7,
+        {
+            "type": "turn_completed",
+            "thread_id": "active-thread",
+            "turn_id": "turn-old",
+            "status": "completed",
+        },
+    )
+    assert harness.status_updates == []
+    assert harness.coordinator.apply_active_thread_list(
+        {
+            "threads": [
+                {
+                    "id": "active-thread",
+                    "name": "Fresh live turn",
+                    "current_execution": {
+                        "state": "in_progress",
+                        "evidence": "live",
+                        "turn_id": "turn-new",
+                    },
+                }
+            ],
+            "external_threads": [],
+        }
+    )
+
+    projection = harness.rendered[-1]
+    active = next(row for row in projection.threads if row.get("id") == "active-thread")
+    assert active["name"] == "Fresh live turn"
+    assert active["current_execution"]["turn_id"] == "turn-new"
+    assert projection.session.active_thread_ids == {"active-thread"}
+
+
+def test_same_turn_terminal_activity_suppresses_its_delayed_live_response() -> None:
+    harness = CoordinatorHarness()
+    harness.coordinator.apply_thread_list(
+        {"threads": [{"id": "active-thread", "name": "Stored thread"}]}
+    )
+    assert harness.coordinator.request_threads()
+    assert harness.coordinator.apply_global_activity(
+        7,
+        {
+            "type": "turn_completed",
+            "thread_id": "active-thread",
+            "turn_id": "turn-same",
+            "status": "completed",
+        },
+    )
+    assert harness.coordinator.apply_active_thread_list(
+        {
+            "threads": [
+                {
+                    "id": "active-thread",
+                    "name": "Delayed response for ended turn",
+                    "current_execution": {
+                        "state": "in_progress",
+                        "evidence": "live",
+                        "turn_id": "turn-same",
+                    },
+                }
+            ],
+            "external_threads": [],
+        }
+    )
+
+    projection = harness.rendered[-1]
+    active = next(row for row in projection.threads if row.get("id") == "active-thread")
+    assert active["name"] == "Stored thread"
+    assert "current_execution" not in active
+    assert "active-thread" not in projection.session.active_thread_ids
+
+
+def test_fresh_live_turn_id_supersedes_terminal_activity_without_a_turn_id() -> None:
+    harness = CoordinatorHarness()
+    assert harness.coordinator.request_threads()
+    assert harness.coordinator.apply_global_activity(
+        7,
+        {
+            "type": "turn_completed",
+            "thread_id": "active-thread",
+            "status": "completed",
+        },
+    )
+    assert harness.coordinator.apply_active_thread_list(
+        {
+            "threads": [
+                {
+                    "id": "active-thread",
+                    "name": "Fresh identified turn",
+                    "current_execution": {
+                        "state": "in_progress",
+                        "evidence": "live",
+                        "turn_id": "turn-fresh",
+                    },
+                }
+            ],
+            "external_threads": [],
+        }
+    )
+
+    projection = harness.rendered[-1]
+    active = next(row for row in projection.threads if row.get("id") == "active-thread")
+    assert active["name"] == "Fresh identified turn"
+    assert projection.session.active_thread_ids == {"active-thread"}
+
+
+def test_terminal_activity_suppresses_live_response_when_response_turn_id_is_missing() -> None:
+    harness = CoordinatorHarness()
+    harness.coordinator.apply_thread_list(
+        {"threads": [{"id": "active-thread", "name": "Stored thread"}]}
+    )
+    assert harness.coordinator.request_threads()
+    assert harness.coordinator.apply_global_activity(
+        7,
+        {
+            "type": "turn_completed",
+            "thread_id": "active-thread",
+            "turn_id": "turn-ended",
+            "status": "completed",
+        },
+    )
+    assert harness.coordinator.apply_active_thread_list(
+        {
+            "threads": [
+                {
+                    "id": "active-thread",
+                    "name": "Response without turn identity",
+                    "current_execution": {"state": "in_progress", "evidence": "live"},
+                }
+            ],
+            "external_threads": [],
+        }
+    )
+
+    projection = harness.rendered[-1]
+    active = next(row for row in projection.threads if row.get("id") == "active-thread")
+    assert active["name"] == "Stored thread"
+    assert "active-thread" not in projection.session.active_thread_ids
+
+
 def test_thread_list_result_merges_observed_status_and_valid_external_candidates() -> None:
     harness = CoordinatorHarness()
     payload = {

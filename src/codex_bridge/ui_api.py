@@ -335,7 +335,11 @@ def _project_current_execution(value: object) -> dict[str, str] | None:
         return None
     if not isinstance(evidence, str) or evidence not in {"live", "inferred"}:
         return None
-    return {"state": state, "evidence": evidence}
+    projected = {"state": state, "evidence": evidence}
+    turn_id = value.get("turn_id")
+    if isinstance(turn_id, str) and turn_id:
+        projected["turn_id"] = turn_id
+    return projected
 
 
 def _safe_thread_detail(result: dict[str, Any]) -> dict[str, object] | None:

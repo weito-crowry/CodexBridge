@@ -51,6 +51,7 @@ class ThreadObservations:
                 return {
                     "state": snapshot["state"],
                     "evidence": "live",
+                    "turn_id": snapshot["turn_id"],
                     "source": "bridge",
                     "observed_at": outcome["observed_at"],
                     "reason": "managed_turn",
