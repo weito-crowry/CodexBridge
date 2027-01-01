@@ -33,7 +33,13 @@ from .codex_job_adapter import (
     CodexJobTimeoutError,
 )
 from .contracts import ContractOutputInvalid, validate_output
+from .debug_runtime import (
+    close_debug_session_after_success,
+    debug_session_store_exists,
+    open_debug_boundary_if_enabled,
+)
 from .diagnostic_log import append_lifecycle_event
+from .execution_checkpoints import ExecutionCheckpointRunBinding
 from .http_client import CONTROL_TOKEN_ENV, CodexHTTPClient
 from .interpreter import (
     Interpreter,
@@ -54,7 +60,12 @@ from .job_adapter import (
 )
 from .node_events import NodeEventWriter
 from .process_identity import get_process_identity
-from .strict_executor import _load_verified_derived_execution, execute_strict_ows_workflow
+from .strict_executor import (
+    _d6_execution_checkpoint_binding,
+    _execution_checkpoint_binding,
+    _load_verified_derived_execution,
+    execute_strict_ows_workflow,
+)
 from .strict_manifest import _is_symlink_or_junction
 from .strict_output import DerivedOutputBindingMismatch, validate_strict_workflow_output
 from .strict_reader_gate import (
@@ -1585,14 +1596,191 @@ def _write_d6_terminal(
     _write_json(path, envelope)
 
 
+def _debug_session_is_waiting(
+    run_directory: Path,
+    binding: ExecutionCheckpointRunBinding,
+    *,
+    target_workflow_id: str,
+) -> bool:
+    try:
+        boundary = open_debug_boundary_if_enabled(
+            run_directory,
+            binding,
+            target_workflow_id=target_workflow_id,
+            current_workflow_id=target_workflow_id,
+        )
+        if boundary is None:
+            return False
+        session = boundary.store.read_session()
+        if session.state == "PAUSED":
+            return True
+        if session.state == "PERMIT_RECORDED":
+            boundary.store.read_pending_permission_command()
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _d6_child_checkpoint_binding(
+    root_binding: ExecutionCheckpointRunBinding,
+    child_binding: Any,
+) -> ExecutionCheckpointRunBinding:
+    return ExecutionCheckpointRunBinding(
+        run_id=root_binding.run_id,
+        workflow_id=child_binding.child_workflow_id,
+        execution_id=child_binding.child_execution_id,
+        definition_id=child_binding.child_definition_id,
+        definition_revision=child_binding.child_definition_revision,
+        source_sha256=child_binding.child_source_sha256,
+        contract_sha256=child_binding.child_contract_sha256,
+        binding_digest=child_binding.child_definition_binding_digest,
+        normalized_input_sha256=child_binding.normalized_input_sha256,
+    )
+
+
+def _has_active_debug_wait(
+    database_path: Path,
+    workflow_id: str,
+    run_directory: Path | None,
+    root_binding: ExecutionCheckpointRunBinding | None,
+    *,
+    watch_child_debug_sessions: bool,
+    d6_child_ledger: Any | None,
+) -> bool:
+    if run_directory is None or root_binding is None or root_binding.workflow_id != workflow_id:
+        return False
+    if _debug_session_is_waiting(
+        run_directory,
+        root_binding,
+        target_workflow_id=workflow_id,
+    ):
+        return True
+    if not watch_child_debug_sessions or d6_child_ledger is None:
+        return False
+
+    children_directory = run_directory / "children"
+    if _is_symlink_or_junction(children_directory) or not children_directory.is_dir():
+        return False
+    try:
+        child_directories = tuple(children_directory.iterdir())
+    except OSError:
+        return False
+    for child_directory in child_directories:
+        if (
+            not child_directory.is_dir()
+            or _is_symlink_or_junction(child_directory)
+            or not debug_session_store_exists(child_directory)
+        ):
+            continue
+        try:
+            child_binding = d6_child_ledger.find_child_by_execution_id(child_directory.name)
+        except Exception:
+            return False
+        if (
+            child_binding is None
+            or child_binding.child_execution_id != child_directory.name
+            or child_binding.root_run_id != root_binding.run_id
+            or child_binding.root_workflow_id != workflow_id
+        ):
+            continue
+        child_status = _read_workflow_status(database_path, child_binding.child_workflow_id)
+        if child_status not in {"PENDING", "ENQUEUED", "RUNNING"}:
+            continue
+        if _debug_session_is_waiting(
+            child_directory,
+            _d6_child_checkpoint_binding(root_binding, child_binding),
+            target_workflow_id=child_binding.child_workflow_id,
+        ):
+            return True
+    return False
+
+
+def _close_successful_d6_debug_sessions(
+    database_path: Path,
+    run_directory: Path,
+    root_binding: ExecutionCheckpointRunBinding,
+    d6_child_ledger: Any,
+) -> None:
+    """Close only root and ledger-bound child sessions whose workflows succeeded."""
+    children_directory = run_directory / "children"
+    child_sessions: list[tuple[Path, ExecutionCheckpointRunBinding]] = []
+    if children_directory.is_dir() and not _is_symlink_or_junction(children_directory):
+        for child_directory in children_directory.iterdir():
+            if (
+                not child_directory.is_dir()
+                or _is_symlink_or_junction(child_directory)
+                or not debug_session_store_exists(child_directory)
+            ):
+                continue
+            child_binding = d6_child_ledger.find_child_by_execution_id(child_directory.name)
+            if (
+                child_binding is None
+                or child_binding.child_execution_id != child_directory.name
+                or child_binding.root_run_id != root_binding.run_id
+                or child_binding.root_workflow_id != root_binding.workflow_id
+                or _read_workflow_status(database_path, child_binding.child_workflow_id)
+                not in {"SUCCESS", "SUCCEEDED"}
+            ):
+                continue
+            child_sessions.append(
+                (
+                    child_directory,
+                    _d6_child_checkpoint_binding(root_binding, child_binding),
+                )
+            )
+
+    for child_directory, child_binding in child_sessions:
+        close_debug_session_after_success(
+            child_directory,
+            child_binding,
+            target_workflow_id=child_binding.workflow_id,
+        )
+    close_debug_session_after_success(
+        run_directory,
+        root_binding,
+        target_workflow_id=root_binding.workflow_id,
+    )
+
+
 def _wait_for_strict_result(
     database_path: Path,
     workflow_id: str,
     timeout: float | None,
     shutdown_file: Path | None,
+    *,
+    debug_run_directory: Path | None = None,
+    debug_run_binding: ExecutionCheckpointRunBinding | None = None,
+    watch_child_debug_sessions: bool = False,
+    d6_child_ledger: Any | None = None,
 ) -> tuple[Any | None, str | None]:
     deadline = None if timeout is None else time.monotonic() + timeout
-    while deadline is None or time.monotonic() < deadline:
+    debug_pause_waiting = False
+
+    while True:
+        if debug_pause_waiting:
+            if not _has_active_debug_wait(
+                database_path,
+                workflow_id,
+                debug_run_directory,
+                debug_run_binding,
+                watch_child_debug_sessions=watch_child_debug_sessions,
+                d6_child_ledger=d6_child_ledger,
+            ):
+                deadline = None if timeout is None else time.monotonic() + timeout
+                debug_pause_waiting = False
+        elif deadline is not None and time.monotonic() >= deadline:
+            if _has_active_debug_wait(
+                database_path,
+                workflow_id,
+                debug_run_directory,
+                debug_run_binding,
+                watch_child_debug_sessions=watch_child_debug_sessions,
+                d6_child_ledger=d6_child_ledger,
+            ):
+                debug_pause_waiting = True
+            else:
+                break
         if shutdown_file is not None and shutdown_file.is_file():
             raise WorkerShutdownRequested("workflow worker shutdown was requested")
         status = _read_workflow_status(database_path, workflow_id)
@@ -1924,11 +2112,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         stage = "workflow_wait"
         try:
             if d6_reserved is not None:
+                from .d6_child_ledger_v2 import ChildInvocationLedgerV2
+
+                d6_child_ledger = ChildInvocationLedgerV2(run_dir, d6_reserved.context)
+                d6_root_debug_binding = _d6_execution_checkpoint_binding(
+                    d6_reserved.context.manifest
+                )
                 strict_result, failure_reason = _wait_for_strict_result(
                     database_path,
                     workflow_id,
                     None if codex_job_live else args.timeout_seconds,
                     shutdown_file,
+                    debug_run_directory=run_dir,
+                    debug_run_binding=d6_root_debug_binding,
+                    watch_child_debug_sessions=True,
+                    d6_child_ledger=d6_child_ledger,
                 )
                 if failure_reason is None:
                     try:
@@ -1945,7 +2143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                         projected = project_d6_tree_status(
                             d6_reserved.snapshot,
-                            ChildInvocationLedgerV2(run_dir, d6_reserved.context),
+                            d6_child_ledger,
                             database_path,
                             D6RootWorkerObservationV1(
                                 ownership_verified=True,
@@ -1961,6 +2159,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                             failure_reason = "strict_execution_uncertain"
                     except ContractOutputInvalid:
                         failure_reason = "output_contract_violation"
+                    except Exception:
+                        failure_reason = "strict_execution_uncertain"
+                if failure_reason is None:
+                    try:
+                        _close_successful_d6_debug_sessions(
+                            database_path,
+                            run_dir,
+                            d6_root_debug_binding,
+                            d6_child_ledger,
+                        )
                     except Exception:
                         failure_reason = "strict_execution_uncertain"
                 if failure_reason is None:
@@ -2009,6 +2217,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     workflow_id,
                     None if strict_execution_mode == "authorized_agent" else args.timeout_seconds,
                     shutdown_file,
+                    debug_run_directory=(
+                        run_dir
+                        if strict_adapter._verified_manifest is not None
+                        and strict_adapter._verified_manifest.derived_execution_sha256 is None
+                        else None
+                    ),
+                    debug_run_binding=(
+                        _execution_checkpoint_binding(strict_adapter._verified_manifest)
+                        if strict_adapter._verified_manifest is not None
+                        and strict_adapter._verified_manifest.derived_execution_sha256 is None
+                        else None
+                    ),
                 )
                 if failure_reason is None:
                     expected_binding = strict_adapter.checkpoint_identity
@@ -2061,6 +2281,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                         status=terminal_status,
                         reason_code=failure_reason,
                     )
+                if (
+                    terminal["status"] == "succeeded"
+                    and strict_adapter._verified_manifest is not None
+                ):
+                    try:
+                        close_debug_session_after_success(
+                            run_dir,
+                            _execution_checkpoint_binding(strict_adapter._verified_manifest),
+                            target_workflow_id=workflow_id,
+                        )
+                    except Exception:
+                        terminal = _strict_terminal_envelope(
+                            strict_adapter,
+                            run_id=run_dir.name,
+                            status="needs_reconciliation",
+                            reason_code="strict_execution_uncertain",
+                        )
                 if terminal["status"] == "succeeded":
                     _persist_success_terminal_message(
                         run_dir,

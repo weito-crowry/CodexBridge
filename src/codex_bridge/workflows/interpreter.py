@@ -2661,6 +2661,7 @@ class Interpreter:
         observer: Callable[[_InterpreterEvent], None] | None = None,
         strict_variable_runtime: StrictWorkflowVariableRuntimeAdapter | None = None,
         execution_checkpoint_hook: Callable[[str, Mapping[str, Any]], bool] | None = None,
+        debug_boundary_hook: Callable[[Mapping[str, Any]], None] | None = None,
         _structured_loop_plan: Any | None = None,
         _strict_contract_override: CompiledContract | None = None,
         _d6_child_call_handler: D6ChildCallHandler | None = None,
@@ -2838,6 +2839,7 @@ class Interpreter:
         self.observer = observer
         self.strict_variable_runtime = strict_variable_runtime
         self.execution_checkpoint_hook = execution_checkpoint_hook
+        self.debug_boundary_hook = debug_boundary_hook
         self._structured_loop_plan = _structured_loop_plan
         self._strict_contract_override = _strict_contract_override
         self._d6_child_call_handler = _d6_child_call_handler
@@ -3197,10 +3199,11 @@ class Interpreter:
                 raise
             pre_checkpoint_recorded = False
             checkpoint_boundary_enabled = self.execution_checkpoint_hook is not None
+            debug_boundary_enabled = self.debug_boundary_hook is not None
             loop_mode = (
                 d5_loop.mode if d5_loop is not None else "for" if operation == "for" else None
             )
-            if checkpoint_boundary_enabled:
+            if checkpoint_boundary_enabled or debug_boundary_enabled:
                 pre_phases: dict[str, Any] = {"operation": operation_variables}
                 if task_input_phase_variables is not None:
                     pre_phases["task_input"] = task_input_phase_variables
@@ -3246,9 +3249,12 @@ class Interpreter:
                     },
                     "control": pre_control,
                 }
-                if self._execution_plan_hook is not None:
-                    self._execution_plan_hook("PRE", pre_payload)
-                pre_checkpoint_recorded = self._record_execution_checkpoint("PRE", pre_payload)
+                if checkpoint_boundary_enabled:
+                    if self._execution_plan_hook is not None:
+                        self._execution_plan_hook("PRE", pre_payload)
+                    pre_checkpoint_recorded = self._record_execution_checkpoint("PRE", pre_payload)
+                if self.debug_boundary_hook is not None:
+                    self.debug_boundary_hook(pre_payload)
             try:
                 if d5_control is not None:
                     raise _StructuredLoopControlSignal(
@@ -4390,6 +4396,7 @@ class Interpreter:
         last: Any = None
         iterations = 0
         condition_input = task_input
+        termination = "condition"
         while True:
             candidate_vector = iteration_vector + (iterations,)
             condition_variables = dict(variables)

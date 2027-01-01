@@ -754,6 +754,52 @@ class DebugSessionStore:
 
         return self._read(read)
 
+    def read_permission_command_for_visit(
+        self,
+        visit_key: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> PermissionCommandRecord | None:
+        """Read a visit's persisted permit, including one already marked PASSED."""
+        _validate_sha256_value(visit_key)
+        request_key_sha256 = (
+            None if idempotency_key is None else _idempotency_digest(idempotency_key)
+        )
+
+        def read(connection: sqlite3.Connection) -> PermissionCommandRecord | None:
+            session = self._read_session_snapshot(connection)
+            visit = connection.execute(
+                """
+                SELECT 1 FROM boundary_visits
+                WHERE session_id = ? AND visit_key = ?
+                """,
+                (session.session_id, visit_key),
+            ).fetchone()
+            if visit is None:
+                raise DebugSessionNotFound()
+            row = connection.execute(
+                """
+                SELECT * FROM permission_commands
+                WHERE session_id = ? AND visit_key = ?
+                """,
+                (session.session_id, visit_key),
+            ).fetchone()
+            if row is None:
+                return None
+            if (
+                request_key_sha256 is not None
+                and row["request_idempotency_sha256"] != request_key_sha256
+            ):
+                raise DebugSessionStaleRevision()
+            return _command_from_row(
+                row,
+                expected_binding_sha256=self._binding_sha256,
+                expected_target_workflow_id=self._target_workflow_id,
+                expected_run_id=self._binding.run_id,
+            )
+
+        return self._read(read)
+
     def record_permission_command(
         self,
         visit_key: str,
@@ -915,6 +961,86 @@ class DebugSessionStore:
             if session.state == "CLOSED":
                 return session
             _require_revision(session, expected_revision)
+            now = _utc_now()
+            cursor = connection.execute(
+                """
+                UPDATE session_state
+                SET state = 'CLOSED', revision = revision + 1,
+                    updated_at = ?, closed_at = ?
+                WHERE singleton = 1 AND revision = ? AND state != 'CLOSED'
+                """,
+                (now, now, expected_revision),
+            )
+            if cursor.rowcount != 1:
+                raise DebugSessionStaleRevision()
+            _fault_checkpoint(_fault_injector, "after_session_update")
+            return self._read_session_snapshot(connection)
+
+        return self._write_transaction(mutate)
+
+    def close_after_success(
+        self,
+        *,
+        expected_revision: int,
+        _fault_injector: _FaultInjector | None = None,
+    ) -> DebugSessionSnapshot:
+        """Close a completed workflow's session and pass its final visit atomically."""
+        _validate_revision(expected_revision)
+
+        def mutate(connection: sqlite3.Connection) -> DebugSessionSnapshot:
+            session = self._read_session_snapshot(connection)
+            if session.state == "CLOSED":
+                return session
+            _require_revision(session, expected_revision)
+            if session.state == "PAUSED":
+                raise DebugSessionConflict()
+
+            if session.current_visit_key is not None:
+                visit_row = connection.execute(
+                    """
+                    SELECT status FROM boundary_visits
+                    WHERE session_id = ? AND visit_key = ?
+                    """,
+                    (session.session_id, session.current_visit_key),
+                ).fetchone()
+                expected_status = {
+                    "ACTIVE": "OBSERVED",
+                    "PERMIT_RECORDED": "PERMIT_RECORDED",
+                }.get(session.state)
+                if visit_row is None or visit_row["status"] != expected_status:
+                    raise DebugSessionConflict()
+                if session.state == "PERMIT_RECORDED":
+                    command_row = connection.execute(
+                        """
+                        SELECT * FROM permission_commands
+                        WHERE session_id = ? AND visit_key = ?
+                        """,
+                        (session.session_id, session.current_visit_key),
+                    ).fetchone()
+                    if command_row is None:
+                        raise DebugSessionConflict()
+                    _command_from_row(
+                        command_row,
+                        expected_binding_sha256=self._binding_sha256,
+                        expected_target_workflow_id=self._target_workflow_id,
+                        expected_run_id=self._binding.run_id,
+                    )
+                connection.execute(
+                    """
+                    UPDATE boundary_visits SET status = 'PASSED', updated_at = ?
+                    WHERE session_id = ? AND visit_key = ? AND status = ?
+                    """,
+                    (
+                        _utc_now(),
+                        session.session_id,
+                        session.current_visit_key,
+                        expected_status,
+                    ),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise DebugSessionConflict()
+                _fault_checkpoint(_fault_injector, "after_terminal_visit_update")
+
             now = _utc_now()
             cursor = connection.execute(
                 """
