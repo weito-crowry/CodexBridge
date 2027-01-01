@@ -626,9 +626,16 @@ class MainWindow(QMainWindow):
             self._render_thread_list_load_status()
 
     def _apply_api_result(self, key: str, payload: object) -> None:
+        thread_list_callback = key in {"threads", "threads-more", "active-threads"}
+        if thread_list_callback:
+            self._thread_list_activity.note_callback_received(key)
         if self._runtime_binding.apply_result(key, payload):
+            if thread_list_callback:
+                self._thread_list_activity.note_callback_discarded(key, "runtime_binding_consumed")
             return
         if self._runtime_controller._closing:
+            if thread_list_callback:
+                self._thread_list_activity.note_callback_discarded(key, "closing")
             self._cancel_non_runtime_operations()
             return
         if key == "usage":
@@ -674,9 +681,16 @@ class MainWindow(QMainWindow):
                 )
 
     def _apply_api_error(self, key: str, message: str) -> None:
+        thread_list_callback = key in {"threads", "threads-more", "active-threads"}
+        if thread_list_callback:
+            self._thread_list_activity.note_callback_received(key)
         if self._runtime_binding.apply_error(key, message):
+            if thread_list_callback:
+                self._thread_list_activity.note_callback_discarded(key, "runtime_binding_consumed")
             return
         if self._runtime_controller._closing:
+            if thread_list_callback:
+                self._thread_list_activity.note_callback_discarded(key, "closing")
             self._cancel_non_runtime_operations()
             return
         if key == "usage":
@@ -691,13 +705,19 @@ class MainWindow(QMainWindow):
             self._thread_interaction_operations.discard_rename(key)
             return
         if key == "threads":
-            self._set_thread_list_error()
+            if self._thread_list_activity.mark_thread_list_failed(
+                key=key, reason_code="request_failed"
+            ):
+                self._render_thread_list_load_status()
             return
         if key == "threads-more":
-            self._set_thread_list_error()
+            if self._thread_list_activity.mark_thread_list_failed(
+                key=key, reason_code="request_failed"
+            ):
+                self._render_thread_list_load_status()
             return
         if key == "active-threads":
-            self._thread_list_activity.mark_active_thread_list_failed()
+            self._thread_list_activity.mark_active_thread_list_failed(reason_code="request_failed")
             return
         if key.startswith("selection:"):
             if not self._selection_read_binding.is_current_response(key):
@@ -1133,6 +1153,8 @@ class MainWindow(QMainWindow):
             project_names=projection.project_names,
             has_more=projection.has_more_threads,
             loading_more=projection.loading_more_threads,
+            normal_request_id=projection.normal_request_id,
+            active_request_id=projection.active_request_id,
         )
         self._thread_pane.restore_selected_thread(projection.session.selected_thread_id)
         if (

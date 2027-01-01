@@ -45,6 +45,9 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
         QWidget#consoleV2Shell QLabel#v2Brand {{
             color: {text}; font-size: 22px; font-weight: 700;
         }}
+        QWidget#consoleV2Shell QLabel#v2Brand[compactHeader="true"] {{
+            font-size: 18px;
+        }}
         QWidget#consoleV2Shell QLabel#v2BrandIcon {{
             color: {link}; font-size: 22px; font-weight: 700;
         }}
@@ -132,6 +135,10 @@ def stylesheet_for_v2_theme(theme: AppearanceTheme) -> str:
         QWidget#consoleV2Shell QPushButton#v2ThreadMode[compactHeader="true"],
         QWidget#consoleV2Shell QPushButton#v2WorkflowMode[compactHeader="true"] {{
             padding: 2px 5px;
+        }}
+        QWidget#consoleV2Shell QPushButton#v2ThreadMode[narrowHeader="true"],
+        QWidget#consoleV2Shell QPushButton#v2WorkflowMode[narrowHeader="true"] {{
+            padding: 1px 3px; font-size: 11px;
         }}
         QWidget#consoleV2Shell QPushButton#v2NewAction {{
             background-color: {selection}; color: {selection_text};

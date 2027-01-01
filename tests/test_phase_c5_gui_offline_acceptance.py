@@ -12,6 +12,7 @@ from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QGraphicsView, QScrollArea
 
 from codex_bridge.console.i18n import tr
+from codex_bridge.console.workflow_graph_presentation import readable_fit_scale
 from codex_bridge.console.workflows_dialog import WorkflowManagementDialog
 from scripts import phase_c5_gui_visible_review as visible_review
 
@@ -201,9 +202,19 @@ def test_hidden_initial_graph_is_readable_centered_and_scrollable_at_both_sizes(
         harness = visible_review.VisibleReviewHarness(dialog, size_name)
         graph = dialog.graph_widget
         view = graph.graph_view
+
+        def expected_fit_scale(
+            current_graph: Any = graph,
+            current_view: Any = view,
+        ) -> float:
+            bounds = current_graph.graph_scene.sceneRect()
+            viewport_width = max(current_view.viewport().width(), current_view.width(), 640)
+            return readable_fit_scale(bounds.width(), float(viewport_width))
+
         assert dialog.result_tabs.currentIndex() == 0
         assert not graph.isVisible()
-        assert view.transform().m11() == pytest.approx(1.0)
+        initial_fit_scale = expected_fit_scale()
+        assert view.transform().m11() == pytest.approx(initial_fit_scale)
 
         dialog.resize(size)
         dialog.show()
@@ -213,7 +224,7 @@ def test_hidden_initial_graph_is_readable_centered_and_scrollable_at_both_sizes(
         app.processEvents()
 
         assert graph.isVisible()
-        assert view.transform().m11() == pytest.approx(1.0)
+        assert view.transform().m11() == pytest.approx(initial_fit_scale)
         first_node = graph.node_items["/do/0/for-zero"]
         first_node_view_rect = _graph_node_view_rect(view, first_node)
         assert first_node_view_rect.width() >= 160
@@ -228,12 +239,13 @@ def test_hidden_initial_graph_is_readable_centered_and_scrollable_at_both_sizes(
             app.processEvents()
             assert graph.snapshot_identity is not None
             assert graph.snapshot_identity[:2] == (scenario.workflow_id, scenario.run_id)
-            assert view.transform().m11() == pytest.approx(1.0)
+            assert view.transform().m11() == pytest.approx(expected_fit_scale())
             assert graph.event_cursor == event_payload["next_after_id"]
 
         assert len(graph.node_items) == 5
         assert view.verticalScrollBar().maximum() > view.verticalScrollBar().minimum()
-        assert view.dragMode() == QGraphicsView.DragMode.ScrollHandDrag
+        graph.graph_navigation_toolbar.set_navigation_mode("hand")
+        assert view.navigation_mode == "hand"
         graph.node_list.setCurrentRow(1)
         app.processEvents()
         assert graph.selected_node_id == "/do/0/for-many"
@@ -255,14 +267,14 @@ def test_hidden_initial_graph_is_readable_centered_and_scrollable_at_both_sizes(
         assert scrollbar.value() != before_pan
 
         _send_graph_wheel(app, view, 120)
-        assert view.transform().m11() == pytest.approx(1.15)
+        assert view.transform().m11() == pytest.approx(initial_fit_scale * 1.15)
         dialog.result_tabs.setCurrentIndex(0)
         app.processEvents()
         dialog.result_tabs.setCurrentIndex(1)
         app.processEvents()
-        assert view.transform().m11() == pytest.approx(1.15)
+        assert view.transform().m11() == pytest.approx(initial_fit_scale * 1.15)
         _send_graph_wheel(app, view, -120)
-        assert view.transform().m11() == pytest.approx(1.0)
+        assert view.transform().m11() == pytest.approx(initial_fit_scale)
 
         view.scale(1.35, 1.35)
         before_refresh_transform = view.transform()
@@ -275,11 +287,11 @@ def test_hidden_initial_graph_is_readable_centered_and_scrollable_at_both_sizes(
         other_size = QSize(720, 600) if size == QSize(900, 760) else QSize(900, 760)
         dialog.resize(other_size)
         app.processEvents()
-        assert view.transform().m11() == pytest.approx(1.35)
+        assert view.transform() == before_refresh_transform
 
         dialog.workflow_list.setCurrentRow(0)
         app.processEvents()
-        assert view.transform().m11() == pytest.approx(1.0)
+        assert view.transform().m11() == pytest.approx(expected_fit_scale())
         assert graph.snapshot_identity is not None
         assert graph.snapshot_identity[:2] == (
             scenarios[0].workflow_id,

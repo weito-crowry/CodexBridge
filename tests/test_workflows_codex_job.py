@@ -1128,7 +1128,7 @@ def test_active_v1_ledger_stays_v1_and_reconciles_without_post(
         state_root,
         port=18001,
     )
-    with pytest.raises(CodexJobConflictError, match="requires a V2 job ledger"):
+    with pytest.raises(CodexJobConflictError, match="multi-job workflows require a V2 job ledger"):
         adapter.prepare_job(
             row["workflow_id"],
             "do[1].second",
@@ -1139,7 +1139,7 @@ def test_active_v1_ledger_stays_v1_and_reconciles_without_post(
         )
     with pytest.raises(
         CodexJobConflictError,
-        match="max_jobs_per_workflow=3 requires a V2 job ledger",
+        match="multi-job workflows require a V2 job ledger",
     ):
         adapter.prepare_job(
             row["workflow_id"],
@@ -1151,7 +1151,7 @@ def test_active_v1_ledger_stays_v1_and_reconciles_without_post(
         )
     with pytest.raises(
         CodexJobConflictError,
-        match="max_jobs_per_workflow=3 requires a V2 job ledger",
+        match="multi-job workflows require a V2 job ledger",
     ):
         adapter.prepare_job(
             row["workflow_id"],

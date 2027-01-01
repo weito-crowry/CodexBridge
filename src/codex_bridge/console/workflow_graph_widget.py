@@ -1711,6 +1711,7 @@ class WorkflowExecutionGraphWidget(QWidget):
                         marker.pos(),
                         (label.boundingRect().width(), label.boundingRect().height()),
                         self._flow_direction,
+                        is_entry=side == "entry",
                         marker_size=12.0,
                         label_gap=6.0,
                     )

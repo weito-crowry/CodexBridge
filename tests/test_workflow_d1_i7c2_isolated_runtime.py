@@ -1224,7 +1224,7 @@ def test_success_projection_rereads_worker_entry_after_terminal(
     read_status_count = 0
     validation_count = 0
     read_regular_file = service_module._read_regular_file
-    validate_output = service_module.validate_output
+    validate_output = service_module.validate_strict_workflow_output
 
     def read_with_entry_publish(path: Path, *, limit: int) -> bytes:
         nonlocal read_status_count
@@ -1234,13 +1234,17 @@ def test_success_projection_rereads_worker_entry_after_terminal(
                 return completed_status
         return read_regular_file(path, limit=limit)
 
-    def count_output_validation(contract: Any, result: Any) -> Any:
+    def count_output_validation(*args: Any, **kwargs: Any) -> Any:
         nonlocal validation_count
         validation_count += 1
-        return validate_output(contract, result)
+        return validate_output(*args, **kwargs)
 
     monkeypatch.setattr(service_module, "_read_regular_file", read_with_entry_publish)
-    monkeypatch.setattr(service_module, "validate_output", count_output_validation)
+    monkeypatch.setattr(
+        service_module,
+        "validate_strict_workflow_output",
+        count_output_validation,
+    )
     inspection = _inspect_strict_projection(run_dir, row, worker_status)
 
     assert read_status_count == 2

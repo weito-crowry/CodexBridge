@@ -202,6 +202,59 @@ _CONSOLE_LANGUAGE_CALLERS = frozenset({"language_menu", "direct"})
 _CONSOLE_LANGUAGE_ROLLBACK_RESULTS = frozenset(
     {"not_needed", "readback_matches", "readback_mismatch"}
 )
+_CONSOLE_THREAD_LIST_PHASES = frozenset(
+    {
+        "http.request",
+        "http.response",
+        "http.failed",
+        "http.discarded",
+        "callback.received",
+        "callback.applied",
+        "callback.discarded",
+        "active.merge",
+        "active.suppressed",
+        "session.snapshot",
+        "render.gate",
+        "pane.render",
+    }
+)
+_CONSOLE_THREAD_LIST_KINDS = frozenset({"normal", "active", "more"})
+_CONSOLE_THREAD_LIST_CALLBACK_KEYS = frozenset({"threads", "active-threads", "threads-more"})
+_CONSOLE_THREAD_LIST_REASONS = frozenset(
+    {
+        "closing",
+        "duplicate_key",
+        "request_error",
+        "network_error",
+        "http_error",
+        "invalid_response",
+        "stale_reply",
+        "runtime_binding_consumed",
+        "invalid_payload",
+        "terminal_turn_missing",
+        "non_live_execution",
+        "terminal_turn_match",
+        "request_failed",
+        "page_hidden",
+    }
+)
+_CONSOLE_THREAD_LIST_RENDER_GATES = frozenset({"open", "page_hidden", "closing"})
+_CONSOLE_THREAD_LIST_STATES = frozenset(
+    {
+        "in_progress",
+        "needs_approval",
+        "needs_input",
+        "needs_user_input",
+        "waiting",
+        "completed",
+        "failed",
+        "interrupted",
+        "error",
+        "unknown",
+        "missing",
+    }
+)
+_THREAD_LIST_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,255}\Z")
 _SAFE_BUILD_VERSION_PATTERN = re.compile(r"[A-Za-z0-9.+_-]{1,64}\Z")
 _BRIDGE_RECOVERY_KILL_RESULTS = frozenset({"failed", "requested", "exit_or_port_release_timeout"})
 _BRIDGE_RECOVERY_RELAUNCH_RESULTS = frozenset(
@@ -276,6 +329,37 @@ _ALLOWED_FIELDS = {
     "settings_status",
     "rollback_result",
     "caller",
+    "phase",
+    "list_kind",
+    "running_only",
+    "query_limit",
+    "cursor_present",
+    "row_count",
+    "active_count",
+    "group_count",
+    "matched_count",
+    "rendered_count",
+    "session_active_count",
+    "filter_active",
+    "render_gate",
+    "callback_key",
+    "reason_code",
+    "thread_id",
+    "turn_id",
+    "state",
+    "normal_request_id",
+    "active_request_id",
+    "thread_ids",
+    "input_thread_ids",
+    "before_thread_ids",
+    "after_thread_ids",
+    "suppressed_thread_ids",
+    "session_active_ids",
+    "matched_thread_ids",
+    "rendered_thread_ids",
+    "grouped_thread_ids",
+    "active_rows",
+    "session_rows",
 }
 
 
@@ -515,6 +599,12 @@ class ObservabilityLogger:
             rollback_result=rollback_result,
             caller=caller,
         )
+
+    def console_thread_list_diagnostic(self, phase: str, **fields: object) -> None:
+        """Write bounded metadata for one opt-in Console thread-list trace."""
+        if phase not in _CONSOLE_THREAD_LIST_PHASES:
+            return
+        self._emit("console.thread_list", phase=phase, **fields)
 
     def workflow_ui_request(
         self,
@@ -1070,6 +1160,126 @@ class ObservabilityLogger:
                         value = round(float(value), 3)
                 elif key == "cancelled" and not isinstance(value, bool):
                     value = None
+                elif key == "phase":
+                    if value not in _CONSOLE_THREAD_LIST_PHASES:
+                        value = None
+                elif key == "list_kind":
+                    if value not in _CONSOLE_THREAD_LIST_KINDS:
+                        value = None
+                elif key == "callback_key":
+                    if value not in _CONSOLE_THREAD_LIST_CALLBACK_KEYS:
+                        value = None
+                elif key == "reason_code":
+                    if value not in _CONSOLE_THREAD_LIST_REASONS:
+                        value = None
+                elif key == "render_gate":
+                    if value not in _CONSOLE_THREAD_LIST_RENDER_GATES:
+                        value = None
+                elif key in {"normal_request_id", "active_request_id"}:
+                    if not is_valid_workflow_ui_request_id(value):
+                        value = None
+                elif key in {"thread_id", "turn_id"}:
+                    if (
+                        not isinstance(value, str)
+                        or _THREAD_LIST_ID_PATTERN.fullmatch(value) is None
+                    ):
+                        value = None
+                elif key == "state":
+                    if not isinstance(value, str) or value not in _CONSOLE_THREAD_LIST_STATES:
+                        value = None
+                elif key in {"running_only", "cursor_present", "filter_active"}:
+                    if not isinstance(value, bool):
+                        value = None
+                elif key in {
+                    "query_limit",
+                    "row_count",
+                    "active_count",
+                    "group_count",
+                    "matched_count",
+                    "rendered_count",
+                    "session_active_count",
+                }:
+                    if (
+                        isinstance(value, bool)
+                        or not isinstance(value, int)
+                        or not 0 <= value <= 10_000
+                    ):
+                        value = None
+                elif key in {
+                    "thread_ids",
+                    "input_thread_ids",
+                    "before_thread_ids",
+                    "after_thread_ids",
+                    "suppressed_thread_ids",
+                    "session_active_ids",
+                    "matched_thread_ids",
+                    "rendered_thread_ids",
+                }:
+                    if not isinstance(value, (tuple, list)):
+                        value = None
+                    else:
+                        value = [
+                            thread_id
+                            for thread_id in value[:600]
+                            if isinstance(thread_id, str)
+                            and _THREAD_LIST_ID_PATTERN.fullmatch(thread_id) is not None
+                        ]
+                elif key == "grouped_thread_ids":
+                    if not isinstance(value, (tuple, list)):
+                        value = None
+                    else:
+                        groups: list[list[str]] = []
+                        remaining_ids = 600
+                        for group in value[:400]:
+                            if not isinstance(group, (tuple, list)) or remaining_ids == 0:
+                                continue
+                            ids = [
+                                thread_id
+                                for thread_id in group[:remaining_ids]
+                                if isinstance(thread_id, str)
+                                and _THREAD_LIST_ID_PATTERN.fullmatch(thread_id) is not None
+                            ]
+                            if ids:
+                                groups.append(ids)
+                                remaining_ids -= len(ids)
+                        value = groups
+                elif key in {"active_rows", "session_rows"}:
+                    if not isinstance(value, (tuple, list)):
+                        value = None
+                    else:
+                        rows: list[dict[str, str]] = []
+                        for row in value[:300]:
+                            if not isinstance(row, Mapping):
+                                continue
+                            thread_id = row.get("thread_id")
+                            turn_id = row.get("turn_id")
+                            state = row.get("state")
+                            if (
+                                not isinstance(thread_id, str)
+                                or _THREAD_LIST_ID_PATTERN.fullmatch(thread_id) is None
+                                or (
+                                    turn_id is not None
+                                    and (
+                                        not isinstance(turn_id, str)
+                                        or _THREAD_LIST_ID_PATTERN.fullmatch(turn_id) is None
+                                    )
+                                )
+                                or (
+                                    state is not None
+                                    and (
+                                        not isinstance(state, str)
+                                        or state not in _CONSOLE_THREAD_LIST_STATES
+                                    )
+                                )
+                            ):
+                                continue
+                            safe_row = {"thread_id": thread_id}
+                            if turn_id is not None:
+                                safe_row["turn_id"] = turn_id
+                            if state is not None:
+                                safe_row["state"] = state
+                            rows.append(safe_row)
+                        value = rows
                 if value is not None:
                     payload[key] = value
             message = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False)

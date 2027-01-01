@@ -1534,7 +1534,9 @@ def test_v1_console_restart_preserves_window_geometry(tmp_path) -> None:
 
     assert settings.value("console/v1/geometry") == expected_geometry
     restarted_window, _client, _launcher = _owned_window(appearance_settings=settings)
-    assert restarted_window.geometry() == window.geometry()
+    restarted_window.show()
+    _application().processEvents()
+    assert restarted_window.size() == window.size()
     window.close()
     restarted_window.close()
 

@@ -296,9 +296,13 @@ def test_prepared_strict_reservation_coordinator_orders_verify_reserve_verify(
         events.append("pre-reservation")
         return original_pre(self, run_id)
 
-    def reserve(self: StrictWorkflowRequestStore, request: Any) -> Any:
+    def reserve(
+        self: StrictWorkflowRequestStore,
+        request: Any,
+        **kwargs: Any,
+    ) -> Any:
         events.append("reserve_strict")
-        return original_reserve(self, request)
+        return original_reserve(self, request, **kwargs)
 
     def verify_reserved(self: StrictWorkflowSnapshotVerifier, run_id: str) -> Any:
         events.append("verify_reserved")

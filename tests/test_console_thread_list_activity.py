@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QTreeWidgetItem
 
+import codex_bridge.console.common.thread_list_activity as activity_module
+import codex_bridge.console.thread_list_pane as pane_module
 from codex_bridge.console.common.thread_list_activity import (
     ThreadListActivityCoordinator,
     ThreadListProjection,
@@ -19,11 +21,21 @@ from codex_bridge.console.thread_state_observations import (
 class FakeClient:
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, dict[str, object] | None]] = []
+        self.diagnostic_request_ids: dict[str, str] = {}
         self.started_streams: list[int] = []
         self.stopped_streams = 0
 
-    def get_json(self, path: str, *, key: str, query: dict[str, object] | None = None) -> bool:
+    def get_json(
+        self,
+        path: str,
+        *,
+        key: str,
+        query: dict[str, object] | None = None,
+        diagnostic_request_id: str | None = None,
+    ) -> bool:
         self.requests.append((key, path, query))
+        if diagnostic_request_id is not None:
+            self.diagnostic_request_ids[key] = diagnostic_request_id
         return True
 
     def start_global_stream(self, generation: int) -> None:
@@ -75,6 +87,8 @@ class CoordinatorHarness:
                 list(projection.threads),
                 thread_statuses=projection.session.thread_turn_statuses,
                 project_names=projection.project_names,
+                normal_request_id=projection.normal_request_id,
+                active_request_id=projection.active_request_id,
             )
 
     def _render_external_running_threads(self, threads: Mapping[str, Mapping[str, object]]) -> None:
@@ -103,6 +117,157 @@ def test_thread_list_request_uses_existing_endpoint_and_limit() -> None:
             {"limit": 100, "running_only": True},
         ),
     ]
+
+
+def test_thread_list_diagnostics_are_off_by_default(monkeypatch) -> None:
+    monkeypatch.delenv("CODEX_BRIDGE_CONSOLE_ACTIVE_LIST_DIAGNOSTICS", raising=False)
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def record(phase: str, *, observer: object = None, **fields: object) -> None:
+        events.append((phase, fields))
+
+    monkeypatch.setattr(activity_module, "log_thread_list_diagnostic", record)
+    harness = CoordinatorHarness()
+
+    assert harness.coordinator.request_threads()
+
+    assert harness.client.diagnostic_request_ids == {}
+    assert events == []
+
+
+def test_active_rows_outside_page_trace_through_callback_merge_and_filter(monkeypatch) -> None:
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    monkeypatch.setenv("CODEX_BRIDGE_CONSOLE_ACTIVE_LIST_DIAGNOSTICS", "1")
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def record(phase: str, *, observer: object = None, **fields: object) -> None:
+        events.append((phase, fields))
+
+    monkeypatch.setattr(activity_module, "log_thread_list_diagnostic", record)
+    monkeypatch.setattr(pane_module, "log_thread_list_diagnostic", record)
+    pane = ThreadListPane()
+    harness = CoordinatorHarness(pane)
+    active_id = "01a2b9a7-7327-7a03-ba04-7e3bebf3e603"
+    active_turn_id = "01a2d292-1cf0-7493-b243-567096c9dd41"
+    normal_rows = [
+        {"id": f"normal-{index:03d}", "name": f"Normal {index}", "cwd": "c:/normal"}
+        for index in range(100)
+    ]
+
+    assert harness.coordinator.request_threads()
+    normal_request_id = harness.client.diagnostic_request_ids["threads"]
+    active_request_id = harness.client.diagnostic_request_ids["active-threads"]
+    harness.coordinator.note_callback_received("threads")
+    assert harness.coordinator.apply_thread_list({"threads": normal_rows})
+    harness.coordinator.note_callback_received("active-threads")
+    assert harness.coordinator.apply_active_thread_list(
+        {
+            "threads": [
+                {
+                    "id": active_id,
+                    "name": "Active outside normal page",
+                    "cwd": "c:/active",
+                    "current_execution": {
+                        "turn_id": active_turn_id,
+                        "state": "in_progress",
+                        "evidence": "live",
+                    },
+                }
+            ]
+        }
+    )
+
+    assert pane._thread_for_id(active_id) is not None
+    pane.filter_edit.setText("no-loaded-row-matches-this")
+    pane_events = [fields for phase, fields in events if phase == "pane.render"]
+    filtered = pane_events[-1]
+    assert filtered["filter_active"] is True
+    assert active_id in filtered["input_thread_ids"]
+    assert active_id not in filtered["matched_thread_ids"]
+    assert active_id not in filtered["rendered_thread_ids"]
+    assert normal_request_id != active_request_id
+    active_merge = next(fields for phase, fields in events if phase == "active.merge")
+    assert active_id in active_merge["input_thread_ids"]
+    assert active_id in active_merge["after_thread_ids"]
+    assert any(
+        phase == "callback.applied" and fields.get("request_id") == active_request_id
+        for phase, fields in events
+    )
+    assert all("no-loaded-row-matches-this" not in str(fields) for _, fields in events)
+    assert any(
+        phase == "session.snapshot" and active_id in fields.get("session_active_ids", ())
+        for phase, fields in events
+    )
+
+    pane.filter_edit.clear()
+    assert harness.coordinator.request_threads()
+    terminal_request_id = harness.client.diagnostic_request_ids["active-threads"]
+    assert harness.coordinator.update_thread_status_from_activity(
+        {
+            "thread_id": active_id,
+            "turn_id": active_turn_id,
+            "type": "turn_completed",
+            "status": "completed",
+        }
+    )
+    harness.coordinator.note_callback_received("active-threads")
+    assert harness.coordinator.apply_active_thread_list(
+        {
+            "threads": [
+                {
+                    "id": active_id,
+                    "cwd": "c:/active",
+                    "current_execution": {
+                        "turn_id": active_turn_id,
+                        "state": "in_progress",
+                        "evidence": "live",
+                    },
+                }
+            ]
+        }
+    )
+    assert any(
+        phase == "active.suppressed"
+        and fields.get("request_id") == terminal_request_id
+        and fields.get("thread_id") == active_id
+        and fields.get("turn_id") == active_turn_id
+        and fields.get("reason_code") == "terminal_turn_match"
+        for phase, fields in events
+    )
+
+
+def test_thread_list_callback_failure_and_invalid_payload_are_traced(monkeypatch) -> None:
+    monkeypatch.setenv("CODEX_BRIDGE_CONSOLE_ACTIVE_LIST_DIAGNOSTICS", "1")
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def record(phase: str, *, observer: object = None, **fields: object) -> None:
+        events.append((phase, fields))
+
+    monkeypatch.setattr(activity_module, "log_thread_list_diagnostic", record)
+    harness = CoordinatorHarness()
+
+    assert harness.coordinator.request_threads()
+    failed_request_id = harness.client.diagnostic_request_ids["active-threads"]
+    harness.coordinator.note_callback_received("active-threads")
+    assert harness.coordinator.mark_active_thread_list_failed()
+    assert any(
+        phase == "callback.applied"
+        and fields.get("request_id") == failed_request_id
+        and fields.get("reason_code") == "request_failed"
+        for phase, fields in events
+    )
+
+    assert harness.coordinator.request_threads()
+    invalid_request_id = harness.client.diagnostic_request_ids["threads"]
+    harness.coordinator.note_callback_received("threads")
+    assert not harness.coordinator.apply_thread_list({"threads": "invalid"})
+    assert any(
+        phase == "callback.discarded"
+        and fields.get("request_id") == invalid_request_id
+        and fields.get("reason_code") == "invalid_payload"
+        for phase, fields in events
+    )
 
 
 def test_managed_active_rows_merge_with_pages_and_normal_cursor_loads_more() -> None:
