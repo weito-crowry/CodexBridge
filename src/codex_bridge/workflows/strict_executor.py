@@ -3054,6 +3054,7 @@ def _execute_verified_run(
                 _execution_checkpoint_binding(manifest),
                 target_workflow_id=manifest.workflow_id,
                 current_workflow_id=DBOS.workflow_id,
+                checkpoint_invocation_domain="codexbridge.strict-v2-ped-invocation.v1",
             )
         execution_checkpoint_store: ExecutionCheckpointStore | None = None
         if (
@@ -3779,6 +3780,7 @@ def _execute_verified_d5_run(
                 _execution_checkpoint_binding(manifest),
                 target_workflow_id=manifest.workflow_id,
                 current_workflow_id=DBOS.workflow_id,
+                checkpoint_invocation_domain="codexbridge.strict-v2-ped-invocation.v1",
             )
         checkpoint_recorder: _ExecutionCheckpointRecorder | None = None
         if manifest is not None and not definition_has_d6_runtime_call(definition):

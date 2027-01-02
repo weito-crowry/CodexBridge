@@ -265,6 +265,31 @@ class BoundaryVisitResult:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class BoundaryVisitPlan:
+    visit_key: str = field(repr=False)
+    identity_sha256: str = field(repr=False)
+    expected_revision: int
+    recorded_revision: int
+    should_pause: bool
+    capture_snapshot: bool
+    replay: bool
+
+    def __repr__(self) -> str:
+        return "BoundaryVisitPlan(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PausedBoundaryVisit:
+    visit_key: str = field(repr=False)
+    identity_sha256: str = field(repr=False)
+    session_revision: int
+    invocation: NodeInvocationIdentity = field(repr=False)
+
+    def __repr__(self) -> str:
+        return "PausedBoundaryVisit(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class PermissionCommandRecord:
     command_id: str
     visit_key: str = field(repr=False)
@@ -712,6 +737,152 @@ class DebugSessionStore:
             return BoundaryVisitResult(visit_key, status, revision, False)
 
         return self._write_transaction(mutate)
+
+    def prepare_boundary_visit(self, invocation: NodeInvocationIdentity) -> BoundaryVisitPlan:
+        """Predict one PRE visit and its revision before persisting inspect data."""
+        identity_json = _identity_json(invocation)
+        identity_sha256 = _sha256(identity_json)
+        visit_key = _sha256(
+            canonical_json(
+                {
+                    "domain": "codexbridge.debug.boundary-visit.v1",
+                    "binding_sha256": self._binding_sha256,
+                    "target_workflow_id": self._target_workflow_id,
+                    "identity_sha256": identity_sha256,
+                }
+            )
+        )
+
+        def read(connection: sqlite3.Connection) -> BoundaryVisitPlan:
+            connection.execute("BEGIN")
+            try:
+                session = self._read_session_snapshot(connection)
+                existing = connection.execute(
+                    "SELECT * FROM boundary_visits WHERE session_id = ? AND visit_key = ?",
+                    (session.session_id, visit_key),
+                ).fetchone()
+                if existing is not None:
+                    visit = _visit_from_row(existing, session.session_id)
+                    if (
+                        visit.identity_json != identity_json
+                        or visit.identity_sha256 != identity_sha256
+                    ):
+                        raise DebugSessionConflict()
+                    command = connection.execute(
+                        "SELECT 1 FROM permission_commands WHERE session_id = ? AND visit_key = ?",
+                        (session.session_id, visit_key),
+                    ).fetchone()
+                    capture_snapshot = visit.status in {"PAUSED", "PERMIT_RECORDED"} or (
+                        visit.status == "PASSED" and command is not None
+                    )
+                    result = BoundaryVisitPlan(
+                        visit_key=visit_key,
+                        identity_sha256=identity_sha256,
+                        expected_revision=session.revision,
+                        recorded_revision=existing["recorded_revision"],
+                        should_pause=visit.status == "PAUSED",
+                        capture_snapshot=capture_snapshot,
+                        replay=True,
+                    )
+                    connection.execute("COMMIT")
+                    return result
+
+                _ensure_open(session)
+                if session.state == "PAUSED":
+                    raise DebugSessionConflict()
+                step_after_permit = False
+                if session.state == "PERMIT_RECORDED":
+                    if session.current_visit_key is None:
+                        raise DebugSessionConflict()
+                    command_row = connection.execute(
+                        "SELECT * FROM permission_commands WHERE session_id = ? AND visit_key = ?",
+                        (session.session_id, session.current_visit_key),
+                    ).fetchone()
+                    if command_row is None:
+                        raise DebugSessionConflict()
+                    command = _command_from_row(
+                        command_row,
+                        expected_binding_sha256=self._binding_sha256,
+                        expected_target_workflow_id=self._target_workflow_id,
+                        expected_run_id=self._binding.run_id,
+                    )
+                    step_after_permit = command.command == "STEP"
+                breakpoint_hit = (
+                    connection.execute(
+                        """
+                    SELECT 1 FROM breakpoints
+                    WHERE enabled = 1 AND node_pointer = ?
+                      AND (scope IS NULL OR scope = ?)
+                    LIMIT 1
+                    """,
+                        (invocation.node_pointer, invocation.scope),
+                    ).fetchone()
+                    is not None
+                )
+                should_pause = step_after_permit or breakpoint_hit
+                result = BoundaryVisitPlan(
+                    visit_key=visit_key,
+                    identity_sha256=identity_sha256,
+                    expected_revision=session.revision,
+                    recorded_revision=session.revision + 1,
+                    should_pause=should_pause,
+                    capture_snapshot=should_pause,
+                    replay=False,
+                )
+                connection.execute("COMMIT")
+                return result
+            except Exception:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+        return self._read(read)
+
+    def read_paused_boundary_visit(
+        self, visit_key: str, *, expected_revision: int
+    ) -> PausedBoundaryVisit:
+        _validate_sha256_value(visit_key)
+        _validate_revision(expected_revision)
+
+        def read(connection: sqlite3.Connection) -> PausedBoundaryVisit:
+            connection.execute("BEGIN")
+            try:
+                session = self._read_session_snapshot(connection)
+                if (
+                    session.state != "PAUSED"
+                    or session.revision != expected_revision
+                    or session.current_visit_key != visit_key
+                ):
+                    raise DebugSessionConflict()
+                row = connection.execute(
+                    "SELECT * FROM boundary_visits WHERE session_id = ? AND visit_key = ?",
+                    (session.session_id, visit_key),
+                ).fetchone()
+                if row is None:
+                    raise DebugSessionNotFound()
+                visit = _visit_from_row(row, session.session_id)
+                if visit.status != "PAUSED" or row["recorded_revision"] != session.revision:
+                    raise DebugSessionConflict()
+                identity_value = parse_strict_json(visit.identity_json)
+                invocation = _identity_from_value(identity_value)
+                result = PausedBoundaryVisit(
+                    visit_key=visit_key,
+                    identity_sha256=visit.identity_sha256,
+                    session_revision=session.revision,
+                    invocation=invocation,
+                )
+                connection.execute("COMMIT")
+                return result
+            except Exception:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+        return self._read(read)
 
     def read_boundary_visit(self, visit_key: str) -> BoundaryVisitResult:
         _validate_sha256_value(visit_key)
@@ -1381,6 +1552,10 @@ def _identity_json(identity: NodeInvocationIdentity) -> str:
 
 
 def _validate_identity_value(value: Any) -> None:
+    _identity_from_value(value)
+
+
+def _identity_from_value(value: Any) -> NodeInvocationIdentity:
     try:
         if type(value) is not dict or set(value) != {
             "execution_id",
@@ -1408,6 +1583,7 @@ def _validate_identity_value(value: Any) -> None:
         )
         if _identity_json(identity) != canonical_json(value):
             raise ValueError
+        return identity
     except Exception:
         raise DebugSessionStorageUnavailable() from None
 
