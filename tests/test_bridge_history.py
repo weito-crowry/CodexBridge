@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -217,6 +218,201 @@ async def test_threads_history_omits_reasoning_thread_items(allowed_dir) -> None
     assert "reasoning item" not in str(detail)
     assert "reasoning summary" not in str(detail)
     assert "reasoning content" not in str(detail)
+
+
+@pytest.mark.asyncio
+async def test_paginated_thread_detail_uses_turn_and_item_pages_with_explicit_cursors(
+    allowed_dir,
+) -> None:
+    bridge, app, _ = make_bridge(allowed_dir)
+    app.thread_cwds["paginated-thread"] = str(allowed_dir)
+    app.thread_history_modes["paginated-thread"] = "paginated"
+    original_request = app.request
+
+    async def paged_request(method: str, params: dict[str, object]) -> dict[str, object]:
+        if method == "thread/read":
+            return await original_request(method, params)
+        app.calls.append((method, dict(params)))
+        if method == "thread/turns/list":
+            return {
+                "data": [
+                    {"id": "turn-1", "status": "completed", "itemsView": "notLoaded"},
+                    {"id": "turn-2", "status": "completed", "itemsView": "notLoaded"},
+                ],
+                "nextCursor": "turns-next",
+            }
+        assert method == "thread/items/list"
+        assert params["turnId"] == "turn-1"
+        return {
+            "data": [
+                {
+                    "turnId": "turn-1",
+                    "item": {"id": "message-1", "type": "agentMessage", "text": "Page one"},
+                }
+            ],
+            "nextCursor": "items-next",
+            "backwardsCursor": "items-back",
+        }
+
+    app.request = paged_request  # type: ignore[method-assign]
+
+    detail = await bridge.threads(
+        "paginated-thread", include_history=True, limit=1, cursor="turns-cursor"
+    )
+
+    assert app.calls == [
+        ("thread/read", {"threadId": "paginated-thread", "includeTurns": False}),
+        (
+            "thread/turns/list",
+            {
+                "threadId": "paginated-thread",
+                "limit": 1,
+                "sortDirection": "desc",
+                "itemsView": "notLoaded",
+                "cursor": "turns-cursor",
+            },
+        ),
+        (
+            "thread/items/list",
+            {
+                "threadId": "paginated-thread",
+                "turnId": "turn-1",
+                "limit": 20,
+                "sortDirection": "desc",
+            },
+        ),
+    ]
+    assert detail["next_cursor"] == "turns-next"
+    assert detail["truncated"] is True
+    turn = detail["thread"]["turns"][0]
+    assert turn["items"] == [{"id": "message-1", "type": "agentMessage", "text": "Page one"}]
+    assert turn["items_next_cursor"] == "items-next"
+    assert turn["items_backwards_cursor"] == "items-back"
+    assert turn["items_truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_paginated_turn_and_item_next_pages_forward_opaque_cursors_unchanged(
+    allowed_dir,
+) -> None:
+    bridge, app, _ = make_bridge(allowed_dir)
+    app.thread_cwds["paginated-thread"] = str(allowed_dir)
+    app.thread_history_modes["paginated-thread"] = "paginated"
+    original_request = app.request
+    turn_cursor = json.dumps({"opaque": "turn-page-two"}, separators=(",", ":"))
+    item_cursor = json.dumps({"opaque": "item-page-two"}, separators=(",", ":"))
+
+    async def paged_request(method: str, params: dict[str, object]) -> dict[str, object]:
+        if method == "thread/read":
+            return await original_request(method, params)
+        app.calls.append((method, dict(params)))
+        if method == "thread/turns/list":
+            if params.get("cursor") is None:
+                return {
+                    "data": [{"id": "turn-page-one", "status": "completed"}],
+                    "nextCursor": turn_cursor,
+                }
+            assert params["cursor"] == turn_cursor
+            return {
+                "data": [{"id": "turn-page-two", "status": "completed"}],
+                "nextCursor": None,
+            }
+        assert method == "thread/items/list"
+        if params.get("cursor") is None:
+            return {
+                "data": [
+                    {
+                        "turnId": params["turnId"],
+                        "item": {"id": "item-page-one", "type": "agentMessage", "text": "one"},
+                    }
+                ],
+                "nextCursor": item_cursor,
+            }
+        assert params["cursor"] == item_cursor
+        return {
+            "data": [
+                {
+                    "turnId": params["turnId"],
+                    "item": {"id": "item-page-two", "type": "agentMessage", "text": "two"},
+                }
+            ],
+            "nextCursor": None,
+        }
+
+    app.request = paged_request  # type: ignore[method-assign]
+
+    first_turn_page = await bridge.read_thread_turns("paginated-thread", limit=1)
+    second_turn_page = await bridge.read_thread_turns(
+        "paginated-thread", limit=1, cursor=first_turn_page["next_cursor"]
+    )
+    first_item_page = await bridge.read_thread_items(
+        "paginated-thread", turn_id="turn-page-one", limit=1
+    )
+    second_item_page = await bridge.read_thread_items(
+        "paginated-thread",
+        turn_id="turn-page-one",
+        limit=1,
+        cursor=first_item_page["next_cursor"],
+    )
+
+    assert first_turn_page["turns"][0]["id"] == "turn-page-one"
+    assert first_turn_page["next_cursor"] == turn_cursor
+    assert second_turn_page["turns"][0]["id"] == "turn-page-two"
+    assert first_item_page["items"][0]["item"]["id"] == "item-page-one"
+    assert first_item_page["next_cursor"] == item_cursor
+    assert second_item_page["items"][0]["item"]["id"] == "item-page-two"
+    turn_calls = [params for method, params in app.calls if method == "thread/turns/list"]
+    item_calls = [params for method, params in app.calls if method == "thread/items/list"]
+    assert [params.get("cursor") for params in turn_calls] == [None, turn_cursor]
+    assert [params.get("sortDirection") for params in turn_calls] == ["desc", "desc"]
+    assert [params.get("cursor") for params in item_calls] == [None, item_cursor]
+    assert [params.get("sortDirection") for params in item_calls] == ["desc", "desc"]
+
+
+@pytest.mark.asyncio
+async def test_paginated_thread_detail_isolates_item_page_failure(allowed_dir) -> None:
+    bridge, app, _ = make_bridge(allowed_dir)
+    app.thread_cwds["paginated-thread"] = str(allowed_dir)
+    app.thread_history_modes["paginated-thread"] = "paginated"
+    original_request = app.request
+
+    async def paged_request(method: str, params: dict[str, object]) -> dict[str, object]:
+        if method == "thread/read":
+            return await original_request(method, params)
+        app.calls.append((method, dict(params)))
+        if method == "thread/turns/list":
+            return {
+                "data": [
+                    {"id": "turn-failed", "status": "completed"},
+                    {"id": "turn-ok", "status": "completed"},
+                ]
+            }
+        if params["turnId"] == "turn-failed":
+            raise RuntimeError("reader rejected a large response")
+        return {
+            "data": [
+                {
+                    "turnId": "turn-ok",
+                    "item": {"id": "message-ok", "type": "agentMessage", "text": "ok"},
+                }
+            ]
+        }
+
+    app.request = paged_request  # type: ignore[method-assign]
+
+    detail = await bridge.threads("paginated-thread", include_history=True, limit=2)
+
+    turns = detail["thread"]["turns"]
+    assert turns[0]["items_error"] == "unavailable"
+    assert turns[0]["items_truncated"] is True
+    assert turns[1]["items"][0]["id"] == "message-ok"
+    assert detail["truncated"] is True
+    assert [method for method, _params in app.calls] == [
+        "thread/read",
+        "thread/turns/list",
+        "thread/items/list",
+        "thread/items/list",
+    ]
 
 
 @pytest.mark.asyncio

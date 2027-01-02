@@ -540,9 +540,11 @@ rows with `overflow: true`, `truncated: true`, and
 does not support paging; overflow means additional rows may exist. `thread_id`,
 `include_history=true`, and a non-null `cursor` cannot be combined with local `running_only=true`.
 No App Server-wide scan or exact total is provided, so this view can omit a thread that is running
-but not present in Bridge's current observations. With the default `running_only=false`, the
-existing user-selected `limit`, cursor pagination, and single-thread/history behavior remain in
-effect. Remote targets continue to receive the caller's existing `limit` and cursor arguments and
+but not present in Bridge's current observations. Metadata read failures are isolated per candidate;
+a managed candidate can fall back to its validated live Bridge state, while an unconfirmed candidate
+is not promoted to running. With the default `running_only=false`, the existing user-selected
+`limit`, cursor pagination, and single-thread/history behavior remain in effect. Remote targets
+continue to receive the caller's existing `limit` and cursor arguments and
 retain their upstream pagination behavior; a remote that does not support `running_only=true`
 returns its normal safe upstream tool error.
 
@@ -551,7 +553,13 @@ and attention fields. An external estimate can coexist with an older persisted t
 List calls do not read every thread's history: unobserved `last_turn` is `unknown`; request an
 individual status to populate its cached persisted outcome. Read the final assistant answer from
 `codex_threads(thread_id, include_history=true)` within the existing history availability limits.
-The last-turn observation time describes its evidence, not guaranteed current external activity.
+For paginated threads this returns one bounded turn page and one bounded item page per turn.
+Top-level `next_cursor` and `backwards_cursor` page turns; `truncated` is true when more turns or
+items remain. Each turn exposes `items_next_cursor` and `items_backwards_cursor` when its item
+history has more pages. Legacy thread history retains its existing response shape. Console combines
+the running view with its normal thread-list page and offers cursor-based loading for additional
+normal pages. The last-turn observation time describes its evidence, not guaranteed current
+external activity.
 
 One Bridge-owned scanner reuses the existing incremental JSONL parser. Console's normal entry
 does not start another scanner. The existing global UI SSE stream sends the initial cached

@@ -277,33 +277,46 @@ class V2Header(QWidget):
 
     def layout_for_width(self, width: int) -> None:
         compact_header = width < 1_120
-        narrow_header = width < 760
+        narrow_header = width < 960
+        ultra_compact_header = width < 560
         compact_brand = width < 800
         compact_settings = width < 600
         self.mode_group_widget.setMaximumHeight(16_777_215)
-        self.brand_layout.setSpacing(6 if narrow_header else 10)
+        compact_context_action = self.new_action_button.parentWidget() is self.brand_group
+        self.brand_layout.setSpacing(
+            0 if ultra_compact_header or compact_context_action else 6 if narrow_header else 10
+        )
         self._mode_layout.setContentsMargins(
             2 if compact_header else 4,
             1 if narrow_header else 4,
             2 if compact_header else 4,
             1 if narrow_header else 4,
         )
-        icon_base_size = 26 if compact_header else 28
+        icon_base_size = 24 if narrow_header else 26 if compact_header else 28
         icon_size = max(
             icon_base_size,
             self.brand_icon_label.sizeHint().width(),
             self.brand_icon_label.sizeHint().height(),
         )
         self.brand_icon_label.setFixedSize(icon_size, icon_size)
+        if narrow_header:
+            self.navigation_toggle_button.setFixedWidth(32)
+        else:
+            self.navigation_toggle_button.setMinimumWidth(30)
+            self.navigation_toggle_button.setMaximumWidth(16_777_215)
         self.brand_label.setVisible(not compact_brand)
         if compact_brand:
             self.brand_label.setFixedHeight(26)
         else:
             self.brand_label.setMaximumHeight(16_777_215)
             self.brand_label.setMinimumHeight(30)
+        self.brand_label.setProperty("compactHeader", compact_header)
+        self.brand_label.style().unpolish(self.brand_label)
+        self.brand_label.style().polish(self.brand_label)
         for button in (self.thread_button, self.workflow_button):
             button.setMaximumHeight(16_777_215)
             button.setProperty("compactHeader", compact_header)
+            button.setProperty("narrowHeader", ultra_compact_header)
             button.style().unpolish(button)
             button.style().polish(button)
             if narrow_header:
@@ -315,7 +328,9 @@ class V2Header(QWidget):
             if compact_header:
                 button.setMinimumWidth(0)
                 button.setMinimumWidth(
-                    max(
+                    max(44, button.fontMetrics().horizontalAdvance(button.text()) + 10)
+                    if ultra_compact_header
+                    else max(
                         56,
                         button.fontMetrics().horizontalAdvance(button.text()) + 20,
                         button.sizeHint().width(),
@@ -324,12 +339,13 @@ class V2Header(QWidget):
             else:
                 button.setMinimumWidth(120)
         mode_margins = self._mode_layout.contentsMargins()
-        minimum_mode_width = (
+        minimum_mode_width = max(
+            self._mode_layout.sizeHint().width(),
             sum(button.minimumWidth() for button in (self.thread_button, self.workflow_button))
             + self._mode_layout.spacing()
             + mode_margins.left()
             + mode_margins.right()
-            + 2
+            + 8,
         )
         self.mode_group_widget.setMinimumWidth(minimum_mode_width if compact_header else 320)
         self.mode_group_widget.setMinimumHeight(
@@ -355,7 +371,9 @@ class V2Header(QWidget):
         if compact_settings:
             self.settings_button.setMinimumWidth(0)
             self.settings_button.setMaximumWidth(16_777_215)
-            self.settings_button.setFixedWidth(max(44, self.settings_button.sizeHint().width()))
+            self.settings_button.setFixedWidth(
+                44 if ultra_compact_header else max(44, self.settings_button.sizeHint().width())
+            )
         else:
             self.settings_button.setMinimumWidth(30)
             self.settings_button.setMaximumWidth(16_777_215)
@@ -364,7 +382,10 @@ class V2Header(QWidget):
             self.new_action_button.style().unpolish(self.new_action_button)
             self.new_action_button.style().polish(self.new_action_button)
             if self._context_action_collapsed:
-                self.new_action_button.setFixedSize(28, 24 if narrow_header else 28)
+                self.new_action_button.setFixedSize(
+                    24 if narrow_header else 28,
+                    24 if narrow_header else 28,
+                )
             else:
                 self.new_action_button.setMinimumSize(0, 30 if not compact_header else 24)
                 self.new_action_button.setMaximumSize(16_777_215, 16_777_215)
@@ -384,11 +405,25 @@ class V2Header(QWidget):
             self.layout_grid.setContentsMargins(18, 12, 18, 12)
             self.layout_grid.setHorizontalSpacing(10)
         self.layout_grid.setVerticalSpacing(0)
-        side_minimum_width = max(
-            self.brand_group.sizeHint().width(), self.right_header.sizeHint().width()
+        left_minimum_width = self.brand_group.minimumSizeHint().width()
+        center_minimum_width = self.mode_group_widget.minimumWidth()
+        right_minimum_width = self.right_header.sizeHint().width()
+        margins = self.layout_grid.contentsMargins()
+        available_columns_width = (
+            width - margins.left() - margins.right() - 2 * self.layout_grid.horizontalSpacing()
         )
-        self.layout_grid.setColumnMinimumWidth(0, side_minimum_width)
-        self.layout_grid.setColumnMinimumWidth(2, side_minimum_width)
+        maximum_right_width = available_columns_width - left_minimum_width - center_minimum_width
+        symmetric_side_width = max(left_minimum_width, right_minimum_width)
+        if 2 * symmetric_side_width + center_minimum_width <= available_columns_width:
+            left_column_width = symmetric_side_width
+            right_column_width = symmetric_side_width
+        else:
+            left_column_width = left_minimum_width
+            right_column_width = max(right_minimum_width, left_minimum_width - 112)
+            if maximum_right_width >= right_minimum_width:
+                right_column_width = min(right_column_width, maximum_right_width)
+        self.layout_grid.setColumnMinimumWidth(0, left_column_width)
+        self.layout_grid.setColumnMinimumWidth(2, right_column_width)
         for widget in (self.brand_group, self.mode_group_widget, self.right_header):
             self.layout_grid.removeWidget(widget)
         for widget in self._right_controls:
@@ -801,6 +836,12 @@ class ConsoleV2Shell(QWidget):
 
     def layout_for_width(self, width: int) -> None:
         self.header.layout_for_width(width)
+        if width < 560:
+            self.connection_status_label.setMaximumWidth(110)
+            self.usage_status_label.setMaximumWidth(120)
+        else:
+            self.connection_status_label.setMaximumWidth(170)
+            self.usage_status_label.setMaximumWidth(250)
 
     def resize_for_width(self, width: int) -> None:
         self.layout_for_width(width)

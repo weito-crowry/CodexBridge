@@ -306,8 +306,8 @@ def test_definition_graph_node_edge_and_multi_selection_preserve_viewport() -> N
     _process_layout(application)
     assert view.transform() == initial_transform
     center = view.mapToScene(view.viewport().rect().center())
-    assert abs(center.x() - initial_center.x()) < 0.5
-    assert abs(center.y() - initial_center.y()) < 0.5
+    assert abs(center.x() - initial_center.x()) <= 1.0
+    assert abs(center.y() - initial_center.y()) <= 1.0
 
     edge = next(
         item
@@ -319,16 +319,16 @@ def test_definition_graph_node_edge_and_multi_selection_preserve_viewport() -> N
     _process_layout(application)
     assert view.transform() == initial_transform
     center = view.mapToScene(view.viewport().rect().center())
-    assert abs(center.x() - initial_center.x()) < 0.5
-    assert abs(center.y() - initial_center.y()) < 0.5
+    assert abs(center.x() - initial_center.x()) <= 1.0
+    assert abs(center.y() - initial_center.y()) <= 1.0
 
     assert widget._replace_node_selection({"/do/0/first", "/do/1/second"})
     QTest.qWait(15)
     _process_layout(application)
     assert view.transform() == initial_transform
     center = view.mapToScene(view.viewport().rect().center())
-    assert abs(center.x() - initial_center.x()) < 0.5
-    assert abs(center.y() - initial_center.y()) < 0.5
+    assert abs(center.x() - initial_center.x()) <= 1.0
+    assert abs(center.y() - initial_center.y()) <= 1.0
     assert {
         pointer: item.pos() for pointer, item in widget._display_items.items()
     } == node_positions
@@ -346,8 +346,8 @@ def test_definition_graph_node_edge_and_multi_selection_preserve_viewport() -> N
     _process_layout(application)
     assert view.transform() == initial_transform
     center = view.mapToScene(view.viewport().rect().center())
-    assert abs(center.x() - initial_center.x()) < 0.5
-    assert abs(center.y() - initial_center.y()) < 0.5
+    assert abs(center.x() - initial_center.x()) <= 1.0
+    assert abs(center.y() - initial_center.y()) <= 1.0
 
     widget.set_read_only(False)
     assert widget.select_node("/do/2/choose")

@@ -174,6 +174,32 @@ def test_api_client_uses_fixed_base_url_and_finished_json_callback() -> None:
     assert reply.deleted
 
 
+@pytest.mark.parametrize(("running_only", "expected_value"), [(True, "true"), (False, "false")])
+def test_api_client_serializes_boolean_query_values_as_lowercase(
+    running_only: bool, expected_value: str
+) -> None:
+    _application()
+    manager = FakeManager([FakeReply(b'{"threads":[]}')])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+
+    assert client.get_json(
+        "/ui-api/threads",
+        key="threads",
+        query={
+            "limit": 100,
+            "running_only": running_only,
+            "cursor": "a b&c/d",
+            "optional": None,
+            "legacy": 1,
+        },
+    )
+
+    assert bytes(manager.requests[0].url().toEncoded()).decode("ascii") == (
+        "http://127.0.0.1:8001/ui-api/threads?limit=100"
+        f"&running_only={expected_value}&cursor=a%20b%26c/d&legacy=1"
+    )
+
+
 def test_api_client_suppresses_duplicate_key_and_maps_network_error() -> None:
     _application()
     first = FakeReply(b"{}")
@@ -190,6 +216,74 @@ def test_api_client_suppresses_duplicate_key_and_maps_network_error() -> None:
     second.finished.emit()
 
     assert failures == [("health", "Bridge unavailable")]
+
+
+def test_api_client_traces_actual_thread_list_http_response_and_failure(
+    tmp_path, monkeypatch
+) -> None:
+    from codex_bridge.observability import ObservabilityLogger
+
+    monkeypatch.setenv("CODEX_BRIDGE_CONSOLE_ACTIVE_LIST_DIAGNOSTICS", "1")
+    log_path = tmp_path / "console-observability.jsonl"
+    observer = ObservabilityLogger(log_path)
+    active_id = "01a2b9a7-7327-7a03-ba04-7e3bebf3e603"
+    active_turn_id = "01a2d292-1cf0-7493-b243-567096c9dd41"
+    response = FakeReply(
+        json.dumps(
+            {
+                "threads": [
+                    {
+                        "id": active_id,
+                        "name": "private title",
+                        "preview": "private preview",
+                        "cwd": "private cwd",
+                        "current_execution": {
+                            "turn_id": active_turn_id,
+                            "state": "in_progress",
+                            "evidence": "live",
+                        },
+                    }
+                ]
+            }
+        ).encode()
+    )
+    failure = FakeReply(b"private response body", status=503)
+    manager = FakeManager([response, failure])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager, observer=observer)
+
+    assert client.get_json(
+        "/ui-api/threads",
+        key="active-threads",
+        query={"limit": 100, "running_only": True},
+        diagnostic_request_id="a" * 32,
+    )
+    response.finished.emit()
+    assert client.get_json(
+        "/ui-api/threads",
+        key="threads",
+        query={"limit": 100},
+        diagnostic_request_id="b" * 32,
+    )
+    failure.finished.emit()
+
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    http_events = [record for record in records if record["phase"].startswith("http.")]
+    assert [(record["phase"], record["request_id"]) for record in http_events] == [
+        ("http.request", "a" * 32),
+        ("http.response", "a" * 32),
+        ("http.request", "b" * 32),
+        ("http.failed", "b" * 32),
+    ]
+    assert http_events[1]["running_only"] is True
+    assert http_events[1]["active_rows"] == [
+        {"thread_id": active_id, "turn_id": active_turn_id, "state": "in_progress"}
+    ]
+    assert http_events[-1]["reason_code"] == "http_error"
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "private title" not in log_text
+    assert "private preview" not in log_text
+    assert "private cwd" not in log_text
+    assert "private response body" not in log_text
 
 
 def test_aborted_json_group_cannot_deliver_an_old_reply_to_a_reused_key() -> None:

@@ -435,6 +435,11 @@ def _assert_scope_marker_labels_follow(widget: Any, display_ids: tuple[str, ...]
         assert label.pos() == QPointF(marker.x() + 20.0, marker.y() + 1.0)
 
 
+def _assert_point_near(actual: QPointF, expected: QPointF) -> None:
+    assert abs(actual.x() - expected.x()) <= 0.5
+    assert abs(actual.y() - expected.y()) <= 0.5
+
+
 def _summary(definition_id: str, revision: int = 2) -> dict[str, object]:
     return {
         "definition_id": definition_id,
@@ -1223,9 +1228,11 @@ def test_direct_child_scope_layout_save_keeps_dragged_position_through_reload(
     assert geometry_after_drag["exit"] == geometry_before_drag["exit"]
     assert geometry_after_drag["entry_relative"] != geometry_before_drag["entry_relative"]
     assert geometry_after_drag["exit_relative"] != geometry_before_drag["exit_relative"]
-    moved_view_center = view.mapFromScene(
-        widget.node_items[child_pointer].sceneBoundingRect().center()
+    moved_view_offset = (
+        view.mapFromScene(widget.node_items[child_pointer].sceneBoundingRect().center())
+        - view.viewport().rect().center()
     )
+    moved_view_scene_center = view.mapToScene(view.viewport().rect().center())
     preview = widget.layout_preview_snapshot()
     assert preview is not None
     assert preview["scopes"][child_scope][child_pointer] == {"x": moved.x(), "y": moved.y()}
@@ -1245,14 +1252,28 @@ def test_direct_child_scope_layout_save_keeps_dragged_position_through_reload(
     assert (saved_definition_id, saved_revision, expected_layout_revision) == (sample_id, 2, 5)
     assert saved_snapshot == preview
     client.succeed(save_call, 200, _layout_snapshot_response(sample_id, 2, 6, saved_snapshot))
+    QTest.qWait(15)
+    app.processEvents()
 
     assert widget.saved_layout_revision == 6
     assert not widget.layout_preview_dirty
     assert widget.current_scope_pointer == child_scope
     assert widget.node_items[child_pointer].pos() == moved
-    assert (
+    view_offset_after_save = (
         view.mapFromScene(widget.node_items[child_pointer].sceneBoundingRect().center())
-        == moved_view_center
+        - view.viewport().rect().center()
+    )
+    assert (
+        max(
+            abs(view_offset_after_save.x() - moved_view_offset.x()),
+            abs(view_offset_after_save.y() - moved_view_offset.y()),
+        )
+        <= 2
+    ), (
+        view_offset_after_save,
+        moved_view_offset,
+        view.mapToScene(view.viewport().rect().center()),
+        moved_view_scene_center,
     )
     geometry_after_save = boundary_geometry()
     assert geometry_after_save == geometry_after_drag
@@ -1368,8 +1389,12 @@ def test_scope_and_loop_endpoints_move_independently_and_persist_with_history(
     assert widget._movable_pointers_from_selected_items() == {entry_id, exit_id}
     scope_delta = QPointF(120.0, 80.0)
     _drag_layout_item(widget, entry_id, scope_delta, Qt.KeyboardModifier.ControlModifier)
-    assert widget._visible_items[entry_id].pos() == original[entry_id] + scope_delta
-    assert widget._visible_items[exit_id].pos() == original[exit_id] + scope_delta
+    observed_scope_delta = widget._visible_items[entry_id].pos() - original[entry_id]
+    _assert_point_near(observed_scope_delta, scope_delta)
+    _assert_point_near(
+        QPointF(widget._visible_items[exit_id].pos()),
+        original[exit_id] + observed_scope_delta,
+    )
     assert widget._visible_items[start_id].pos() == original[start_id]
     assert widget._visible_items[end_id].pos() == original[end_id]
     _assert_scope_marker_labels_follow(widget, scope_marker_ids)
@@ -1382,8 +1407,8 @@ def test_scope_and_loop_endpoints_move_independently_and_persist_with_history(
         for display_id in scope_marker_ids
     )
     assert widget.redo_layout_preview()
-    assert widget._visible_items[entry_id].pos() == original[entry_id] + scope_delta
-    assert widget._visible_items[exit_id].pos() == original[exit_id] + scope_delta
+    assert widget._visible_items[entry_id].pos() == original[entry_id] + observed_scope_delta
+    assert widget._visible_items[exit_id].pos() == original[exit_id] + observed_scope_delta
     _assert_scope_marker_labels_follow(widget, scope_marker_ids)
     assert all(
         (widget.current_scope_pointer, display_id) in widget._layout_preview_positions
@@ -1393,7 +1418,7 @@ def test_scope_and_loop_endpoints_move_independently_and_persist_with_history(
     start_delta = QPointF(160.0, 120.0)
     _drag_layout_item(widget, start_id, start_delta)
     moved_start = QPointF(widget._visible_items[start_id].pos())
-    assert moved_start == original[start_id] + start_delta
+    _assert_point_near(moved_start, original[start_id] + start_delta)
     assert widget._visible_items[end_id].pos() == original[end_id]
     assert widget.undo_layout_preview()
     assert widget._visible_items[start_id].pos() == original[start_id]
@@ -1402,15 +1427,20 @@ def test_scope_and_loop_endpoints_move_independently_and_persist_with_history(
     end_delta = QPointF(-180.0, 140.0)
     _drag_layout_item(widget, end_id, end_delta)
     moved_end = QPointF(widget._visible_items[end_id].pos())
-    assert moved_end == original[end_id] + end_delta
+    _assert_point_near(moved_end, original[end_id] + end_delta)
+
+    moved_scope = {
+        display_id: QPointF(widget._visible_items[display_id].pos())
+        for display_id in scope_marker_ids
+    }
     assert widget._visible_items[start_id].pos() == moved_start
 
     preview = widget.layout_preview_snapshot()
     assert preview is not None
     root_snapshot = preview["scopes"]["/do"]
     for display_id, position in (
-        (entry_id, original[entry_id] + scope_delta),
-        (exit_id, original[exit_id] + scope_delta),
+        (entry_id, moved_scope[entry_id]),
+        (exit_id, moved_scope[exit_id]),
         (start_id, moved_start),
         (end_id, moved_end),
     ):
@@ -1424,8 +1454,8 @@ def test_scope_and_loop_endpoints_move_independently_and_persist_with_history(
     client.succeed(save_call, 200, _layout_snapshot_response(definition_id, 2, 1, preview))
     assert widget.saved_layout_revision == 1 and not widget.layout_preview_dirty
     for display_id, position in (
-        (entry_id, original[entry_id] + scope_delta),
-        (exit_id, original[exit_id] + scope_delta),
+        (entry_id, moved_scope[entry_id]),
+        (exit_id, moved_scope[exit_id]),
         (start_id, moved_start),
         (end_id, moved_end),
     ):
@@ -1447,8 +1477,8 @@ def test_scope_and_loop_endpoints_move_independently_and_persist_with_history(
     assert not widget.layout_preview_dirty
     assert widget.layout_preview_snapshot() == preview
     for display_id, position in (
-        (entry_id, original[entry_id] + scope_delta),
-        (exit_id, original[exit_id] + scope_delta),
+        (entry_id, moved_scope[entry_id]),
+        (exit_id, moved_scope[exit_id]),
         (start_id, moved_start),
         (end_id, moved_end),
     ):

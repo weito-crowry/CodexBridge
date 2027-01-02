@@ -34,12 +34,20 @@ class FakeBridge:
         include_history: bool = False,
         limit: int = 20,
         cursor: str | None = None,
+        running_only: bool = False,
     ) -> dict[str, Any]:
+        thread_kwargs: dict[str, Any] = {
+            "include_history": include_history,
+            "limit": limit,
+            "cursor": cursor,
+        }
+        if running_only:
+            thread_kwargs["running_only"] = True
         self.calls.append(
             (
                 "threads",
                 (thread_id,),
-                {"include_history": include_history, "limit": limit, "cursor": cursor},
+                thread_kwargs,
             )
         )
         if thread_id == "outside":
@@ -293,6 +301,63 @@ async def test_ui_api_get_endpoints_delegate_to_read_only_bridge(tmp_path) -> No
         "turns",
         "items",
         "status",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("turn_id", "expected_current_execution"),
+    [
+        (None, {"state": "in_progress", "evidence": "live"}),
+        ("turn-ui-1", {"state": "in_progress", "evidence": "live", "turn_id": "turn-ui-1"}),
+    ],
+)
+async def test_ui_api_threads_accepts_running_only_for_console_active_rows(
+    tmp_path, turn_id, expected_current_execution
+) -> None:
+    class LiveExecutionBridge(FakeBridge):
+        async def threads(
+            self,
+            thread_id: str | None = None,
+            *,
+            include_history: bool = False,
+            limit: int = 20,
+            cursor: str | None = None,
+            running_only: bool = False,
+        ) -> dict[str, Any]:
+            result = await super().threads(
+                thread_id,
+                include_history=include_history,
+                limit=limit,
+                cursor=cursor,
+                running_only=running_only,
+            )
+            if running_only and isinstance(result.get("threads"), list):
+                result["threads"][0]["current_execution"] = {
+                    "state": "in_progress",
+                    "evidence": "live",
+                    "turn_id": turn_id,
+                    "source": "bridge",
+                    "reason": "managed_turn",
+                }
+            return result
+
+    bridge = LiveExecutionBridge()
+    app = create_ui_app(bridge, ActivityStore(), config(tmp_path))
+
+    response = await _route(app, "/ui-api/threads").endpoint(
+        _request("/ui-api/threads", "limit=100&running_only=true")
+    )
+
+    thread = (await _json_response(response))["threads"][0]
+    assert thread["id"] == "thread-1"
+    assert thread["current_execution"] == expected_current_execution
+    assert bridge.calls == [
+        (
+            "threads",
+            (None,),
+            {"include_history": False, "limit": 100, "cursor": None, "running_only": True},
+        )
     ]
 
 

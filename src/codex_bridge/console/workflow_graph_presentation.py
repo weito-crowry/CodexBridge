@@ -364,11 +364,17 @@ def workflow_graph_scope_label_position(
     label_size: tuple[float, float],
     flow_direction: WorkflowFlowDirection,
     *,
+    is_entry: bool | None = None,
     marker_size: float = 16.0,
     label_gap: float = 4.0,
 ) -> QPointF:
     """Place the readable, unrotated scope label beside its display marker."""
-    label_width, _label_height = label_size
+    label_width, label_height = label_size
+    if is_entry is not None and flow_direction in {"left_to_right", "right_to_left"}:
+        label_y = marker_position.y() + (marker_size - label_height) / 2.0
+        if (flow_direction == "left_to_right") == is_entry:
+            return QPointF(marker_position.x() - label_width - label_gap, label_y)
+        return QPointF(marker_position.x() + marker_size + label_gap, label_y)
     if flow_direction == "left_to_right":
         return QPointF(
             marker_position.x() + 1.0,
@@ -1639,18 +1645,22 @@ def edge_label_position(
         if length < min(20.0, max(width, height) * 0.55):
             continue
         horizontal = abs(end.y() - start.y()) <= 0.01
-        for fraction in (0.5, 0.34, 0.66):
+        for fraction in (0.5, 0.3, 0.7, 0.15, 0.85):
             center_x = start.x() + (end.x() - start.x()) * fraction
             center_y = start.y() + (end.y() - start.y()) * fraction
-            offsets = (
-                ((0.0, -(height / 2.0 + 7.0)), (0.0, height / 2.0 + 7.0))
-                if horizontal
-                else ((-(width / 2.0 + 7.0), 0.0), (width / 2.0 + 7.0, 0.0))
-            )
-            for offset_x, offset_y in offsets:
-                candidates.append(
-                    QPointF(center_x + offset_x - width / 2.0, center_y + offset_y - height / 2.0)
+            for gap in (7.0, 12.0, 20.0, 32.0):
+                offsets = (
+                    ((0.0, -(height / 2.0 + gap)), (0.0, height / 2.0 + gap))
+                    if horizontal
+                    else ((-(width / 2.0 + gap), 0.0), (width / 2.0 + gap, 0.0))
                 )
+                for offset_x, offset_y in offsets:
+                    candidates.append(
+                        QPointF(
+                            center_x + offset_x - width / 2.0,
+                            center_y + offset_y - height / 2.0,
+                        )
+                    )
     for position in candidates:
         rect = QRectF(position.x(), position.y(), width, height).adjusted(-3.0, -2.0, 3.0, 2.0)
         if not any(rect.intersects(obstacle) for obstacle in obstacles) and not any(

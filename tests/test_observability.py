@@ -82,6 +82,64 @@ def test_windows_local_app_data_resolves_separate_bridge_and_console_paths(tmp_p
     assert bridge_path != console_path
 
 
+def test_console_thread_list_diagnostics_are_opt_in_and_metadata_only(
+    tmp_path, monkeypatch
+) -> None:
+    from codex_bridge.console.thread_list_diagnostics import (
+        THREAD_LIST_DIAGNOSTICS_ENV,
+        log_thread_list_diagnostic,
+    )
+    from codex_bridge.observability import ObservabilityLogger
+
+    log_path = tmp_path / "console-observability.jsonl"
+    observer = ObservabilityLogger(log_path)
+    monkeypatch.delenv(THREAD_LIST_DIAGNOSTICS_ENV, raising=False)
+    log_thread_list_diagnostic(
+        "http.response",
+        observer=observer,
+        request_id="a" * 32,
+        list_kind="active",
+        running_only=True,
+        active_rows=({"thread_id": "thread-off", "state": "in_progress"},),
+    )
+    assert log_path.read_text(encoding="utf-8") == ""
+
+    monkeypatch.setenv(THREAD_LIST_DIAGNOSTICS_ENV, "1")
+    log_thread_list_diagnostic(
+        "http.response",
+        observer=observer,
+        request_id="a" * 32,
+        path="/ui-api/threads",
+        list_kind="active",
+        running_only=True,
+        row_count=1,
+        active_rows=(
+            {
+                "thread_id": "thread-on",
+                "turn_id": "turn-on",
+                "state": "in_progress",
+                "preview": "sensitive preview text",
+            },
+        ),
+        preview="sensitive preview text",
+        command="sensitive command text",
+        authorization="sensitive token text",
+    )
+
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    assert records[0]["event"] == "console.thread_list"
+    assert records[0]["phase"] == "http.response"
+    assert records[0]["request_id"] == "a" * 32
+    assert records[0]["active_rows"] == [
+        {"thread_id": "thread-on", "turn_id": "turn-on", "state": "in_progress"}
+    ]
+    text = log_path.read_text(encoding="utf-8")
+    assert "sensitive preview text" not in text
+    assert "sensitive command text" not in text
+    assert "sensitive token text" not in text
+
+
 def test_windows_runtime_log_paths_share_existing_log_directory(tmp_path) -> None:
     from codex_bridge.observability import (
         bridge_runtime_stderr_log_path,

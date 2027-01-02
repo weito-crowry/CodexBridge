@@ -128,6 +128,12 @@ class StateStore:
         thread = self._threads.get(thread_id)
         return thread is not None and thread.loaded and thread.validated_cwd is not None
 
+    def loaded_thread_cwd(self, thread_id: str) -> str | None:
+        thread = self._threads.get(thread_id)
+        if thread is None or not thread.loaded:
+            return None
+        return thread.validated_cwd
+
     def update_latest_message(self, thread_id: str, turn_id: str, message: str) -> None:
         turn = self._turn(thread_id, turn_id)
         turn.latest_agent_message = message[-_MAX_MESSAGE_CHARS:]

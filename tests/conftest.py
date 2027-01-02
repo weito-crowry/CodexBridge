@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
 import sys
 from functools import wraps
 from pathlib import Path
 from typing import Any
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import QSettings

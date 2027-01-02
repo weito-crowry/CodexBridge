@@ -3995,10 +3995,14 @@ class WorkflowDefinitionGraphWidget(QWidget):
         self._invalidate_layout_history()
         selected_edge = self._selected_edge
         transform = self.graph_view.transform()
+        view_center = self.graph_view.mapToScene(self.graph_view.viewport().rect().center())
         user_adjusted_view = self.graph_view._user_adjusted_view
-        horizontal = self.graph_view.horizontalScrollBar().value()
-        vertical = self.graph_view.verticalScrollBar().value()
         prior_scene_rect = self.graph_scene.sceneRect()
+        if preserve_view and not prior_scene_rect.isNull():
+            self.graph_view.preserve_view_until_layout_settles(
+                reset_state=True,
+                center_on_restore=True,
+            )
         self._port_overlay_handles.clear()
         self._restoring_selection = True
         try:
@@ -4388,6 +4392,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                         marker.pos(),
                         (label.boundingRect().width(), label.boundingRect().height()),
                         self._flow_direction,
+                        is_entry=marker_id == entry_id,
                     )
                 )
                 label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
@@ -4718,13 +4723,25 @@ class WorkflowDefinitionGraphWidget(QWidget):
         scene_rect = self.graph_scene.itemsBoundingRect().adjusted(-40.0, -40.0, 40.0, 40.0)
         if preserve_view and not prior_scene_rect.isNull():
             scene_rect = prior_scene_rect.united(scene_rect)
+            viewport_rect = self.graph_view.viewport().rect()
+            scale_x = max(abs(transform.m11()), 1e-9)
+            scale_y = max(abs(transform.m22()), 1e-9)
+            visible_scene_width = viewport_rect.width() / scale_x
+            visible_scene_height = viewport_rect.height() / scale_y
+            scene_rect = scene_rect.united(
+                QRectF(
+                    view_center.x() - visible_scene_width / 2.0,
+                    view_center.y() - visible_scene_height / 2.0,
+                    visible_scene_width,
+                    visible_scene_height,
+                ).adjusted(-40.0, -40.0, 40.0, 40.0)
+            )
         self.graph_scene.setSceneRect(scene_rect)
         self._visible_items = visible
         if preserve_view:
             self.graph_view.setTransform(transform)
             self.graph_view._user_adjusted_view = user_adjusted_view
-            self.graph_view.horizontalScrollBar().setValue(horizontal)
-            self.graph_view.verticalScrollBar().setValue(vertical)
+            self.graph_view.centerOn(view_center)
             self.graph_view.sync_zoom_state()
         else:
             self.graph_view.fit_graph()
@@ -4918,6 +4935,7 @@ class WorkflowDefinitionGraphWidget(QWidget):
                             marker.pos(),
                             (label.boundingRect().width(), label.boundingRect().height()),
                             self._flow_direction,
+                            is_entry=suffix == "entry",
                         )
                     )
         switch_edges: dict[str, list[tuple[int, WorkflowGraphEdge]]] = {}

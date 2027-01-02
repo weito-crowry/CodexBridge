@@ -455,6 +455,7 @@ def test_real_dialog_switches_a_b_c_with_readonly_dtos_and_disabled_start(
     assert graph.selected_node_id is not None
     selected_node = graph.node_items[graph.selected_node_id]
     graph.graph_view.scale(1.35, 1.35)
+    expected_zoom = graph.graph_view.transform().m11()
     vertical_scrollbar = graph.graph_view.verticalScrollBar()
     vertical_scrollbar.setValue(vertical_scrollbar.maximum())
     old_scroll = vertical_scrollbar.value()
@@ -463,7 +464,7 @@ def test_real_dialog_switches_a_b_c_with_readonly_dtos_and_disabled_start(
     qapp.processEvents()
     assert graph.snapshot_identity == old_identity
     assert graph.node_items[graph.selected_node_id] is selected_node
-    assert graph.graph_view.transform().m11() == pytest.approx(1.35)
+    assert graph.graph_view.transform().m11() == pytest.approx(expected_zoom)
     assert graph.graph_view.verticalScrollBar().value() == old_scroll
     dialog.result_button.click()
     qapp.processEvents()

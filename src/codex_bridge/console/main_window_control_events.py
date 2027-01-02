@@ -23,6 +23,7 @@ def connect_client(window: MainWindow) -> None:
     window._client.control_failed.connect(window._apply_control_failure)
     window.activity_pane.approval_decision_requested.connect(window._resolve_approval)
     window.thread_pane.refresh_requested.connect(window.refresh)
+    window.thread_pane.load_more_requested.connect(window._thread_list_activity.load_more_threads)
     window.thread_pane.thread_selected.connect(window.select_thread)
     window.thread_pane.thread_rename_requested.connect(window._rename_thread)
     window.thread_pane.thread_open_requested.connect(window._open_thread_in_codex)
