@@ -8,6 +8,7 @@ from typing import Any
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCloseEvent, QFontDatabase
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -61,7 +62,7 @@ class SavedWorkflowRunDialog(QDialog):
 
         self.setWindowTitle(tr("Run saved workflow revision"))
         self.setModal(True)
-        self.resize(760, 650)
+        self.resize(760, 730)
 
         layout = QVBoxLayout(self)
         details = QFormLayout()
@@ -112,6 +113,23 @@ class SavedWorkflowRunDialog(QDialog):
         self.input_editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.input_editor.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         layout.addWidget(self.input_editor, 2)
+
+        self.debug_enabled = QCheckBox(tr("Start in debug mode"), self)
+        self.debug_enabled.setObjectName("savedWorkflowDebugEnabled")
+        self.debug_enabled.toggled.connect(self._debug_options_toggled)
+        layout.addWidget(self.debug_enabled)
+        self.initial_breakpoints_label = QLabel(tr("Initial breakpoints JSON"), self)
+        layout.addWidget(self.initial_breakpoints_label)
+        self.initial_breakpoints_editor = QPlainTextEdit(self)
+        self.initial_breakpoints_editor.setObjectName("savedWorkflowInitialBreakpoints")
+        self.initial_breakpoints_editor.setPlainText("[]")
+        self.initial_breakpoints_editor.setMaximumHeight(76)
+        self.initial_breakpoints_editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.initial_breakpoints_editor.setFont(
+            QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        )
+        self.initial_breakpoints_editor.setEnabled(False)
+        layout.addWidget(self.initial_breakpoints_editor)
 
         self.contract_schema_group = QWidget(self)
         contract_layout = QVBoxLayout(self.contract_schema_group)
@@ -186,7 +204,67 @@ class SavedWorkflowRunDialog(QDialog):
         if len(encoded) > _MAX_SAVED_RUN_INPUT_BYTES:
             return None, "request_too_large"
         selection["input"] = value
+        if self.debug_enabled.isChecked():
+            breakpoints, breakpoint_error = self._initial_breakpoints()
+            if breakpoint_error is not None or breakpoints is None:
+                return None, breakpoint_error or "debug_options_invalid"
+            selection["debug"] = {
+                "enabled": True,
+                "initial_breakpoints": breakpoints,
+            }
         return selection, None
+
+    def _initial_breakpoints(self) -> tuple[list[dict[str, object]] | None, str | None]:
+        source = self.initial_breakpoints_editor.toPlainText()
+        try:
+            if len(source.encode("utf-8", errors="strict")) > _MAX_SAVED_RUN_INPUT_BYTES:
+                return None, "request_too_large"
+            value = json.loads(
+                source,
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_json_constant,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, RecursionError):
+            return None, "debug_options_invalid"
+        if type(value) is not list:
+            return None, "debug_options_invalid"
+        result: list[dict[str, object]] = []
+        identities: set[tuple[str, str | None]] = set()
+        for item in value:
+            if (
+                type(item) is not dict
+                or set(item) - {"node_pointer", "scope", "enabled"}
+                or "node_pointer" not in item
+            ):
+                return None, "debug_options_invalid"
+            node_pointer = item["node_pointer"]
+            scope = item.get("scope")
+            enabled = item.get("enabled", True)
+            if (
+                type(node_pointer) is not str
+                or not node_pointer
+                or len(node_pointer) > 4096
+                or node_pointer.strip() != node_pointer
+                or (scope is not None and type(scope) is not str)
+                or (
+                    type(scope) is str
+                    and (not scope or len(scope) > 4096 or scope.strip() != scope)
+                )
+                or type(enabled) is not bool
+            ):
+                return None, "debug_options_invalid"
+            identity = (node_pointer, scope)
+            if identity in identities:
+                return None, "debug_options_invalid"
+            identities.add(identity)
+            breakpoint: dict[str, object] = {
+                "node_pointer": node_pointer,
+                "enabled": enabled,
+            }
+            if scope is not None:
+                breakpoint["scope"] = scope
+            result.append(breakpoint)
+        return result, None
 
     def set_submitting(self) -> None:
         self._in_flight = True
@@ -277,6 +355,12 @@ class SavedWorkflowRunDialog(QDialog):
         self.workspace_browse_button.setEnabled(editable)
         self.project_workspace_selector.setEnabled(editable)
         self.input_editor.setReadOnly(not editable)
+        self.debug_enabled.setEnabled(editable)
+        self.initial_breakpoints_editor.setReadOnly(not editable)
+        self.initial_breakpoints_editor.setEnabled(editable and self.debug_enabled.isChecked())
+
+    def _debug_options_toggled(self, enabled: bool) -> None:
+        self.initial_breakpoints_editor.setEnabled(enabled and not self._in_flight)
 
     def reject(self) -> None:
         self.close()
@@ -360,5 +444,8 @@ def _input_error_message(code: str) -> str:
                 "Workflow input must be valid JSON without duplicate keys or nonfinite numbers"
             ),
             "request_too_large": "Workflow input exceeds the request size limit",
+            "debug_options_invalid": (
+                "Initial breakpoints must be a JSON array of unique node pointer and scope objects"
+            ),
         }.get(code, "Workflow input is invalid")
     )

@@ -2262,9 +2262,22 @@ def test_saved_run_acceptance_closes_definitions_and_selects_the_new_workflow(
     assert run_dialog is not None
     run_dialog.workspace_edit.setText(str(tmp_path))
     run_dialog.input_editor.setPlainText("{}")
+    default_payload, default_error = run_dialog.collect_input()
+    assert default_error is None
+    assert default_payload is not None and "debug" not in default_payload
+    run_dialog.debug_enabled.setChecked(True)
+    run_dialog.initial_breakpoints_editor.setPlainText(
+        '[{"node_pointer":"/do/0/agent","scope":"do"}]'
+    )
     run_dialog.start_button.click()
     saved_start = client.calls[-1]
     assert saved_start[0] == "saved_start"
+    saved_payload = saved_start[3][1]
+    assert isinstance(saved_payload, dict)
+    assert saved_payload["debug"] == {
+        "enabled": True,
+        "initial_breakpoints": [{"node_pointer": "/do/0/agent", "scope": "do", "enabled": True}],
+    }
     workflow_id = "00000000-0000-4000-8000-000000000022"
     client.succeed(
         saved_start,

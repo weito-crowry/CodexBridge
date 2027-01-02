@@ -59,6 +59,7 @@ class FakeManager:
         self.requests: list[Any] = []
         self.post_bodies: list[bytes] = []
         self.put_bodies: list[bytes] = []
+        self.custom_requests: list[tuple[Any, bytes, bytes]] = []
 
     def get(self, request: Any) -> FakeReply:
         self.requests.append(request)
@@ -72,6 +73,11 @@ class FakeManager:
     def put(self, request: Any, body: bytes) -> FakeReply:
         self.requests.append(request)
         self.put_bodies.append(body)
+        return self.replies.pop(0)
+
+    def sendCustomRequest(self, request: Any, method: bytes, body: bytes) -> FakeReply:
+        self.requests.append(request)
+        self.custom_requests.append((request, method, body))
         return self.replies.pop(0)
 
 
@@ -879,3 +885,56 @@ def test_workflow_client_rejects_oversized_request_body_without_network_call() -
 
     assert failures == [("start", 0, "request_too_large")]
     assert manager.requests == []
+
+
+def test_workflow_debug_client_uses_only_run_bound_e1_routes() -> None:
+    _app()
+    responses = [FakeReply(b'{"state":"PAUSED"}', 200) for _ in range(4)]
+    manager = FakeManager(list(responses))
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+    successes: list[tuple[str, int, object]] = []
+    client.workflow_succeeded.connect(lambda *args: successes.append(args))
+
+    assert client.get_control_workflow_debug_state("run-1", "safe-token", key="debug-state")
+    assert client.post_control_workflow_debug(
+        "run-1",
+        "preview",
+        "safe-token",
+        {"visit_key": "visit-1", "expected_revision": 3, "expression": "."},
+        key="debug-preview",
+        execution_id="child-1",
+    )
+    assert client.patch_control_workflow_debug_breakpoint(
+        "run-1",
+        "bp-1",
+        "safe-token",
+        {"enabled": False, "expected_revision": 3},
+        key="debug-toggle",
+    )
+    assert client.delete_control_workflow_debug_breakpoint(
+        "run-1",
+        "bp-1",
+        "safe-token",
+        {"expected_revision": 4},
+        key="debug-remove",
+    )
+
+    assert [request.url().path() for request in manager.requests] == [
+        "/ui-api/control/workflow-runs/run-1/debug",
+        "/ui-api/control/workflow-runs/run-1/debug/executions/child-1/preview",
+        "/ui-api/control/workflow-runs/run-1/debug/breakpoints/bp-1",
+        "/ui-api/control/workflow-runs/run-1/debug/breakpoints/bp-1",
+    ]
+    assert [method for _request, method, _body in manager.custom_requests] == [
+        b"PATCH",
+        b"DELETE",
+    ]
+    assert manager.custom_requests[0][2] == b'{"enabled":false,"expected_revision":3}'
+    for response in responses:
+        response.finished.emit()
+    assert [key for key, _status, _payload in successes] == [
+        "debug-state",
+        "debug-preview",
+        "debug-toggle",
+        "debug-remove",
+    ]

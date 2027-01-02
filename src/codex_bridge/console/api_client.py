@@ -26,6 +26,7 @@ _MAX_WORKFLOW_TASKS_RESPONSE_BYTES = 256 * 1024
 _MAX_WORKFLOW_TASK_EVENTS_RESPONSE_BYTES = 128 * 1024
 _MAX_WORKFLOW_REQUEST_BYTES = 128 * 1024
 _MAX_WORKFLOW_DEFINITION_RESPONSE_BYTES = 1024 * 1024
+_MAX_WORKFLOW_DEBUG_RESPONSE_BYTES = 1_100_000
 _MAX_WORKFLOW_DEFINITION_CURSOR_LENGTH = 512
 _WORKFLOW_GET_TRANSFER_TIMEOUT_MS = 10_000
 _WORKFLOW_POST_TRANSFER_TIMEOUT_MS = 25_000
@@ -867,6 +868,117 @@ class ApiClient(QObject):
             success_statuses=frozenset({200}),
         )
 
+    def get_control_workflow_debug_state(
+        self,
+        run_id: str,
+        token: str,
+        *,
+        key: str,
+        execution_id: str | None = None,
+    ) -> bool:
+        path = self._control_workflow_debug_path(run_id, execution_id)
+        if path is None:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "GET",
+            self._url(path),
+            token,
+            key=key,
+            success_statuses=frozenset({200}),
+            response_limit=_MAX_WORKFLOW_DEBUG_RESPONSE_BYTES,
+        )
+
+    def post_control_workflow_debug(
+        self,
+        run_id: str,
+        operation: str,
+        token: str,
+        payload: Mapping[str, object],
+        *,
+        key: str,
+        execution_id: str | None = None,
+    ) -> bool:
+        if operation not in {"breakpoints", "commands", "inspect", "preview"}:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        path = self._control_workflow_debug_path(run_id, execution_id)
+        if path is None:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "POST",
+            self._url(f"{path}/{operation}"),
+            token,
+            key=key,
+            payload=payload,
+            success_statuses=frozenset({200}),
+            response_limit=_MAX_WORKFLOW_DEBUG_RESPONSE_BYTES,
+        )
+
+    def patch_control_workflow_debug_breakpoint(
+        self,
+        run_id: str,
+        breakpoint_id: str,
+        token: str,
+        payload: Mapping[str, object],
+        *,
+        key: str,
+        execution_id: str | None = None,
+    ) -> bool:
+        path = self._control_workflow_debug_path(run_id, execution_id)
+        safe_breakpoint_id = self._workflow_path_id(breakpoint_id)
+        if path is None or safe_breakpoint_id is None:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "PATCH",
+            self._url(f"{path}/breakpoints/{safe_breakpoint_id}"),
+            token,
+            key=key,
+            payload=payload,
+            success_statuses=frozenset({200}),
+            response_limit=_MAX_WORKFLOW_DEBUG_RESPONSE_BYTES,
+        )
+
+    def delete_control_workflow_debug_breakpoint(
+        self,
+        run_id: str,
+        breakpoint_id: str,
+        token: str,
+        payload: Mapping[str, object],
+        *,
+        key: str,
+        execution_id: str | None = None,
+    ) -> bool:
+        path = self._control_workflow_debug_path(run_id, execution_id)
+        safe_breakpoint_id = self._workflow_path_id(breakpoint_id)
+        if path is None or safe_breakpoint_id is None:
+            self.workflow_failed.emit(key, 0, "invalid_request")
+            return False
+        return self._start_workflow_definition_request(
+            "DELETE",
+            self._url(f"{path}/breakpoints/{safe_breakpoint_id}"),
+            token,
+            key=key,
+            payload=payload,
+            success_statuses=frozenset({200}),
+            response_limit=_MAX_WORKFLOW_DEBUG_RESPONSE_BYTES,
+        )
+
+    @classmethod
+    def _control_workflow_debug_path(cls, run_id: str, execution_id: str | None) -> str | None:
+        safe_run_id = cls._workflow_path_id(run_id)
+        if safe_run_id is None:
+            return None
+        path = f"/ui-api/control/workflow-runs/{safe_run_id}/debug"
+        if execution_id is None:
+            return path
+        safe_execution_id = cls._workflow_path_id(execution_id)
+        if safe_execution_id is None:
+            return None
+        return f"{path}/executions/{safe_execution_id}"
+
     def validate_control_workflow_definition(
         self,
         token: str,
@@ -953,6 +1065,7 @@ class ApiClient(QObject):
         success_statuses: frozenset[int],
         payload: Mapping[str, object] | None = None,
         if_match: str | None = None,
+        response_limit: int = _MAX_WORKFLOW_DEFINITION_RESPONSE_BYTES,
     ) -> bool:
         if key in self._workflow_replies:
             return False
@@ -1004,6 +1117,11 @@ class ApiClient(QObject):
                 if not callable(patch):
                     raise ValueError("PATCH is unavailable")
                 reply = patch(request, b"PATCH", body or b"")
+            elif method == "DELETE":
+                delete = getattr(self._manager, "sendCustomRequest", None)
+                if not callable(delete):
+                    raise ValueError("DELETE is unavailable")
+                reply = delete(request, b"DELETE", body or b"")
             else:
                 raise ValueError("unsupported workflow definition method")
         except (UnicodeEncodeError, TypeError, ValueError):
@@ -1013,7 +1131,7 @@ class ApiClient(QObject):
         return self._track_workflow_reply(
             reply,
             key=key,
-            response_limit=_MAX_WORKFLOW_DEFINITION_RESPONSE_BYTES,
+            response_limit=response_limit,
             success_statuses=success_statuses,
             preserve_http_status=True,
             observation=observation,

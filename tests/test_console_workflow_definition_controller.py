@@ -2635,6 +2635,13 @@ def test_definitions_controller_runs_the_selected_historical_revision_and_emits_
     assert run_dialog.contract_schema_view.toPlainText().startswith("{")
     run_dialog.workspace_edit.setText(str(tmp_path))
     run_dialog.input_editor.setPlainText('{"x": 7}')
+    default_payload, default_error = run_dialog.collect_input()
+    assert default_error is None
+    assert default_payload is not None and "debug" not in default_payload
+    run_dialog.debug_enabled.setChecked(True)
+    run_dialog.initial_breakpoints_editor.setPlainText(
+        '[{"node_pointer":"/do/0/agent","scope":"do"}]'
+    )
 
     accepted: list[str] = []
     controller.saved_run_accepted.connect(accepted.append)
@@ -2649,8 +2656,20 @@ def test_definitions_controller_runs_the_selected_historical_revision_and_emits_
         "revision": 2,
         "workspace_root": str(tmp_path.resolve()),
         "input": {"x": 7},
+        "debug": {
+            "enabled": True,
+            "initial_breakpoints": [
+                {"node_pointer": "/do/0/agent", "scope": "do", "enabled": True}
+            ],
+        },
     }
-    assert set(sent_payload) == {"client_request_id", "revision", "workspace_root", "input"}
+    assert set(sent_payload) == {
+        "client_request_id",
+        "revision",
+        "workspace_root",
+        "input",
+        "debug",
+    }
     assert str(UUID(sent_payload["client_request_id"])) == sent_payload["client_request_id"]
 
     client.succeed(

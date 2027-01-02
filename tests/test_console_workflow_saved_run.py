@@ -82,6 +82,39 @@ def test_saved_run_dialog_rejects_input_above_client_request_budget(tmp_path) ->
     dialog.force_close()
 
 
+def test_saved_run_dialog_debug_start_is_opt_in_and_carries_initial_breakpoints(tmp_path) -> None:
+    _app()
+    dialog = SavedWorkflowRunDialog(_revision(), [])
+    dialog.workspace_edit.setText(str(tmp_path))
+    payload, error = dialog.collect_input()
+    assert error is None
+    assert payload == {"workspace_root": str(tmp_path.resolve()), "input": {}}
+
+    dialog.debug_enabled.setChecked(True)
+    dialog.initial_breakpoints_editor.setPlainText(
+        '[{"node_pointer":"/do/0/agent","scope":"do"},'
+        '{"node_pointer":"/do/1/agent","enabled":false}]'
+    )
+    payload, error = dialog.collect_input()
+    assert error is None
+    assert payload is not None
+    assert payload["debug"] == {
+        "enabled": True,
+        "initial_breakpoints": [
+            {"node_pointer": "/do/0/agent", "scope": "do", "enabled": True},
+            {"node_pointer": "/do/1/agent", "enabled": False},
+        ],
+    }
+
+    dialog.initial_breakpoints_editor.setPlainText(
+        '[{"node_pointer":"/do/0/agent"},{"node_pointer":"/do/0/agent"}]'
+    )
+    payload, error = dialog.collect_input()
+    assert payload is None
+    assert error == "debug_options_invalid"
+    dialog.force_close()
+
+
 def test_saved_run_dialog_closes_without_contract_schema_when_contract_is_absent() -> None:
     _app()
     dialog = SavedWorkflowRunDialog(_revision(), [])

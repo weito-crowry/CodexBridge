@@ -532,6 +532,21 @@ def test_v2_run_workspace_keeps_execution_graph_primary_and_details_reopenable()
     assert workspace.graph_tab_active
 
     assert workspace.graph_tabs.count() == 1
+    assert workspace.debug_tabs.isHidden()
+    assert workspace.debug_tabs.count() == 2
+    assert workspace.debug_tabs.widget(1) is workspace.run_debug_panel
+    workspace.debug_button.click()
+    assert not workspace.debug_tabs.isHidden()
+    workspace.debug_tabs.setCurrentWidget(workspace.run_debug_panel)
+    assert workspace.run_debug_panel._active
+    workspace._debug_run_id = execution.snapshot.run_id
+    workspace._debug_selected("child-01", "/do/0/work", (0,))
+    assert workspace.run_debug_panel._run_id == "run-01"
+    assert workspace.run_debug_panel._execution_id == "child-01"
+    workspace._debug_selected("unverified-child", "/do/0/work", (0,))
+    assert workspace.run_debug_panel._execution_id is None
+    workspace.debug_button.click()
+    assert workspace.debug_tabs.isHidden()
     assert workspace.run_details_panel.isHidden()
     workspace.run_details_toggle_button.click()
     assert not workspace.run_details_panel.isHidden()

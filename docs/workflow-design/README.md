@@ -105,7 +105,7 @@ P5-Aの全suite実行は8 workerで4,922件収集、4,891 pass・4 fail・27 ski
 | D6 | サブWorkflow呼び出し・親子永続化・引数戻り値 | **DRAFT（opt-in production pathを統合。ユーザーによるmigration後に記録済みI6 runtime scopeを受入。Agent live business resultはaccepted=falseのまま、recipe修正後のreal rerunなし、一般rollout/recovery/performance未受入）** |
 | D7 | 複数Issue For・Git連携・結果集計 | **DRAFT（I0–I4設計/隔離scopeとI5-A/B限定実機scopeを記録。今回のI5-B正常系scopeのみ受入済み。一般rollout、外部remote、formal designは未受入）** |
 | D8 | GUI編集・実行表示・MCP管理拡充 | **DRAFT（I0〜I6限定scope、I7-A準備、I7-B〜Eの限定実機scopeと証跡を記録。live MCP parity/一部manual scope未確認、I2-B2除外）** |
-| R4 | Workflowデバッガーの境界制御 | [R4-A debug session store](phases/R4-A-debug-session-store.md)、[R4-B DBOS runtime接続](phases/R4-B-debug-runtime-integration.md)、[R4-C Step・復旧証跡](phases/R4-C-debug-step-recovery-evidence.md)、[R4-D read-only inspect・jq preview](phases/R4-D-debug-inspection-evidence.md)、[R4-E1 HTTP control](phases/R4-E1-debug-control-http-api.md)、[R4-E2 MCP control](phases/R4-E2-debug-control-mcp.md)を実装・隔離検証。Consoleは残りのR4-E scope、実機E2EはR4-F |
+| R4 | Workflowデバッガーの境界制御 | [R4-A debug session store](phases/R4-A-debug-session-store.md)、[R4-B DBOS runtime接続](phases/R4-B-debug-runtime-integration.md)、[R4-C Step・復旧証跡](phases/R4-C-debug-step-recovery-evidence.md)、[R4-D read-only inspect・jq preview](phases/R4-D-debug-inspection-evidence.md)、[R4-E1 HTTP control](phases/R4-E1-debug-control-http-api.md)、[R4-E2 MCP control](phases/R4-E2-debug-control-mcp.md)、[R4-E3 Console control](phases/R4-E3-console-debug-control.md)を実装・隔離検証。実機E2EはR4-F |
 
 ## 用語と状態
 
