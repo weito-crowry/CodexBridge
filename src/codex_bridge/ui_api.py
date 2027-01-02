@@ -36,6 +36,7 @@ from .paths import PathPolicyError
 from .thread_titles import normalize_explicit_title
 from .ui_control import ControlConflictError, create_control_routes
 from .workflows.api import create_workflow_routes
+from .workflows.debug_control_api import create_workflow_debug_routes
 from .workflows.definition_api import create_workflow_definition_routes
 from .workflows.definitions import WorkflowDefinitionRepository
 from .workflows.service import WorkflowService
@@ -808,6 +809,14 @@ def create_ui_app(
                     authorize=_authorized_control_request,
                     ready=lambda: _app_server_ready(bridge),
                     definition_repository=workflow_definitions,
+                )
+            )
+            routes.extend(
+                create_workflow_debug_routes(
+                    workflow_service.debug_control,
+                    token=config.control_token,
+                    ui_port=config.ui_port,
+                    authorize=_authorized_control_request,
                 )
             )
         routes.extend(

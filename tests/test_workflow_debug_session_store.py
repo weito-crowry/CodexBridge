@@ -24,6 +24,7 @@ from codex_bridge.workflows.debug_session_store import (
     DebugSessionStaleRevision,
     DebugSessionStorageUnavailable,
     DebugSessionStore,
+    InitialDebugBreakpoint,
 )
 from codex_bridge.workflows.execution_checkpoints import (
     ExecutionCheckpointRunBinding,
@@ -109,6 +110,24 @@ def test_initialization_binding_schema_and_reopen_roundtrip(tmp_path: Path) -> N
     assert reopened.read_session() == session
     with sqlite3.connect(tmp_path / "debug_session.sqlite") as connection:
         assert connection.execute("PRAGMA user_version").fetchone() == (1,)
+
+
+def test_initial_breakpoints_are_committed_with_initial_session(tmp_path: Path) -> None:
+    store = DebugSessionStore.initialize_new_database(
+        tmp_path,
+        _binding(),
+        target_workflow_id=_ROOT_WORKFLOW_ID,
+        initial_breakpoints=(InitialDebugBreakpoint("/do/0/agent", scope="do", enabled=True),),
+    )
+
+    session, breakpoints = store.read_state()
+
+    assert session.state == "ACTIVE"
+    assert session.revision == 0
+    assert len(breakpoints) == 1
+    assert breakpoints[0].node_pointer == "/do/0/agent"
+    assert breakpoints[0].scope == "do"
+    assert breakpoints[0].enabled is True
 
 
 @pytest.mark.parametrize(

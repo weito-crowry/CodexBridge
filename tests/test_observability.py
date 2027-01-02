@@ -257,6 +257,13 @@ def test_workflow_ui_observability_uses_fixed_route_templates_and_request_ids(tm
         workflow_ui_route_template("/ui-api/control/workflow-definitions/validate", "GET")
         == "/ui-api/control/workflow-definitions/{definition_id}"
     )
+    assert (
+        workflow_ui_route_template(
+            "/ui-api/control/workflow-runs/run-private/debug/executions/child-private/preview",
+            "POST",
+        )
+        == "/ui-api/control/workflow-runs/{run_id}/debug/executions/{execution_id}/preview"
+    )
 
     observer.workflow_ui_request(
         "client",
