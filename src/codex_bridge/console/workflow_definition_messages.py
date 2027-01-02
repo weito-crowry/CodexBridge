@@ -49,6 +49,8 @@ def saved_workflow_run_error_message(code: str) -> str:
             "workflow_resource_limit": "Workflow input exceeds the server resource limit",
             "payload_too_large": "Saved run request exceeded the size limit",
             "request_id_conflict": "Saved run request ID conflicts with an earlier request",
+            "debug_invalid": "Saved workflow debug options are invalid",
+            "debug_unsupported": "This saved workflow run does not support debug controls",
             "workflow_needs_reconciliation": "Saved run result is unknown and needs reconciliation",
             "workflow_worker_not_ready": (
                 "Saved run result is unknown because worker startup failed"

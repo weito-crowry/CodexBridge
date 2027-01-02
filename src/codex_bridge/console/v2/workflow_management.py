@@ -378,6 +378,7 @@ class WorkflowV2Feature(QObject):
             self,
         )
         self.workspace.debug_panel.bind(client, self._readiness_snapshot)
+        self.workspace.run_debug_panel.bind(client, self._readiness_snapshot)
         self.controller.accepted_workflow.connect(self._on_ad_hoc_accepted)
         self.definition_adapter.saved_run_accepted.connect(self._on_saved_run_accepted)
         self.navigation.subpage_selected.connect(self._on_subpage_selected)
@@ -569,6 +570,7 @@ class WorkflowV2Feature(QObject):
 
     def shutdown(self) -> None:
         self.workspace.debug_panel.shutdown()
+        self.workspace.run_debug_panel.shutdown()
         self._window_visible = False
         for signal, handler in (
             (self.navigation.subpage_selected, self._on_subpage_selected),

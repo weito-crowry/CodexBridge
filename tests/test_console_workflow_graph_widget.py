@@ -798,6 +798,7 @@ def test_initial_graph_scale_stays_readable_and_user_zoom_survives_structure_ref
 def test_clicking_a_graph_node_selects_its_execution_details() -> None:
     _app()
     widget = WorkflowExecutionGraphWidget()
+    widget.graph_view.set_navigation_mode("select")
     widget.resize(900, 650)
     assert widget.set_snapshot("workflow-one", _snapshot())
     widget.show()
@@ -1210,6 +1211,7 @@ def _click_execution_edge(
 def test_execution_edge_line_arrow_label_node_priority_and_escape() -> None:
     _app()
     widget = WorkflowExecutionGraphWidget()
+    widget.graph_view.set_navigation_mode("select")
     widget.resize(1000, 650)
     assert widget.set_snapshot("workflow-one", _switch_snapshot())
     widget.show()
@@ -1336,6 +1338,7 @@ def test_execution_edge_hit_radius_is_zoom_independent_and_drag_does_not_select(
 def test_execution_switch_trunk_branches_duplicate_endpoints_and_refresh_identity() -> None:
     _app()
     widget = WorkflowExecutionGraphWidget()
+    widget.graph_view.set_navigation_mode("select")
     widget.resize(1000, 650)
     snapshot = _switch_snapshot(("shared", "shared", "other"))
     assert widget.set_snapshot("workflow-one", snapshot)
@@ -1445,3 +1448,28 @@ def test_execution_edge_selection_clears_when_loop_fold_hides_edge() -> None:
     widget._toggle_loop(loop_id)
     assert widget._selected_edge is None
     assert not any(item.data(8) == child_identity for item in widget.graph_scene.items())
+
+
+def test_debug_markers_preserve_graph_selection_and_viewport() -> None:
+    _app()
+    widget = WorkflowExecutionGraphWidget()
+    assert widget.set_snapshot("workflow-one", _snapshot())
+    widget.graph_view.reset_transform_to(1.15, user_adjusted=True)
+    widget.select_node("/do/0/loop")
+    transform = widget.graph_view.transform()
+    horizontal = widget.graph_view.horizontalScrollBar().value()
+    vertical = widget.graph_view.verticalScrollBar().value()
+
+    widget.set_debug_markers(("/do/0/loop", "/do/1/agent"), "/do/0/loop")
+
+    marker = widget.node_items["/do/0/loop"]
+    assert marker.debug_breakpoint
+    assert marker.debug_paused
+    assert widget._selected_node_id == "/do/0/loop"
+    assert widget.graph_view.transform() == transform
+    assert widget.graph_view.horizontalScrollBar().value() == horizontal
+    assert widget.graph_view.verticalScrollBar().value() == vertical
+
+    widget.set_debug_markers((), None)
+    assert not marker.debug_breakpoint
+    assert not marker.debug_paused

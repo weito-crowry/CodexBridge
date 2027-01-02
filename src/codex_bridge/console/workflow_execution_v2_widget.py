@@ -158,6 +158,10 @@ class WorkflowExecutionV2Widget(QWidget):
         self._child_graph_pending: tuple[str, int] | None = None
         self._current_graph_identity: tuple[str, int] | None = None
         self._flow_directions: dict[str, str] = {}
+        self._debug_overlay_run_id: str | None = None
+        self._debug_overlay_execution_id: str | None = None
+        self._debug_overlay_breakpoints: tuple[str, ...] = ()
+        self._debug_overlay_paused_pointer: str | None = None
         self._execution_layouts: OrderedDict[
             ExecutionLayoutRequestIdentity, WorkflowLayoutSnapshot
         ] = OrderedDict()
@@ -631,6 +635,55 @@ class WorkflowExecutionV2Widget(QWidget):
         scope = self._selected_scope()
         return scope is not None and scope.kind == "child"
 
+    def is_child_execution(self, execution_id: str) -> bool:
+        snapshot = self._snapshot
+        return snapshot is not None and any(
+            scope.kind == "child" and scope.identity.execution_id == execution_id
+            for scope in snapshot.scopes
+        )
+
+    def set_debug_markers(
+        self,
+        run_id: object,
+        execution_id: object,
+        breakpoint_pointers: object,
+        paused_node_pointer: object,
+    ) -> None:
+        self._debug_overlay_run_id = run_id if isinstance(run_id, str) else None
+        self._debug_overlay_execution_id = execution_id if isinstance(execution_id, str) else None
+        if isinstance(breakpoint_pointers, (tuple, list, set, frozenset)):
+            self._debug_overlay_breakpoints = tuple(
+                value
+                for value in breakpoint_pointers
+                if isinstance(value, str) and len(value) <= 4096
+            )
+        else:
+            self._debug_overlay_breakpoints = ()
+        self._debug_overlay_paused_pointer = (
+            paused_node_pointer
+            if isinstance(paused_node_pointer, str) and len(paused_node_pointer) <= 4096
+            else None
+        )
+        self._apply_debug_markers()
+
+    def _apply_debug_markers(self) -> None:
+        snapshot = self._snapshot
+        scope = self._selected_scope()
+        selected_execution_id = (
+            scope.identity.execution_id if scope is not None and scope.kind == "child" else None
+        )
+        if (
+            snapshot is None
+            or self._debug_overlay_run_id != snapshot.run_id
+            or self._debug_overlay_execution_id != selected_execution_id
+        ):
+            self.graph_widget.set_debug_markers((), None)
+            return
+        self.graph_widget.set_debug_markers(
+            self._debug_overlay_breakpoints,
+            self._debug_overlay_paused_pointer,
+        )
+
     @property
     def root_graph_request_identity(self) -> tuple[str, int, str] | None:
         snapshot = self._snapshot
@@ -1090,6 +1143,7 @@ class WorkflowExecutionV2Widget(QWidget):
     def _render_selected_graph(self, *, force_pointer_fallback: bool = False) -> None:
         snapshot = self._snapshot
         if snapshot is None or self._workflow_id is None:
+            self.graph_widget.set_debug_markers((), None)
             return
         scope = self._selected_scope()
         identity_key: tuple[str, int] | None = None
@@ -1130,6 +1184,7 @@ class WorkflowExecutionV2Widget(QWidget):
                 )
                 self.pinned_revision_label.set_compact_text(f"r{identity_key[1]}")
                 self._show_scope_pointers(scope.identity.execution_id)
+                self._apply_debug_markers()
                 return
             if saved_graph is None:
                 self.graph_widget.set_layout_baseline(None, None)
@@ -1150,6 +1205,7 @@ class WorkflowExecutionV2Widget(QWidget):
             graph_version = None
         if saved_graph is None and scope is not None and scope.kind == "child" and not nodes:
             self._show_scope_pointers(scope.identity.execution_id)
+            self._apply_debug_markers()
             return
         definition_nodes = (
             {node.node_id: node for node in saved_graph.nodes} if saved_graph is not None else {}
@@ -1260,6 +1316,7 @@ class WorkflowExecutionV2Widget(QWidget):
                 )
             )
             self.pinned_revision_label.set_compact_text(f"r{scope.identity.definition_revision}")
+        self._apply_debug_markers()
 
     def set_execution_flow_direction(
         self,

@@ -518,6 +518,8 @@ class _WorkflowNodeItem(QGraphicsObject):
         self.observation_state: str | None = None
         self.child_count: int | None = None
         self.child_summary = ""
+        self.debug_breakpoint = False
+        self.debug_paused = False
         self._edge_endpoint_highlight = False
         self._activate = activate
         self._toggle = toggle
@@ -580,15 +582,22 @@ class _WorkflowNodeItem(QGraphicsObject):
             else fills.get(display_state, fills["unknown"])
         )
         outline = (
-            palette.color(QPalette.ColorRole.Highlight)
+            QColor("#d97706")
+            if self.debug_paused
+            else palette.color(QPalette.ColorRole.Highlight)
             if self.isSelected() or self._edge_endpoint_highlight
             else palette.color(QPalette.ColorRole.Mid)
         )
+        outline_width = (
+            3.0
+            if self.debug_paused
+            else 2.0
+            if self.isSelected() or self._edge_endpoint_highlight
+            else 1.0
+        )
         text_color = QColor("#ffffff") if dark else palette.color(QPalette.ColorRole.Text)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(
-            QPen(outline, 2.0 if self.isSelected() or self._edge_endpoint_highlight else 1.0)
-        )
+        painter.setPen(QPen(outline, outline_width))
         painter.setBrush(QBrush(fill))
         painter.drawPath(self.shape())
         painter.setPen(text_color)
@@ -641,6 +650,11 @@ class _WorkflowNodeItem(QGraphicsObject):
                 int(Qt.AlignmentFlag.AlignCenter),
                 self._toggle_text,
             )
+        if self.debug_breakpoint or self.debug_paused:
+            marker = QRectF(self._width - 19.0, 4.0, 12.0, 12.0)
+            painter.setPen(QPen(QColor("#ffffff"), 1.0))
+            painter.setBrush(QBrush(QColor("#d97706" if self.debug_paused else "#dc2626")))
+            painter.drawEllipse(marker)
 
     def set_edge_endpoint_highlight(self, enabled: bool) -> None:
         if self._edge_endpoint_highlight != enabled:
@@ -672,6 +686,14 @@ class _WorkflowNodeItem(QGraphicsObject):
         self.setToolTip(self._tooltip())
         self.update()
 
+    def set_debug_markers(self, breakpoint: bool, paused: bool) -> None:
+        if self.debug_breakpoint == breakpoint and self.debug_paused == paused:
+            return
+        self.debug_breakpoint = breakpoint
+        self.debug_paused = paused
+        self.setToolTip(self._tooltip())
+        self.update()
+
     def _tooltip(self) -> str:
         text = (
             f"{_safe_text(self.operation, 64)} · "
@@ -680,6 +702,10 @@ class _WorkflowNodeItem(QGraphicsObject):
         )
         if self.task_name is not None:
             text += f"\n{tr('Internal task name')}: {_safe_text(self.task_name, 256)}"
+        if self.debug_breakpoint:
+            text += f"\n{tr('Breakpoint configured')}"
+        if self.debug_paused:
+            text += f"\n{tr('Paused at this node')}"
         if self.definition_display_name is not None and self.definition_display_name.strip():
             text += f"\n{tr('Display name')}: {_safe_text(self.definition_display_name, 2048)}"
         if self.child_count is not None:
@@ -817,6 +843,8 @@ class WorkflowExecutionGraphWidget(QWidget):
         self._has_more = False
         self._pending_initial_center_node_id: str | None = None
         self._observation_states: dict[str, str] = {}
+        self._debug_breakpoint_pointers: frozenset[str] = frozenset()
+        self._debug_paused_node_pointer: str | None = None
         self._compact_view = False
 
         layout = QVBoxLayout(self)
@@ -898,6 +926,29 @@ class WorkflowExecutionGraphWidget(QWidget):
         for node_id, item in self._node_items.items():
             item.set_observation_state(self._observation_states.get(node_id))
         self._update_loop_summaries(self._node_records)
+
+    def set_debug_markers(self, breakpoint_pointers: object, paused_node_pointer: object) -> None:
+        if isinstance(breakpoint_pointers, (tuple, list, set, frozenset)):
+            self._debug_breakpoint_pointers = frozenset(
+                value
+                for value in breakpoint_pointers
+                if isinstance(value, str) and _valid_node_id(value)
+            )
+        else:
+            self._debug_breakpoint_pointers = frozenset()
+        self._debug_paused_node_pointer = (
+            paused_node_pointer
+            if isinstance(paused_node_pointer, str) and _valid_node_id(paused_node_pointer)
+            else None
+        )
+        self._apply_debug_markers()
+
+    def _apply_debug_markers(self) -> None:
+        for node_id, item in self._node_items.items():
+            item.set_debug_markers(
+                node_id in self._debug_breakpoint_pointers,
+                node_id == self._debug_paused_node_pointer,
+            )
 
     def set_layout_baseline(
         self,
@@ -1259,6 +1310,7 @@ class WorkflowExecutionGraphWidget(QWidget):
             self._selected_edge = None
         for node_id, item in self._node_items.items():
             item.setSelected(node_id == self._selected_node_id)
+        self._apply_debug_markers()
         if same_structure:
             self.graph_view.setTransform(old_transform)
             self.graph_view.horizontalScrollBar().setValue(old_horizontal)
@@ -2064,6 +2116,7 @@ class WorkflowExecutionGraphWidget(QWidget):
             self._fit_initial_view()
             if first_node_id is not None and not self.isVisible():
                 self._pending_initial_center_node_id = first_node_id
+        self._apply_debug_markers()
 
     def _fit_initial_view(self) -> None:
         bounds = self.graph_scene.sceneRect()

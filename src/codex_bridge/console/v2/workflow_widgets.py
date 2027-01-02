@@ -34,6 +34,7 @@ from ..workflow_definitions_dialog import WorkflowDefinitionListWidget
 from ..workflow_execution_v2_widget import WorkflowExecutionV2Widget
 from ..workflow_graph_widget import WorkflowExecutionGraphWidget
 from ..workflow_messages import workflow_error_message
+from ..workflow_run_debug_panel import WorkflowRunDebugPanel
 from ..workflow_status_presentation import (
     apply_workflow_status_label,
     workflow_run_status_presentation,
@@ -617,13 +618,19 @@ class WorkflowWorkspacePage(QWidget):
         self.debug_splitter = QSplitter(Qt.Orientation.Horizontal, self.run_page)
         self.debug_splitter.setChildrenCollapsible(False)
         self.debug_splitter.addWidget(self.graph_tabs)
-        self.debug_panel = WorkflowDebugPanel(self.debug_splitter)
-        self.debug_splitter.addWidget(self.debug_panel)
+        self.debug_tabs = QTabWidget(self.debug_splitter)
+        self.debug_panel = WorkflowDebugPanel(self.debug_tabs)
+        self.run_debug_panel = WorkflowRunDebugPanel(self.debug_tabs)
+        self.debug_tabs.addTab(self.debug_panel, tr("Debug data"))
+        self.debug_tabs.addTab(self.run_debug_panel, tr("Run controls"))
+        self.debug_splitter.addWidget(self.debug_tabs)
         self.debug_splitter.setStretchFactor(0, 3)
         self.debug_splitter.setStretchFactor(1, 2)
         self.debug_splitter.setSizes([640, 400])
-        self.debug_panel.hide()
-        self.debug_button.toggled.connect(self.debug_panel.activate)
+        self.debug_tabs.hide()
+        self.debug_button.toggled.connect(self._debug_panel_toggled)
+        self.debug_tabs.currentChanged.connect(self._debug_tab_changed)
+        self.run_debug_panel.debug_markers_changed.connect(self.graph_v2_widget.set_debug_markers)
         self.graph_v2_widget.debug_selection_changed.connect(self._debug_selected)
         self.graph_widget.node_selected.connect(
             lambda pointer: self._debug_selected(None, pointer, None)
@@ -941,6 +948,11 @@ class WorkflowWorkspacePage(QWidget):
         self.subpage_stack.setCurrentIndex(1 if self._subpage == RUN_HISTORY_SUBPAGE else 0)
         self._sync_common_toolbar_visibility()
         self._sync_navigation_mode_actions()
+        self.run_debug_panel.activate(
+            self.debug_button.isChecked()
+            and resolved == RUN_HISTORY_SUBPAGE
+            and self.debug_tabs.currentWidget() is self.run_debug_panel
+        )
         self.subpage_changed.emit(resolved)
         self.command_state_changed.emit()
 
@@ -985,6 +997,27 @@ class WorkflowWorkspacePage(QWidget):
     ) -> None:
         self._debug_filter = (execution, pointer, vector)
         self.debug_panel.select(self._selected_workflow_id, self._debug_run_id, *self._debug_filter)
+        child_execution = None
+        if execution is not None and self.graph_v2_widget.is_child_execution(execution):
+            child_execution = execution
+        elif self.graph_v2_widget.selected_scope_is_child:
+            scope = self.graph_v2_widget.selected_scope_identity
+            child_execution = scope.execution_id if scope is not None else None
+        self.run_debug_panel.select(self._debug_run_id, child_execution, pointer)
+
+    def _debug_panel_toggled(self, active: bool) -> None:
+        self.debug_tabs.setVisible(active)
+        self.debug_panel.activate(active and self.debug_tabs.currentWidget() is self.debug_panel)
+        self.run_debug_panel.activate(
+            active and self.debug_tabs.currentWidget() is self.run_debug_panel
+        )
+
+    def _debug_tab_changed(self, _index: int) -> None:
+        active = self.debug_button.isChecked()
+        self.debug_panel.activate(active and self.debug_tabs.currentWidget() is self.debug_panel)
+        self.run_debug_panel.activate(
+            active and self.debug_tabs.currentWidget() is self.run_debug_panel
+        )
 
     def set_selected_workflow_id(self, workflow_id: str | None) -> None:
         if workflow_id == self._selected_workflow_id:

@@ -1060,6 +1060,7 @@ class WorkflowDefinitionController(QObject):
         project_id = collected.get("project_id")
         workspace_id = collected.get("workspace_id")
         input_value = collected.get("input")
+        debug_options = collected.get("debug")
         has_project_workspace = isinstance(project_id, str) and isinstance(workspace_id, str)
         if (not has_project_workspace and not isinstance(workspace, str)) or type(
             input_value
@@ -1079,6 +1080,15 @@ class WorkflowDefinitionController(QObject):
             payload.update({"project_id": project_id, "workspace_id": workspace_id})
         else:
             payload["workspace_root"] = workspace
+        if debug_options is not None:
+            if (
+                not isinstance(debug_options, Mapping)
+                or debug_options.get("enabled") is not True
+                or not isinstance(debug_options.get("initial_breakpoints", []), list)
+            ):
+                run_dialog.set_failure("invalid_request")
+                return
+            payload["debug"] = copy.deepcopy(dict(debug_options))
         frozen = _DefinitionRequest(
             key="",
             kind="saved_start",
