@@ -211,6 +211,21 @@ class WorkflowDebugControlService:
         if session.session_id != expected_session_id:
             raise DebugControlError("debug_binding_mismatch")
 
+    def has_initialized_root_session(self, run_id: str) -> bool:
+        """Read whether a run has a valid root debug session without creating it."""
+        context = self._resolve(run_id, None)
+        try:
+            DebugSessionStore.open_read_only(
+                context.run_directory,
+                context.binding,
+                target_workflow_id=context.target_workflow_id,
+            )
+        except DebugSessionDatabaseMissing:
+            return False
+        except DebugSessionError as error:
+            raise _store_error(error) from None
+        return True
+
     def read_state(self, run_id: str, *, execution_id: str | None = None) -> DebugControlState:
         context, store = self._open(run_id, execution_id)
         try:

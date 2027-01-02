@@ -896,6 +896,7 @@ class WorkflowService:
                         raise WorkflowReconciliationRequired(
                             _invalid_strict_snapshot(existing)
                         ) from None
+                    await self._verify_existing_debug_replay_mode(existing, debug_options)
                     inspection = await asyncio.to_thread(
                         _inspect_run,
                         self._state_root,
@@ -908,24 +909,6 @@ class WorkflowService:
                     )
                     if inspection.status == "needs_reconciliation":
                         raise WorkflowReconciliationRequired(snapshot) from None
-                    if debug_options is not None:
-                        try:
-                            await asyncio.to_thread(
-                                self._debug_control.require_initialized,
-                                existing.run_id,
-                                debug_options,
-                            )
-                        except DebugControlError as error:
-                            if error.error_code in {
-                                "debug_not_found",
-                                "debug_binding_mismatch",
-                            }:
-                                raise WorkflowRequestConflict(
-                                    "request ID is already bound to different debug settings"
-                                ) from None
-                            raise WorkflowReconciliationRequired(
-                                _invalid_strict_snapshot(existing)
-                            ) from None
                     return snapshot
 
                 if not self._enable_isolated_strict_runtime:
@@ -976,6 +959,38 @@ class WorkflowService:
             max_live_codex_jobs=saved.max_live_codex_jobs,
             saved_reference=reference,
         )
+
+    async def _verify_existing_debug_replay_mode(
+        self,
+        existing: _RequestRow,
+        debug_options: DebugStartOptions | None,
+    ) -> None:
+        if debug_options is None:
+            try:
+                initialized = await asyncio.to_thread(
+                    self._debug_control.has_initialized_root_session,
+                    existing.run_id,
+                )
+            except DebugControlError:
+                raise WorkflowReconciliationRequired(_invalid_strict_snapshot(existing)) from None
+            if initialized:
+                raise WorkflowRequestConflict(
+                    "request ID is already bound to different debug settings"
+                )
+            return
+
+        try:
+            await asyncio.to_thread(
+                self._debug_control.require_initialized,
+                existing.run_id,
+                debug_options,
+            )
+        except DebugControlError as error:
+            if error.error_code in {"debug_not_found", "debug_binding_mismatch"}:
+                raise WorkflowRequestConflict(
+                    "request ID is already bound to different debug settings"
+                ) from None
+            raise WorkflowReconciliationRequired(_invalid_strict_snapshot(existing)) from None
 
     def _prepare_strict_saved_run(
         self,
@@ -1230,6 +1245,10 @@ class WorkflowService:
                     raise WorkflowReconciliationRequired(
                         _invalid_strict_snapshot(existing)
                     ) from None
+                await self._verify_existing_debug_replay_mode(
+                    existing,
+                    prepared.debug_options,
+                )
                 if existing.state == "queued":
                     await self._transition_strict_state(
                         existing,
@@ -1240,24 +1259,6 @@ class WorkflowService:
                         existing,
                         forced_state="failed_to_start",
                     )
-                if prepared.debug_options is not None:
-                    try:
-                        await asyncio.to_thread(
-                            self._debug_control.require_initialized,
-                            existing.run_id,
-                            prepared.debug_options,
-                        )
-                    except DebugControlError as error:
-                        if error.error_code in {
-                            "debug_not_found",
-                            "debug_binding_mismatch",
-                        }:
-                            raise WorkflowRequestConflict(
-                                "request ID is already bound to different debug settings"
-                            ) from None
-                        raise WorkflowReconciliationRequired(
-                            _invalid_strict_snapshot(existing)
-                        ) from None
                 inspection = await asyncio.to_thread(
                     _inspect_run,
                     self._state_root,
