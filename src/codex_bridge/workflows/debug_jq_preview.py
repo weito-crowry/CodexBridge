@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
-import multiprocessing
+import os
 import re
+import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -25,6 +28,8 @@ _MAX_EXPRESSION_NESTING = 64
 _MAX_PREVIEW_RESULTS = 100
 _MAX_PREVIEW_RESULT_BYTES = 262_144
 _DEFAULT_TIMEOUT_SECONDS = 2.0
+_WORKER_PATH = Path(__file__).with_name("debug_jq_preview_worker.py")
+_WORKER_ENVIRONMENT_KEYS = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP")
 _FORBIDDEN_JQ_NAMES = frozenset(
     {
         "builtins",
@@ -99,34 +104,28 @@ def preview_debug_snapshot(
     except Exception:
         return _error("snapshot_unavailable")
 
-    context = multiprocessing.get_context("spawn")
-    receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(
-        target=_evaluate_in_child,
-        args=(sender, expression, effective_input, variables),
-        name="codexbridge-jq-preview",
-        daemon=True,
-    )
-    started = False
+    request = canonical_json(
+        {"expression": expression, "data": effective_input, "variables": variables}
+    ).encode("utf-8")
+    process: subprocess.Popen[bytes] | None = None
     try:
-        process.start()
-        started = True
-        sender.close()
-        if not receiver.poll(float(timeout_seconds)):
-            process.terminate()
-            process.join(timeout=1.0)
-            if process.is_alive():
-                process.kill()
-                process.join(timeout=1.0)
-            return _error("timeout")
+        process = subprocess.Popen(
+            [sys.executable, "-I", str(_WORKER_PATH)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_preview_child_environment(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         try:
-            response = receiver.recv()
-        except (EOFError, OSError):
+            stdout, _ = process.communicate(request, timeout=float(timeout_seconds))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            return _error("timeout")
+        if process.returncode != 0 or len(stdout) > _MAX_PREVIEW_RESULT_BYTES + 1_024:
             return _error("evaluation_failed")
-        process.join(timeout=0.1)
-        if started and process.is_alive():
-            process.terminate()
-            process.join(timeout=1.0)
+        response = json.loads(stdout.decode("utf-8"))
         if type(response) is not dict:
             return _error("evaluation_failed")
         status = response.get("status")
@@ -143,20 +142,27 @@ def preview_debug_snapshot(
         except Exception:
             return _error("evaluation_failed")
         return JqPreviewResult("ok", tuple(outputs), None)
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return _error("evaluation_failed")
     finally:
-        if process.is_alive():
-            process.terminate()
-            process.join(timeout=1.0)
-            if process.is_alive():
+        if process is not None and process.poll() is None:
+            try:
                 process.kill()
-                process.join(timeout=1.0)
-        receiver.close()
-        try:
-            sender.close()
-        except OSError:
-            pass
+            except OSError:
+                pass
+            try:
+                process.communicate()
+            except OSError:
+                pass
+
+
+def _preview_child_environment() -> dict[str, str]:
+    environment = {"PATH": os.defpath}
+    for key in _WORKER_ENVIRONMENT_KEYS:
+        value = os.environ.get(key)
+        if value is not None:
+            environment[key] = value
+    return environment
 
 
 def preview_paused_debug_visit(
@@ -200,8 +206,12 @@ def preview_paused_debug_visit(
 def _validate_expression(expression: str) -> str | None:
     if not expression.strip() or len(expression) > _MAX_EXPRESSION_CHARS:
         return "expression_limit_exceeded"
+    if _has_unescaped_jq_interpolation(expression):
+        return "expression_unsafe"
     code = _code_without_strings_or_comments(expression)
     if has_jq_module_reference_candidate(code):
+        return "expression_unsafe"
+    if re.search(r"\$ENV\b", code, re.ASCII):
         return "expression_unsafe"
     if _contains_forbidden_name(code):
         return "expression_unsafe"
@@ -221,6 +231,38 @@ def _validate_expression(expression: str) -> str | None:
     if maximum > _MAX_EXPRESSION_NESTING:
         return "expression_limit_exceeded"
     return None
+
+
+def _has_unescaped_jq_interpolation(expression: str) -> bool:
+    in_string = False
+    in_comment = False
+    index = 0
+    while index < len(expression):
+        character = expression[index]
+        if in_comment:
+            if character == "\n":
+                in_comment = False
+            index += 1
+            continue
+        if in_string:
+            if character == "\\":
+                if index + 1 < len(expression) and expression[index + 1] == "\\":
+                    index += 2
+                    continue
+                if index + 1 < len(expression) and expression[index + 1] == "(":
+                    return True
+                index += 2
+                continue
+            if character == '"':
+                in_string = False
+            index += 1
+            continue
+        if character == "#":
+            in_comment = True
+        elif character == '"':
+            in_string = True
+        index += 1
+    return False
 
 
 def _contains_forbidden_name(code: str) -> bool:
@@ -264,47 +306,6 @@ def _code_without_strings_or_comments(expression: str) -> str:
         else:
             output.append(character)
     return "".join(output)
-
-
-def _evaluate_in_child(
-    connection: Any, expression: str, data: Any, variables: dict[str, Any]
-) -> None:
-    try:
-        import jq
-    except Exception:
-        _send(connection, {"status": "error", "error_code": "evaluation_failed"})
-        return
-    try:
-        program = jq.compile(
-            f"limit({_MAX_PREVIEW_RESULTS + 1}; (\n{expression}\n))", args=variables
-        )
-    except Exception:
-        _send(connection, {"status": "error", "error_code": "syntax_error"})
-        return
-    try:
-        outputs = program.input_value(data).all()
-    except Exception:
-        _send(connection, {"status": "error", "error_code": "evaluation_error"})
-        return
-    if len(outputs) > _MAX_PREVIEW_RESULTS:
-        _send(connection, {"status": "error", "error_code": "output_limit_exceeded"})
-        return
-    try:
-        _bounded_outputs_json(outputs)
-    except _OutputLimitExceeded:
-        _send(connection, {"status": "error", "error_code": "output_limit_exceeded"})
-        return
-    except Exception:
-        _send(connection, {"status": "error", "error_code": "evaluation_error"})
-        return
-    _send(connection, {"status": "ok", "outputs": outputs})
-
-
-def _send(connection: Any, value: dict[str, Any]) -> None:
-    try:
-        connection.send(value)
-    except (BrokenPipeError, EOFError, OSError):
-        return
 
 
 def _bounded_outputs_json(outputs: list[Any]) -> str:

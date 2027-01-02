@@ -56,29 +56,33 @@ revision, or a resumed/closed session is denied. The public API remains R4-E
 work.
 
 The pure preview evaluates jq in a short-lived child process against the
-snapshot only. `.` is the PRE effective input; named jq variables come from
-`variables.phases.operation`, the Interpreter's operation environment. It
-does not load modules or permit jq facilities for environment access, external
-input, debug output, or unbounded generators. The expression is limited to
-4,096 characters, 512 tokens, and nesting depth 64. The default process
-deadline is 2 seconds (maximum 10 seconds). Preview output is limited to 100
-results, 256 KiB, depth 32, 1,000 array/object entries, and 10,000 total nodes.
-Timeout, syntax, evaluation, expression-limit, and output-limit failures are
-returned as typed codes without expression or data in error text.
+snapshot only. The child runs the fixed worker with Python isolated mode and a
+minimal environment containing the OS default `PATH` plus available
+`SYSTEMROOT`, `WINDIR`, `TEMP`, and `TMP`; application environment variables
+are not inherited. `.` is the PRE effective input; named jq variables come
+from `variables.phases.operation`, the Interpreter's operation environment.
+Unescaped jq string interpolation is rejected before compilation, including
+`env` and `$ENV` references; escaped literal `\\(` text remains valid. The
+preview does not load modules or permit jq facilities for environment access,
+external input, debug output, or unbounded generators. The expression is
+limited to 4,096 characters, 512 tokens, and nesting depth 64. The default
+process deadline is 2 seconds (maximum 10 seconds). Preview output is limited
+to 100 results, 256 KiB, depth 32, 1,000 array/object entries, and 10,000 total
+nodes. Timeout, syntax, evaluation, expression-limit, and output-limit
+failures are returned as typed codes without expression or data in error text.
 
 Preview performs no DBOS step and has no path to mutate the Workflow or run
 store. The paused visit is rechecked after the evaluation, including errors.
 
 ## Verification
 
-- `uv run pytest -q tests/test_workflow_debug_inspection.py tests/test_workflow_debug_runtime.py tests/test_workflow_debug_session_store.py` — 65 passed, 2 skipped. The skips require Windows symlink/junction creation privileges unavailable in this environment.
-- D5/D6/strict regression command — 133 passed.
+- `uv run pytest -q --durations=20 tests/test_workflow_debug_inspection.py tests/test_workflow_debug_runtime.py tests/test_workflow_debug_session_store.py` — 66 passed, 2 skipped in 82.63 seconds (85.64 seconds wall-clock). The skips require Windows symlink/junction creation privileges unavailable in this environment.
+- Prior R4-D D5/D6/strict regression — 133 passed; not rerun for this jq-only review fix.
 - Ruff check and format check on the changed Python files — passed.
-- `uv run mypy src` — passed (300 source files).
-- `uv run python -m compileall -q src tests scripts` — passed.
+- `uv run mypy src/codex_bridge/workflows/debug_jq_preview.py src/codex_bridge/workflows/debug_jq_preview_worker.py` — passed.
+- `uv run python -m py_compile` on the changed preview, worker, and test files — passed.
 - `git diff --check` — passed.
-- Windows CI run `53111857287` on PR #432 — passed. All configured steps completed, including lockfile, Ruff, mypy, compileall, module-size, Workflow package/service/API, Workflow manager/multi-job, Qt timer/tray, and Workflow client/controller checks.
-- Independent ChatGPT PR review — pending.
+- Review comment #6582496118 is addressed; CI for the updated PR head is tracked on PR #432.
 
 ## Files
 
@@ -86,6 +90,7 @@ store. The paused visit is rechecked after the evaluation, including errors.
 - `debug_runtime.py` captures only pause-target snapshots before the existing R4-B wait.
 - `debug_inspection.py` owns the immutable sidecar and read-only inspect service.
 - `debug_jq_preview.py` owns the bounded pure jq preview service.
+- `debug_jq_preview_worker.py` evaluates one JSON request with only the isolated worker's required imports.
 - `strict_executor.py` and `d6_native_executor.py` provide existing PED invocation domains for exact reuse.
 - `tests/test_workflow_debug_inspection.py` covers interpreter PRE capture, PED reuse, durability, bounds, isolation, access denial, and jq results/errors.
 

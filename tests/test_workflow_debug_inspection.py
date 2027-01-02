@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -652,6 +653,17 @@ def test_jq_preview_uses_pre_phase_bindings_and_bounds_errors(tmp_path: Path) ->
         preview_debug_snapshot(inspection, ".[", timeout_seconds=2.0).error_code == "syntax_error"
     )
     assert preview_debug_snapshot(inspection, "env").error_code == "expression_unsafe"
+    assert preview_debug_snapshot(inspection, "$ENV").error_code == "expression_unsafe"
+    assert preview_debug_snapshot(inspection, r'"\(env)"').error_code == "expression_unsafe"
+    assert preview_debug_snapshot(inspection, r'"\($ENV)"').error_code == "expression_unsafe"
+    assert (
+        preview_debug_snapshot(
+            inspection, r'"\(if .value == 2 then "\($ENV)" else "" end)"'
+        ).error_code
+        == "expression_unsafe"
+    )
+    assert preview_debug_snapshot(inspection, '"env $ENV"').outputs == ("env $ENV",)
+    assert preview_debug_snapshot(inspection, r'"\\(env) \\($ENV)"').outputs == (r"\(env) \($ENV)",)
     assert preview_debug_snapshot(inspection, ".items[]").error_code == "output_limit_exceeded"
     assert (
         preview_debug_snapshot(inspection, 'error("private message")').error_code
@@ -688,6 +700,16 @@ def test_jq_preview_uses_pre_phase_bindings_and_bounds_errors(tmp_path: Path) ->
     )
     assert resumed.error_code == "visit_not_paused"
     assert store.read_session().state == "PERMIT_RECORDED"
+
+
+def test_jq_preview_worker_environment_excludes_user_variables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("R4_D_PREVIEW_SECRET", "must-not-be-inherited")
+    environment = debug_jq_preview_module._preview_child_environment()
+    assert environment["PATH"] == os.defpath
+    assert "R4_D_PREVIEW_SECRET" not in environment
+    assert set(environment) <= {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"}
 
 
 def test_non_debug_boundary_creates_no_inspection_store(tmp_path: Path) -> None:
