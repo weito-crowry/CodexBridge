@@ -25,6 +25,15 @@ from .i18n import tr
 
 Json = dict[str, Any]
 _DEBUG_STATES = frozenset({"ACTIVE", "PAUSED", "PERMIT_RECORDED", "CLOSED"})
+_COMMAND_REJECTED_CODES = frozenset(
+    {
+        "debug_binding_mismatch",
+        "debug_invalid",
+        "debug_not_found",
+        "debug_revision_conflict",
+        "debug_unsupported",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +102,7 @@ class WorkflowRunDebugPanel(QWidget):
         self.step_button.clicked.connect(lambda: self._send_command("STEP"))
         self.continue_button = QPushButton(tr("Continue"), self)
         self.continue_button.clicked.connect(lambda: self._send_command("CONTINUE"))
-        self.retry_button = QPushButton(tr("Retry recorded command"), self)
+        self.retry_button = QPushButton(tr("Retry command (same identity)"), self)
         self.retry_button.clicked.connect(self.retry_command)
         controls.addWidget(self.refresh_button)
         controls.addWidget(self.step_button)
@@ -415,7 +424,9 @@ class WorkflowRunDebugPanel(QWidget):
     def _dispatch(self, context: _DebugRequest, send: Callable[[str], bool]) -> None:
         ready, token = self._ready()
         if not ready or not token or self._client is None:
+            self._drop_dispatch_tracking(context)
             self.status.setText(tr("Workflow debug controls are unavailable."))
+            self._render()
             return
         if context.operation.startswith("breakpoint_") or context.operation in {
             "command",
@@ -424,13 +435,73 @@ class WorkflowRunDebugPanel(QWidget):
             self._mutation_key = context.key
         self._requests[context.key] = context
         try:
-            send(token)
+            dispatched = send(token)
         except (AttributeError, RuntimeError, TypeError, ValueError):
-            self._requests.pop(context.key, None)
-            if self._mutation_key == context.key:
-                self._mutation_key = None
-            self.status.setText(tr("Workflow debug controls are unavailable."))
+            self._dispatch_outcome_unknown(context)
+        else:
+            if not dispatched:
+                self._dispatch_did_not_start(context)
         self._update_actions()
+
+    def _drop_dispatch_tracking(self, context: _DebugRequest) -> None:
+        self._requests.pop(context.key, None)
+        if self._mutation_key == context.key:
+            self._mutation_key = None
+        if self._preview_key == context.key:
+            self._preview_key = None
+        if self._latest_state_key == context.key:
+            self._latest_state_key = None
+
+    def _dispatch_did_not_start(self, context: _DebugRequest) -> None:
+        self._drop_dispatch_tracking(context)
+        target = (context.run_id, context.execution_id)
+        if context.operation == "command":
+            retry = self._retry_commands.get(target)
+            if retry is not None and retry.idempotency_key == context.idempotency_key:
+                self._retry_commands.pop(target, None)
+            self.status.setText(tr("Command request was not started; no command was sent."))
+        elif context.operation == "command_retry":
+            self.status.setText(
+                tr("Retry request was not started; the original command identity is retained.")
+            )
+        elif context.operation == "state" and self._selection_matches(context):
+            self._state = None
+            self._inspection = None
+            self._emit_markers()
+            self.status.setText(tr("Workflow debug state is unavailable."))
+        elif context.operation == "preview":
+            self.status.setText(tr("jq preview is unavailable."))
+        else:
+            self.status.setText(tr("Workflow debug controls are unavailable."))
+        self._render()
+
+    def _dispatch_outcome_unknown(self, context: _DebugRequest) -> None:
+        self._drop_dispatch_tracking(context)
+        if context.operation in {"command", "command_retry"}:
+            self._remember_command_retry(context)
+            if self._selection_matches(context) and self._active:
+                self._inspection = None
+                self.status.setText(
+                    tr("Command result is unknown; retry with the original command identity.")
+                )
+                self.refresh()
+        elif context.operation.startswith("breakpoint_"):
+            if self._selection_matches(context) and self._active:
+                self._state = None
+                self._inspection = None
+                self.status.setText(tr("Breakpoint result is unknown; refreshing debug state."))
+                self.refresh()
+        elif context.operation == "state" and self._selection_matches(context):
+            self._state = None
+            self._inspection = None
+            self.status.setText(tr("Workflow debug state is unavailable."))
+            self._emit_markers()
+            self._render()
+        elif context.operation == "preview" and self._selection_matches(context):
+            self.status.setText(tr("jq preview is unavailable."))
+        elif self._selection_matches(context):
+            self.status.setText(tr("Workflow debug controls are unavailable."))
+        self._render()
 
     def _request_succeeded(self, key: str, status_code: int, payload: object) -> None:
         context = self._requests.pop(key, None)
@@ -440,6 +511,31 @@ class WorkflowRunDebugPanel(QWidget):
             self._mutation_key = None
         if self._preview_key == key:
             self._preview_key = None
+        if context.operation in {"command", "command_retry"}:
+            confirmed = self._command_response_confirmed(context, status_code, payload)
+            if confirmed:
+                self._mark_command_accepted(context)
+            else:
+                self._remember_command_retry(context)
+            if not self._selection_matches(context) or not self._active:
+                if self._target_key() == (context.run_id, context.execution_id):
+                    self._render()
+                    if self._active:
+                        self.refresh()
+                return
+            if confirmed:
+                self.status.setText(
+                    tr(
+                        "Permission was recorded and delivery was accepted; "
+                        "Workflow resumption is not confirmed."
+                    )
+                )
+            else:
+                self.status.setText(
+                    tr("Command result is unknown; retry with the original command identity.")
+                )
+            self.refresh()
+            return
         if not self._selection_matches(context) or not self._active:
             if context.operation.startswith("breakpoint_") and self._active:
                 self.refresh()
@@ -462,6 +558,17 @@ class WorkflowRunDebugPanel(QWidget):
                 return
             self._state = state
             self._inspection = None
+            target = self._target_key()
+            retry = self._retry_commands.get(target) if target is not None else None
+            if (
+                target is not None
+                and retry is not None
+                and (
+                    state.get("state") != "PAUSED"
+                    or state.get("current_visit_key") != retry.visit_key
+                )
+            ):
+                self._retry_commands.pop(target, None)
             waiting = self._waiting_commands.get(self._target_key() or ("", None))
             visit_key = self._visit_key()
             if waiting is not None and (state.get("state") != "PAUSED" or visit_key != waiting[0]):
@@ -476,44 +583,6 @@ class WorkflowRunDebugPanel(QWidget):
                 self.refresh()
                 return
             self.status.setText(tr("Breakpoint change saved; refreshing debug state."))
-            self.refresh()
-            return
-        if context.operation in {"command", "command_retry"}:
-            if not self._visit_revision_matches(context):
-                self.refresh()
-                return
-            command_state = payload.get("command_state") if isinstance(payload, Mapping) else None
-            send_status = payload.get("send_status") if isinstance(payload, Mapping) else None
-            recorded_revision = (
-                payload.get("recorded_revision") if isinstance(payload, Mapping) else None
-            )
-            if (
-                not isinstance(payload, Mapping)
-                or payload.get("visit_key") != context.visit_key
-                or payload.get("command") != context.command
-                or command_state != "PERMIT_RECORDED"
-                or send_status != "accepted"
-                or type(recorded_revision) is not int
-                or context.expected_revision is None
-                or recorded_revision != context.expected_revision + 1
-            ):
-                self.status.setText(tr("Debug command response was not confirmed."))
-                self.refresh()
-                return
-            target = self._target_key()
-            if target is not None:
-                self._retry_commands.pop(target, None)
-                if context.visit_key is not None and context.expected_revision is not None:
-                    self._waiting_commands[target] = (
-                        context.visit_key,
-                        context.expected_revision,
-                    )
-            self.status.setText(
-                tr(
-                    "Permission was recorded and delivery was accepted; "
-                    "Workflow resumption is not confirmed."
-                )
-            )
             self.refresh()
             return
         if context.operation == "inspect":
@@ -575,6 +644,50 @@ class WorkflowRunDebugPanel(QWidget):
             self._mutation_key = None
         if self._preview_key == key:
             self._preview_key = None
+        if context.operation in {"command", "command_retry"}:
+            target = (context.run_id, context.execution_id)
+            if code == "debug_send_failed":
+                self._remember_command_retry(context)
+                if self._selection_matches(context) and self._active:
+                    self.status.setText(
+                        tr(
+                            "Permission was recorded, but delivery failed. "
+                            "Retry with the same command identity."
+                        )
+                    )
+                    self._render()
+                elif self._target_key() == target:
+                    self._render()
+                    if self._active:
+                        self.refresh()
+                return
+            if code in _COMMAND_REJECTED_CODES:
+                retry = self._retry_commands.get(target)
+                if retry is not None and retry.idempotency_key == context.idempotency_key:
+                    self._retry_commands.pop(target, None)
+                if self._selection_matches(context) and self._active:
+                    self._inspection = None
+                    self.status.setText(
+                        tr("Debug state changed; refreshing before another operation.")
+                    )
+                    self.refresh()
+                elif self._target_key() == target:
+                    self._render()
+                    if self._active:
+                        self.refresh()
+                return
+            self._remember_command_retry(context)
+            if self._selection_matches(context) and self._active:
+                self._inspection = None
+                self.status.setText(
+                    tr("Command result is unknown; retry with the original command identity.")
+                )
+                self.refresh()
+            elif self._target_key() == target:
+                self._render()
+                if self._active:
+                    self.refresh()
+            return
         if not self._selection_matches(context) or not self._active:
             return
         if context.operation == "state":
@@ -589,18 +702,6 @@ class WorkflowRunDebugPanel(QWidget):
                 if status_code == 404 or code == "debug_not_found"
                 else tr("Workflow debug state is unavailable.")
             )
-        elif context.operation in {"command", "command_retry"} and (
-            status_code == 503 or code == "debug_send_failed"
-        ):
-            target = self._target_key()
-            if target is not None:
-                self._retry_commands[target] = context
-            self.status.setText(
-                tr(
-                    "Permission was recorded, but delivery failed. "
-                    "Retry with the same command identity."
-                )
-            )
         elif code in {"debug_revision_conflict", "debug_preview_stale"} or status_code == 409:
             self._inspection = None
             self.status.setText(tr("Debug state changed; refreshing before another operation."))
@@ -609,10 +710,6 @@ class WorkflowRunDebugPanel(QWidget):
             self._state = None
             self._inspection = None
             self.status.setText(tr("Breakpoint result is unknown; refreshing debug state."))
-            self.refresh()
-        elif context.operation in {"command", "command_retry"}:
-            self._inspection = None
-            self.status.setText(tr("Debug command result is unknown; refreshing debug state."))
             self.refresh()
         elif context.operation == "preview":
             self.status.setText(
@@ -628,6 +725,31 @@ class WorkflowRunDebugPanel(QWidget):
         else:
             self.status.setText(tr("Workflow debug controls are unavailable."))
         self._render()
+
+    @staticmethod
+    def _command_response_confirmed(
+        context: _DebugRequest, status_code: int, payload: object
+    ) -> bool:
+        return (
+            status_code == 200
+            and isinstance(payload, Mapping)
+            and payload.get("visit_key") == context.visit_key
+            and payload.get("command") == context.command
+            and payload.get("command_state") == "PERMIT_RECORDED"
+            and payload.get("send_status") == "accepted"
+            and type(payload.get("recorded_revision")) is int
+            and context.expected_revision is not None
+            and payload.get("recorded_revision") == context.expected_revision + 1
+        )
+
+    def _remember_command_retry(self, context: _DebugRequest) -> None:
+        self._retry_commands[(context.run_id, context.execution_id)] = context
+
+    def _mark_command_accepted(self, context: _DebugRequest) -> None:
+        target = (context.run_id, context.execution_id)
+        self._retry_commands.pop(target, None)
+        if context.visit_key is not None and context.expected_revision is not None:
+            self._waiting_commands[target] = (context.visit_key, context.expected_revision)
 
     def _request_inspection(self) -> None:
         if not self._can_inspect_visit():
@@ -686,7 +808,15 @@ class WorkflowRunDebugPanel(QWidget):
             and self._inspection.get("available") is True
             and self._mutation_key is None
             and (target is None or target not in self._retry_commands)
+            and (target is None or not self._command_request_pending(target))
             and (waiting is None or waiting[0] != self._visit_key())
+        )
+
+    def _command_request_pending(self, target: tuple[str, str | None]) -> bool:
+        return any(
+            context.operation in {"command", "command_retry"}
+            and (context.run_id, context.execution_id) == target
+            for context in self._requests.values()
         )
 
     def _state_revision(self) -> int | None:

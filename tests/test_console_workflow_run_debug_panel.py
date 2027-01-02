@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
@@ -16,6 +17,7 @@ class _Client(QObject):
     def __init__(self) -> None:
         super().__init__()
         self.calls: list[dict[str, Any]] = []
+        self.request_started = True
 
     def get_control_workflow_debug_state(
         self, run_id: str, token: str, *, key: str, execution_id: str | None = None
@@ -29,7 +31,7 @@ class _Client(QObject):
                 "key": key,
             }
         )
-        return True
+        return self.request_started
 
     def post_control_workflow_debug(
         self,
@@ -52,7 +54,7 @@ class _Client(QObject):
                 "key": key,
             }
         )
-        return True
+        return self.request_started
 
     def patch_control_workflow_debug_breakpoint(
         self,
@@ -75,7 +77,7 @@ class _Client(QObject):
                 "key": key,
             }
         )
-        return True
+        return self.request_started
 
     def delete_control_workflow_debug_breakpoint(
         self,
@@ -98,7 +100,7 @@ class _Client(QObject):
                 "key": key,
             }
         )
-        return True
+        return self.request_started
 
 
 def _app() -> QApplication:
@@ -367,6 +369,213 @@ def test_send_failure_retry_reuses_original_command_identity() -> None:
         )
         in panel.status.text()
     )
+    panel.shutdown()
+
+
+def test_synchronous_send_false_clears_busy_tracking_without_recording_a_retry() -> None:
+    _app()
+    client = _Client()
+    panel = WorkflowRunDebugPanel()
+    _load_paused_run(panel, client)
+    client.request_started = False
+
+    panel.continue_button.click()
+    call = client.calls[-1]
+
+    assert call["operation"] == "commands"
+    assert str(call["key"]) not in panel._requests
+    assert panel._mutation_key is None
+    assert panel._retry_commands == {}
+    assert panel.retry_button.isHidden()
+    assert panel.step_button.isEnabled()
+    assert tr("Command request was not started; no command was sent.") in panel.status.text()
+    panel.shutdown()
+
+
+def test_synchronous_state_send_false_clears_latest_state_tracking() -> None:
+    _app()
+    client = _Client()
+    panel = WorkflowRunDebugPanel()
+    panel.bind(client, lambda: (True, "test-token"))
+    panel.select("run-1", None, "/do/0/agent")
+    client.request_started = False
+
+    panel.activate(True)
+
+    assert panel._latest_state_key is None
+    assert panel._requests == {}
+    assert panel._state is None
+    assert not panel.step_button.isEnabled()
+    panel.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("status_code", "code"),
+    (
+        (503, "debug_unavailable"),
+        (503, "http_error"),
+        (0, "timeout"),
+        (0, "network_error"),
+        (0, "invalid_response"),
+    ),
+)
+def test_unknown_command_failure_keeps_identity_and_blocks_new_key(
+    status_code: int, code: str
+) -> None:
+    _app()
+    client = _Client()
+    panel = WorkflowRunDebugPanel()
+    _load_paused_run(panel, client)
+    panel.continue_button.click()
+    first = client.calls[-1]
+    first_payload = dict(first["payload"])
+
+    client.workflow_failed.emit(str(first["key"]), status_code, code)
+
+    target = ("run-1", None)
+    retained = panel._retry_commands[target]
+    assert retained.visit_key == "visit-1"
+    assert retained.expected_revision == 4
+    assert retained.idempotency_key == first_payload["idempotency_key"]
+    assert not panel.retry_button.isHidden()
+    assert not panel.step_button.isEnabled()
+    assert "Permission was recorded" not in panel.status.text()
+
+    state_call = client.calls[-1]
+    assert state_call["method"] == "GET"
+    client.workflow_succeeded.emit(str(state_call["key"]), 200, _state(run_id="run-1"))
+    inspect_call = client.calls[-1]
+    client.workflow_succeeded.emit(str(inspect_call["key"]), 200, _inspection(run_id="run-1"))
+    assert not panel.step_button.isEnabled()
+    assert not panel.continue_button.isEnabled()
+
+    panel.retry_button.click()
+    retry = client.calls[-1]
+    assert retry["operation"] == "commands"
+    assert retry["payload"] == first_payload
+    assert retry["key"] != first["key"]
+    panel.shutdown()
+
+
+def test_unknown_command_retry_is_released_after_visit_transition() -> None:
+    _app()
+    client = _Client()
+    panel = WorkflowRunDebugPanel()
+    _load_paused_run(panel, client)
+    panel.step_button.click()
+    command = client.calls[-1]
+    client.workflow_failed.emit(str(command["key"]), 0, "network_error")
+
+    state_call = client.calls[-1]
+    client.workflow_succeeded.emit(
+        str(state_call["key"]),
+        200,
+        _state(run_id="run-1", revision=5, visit_key="visit-2"),
+    )
+    assert ("run-1", None) not in panel._retry_commands
+    assert panel.retry_button.isHidden()
+    inspect_call = client.calls[-1]
+    client.workflow_succeeded.emit(
+        str(inspect_call["key"]),
+        200,
+        _inspection(run_id="run-1", revision=5, visit_key="visit-2"),
+    )
+    assert panel.step_button.isEnabled()
+    panel.shutdown()
+
+
+def test_definitive_command_conflict_allows_command_after_state_refresh() -> None:
+    _app()
+    client = _Client()
+    panel = WorkflowRunDebugPanel()
+    _load_paused_run(panel, client)
+    panel.step_button.click()
+    command = client.calls[-1]
+    client.workflow_failed.emit(str(command["key"]), 409, "debug_revision_conflict")
+
+    assert ("run-1", None) not in panel._retry_commands
+    state_call = client.calls[-1]
+    client.workflow_succeeded.emit(str(state_call["key"]), 200, _state(run_id="run-1"))
+    inspect_call = client.calls[-1]
+    client.workflow_succeeded.emit(str(inspect_call["key"]), 200, _inspection(run_id="run-1"))
+    assert panel.step_button.isEnabled()
+    panel.shutdown()
+
+
+def test_unknown_command_failure_survives_run_selection_switch() -> None:
+    _app()
+    client = _Client()
+    panel = WorkflowRunDebugPanel()
+    _load_paused_run(panel, client)
+    panel.continue_button.click()
+    first = client.calls[-1]
+    first_payload = dict(first["payload"])
+
+    panel.select("run-2", None, "/do/0/agent")
+    stale_run_state = client.calls[-1]
+    panel.select("run-1", None, "/do/0/agent")
+    current_state = client.calls[-1]
+    client.workflow_succeeded.emit(str(stale_run_state["key"]), 200, _state(run_id="run-2"))
+    client.workflow_succeeded.emit(str(current_state["key"]), 200, _state(run_id="run-1"))
+    inspect_call = client.calls[-1]
+    client.workflow_succeeded.emit(str(inspect_call["key"]), 200, _inspection(run_id="run-1"))
+    assert not panel.step_button.isEnabled()
+
+    client.workflow_failed.emit(str(first["key"]), 0, "network_error")
+    assert (
+        panel._retry_commands[("run-1", None)].idempotency_key == first_payload["idempotency_key"]
+    )
+    assert not panel.retry_button.isHidden()
+    assert not panel.step_button.isEnabled()
+
+    panel.retry_button.click()
+    retry = client.calls[-1]
+    assert retry["payload"] == first_payload
+    assert retry["key"] != first["key"]
+    panel.shutdown()
+
+
+def test_accepted_command_response_after_selection_switch_keeps_visit_blocked() -> None:
+    _app()
+    client = _Client()
+    panel = WorkflowRunDebugPanel()
+    _load_paused_run(panel, client)
+    panel.continue_button.click()
+    first = client.calls[-1]
+
+    panel.select("run-2", None, "/do/0/agent")
+    panel.select("run-1", None, "/do/0/agent")
+    current_state = client.calls[-1]
+    client.workflow_succeeded.emit(str(current_state["key"]), 200, _state(run_id="run-1"))
+    inspect_call = client.calls[-1]
+    client.workflow_succeeded.emit(str(inspect_call["key"]), 200, _inspection(run_id="run-1"))
+    assert not panel.step_button.isEnabled()
+
+    client.workflow_succeeded.emit(
+        str(first["key"]),
+        200,
+        {
+            "visit_key": "visit-1",
+            "command": "CONTINUE",
+            "command_state": "PERMIT_RECORDED",
+            "recorded_revision": 5,
+            "send_status": "accepted",
+        },
+    )
+    state_after_accept = client.calls[-1]
+    client.workflow_succeeded.emit(
+        str(state_after_accept["key"]),
+        200,
+        _state(run_id="run-1", revision=5, visit_key="visit-1"),
+    )
+    inspect_after_accept = client.calls[-1]
+    client.workflow_succeeded.emit(
+        str(inspect_after_accept["key"]),
+        200,
+        _inspection(run_id="run-1", revision=5, visit_key="visit-1"),
+    )
+    assert ("run-1", None) not in panel._retry_commands
+    assert not panel.step_button.isEnabled()
     panel.shutdown()
 
 
